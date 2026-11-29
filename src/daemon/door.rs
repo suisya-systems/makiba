@@ -2169,6 +2169,21 @@ fn suite(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
                 "only a run's worker asks for the full-suite grant; release takes a reason",
             ));
         }
+        // A run that is over gets no grant: the ledger would not count it, so a second run
+        // could be granted beside it while its terminal is still being torn down.
+        let status: String = w
+            .conn()
+            .query_row("SELECT status FROM runs WHERE task_id = ?1", [task], |r| {
+                r.get(0)
+            })
+            .map_err(internal)?;
+        if ["completed", "abandoned", "failed"].contains(&status.as_str()) {
+            return Err(refuse(
+                ErrorKind::Conflict,
+                format!("task {task} is {status}: it gets no full-suite grant"),
+                "",
+            ));
+        }
         return match super::suite::ask(w.conn(), task).map_err(internal)? {
             super::suite::Ask::Grant => {
                 let payload = json!({"task_id": task});

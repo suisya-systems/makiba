@@ -84,7 +84,11 @@ fn assignment(word: &str) -> bool {
 
 /// Whether the words of one simple command run the full suite.
 pub fn full_suite(words: &str) -> bool {
-    let mut w: Vec<&str> = words.split_whitespace().collect();
+    // A word that starts with `#` starts a comment: the shell runs nothing of it.
+    let mut w: Vec<&str> = words
+        .split_whitespace()
+        .take_while(|x| !x.starts_with('#'))
+        .collect();
     if let Some(first) = w.first_mut() {
         *first = first.trim_start_matches(['(', '{']);
         if first.is_empty() {
@@ -306,6 +310,7 @@ mod tests {
             "cargo nextest run -E test(x)",
             "cargo test --all-targets --lib",
             "cargo nextest run --lib --tests",
+            "cargo test # --lib",
         ] {
             assert!(full_suite(full), "{full} is the full suite");
         }
