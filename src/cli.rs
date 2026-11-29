@@ -438,10 +438,13 @@ pub enum Command {
         #[arg(long)]
         handover_file: PathBuf,
     },
-    /// Set a task's diff review allowance (a number, or unlimited), with a reason.
+    /// Set a task's diff or design review allowance (a number, or unlimited), with a reason.
     Review {
         #[arg(long)]
         task: String,
+        /// Which allowance: diff (the default) or design.
+        #[arg(long, value_parser = ["diff", "design"])]
+        kind: Option<String>,
         #[arg(long)]
         allowed: String,
         #[arg(long)]
@@ -806,16 +809,18 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
         } => ("push", json!({"task": task, "head": head})),
         Command::Review {
             task,
+            kind,
             allowed,
             reason,
         } => {
             let allowed = allowed
                 .parse::<i64>()
                 .map_or_else(|_| json!(allowed), |n| json!(n));
-            (
-                "review",
-                json!({"task": task, "allowed": allowed, "reason": reason}),
-            )
+            let mut args = json!({"task": task, "allowed": allowed, "reason": reason});
+            if let Some(kind) = kind {
+                args["kind"] = json!(kind);
+            }
+            ("review", args)
         }
         Command::Suite { task_id, reason } => (
             "suite",
@@ -1197,6 +1202,23 @@ mod tests {
         let m = Makiba::try_parse_from(std::iter::once("makiba").chain(a.iter().copied()))
             .map_err(|e| e.to_string())?;
         request(m.verb)
+    }
+
+    /// Issue 516: `review` sends `kind` when it is given (diff or design), and none otherwise.
+    #[test]
+    fn review_sends_the_allowance_kind_when_given() {
+        let base = ["review", "--task", "t", "--allowed", "2", "--reason", "r"];
+        let (verb, v) = req(&base).unwrap();
+        assert_eq!(verb, "review");
+        assert_eq!(v, json!({"task": "t", "allowed": 2, "reason": "r"}));
+        let with = [&base[..], &["--kind", "design"]].concat();
+        let (_, v) = req(&with).unwrap();
+        assert_eq!(
+            v,
+            json!({"task": "t", "kind": "design", "allowed": 2, "reason": "r"})
+        );
+        let bad = [&base[..], &["--kind", "ci"]].concat();
+        assert!(req(&bad).is_err());
     }
 
     /// Issue 512: `merge` runs the gate, which tries a failed read of GitHub again, so the

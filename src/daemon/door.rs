@@ -4338,11 +4338,14 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
     // Issue 663: the person's yes to a `tests` stop of an earlier head holds for this one when the
     // head would be asked the same thing again over clean merges of the base: the same Issue 513
     // lines (their object ids bind the contents), the edited tests among those approved with the
-    // same own change. A git that fails is "does not hold": the stop is asked as before.
+    // same own change. A git that fails is "does not hold": the stop is asked as before. Issue
+    // 686: it holds at the approved head itself too, when what is asked there now (judged again
+    // against the base as it is) is among what was approved.
     if let Some(a) = rows.tests_approval()
         && (!v.edited_tests.is_empty() || !helper_lines(&v).is_empty())
         && helper_lines(&v) == a.helpers
-        && gate::tests_carry(&clone, &base, &a.head, head, &a.tests, &v.edited_tests)
+        && ((a.head == head && v.edited_tests.iter().all(|p| a.tests.contains(p)))
+            || gate::tests_carry(&clone, &base, &a.head, head, &a.tests, &v.edited_tests))
     {
         v.tests_carried = Some((a.id, a.head));
     }
@@ -4527,12 +4530,22 @@ impl Door {
             .as_ref()
             .map(|v| v.edited_tests.clone())
             .unwrap_or_default();
+        let lists = event.as_ref().map(|v| helper_lines(v)).unwrap_or_default();
+        // Issue 663: the person's yes to these test edits at this head or an earlier one holds for
+        // this one (`gate::tests_carry`): no new stop asks it again. Issue 686: under acceptance it
+        // lifts the `tests_edited` refusal of the edits it names, and nothing else.
+        let carried: Option<(i64, String)> = event
+            .as_ref()
+            .and_then(|v| v.tests_carried.clone())
+            .filter(|_| !edited.is_empty() || !lists.is_empty());
         if !edited.is_empty() {
             let line = format!(
                 "tests edited after the test commit and not declared: {}",
                 edited.join(", ")
             );
-            if allow && mode == "acceptance" {
+            if allow && mode == "acceptance" && carried.is_some() {
+                reason = format!("{reason}; {line}");
+            } else if allow && mode == "acceptance" {
                 allow = false;
                 verdict = "tests_edited".into();
                 reason = format!(
@@ -4550,7 +4563,6 @@ impl Door {
         // a declared path the base merged in cleanly, or a helper the base changed after the test
         // commit needs the person's key under either mode. Each line names the object ids it was
         // judged from, so an approval shown other contents is refused (`shown_warnings`).
-        let lists = event.as_ref().map(|v| helper_lines(v)).unwrap_or_default();
         for line in &lists {
             if allow {
                 warn = true;
@@ -4560,18 +4572,17 @@ impl Door {
                 reason = format!("{reason}; {line}");
             }
         }
-        // Issue 663: the person's yes to these test edits at an earlier head holds for this one
-        // (`gate::tests_carry`); what it decides is unchanged (the verdict stays; Issue 686 is the
-        // landing), only no new stop asks it again.
-        let carried: Option<(i64, String)> = event
-            .as_ref()
-            .and_then(|v| v.tests_carried.clone())
-            .filter(|_| !edited.is_empty() || !lists.is_empty());
         if let Some((id, at)) = &carried {
-            reason = format!(
-                "{reason}; the person approved these test edits in pending entry {id} at {}; every commit since is a clean merge of the base and the branch's own change to them is the same",
-                &at[..at.len().min(12)]
-            );
+            reason = if *at == head {
+                format!(
+                    "{reason}; the person approved these test edits in pending entry {id} at this head"
+                )
+            } else {
+                format!(
+                    "{reason}; the person approved these test edits in pending entry {id} at {}; every commit since is a clean merge of the base and the branch's own change to them is the same",
+                    &at[..at.len().min(12)]
+                )
+            };
         }
         // Issue 592: a head whose acceptance failed by construction needs the person's signed
         // approval of its failure set (the ask), and a head landing on one names it; either is a
@@ -4940,6 +4951,7 @@ impl Door {
             approved_in,
             approved_line,
             github_repo: event.as_ref().and_then(|v| v.github_repo.clone()),
+            tests_approved: carried,
         })
     }
 }
@@ -5010,6 +5022,9 @@ struct Judged {
     approved_line: Option<String>,
     /// GitHub's spelling of the repository, which the approval text names.
     github_repo: Option<String>,
+    /// Issue 686: the person's answered `tests` stop the verdict rests on and the head it was
+    /// given at (`acceptance_gate`'s `tests_approved`), which an attempt names too.
+    tests_approved: Option<(i64, String)>,
 }
 
 // ---- merge (Issue 431, docs/design/merge-act.md) ------------------------------------------------
@@ -5582,6 +5597,9 @@ fn merge_attempt(
     });
     if let Some(id) = pending_id {
         payload["pending_id"] = json!(id);
+    }
+    if let Some((id, at)) = &j.tests_approved {
+        payload["tests_approved"] = json!({"pending_id": id, "head": at});
     }
     let attempt = w
         .append_event(&NewEvent {
@@ -6612,16 +6630,17 @@ fn rounds_used(w: &StateWriter, task: &str, mode: &str) -> rusqlite::Result<i64>
     )
 }
 
-/// A task's diff allowance: the last `codex_round_cap_changed`, else the default; `None` is
-/// unlimited.
-fn rounds_allowed(w: &StateWriter, task: &str) -> rusqlite::Result<Option<i64>> {
+/// A task's allowance of `mode` (`diff` or `design`): the last `codex_round_cap_changed` of that
+/// mode (a row without a mode is `diff`), else the mode's default; `None` is unlimited.
+fn rounds_allowed(w: &StateWriter, task: &str, mode: &str) -> rusqlite::Result<Option<i64>> {
     let last: Option<Value> = w
         .conn()
         .query_row(
             "SELECT json_extract(payload_json, '$.allowed') FROM events
              WHERE kind = 'codex_round_cap_changed' AND json_extract(payload_json, '$.task') = ?1
+               AND COALESCE(json_extract(payload_json, '$.mode'), 'diff') = ?2
              ORDER BY id DESC LIMIT 1",
-            [task],
+            params![task, mode],
             |r| r.get::<_, Option<rusqlite::types::Value>>(0),
         )
         .optional()?
@@ -6632,6 +6651,7 @@ fn rounds_allowed(w: &StateWriter, task: &str) -> rusqlite::Result<Option<i64>> 
             _ => Value::Null,
         });
     Ok(match last {
+        None if mode == "design" => Some(super::review::DESIGN_ALLOWED),
         None => Some(super::review::DIFF_ALLOWED),
         Some(v) => v.as_i64(),
     })
@@ -6641,10 +6661,16 @@ fn allowed_json(a: Option<i64>) -> Value {
     a.map_or(json!("unlimited"), |n| json!(n))
 }
 
-/// `review` by the secretary or the person: set a task's diff allowance, with a reason.
+/// `review` by the secretary or the person: set a task's diff or design allowance (`kind`, `diff`
+/// when absent), with a reason.
 fn review_allowance(w: &StateWriter, actor: &str, args: &Value) -> Response {
     let task = str_arg(args, "task")
         .map_err(|_| usage("the secretary sets a task's allowance: task, allowed and reason"))?;
+    let mode = match args.get("kind") {
+        None | Some(Value::Null) => "diff",
+        Some(Value::String(k)) if k == "diff" || k == "design" => k.as_str(),
+        Some(_) => return Err(usage("kind is diff or design")),
+    };
     let allowed = match &args["allowed"] {
         Value::String(s) if s == "unlimited" => None,
         v => Some(
@@ -6660,8 +6686,8 @@ fn review_allowance(w: &StateWriter, actor: &str, args: &Value) -> Response {
     if !run_exists(w, task)? {
         return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
     }
-    let previous = rounds_allowed(w, task).map_err(internal)?;
-    let payload = json!({"task": task, "allowed": allowed_json(allowed),
+    let previous = rounds_allowed(w, task, mode).map_err(internal)?;
+    let payload = json!({"task": task, "mode": mode, "allowed": allowed_json(allowed),
                          "previous": allowed_json(previous), "reason": reason});
     w.append_event(&NewEvent {
         kind: "codex_round_cap_changed",
@@ -6673,6 +6699,7 @@ fn review_allowance(w: &StateWriter, actor: &str, args: &Value) -> Response {
     .map_err(internal)?;
     Ok(json!({
         "task": task,
+        "kind": mode,
         "allowed": allowed_json(allowed),
         "used": rounds_used(w, task, "diff").map_err(internal)?,
         "design_used": rounds_used(w, task, "design").map_err(internal)?,
@@ -6939,11 +6966,7 @@ impl Door {
             }
             let counted = (|| -> rusqlite::Result<(i64, Option<i64>)> {
                 let used = rounds_used(&w, &task, mode)?;
-                let allowed = if design {
-                    Some(super::review::DESIGN_ALLOWED)
-                } else {
-                    rounds_allowed(&w, &task)?
-                };
+                let allowed = rounds_allowed(&w, &task, mode)?;
                 Ok((used, allowed))
             })();
             let (used, allowed) = match counted {
@@ -7578,7 +7601,7 @@ fn tool(v: Verb) -> Value {
             &["action"],
         ),
         Verb::Review => (
-            "A worker: have a second reader review your task, once with kind design (the design as note) before code, and with kind diff after your last commit, before report done; a note with kind diff is put to the reader as your question (at most 32 KiB) and the answer addresses it. makibad runs the reader (another model's program when usable, else the same model in a fresh session) on your committed head and answers with verdict (passed or not-established), reader, round, allowed, findings (blocker, major, minor) and text. Rounds are capped: design 1, diff 3; over the cap it is refused with REVIEW_ROUND_DENIED. The secretary: set a task's diff allowance with task, allowed (a number or unlimited) and reason.",
+            "A worker: have a second reader review your task, once with kind design (the design as note) before code, and with kind diff after your last commit, before report done; a note with kind diff is put to the reader as your question (at most 32 KiB) and the answer addresses it. makibad runs the reader (another model's program when usable, else the same model in a fresh session) on your committed head and answers with verdict (passed or not-established), reader, round, allowed, findings (blocker, major, minor) and text. Rounds are capped: design 1, diff 3; over the cap it is refused with REVIEW_ROUND_DENIED. The secretary: set a task's diff or design allowance with task, kind (diff when absent), allowed (a number or unlimited) and reason.",
             Map::from_iter([
                 (
                     "kind".into(),

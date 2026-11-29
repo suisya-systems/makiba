@@ -620,3 +620,67 @@ fn the_line_in_lines_md_names_an_existing_holder() {
         );
     }
 }
+
+/// 12. Issue 516: the secretary raises a task's design allowance with `kind` design and a reason,
+///     recorded with the kind and the previous value, and a second design round runs; the diff
+///     allowance is left as it was. A `kind` the allowance does not take is refused, not read as
+///     diff, and the answer names the kind it set.
+#[test]
+fn the_secretary_raises_the_design_allowance_by_kind() {
+    let o = org("rg12", "code");
+    o.commit("a.txt");
+    assert_eq!(o.design().unwrap()["verdict"], "passed");
+    denied(&o.design(), ErrorKind::Conflict);
+
+    for kind in [json!("ci"), json!(2)] {
+        denied(
+            &o.call(
+                &o.secretary,
+                "review",
+                json!({"task": o.task, "kind": kind, "allowed": 2, "reason": "one more"}),
+            ),
+            ErrorKind::Usage,
+        );
+    }
+    assert!(o.events("codex_round_cap_changed").is_empty());
+
+    let v = o
+        .call(
+            &o.secretary,
+            "review",
+            json!({"task": o.task, "kind": "design", "allowed": 2,
+                   "reason": "the reader never saw the full design"}),
+        )
+        .unwrap();
+    assert_eq!(v["kind"], "design", "{v}");
+    assert_eq!(v["allowed"], 2, "{v}");
+    let c = o.events("codex_round_cap_changed");
+    assert_eq!(c.len(), 1, "{c:?}");
+    assert_eq!(c[0]["mode"], "design");
+    assert_eq!(c[0]["allowed"], 2);
+    assert_eq!(c[0]["previous"], 1);
+    assert_eq!(c[0]["reason"], "the reader never saw the full design");
+
+    let v = o.design().unwrap();
+    assert_eq!(v["verdict"], "passed", "{v}");
+    assert_eq!(v["round"], 2, "{v}");
+    assert_eq!(v["allowed"], 2, "{v}");
+    assert_eq!(o.started("design"), 2);
+    let m = denied(&o.design(), ErrorKind::Conflict);
+    assert!(m.contains("kind=design used=2 allowed=2"), "{m}");
+
+    // The diff allowance is still the default, and a diff call names its kind.
+    assert_eq!(o.diff().unwrap()["allowed"], 3);
+    let v = o
+        .call(
+            &o.secretary,
+            "review",
+            json!({"task": o.task, "kind": "diff", "allowed": 4, "reason": "a fourth round"}),
+        )
+        .unwrap();
+    assert_eq!(v["kind"], "diff", "{v}");
+    let c = o.events("codex_round_cap_changed");
+    assert_eq!(c[1]["mode"], "diff");
+    assert_eq!(c[1]["previous"], 3);
+    assert_eq!(o.diff().unwrap()["allowed"], 4);
+}
