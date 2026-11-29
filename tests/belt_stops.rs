@@ -643,18 +643,30 @@ fn past_budget_hours_nothing_goes_in_and_the_range_ends_when_its_task_closes() {
         ],
         true,
     );
-    // 0.003 hours: 10.8 seconds.
-    let id = org.propose(&[71, 72], 2, json!({"budget_hours": 0.003}));
+    let id = org.propose(&[71, 72], 2, json!({"budget_hours": 1.0}));
     org.approve(id);
-    let approved = Instant::now();
     let first = format!("r{id}-71");
     wait("the first task prepared", || {
         org.stage(&first).as_deref() == Some("settings_ready")
     });
     let range = org.range(id);
-    assert_eq!(range["budget"]["hours"], json!(0.003), "{range}");
+    assert_eq!(range["budget"]["hours"], json!(1.0), "{range}");
     assert_eq!(range["budget"]["fixes"], json!(3), "the default: {range}");
-    std::thread::sleep(Duration::from_secs(12).saturating_sub(approved.elapsed()));
+    // The hours pass: the approval is moved two hours back, so that no step of the wall clock
+    // (by which makibad counts them) brings the range back inside its hour (Issue 763).
+    let w = StateWriter::open(&org.db).unwrap();
+    w.conn()
+        .execute(
+            "UPDATE ranges SET approved_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-2 hours')
+             WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+    drop(w);
+    // The budget's stop of the range, written by the daemon's fill while the task is open.
+    wait("the budget's stop of the range", || {
+        !org.stops("budget").is_empty()
+    });
     org.finish(&first);
     assert!(
         !org.run_exists(&format!("r{id}-72")),
