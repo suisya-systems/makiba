@@ -661,8 +661,9 @@ fn typed_when_the_base_refuses_because_the_status_changed_stores_nothing() {
 fn typed_when_the_outcome_is_unknown_is_kept_unconfirmed_and_never_sent_again() {
     let s = Org::new();
     s.terminal("worker", Some("t11"), State::Idle);
+    // Written, then no answer read: the kind the base's client gives (Issue 630).
     *s.base.fail_send.lock().unwrap() = Some(BaseError::Unavailable(Detail {
-        kind: "timeout".into(),
+        kind: "read".into(),
         message: "no answer from the base".into(),
         hint: None,
     }));
