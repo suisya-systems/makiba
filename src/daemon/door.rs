@@ -684,7 +684,8 @@ fn insert_command(
             ],
         )?;
         let id = w.conn().last_insert_rowid();
-        let mut payload = json!({"command_id": id, "verb": verb, "task_id": null});
+        let mut payload =
+            json!({"command_id": id, "verb": verb, "status": status, "task_id": null});
         match request_task(w, verb, args)? {
             RequestTask::One(t) => payload["task_id"] = json!(t),
             RequestTask::Shared(ts) => payload["tasks"] = json!(ts),

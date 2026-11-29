@@ -84,26 +84,34 @@ pub fn report(events: &[Value], from: i64, to: i64) -> Value {
         .copied()
         .filter(|e| e["payload"].get("verb").is_none())
         .collect();
-    if !old.is_empty() {
+    // Which task an old request was for cannot be read, so none of them is "naming no task".
+    let unattributed = if old.is_empty() {
+        json!(
+            requests
+                .iter()
+                .filter(|e| {
+                    let p = &e["payload"];
+                    p["task_id"].is_null() && p["tasks"].is_null()
+                })
+                .count()
+        )
+    } else {
         note(
-            "the person-key requests of every landed pull request".into(),
+            "the person-key requests naming no task".into(),
             format!(
                 "command_received.verb and task_id (events {}: recorded before Issue 699)",
                 ids(&old)
             ),
         );
-    }
-    let unattributed = requests
-        .iter()
-        .filter(|e| {
-            let p = &e["payload"];
-            p.get("verb").is_some() && p["task_id"].is_null() && p["tasks"].is_null()
-        })
-        .count();
-    // A task's start: its first `dispatch` request or `belt_dispatched` in the span.
+        Value::Null
+    };
+    // A task's start: its first accepted `dispatch` request or `belt_dispatched` in the span. A
+    // refused dispatch (of a task that exists already, say) starts nothing.
     let mut starts: BTreeMap<&str, i64> = BTreeMap::new();
     for e in events {
-        let start = (is_kind(e, "command_received") && e["payload"]["verb"] == "dispatch")
+        let start = (is_kind(e, "command_received")
+            && e["payload"]["verb"] == "dispatch"
+            && e["payload"]["status"] == "accepted")
             || is_kind(e, "belt_dispatched");
         if let (true, Some(t)) = (start, task_of(e)) {
             starts.entry(t).or_insert(id(e));
@@ -129,10 +137,22 @@ pub fn report(events: &[Value], from: i64, to: i64) -> Value {
             }
             Some(t) => {
                 let start = starts.get(t).copied().filter(|s| *s < id(m));
+                // The requests between the task's start and its landing.
+                let between = |e: &&Value| start.is_some_and(|s| id(e) >= s && id(e) < id(m));
+                let legacy: Vec<&Value> = old.iter().copied().filter(between).collect();
+                if !legacy.is_empty() {
+                    note(
+                        what.clone(),
+                        format!(
+                            "command_received.verb and task_id (events {}: recorded before Issue 699)",
+                            ids(&legacy)
+                        ),
+                    );
+                }
                 let shared: Vec<&Value> = requests
                     .iter()
                     .copied()
-                    .filter(|e| id(e) < id(m))
+                    .filter(between)
                     .filter(|e| {
                         e["payload"]["tasks"]
                             .as_array()
@@ -164,7 +184,7 @@ pub fn report(events: &[Value], from: i64, to: i64) -> Value {
                     );
                 }
                 match start {
-                    Some(start) if old.is_empty() && shared.is_empty() => {
+                    Some(start) if legacy.is_empty() && shared.is_empty() => {
                         let mut by: BTreeMap<String, u64> = BTreeMap::new();
                         for e in &requests {
                             if id(e) >= start && id(e) < id(m) && e["payload"]["task_id"] == t {
@@ -313,10 +333,10 @@ pub fn text(r: &Value) -> String {
         Value::Null => "median: unknown\n".to_string(),
         m => format!("median: {} ({})\n", m["total"], by_verb(&m["by_verb"])),
     };
-    out += &format!(
-        "person-key requests naming no task: {}\n",
-        r["unattributed"]
-    );
+    out += &match &r["unattributed"] {
+        Value::Null => "person-key requests naming no task: unknown (see below)\n".to_string(),
+        n => format!("person-key requests naming no task: {n}\n"),
+    };
     out += "runs stopped whose pull request landed:\n";
     for s in r["stopped_landed"].as_array().into_iter().flatten() {
         out += &format!(
@@ -374,5 +394,87 @@ pub fn main(from: i64, to: i64, as_json: bool) -> ExitCode {
             eprintln!("makiba holder-cost: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(id: i64, kind: &str, actor: &str, task: Option<&str>, payload: Value) -> Value {
+        json!({"id": id, "kind": kind, "actor": actor, "task_id": task, "payload": payload})
+    }
+
+    fn ask(id: i64, verb: &str, status: &str, task: &str) -> Value {
+        ev(
+            id,
+            "command_received",
+            "person",
+            None,
+            json!({"command_id": id, "verb": verb, "status": status, "task_id": task}),
+        )
+    }
+
+    fn merged(id: i64, task: &str) -> Value {
+        ev(
+            id,
+            "pr_merged",
+            "makibad",
+            Some(task),
+            json!({"repo": "o/r", "pr": id, "task_id": task, "head_oid": "a".repeat(40)}),
+        )
+    }
+
+    #[test]
+    fn a_refused_dispatch_starts_nothing() {
+        // t1 was dispatched before the span; a second dispatch of it in the span was refused.
+        let events = [
+            ask(10, "dispatch", "rejected", "t1"),
+            ask(11, "peek", "rejected", "t1"),
+            merged(12, "t1"),
+        ];
+        let r = report(&events, 10, 12);
+        assert!(r["landed"][0]["person_requests"].is_null(), "{r}");
+        assert!(r["median"].is_null(), "{r}");
+        let accepted = [
+            ask(10, "dispatch", "accepted", "t1"),
+            ask(11, "peek", "rejected", "t1"),
+            merged(12, "t1"),
+        ];
+        let r = report(&accepted, 10, 12);
+        assert_eq!(r["landed"][0]["person_requests"]["total"], 2, "{r}");
+    }
+
+    #[test]
+    fn an_old_request_counts_only_against_the_tasks_it_falls_within() {
+        let old = ev(
+            1,
+            "command_received",
+            "person",
+            None,
+            json!({"command_id": 1}),
+        );
+        let events = [
+            old,
+            ask(2, "dispatch", "accepted", "t2"),
+            ask(3, "peek", "rejected", "t2"),
+            merged(4, "t2"),
+        ];
+        let r = report(&events, 1, 4);
+        assert_eq!(
+            r["landed"][0]["person_requests"],
+            json!({"total": 2, "by_verb": {"dispatch": 1, "peek": 1}}),
+            "the old request is before t2's start: {r}"
+        );
+        assert!(
+            r["unattributed"].is_null(),
+            "an old request's task cannot be read: {r}"
+        );
+        assert!(
+            r["unknown"].as_array().unwrap().iter().any(|u| u["count"]
+                .as_str()
+                .is_some_and(|c| c.contains("naming no task"))),
+            "{r}"
+        );
     }
 }
