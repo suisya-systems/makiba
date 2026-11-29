@@ -288,7 +288,7 @@ fn behind_head_passed_notice_names_it_behind() {
     answer(&home, repo, &open(&head, "BEHIND", false));
     org.opened("t1", "review", repo, &head);
 
-    let body = org.until_passed_notice(repo, &head);
+    let body = org.until_passed_notice_read(&home, repo, &head);
     for want in ["behind its base", "(BEHIND)", "no reason to update"] {
         assert!(body.contains(want), "{want:?} not in {body:?}");
     }
@@ -333,14 +333,13 @@ fn clean_dirty_blocked_are_named() {
         ),
         ("o/blocked", "4", "BLOCKED", vec!["(BLOCKED)"]),
     ];
-    for (i, (repo, c, status, _)) in cases.iter().enumerate() {
+    // One pull request at a time: the wait for a read is of that pull request's reads alone, so
+    // another one's notice could be written unread while this one is waited for (Issue 797).
+    for (i, (repo, c, status, wants)) in cases.iter().enumerate() {
         let head = c.repeat(40);
         answer(&home, repo, &open(&head, status, false));
         org.opened(&format!("t{i}"), "review", repo, &head);
-    }
-    for (repo, c, _, wants) in &cases {
-        let head = c.repeat(40);
-        let body = org.until_passed_notice(repo, &head);
+        let body = org.until_passed_notice_read(&home, repo, &head);
         for want in wants {
             assert!(body.contains(want), "{want:?} not in {body:?}");
         }
@@ -357,7 +356,7 @@ fn a_draft_is_named_even_when_clean() {
     answer(&home, repo, &open(&head, "CLEAN", true));
     org.opened("t1", "review", repo, &head);
 
-    let body = org.until_passed_notice(repo, &head);
+    let body = org.until_passed_notice_read(&home, repo, &head);
     assert!(body.contains("is a draft"), "{body:?}");
     assert!(body.contains("(DRAFT)"), "{body:?}");
     assert!(!body.contains("mergeable now"), "{body:?}");
@@ -429,7 +428,7 @@ fn main_moving_under_a_green_head_is_told_once() {
     answer(&home, repo, &open(&head, "CLEAN", false));
     org.opened("t1", "review", repo, &head);
 
-    let body = org.until_passed_notice(repo, &head);
+    let body = org.until_passed_notice_read(&home, repo, &head);
     assert!(body.contains("(CLEAN)"), "{body:?}");
 
     answer(&home, repo, &open(&head, "BEHIND", false));
