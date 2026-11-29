@@ -183,6 +183,9 @@ fn start_daemon(dir: &Path, secretary: bool) -> Result<(), Failure> {
         .append(true)
         .open(dir.join("makibad.log"))
         .map_err(unavailable("cannot open makibad.log"))?;
+    // Where the lines written after this start begin: an earlier makibad's lines are not this
+    // one's cause. (A second `up` racing this one appends to the same log; its lines may show.)
+    let start = log.metadata().map(|m| m.len()).unwrap_or(0);
     let mut cmd = Command::new(exe);
     cmd.arg("daemon");
     if secretary {
@@ -221,8 +224,9 @@ fn start_daemon(dir: &Path, secretary: bool) -> Result<(), Failure> {
             return Err((
                 ErrorKind::Unavailable,
                 format!(
-                    "makibad exited at once ({status}); see {}",
-                    dir.join("makibad.log").display()
+                    "makibad exited at once ({status}); see {}{}",
+                    dir.join("makibad.log").display(),
+                    log_tail(&dir.join("makibad.log"), start)
                 ),
             ));
         }
@@ -238,6 +242,43 @@ fn start_daemon(dir: &Path, secretary: bool) -> Result<(), Failure> {
             dir.join("makibad.log").display()
         ),
     ))
+}
+
+/// How many of the log's last lines `up` prints when makibad exits at once (Issue 716).
+const TAIL_LINES: usize = 5;
+/// The most characters of one such line that `up` prints.
+const TAIL_LINE_CHARS: usize = 500;
+
+/// The last lines written to `log` after byte `start`, bounded by `TAIL_LINES` and
+/// `TAIL_LINE_CHARS`, as text to append to the notice of its exit; empty when it wrote none.
+fn log_tail(log: &Path, start: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut bytes = Vec::new();
+    let read = File::open(log).and_then(|mut f| {
+        f.seek(SeekFrom::Start(start))?;
+        f.read_to_end(&mut bytes)
+    });
+    if read.is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let mut out = String::new();
+    for line in &lines[lines.len().saturating_sub(TAIL_LINES)..] {
+        out.push_str("\n  ");
+        match line.char_indices().nth(TAIL_LINE_CHARS) {
+            Some((cut, _)) => {
+                out.push_str(&line[..cut]);
+                out.push_str(" ...");
+            }
+            None => out.push_str(line),
+        }
+    }
+    if out.is_empty() {
+        out
+    } else {
+        format!("; its last lines:{out}")
+    }
 }
 
 /// The refusal of a core of session `session` that runs `found`, not the pinned release
