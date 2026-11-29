@@ -288,8 +288,21 @@ impl Prepare {
     /// The full-suite grant's markers made to agree with the ledger (Issue 667, line S-1):
     /// `<hooks path>/suite-grant/<task>` holds the id of the grant's `suite_granted` for each run
     /// that holds it (`suite::granted`), and every other file of that folder is removed. The
-    /// worker's hook `full-suite` reads them. Written by the pass only.
+    /// worker's hook `full-suite` reads them. The door writes them too, at once (`door::suite`).
+    ///
+    /// The ledger is read and the files written under the write lock (an IMMEDIATE transaction,
+    /// read only), so that a grant, a release or a report of the door, which writes its marker
+    /// inside its own transaction, comes wholly before or after and is not undone by a stale read.
     pub fn suite_markers(&self, w: &StateWriter) -> std::result::Result<(), String> {
+        let locked = w.begin_as("suite markers").is_ok();
+        let r = self.suite_markers_locked(w);
+        if locked {
+            let _ = w.rollback();
+        }
+        r
+    }
+
+    fn suite_markers_locked(&self, w: &StateWriter) -> std::result::Result<(), String> {
         let holders = super::suite::granted(w.conn()).map_err(|e| format!("the grants: {e}"))?;
         let dir = self.hooks_dir()?.join(super::suite::SUITE_GRANT);
         let at = |e: std::io::Error, p: &Path| format!("{}: {e}", p.display());

@@ -8,20 +8,21 @@
 //!   report, a `suite_released`, or the run turning `completed`, `abandoned` or `failed` (a
 //!   failed run's worker is gone);
 //! - (b) while a `cargo` or `cargo-nextest` process lives in its worktree, read from `/proc`,
-//!   failed runs included: a suite started under a grant holds it until the suite ends.
+//!   whatever the run's status (a closed run's terminal is torn down after its status changes): a
+//!   suite started under a grant holds it until the suite ends.
 //!
-//! The grant of (a) is what makibad's pass writes as a marker (`prepare::suite_markers`), which
-//! the worker's hook `full-suite` reads.
+//! The grant of (a) is what the door and makibad's pass write as a marker
+//! (`prepare::suite_markers`), which the worker's hook `full-suite` reads.
 
 use rusqlite::{Connection, OptionalExtension};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The marker folder under `<state>/git-hooks`: one file per task holding the grant (a).
 pub const SUITE_GRANT: &str = "suite-grant";
 
 /// The marker folder of the organization whose state folder is `state`:
 /// `<state>/git-hooks/suite-grant`, where `prepare::hooks_dir` puts the hooks path.
-pub fn marker_dir(state: &Path) -> std::path::PathBuf {
+pub fn marker_dir(state: &Path) -> PathBuf {
     state.join("git-hooks").join(SUITE_GRANT)
 }
 
@@ -82,16 +83,20 @@ pub fn granted(conn: &Connection) -> rusqlite::Result<Vec<Holder>> {
     .collect()
 }
 
-/// Every holder: those of the ledger (a), then the runs not held under (a), not completed or
-/// abandoned, in whose worktree a suite runs (b).
+/// Every holder: those of the ledger (a), then the runs not held under (a), whatever their status
+/// (a closed run's terminal is torn down after its status changes), in whose worktree a suite
+/// runs (b).
 pub fn holders(conn: &Connection) -> rusqlite::Result<Vec<Holder>> {
     let mut all = granted(conn)?;
+    let cwds = suite_cwds();
+    if cwds.is_empty() {
+        return Ok(all);
+    }
     let mut q = conn.prepare(
         "SELECT r.task_id,
                 (SELECT max(g.id) FROM events g WHERE g.run_id = r.id AND g.kind = 'suite_granted'),
                 (SELECT l.worktree FROM run_launch l WHERE l.run_id = r.id ORDER BY l.id DESC LIMIT 1)
            FROM runs r
-          WHERE r.status NOT IN ('completed', 'abandoned')
           ORDER BY r.id",
     )?;
     let rows: Vec<(String, Option<i64>, Option<String>)> = q
@@ -104,7 +109,7 @@ pub fn holders(conn: &Connection) -> rusqlite::Result<Vec<Holder>> {
         let Some(worktree) = worktree.filter(|w| !w.is_empty()) else {
             continue;
         };
-        if !running(Path::new(&worktree)) {
+        if !runs_in(&cwds, Path::new(&worktree)) {
             continue;
         }
         let since = match event {
@@ -130,29 +135,36 @@ pub fn holders(conn: &Connection) -> rusqlite::Result<Vec<Holder>> {
 /// from `/proc`. An entry that cannot be read is skipped; no `/proc`, or a folder that does not
 /// exist, gives false.
 pub fn running(folder: &Path) -> bool {
-    let Ok(folder) = std::fs::canonicalize(folder) else {
-        return false;
-    };
+    runs_in(&suite_cwds(), folder)
+}
+
+/// Whether one of `cwds` is `folder` or below it; a folder that does not exist holds none.
+fn runs_in(cwds: &[PathBuf], folder: &Path) -> bool {
+    std::fs::canonicalize(folder).is_ok_and(|f| cwds.iter().any(|c| c.starts_with(&f)))
+}
+
+/// The working folders of the processes of `SUITE_PROGRAMS`, read from `/proc` once. An entry
+/// that cannot be read is skipped; no `/proc` gives none.
+fn suite_cwds() -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
-        return false;
+        return Vec::new();
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if !name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let dir = entry.path();
-        let Ok(comm) = std::fs::read_to_string(dir.join("comm")) else {
-            continue;
-        };
-        if !SUITE_PROGRAMS.contains(&comm.trim()) {
-            continue;
-        }
-        if std::fs::read_link(dir.join("cwd")).is_ok_and(|cwd| cwd.starts_with(&folder)) {
-            return true;
-        }
-    }
-    false
+    entries
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+        })
+        .filter_map(|e| {
+            let dir = e.path();
+            let comm = std::fs::read_to_string(dir.join("comm")).ok()?;
+            SUITE_PROGRAMS
+                .contains(&comm.trim())
+                .then(|| std::fs::read_link(dir.join("cwd")).ok())?
+        })
+        .collect()
 }
 
 /// The answer to a worker's ask.
