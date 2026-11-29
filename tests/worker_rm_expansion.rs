@@ -1,7 +1,8 @@
 //! Issue 750: the worker's settings, as makibad writes them at dispatch, hold a `PreToolUse` hook
 //! on Bash that refuses at once, with no permission prompt, a recursive `rm` whose path holds a
-//! variable, a command substitution or a glob, and says what to do instead. A recursive `rm` of
-//! literal paths passes. With the refusing entry taken out of the settings, the same commands
+//! variable, a command substitution, a glob, a brace expansion or a `~` (Issue 788), and says
+//! what to do instead. A recursive `rm` of literal paths passes, and so do the forms whose paths
+//! come from outside the command (`xargs rm -rf` with no path, `find -delete`). With the refusing entry taken out of the settings, the same commands
 //! pass every hook left: the refusal is held by the settings.
 //!
 //! A hook that exits 2 refuses the call before Claude Code's permission step, so no prompt is
@@ -33,6 +34,10 @@ const REFUSED: &[&str] = &[
     "rm -rf \"\n$X\"",
     "echo \"$(rm -rf \"$X\")\"",
     "rm -rf>/dev/null \"$X\"",
+    "rm -rf /tmp/{a,b}",
+    "rm -rf /tmp/a{1..3}",
+    "rm -rf ~/x",
+    "rm -rf ~",
     // Issue 792: a find clause's shell body, a wrapper's valued long option, and an outer
     // expansion that the body reads inside single quotes.
     "find . -exec sh -c 'rm -rf \"$X\"' sh {} \\;",
@@ -40,11 +45,17 @@ const REFUSED: &[&str] = &[
     "bash -c \"rm -rf '$TMPDIR/build'\"",
 ];
 
-/// Recursive rm forms of literal paths, and commands that only name rm.
+/// Recursive rm forms of literal paths, commands that only name rm, and the deletes whose paths
+/// come from outside the command, which the hook cannot see (Issue 788).
 const PASSED: &[&str] = &[
     "rm -rf /tmp/a/build target/debug",
     "rm -rf /tmp/\\$X",
     "echo rm -rf \"$X\"",
+    "rm -rf '/tmp/{a,b}' \\~/x",
+    "rm -rf /tmp/a~ /tmp/{} /tmp/{foo..bar} ~\"root\"/x",
+    "find . -name x -exec rm -rf {} +",
+    "xargs rm -rf",
+    "find . -delete",
 ];
 
 /// The worker's settings file as the Claude Code module writes it for a launch.
