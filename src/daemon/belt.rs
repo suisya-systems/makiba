@@ -806,9 +806,9 @@ fn still_running(w: &StateWriter, id: i64) -> Result<String> {
 }
 
 /// What is left inside range `id` that its end leaves out, as a sentence, or `None`: candidates
-/// neither dispatched nor skipped in its chain and without a run, admitted or left out only for a
-/// dependency or an unreadable Issue (those `fill` keeps a range open for before `used_up`), or a
-/// newest read that is not complete.
+/// neither dispatched nor skipped in its chain, without a run and held by no open run (as `pick`),
+/// admitted or left out only for a dependency or an unreadable Issue (those `fill` keeps a range
+/// open for before `used_up`), or a newest read that is not complete.
 fn left_inside(w: &StateWriter, id: i64) -> Result<Option<String>> {
     let mut q = w.conn().prepare(&format!(
         "{CHAIN} SELECT c.issue FROM range_candidates c
@@ -819,10 +819,16 @@ fn left_inside(w: &StateWriter, id: i64) -> Result<Option<String>> {
                  AND json_extract(e.payload_json, '$.range_id') IN (SELECT id FROM chain)
                  AND json_extract(e.payload_json, '$.issue') = c.issue)
            AND NOT EXISTS (SELECT 1 FROM runs t WHERE t.task_id = 'r' || ?1 || '-' || c.issue)
+           AND NOT EXISTS (SELECT 1 FROM runs o
+                 JOIN json_each(CASE WHEN json_valid(o.issue_refs) THEN o.issue_refs ELSE '[]' END) j
+                 WHERE o.status NOT IN ('completed', 'abandoned') AND j.value = ?2 || '#' || c.issue)
          ORDER BY c.position"
     ))?;
+    let slug = slug_of(w, id)?;
     let issues: Vec<String> = q
-        .query_map([id], |r| Ok(format!("#{}", r.get::<_, i64>(0)?)))?
+        .query_map(params![id, slug], |r| {
+            Ok(format!("#{}", r.get::<_, i64>(0)?))
+        })?
         .collect::<std::result::Result<_, _>>()?;
     let incomplete: bool = w
         .conn()
@@ -2218,7 +2224,10 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
             } else {
                 None
             };
+            // A range with no open run ends below in this fill: its end writes the stop, so that
+            // the end is one notice (Issue 665).
             if let Some(which) = spent
+                && open_runs(w, id)? > 0
                 && let Some(next) = next_candidate(w, id, &slug)?
             {
                 stop(
@@ -4607,6 +4616,108 @@ pub(in crate::daemon) mod tests {
             json!({"spawn_id": task, "event_id": turn}),
         )
         .unwrap();
+    }
+
+    /// A range of `budget_tasks` 1 whose one task is closed, approved and read with candidate
+    /// `issue` admitted (Issue 665).
+    fn spent_with(w: &StateWriter, issue: i64) -> i64 {
+        let id = active_range(w, None);
+        w.conn()
+            .execute("UPDATE ranges SET budget_tasks = 1 WHERE id = ?1", [id])
+            .unwrap();
+        run_of(w, id, &format!("r{id}-1"));
+        w.conn()
+            .execute(
+                "UPDATE runs SET status = 'completed' WHERE task_id = ?1",
+                [format!("r{id}-1")],
+            )
+            .unwrap();
+        let approved = event(w, "range_approved", "person", None, json!({"range_id": id})).unwrap();
+        let read = event(
+            w,
+            "range_read",
+            "makibad",
+            None,
+            json!({"range_id": id, "complete": true, "through": approved,
+                   "activation": approved, "candidate_refs": ""}),
+        )
+        .unwrap();
+        w.conn()
+            .execute(
+                "INSERT INTO range_candidates (range_id, read_id, position, issue, title, body,
+                                               admitted)
+                 VALUES (?1, ?2, 1, ?3, 'T', 'b', 1)",
+                params![id, read, issue],
+            )
+            .unwrap();
+        id
+    }
+
+    fn secretary_notices(w: &StateWriter) -> Vec<String> {
+        let mut q = w
+            .conn()
+            .prepare(
+                "SELECT body FROM messages WHERE sender = 'makibad' AND recipient = 'secretary'
+                 ORDER BY id",
+            )
+            .unwrap();
+        q.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Issue 665 (diff review): a budget spent with a candidate left, in the same fill that ends
+    /// the range, is one notice: the end's stop of line `budget`.
+    #[test]
+    fn a_budget_spent_and_ended_in_one_fill_is_one_notice() {
+        let (_dir, w) = org();
+        let id = spent_with(&w, 6);
+        fill(&w, "fake").unwrap();
+        assert_eq!(status_of(&w, id), "ended");
+        let told = secretary_notices(&w);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains(&format!("Range {id} of project p ended (budget_tasks)")));
+        assert!(told[0].contains("#6"), "{told:?}");
+        let stops = count(
+            &w,
+            "SELECT count(*) FROM pending WHERE status = 'escalated'
+               AND json_extract(context_json, '$.stop_line') = 'budget'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(stops, 1);
+    }
+
+    /// Issue 665 (diff review): an Issue an open run of another task holds is not left inside the
+    /// range: its budget end asks nothing.
+    #[test]
+    fn an_issue_held_by_another_open_run_is_not_left_inside() {
+        let (_dir, w) = org();
+        let id = spent_with(&w, 7);
+        w.upsert_run(&RunUpsert {
+            task_id: "one-off",
+            project_slug: "p",
+            title: Some("T"),
+            status: Some("in_use"),
+            issue_refs: Some(&["p#7"]),
+            ..Default::default()
+        })
+        .unwrap();
+        fill(&w, "fake").unwrap();
+        assert_eq!(status_of(&w, id), "ended");
+        let told = secretary_notices(&w);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(
+            told[0].contains("Nothing of it is still running."),
+            "{told:?}"
+        );
+        assert!(!told[0].contains("#7"), "{told:?}");
+        assert_eq!(
+            count(&w, "SELECT count(*) FROM pending", []).unwrap(),
+            0,
+            "no entry"
+        );
     }
 
     /// Two failed launches in a row pause the range; a verified one between them resets the count.
