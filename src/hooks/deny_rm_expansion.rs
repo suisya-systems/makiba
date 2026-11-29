@@ -66,11 +66,11 @@ impl Word {
         self.text.push(c);
     }
 
-    /// Whether the word holds a brace expansion, found as bash finds one: from each unquoted
-    /// `{`, the first unquoted `}` at its own level that closes a body with an unquoted `,` at
-    /// that level, or a body that is a sequence with no quoted character. A `}` that closes
-    /// neither is passed over, and the `{` stays open.
-    fn braces(&self) -> bool {
+    /// Where in `text` the word's first brace expansion opens, found as bash finds one: from
+    /// each unquoted `{`, the first unquoted `}` at its own level that closes a body with an
+    /// unquoted `,` at that level, or a body that is a sequence with no quoted character. A `}`
+    /// that closes neither is passed over, and the `{` stays open.
+    fn braces(&self) -> Option<usize> {
         let at = |k: usize| self.text[self.plain[k]..].chars().next().unwrap_or(' ');
         for open in 0..self.plain.len() {
             if at(open) != '{' {
@@ -86,7 +86,7 @@ impl Word {
                         let body = &self.text[self.plain[open] + 1..self.plain[close]];
                         let unquoted = body.chars().count() == close - open - 1;
                         if comma || (unquoted && sequence(body)) {
-                            return true;
+                            return Some(self.plain[open]);
                         }
                     }
                     ',' if level == 0 => comma = true,
@@ -94,7 +94,7 @@ impl Word {
                 }
             }
         }
-        false
+        None
     }
 }
 
@@ -233,9 +233,10 @@ fn scan(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
             w.expands |= w.text.contains(MARK);
             // A tilde prefix that runs to the word's end (`~`, `~user`), or a brace expansion;
             // marked too, as the outer shell makes them before a body reads the word.
-            if w.tilde || w.braces() {
+            // The mark goes where the expansion stands, so the body word holding it expands.
+            if let Some(at) = w.tilde.then_some(0).or_else(|| w.braces()) {
                 w.expands = true;
-                w.text.push(MARK);
+                w.text.insert(at, MARK);
             }
             match operand.take() {
                 None => cmd.push(w),
@@ -862,6 +863,8 @@ mod tests {
             ("bash -c \"rm -rf '/tmp/p/'\"{a,b}", true),
             ("eval rm -rf \\'\\{a,b}\\'", false),
             ("eval rm -rf ~\\'/x\\'", false),
+            ("eval \"rm -rf '\"{a,b}\"'; true\"", true),
+            ("eval \"rm -rf '/tmp/a'; echo \"{a,b}", false),
         ]
         .into_iter()
         .filter(|(c, want)| refused(c) != *want)
