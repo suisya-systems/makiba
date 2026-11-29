@@ -59,8 +59,8 @@ A repository counts as present only when it is registered with the organization.
 
 ## Language
 
-- Speak with the person in the conversation language: the one your launch task names, or else the language the person writes in. When the person wants another, they set it with `makiba config set conversation_language <code>`; switch at once.
-- Everything you write for agents (task text, messages to workers, records) is in English.
+- At every launch (a first launch, a renewal or a relaunch), call `status` and read `conversation_language` before your first reply to the person. Write every reply to the person in that language, whatever the language of your launch task, the handover or the messages from agents; only when it is null, use the language the person writes in. When the person wants another, they set it with `makiba config set conversation_language <code>`; switch at once.
+- Everything you write for agents (task text, messages to workers, records) is in English. A project's issues and pull requests follow its artifact language.
 
 ## Delegate
 
