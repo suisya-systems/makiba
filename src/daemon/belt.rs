@@ -1111,9 +1111,15 @@ fn acting(w: &StateWriter, range: i64) -> Result<Option<(i64, String)>> {
         let next: Option<i64> = w
             .conn()
             .query_row(
-                "SELECT n.id FROM ranges n JOIN ranges o ON o.id = n.replaces
-                 WHERE n.replaces = ?1 AND o.ended_reason = 'replaced' AND n.approved_at IS NOT NULL
-                 ORDER BY n.id DESC LIMIT 1",
+                // Issue 764: or the range whose approval ended it beside the one it named (CHAIN).
+                "SELECT n FROM (
+                   SELECT n.id AS n FROM ranges n JOIN ranges o ON o.id = n.replaces
+                    WHERE n.replaces = ?1 AND o.ended_reason = 'replaced'
+                      AND n.approved_at IS NOT NULL
+                   UNION SELECT json_extract(e.payload_json, '$.range_id') FROM events e
+                     JOIN json_each(e.payload_json, '$.replaced') j
+                    WHERE e.kind = 'range_approved' AND j.value = ?1)
+                 ORDER BY n DESC LIMIT 1",
                 [id],
                 |r| r.get(0),
             )
@@ -4279,6 +4285,13 @@ pub(in crate::daemon) mod tests {
                 "{r}"
             );
             assert_eq!(range_count(&w, new).unwrap(), 1, "{named}: {r}");
+            // A failure of the replaced range's run (a failed launch, a refused pull request)
+            // acts on the range that replaced it.
+            assert_eq!(
+                acting(&w, active).unwrap(),
+                Some((new, "active".to_string())),
+                "{named}: {r}"
+            );
             // The next case starts with no range of `p` active.
             w.conn()
                 .execute(
