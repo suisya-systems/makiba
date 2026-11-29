@@ -24,8 +24,11 @@ const AGENT: &str = env!("CARGO_BIN_EXE_makiba-fake-agent");
 const WAIT: Duration = Duration::from_secs(40);
 /// A limit no test reaches: a curator ended before it was ended for its report.
 const LONG_MS: u64 = 120_000;
-/// How long a reported curator may take to be ended (the pass runs once a second).
-const PROMPT: Duration = Duration::from_secs(15);
+/// A hang watchdog, not a deadline (decision B2): every wait is for a recorded state or event, and
+/// makibad's tick may take as long as the load makes it. Past `LONG_MS`, so a report that does not
+/// end its curator shows as the time limit's end and its notice; within the runner's 300 s cap
+/// (.config/nextest.toml).
+const WATCHDOG: Duration = Duration::from_secs(240);
 
 /// The environment is the process's: one test at a time holds it.
 static ENV: Mutex<()> = Mutex::new(());
@@ -180,8 +183,8 @@ impl Org {
             .count()
     }
 
-    fn until(&self, what: &str, within: Duration, f: impl Fn(&Org) -> bool) {
-        let until = Instant::now() + within;
+    fn until(&self, what: &str, f: impl Fn(&Org) -> bool) {
+        let until = Instant::now() + WATCHDOG;
         while Instant::now() < until {
             if f(self) {
                 return;
@@ -200,6 +203,10 @@ const TIME_LIMIT_NOTICES: &str = "SELECT count(*) FROM messages
      WHERE sender = 'makibad' AND recipient = 'secretary' AND kind = 'notice'
        AND body LIKE 'The curator was ended after its time limit%'";
 const LIVE_KEYS: &str = "SELECT count(*) FROM agents WHERE role = 'curator' AND revoked_at IS NULL";
+/// The curator terminals the monitor recorded as gone (Issue 801: the end is waited for on this
+/// record, not on a deadline).
+const GONE: &str = "SELECT count(*) FROM events
+     WHERE kind = 'terminal_gone' AND json_extract(payload_json, '$.role') = 'curator'";
 const REPORTS: &str = "SELECT count(*) FROM messages m
      JOIN event_deliveries d ON d.source_event_id = m.event_id
      WHERE m.sender = 'curator' AND m.recipient = 'secretary' AND m.kind = 'message'
@@ -210,15 +217,17 @@ fn a_curator_that_reported_is_ended_and_another_launches_at_the_next_close() {
     let mut org = org(LONG_MS);
     org.start();
     org.close();
-    org.until("the first curator verified", WAIT, |o| {
+    org.until("the first curator verified", |o| {
         o.count(VERIFIED) == 1 && o.curators() == 1
     });
-    let first_verified = Instant::now();
 
-    // Reported: ended long before its limit, its key revoked, no notice of the time limit.
+    // Reported: ended before its limit, its key revoked, no notice of the time limit. A report
+    // that did not end it would leave it to the limit, whose notice fails the test.
     org.report();
-    org.until("the reported curator ended", PROMPT, |o| o.curators() == 0);
-    org.until("its key revoked", PROMPT, |o| o.count(LIVE_KEYS) == 0);
+    org.until("the reported curator ended", |o| o.count(GONE) == 1);
+    assert_eq!(org.curators(), 0);
+    assert_eq!(org.count(LIVE_KEYS), 0);
+    assert_eq!(org.count(TIME_LIMIT_NOTICES), 0);
     std::thread::sleep(Duration::from_millis(2500));
     assert_eq!(org.curators(), 0);
     assert_eq!(org.count(TIME_LIMIT_NOTICES), 0);
@@ -237,10 +246,9 @@ fn a_curator_that_reported_is_ended_and_another_launches_at_the_next_close() {
         .unwrap();
     }
     org.close();
-    org.until("a second curator launched", WAIT, |o| {
+    org.until("a second curator launched", |o| {
         o.count(LAUNCHES) == 2 && o.count(STARTED) == 2 && o.curators() == 1
     });
-    assert!(first_verified.elapsed() < Duration::from_millis(LONG_MS));
     assert_eq!(org.count(TIME_LIMIT_NOTICES), 0);
 }
 
@@ -249,11 +257,11 @@ fn a_curator_that_never_reports_is_ended_at_its_time_limit_with_the_notice() {
     let mut org = org(5000);
     org.start();
     org.close();
-    org.until("the curator verified", WAIT, |o| o.count(VERIFIED) == 1);
+    org.until("the curator verified", |o| o.count(VERIFIED) == 1);
     assert_eq!(org.count(TIME_LIMIT_NOTICES), 0);
 
-    org.until("the curator ended", WAIT, |o| o.curators() == 0);
-    org.until("the notice", WAIT, |o| o.count(TIME_LIMIT_NOTICES) >= 1);
+    org.until("the curator ended", |o| o.curators() == 0);
+    org.until("the notice", |o| o.count(TIME_LIMIT_NOTICES) >= 1);
     std::thread::sleep(Duration::from_millis(2500));
     assert_eq!(org.count(TIME_LIMIT_NOTICES), 1);
     assert_eq!(org.count(LIVE_KEYS), 0);

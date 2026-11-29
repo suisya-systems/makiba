@@ -25,6 +25,11 @@ const AGENT: &str = env!("CARGO_BIN_EXE_makiba-fake-agent");
 const WAIT: Duration = Duration::from_secs(40);
 /// A limit no test reaches.
 const LONG_MS: u64 = 120_000;
+/// A hang watchdog, not a deadline (decision B2): every wait is for a recorded state or event, and
+/// makibad's tick may take as long as the load makes it. Past `LONG_MS`, so a report that does not
+/// end its curator shows as the time limit's end and its notice; within the runner's 300 s cap
+/// (.config/nextest.toml).
+const WATCHDOG: Duration = Duration::from_secs(240);
 /// Past the pass that answers a close (one a second) and the first one after a start.
 const SETTLE: Duration = Duration::from_millis(2500);
 
@@ -195,7 +200,7 @@ impl Org {
     }
 
     fn until(&self, what: &str, f: impl Fn(&Org) -> bool) {
-        let until = Instant::now() + WAIT;
+        let until = Instant::now() + WATCHDOG;
         while Instant::now() < until {
             if f(self) {
                 return;
@@ -213,6 +218,10 @@ const FAILED: &str = "SELECT count(*) FROM run_launch WHERE role = 'curator' AND
 const TIME_LIMIT_NOTICES: &str = "SELECT count(*) FROM messages
      WHERE sender = 'makibad' AND recipient = 'secretary' AND kind = 'notice'
        AND body LIKE 'The curator was ended after its time limit%'";
+/// The curator terminals the monitor recorded as gone (Issue 801: the end is waited for on this
+/// record, not on a deadline).
+const GONE: &str = "SELECT count(*) FROM events
+     WHERE kind = 'terminal_gone' AND json_extract(payload_json, '$.role') = 'curator'";
 
 #[test]
 fn a_close_with_no_note_new_since_the_reported_cycle_launches_no_curator_and_five_new_ones_do() {
@@ -226,7 +235,9 @@ fn a_close_with_no_note_new_since_the_reported_cycle_launches_no_curator_and_fiv
     org.note("new-0");
     org.note("new-1");
     org.report();
-    org.until("the reported curator ended", |o| o.curators() == 0);
+    org.until("the reported curator ended", |o| o.count(GONE) == 1);
+    assert_eq!(org.curators(), 0);
+    assert_eq!(org.count(TIME_LIMIT_NOTICES), 0);
 
     // Nine notes in raw/, two of them new since the reported cycle: no curator.
     org.close();
@@ -258,20 +269,33 @@ fn a_close_with_no_note_new_since_the_reported_cycle_launches_no_curator_and_fiv
 
 #[test]
 fn a_cycle_ended_at_its_time_limit_does_not_reset_the_count() {
-    let mut org = org(5, 5000, "steps:steps.json", 20_000);
+    // A limit no cycle reaches by itself: the reporting cycle is never ended at it, however late
+    // its report is written.
+    let mut org = org(5, LONG_MS, "steps:steps.json", 20_000);
     org.start();
     org.close();
     org.until("the first curator verified", |o| o.count(VERIFIED) == 1);
     org.report();
-    org.until("the reported curator ended", |o| o.curators() == 0);
+    org.until("the reported curator ended", |o| o.count(GONE) == 1);
+    assert_eq!(org.curators(), 0);
+    assert_eq!(org.count(TIME_LIMIT_NOTICES), 0);
 
-    // Five notes new since the reported cycle: a curator, which never reports.
+    // Five notes new since the reported cycle: a curator, which never reports. Its verification
+    // is recorded as older than the limit, so a later pass ends it at its time limit.
     for n in 0..5 {
         org.note(&format!("new-{n}"));
     }
     org.close();
     org.until("the second curator verified", |o| {
         o.count(LAUNCHES) == 2 && o.count(VERIFIED) == 2
+    });
+    org.write("the aged verification", |w| {
+        w.conn().execute(
+            "UPDATE run_launch SET verified_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 hour')
+             WHERE id = (SELECT max(id) FROM run_launch WHERE role = 'curator')",
+            [],
+        )?;
+        Ok(())
     });
     org.until("the second curator ended at its time limit", |o| {
         o.curators() == 0 && o.count(TIME_LIMIT_NOTICES) == 1
