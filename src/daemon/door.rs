@@ -3337,6 +3337,41 @@ struct GateRows {
     /// is "ask again".
     approvals: Vec<(i64, Value)>,
     attempts: Vec<(i64, String)>,
+    /// Issue 663: the newest answered `tests` stop makibad wrote for the PR on its task's run (id,
+    /// answer, who answered, context); read again when the verdict is recorded, a difference
+    /// there is "ask again".
+    tests_answer: Option<(i64, String, String, Value)>,
+}
+
+/// Issue 663: the person's own yes to a `tests` stop that recorded what it asked (the edited
+/// tests, `tests`, and the Issue 513 lines, `helpers`); a stop written before Issue 663 has
+/// neither and approves nothing that carries.
+struct TestsApproval {
+    id: i64,
+    head: String,
+    tests: Vec<String>,
+    helpers: Vec<String>,
+}
+
+impl GateRows {
+    fn tests_approval(&self) -> Option<TestsApproval> {
+        let (id, answer, by, c) = self.tests_answer.as_ref()?;
+        if answer != "yes" || by != crate::spec::AGENT_PERSON {
+            return None;
+        }
+        let list = |k: &str| -> Option<Vec<String>> {
+            c[k].as_array()?
+                .iter()
+                .map(|v| v.as_str().map(String::from))
+                .collect()
+        };
+        Some(TestsApproval {
+            id: *id,
+            head: c["head"].as_str()?.to_string(),
+            tests: list("tests")?,
+            helpers: list("helpers")?,
+        })
+    }
 }
 
 /// One other open pull request of the repository (Issue 331, merge-order.md 3.3): its task,
@@ -3464,6 +3499,31 @@ fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<GateRows>
         .into_iter()
         .map(|(id, v)| (id, text(&v, "head")))
         .collect();
+    // Issue 663: the newest answer decides, whatever it was.
+    let tests_answer = match &task {
+        None => None,
+        Some(t) => c
+            .query_row(
+                "SELECT p.id, p.answer, p.answered_by, p.context_json FROM pending p
+                   JOIN runs r ON r.id = p.run_id
+                 WHERE r.task_id = ?1 AND p.kind = 'question' AND p.status = 'answered'
+                   AND json_extract(p.context_json, '$.by') = 'makibad'
+                   AND json_extract(p.context_json, '$.stop_line') = 'tests'
+                   AND json_extract(p.context_json, '$.pr') = ?2
+                 ORDER BY p.id DESC LIMIT 1",
+                params![t, format!("{}#{pr}", repo.to_lowercase())],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                        r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+            .map(|(id, a, by, ctx)| (id, a, by, serde_json::from_str(&ctx).unwrap_or_default())),
+    };
     Ok(GateRows {
         latest_ci: ci
             .last()
@@ -3477,6 +3537,7 @@ fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<GateRows>
         orders,
         approvals,
         attempts,
+        tests_answer,
     })
 }
 
@@ -3995,6 +4056,17 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
             Err(_) => {}
         }
     }
+    // Issue 663: the person's yes to a `tests` stop of an earlier head holds for this one when the
+    // head would be asked the same thing again over clean merges of the base: the same Issue 513
+    // lines (their object ids bind the contents), the edited tests among those approved with the
+    // same own change. A git that fails is "does not hold": the stop is asked as before.
+    if let Some(a) = rows.tests_approval()
+        && (!v.edited_tests.is_empty() || !helper_lines(&v).is_empty())
+        && helper_lines(&v) == a.helpers
+        && gate::tests_carry(&clone, &base, &a.head, head, &a.tests, &v.edited_tests)
+    {
+        v.tests_carried = Some((a.id, a.head));
+    }
     // The merge order (Issue 331): read here, with no lock held, as every fetch of the gate. A
     // read that fails is never read as "not check-adding".
     let others: Vec<(String, i64)> = rows.others.iter().map(|o| (o.task.clone(), o.pr)).collect();
@@ -4136,6 +4208,11 @@ impl Door {
                 } else if now.others != rows.others {
                     v.result = "rejected".into();
                     v.reason = "the open pull requests of the repository changed while the gate ran; ask again".into();
+                } else if now.tests_answer != rows.tests_answer {
+                    v.result = "rejected".into();
+                    v.reason =
+                        "the answers to the PR's tests stops changed while the gate ran; ask again"
+                            .into();
                 } else if now.approvals != rows.approvals || now.attempts != rows.attempts {
                     v.result = "rejected".into();
                     v.reason = "the PR's acceptance approvals or merge attempts changed while the gate ran; ask again".into();
@@ -4225,6 +4302,19 @@ impl Door {
             } else {
                 reason = format!("{reason}; {line}");
             }
+        }
+        // Issue 663: the person's yes to these test edits at an earlier head holds for this one
+        // (`gate::tests_carry`); what it decides is unchanged (the verdict stays; Issue 686 is the
+        // landing), only no new stop asks it again.
+        let carried: Option<(i64, String)> = event
+            .as_ref()
+            .and_then(|v| v.tests_carried.clone())
+            .filter(|_| !edited.is_empty() || !lists.is_empty());
+        if let Some((id, at)) = &carried {
+            reason = format!(
+                "{reason}; the person approved these test edits in pending entry {id} at {}; every commit since is a clean merge of the base and the branch's own change to them is the same",
+                &at[..at.len().min(12)]
+            );
         }
         // Issue 592: a head whose acceptance failed by construction needs the person's signed
         // approval of its failure set (the ask), and a head landing on one names it; either is a
@@ -4432,6 +4522,9 @@ impl Door {
         if !failures.is_empty() {
             payload["acceptance_failures"] = json!(failures);
         }
+        if let Some((id, at)) = &carried {
+            payload["tests_approved"] = json!({"pending_id": id, "head": at});
+        }
         if let Some((event, pending)) = approved_in {
             payload["approved_in"] = json!({"event": event, "pending_id": pending});
         }
@@ -4528,7 +4621,13 @@ impl Door {
                 .filter(|_| verdict == "language_check")
             {
                 Some(q) => super::belt::language_stop(w, &stop, q),
-                None => super::belt::gate_stop(w, &stop),
+                // Issue 663: a `tests` stop the person already answered yes at an earlier head.
+                None => match &carried {
+                    Some((id, _)) if !stop.refused && !stop.unavailable => {
+                        super::belt::tests_carried(w, &stop, *id)
+                    }
+                    _ => super::belt::gate_stop(w, &stop),
+                },
             };
             let stopped = asked.and_then(|id| super::belt::fill(w, &self.agent).map(|_| id));
             match stopped {

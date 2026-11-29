@@ -729,24 +729,68 @@ pub fn docs_only(repo: &Path, base: &str, head: &str) -> bool {
 /// hidden submodule change. A join commit of the base into `a`, or a rebase, keeps them; a failed
 /// git (an id the clone does not hold) is not equal.
 pub fn same_changes(repo: &Path, base: &str, a: &str, b: &str) -> bool {
+    same_changes_in(repo, base, a, b, &[])
+}
+
+/// `same_changes` restricted to `paths` (each taken literally); no path is the whole tree. Issue
+/// 663: the branch's own change to each test a `tests` stop named, against each head's merge base
+/// with the base, so a change the base brought is not read as the branch's.
+pub fn same_changes_in(repo: &Path, base: &str, a: &str, b: &str, paths: &[String]) -> bool {
+    let specs: Vec<String> = paths.iter().map(|p| format!(":(literal){p}")).collect();
     let own = |x: &str| -> Option<String> {
         let mb = git(repo, &["merge-base", base, x]).ok()?;
-        git(
-            repo,
-            &[
-                "diff",
-                "--binary",
-                "--no-textconv",
-                "--no-ext-diff",
-                "--no-renames",
-                "--ignore-submodules=none",
-                mb.trim(),
-                x,
-            ],
-        )
-        .ok()
+        let mut args = vec![
+            "diff",
+            "--binary",
+            "--no-textconv",
+            "--no-ext-diff",
+            "--no-renames",
+            "--ignore-submodules=none",
+            mb.trim(),
+            x,
+        ];
+        if !specs.is_empty() {
+            args.push("--");
+            args.extend(specs.iter().map(String::as_str));
+        }
+        git(repo, &args).ok()
     };
     matches!((own(a), own(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// Issue 663: the person's yes to a `tests` stop given at `approved` holds for `head` when
+/// `approved` is an ancestor of `head` (checked here: `after_review` falls back to `base..head`
+/// when it is not), every commit after it that the base does not hold is a clean merge of the
+/// base, every test `edited` at `head` is among the approved `tests`, and the branch's own change
+/// to each approved test is byte-equal at both heads. The Issue 513 lines are the caller's to
+/// compare. A git that fails is "does not hold".
+pub fn tests_carry(
+    repo: &Path,
+    base: &str,
+    approved: &str,
+    head: &str,
+    tests: &[String],
+    edited: &[String],
+) -> bool {
+    if approved == head
+        || !git_ok(
+            repo,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                &format!("{approved}^{{commit}}"),
+                head,
+            ],
+        )
+    {
+        return false;
+    }
+    if !matches!(after_review(repo, base, approved, head), Ok((_, not_merges)) if not_merges.is_empty())
+    {
+        return false;
+    }
+    edited.iter().all(|p| tests.contains(p))
+        && (tests.is_empty() || same_changes_in(repo, base, approved, head, tests))
 }
 
 /// `head`'s only new commit over `prev` is a clean merge of the base (Issue 358, the fix budget):
@@ -1119,6 +1163,9 @@ pub struct Verdict {
     /// `owner/name` as GitHub spells it in the pull request's url (`github_repo_of`), which the
     /// approval text names; `None` when the url does not name the pull request.
     pub github_repo: Option<String>,
+    /// Issue 663: the person's yes to a `tests` stop of an earlier head that holds for this one
+    /// (`tests_carry`): the pending entry's id and the head it was given at; `None` otherwise.
+    pub tests_carried: Option<(i64, String)>,
 }
 
 /// A path the gate names for the person's key, with the object ids it was judged from, in the
