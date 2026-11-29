@@ -235,6 +235,9 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
     v["ranges"] = Value::Array(ranges);
     v["belt"] = Value::Array(crate::daemon::belt::read_belt(&conn).map_err(sql)?);
     v["next_work"] = next_work(&conn).map_err(sql)?;
+    let (build, behind) = build_behind(&conn);
+    v["makibad"]["build_commit"] = json!(build);
+    v["makibad"]["behind"] = behind.unwrap_or(Value::Null);
     Mask::new(&conn).value(&mut v);
     Ok(v)
 }
@@ -286,6 +289,71 @@ fn recorded_session(conn: &Connection) -> Option<String> {
     )
     .ok()
     .flatten()
+}
+
+/// The commit the `makibad` of the dispatcher row was built from, as its newest
+/// `dispatcher_started` at or after that row's start recorded it, and its newest `build_behind`
+/// of that start (Issue 735): `{project, branch, tip, landings, src_changes}`, `None` when it has
+/// read none, or no single project holds the build.
+fn build_behind(conn: &Connection) -> (Option<String>, Option<Value>) {
+    let build: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(e.payload_json, '$.build_commit')
+             FROM events e JOIN dispatcher d ON d.id = 1
+             WHERE e.kind = 'dispatcher_started'
+               AND json_extract(e.payload_json, '$.pid') = d.pid
+               AND e.occurred_at >= d.started_at
+             ORDER BY e.id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+    let behind: Option<String> = conn
+        .query_row(
+            "SELECT e.payload_json
+             FROM events e JOIN dispatcher d ON d.id = 1
+             WHERE e.kind = 'build_behind'
+               AND json_extract(e.payload_json, '$.pid') = d.pid
+               AND e.occurred_at >= d.started_at
+             ORDER BY e.id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    let behind = behind
+        .and_then(|p| serde_json::from_str::<Value>(&p).ok())
+        .filter(|p| p["project"].is_string() && build.is_some() && p["build"] == json!(build))
+        .map(|p| {
+            json!({"project": p["project"], "branch": p["branch"], "tip": p["tip"],
+                   "landings": p["landings"], "src_changes": p["src_changes"]})
+        });
+    (build, behind)
+}
+
+/// The text's lines of the build (Issue 735): its commit and the landings after it, and the
+/// line that asks for a rebuild when one of them changed `src/`.
+fn build_lines(conn: &Connection) -> String {
+    let (build, behind) = build_behind(conn);
+    let Some(build) = build else {
+        return "build: unknown (makibad has not recorded its commit)\n".to_string();
+    };
+    let short = crate::build::short(&build);
+    let Some(b) = behind else {
+        return format!("build: {short}\n");
+    };
+    let branch = b["branch"].as_str().unwrap_or("?");
+    let src = b["src_changes"].as_i64().unwrap_or(0);
+    let mut text = format!(
+        "build: {short}; {branch} of {} has {} later landings\n",
+        b["project"].as_str().unwrap_or("?"),
+        b["landings"].as_i64().unwrap_or(0)
+    );
+    if src > 0 {
+        text.push_str(&crate::daemon::behind::notice_line(&build, branch, src));
+        text.push('\n');
+    }
+    text
 }
 
 /// The text's line of the merge approval mode: `makibad`'s, and this shell's when it differs or
@@ -1191,6 +1259,7 @@ fn report(path: &std::path::Path) -> Result<(String, bool), String> {
         fresh,
         mode_here(),
     ));
+    text.push_str(&build_lines(&conn));
     // The secretary (Issue 43): its newest launch, and how the person attaches to it.
     let stage: Option<String> = conn
         .query_row(

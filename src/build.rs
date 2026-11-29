@@ -43,6 +43,30 @@ pub fn own_digest() -> Option<String> {
     digest_of(&running_file()?)
 }
 
+/// The test seam of the build commit (Issue 735), read in debug builds only.
+pub const COMMIT_ENV: &str = "MAKIBA_BUILD_COMMIT";
+
+/// Whether `s` is a full commit id: 40 lowercase hex digits.
+fn is_commit(s: &str) -> bool {
+    s.len() == 40
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The commit this `makiba` was built from (Issue 735): the checkout's HEAD when the build script
+/// ran (`build.rs`), `None` when it was not built from a git checkout. A debug build takes
+/// `MAKIBA_BUILD_COMMIT` from the environment first, so a test can start a `makibad` built at a
+/// commit of its own repository.
+pub fn commit() -> Option<String> {
+    if cfg!(debug_assertions)
+        && let Ok(c) = std::env::var(COMMIT_ENV)
+    {
+        return is_commit(&c).then_some(c);
+    }
+    let c = env!("MAKIBA_BUILD_COMMIT");
+    is_commit(c).then(|| c.to_string())
+}
+
 /// The first twelve hex digits: enough to tell two builds apart in a line.
 pub fn short(digest: &str) -> &str {
     digest.get(..12).unwrap_or(digest)
@@ -72,6 +96,14 @@ mod tests {
     fn the_short_form_is_twelve_digits() {
         assert_eq!(short("0123456789abcdef"), "0123456789ab");
         assert_eq!(short("abc"), "abc");
+    }
+
+    #[test]
+    fn a_commit_is_forty_hex_digits() {
+        assert!(is_commit(&"0a".repeat(20)));
+        assert!(!is_commit(&"0A".repeat(20)));
+        assert!(!is_commit("0a"));
+        assert!(!is_commit(""));
     }
 
     #[test]

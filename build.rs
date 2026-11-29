@@ -1,5 +1,6 @@
 //! Carries the files of `skills/` in the binary (Issue 182): writes `$OUT_DIR/skills.rs`, a list of
 //! (path under `skills/`, content) that `src/agents/mod.rs` includes.
+//! Also names the commit the package is built from (Issue 735): `MAKIBA_BUILD_COMMIT`.
 
 use std::path::{Path, PathBuf};
 
@@ -39,4 +40,49 @@ fn main() {
     code.push_str("];\n");
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join("skills.rs");
     std::fs::write(out, code).expect("write skills.rs");
+    build_commit(root.parent().expect("the manifest's folder"));
+}
+
+/// The output of `git -C <dir> <args>`, trimmed; `None` when git fails or is not there.
+fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The commit the checkout's HEAD names (Issue 735), as `MAKIBA_BUILD_COMMIT` for
+/// `crate::build::commit`; empty when the package is not built from a git checkout. The script runs
+/// again when HEAD, its reflog, the branch it names or the packed refs change (those that exist), so a new commit is
+/// a new value.
+fn build_commit(dir: &Path) {
+    let commit = git(dir, &["rev-parse", "--verify", "HEAD^{commit}"]).unwrap_or_default();
+    println!("cargo:rustc-env=MAKIBA_BUILD_COMMIT={commit}");
+    let abs = |p: String| {
+        let p = PathBuf::from(p);
+        if p.is_absolute() { p } else { dir.join(p) }
+    };
+    if let Some(git_dir) = git(dir, &["rev-parse", "--git-dir"]).map(abs) {
+        watch(&git_dir.join("HEAD"));
+        watch(&git_dir.join("logs/HEAD"));
+    }
+    if let Some(common) = git(dir, &["rev-parse", "--git-common-dir"]).map(abs) {
+        watch(&common.join("packed-refs"));
+        if let Some(r) = git(dir, &["symbolic-ref", "-q", "HEAD"]) {
+            watch(&common.join(r));
+        }
+    }
+}
+
+/// Run the script again when `f` changes; a file that is not there is not named, since Cargo
+/// would then run the script on every build.
+fn watch(f: &Path) {
+    if f.exists() {
+        println!("cargo:rerun-if-changed={}", f.display());
+    }
 }

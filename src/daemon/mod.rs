@@ -6,6 +6,7 @@
 
 pub mod ahead;
 pub mod anomalies;
+pub mod behind;
 pub mod belt;
 mod call;
 mod close;
@@ -196,6 +197,8 @@ fn event(w: &StateWriter, kind: &str, base: &str, version: &str) -> crate::db::R
     let payload = json!({"pid": std::process::id(), "base": base, "base_version": version,
                          "merge_approval_mode": gate::merge_approval_mode(),
                          "base_session": base_session(),
+                         // The commit this build is of (Issue 735), which `status` reads.
+                         "build_commit": crate::build::commit(),
                          // The capacity the fill holds runs against, which the person's read of
                          // a range compares (Issue 613: `ranges[].slots`).
                          "max_concurrent_workers": dispatch::capacity_from_env()});
@@ -418,6 +421,7 @@ fn serve_until(
     let mut prwatch = prwatch::PrWatch::from_env();
     let mut belt = belt::Belt::from_env(Places::from_env(dir).repos);
     let mut landing = landing::Landing::from_env(Places::from_env(dir).repos);
+    let mut behind = behind::Behind::from_env(Places::from_env(dir).repos);
     let mut triage =
         triage::Triage::from_env(Places::from_env(dir).repos, dispatch::capacity_from_env());
     let mut projects = project::Projects::from_env(Places::from_env(dir).repos);
@@ -520,6 +524,12 @@ fn serve_until(
             clock.time("landing", || {
                 if let Err(e) = landing.pass(&w) {
                     eprintln!("makibad: landing: {e}");
+                }
+            });
+            // Issue 735: the running build against the default branch.
+            clock.time("behind", || {
+                if let Err(e) = behind.pass(&w) {
+                    eprintln!("makibad: build behind: {e}");
                 }
             });
             clock.time("dispatch", || {
