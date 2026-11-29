@@ -1,0 +1,309 @@
+//! makibad asks for the merge of a ready head itself (Issue 844, docs/design/auto-merge.md).
+//!
+//! A head the PR watch told ready for the queue (`queue_readiness` `ready`, the "can be queued"
+//! notice) that no merge request named for the set time is asked for once, by makibad, through
+//! the door's `merge` verb as the secretary's request would be (`Door::merge_by_makibad`): the
+//! gate judges it, and a stop of the gate stops it. The secretary is told afterwards, from the
+//! ledger (`merge_auto_requested` and one notice). A hold the secretary records (`merge` action
+//! `hold`) keeps a head from being asked while it stands.
+
+use super::door::{self, Door};
+use crate::db::Result;
+use crate::db::writer::{NewEvent, StateWriter};
+use crate::spec::AGENT_SECRETARY;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// How long a ready head waits for a merge request before makibad makes it (section 5).
+pub const AFTER_ENV: &str = "MAKIBA_AUTO_MERGE_AFTER_MS";
+
+/// The set time when `MAKIBA_AUTO_MERGE_AFTER_MS` is unset or unreadable: 15 minutes.
+pub const AFTER: Duration = Duration::from_secs(15 * 60);
+
+/// The idem of makibad's own request starts with this.
+pub const IDEM_PREFIX: &str = "auto-merge:";
+
+/// `MAKIBA_AUTO_MERGE_AFTER_MS`, read once at start.
+pub fn after_from_env() -> Duration {
+    std::env::var(AFTER_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(AFTER)
+}
+
+/// A head that waits for a merge request (section 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Waiting {
+    pub task: String,
+    /// The `queue_readiness` `ready` of the head.
+    pub readiness: i64,
+    /// When the wait began: the later of that record and the head's last hold lift.
+    pub since: String,
+}
+
+/// The hold that stands for `head` of `repo#pr`, if any (section 4): the pull request's newest
+/// `merge_held` names the head, and neither a lift of the pull request nor a head recorded, a
+/// close, a landing or the run's close on the task's run follows it.
+pub(super) fn standing_hold(
+    c: &Connection,
+    task: &str,
+    repo: &str,
+    pr: i64,
+    head: &str,
+) -> Result<Option<i64>> {
+    Ok(c.query_row(
+        "SELECT h.id FROM events h
+         WHERE h.id = (SELECT max(id) FROM events WHERE kind = 'merge_held'
+                         AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+                         AND json_extract(payload_json, '$.pr') = ?2)
+           AND lower(json_extract(h.payload_json, '$.head')) = lower(?3)
+           AND NOT EXISTS (SELECT 1 FROM events l WHERE l.kind = 'merge_hold_lifted' AND l.id > h.id
+                             AND lower(json_extract(l.payload_json, '$.repo')) = lower(?1)
+                             AND json_extract(l.payload_json, '$.pr') = ?2)
+           AND NOT EXISTS (SELECT 1 FROM events e JOIN runs r ON r.id = e.run_id
+                             WHERE r.task_id = ?4 AND e.id > h.id
+                               AND e.kind IN ('pr_opened', 'fix_pushed', 'pr_closed', 'pr_merged',
+                                              'run_closed'))",
+        params![repo, pr, head, task],
+        |q| q.get(0),
+    )
+    .optional()?)
+}
+
+/// Whether a merge request for `head` of `repo#pr` was made, by anyone (makibad included).
+fn requested(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM commands WHERE verb = 'merge'
+           AND coalesce(json_extract(args_json, '$.action'), 'request') = 'request'
+           AND lower(json_extract(args_json, '$.repo')) = lower(?1)
+           AND json_extract(args_json, '$.pr') = ?2
+           AND lower(json_extract(args_json, '$.head')) = lower(?3))",
+        params![repo, pr, head],
+        |q| q.get(0),
+    )?)
+}
+
+/// Section 2's rule for `head` of `repo#pr`, the set time aside: `Some` while it waits. Run by the
+/// pass, and again by the door's final transaction of makibad's request.
+pub(super) fn waiting(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<Option<Waiting>> {
+    let Some(f) = super::prwatch::followed(c, None)?
+        .into_iter()
+        .find(|f| !f.closed && f.pr == pr && f.repo.eq_ignore_ascii_case(repo))
+    else {
+        return Ok(None);
+    };
+    let newest = super::prwatch::newest_head(c, &f.task)?;
+    if !newest.is_some_and(|h| h.eq_ignore_ascii_case(head)) {
+        return Ok(None);
+    }
+    let Some(r) = super::prwatch::newest_readiness(c, &f.repo, pr, head)? else {
+        return Ok(None);
+    };
+    if r.verdict != "ready"
+        || f.act
+        || door::act_awaiting(c, &f.repo, pr)?.is_some()
+        || requested(c, &f.repo, pr, head)?
+        || standing_hold(c, &f.task, &f.repo, pr, head)?.is_some()
+    {
+        return Ok(None);
+    }
+    let since: String = c.query_row(
+        "SELECT max(occurred_at) FROM events
+         WHERE id = ?1
+            OR (kind = 'merge_hold_lifted'
+                AND lower(json_extract(payload_json, '$.repo')) = lower(?2)
+                AND json_extract(payload_json, '$.pr') = ?3
+                AND lower(json_extract(payload_json, '$.head')) = lower(?4))",
+        params![r.id, f.repo, pr, head],
+        |q| q.get(0),
+    )?;
+    Ok(Some(Waiting {
+        task: f.task,
+        readiness: r.id,
+        since,
+    }))
+}
+
+/// The pass of makibad's own merge requests (docs/design/auto-merge.md section 3).
+pub struct AutoMerge {
+    door: Arc<Door>,
+    after: Duration,
+    /// The requests in flight, by (repository, pull request, head).
+    running: HashMap<(String, i64, String), JoinHandle<()>>,
+}
+
+impl AutoMerge {
+    pub fn new(door: Arc<Door>, after: Duration) -> AutoMerge {
+        AutoMerge {
+            door,
+            after,
+            running: HashMap::new(),
+        }
+    }
+
+    /// The requests still in flight.
+    pub fn in_flight(&self) -> usize {
+        self.running.len()
+    }
+
+    /// One pass: end the finished requests, record makibad's requests the ledger holds with no
+    /// record yet, then start a request for each head that waited past the set time.
+    pub fn pass(&mut self, w: &StateWriter) -> Result<()> {
+        let done: Vec<_> = self
+            .running
+            .iter()
+            .filter(|(_, t)| t.is_finished())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in done {
+            if let Some(t) = self.running.remove(&k) {
+                let _ = t.join();
+            }
+        }
+        record(w)?;
+        let after_ms = self.after.as_millis() as i64;
+        for f in super::prwatch::followed(w.conn(), None)? {
+            if f.closed {
+                continue;
+            }
+            let Some(head) = super::prwatch::newest_head(w.conn(), &f.task)? else {
+                continue;
+            };
+            let key = (f.repo.to_ascii_lowercase(), f.pr, head.to_ascii_lowercase());
+            if self.running.contains_key(&key) {
+                continue;
+            }
+            let Some(wt) = waiting(w.conn(), &f.repo, f.pr, &head)? else {
+                continue;
+            };
+            let waited: f64 = w.conn().query_row(
+                "SELECT (julianday('now') - julianday(?1)) * 86400000.0",
+                [&wt.since],
+                |q| q.get(0),
+            )?;
+            if waited < after_ms as f64 {
+                continue;
+            }
+            let door = Arc::clone(&self.door);
+            let (repo, pr) = (f.repo.clone(), f.pr);
+            let auto = json!({"task": wt.task, "readiness": wt.readiness, "since": wt.since,
+                              "after_ms": after_ms, "waited_ms": waited as i64});
+            let thread = std::thread::spawn(move || {
+                let _ = door.merge_by_makibad(&repo, pr, &head, auto);
+            });
+            self.running.insert(key, thread);
+        }
+        Ok(())
+    }
+}
+
+/// The record of each request of makibad's the ledger holds with no `merge_auto_requested` yet:
+/// the event and one notice to the secretary, in one transaction each, from the command's
+/// stored arguments and answer, whatever the head's state is now.
+fn record(w: &StateWriter) -> Result<()> {
+    let rows: Vec<(i64, String, String)> = w
+        .conn()
+        .prepare(
+            "SELECT c.id, c.args_json, coalesce(c.result_json, '{}') FROM commands c
+             WHERE c.actor = 'makibad' AND c.verb = 'merge' AND c.idem LIKE ?1 || '%'
+               AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind = 'merge_auto_requested'
+                                 AND json_extract(e.payload_json, '$.command') = c.id)
+             ORDER BY c.id",
+        )?
+        .query_map([IDEM_PREFIX], |q| Ok((q.get(0)?, q.get(1)?, q.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (command, args, result) in rows {
+        let args: Value = serde_json::from_str(&args).unwrap_or_default();
+        let line: Value = serde_json::from_str(&result).unwrap_or_default();
+        w.transaction(|w| {
+            let again: bool = w.conn().query_row(
+                "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'merge_auto_requested'
+                   AND json_extract(payload_json, '$.command') = ?1)",
+                [command],
+                |q| q.get(0),
+            )?;
+            if again {
+                return Ok(());
+            }
+            write_one(w, command, &args, &line)
+        })?;
+    }
+    Ok(())
+}
+
+fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Result<()> {
+    let auto = &args["auto"];
+    let task = auto["task"].as_str().unwrap_or_default();
+    let repo = args["repo"].as_str().unwrap_or_default();
+    let pr = args["pr"].as_i64().unwrap_or_default();
+    let head = args["head"].as_str().unwrap_or_default();
+    let r = &line["result"];
+    let (status, verdict, reason) = if line["ok"] == json!(true) {
+        (
+            r["status"].as_str().unwrap_or("done").to_string(),
+            r["verdict"].clone(),
+            r["reason"].clone(),
+        )
+    } else {
+        let e = &line["error"];
+        (
+            e["kind"].as_str().unwrap_or("internal").to_string(),
+            Value::Null,
+            e["message"].clone(),
+        )
+    };
+    let payload = json!({"repo": repo, "pr": pr, "head": head, "task_id": task,
+                         "readiness": auto["readiness"], "after_ms": auto["after_ms"],
+                         "waited_ms": auto["waited_ms"], "command": command, "status": status,
+                         "verdict": verdict, "reason": reason,
+                         "attempt": r.get("attempt").cloned().unwrap_or(Value::Null),
+                         "pending_id": r.get("pending_id").cloned().unwrap_or(Value::Null)});
+    w.append_event(&NewEvent {
+        kind: "merge_auto_requested",
+        actor: Some("makibad"),
+        payload: Some(&payload),
+        run_task_id: (!task.is_empty()).then_some(task),
+        ..Default::default()
+    })?;
+    let text = |v: &Value| {
+        v.as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| v.to_string())
+    };
+    let answer = match status.as_str() {
+        "accepted" => format!(
+            "The gate allowed it (attempt {}); the merge act's notice follows.",
+            text(&payload["attempt"])
+        ),
+        "pending" => format!(
+            "The gate needs the person: pending entry {0} (makiba merge approve {0}).",
+            text(&payload["pending_id"])
+        ),
+        "refused" => format!(
+            "The gate refused it ({}): {}. Nothing runs.",
+            text(&verdict),
+            text(&reason)
+        ),
+        other => format!(
+            "The door answered {other}: {}. Nothing runs.",
+            text(&reason)
+        ),
+    };
+    let minutes = auto["waited_ms"].as_i64().unwrap_or_default() / 60_000;
+    let short = &head[..head.len().min(7)];
+    let body = format!(
+        "makibad asked for the merge of {repo}#{pr} at {short} itself: it was told ready for the queue (queue_readiness {}) {minutes} min ago and no merge request for that head came. {answer} https://github.com/{repo}/pull/{pr}",
+        text(&auto["readiness"])
+    );
+    if task.is_empty() {
+        door::notice_untasked(w, AGENT_SECRETARY, &body)?;
+    } else {
+        door::notice(w, AGENT_SECRETARY, task, &body)?;
+    }
+    Ok(())
+}

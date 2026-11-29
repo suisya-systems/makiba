@@ -335,7 +335,7 @@ impl Door {
             return self.gate(w, &actor, &args, idem);
         }
         if v == Verb::Merge {
-            return self.merge(w, &actor, role, &args, idem);
+            return self.merge(w, &actor, role, &args, idem, false);
         }
         if v == Verb::Review && role == Role::Worker {
             return self.review(w, &actor, &args, idem);
@@ -6060,6 +6060,10 @@ impl Door {
     /// secretary, or with a warning) writes a pending entry of kind `merge` instead (Issue 432,
     /// section 5), which only the person's `approve` turns into an attempt; `refuse` and
     /// `withdraw` end it.
+    ///
+    /// `auto` (Issue 844, docs/design/auto-merge.md section 3): makibad's own request of a head
+    /// that waited past the set time; its final transaction checks that the head still waits and
+    /// records nothing when it no longer does.
     fn merge(
         &self,
         w: MutexGuard<'_, StateWriter>,
@@ -6067,6 +6071,7 @@ impl Door {
         role: Role,
         args: &Value,
         idem: Option<&str>,
+        auto: bool,
     ) -> Response {
         let fail = |w: &StateWriter, r: Response| {
             let _ = record(w, actor, "merge", args, idem, &r);
@@ -6075,12 +6080,14 @@ impl Door {
         let action = match args.get("action") {
             None | Some(Value::Null) => "request",
             Some(a) => match a.as_str() {
-                Some(a @ ("request" | "order" | "approve" | "refuse" | "withdraw")) => a,
+                Some(
+                    a @ ("request" | "order" | "approve" | "refuse" | "withdraw" | "hold" | "lift"),
+                ) => a,
                 _ => {
                     return fail(
                         &w,
                         Err(usage(
-                            "action is request, order, approve, refuse or withdraw",
+                            "action is request, order, approve, refuse, withdraw, hold or lift",
                         )),
                     );
                 }
@@ -6100,6 +6107,7 @@ impl Door {
             "approve" => return self.merge_approve(w, actor, args, idem),
             "refuse" | "withdraw" => return merge_end(&w, actor, role, action, args, idem),
             "order" => return merge_order_set(&w, actor, role, args, idem),
+            "hold" | "lift" => return merge_hold(&w, actor, role, action, args, idem),
             _ => {}
         }
         let parsed = (|| -> Result<_, DoorError> {
@@ -6149,6 +6157,28 @@ impl Door {
                 return fail(&w, Err(e));
             }
         };
+        // Issue 844: makibad's own request stands only while the head still waits (a hold, a
+        // request, a new head or readiness committed while the gate ran ends the wait); else
+        // nothing of it is recorded.
+        if auto {
+            match super::auto_merge::waiting(w.conn(), &repo, pr, &head) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    let _ = w.rollback();
+                    return Err(refuse(
+                        ErrorKind::Conflict,
+                        format!(
+                            "{repo}#{pr} at {head} no longer waits for a merge request; nothing was recorded"
+                        ),
+                        "",
+                    ));
+                }
+                Err(e) => {
+                    let _ = w.rollback();
+                    return Err(internal(e));
+                }
+            }
+        }
         if !j.allow {
             let (status, recorded) = merge_refusal(&j.verdict);
             let mut answer = json!({"status": status, "verdict": j.verdict, "allow": false, "reason": j.reason,
@@ -6301,6 +6331,23 @@ impl Door {
             return Err(internal(e));
         }
         Ok(answer)
+    }
+
+    /// makibad's own merge request of `head` of `repo#pr` (Issue 844, docs/design/auto-merge.md
+    /// section 3): the `merge` verb's `request` as the secretary's, by the actor `makibad`, with
+    /// the default method and one idem per head; `auto` is kept in the command's arguments for
+    /// the record the pass writes from the ledger.
+    pub fn merge_by_makibad(&self, repo: &str, pr: i64, head: &str, auto: Value) -> Response {
+        let args = json!({"action": "request", "repo": repo, "pr": pr, "head": head,
+                          "method": "squash", "auto": auto});
+        let idem = format!(
+            "{}{}#{pr}@{}",
+            super::auto_merge::IDEM_PREFIX,
+            repo.to_ascii_lowercase(),
+            head.to_ascii_lowercase()
+        );
+        let w = self.writer();
+        self.merge(w, "makibad", Role::Secretary, &args, Some(&idem), true)
     }
 
     /// `merge approve` (Issue 432, merge-act.md section 5.2), the person only: the gate runs again
@@ -6772,6 +6819,138 @@ fn merge_order_set(
         Ok(Ok(
             json!({"status": "recorded", "event_id": event_id, "repo": repo, "pr": pr,
                      "after": after, "number": number, "landed": landed}),
+        ))
+    })();
+    match done {
+        Ok(Ok(v)) => merge_finish(w, actor, args, idem, "done", Ok(v)),
+        Ok(Err(e)) => {
+            let _ = w.rollback();
+            fail(Err(e))
+        }
+        Err(e) => {
+            let _ = w.rollback();
+            Err(internal(e))
+        }
+    }
+}
+
+/// `merge hold` and `merge lift` (Issue 844, docs/design/auto-merge.md section 4), the secretary
+/// or the person: a hold keeps makibad from asking for the merge of the pull request's newest
+/// recorded head itself while it stands; a lift ends the hold that stands.
+fn merge_hold(
+    w: &StateWriter,
+    actor: &str,
+    role: Role,
+    action: &str,
+    args: &Value,
+    idem: Option<&str>,
+) -> Response {
+    let fail = |r: Response| {
+        let _ = record(w, actor, "merge", args, idem, &r);
+        r
+    };
+    let parsed = (|| -> Result<(String, i64, Option<String>), DoorError> {
+        let repo = repo_arg(args)?;
+        let pr = args
+            .get("pr")
+            .and_then(Value::as_i64)
+            .filter(|n| *n > 0)
+            .ok_or_else(|| usage("the argument pr (a pull request number) is missing"))?;
+        let reason = args
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(str::to_string);
+        if action == "hold" && reason.is_none() {
+            return Err(usage(
+                "the argument reason (why the pull request is held) is missing",
+            ));
+        }
+        Ok((repo.to_string(), pr, reason))
+    })();
+    let (repo, pr, reason) = match parsed {
+        Ok(p) => p,
+        Err(e) => return fail(Err(e)),
+    };
+    if let Err(e) = begin_as(w, "door merge_hold") {
+        return Err(internal(e));
+    }
+    let done = (|| -> crate::db::Result<Response> {
+        let Some(f) = super::prwatch::followed(w.conn(), None)?
+            .into_iter()
+            .find(|f| !f.closed && f.pr == pr && f.repo.eq_ignore_ascii_case(&repo))
+        else {
+            return Ok(Err(refuse(
+                ErrorKind::Conflict,
+                format!("{repo}#{pr} is not a pull request makibad follows; nothing was recorded"),
+                "makibad asks for the merge only of pull requests it follows",
+            )));
+        };
+        let Some(head) = super::prwatch::newest_head(w.conn(), &f.task)? else {
+            return Ok(Err(refuse(
+                ErrorKind::Conflict,
+                format!("{repo}#{pr} has no recorded head; nothing was recorded"),
+                "",
+            )));
+        };
+        let standing = super::auto_merge::standing_hold(w.conn(), &f.task, &repo, pr, &head)?;
+        let short = &head[..head.len().min(7)];
+        if action == "hold" {
+            let hold = match standing {
+                Some(id) => id,
+                None => {
+                    let payload = json!({"repo": repo, "pr": pr, "head": head, "task_id": f.task,
+                                         "reason": reason, "by": actor});
+                    let id = w.append_event(&NewEvent {
+                        kind: "merge_held",
+                        actor: Some(actor),
+                        payload: Some(&payload),
+                        run_task_id: Some(&f.task),
+                        ..Default::default()
+                    })?;
+                    if role == Role::Person {
+                        person_act(
+                            w,
+                            Some(&f.task),
+                            &format!(
+                                "The person held {repo}#{pr} at {short}: makibad does not ask for its merge itself while the hold stands: {}",
+                                reason.as_deref().unwrap_or_default()
+                            ),
+                        )?;
+                    }
+                    id
+                }
+            };
+            return Ok(Ok(
+                json!({"status": "held", "hold": hold, "repo": repo, "pr": pr, "head": head}),
+            ));
+        }
+        let Some(hold) = standing else {
+            return Ok(Err(refuse(
+                ErrorKind::NotFound,
+                format!("no hold stands for {repo}#{pr} at {short}"),
+                "",
+            )));
+        };
+        let payload = json!({"repo": repo, "pr": pr, "head": head, "hold": hold,
+                             "reason": reason, "by": actor});
+        w.append_event(&NewEvent {
+            kind: "merge_hold_lifted",
+            actor: Some(actor),
+            payload: Some(&payload),
+            run_task_id: Some(&f.task),
+            ..Default::default()
+        })?;
+        if role == Role::Person {
+            person_act(
+                w,
+                Some(&f.task),
+                &format!("The person lifted the hold of {repo}#{pr} at {short}."),
+            )?;
+        }
+        Ok(Ok(
+            json!({"status": "lifted", "hold": hold, "repo": repo, "pr": pr, "head": head}),
         ))
     })();
     match done {
@@ -7907,11 +8086,11 @@ fn tool(v: Verb) -> Value {
             &["state", "task"],
         ),
         Verb::Merge => (
-            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Nothing is retried: ask again once the cause is dealt with. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then tells you to post the signed comment exactly and rerun the failed acceptance job, and the next request at that head and method, once CI passed there, lands on that approval. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it.",
+            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Nothing is retried: ask again once the cause is dealt with. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then tells you to post the signed comment exactly and rerun the failed acceptance job, and the next request at that head and method, once CI passed there, lands on that approval. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it. A head makibad told you can be queued and that no merge request named for the set time (MAKIBA_AUTO_MERGE_AFTER_MS, 15 minutes by default) is asked for by makibad itself, through the same gate, and you get a notice afterwards. action hold with repo, pr and reason keeps makibad from asking for the merge of that pull request's newest head itself (for example, to land another one first); the hold ends at action lift (repo, pr, optional reason), at any head recorded after it, a close or a landing. A hold does not stop your own request.",
             Map::from_iter([
                 (
                     "action".into(),
-                    json!({"type": "string", "enum": ["request", "order", "withdraw"]}),
+                    json!({"type": "string", "enum": ["request", "order", "withdraw", "hold", "lift"]}),
                 ),
                 ("after_pr".into(), json!({"type": "integer"})),
                 ("after_issue".into(), json!({"type": "integer"})),
