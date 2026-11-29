@@ -38,6 +38,7 @@ mod resume;
 pub mod review;
 pub mod run_repo;
 pub mod secretary;
+pub mod suite;
 mod tick;
 mod triage;
 pub use project::hosts_of;
@@ -531,6 +532,11 @@ fn serve_until(
             clock.time("design_markers", || {
                 if let Err(e) = prepare.design_markers(&w) {
                     eprintln!("makibad: design markers: {e}");
+                }
+            });
+            clock.time("suite_markers", || {
+                if let Err(e) = prepare.suite_markers(&w) {
+                    eprintln!("makibad: suite markers: {e}");
                 }
             });
             // No launch step runs until the start pass has looked for every launch's terminal.

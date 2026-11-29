@@ -191,6 +191,7 @@ pub enum Verb {
     Events,
     Range,
     Review,
+    Suite,
     Merge,
     ApprovalKey,
 }
@@ -224,6 +225,7 @@ impl Verb {
         Verb::Events,
         Verb::Range,
         Verb::Review,
+        Verb::Suite,
         Verb::Merge,
         Verb::ApprovalKey,
     ];
@@ -257,6 +259,7 @@ impl Verb {
             Verb::Events => "events",
             Verb::Range => "range",
             Verb::Review => "review",
+            Verb::Suite => "suite",
             Verb::Merge => "merge",
             Verb::ApprovalKey => "approval-key",
         }
@@ -300,9 +303,9 @@ impl Role {
         match self {
             Role::Secretary => &[
                 Dispatch, Close, Answer, Pr, Pending, Peek, Status, Send, Show, Renew, Handover,
-                Inbox, Note, Push, Project, Update, Candidate, Goal, Range, Review, Merge,
+                Inbox, Note, Push, Project, Update, Candidate, Goal, Range, Review, Suite, Merge,
             ],
-            Role::Worker => &[Report, Send, Show, Inbox, Review],
+            Role::Worker => &[Report, Send, Show, Inbox, Review, Suite],
             Role::Curator => &[Report, Send, Show, Inbox],
             Role::Person => Verb::ALL,
         }

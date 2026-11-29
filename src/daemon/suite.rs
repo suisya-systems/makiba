@@ -1,0 +1,177 @@
+//! The full-suite grant (Issue 667, lines S-1 and S-2 of docs/design/lines.md): one run at a time
+//! may run the project's full suite. A worker asks through the door's verb `suite`; makibad grants
+//! it when no run holds it, and otherwise names the holder.
+//!
+//! A run holds the grant
+//!
+//! - (a) from the ledger: its newest `suite_granted`, until its worker's next `done` or `blocked`
+//!   report, a `suite_released`, or the run turning `completed`, `abandoned` or `failed` (a
+//!   failed run's worker is gone);
+//! - (b) while a `cargo` or `cargo-nextest` process lives in its worktree, read from `/proc`,
+//!   failed runs included: a suite started under a grant holds it until the suite ends.
+//!
+//! The grant of (a) is what makibad's pass writes as a marker (`prepare::suite_markers`), which
+//! the worker's hook `full-suite` reads.
+
+use rusqlite::{Connection, OptionalExtension};
+use std::path::Path;
+
+/// The marker folder under `<state>/git-hooks`: one file per task holding the grant (a).
+pub const SUITE_GRANT: &str = "suite-grant";
+
+/// The programs whose process in a worktree is a suite that runs there.
+pub const SUITE_PROGRAMS: &[&str] = &["cargo", "cargo-nextest"];
+
+/// A run that holds the grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder {
+    pub task: String,
+    /// The id of its newest `suite_granted`, or 0 when it has none.
+    pub event: i64,
+    /// When that grant was made, or empty.
+    pub since: String,
+    /// True: held from the ledger (a); false: held by a suite that runs in its worktree (b).
+    pub granted: bool,
+}
+
+/// The holders from the ledger (a), newest grant first.
+pub fn granted(conn: &Connection) -> rusqlite::Result<Vec<Holder>> {
+    let mut q = conn.prepare(
+        "SELECT r.task_id, e.id, e.occurred_at
+           FROM runs r
+           JOIN events e ON e.id = (SELECT max(g.id) FROM events g
+                                     WHERE g.run_id = r.id AND g.kind = 'suite_granted')
+          WHERE r.status NOT IN ('completed', 'abandoned', 'failed')
+            AND NOT EXISTS (
+                SELECT 1 FROM events x
+                 WHERE x.run_id = r.id AND x.id > e.id
+                   AND (x.kind = 'suite_released'
+                        OR (x.kind = 'worker_reported'
+                            AND json_extract(x.payload_json, '$.state') IN ('done', 'blocked'))))
+          ORDER BY e.id DESC",
+    )?;
+    q.query_map([], |r| {
+        Ok(Holder {
+            task: r.get(0)?,
+            event: r.get(1)?,
+            since: r.get(2)?,
+            granted: true,
+        })
+    })?
+    .collect()
+}
+
+/// Every holder: those of the ledger (a), then the runs not held under (a), not completed or
+/// abandoned, in whose worktree a suite runs (b).
+pub fn holders(conn: &Connection) -> rusqlite::Result<Vec<Holder>> {
+    let mut all = granted(conn)?;
+    let mut q = conn.prepare(
+        "SELECT r.task_id,
+                (SELECT max(g.id) FROM events g WHERE g.run_id = r.id AND g.kind = 'suite_granted'),
+                (SELECT l.worktree FROM run_launch l WHERE l.run_id = r.id ORDER BY l.id DESC LIMIT 1)
+           FROM runs r
+          WHERE r.status NOT IN ('completed', 'abandoned')
+          ORDER BY r.id",
+    )?;
+    let rows: Vec<(String, Option<i64>, Option<String>)> = q
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (task, event, worktree) in rows {
+        if all.iter().any(|h| h.task == task) {
+            continue;
+        }
+        let Some(worktree) = worktree.filter(|w| !w.is_empty()) else {
+            continue;
+        };
+        if !running(Path::new(&worktree)) {
+            continue;
+        }
+        let since = match event {
+            Some(id) => conn
+                .query_row("SELECT occurred_at FROM events WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        all.push(Holder {
+            task,
+            event: event.unwrap_or(0),
+            since,
+            granted: false,
+        });
+    }
+    Ok(all)
+}
+
+/// Whether a process of `SUITE_PROGRAMS` has its working folder in `folder` (or below it), read
+/// from `/proc`. An entry that cannot be read is skipped; no `/proc`, or a folder that does not
+/// exist, gives false.
+pub fn running(folder: &Path) -> bool {
+    let Ok(folder) = std::fs::canonicalize(folder) else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let dir = entry.path();
+        let Ok(comm) = std::fs::read_to_string(dir.join("comm")) else {
+            continue;
+        };
+        if !SUITE_PROGRAMS.contains(&comm.trim()) {
+            continue;
+        }
+        if std::fs::read_link(dir.join("cwd")).is_ok_and(|cwd| cwd.starts_with(&folder)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The answer to a worker's ask.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ask {
+    /// No run holds the grant: it is the asker's now.
+    Grant,
+    /// The asker holds it already (a).
+    Held(Holder),
+    /// Another run holds it.
+    Refused(Holder),
+}
+
+/// What an ask of `task` gets.
+pub fn ask(conn: &Connection, task: &str) -> rusqlite::Result<Ask> {
+    let all = holders(conn)?;
+    if let Some(other) = all.iter().find(|h| h.task != task) {
+        return Ok(Ask::Refused(other.clone()));
+    }
+    Ok(
+        match all.into_iter().find(|h| h.task == task && h.granted) {
+            Some(own) => Ask::Held(own),
+            None => Ask::Grant,
+        },
+    )
+}
+
+/// The grant (a) `task` holds, if it holds one.
+pub fn granted_to(conn: &Connection, task: &str) -> rusqlite::Result<Option<Holder>> {
+    Ok(granted(conn)?.into_iter().find(|h| h.task == task))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_with_no_suite_or_that_does_not_exist_is_not_running() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!running(dir.path()));
+        assert!(!running(&dir.path().join("missing")));
+    }
+}

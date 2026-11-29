@@ -23,6 +23,7 @@ pub mod deny_foreground_subagent;
 pub mod deny_no_verify;
 pub mod deny_push;
 pub mod deny_workers_delete;
+pub mod full_suite;
 pub mod git_hook;
 pub mod merge_gate;
 pub mod premise_check;
@@ -122,6 +123,7 @@ const HOOKS: &[(&str, Hook)] = &[
     ("deny-no-verify", deny_no_verify::check),
     ("deny-no-verify-code-run", deny_no_verify::check_code_run),
     ("deny-workers-delete", deny_workers_delete::check),
+    ("full-suite", full_suite::check),
     ("worker-boundary", worker_boundary::check),
     ("deny-foreground-subagent", deny_foreground_subagent::check),
     ("merge-gate", merge_gate::check),

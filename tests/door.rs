@@ -445,13 +445,14 @@ fn each_role_is_listed_exactly_the_tools_of_its_verbs() {
             "goal",
             "range",
             "review",
+            "suite",
             "merge"
         ])
     );
     let limited = set(&["report", "send", "show", "inbox"]);
     assert_eq!(
         org.tools(WORKER_KEY),
-        set(&["report", "send", "show", "inbox", "review"])
+        set(&["report", "send", "show", "inbox", "review", "suite"])
     );
     assert_eq!(org.tools(CURATOR_KEY), limited);
 }
