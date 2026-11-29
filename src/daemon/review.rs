@@ -11,7 +11,8 @@
 //!
 //! The reader never runs in the worker's folder: makibad writes the run's committed head (read
 //! with the hardened git of `run_repo`, never a value the worker wrote) and the diff from the
-//! project clone's base into a folder of its own under `<state>/tmp`, and removes it after.
+//! project clone's base into a folder of its own under `<state>/tmp`, and takes it out after
+//! (Issue 674, `run_repo::take_out`): the emptier removes it off the door's thread.
 //!
 //! Both readers run inside an OS-level boundary that makibad sets up outside the reader's own
 //! program (Issue 262): bubblewrap (`MAKIBA_REVIEW_BOUNDARY`, default `bwrap`) with a mount plan
@@ -197,7 +198,7 @@ pub struct Snapshot {
 
 impl Drop for Snapshot {
     fn drop(&mut self) {
-        let _ = run_repo::remove_under(&self.top, &self.dir);
+        let _ = run_repo::take_out(&self.top, &self.dir);
     }
 }
 
