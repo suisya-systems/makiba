@@ -42,6 +42,7 @@ When there is something to record, save a raw note with mcp__makiba__note as the
 - `topic`: `delegation-<topic>`, so the file is `raw/<YYYY-MM-DD>-delegation-<topic>.md`. The `delegation-` prefix tells it apart from the workers' notes.
 - `task`: the task_id of the task you looked back on (`makibad` writes it as the first line `Task: <task_id>`).
 - The four headings: `## Facts`, `## Judgment`, `## Grounds`, `## Where it applies`. Add the check, issue number or reason of step 3 under `## Judgment`.
+- For each failure you looked at in step 1, one line under `## Facts`: `origin: work` (a defect in what was built, or in how the organization ran) or `origin: holder` (a holder or a rule of makiba stopped or delayed sound work).
 
 Whether a pattern becomes a skill is decided by the curator's gates and the person (the curate skill), not here.
 

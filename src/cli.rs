@@ -294,6 +294,17 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// What the holders cost over the events `--from` to `--to` (Issue 699): the person-key
+    /// requests per landed pull request, stopped runs that landed, landings by a signed approval.
+    /// Read from state.db without makibad.
+    HolderCost {
+        #[arg(long)]
+        from: i64,
+        #[arg(long)]
+        to: i64,
+        #[arg(long)]
+        json: bool,
+    },
     /// Create a queued run and its first launch. --project is required for code.
     Dispatch {
         #[arg(long, value_parser = ["code", "document"])]
@@ -603,6 +614,7 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
         | Command::Base { .. }
         | Command::Status { .. }
         | Command::Events { .. }
+        | Command::HolderCost { .. }
         | Command::ApprovalKey { .. } => {
             return Err("this verb runs locally, not over the door".into());
         }
