@@ -1,7 +1,8 @@
 //! `makiba hook deny-rm-expansion` (Issue 750): a `PreToolUse` hook on Bash, in the worker's
 //! settings, that refuses at once a recursive `rm` (`-r`, `-R`, a bundle such as `-rf`, or
 //! `--recursive`) whose path holds a variable (`$X`, `${X}`), a command substitution (`$(...)`,
-//! backticks) or a glob (`*`, `?`, `[`). Claude Code's own check stops such a command on a
+//! backticks), a glob (`*`, `?`, `[`), a brace expansion (`{a,b}`, `{1..3}`) or a leading `~`
+//! (`~`, `~/x`, `~user/x`; Issue 788). Claude Code's own check stops such a command on a
 //! permission prompt, and the worker waits there until the prompt is refused; a refusal by this
 //! hook comes before that check and tells the worker what to do instead (line S-21).
 //!
@@ -11,7 +12,8 @@
 //! substitutions, of `eval` and of `bash -c` (and `sh -c`, `zsh -c`, `dash -c`) read as commands
 //! too. An `rm` counts only where a command starts: after assignments, after the wrappers and
 //! reserved words in `SKIPPED`, after `xargs` and its options, or after find's `-exec`. A path
-//! that `rm` reads from elsewhere (`xargs rm -rf` with no path, a `find -delete`) is not seen.
+//! that `rm` reads from elsewhere (`xargs rm -rf` with no path, a `find -delete`) is not seen,
+//! and is passed by the person's decision on Issue 788: the sandbox limits where it can write.
 
 use super::Refusal;
 use serde_json::Value;
@@ -23,12 +25,84 @@ const LINE: &str = "S-21";
 const DEPTH: usize = 8;
 
 /// One word of a command: as written, as the shell reads it once quotes and escapes are gone,
-/// and whether the shell would expand it (an active `$`, a backtick or an unquoted glob).
+/// and whether the shell would expand it (an active `$`, a backtick, an unquoted glob, a brace
+/// expansion or a leading `~`).
 #[derive(Debug, Clone, Default)]
 struct Word {
     raw: String,
     text: String,
     expands: bool,
+    /// The unquoted `{` still open in the word, innermost last.
+    braces: Vec<Brace>,
+    /// The word starts with an unquoted `~` and its tilde prefix, up to the first unquoted `/`,
+    /// is still open and holds no quoted character.
+    tilde: bool,
+}
+
+/// An open unquoted `{` of a word: where its body starts in the word's text, whether an
+/// unquoted `,` stands in it at its own level, and whether a quoted character does.
+#[derive(Debug, Clone, Default)]
+struct Brace {
+    start: usize,
+    comma: bool,
+    quoted: bool,
+}
+
+impl Word {
+    /// A quoted or escaped character joins the word: a tilde prefix holding it stays literal,
+    /// and so does a sequence `{x..y}` around it.
+    fn quoted(&mut self) {
+        self.tilde = false;
+        for b in &mut self.braces {
+            b.quoted = true;
+        }
+    }
+
+    /// An unquoted character `c` that is no other kind of expansion joins the word.
+    fn plain(&mut self, c: char) {
+        match c {
+            '~' if self.raw.is_empty() => self.tilde = true,
+            '/' if self.tilde => {
+                self.tilde = false;
+                self.expands = true;
+            }
+            ',' => {
+                if let Some(b) = self.braces.last_mut() {
+                    b.comma = true;
+                }
+            }
+            '}' => {
+                if let Some(b) = self.braces.pop() {
+                    self.expands |= b.comma || (!b.quoted && sequence(&self.text[b.start..]));
+                }
+            }
+            _ => {}
+        }
+        self.raw.push(c);
+        self.text.push(c);
+        if c == '{' {
+            self.braces.push(Brace {
+                start: self.text.len(),
+                ..Brace::default()
+            });
+        }
+    }
+}
+
+/// Whether a brace body is a sequence the shell expands: `x..y` or `x..y..n`, with `x` and `y`
+/// both integers or both single letters, and `n` an integer.
+fn sequence(body: &str) -> bool {
+    let integer = |t: &str| {
+        let digits = t.strip_prefix(['-', '+']).unwrap_or(t);
+        !digits.is_empty() && digits.chars().all(|d| d.is_ascii_digit())
+    };
+    let letter = |t: &str| t.len() == 1 && t.chars().all(|l| l.is_ascii_alphabetic());
+    let parts: Vec<&str> = body.split("..").collect();
+    let ends = match parts.as_slice() {
+        [x, y] | [x, y, _] => (integer(x) && integer(y)) || (letter(x) && letter(y)),
+        _ => false,
+    };
+    ends && parts.get(2).is_none_or(|n| integer(n))
 }
 
 type Command = Vec<Word>;
@@ -74,7 +148,7 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
             return Err(Refusal::new(
                 LINE,
                 rm,
-                "a recursive rm whose path holds a variable, a command substitution or a glob can delete more than you made, and stops on a permission prompt; remove what you made by literal paths, or leave it and say so in your report",
+                "a recursive rm whose path holds a variable, a command substitution, a glob, a brace expansion or a ~ can delete more than you made, and stops on a permission prompt; remove what you made by literal paths, or leave it and say so in your report",
             )
             .at(word));
         }
@@ -103,7 +177,9 @@ fn scan(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
                     cmd: &mut Command,
                     operand: &mut Option<Option<bool>>,
                     heredocs: &mut Vec<(String, bool, bool)>| {
-        if let Some(w) = word.take() {
+        if let Some(mut w) = word.take() {
+            // A tilde prefix that runs to the word's end: `~`, `~user`.
+            w.expands |= w.tilde;
             match operand.take() {
                 None => cmd.push(w),
                 Some(None) => {}
@@ -199,6 +275,7 @@ fn scan(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
             '\\' if chars.get(i + 1) == Some(&'\n') => i += 2,
             '\\' => {
                 let w = word.get_or_insert_with(Word::default);
+                w.quoted();
                 match chars.get(i + 1) {
                     Some(&n) => {
                         w.raw.push(c);
@@ -211,6 +288,7 @@ fn scan(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
             }
             '\'' => {
                 let w = word.get_or_insert_with(Word::default);
+                w.quoted();
                 let close = (i + 1..chars.len())
                     .find(|&j| chars[j] == '\'')
                     .unwrap_or(chars.len());
@@ -220,6 +298,7 @@ fn scan(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
             }
             '"' => {
                 let w = word.get_or_insert_with(Word::default);
+                w.quoted();
                 w.raw.push(c);
                 i += 1;
                 while i < chars.len() && chars[i] != '"' {
@@ -273,9 +352,7 @@ fn scan(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
                 i += 1;
             }
             _ => {
-                let w = word.get_or_insert_with(Word::default);
-                w.raw.push(c);
-                w.text.push(c);
+                word.get_or_insert_with(Word::default).plain(c);
                 i += 1;
             }
         }
@@ -601,6 +678,38 @@ mod tests {
             ("true && \\\n    rm -rf \"$X\"", true),
             ("bash -c -e 'rm -rf \"$X\"'", true),
             ("printf '%s\\n' -exec rm -rf \"$X\"", false),
+        ]
+        .into_iter()
+        .filter(|(c, want)| refused(c) != *want)
+        .map(|(c, _)| c)
+        .collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// Brace expansion and `~` (Issue 788), and their literal neighbours.
+    #[test]
+    fn braces_and_tilde() {
+        let wrong: Vec<&str> = [
+            ("rm -rf /tmp/{a,b}", true),
+            ("rm -rf /tmp/a{1..3}", true),
+            ("rm -rf /tmp/{a..c}", true),
+            ("rm -rf /tmp/{1..9..2}", true),
+            ("rm -rf /tmp/x{a,{b,c}}", true),
+            ("rm -rf /tmp/{a,\"b\"}", true),
+            ("rm -rf ~", true),
+            ("rm -rf ~/x", true),
+            ("rm -rf ~user/x", true),
+            ("rm -rf a ~+", true),
+            ("rm -rf /tmp/{} /tmp/{a} /tmp/{a.b}", false),
+            ("rm -rf /tmp/{foo..bar} /tmp/{1..} /tmp/{1..\"3\"}", false),
+            ("rm -rf '/tmp/{a,b}' /tmp/\\{a,b} \"/tmp/{a,b}\"", false),
+            ("rm -rf /tmp/{\"a,b\"}", false),
+            ("rm -rf /tmp/a~ \\~/x '~' \"~/x\" ~\"root\"/x ~\\/x", false),
+            ("find . -name x -exec rm -rf {} +", false),
+            ("{ rm -rf /tmp/a; }", false),
+            ("xargs rm -rf", false),
+            ("find . -delete", false),
+            ("rm -f ~/x /tmp/{a,b}", false),
         ]
         .into_iter()
         .filter(|(c, want)| refused(c) != *want)
