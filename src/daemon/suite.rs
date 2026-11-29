@@ -13,6 +13,10 @@
 //!
 //! The grant of (a) is what the door and makibad's pass write as a marker
 //! (`prepare::suite_markers`), which the worker's hook `full-suite` reads.
+//!
+//! A run refused while another holds the grant waits in a first-come queue (Issue 749, line S-20,
+//! `queued`); when no run holds it, the door and makibad's pass hand it to the first queued run
+//! (`door::suite_hand_off`).
 
 use rusqlite::{Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
@@ -195,6 +199,42 @@ pub fn ask(conn: &Connection, task: &str) -> rusqlite::Result<Ask> {
 /// The grant (a) `task` holds, if it holds one.
 pub fn granted_to(conn: &Connection, task: &str) -> rusqlite::Result<Option<Holder>> {
     Ok(granted(conn)?.into_iter().find(|h| h.task == task))
+}
+
+/// The queue of the grant (Issue 749, line S-20): the runs not `completed`, `abandoned` or
+/// `failed` with a `suite_refused` newer than their newest `suite_granted` and `suite_released`,
+/// first come first, by the oldest such refusal. A second ask of a queued run keeps its place; its
+/// own done or blocked report keeps it too; a grant, a release or the run's close takes it out.
+pub fn queued(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut q = conn.prepare(
+        "SELECT task_id FROM (
+            SELECT r.task_id AS task_id,
+                   (SELECT min(q.id) FROM events q
+                     WHERE q.run_id = r.id AND q.kind = 'suite_refused'
+                       AND q.id > coalesce((SELECT max(x.id) FROM events x
+                                             WHERE x.run_id = r.id
+                                               AND x.kind IN ('suite_granted', 'suite_released')),
+                                           0)) AS since
+              FROM runs r
+             WHERE r.status NOT IN ('completed', 'abandoned', 'failed'))
+          WHERE since IS NOT NULL
+          ORDER BY since",
+    )?;
+    q.query_map([], |r| r.get(0))?.collect()
+}
+
+/// The place of `task` in the queue (1 first), if it is queued.
+pub fn place(conn: &Connection, task: &str) -> rusqlite::Result<Option<usize>> {
+    Ok(queued(conn)?.iter().position(|t| t == task).map(|i| i + 1))
+}
+
+/// The first queued run, when no run holds the grant (a or b): the run to hand it to. The queue
+/// is read first, so that `/proc` is read only while a run waits.
+pub fn next(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    let Some(first) = queued(conn)?.into_iter().next() else {
+        return Ok(None);
+    };
+    Ok(holders(conn)?.is_empty().then_some(first))
 }
 
 #[cfg(test)]
