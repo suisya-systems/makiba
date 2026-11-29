@@ -194,6 +194,11 @@ impl StateWriter {
         self
     }
 
+    /// Write `line` where this handle logs its slow holds (makibad's stderr, or `with_hold_log`'s).
+    pub(crate) fn log(&self, line: &str) {
+        (self.hold_log)(line);
+    }
+
     /// Open (or create) the database at `path`, migrated.
     pub fn open(path: &Path) -> Result<Self> {
         Self::new(super::open(path)?)

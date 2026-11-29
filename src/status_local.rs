@@ -834,11 +834,11 @@ fn pull_request(conn: &Connection, row: &Value, repo: &str, pr: i64) -> rusqlite
                 &format!(
                     "SELECT coalesce({},
                        (SELECT head_oid FROM pr_watches
-                        WHERE run_id = ?1 AND lower(repo) = lower(?2) AND pr = ?3
+                        WHERE lower(repo) = lower(?1) AND pr = ?2
                         ORDER BY id DESC LIMIT 1))",
-                    crate::daemon::belt::pr_head_sql("?2", "?3")
+                    crate::daemon::belt::pr_head_sql("?1", "?2")
                 ),
-                params![row["id"].as_i64(), repo, pr],
+                params![repo, pr],
                 |r| r.get(0),
             )
             .optional()?

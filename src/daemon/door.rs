@@ -128,10 +128,26 @@ pub(super) fn refuse(
 /// Open a request's write transaction (`BEGIN IMMEDIATE`) through the writer, which logs a hold
 /// of the lock over a second as `label` at the caller's line (Issue 561). A SQLite error keeps
 /// SQLite's own text, as the door answered before.
+///
+/// A begin that could not get the write lock (`SQLITE_BUSY`) is logged with `label`, the time it
+/// waited and the caller's line (Issue 619), so makibad's log shows when the door itself fails
+/// to get the lock.
 #[track_caller]
 fn begin_as(w: &StateWriter, label: &str) -> Result<(), String> {
+    let at = std::panic::Location::caller();
+    let since = Instant::now();
     w.begin_as(label).map_err(|e| match e {
-        crate::db::Error::Sqlite(e) => e.to_string(),
+        crate::db::Error::Sqlite(e) => {
+            if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) {
+                w.log(&format!(
+                    "{label}: the write lock was not had in {:.1} s ({}:{})",
+                    since.elapsed().as_secs_f64(),
+                    at.file(),
+                    at.line()
+                ));
+            }
+            e.to_string()
+        }
         e => e.to_string(),
     })
 }

@@ -219,7 +219,7 @@ fn every_line_in_lines_md_names_a_holder_that_exists() {
         .values()
         .filter_map(Value::as_u64)
         .collect();
-    let doc = read("docs/design/lines.md");
+    let doc = lines_doc("");
     let mut lines = Vec::new();
     let mut failed = Vec::new();
     for row in doc.lines().filter(|l| l.starts_with("| L-")) {
@@ -237,12 +237,62 @@ fn every_line_in_lines_md_names_a_holder_that_exists() {
         }
         lines.push(id);
     }
-    let expected: Vec<String> = (1..=13)
-        .map(|n| format!("L-K{n}"))
-        .chain((1..=9).map(|n| format!("L-N{n}")))
-        .collect();
+    let expected = paddock_lines();
     assert_eq!(lines, expected, "lines.md does not carry paddock's lines");
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// paddock's lines, in order.
+fn paddock_lines() -> Vec<String> {
+    (1..=13)
+        .map(|n| format!("L-K{n}"))
+        .chain((1..=9).map(|n| format!("L-N{n}")))
+        .collect()
+}
+
+/// The files `docs/design/lines/L-*.md` (Issue 586: one file per line), leaving out the one named
+/// `skip`, ordered by the letter of the id and then its number (`L-K2` before `L-K10`), their
+/// texts joined.
+fn lines_doc(skip: &str) -> String {
+    let dir = root().join("docs/design/lines");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("L-") && n.ends_with(".md") && n != skip)
+        .collect();
+    let key = |n: &String| {
+        let id = n.trim_end_matches(".md");
+        let digits = id.trim_start_matches(|c: char| !c.is_ascii_digit());
+        let letter = id[..id.len() - digits.len()].to_string();
+        (letter, digits.parse::<u64>().unwrap_or(0))
+    };
+    names.sort_by_key(key);
+    names
+        .iter()
+        .map(|n| read(&format!("docs/design/lines/{n}")))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A line whose file is removed is missed: each file of `docs/design/lines/` left out in turn
+/// leaves the ids short of paddock's lines (Issue 586).
+#[test]
+fn removing_one_line_file_fails_the_comparison() {
+    let expected = paddock_lines();
+    for id in &expected {
+        let ids: Vec<String> = lines_doc(&format!("{id}.md"))
+            .lines()
+            .filter(|l| l.starts_with("| L-"))
+            .map(|l| {
+                l.trim_start_matches("| ")
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_ne!(ids, expected, "leaving out lines/{id}.md went unnoticed");
+    }
 }
 
 #[test]

@@ -105,9 +105,10 @@ fn the_settings_written_for_a_run_deny_a_write_of_mcp_json_in_its_worktree() {
     );
 
     // 2. Line L-K5 names a holder, not `Open: #137`, and that holder is this test.
-    let lines =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/lines.md"))
-            .unwrap();
+    let lines = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/lines/L-K5.md"),
+    )
+    .unwrap();
     let row = lines
         .lines()
         .find(|l| l.starts_with("| L-K5 "))
