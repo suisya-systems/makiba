@@ -938,12 +938,18 @@ fn beside_the_ledger(
             out.insert(k.clone(), v.clone());
         }
     }
+    // A link at the log's place is never followed: what it leads to is not the record's to
+    // chmod or write.
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(log)
         .map_err(|e| e.to_string())?;
+    if !f.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err(format!("{} is not a regular file", log.display()));
+    }
     // A log that was there already is made private too.
     f.set_permissions(std::fs::Permissions::from_mode(0o600))
         .map_err(|e| e.to_string())?;
