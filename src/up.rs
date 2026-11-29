@@ -643,9 +643,8 @@ fn base_agents_that_may_read(dir: &Path) -> Result<Vec<String>, String> {
     };
     for (socket, e) in unanswered {
         let pid = base::socket_server_pid(&socket);
-        let by = pid.and_then(|p| named.iter().find(|(_, pids)| pids.contains(&p)));
-        match (pid, by) {
-            (Some(pid), Some((session, _))) => println!(
+        match (pid, vouched_by(pid, &named)) {
+            (Some(pid), Some(session)) => println!(
                 "approval key: skipped {}: it did not answer hello as the base ({e}); its server \
                  (pid {pid}; the bases name: {}) belongs to the base of session {session}",
                 socket.display(),
@@ -692,6 +691,16 @@ fn vouched(status: &base::ServerStatus) -> Vec<u32> {
                 .map(|h| h.pid),
         )
         .collect()
+}
+
+/// The session whose base vouches for the process `pid` serving a socket that did not answer
+/// (Issue 672): only one that names exactly that pid. No pid read: none.
+fn vouched_by(pid: Option<u32>, named: &[(String, Vec<u32>)]) -> Option<&str> {
+    let pid = pid?;
+    named
+        .iter()
+        .find(|(_, pids)| pids.contains(&pid))
+        .map(|(session, _)| session.as_str())
 }
 
 /// Whether a failure to connect to a session's socket means the session is stopped: refused (no
@@ -1053,6 +1062,52 @@ pub fn main(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn holder(pid: u32, current: bool, terminals: Option<u64>) -> base::Holder {
+        base::Holder {
+            pid,
+            current,
+            terminals,
+        }
+    }
+
+    /// Issue 672: a core vouches for its own pid, a current holder (with live terminals or
+    /// not) and an older holder running none; not for an older holder with live terminals or
+    /// one whose count it does not give.
+    #[test]
+    fn a_core_vouches_for_itself_its_current_holder_and_an_empty_older_one() {
+        let status = base::ServerStatus {
+            pid: Some(10),
+            holders: vec![
+                holder(11, true, Some(3)),
+                holder(12, false, Some(0)),
+                holder(13, false, Some(2)),
+                holder(14, false, None),
+            ],
+        };
+        assert_eq!(vouched(&status), vec![10, 11, 12]);
+        let no_pid = base::ServerStatus {
+            pid: None,
+            holders: vec![holder(11, true, Some(0))],
+        };
+        assert_eq!(vouched(&no_pid), vec![11]);
+    }
+
+    /// Issue 672: a socket that did not answer is vouched for only by a base naming exactly
+    /// the pid serving it; another pid, beside an eligible one, is not; no pid read, none.
+    #[test]
+    fn only_the_named_pid_is_vouched_for() {
+        let named = vec![
+            ("makiba".to_string(), vec![10, 11]),
+            ("other".to_string(), vec![20]),
+        ];
+        assert_eq!(vouched_by(Some(10), &named), Some("makiba"));
+        assert_eq!(vouched_by(Some(11), &named), Some("makiba"));
+        assert_eq!(vouched_by(Some(20), &named), Some("other"));
+        assert_eq!(vouched_by(Some(12), &named), None);
+        assert_eq!(vouched_by(None, &named), None);
+        assert_eq!(vouched_by(Some(10), &[]), None);
+    }
 
     /// A state folder whose dispatcher row names `row_pid` with a heartbeat a minute old, and
     /// whose lock file holds `lock_pid`.
