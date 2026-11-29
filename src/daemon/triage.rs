@@ -40,6 +40,18 @@ struct Outcome {
     projects: Vec<(String, String)>,
     /// The same scan with no cut (Issue 256): every candidate found ready. Null when it failed.
     every: Value,
+    /// The open Issues a merged pull request names as built (Issue 745), taken out of the scan.
+    built: Vec<Built>,
+}
+
+/// An open Issue a merged pull request of its repository names as built (Issue 745).
+struct Built {
+    repo: String,
+    issue: i64,
+    title: Value,
+    pr: i64,
+    /// How the pull request names it.
+    how: &'static str,
 }
 
 struct Job {
@@ -363,6 +375,81 @@ fn repo_with_git(
     owner_repo_from_url(origin)
 }
 
+/// Merged pull requests read for the built check (Issue 745), most recently updated first: wider
+/// than the recent merges of the follow-up axis, which an Issue built some merges back is behind.
+const BUILT_MERGES: usize = 100;
+
+/// The home Issue numbers a `#N` of `title` names: not one preceded by a word character or `/`
+/// (`owner/repo#N`, `a#1`), nor followed by one.
+fn title_refs(title: &str) -> BTreeSet<i64> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = BTreeSet::new();
+    for (i, _) in title.match_indices('#') {
+        if title[..i]
+            .chars()
+            .next_back()
+            .is_some_and(|p| word(p) || p == '/')
+        {
+            continue;
+        }
+        let rest = &title[i + 1..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if end == 0 || rest[end..].chars().next().is_some_and(word) {
+            continue;
+        }
+        if let Ok(n) = rest[..end].parse() {
+            out.insert(n);
+        }
+    }
+    out
+}
+
+/// Take out of `b` every open Issue that one of `merges` names as built: in its title or with a
+/// closing keyword. An Issue opened after the merge was not built by it; the newest merge that
+/// names an Issue is the one reported.
+fn take_built(b: &mut wd::Bundle, repo: &str, merges: &[Value]) -> Vec<Built> {
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let mut newest: Vec<&Value> = merges.iter().collect();
+    newest.sort_by_key(|p| std::cmp::Reverse(text(p, "mergedAt")));
+    let mut built = Vec::new();
+    b.issues.retain(|issue| {
+        let Some(n) = issue.get("number").and_then(Value::as_i64) else {
+            return true;
+        };
+        let created = text(issue, "createdAt");
+        let hit = newest.iter().find_map(|pr| {
+            let (title, at) = (text(pr, "title"), text(pr, "mergedAt"));
+            if !created.is_empty() && !at.is_empty() && created > at {
+                return None;
+            }
+            let how = if title_refs(&title).contains(&n) {
+                "it names the Issue in its title"
+            } else if wd::refs::pr_close_refs(&format!("{title}\n{}", text(pr, "body")))
+                .contains(&n)
+            {
+                "it closes the Issue with a closing keyword"
+            } else {
+                return None;
+            };
+            Some((pr.get("number").and_then(Value::as_i64)?, how))
+        });
+        let Some((pr, how)) = hit else {
+            return true;
+        };
+        built.push(Built {
+            repo: repo.to_string(),
+            issue: n,
+            title: issue.get("title").cloned().unwrap_or(Value::Null),
+            pr,
+            how,
+        });
+        false
+    });
+    built
+}
+
 /// One scan. `None`: cancelled.
 fn scan(
     f: &mut GhFetch,
@@ -383,10 +470,13 @@ fn scan(
             None => norepo.push(slug.clone()),
         }
     }
-    let run = |f: &mut GhFetch| -> std::result::Result<(Value, Value), String> {
+    let mut built = Vec::new();
+    let mut run = |f: &mut GhFetch| -> std::result::Result<(Value, Value), String> {
         let (mut bundles, mut t) = (Vec::new(), Truncation::default());
         for r in &repos {
-            let (b, tr) = wd::gather(f, r, None, &Limits::default())?;
+            let (mut b, tr) = wd::gather(f, r, None, &Limits::default())?;
+            let merges = f.recent_merges(r, BUILT_MERGES)?;
+            built.extend(take_built(&mut b, r, &merges));
             bundles.push(b);
             t = t.or(tr);
         }
@@ -440,6 +530,7 @@ fn scan(
         norepo,
         projects: of,
         every,
+        built,
     })
 }
 
@@ -649,6 +740,19 @@ fn shown(o: &Outcome, goals: &Path) -> Value {
             d["issue"].clone(),
             d["title"].clone(),
             "goal_clause_unreadable",
+            reason,
+        );
+    }
+    for b in &o.built {
+        let reason = format!(
+            "built by merged pull request #{} ({}); close the Issue instead of dispatching it",
+            b.pr, b.how
+        );
+        leave(
+            &json!(b.repo),
+            json!(b.issue),
+            b.title.clone(),
+            "built_by_merged_pr",
             reason,
         );
     }
