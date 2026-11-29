@@ -117,4 +117,14 @@ pub const USES: &[Use] = &[
         params: &[],
         result: &[],
     },
+    Use {
+        method: "server.status",
+        params: &[],
+        result: &[
+            f("pid", "integer"),
+            f("holders[].pid", "integer"),
+            f("holders[].current", "boolean"),
+            f("holders[].terminals", "integer"),
+        ],
+    },
 ];
