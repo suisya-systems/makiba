@@ -39,8 +39,19 @@ const SKIPPED: &[&str] = &[
     "builtin", "nohup", "nice", "sudo", "doas", "env",
 ];
 
-/// The options of `xargs` that take the next word as their value.
-const XARGS_VALUED: &[&str] = &["-I", "-n", "-P", "-L", "-s", "-d", "-E", "-a", "-i", "-l"];
+/// The options of a wrapper (or `xargs`) that take the next word as their value.
+fn valued(wrapper: &str) -> &'static [&'static str] {
+    match wrapper {
+        "xargs" => &["-I", "-n", "-P", "-L", "-s", "-d", "-E", "-a", "-i", "-l"],
+        "sudo" => &["-u", "-g", "-h", "-p", "-C", "-D", "-r", "-t", "-U", "-T"],
+        "doas" => &["-u", "-C"],
+        "env" => &["-u", "-C"],
+        "nice" => &["-n"],
+        "time" => &["-f", "-o"],
+        "exec" => &["-a"],
+        _ => &[],
+    }
+}
 
 pub fn check(payload: &Value) -> Result<(), Refusal> {
     if super::field(payload, "/tool_name") != "Bash" {
@@ -82,15 +93,21 @@ fn scan(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
     let mut mine: Vec<Command> = Vec::new();
     let mut cmd: Command = Vec::new();
     let mut word: Option<Word> = None;
-    // The next word is a redirection's operand, not an argument.
-    let mut operand = false;
+    // The next word is a redirection's operand, not an argument: `Some(None)` a plain one,
+    // `Some(Some(dash))` a here-document's delimiter (`<<`, or `<<-` when dash).
+    let mut operand: Option<Option<bool>> = None;
+    // The here-documents whose bodies start at the next newline: delimiter, quoted, dash.
+    let mut heredocs: Vec<(String, bool, bool)> = Vec::new();
     let mut i = 0;
-    let end_word = |word: &mut Option<Word>, cmd: &mut Command, operand: &mut bool| {
+    let end_word = |word: &mut Option<Word>,
+                    cmd: &mut Command,
+                    operand: &mut Option<Option<bool>>,
+                    heredocs: &mut Vec<(String, bool, bool)>| {
         if let Some(w) = word.take() {
-            if *operand {
-                *operand = false;
-            } else {
-                cmd.push(w);
+            match operand.take() {
+                None => cmd.push(w),
+                Some(None) => {}
+                Some(Some(dash)) => heredocs.push((w.text.clone(), w.raw != w.text, dash)),
             }
         }
     };
@@ -103,19 +120,50 @@ fn scan(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
         let c = chars[i];
         match c {
             ' ' | '\t' => {
-                end_word(&mut word, &mut cmd, &mut operand);
+                end_word(&mut word, &mut cmd, &mut operand, &mut heredocs);
                 i += 1;
             }
-            '\n' | ';' | '|' | '(' | ')' => {
-                end_word(&mut word, &mut cmd, &mut operand);
+            '\n' => {
+                end_word(&mut word, &mut cmd, &mut operand, &mut heredocs);
                 end_cmd(&mut cmd, &mut mine);
-                operand = false;
+                operand = None;
+                i += 1;
+                // The bodies of the here-documents opened on this line: text, not commands,
+                // apart from the substitutions of a body whose delimiter is not quoted.
+                for (delim, quoted, dash) in std::mem::take(&mut heredocs) {
+                    let mut body = String::new();
+                    while i < chars.len() {
+                        let stop = (i..chars.len())
+                            .find(|&j| chars[j] == '\n')
+                            .unwrap_or(chars.len());
+                        let line: String = chars[i..stop].iter().collect();
+                        i = (stop + 1).min(chars.len());
+                        let seen = if dash {
+                            line.trim_start_matches('\t')
+                        } else {
+                            &line
+                        };
+                        if seen == delim {
+                            break;
+                        }
+                        body.push_str(&line);
+                        body.push('\n');
+                    }
+                    if !quoted {
+                        ok &= substitutions(&body, depth + 1, out);
+                    }
+                }
+            }
+            ';' | '|' | '(' | ')' => {
+                end_word(&mut word, &mut cmd, &mut operand, &mut heredocs);
+                end_cmd(&mut cmd, &mut mine);
+                operand = None;
                 i += 1;
             }
             '&' if chars.get(i + 1) != Some(&'>') => {
-                end_word(&mut word, &mut cmd, &mut operand);
+                end_word(&mut word, &mut cmd, &mut operand, &mut heredocs);
                 end_cmd(&mut cmd, &mut mine);
-                operand = false;
+                operand = None;
                 i += 1;
             }
             '&' | '>' | '<' => {
@@ -126,11 +174,21 @@ fn scan(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
                 {
                     word = None;
                 }
-                end_word(&mut word, &mut cmd, &mut operand);
-                while i < chars.len() && matches!(chars[i], '&' | '>' | '<' | '|') {
+                end_word(&mut word, &mut cmd, &mut operand, &mut heredocs);
+                let from = i;
+                while i < chars.len() && matches!(chars[i], '&' | '>' | '<' | '|' | '-') {
+                    // A `-` belongs to the operator only as `<<-`.
+                    if chars[i] == '-' && chars[from..i].iter().collect::<String>() != "<<" {
+                        break;
+                    }
                     i += 1;
                 }
-                operand = true;
+                let op: String = chars[from..i].iter().collect();
+                operand = Some(match op.as_str() {
+                    "<<" => Some(false),
+                    "<<-" => Some(true),
+                    _ => None,
+                });
             }
             '#' if word.is_none() => {
                 while i < chars.len() && chars[i] != '\n' {
@@ -222,7 +280,7 @@ fn scan(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
             }
         }
     }
-    end_word(&mut word, &mut cmd, &mut operand);
+    end_word(&mut word, &mut cmd, &mut operand, &mut heredocs);
     end_cmd(&mut cmd, &mut mine);
     // The bodies of eval and bash -c, as commands of their own.
     let mut bodies = Vec::new();
@@ -270,8 +328,13 @@ fn expansion(chars: &[char], i: usize, depth: usize, out: &mut Vec<Command>) -> 
             ((close + 1).min(chars.len()), ok)
         }
         Some('{') => {
+            // `${X:-$(...)}` runs the substitution in its word: the body is read for those.
             let close = closing(chars, i + 2, '{', '}');
-            ((close + 1).min(chars.len()), true)
+            let body: String = chars[i + 2..close.min(chars.len())].iter().collect();
+            (
+                (close + 1).min(chars.len()),
+                substitutions(&body, depth + 1, out),
+            )
         }
         Some(&n) if n.is_ascii_alphanumeric() || "_@*#?$!-".contains(n) => {
             let mut j = i + 2;
@@ -285,6 +348,27 @@ fn expansion(chars: &[char], i: usize, depth: usize, out: &mut Vec<Command>) -> 
         // A `$` the shell keeps as it is.
         _ => (i + 1, true),
     }
+}
+
+/// The command substitutions inside `text` (a `${...}` body, an unquoted here-document's body),
+/// scanned into `out`; false when they nest too deep. Quotes are not followed, which only leans
+/// to refusing.
+fn substitutions(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let mut ok = true;
+    let mut j = 0;
+    while j < chars.len() {
+        match chars[j] {
+            '\\' => j += 2,
+            '$' | '`' => {
+                let (next, inner) = expansion(&chars, j, depth, out);
+                ok &= inner;
+                j = next.max(j + 1);
+            }
+            _ => j += 1,
+        }
+    }
+    ok
 }
 
 /// The index of the `close` that ends a group opened just before `from`, past nested groups,
@@ -352,7 +436,7 @@ fn name_at(c: &[Word], from: usize) -> usize {
             while let Some(o) = c.get(i) {
                 if o.text.starts_with('-') && o.text.len() > 1 {
                     i += 1;
-                    if base == "xargs" && XARGS_VALUED.contains(&o.text.as_str()) {
+                    if valued(base).contains(&o.text.as_str()) {
                         i += 1;
                     }
                 } else if base == "env" && assignment(o) {
@@ -371,14 +455,15 @@ fn name_at(c: &[Word], from: usize) -> usize {
 /// The recursive rm of command `c` whose path expands, if there is one: the rm as written, and
 /// the path that expands.
 fn expanding_rm(c: &[Word]) -> Option<(String, String)> {
-    let mut starts = vec![name_at(c, 0)];
+    // Each start, and whether it is a find clause, which a `;` or `+` word ends.
+    let mut starts = vec![(name_at(c, 0), false)];
     // find's -exec, -execdir, -ok and -okdir run a command of their own.
     for (j, w) in c.iter().enumerate() {
         if matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
-            starts.push(name_at(c, j + 1));
+            starts.push((name_at(c, j + 1), true));
         }
     }
-    for s in starts {
+    for (s, clause) in starts {
         let Some(name) = c.get(s) else { continue };
         if basename(&name.text) != "rm" {
             continue;
@@ -388,7 +473,7 @@ fn expanding_rm(c: &[Word]) -> Option<(String, String)> {
         let mut expanding = None;
         let mut end = c.len();
         for (j, w) in c.iter().enumerate().skip(s + 1) {
-            if matches!(w.text.as_str(), ";" | "+") && !w.expands {
+            if clause && matches!(w.text.as_str(), ";" | "+") && !w.expands {
                 end = j;
                 break;
             }
@@ -466,5 +551,30 @@ mod tests {
         ] {
             assert!(!refused(c), "{c:?} refused");
         }
+    }
+
+    /// Here-documents, `${...}` bodies, wrappers' valued options and rm operands `+` and `;`.
+    #[test]
+    fn heredocs_parameter_bodies_wrapper_values_and_find_clauses() {
+        let wrong: Vec<&str> = [
+            ("cat <<'EOF'\nrm -rf \"$X\"\nEOF", false),
+            ("echo \"${X:-$(rm -rf \"$TMPDIR/build\")}\"", true),
+            ("nice -n 5 rm -rf \"$TMPDIR/build\"", true),
+            ("rm -rf + \"$TMPDIR/build\"", true),
+            ("cat <<EOF\nrm -rf $X\nEOF\nrm -rf /tmp/a", false),
+            ("cat <<-\"EOF\"\nrm -rf $X\n\tEOF\nrm -rf $Y", true),
+            ("cat <<EOF\n$(rm -rf \"$X\")\nEOF", true),
+            ("cat <<< \"$X\"; rm -rf /tmp/a", false),
+            ("sudo -u root rm -rf \"$X\"", true),
+            ("env -u HOME A=1 rm -rf \"$X\"", true),
+            ("time -o t.log rm -rf $X", true),
+            ("echo \"${X:-plain}\"", false),
+            ("find . -exec rm -rf {} \\; -print $X", false),
+        ]
+        .into_iter()
+        .filter(|(c, want)| refused(c) != *want)
+        .map(|(c, _)| c)
+        .collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 }
