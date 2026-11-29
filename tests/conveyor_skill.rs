@@ -28,14 +28,23 @@ fn skill() -> String {
     read("skills/conveyor/SKILL.md")
 }
 
-/// The verbs and the agents' tools of spec section 12's table.
+/// The verbs and the agents' tools of spec section 12's table, one file per verb in
+/// `docs/design/spec/verbs/` (Issue 586).
 fn verb_table() -> (BTreeSet<String>, BTreeSet<String>) {
-    let spec = read("docs/design/spec.md");
-    let start = spec.find("\n## 12.").expect("spec.md has no section 12");
-    let end = start + spec[start..].find("\n## 13.").expect("no section 13");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/spec/verbs");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".md"))
+        .collect();
+    names.sort();
+    let text: String = names
+        .iter()
+        .map(|n| read(&format!("docs/design/spec/verbs/{n}")) + "\n")
+        .collect();
     let tick = Regex::new(r"^`([a-z]+)`").unwrap();
     let (mut verbs, mut tools) = (BTreeSet::new(), BTreeSet::new());
-    for line in spec[start..end].lines().filter(|l| l.starts_with("| ")) {
+    for line in text.lines().filter(|l| l.starts_with("| ")) {
         let cells: Vec<&str> = line.trim_matches('|').split(" | ").map(str::trim).collect();
         if let Some(c) = tick.captures(cells[0]) {
             verbs.insert(c[1].to_string());

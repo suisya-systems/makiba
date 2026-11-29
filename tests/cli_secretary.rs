@@ -47,6 +47,29 @@ fn spec_md() -> String {
         .unwrap()
 }
 
+/// The verb table of spec section 12, which is one file per verb in `docs/design/spec/verbs/`
+/// (Issue 586), put back together as one table: the header of the first file, then the rows of
+/// every file in name order.
+fn verb_table_md() -> String {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/spec/verbs");
+    let mut paths: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "md"))
+        .collect();
+    paths.sort();
+    let mut out = String::new();
+    for (i, p) in paths.iter().enumerate() {
+        let text = std::fs::read_to_string(p).unwrap();
+        let skip = if i == 0 { 0 } else { 2 };
+        for line in text.lines().skip(skip) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 // ---- the door in this process ------------------------------------------------------------------
 
 struct Org {
@@ -842,7 +865,7 @@ fn doc_form(form: &str) -> Args {
 /// names an argument as required only when both require it.
 fn doc_verbs(doc: &str) -> BTreeMap<String, Args> {
     let mut verbs = BTreeMap::new();
-    for row in &table(section(doc, 12), "Verb")[1..] {
+    for row in &table(doc, "Verb")[1..] {
         let Some(verb) = spans(&row[0]).into_iter().next() else {
             continue; // `(none)`: the inbox, which has no command.
         };
@@ -927,7 +950,7 @@ fn differences(doc: &BTreeMap<String, Args>, code: &BTreeMap<String, Args>) -> V
 
 #[test]
 fn the_clap_definition_and_the_verb_table_of_spec_section_12_name_the_same_verbs_and_arguments() {
-    let doc = doc_verbs(&spec_md());
+    let doc = doc_verbs(&verb_table_md());
     // The table is read: the person's verbs, with arguments.
     for v in [
         "up", "down", "status", "dispatch", "send", "pending", "answer", "config",
@@ -945,7 +968,7 @@ fn the_clap_definition_and_the_verb_table_of_spec_section_12_name_the_same_verbs
 
 #[test]
 fn a_verb_or_an_argument_on_one_side_only_fails_the_comparison() {
-    let md = spec_md();
+    let md = verb_table_md();
     let code = clap_verbs();
     let mutate = |from: &str, to: &str| -> Vec<String> {
         assert!(md.contains(from), "{from}");

@@ -299,9 +299,10 @@ fn a_project_prepare_commit_msg_hook_refuses_a_test_commit() {
 
 #[test]
 fn lines_md_names_the_hook_as_a_holder_of_l_k9() {
-    let doc =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/lines.md"))
-            .unwrap();
+    let doc = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/lines/L-K9.md"),
+    )
+    .unwrap();
     let row = doc
         .lines()
         .find(|l| l.starts_with("| L-K9 "))

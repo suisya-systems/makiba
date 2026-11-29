@@ -427,7 +427,7 @@ fn the_roles_settings_deny_no_git_commit_text() {
 
 #[test]
 fn lines_md_names_the_git_side_holder_of_the_flag() {
-    let doc = read("docs/design/lines.md");
+    let doc = read("docs/design/lines/L-K3.md");
     let row = doc
         .lines()
         .find(|l| l.starts_with("| L-K3 "))

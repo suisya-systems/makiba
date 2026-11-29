@@ -1,0 +1,3 @@
+| Status field | Source |
+| --- | --- |
+| `anomalies[].notice` | null when its raise told nobody (`suppressed`, or no notice written); else the notice of the raise (Issue 406): the first `message_sent` of `makibad` after the raise, about the same run or none, whose `messages` row is a `notice` to `secretary`, with no other `anomaly_raised` or `worker_spawn_failed` of that run between them; an object of `to` (`messages.recipient`), `state` (`delivered` when its `event_deliveries` row is `delivered`, else `queued`), `written_at` (the event's `occurred_at`) and `delivered_at` (`event_deliveries.delivered_at` when `delivered`, else null). The body is not shown |

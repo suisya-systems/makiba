@@ -161,11 +161,12 @@ fn written() -> &'static Written {
     })
 }
 
-/// The row of `docs/design/lines.md` whose line id is `id`.
+/// The row of the line whose id is `id`: its own file, `docs/design/lines/<id>.md` (Issue 586).
 fn row(id: &str) -> String {
-    let lines =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/lines.md"))
-            .unwrap();
+    let lines = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("docs/design/lines/{id}.md")),
+    )
+    .unwrap_or_default();
     lines
         .lines()
         .find(|l| l.starts_with(&format!("| {id} ")))

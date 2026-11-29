@@ -300,10 +300,12 @@ fn an_agent_key_cannot_change_the_list() {
 /// 5. Lines L-K2 and L-K7 name this holder and no longer the Issue.
 #[test]
 fn lines_k2_and_k7_name_this_holder() {
-    let doc =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/lines.md"))
-            .unwrap();
     for id in ["L-K2", "L-K7"] {
+        // One file per line (Issue 586).
+        let doc = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("docs/design/lines/{id}.md")),
+        )
+        .unwrap_or_default();
         let row = doc
             .lines()
             .find(|l| l.starts_with(&format!("| {id} ")))

@@ -223,8 +223,10 @@ fn plain(s: &str) -> bool {
         && !s.contains("..")
 }
 
-/// Write the snapshot of the run `task`: the base is the project clone's `origin/<branch>` (or
-/// its local branch), the head the run's `HEAD`, both commit ids read by makibad.
+/// Write the snapshot of the run `task`: the base is the branch's own (Issue 779), the merge-base
+/// of the run's `HEAD` with the project clone's `origin/<branch>` (or its local branch), so a
+/// `main` that moved on after the branch started is neither named nor diffed from; the head is
+/// the run's `HEAD`; both commit ids read by makibad.
 pub fn snapshot(
     places: &Places,
     task: &str,
@@ -257,12 +259,12 @@ pub fn snapshot(
             .ok()
             .filter(|s| !s.is_empty())
     };
-    let base = at_clone(&format!("refs/remotes/origin/{branch}"))
+    let tip = at_clone(&format!("refs/remotes/origin/{branch}"))
         .or_else(|| at_clone(&format!("refs/heads/{branch}")))
         .ok_or_else(|| format!("the project clone {} has no {branch}", clone.display()))?;
     let head = run_repo::commit(&gitdir, workplace, "HEAD")
         .ok_or("the run's repository has no commit at HEAD")?;
-    let since = run_repo::read(&gitdir, workplace, &["merge-base", &base, &head])?;
+    let base = run_repo::read(&gitdir, workplace, &["merge-base", &tip, &head])?;
     let top = super::prepare::tmp_root(&places.settings);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -290,7 +292,7 @@ pub fn snapshot(
         "--no-ext-diff",
         "--no-textconv",
         "--no-color",
-        &since,
+        &snap.base,
         &snap.head,
     ]);
     let d = diff.output().map_err(|e| format!("git diff: {e}"))?;
@@ -308,7 +310,7 @@ pub fn snapshot(
             "--no-renames",
             "--no-ext-diff",
             "--no-textconv",
-            &since,
+            &snap.base,
             &snap.head,
         ])
         .output()
