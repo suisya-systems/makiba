@@ -19,6 +19,27 @@ use std::path::Path;
 /// The marker folder under `<state>/git-hooks`: one file per task holding the grant (a).
 pub const SUITE_GRANT: &str = "suite-grant";
 
+/// The marker folder of the organization whose state folder is `state`:
+/// `<state>/git-hooks/suite-grant`, where `prepare::hooks_dir` puts the hooks path.
+pub fn marker_dir(state: &Path) -> std::path::PathBuf {
+    state.join("git-hooks").join(SUITE_GRANT)
+}
+
+/// Writes the marker of `task`'s grant `event` in `dir` at once, so that the worker's hook does
+/// not wait for makibad's next pass; the pass makes the folder agree with the ledger again.
+pub fn write_marker(dir: &Path, task: &str, event: i64) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join(task), format!("{event}\n"))
+}
+
+/// Removes the marker of `task` from `dir` at once, if it is there.
+pub fn remove_marker(dir: &Path, task: &str) -> std::io::Result<()> {
+    match std::fs::remove_file(dir.join(task)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// The programs whose process in a worktree is a suite that runs there.
 pub const SUITE_PROGRAMS: &[&str] = &["cargo", "cargo-nextest"];
 

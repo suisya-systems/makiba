@@ -2085,6 +2085,11 @@ fn report(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
     if let super::ahead::Report::Design(_, wait) = &ahead {
         super::ahead::design_reported(w, task, wait).map_err(internal)?;
     }
+    // A worker's done or blocked report ends its full-suite grant (Issue 667): its marker goes at
+    // once, not at makibad's next pass.
+    if role == Role::Worker && state != "start" {
+        suite_marker(w, task, None);
+    }
     if state == "done" {
         let from: Option<String> = w
             .conn()
@@ -2176,6 +2181,7 @@ fn suite(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
                         ..Default::default()
                     })
                     .map_err(internal)?;
+                suite_marker(w, task, Some(event));
                 Ok(json!({
                     "granted": true,
                     "task": task,
@@ -2249,7 +2255,29 @@ fn suite(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
             ..Default::default()
         })
         .map_err(internal)?;
+    suite_marker(w, task, None);
     Ok(json!({"released": grant.is_some(), "task": task, "event": event}))
+}
+
+/// The full-suite marker of `task` written (`Some` grant event) or removed (`None`) at once, in
+/// the state folder of `w`'s database, so that the worker's hook agrees with the ledger before
+/// makibad's next pass (`prepare::suite_markers`), which repairs what this could not do. A
+/// failure is logged, not answered: the ledger holds the grant.
+fn suite_marker(w: &StateWriter, task: &str, event: Option<i64>) {
+    let Ok(db) = db_file(w) else {
+        return;
+    };
+    let Some(state) = db.parent() else {
+        return;
+    };
+    let dir = super::suite::marker_dir(state);
+    let done = match event {
+        Some(e) => super::suite::write_marker(&dir, task, e),
+        None => super::suite::remove_marker(&dir, task),
+    };
+    if let Err(e) = done {
+        eprintln!("makibad: the full-suite marker of {task}: {e}");
+    }
 }
 
 /// A message to the worker `recipient` of a run in `review` sends it back to work (Issue 654):

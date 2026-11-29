@@ -159,11 +159,18 @@ pub fn full_suite(words: &str) -> bool {
         }
         _ => return false,
     }
-    !w[i..].iter().take_while(|x| **x != "--").any(|x| {
+    // Cargo selects the union of the targets named: `--all-targets` or `--tests` beside a narrowing
+    // option still runs every test target.
+    let options: Vec<&str> = w[i..].iter().copied().take_while(|x| *x != "--").collect();
+    let wide = options
+        .iter()
+        .any(|x| matches!(*x, "--all-targets" | "--tests"));
+    let narrowed = options.iter().any(|x| {
         NARROW
             .iter()
             .any(|n| *x == *n || x.starts_with(&format!("{n}=")))
-    })
+    });
+    wide || !narrowed
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -207,10 +214,15 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
         return Ok(());
     }
     let (segments, assigns) = super::shell::segments_and_assignments(&command);
-    let Some(matched) = segments.iter().find_map(|s| {
-        let words = super::shell::expand(s, &assigns).replace(['"', '\'', '\\'], "");
-        full_suite(&words).then(|| s.trim().to_string())
-    }) else {
+    let suites: Vec<String> = segments
+        .iter()
+        .filter(|s| {
+            let words = super::shell::expand(s, &assigns).replace(['"', '\'', '\\'], "");
+            full_suite(&words)
+        })
+        .map(|s| s.trim().to_string())
+        .collect();
+    let Some(matched) = suites.first().cloned() else {
         return Ok(());
     };
     let dir = folder(payload);
@@ -250,6 +262,17 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
             ),
         ));
     }
+    if suites.len() > 1 {
+        return Err(Refusal::new(
+            ONE,
+            command.trim(),
+            format!(
+                "this command runs the full suite {} times; one full suite at a time: run it once",
+                suites.len()
+            ),
+        )
+        .at(matched));
+    }
     if crate::daemon::suite::running(Path::new(&top)) {
         return Err(Refusal::new(
             ONE,
@@ -281,6 +304,8 @@ mod tests {
             "(cargo test",
             "nice -n 5 cargo test",
             "cargo nextest run -E test(x)",
+            "cargo test --all-targets --lib",
+            "cargo nextest run --lib --tests",
         ] {
             assert!(full_suite(full), "{full} is the full suite");
         }
