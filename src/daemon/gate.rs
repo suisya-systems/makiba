@@ -26,7 +26,11 @@
 //!
 //! Edited tests (Issue 282): a test that was there before the test commit, is not declared and
 //! differs at head is reported (`edited_tests`); under `acceptance` such a pull request is refused,
-//! under `human` the person is asked. A test kept outside a folder `tests` is not seen.
+//! under `human` the person is asked. Issue 694: a Rust source file outside a folder `tests` is
+//! an edited test, named by its path, when the pull request's own diff removes or rewrites a line
+//! at or after the first `#[cfg(test)]` line of the file at the merge base; added lines alone are
+//! not. Not seen: a `#[test]` outside `#[cfg(test)]`, a test module in a file of its own, and a
+//! test of another language kept outside a folder `tests`.
 //!
 //! Test helpers (Issue 513, docs/design/helper-fix.md option D): no rule tells a helper repaired
 //! from a helper weakened, so three lists ask the person's key under either mode, each path with
@@ -1271,9 +1275,77 @@ pub fn diff_stat(
 }
 
 /// A file under a folder `tests`: what the gate reports when a pull request edits it without
-/// declaring it. Tests kept elsewhere (inline unit tests) are not seen.
+/// declaring it. Unit tests in a Rust source file are read by `unit_tests_edited` (Issue 694).
 fn is_test(path: &str) -> bool {
     path.starts_with("tests/") || path.contains("/tests/")
+}
+
+/// Issue 694: the pull request's own diff of the Rust source file `path` (from `mb`, the merge
+/// base of the base and the head, to `head`) removes or rewrites a line (a `-` line) at or after
+/// the first `#[cfg(test)]` line of the file at `mb`. Lines only added (a new unit test) are not,
+/// nor is a file with no such line at `mb`. The text is read as lines, not as Rust: a `#[test]`
+/// outside a `#[cfg(test)]` module, and a test module kept in a file of its own
+/// (`#[cfg(test)] mod tests;` names it, its file is not read), are not seen. A git that fails
+/// is an error.
+fn unit_tests_edited(
+    repo: &Path,
+    mb: &str,
+    old: &(String, String),
+    head: &str,
+    path: &str,
+) -> Result<bool, Reject> {
+    let text = git(repo, &["cat-file", "blob", &old.1])?;
+    let Some(first) = text
+        .lines()
+        .position(|l| l.trim_start().starts_with("#[cfg(test)]"))
+        .map(|i| i + 1)
+    else {
+        return Ok(false);
+    };
+    let spec = format!(":(literal){path}");
+    let diff = git(
+        repo,
+        &[
+            "diff",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--text",
+            "--no-color",
+            "-U0",
+            "--inter-hunk-context=0",
+            mb,
+            head,
+            "--",
+            &spec,
+        ],
+    )?;
+    // Walk the hunks: `@@ -start[,count] ...` sets the old file's line; a `-` line removes it, a
+    // context line (` `, or empty under `diff.suppressBlankEmpty`) passes it, and a `+` line or a
+    // `\ No newline` mark does not move it. The lines before the first hunk are the file's header.
+    // An unreadable hunk header counts as a removal there: never let it pass unseen.
+    let mut line: Option<usize> = None;
+    for l in diff.lines() {
+        if let Some(h) = l.strip_prefix("@@ -") {
+            match h.split([',', ' ']).next().map(str::parse::<usize>) {
+                Some(Ok(s)) => line = Some(s),
+                _ => return Ok(true),
+            }
+            continue;
+        }
+        let Some(n) = line.as_mut() else {
+            continue;
+        };
+        if l.starts_with('-') {
+            if *n >= first {
+                return Ok(true);
+            }
+            *n += 1;
+        } else if !l.starts_with('+') && !l.starts_with('\\') {
+            *n += 1;
+        }
+    }
+    Ok(false)
 }
 
 /// The tests a pull request edited after its test commit (Issue 282, belt.md section 5 line 5):
@@ -1284,6 +1356,10 @@ fn is_test(path: &str) -> bool {
 /// holds exactly as `base` does (the base brought that change, as in `check_protected`). A new
 /// test is not an edited one. A moved test is reported at the path it left. With a test commit, a
 /// test helper that is not infrastructure is left out too (Issue 513: `helper_changes`).
+/// Issue 694: a Rust source file outside `tests/` that those filters keep is an edited test, named
+/// by its path, when the pull request's own diff of it removes or rewrites a line at or after the
+/// first `#[cfg(test)]` line of the file at the merge base (`unit_tests_edited`). Known limits: a
+/// `#[test]` outside `#[cfg(test)]`, and a test module in a file of its own, are not seen.
 pub fn edited_tests(
     repo: &Path,
     base: &str,
@@ -1305,13 +1381,35 @@ pub fn edited_tests(
     );
     // Issue 513: with a test commit, a test helper is no edited test (`helper_changes` reads it).
     let helper_route = msha.is_some();
-    Ok(tp
+    let kept: Vec<&String> = tp
         .iter()
-        .filter(|(p, _)| is_test(p) && !(helper_route && route_helper(p)))
+        .filter(|(p, _)| is_test(p) || p.ends_with(".rs"))
+        .filter(|(p, _)| !(helper_route && is_test(p) && route_helper(p)))
         .filter(|(p, _)| !manifest.iter().any(|m| under(p, m)) && !by_test_commit.contains(*p))
         .filter(|(p, e)| th.get(*p) != Some(*e) && th.get(*p) != tb.get(*p))
-        .map(|(p, _)| p.clone())
-        .collect())
+        .map(|(p, _)| p)
+        .collect();
+    // Issue 694: a Rust source file is read against the merge base, the pull request's own diff.
+    let mut mb_tree: Option<(String, Tree)> = None;
+    let mut out = Vec::new();
+    for p in kept {
+        if !is_test(p) {
+            if mb_tree.is_none() {
+                let mb = git(repo, &["merge-base", base, head])?.trim().to_string();
+                let t = tree(repo, &mb)?;
+                mb_tree = Some((mb, t));
+            }
+            let Some((mb, tm)) = mb_tree.as_ref() else {
+                continue;
+            };
+            match tm.get(p) {
+                Some(old) if unit_tests_edited(repo, mb, old, head, p)? => {}
+                _ => continue,
+            }
+        }
+        out.push(p.clone());
+    }
+    Ok(out)
 }
 
 // ---- the language check (Issue 339) -----------------------------------------------------------
