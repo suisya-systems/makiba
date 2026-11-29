@@ -2133,8 +2133,6 @@ fn report(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
     // once, not at makibad's next pass.
     if role == Role::Worker && state != "start" {
         suite_marker(w, task, None);
-        // The grant it ended goes to the first queued run (Issue 749).
-        suite_hand_off(w).map_err(internal)?;
     }
     if state == "done" {
         let from: Option<String> = w
@@ -2183,6 +2181,11 @@ fn report(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
                 [task],
             )
             .map_err(internal)?;
+    }
+    // The grant it ended goes to the first queued run (Issue 749), after the report has moved its
+    // own run: the reporter may be that run, and the hand-off sends it back to work.
+    if role == Role::Worker && state != "start" {
+        suite_hand_off(w).map_err(internal)?;
     }
     Ok(json!({"id": id}))
 }
