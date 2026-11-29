@@ -233,6 +233,36 @@ impl Org {
         }
     }
 
+    /// Run the pass until the CI-passed notice of `repo#5` at `head` is written, and after each
+    /// pass wait until three more state reads of `repo#5` have been logged. The read a passed
+    /// result waits for must begin after the pass that received it (Issue 748): the second of
+    /// those reads began after the first ended, and the third begins only once the second was
+    /// sent, so the next pass holds a read of the head however slow the stand-in answers.
+    fn until_passed_notice_read(&mut self, home: &Path, repo: &str, head: &str) -> String {
+        let reads = || {
+            calls(home, repo)
+                .iter()
+                .filter(|c| c.starts_with("pr view 5"))
+                .count()
+        };
+        let prefix = passed_prefix(repo, head);
+        let until = Instant::now() + WAIT;
+        loop {
+            self.watch.pass(&self.w).unwrap();
+            if self.passed(head) && !self.starting(&prefix).is_empty() {
+                return self.passed_notice(repo, head);
+            }
+            let before = reads();
+            while reads() < before + 3 {
+                assert!(
+                    Instant::now() < until,
+                    "timed out waiting for the CI-passed notice"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
     /// Run the pass until the CI-passed notice of `repo#5` at `head` is written.
     fn until_passed_notice(&mut self, repo: &str, head: &str) -> String {
         let prefix = passed_prefix(repo, head);
@@ -343,7 +373,7 @@ fn unknown_does_not_hold_the_notice_forever() {
     answer(&home, repo, &open(&head, "UNKNOWN", false));
     org.opened("t1", "review", repo, &head);
 
-    let body = org.until_passed_notice(repo, &head);
+    let body = org.until_passed_notice_read(&home, repo, &head);
     assert!(body.contains("(UNKNOWN)"), "{body:?}");
 
     answer(&home, repo, &open(&head, "BEHIND", false));
@@ -450,7 +480,7 @@ fn a_restart_after_an_unknown_notice_still_tells_the_known_state() {
     answer(&home, repo, &open(&head, "UNKNOWN", false));
     org.opened("t1", "review", repo, &head);
 
-    let body = org.until_passed_notice(repo, &head);
+    let body = org.until_passed_notice_read(&home, repo, &head);
     assert!(body.contains("(UNKNOWN)"), "{body:?}");
 
     org.watch = PrWatch::from_env();
