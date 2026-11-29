@@ -1,16 +1,82 @@
 //! The tables of `docs/design/spec.md` and `src/spec.rs` say the same thing (Issue M0-8).
+//! The verb and event tables are one file per row (Issue 586): `docs/design/spec/verbs/` and
+//! `docs/design/spec/events/`, each file a table of one row with the old header.
 //!
 //! Both sides are reduced to one set of facts, each a line of text such as `tag:makiba.role` or
 //! `error:stale=7`. The test passes when the two sets are equal, so a name present on one side only
 //! is reported, whichever side it is missing from.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use makiba::spec;
 
 const SPEC: &str = include_str!("../docs/design/spec.md");
 
 type Facts = BTreeSet<String>;
+
+/// What the facts are read from: spec.md, and the text of each file of the verb and event folders,
+/// in file name order.
+#[derive(Clone)]
+struct Doc {
+    spec: String,
+    verbs: Vec<String>,
+    events: Vec<String>,
+}
+
+/// The text of each `.md` file of a folder of `docs/design/`, in file name order.
+fn folder(rel: &str) -> Vec<String> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("docs/design")
+        .join(rel);
+    let mut paths: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "md"))
+        .collect();
+    paths.sort();
+    assert!(!paths.is_empty(), "{} holds no file", dir.display());
+    paths
+        .iter()
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect()
+}
+
+impl Doc {
+    fn load() -> Doc {
+        Doc {
+            spec: SPEC.to_string(),
+            verbs: folder("spec/verbs"),
+            events: folder("spec/events"),
+        }
+    }
+
+    fn contains(&self, from: &str) -> bool {
+        self.spec.contains(from)
+            || self
+                .verbs
+                .iter()
+                .chain(&self.events)
+                .any(|t| t.contains(from))
+    }
+
+    /// The document with the first `from` replaced by `to`: in spec.md if it holds it, else in the
+    /// first file that does.
+    fn replacen(&self, from: &str, to: &str) -> Doc {
+        let mut d = self.clone();
+        if d.spec.contains(from) {
+            d.spec = d.spec.replacen(from, to, 1);
+        } else if let Some(t) = d
+            .verbs
+            .iter_mut()
+            .chain(d.events.iter_mut())
+            .find(|t| t.contains(from))
+        {
+            *t = t.replacen(from, to, 1);
+        }
+        d
+    }
+}
 
 // ---- reading the document ------------------------------------------------------------------
 
@@ -65,6 +131,19 @@ fn table(section: &str, first: &str) -> Vec<Vec<String>> {
         .unwrap_or_else(|| panic!("no table with header {first:?}"))
 }
 
+/// The rows, header left out, of every table of every file in `files` whose header starts with
+/// `first`.
+fn rows(files: &[String], first: &str) -> Vec<Vec<String>> {
+    let out: Vec<Vec<String>> = files
+        .iter()
+        .flat_map(|f| tables(f))
+        .filter(|t| t[0][0] == first)
+        .flat_map(|t| t.into_iter().skip(1))
+        .collect();
+    assert!(!out.is_empty(), "no table with header {first:?}");
+    out
+}
+
 /// The backticked words of `text`, leaving out what is in parentheses.
 fn ticks(text: &str) -> Vec<String> {
     let mut plain = String::new();
@@ -94,7 +173,8 @@ fn number_after(text: &str, marker: &str) -> u64 {
     digits.parse().unwrap_or(0)
 }
 
-fn doc_facts(doc: &str) -> Facts {
+fn doc_facts(d: &Doc) -> Facts {
+    let doc = d.spec.as_str();
     let mut f = Facts::new();
 
     // 3. error kinds and exit codes
@@ -109,7 +189,7 @@ fn doc_facts(doc: &str) -> Facts {
     // 4. agent ids and the verbs each role may use
     let mut verbs = Facts::new();
     let mut tools = Facts::new();
-    for row in &table(section(doc, 12), "Verb")[1..] {
+    for row in &rows(&d.verbs, "Verb") {
         let tool = ticks(&row[3])
             .into_iter()
             .next()
@@ -184,7 +264,7 @@ fn doc_facts(doc: &str) -> Facts {
     for k in ticks(carried) {
         f.insert(format!("event:{k}"));
     }
-    for row in &table(s10, "Kind")[1..] {
+    for row in &rows(&d.events, "Kind") {
         for k in ticks(&row[0]) {
             f.insert(format!("event:{k}"));
         }
@@ -250,7 +330,7 @@ fn differences(doc: &Facts, code: &Facts) -> Vec<String> {
 
 #[test]
 fn spec_md_and_spec_rs_name_the_same_things() {
-    let diff = differences(&doc_facts(SPEC), &code_facts());
+    let diff = differences(&doc_facts(&Doc::load()), &code_facts());
     assert!(
         diff.is_empty(),
         "spec.md and src/spec.rs differ:\n{}",
@@ -260,7 +340,7 @@ fn spec_md_and_spec_rs_name_the_same_things() {
 
 #[test]
 fn every_kind_of_name_is_read_from_the_document() {
-    check_document_reading(&doc_facts(SPEC));
+    check_document_reading(&doc_facts(&Doc::load()));
 }
 
 /// The checks that the document was read whole: every kind of name is present, and the tables
@@ -293,21 +373,20 @@ fn check_document_reading(doc: &Facts) {
     assert_eq!(count("agent-id:"), 4);
 }
 
-/// A new event kind written in both spec.md's table and the code passes every check with no edit
+/// A new event kind written in both the event folder and the code passes every check with no edit
 /// of this file; written on one side only, it is reported on that side (Issue 732).
 #[test]
 fn an_event_kind_on_both_sides_passes_and_on_one_side_fails() {
-    let anchor = "| Kind | Written when | Payload |\n| --- | --- | --- |\n";
-    assert!(
-        SPEC.contains(anchor),
-        "spec.md no longer has the event table header; update this test"
+    let loaded = Doc::load();
+    let mut edited = loaded.clone();
+    edited.events.push(
+        "| Kind | Written when | Payload |\n| --- | --- | --- |\n| `example_new_kind` | An example | `x` |\n"
+            .to_string(),
     );
-    let row = "| `example_new_kind` | An example | `x` |\n";
-    let edited = SPEC.replacen(anchor, &format!("{anchor}{row}"), 1);
     let doc_more = doc_facts(&edited);
     check_document_reading(&doc_more);
 
-    let doc = doc_facts(SPEC);
+    let doc = doc_facts(&loaded);
     let code = code_facts();
     let mut code_more = code.clone();
     code_more.insert("event:example_new_kind".into());
@@ -325,7 +404,7 @@ fn an_event_kind_on_both_sides_passes_and_on_one_side_fails() {
 
 #[test]
 fn removing_one_name_from_the_code_side_fails() {
-    let doc = doc_facts(SPEC);
+    let doc = doc_facts(&Doc::load());
     let code = code_facts();
     assert!(differences(&doc, &code).is_empty());
     for name in &code {
@@ -340,7 +419,7 @@ fn removing_one_name_from_the_code_side_fails() {
 
 #[test]
 fn removing_one_name_from_the_document_side_fails() {
-    let doc = doc_facts(SPEC);
+    let doc = doc_facts(&Doc::load());
     let code = code_facts();
     for name in &doc {
         let mut less = doc.clone();
@@ -374,15 +453,41 @@ fn editing_the_document_text_fails() {
         ("is cut at 1500", "is cut at 1400"),
         ("| `dispatch` |", "| `dispatches` |"),
     ];
+    let doc = Doc::load();
     for (from, to) in edits {
         assert!(
-            SPEC.contains(from),
-            "spec.md no longer contains {from:?}; update this test"
+            doc.contains(from),
+            "spec.md and its folders no longer contain {from:?}; update this test"
         );
-        let edited = SPEC.replacen(from, to, 1);
+        let edited = doc.replacen(from, to);
         assert!(
             !differences(&doc_facts(&edited), &code).is_empty(),
             "changing {from:?} to {to:?} in spec.md went unnoticed"
+        );
+    }
+}
+
+/// A row removed from a folder, its file deleted, is noticed: each file of `spec/verbs/` and
+/// `spec/events/` left out in turn makes the two sides differ (Issue 586).
+#[test]
+fn removing_one_file_of_a_folder_fails() {
+    let doc = Doc::load();
+    let code = code_facts();
+    assert!(differences(&doc_facts(&doc), &code).is_empty());
+    for i in 0..doc.verbs.len() {
+        let mut less = doc.clone();
+        let gone = less.verbs.remove(i);
+        assert!(
+            !differences(&doc_facts(&less), &code).is_empty(),
+            "dropping the verb file {gone:?} went unnoticed"
+        );
+    }
+    for i in 0..doc.events.len() {
+        let mut less = doc.clone();
+        let gone = less.events.remove(i);
+        assert!(
+            !differences(&doc_facts(&less), &code).is_empty(),
+            "dropping the event file {gone:?} went unnoticed"
         );
     }
 }

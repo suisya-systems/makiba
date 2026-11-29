@@ -108,17 +108,20 @@ fn scan(base: &Path) -> Vec<String> {
     found
 }
 
-/// The table of spec section 12: (the verbs of the command, the tools for agents).
+/// The verb table of spec section 12, one file per verb in `docs/design/spec/verbs/` (Issue 586):
+/// (the verbs of the command, the tools for agents).
 fn verb_table() -> (BTreeSet<String>, BTreeSet<String>) {
-    let spec = read(&root().join("docs/design/spec.md"));
-    let start = spec.find("\n## 12.").expect("spec.md has no section 12");
-    let end = start
-        + spec[start..]
-            .find("\n## 13.")
-            .expect("spec.md has no section 13");
+    let dir = root().join("docs/design/spec/verbs");
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "md"))
+        .collect();
+    paths.sort();
+    let text: String = paths.iter().map(|p| read(p) + "\n").collect();
     let tick = Regex::new(r"^`([a-z]+)`").unwrap();
     let (mut verbs, mut tools) = (BTreeSet::new(), BTreeSet::new());
-    for line in spec[start..end].lines().filter(|l| l.starts_with("| ")) {
+    for line in text.lines().filter(|l| l.starts_with("| ")) {
         let cells: Vec<&str> = line.trim_matches('|').split(" | ").map(str::trim).collect();
         if let Some(c) = tick.captures(cells[0]) {
             verbs.insert(c[1].to_string());

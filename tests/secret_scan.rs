@@ -305,9 +305,10 @@ fn a_missing_scanner_refuses_the_commit_and_names_its_path() {
 
 #[test]
 fn the_line_in_lines_md_names_the_scanner_and_the_binary_knows_it() {
-    let doc =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/lines.md"))
-            .unwrap();
+    let doc = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/lines/L-K12.md"),
+    )
+    .unwrap();
     let row = doc
         .lines()
         .find(|l| l.starts_with("| L-K12 "))
