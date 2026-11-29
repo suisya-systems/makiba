@@ -35,6 +35,8 @@ pub fn decide(kind: &str) -> Decision {
         "worker_spawn_failed" => d(true, "actionable"),
         // Issue 340: the secretary has the person run `makiba down` and `makiba up`.
         "binary_replaced" => d(true, "actionable"),
+        // Issue 735: the secretary has the person rebuild and restart makibad.
+        "build_behind" => d(true, "actionable"),
         _ => d(true, "unknown_kind"),
     }
 }

@@ -54,6 +54,35 @@ fn unavailable<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> Failure + '_ {
 /// `makibad`, a `makiba` command) holds it, longer than one connection's 5 s busy timeout (Issue 288).
 const LEDGER_WAIT: Duration = Duration::from_secs(30);
 
+/// The test seam (Issue 608, spec section 2): with it naming a file, `up` appends to it one JSON
+/// line, `{"waited_ms": N}`, each time a try for the ledger's write lock is refused busy and is
+/// tried again, N being how long that wait for the lock has lasted so far. A test that holds the
+/// lock reads it to know `up` met the lock and waited.
+pub const LEDGER_BUSY_MARK_ENV: &str = "MAKIBA_LEDGER_BUSY_MARK";
+
+/// The test seam's line, if the variable names a file; one that cannot be written is said in the
+/// log, and the wait goes on.
+fn mark_busy(waited: Duration) {
+    let Some(path) = std::env::var_os(LEDGER_BUSY_MARK_ENV).filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let line = format!(
+        "{}\n",
+        serde_json::json!({ "waited_ms": waited.as_millis() as u64 })
+    );
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+    if let Err(e) = written {
+        eprintln!(
+            "makiba up: cannot mark a busy ledger in {}: {e}",
+            Path::new(&path).display()
+        );
+    }
+}
+
 /// Run `f` on `state.db` in `dir` inside one write transaction, committed when `f` succeeds. The
 /// write lock is waited for up to `LEDGER_WAIT`, each try's busy timeout cut to what is left of
 /// it; when the wait runs out the ledger is said to be busy, not an internal error.
@@ -72,7 +101,8 @@ fn with_ledger_for<T>(
     mut f: impl FnMut(&StateWriter) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
     let path = dir.join("state.db");
-    let until = Instant::now() + wait;
+    let start = Instant::now();
+    let until = start + wait;
     loop {
         let locked = StateWriter::open(&path).and_then(|w| {
             let left = until.saturating_duration_since(Instant::now());
@@ -85,6 +115,7 @@ fn with_ledger_for<T>(
         let w = match locked {
             Ok(w) => w,
             Err(e) if crate::db::is_busy(&e) && Instant::now() < until => {
+                mark_busy(start.elapsed());
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             }

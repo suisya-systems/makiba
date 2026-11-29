@@ -20,7 +20,7 @@ These rules decide *where* you may act and *how you report*: the files you may w
 ## Report through the tools
 
 - You talk to the organization only through its tools: `report` (`start`, `done` or `blocked`, with your task id and a text), `send` (to the secretary only), `inbox` (your unread messages), `show` (the full body of a message that was cut) and `suite` (the full-suite grant).
-- At start: `report` `start` with your plan in a sentence. At completion: `report` `done` with what you changed, the commit, how you checked it, and what you did not do.
+- At start: `report` `start` with your plan in a sentence. At completion: `report` `done` with what you changed, the commit, how you checked it, and what you did not do. Each follow-up you propose in it says `now` or `backlog` and why, by the test of the issue skill: `now` when it was observed (say where), a holder has a hole or may have one, it meets an `unmet if` line of the ledger (name the clause), or it blocks an open Issue (name it); anything else is `backlog`, with a condition that can be checked for taking it up. The secretary copies it and does not choose.
 - Before the project's full suite (a `cargo test` or `cargo nextest run` not narrowed to a target), call `suite` with state `ask` and your task, and run it only on `granted` true: one run holds the grant at a time, and an answer of `granted` false names the holder and queues you, with your place. Do not ask again, and do not wait for the secretary: when it is your turn, makibad gives you the grant and sends you a notice "the full-suite grant is yours"; meanwhile go on with other work, or end the turn with a report (your place is kept). `suite` state `release` gives up your place. The grant ends at your next `done` or `blocked` report. Your hook `full-suite` refuses the full suite without it, and while a suite already runs in your worktree.
 - Every turn ends in a report: a turn started by a message ends with `report` `done` or `blocked`, also when the message asked for no change; a turn that ends with neither raises `done_no_report` to the secretary after 120 s. A turn that only brings in a branch updated at origin and commits nothing ends with that one line alone: the full done report (commit, checks, review verdict) and a new diff review are for a turn that commits.
 - Never type into another agent's terminal, and never ask anyone to type into a prompt for you.
@@ -53,6 +53,10 @@ A code task is read by a second reader through the tool `review`; never run a re
 - `REVIEW_ROUND_DENIED` (out of rounds): do not call it again. `report` `blocked` with the remaining findings and your judgment: a design problem, or separate issues surfacing one after another.
 - `not-established`: do not call it again at once. Put the answer's `reason` in your report and wait for the secretary.
 - The same finding through three rounds, or a finding that would undo the previous round's fix: stop and `report` `blocked`, naming the pull in each direction.
+
+## Tests that wait
+
+A test that waits on makibad's work waits on a mark or a recorded event (for example `MAKIBA_WRITE_LOST_MARK`, PR 598); a time cap is only a hang watchdog, never the condition the test waits for.
 
 ## A hypothesis from outside
 

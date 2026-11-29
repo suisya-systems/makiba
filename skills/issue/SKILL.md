@@ -21,8 +21,10 @@ The triage scan reads dependencies only from the same line as the keyword (`Bloc
 
    The goal clause is one list line under its heading, `- G<number> <heading>`, from the project's goal ledger (`- G5 What must not happen, and the steps decided, are held by something outside the agent`). The scan reads only that list line: a section without it (a bare `G5 ...` line, or nothing) leaves the issue out of the scan as `goal_clause_unreadable`.
    A followup also carries, each on a line of its own before the dependency line: `Follow-up of #N` (the Issue it was found on), `Needs host: <host>, <host>` when its work needs a network host, and `Stop line: <line>` when it would hit a stop line (`decision`, `irreversible`, ...). A range whose follow-ups are inside takes a followup by itself unless it needs a host the project does not list or names a stop line: then it is asked for.
+   A followup also carries `Triage: now` or `Triage: backlog`, on a line of its own before the dependency line. `now` needs one of: it was observed (a failure, a lost turn of the person, a filled disk; say where), a holder has a hole or may have one, it meets an `unmet if` line of the ledger (name the clause), or it blocks an open Issue (name it). Anything else is `backlog`: open it with `--label backlog` (step 4) and a line `Taken up when: <a condition that can be checked>`.
+   Before you open a followup, look for an open Issue that already asks the same; if there is one, add a comment there instead.
 3. Dependencies: check each number exists in that repository (`gh issue view <N> --repo <owner>/<name>`); a number that does not exist is a mistake to fix, not to drop. Give each number once. If there is any, the last line of the body is `Depends on #N #M`, alone, on one line.
-4. Write the body to a file in `$TMPDIR` and run `gh issue create --repo <owner>/<name> --title "<title>" --body-file <file>`. It prints the issue's link: use that.
+4. Write the body to a file in `$TMPDIR` and run `gh issue create --repo <owner>/<name> --title "<title>" --body-file <file>`, with `--label backlog` for a followup marked `Triage: backlog`. It prints the issue's link: use that.
 
 If `gh` is not there or the create fails, tell the person the reason; nothing was created.
 

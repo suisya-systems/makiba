@@ -810,7 +810,8 @@ fn handover_checks(w: &StateWriter, args: &Value) -> Result<(), DoorError> {
 }
 
 /// `status` (spec section 12): what the person's local `makiba status --json` prints, read from
-/// the door's own database file. Read in `makibad`, its `merge_approval_mode` is the gate's.
+/// the door's own database file. Read in `makibad`, its `merge_approval_mode` is the gate's, and
+/// its `conversation_language` the one the secretary's launch resolves (Issue 770).
 fn status(w: &StateWriter) -> Response {
     crate::status_local::read_as(&db_file(w)?, crate::status_local::Reader::Makibad)
         .map_err(internal)

@@ -105,6 +105,15 @@ fn non_english_projects(c: &Connection) -> rusqlite::Result<BTreeMap<String, Str
     Ok(all)
 }
 
+/// The organization's conversation language in force: its setting, else `makibad`'s environment.
+/// The secretary's launch sentence and the `conversation_language` of its `status` (Issue 770).
+pub fn conversation_language(c: &Connection) -> rusqlite::Result<Option<String>> {
+    Ok(match get(c, "", "conversation_language")? {
+        Some(v) => Some(v),
+        None => environment_language(),
+    })
+}
+
 /// The task text of a first launch of `role`: `brief`, then its language sentences.
 pub fn task_text(
     c: &Connection,
@@ -115,10 +124,7 @@ pub fn task_text(
     let mut parts = vec![brief.to_string()];
     match role {
         "secretary" => {
-            let code = match get(c, "", "conversation_language")? {
-                Some(v) => Some(v),
-                None => environment_language(),
-            };
+            let code = conversation_language(c)?;
             parts.extend(
                 code.and_then(|v| sentence(CONVERSATION, &v))
                     .map(String::from),

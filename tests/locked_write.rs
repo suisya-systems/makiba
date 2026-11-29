@@ -12,6 +12,11 @@
 //! monitor says it dropped the event, through the seam `MAKIBA_WRITE_LOST_MARK` (a file the monitor
 //! appends one line to per record of a dropped event), and only then releases it. A later
 //! terminal's recorded status is the barrier after which the counts are read.
+//!
+//! Issue 606: the lock shorter than the retry window is not held for a fixed time either, which a
+//! slow tick can outwait as well (the write then never meets the lock). It is held until the
+//! monitor says its write was refused and the event kept for retry, through the seam
+//! `MAKIBA_WRITE_KEPT_MARK`, and only then released; the same barrier ends the test.
 
 mod common;
 
@@ -29,14 +34,15 @@ use std::time::{Duration, Instant};
 
 const AGENT: &str = env!("CARGO_BIN_EXE_makiba-fake-agent");
 const WAIT: Duration = Duration::from_secs(60);
-/// The busy timeout of every connection of makibad (src/db/mod.rs) is 5 s.
-const BUSY: Duration = Duration::from_secs(5);
 const SPAWN: &str = "t1-s1";
-/// How long the lock is held at most while the monitor's drop is waited for: a watchdog for a
-/// hang, not an expected time (the drop comes within a locked tick, about 20 s).
+/// How long the lock is held at most while the monitor's mark is waited for: a watchdog for a
+/// hang, not an expected time (a mark comes within a locked tick, about 20 s).
 const LOCKED_WAIT: Duration = Duration::from_secs(120);
 /// The monitor's test seam: the file it appends a line to for each record of a dropped event.
 const MARK_ENV: &str = "MAKIBA_WRITE_LOST_MARK";
+/// The monitor's test seam: the file it appends a line to for each record of an event the
+/// database refused and the monitor kept for retry.
+const KEPT_ENV: &str = "MAKIBA_WRITE_KEPT_MARK";
 
 /// The environment is the process's: one test at a time holds it.
 static ENV: Mutex<()> = Mutex::new(());
@@ -46,6 +52,7 @@ type Daemon = (Arc<AtomicBool>, JoinHandle<Result<(), String>>);
 struct Org {
     dir: PathBuf,
     mark: PathBuf,
+    kept: PathBuf,
     base: Local,
     daemon: Option<Daemon>,
     _tmp: tempfile::TempDir,
@@ -73,6 +80,7 @@ fn org(retry_ms: Option<u64>) -> Org {
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     let (dir, knowledge) = (root.join("state"), root.join("knowledge"));
     let mark = root.join("lost.mark");
+    let kept = root.join("kept.mark");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::create_dir_all(&knowledge).unwrap();
     drop(StateWriter::open(&dir.join("state.db")).unwrap());
@@ -84,10 +92,12 @@ fn org(retry_ms: Option<u64>) -> Org {
             None => std::env::remove_var("MAKIBA_WRITE_RETRY_MS"),
         }
         std::env::set_var(MARK_ENV, &mark);
+        std::env::set_var(KEPT_ENV, &kept);
     }
     let mut org = Org {
         dir,
         mark,
+        kept,
         base: Local::new(),
         daemon: None,
         _tmp: tmp,
@@ -132,7 +142,16 @@ impl Org {
 
     /// The lines of the monitor's drop mark that name `spawn`.
     fn marked(&self, spawn: &str) -> usize {
-        let text = std::fs::read_to_string(&self.mark).unwrap_or_default();
+        Self::lines(&self.mark, spawn)
+    }
+
+    /// The lines of the monitor's kept mark (refused, kept for retry) that name `spawn`.
+    fn kept(&self, spawn: &str) -> usize {
+        Self::lines(&self.kept, spawn)
+    }
+
+    fn lines(mark: &std::path::Path, spawn: &str) -> usize {
+        let text = std::fs::read_to_string(mark).unwrap_or_default();
         text.lines()
             .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
             .filter(|v| v["spawn_id"] == spawn)
@@ -172,12 +191,6 @@ impl Org {
         id
     }
 
-    /// Hold the write lock for `hold`, with the agent made to report `working` once the lock is
-    /// taken; then release it.
-    fn working_under_lock(&self, t: &makiba::base::TerminalRef, hold: Duration) {
-        self.working_under_lock_until(t, || std::thread::sleep(hold));
-    }
-
     /// Take the write lock, make the agent report `working`, run `hold`, then release the lock.
     fn working_under_lock_until(&self, t: &makiba::base::TerminalRef, hold: impl FnOnce()) {
         let lock = makiba::db::open(&self.dir.join("state.db")).unwrap();
@@ -210,17 +223,33 @@ const LOST: &str = "SELECT count(*) FROM events WHERE kind = 'observation_lost'
      AND json_extract(payload_json, '$.kind') = 'terminal_status'";
 
 /// Definition of done, first point: a lock held longer than the busy timeout, but shorter than
-/// the retry window, loses nothing; the event is written once, after the release.
+/// the retry window, loses nothing; the event is written once, after the release. The lock is
+/// held until the monitor's write has been refused and the event kept for retry (Issue 606), not
+/// for a fixed time.
 #[test]
 fn a_terminal_event_met_by_a_held_lock_is_recorded_once_the_lock_is_released() {
     let org = org(None);
     let t = org.launch(SPAWN, "t1", &["wait-line", "working", "hang"]);
-    org.working_under_lock(&t, BUSY + Duration::from_secs(2));
+    org.working_under_lock_until(&t, || {
+        org.until_within("the monitor kept the refused event", LOCKED_WAIT, |o| {
+            o.kept(SPAWN) >= 1
+        })
+    });
     org.until("the working record", |o| o.count(WORKING) >= 1);
-    // Let a few more ticks pass: the record is not written twice and nothing is lost.
-    std::thread::sleep(Duration::from_millis(1500));
-    assert_eq!(org.count(WORKING), 1);
-    assert_eq!(org.count(LOST), 0);
+    // The barrier: the monitor writes in arrival order, so once a later terminal's status is
+    // recorded, a second write or a loss of the kept event would be recorded too.
+    org.launch("t2-s1", "t2", &["working", "hang"]);
+    org.until("a later terminal's status recorded", |o| {
+        o.count(LATER) >= 1
+    });
+    assert_eq!(org.count(WORKING), 1, "the kept event was not written once");
+    assert_eq!(org.count(LOST), 0, "the kept event was lost");
+    assert_eq!(org.marked(SPAWN), 0, "the kept event was dropped");
+    assert_eq!(
+        org.kept(SPAWN),
+        1,
+        "the event was marked kept more than once"
+    );
     assert!(org.alive(), "makibad ended while the database was locked");
 }
 
