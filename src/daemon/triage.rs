@@ -639,6 +639,19 @@ fn shown(o: &Outcome, goals: &Path) -> Value {
             reason,
         );
     }
+    for d in arr(&scan["excluded_goal_clause_unreadable"]) {
+        let reason = format!(
+            "goal clause not in the form `- G<number> ...`: \"{}\"; write it as one list line - G<number> <heading>, from the project's goal ledger",
+            s(&d["line"])
+        );
+        leave(
+            &d["repo"],
+            d["issue"].clone(),
+            d["title"].clone(),
+            "goal_clause_unreadable",
+            reason,
+        );
+    }
     for slug in &o.norepo {
         left_out.push(
             json!({"project": slug, "repo": null, "issue": null, "title": null, "kind": "no_repository",

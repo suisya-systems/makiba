@@ -5,7 +5,9 @@
 //! higher first. A project with no ledger yields no candidates and is reported as unset; a ledger
 //! that cannot be read yields none and is reported with the reason. No model is asked which clause
 //! a candidate serves: an Issue names its clause itself, under its `## Goal clause` heading, and
-//! the candidates are ordered by that clause, those naming none after the others.
+//! the candidates are ordered by that clause, those naming none after the others. A `## Goal
+//! clause` section with no list line `- G<number> ...` the scan can read is not read as naming
+//! none: the candidate is left out with the line it read (Issue 684).
 
 use super::{make_recommendation, sort_key};
 use regex::Regex;
@@ -266,9 +268,28 @@ pub fn named_clause(body: &str) -> Option<u32> {
     None
 }
 
+/// The line of an Issue's `Goal clause` section when the section names no clause it can read (no
+/// list line `- G<n> ...`, or a number that does not parse): its first non-blank line, trimmed, or
+/// `(empty)`. `None` when the body has no such heading or `named_clause` reads a number.
+pub fn goal_clause_unreadable(body: &str) -> Option<String> {
+    if named_clause(body).is_some() {
+        return None;
+    }
+    let mut lines = super::refs::splitlines(body).into_iter();
+    lines.find(|l| GOAL_HEADING.is_match(l))?;
+    let first = lines
+        .take_while(|l| !ANY_HEADING.is_match(l))
+        .map(str::trim)
+        .find(|l| !l.is_empty());
+    Some(first.unwrap_or("(empty)").to_string())
+}
+
 /// What the goal stage returns to the scan.
 pub struct GoalOutcome {
     pub candidates: Vec<Map<String, Value>>,
+    /// Candidates of a ledgered repository left out for a `Goal clause` section that names no
+    /// clause the scan can read: `repo`, `issue`, `title`, `line`.
+    pub excluded: Vec<Value>,
     pub truncated_count: usize,
     pub recommendation: Value,
     pub goal_rank: Value,
@@ -331,11 +352,20 @@ pub fn goal_rank(
     }
 
     let mut hits: Vec<(u32, Map<String, Value>)> = Vec::new();
+    let mut excluded = Vec::new();
     for mut c in pool {
         let Some(clauses) = slug(&c).and_then(|s| ledgers.get(&s)) else {
             continue;
         };
         let body = c.get("_body").and_then(Value::as_str).unwrap_or("");
+        if let Some(line) = goal_clause_unreadable(body) {
+            let field = |k: &str| c.get(k).cloned().unwrap_or(Value::Null);
+            excluded.push(json!({
+                "repo": field("repo"), "issue": field("issue"), "title": field("title"),
+                "line": line,
+            }));
+            continue;
+        }
         let named = named_clause(body);
         let clause = named.and_then(|n| clauses.get(n as usize - 1));
         if let (Some(n), None) = (named, clause) {
@@ -387,6 +417,7 @@ pub fn goal_rank(
     GoalOutcome {
         truncated_count: total - emitted.len(),
         candidates: emitted,
+        excluded,
         recommendation,
         goal_rank: json!({
             "goals_dir": goals_dir.display().to_string(),

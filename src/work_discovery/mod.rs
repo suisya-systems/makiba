@@ -842,11 +842,11 @@ pub fn scan_repos(
         }
     }
 
-    let (rank_mode, mut top, cut, recommendation, goal_rank) = match goals {
+    let (rank_mode, mut top, cut, recommendation, goal_rank, mut excluded_clause) = match goals {
         None => {
             let (top, cut) = rank_candidates(candidates, config.top_n, config.free_slots);
             let rec = make_recommendation(&top);
-            ("legacy", top, cut, rec, Value::Null)
+            ("legacy", top, cut, rec, Value::Null, Vec::new())
         }
         Some(dir) => {
             let repos: Vec<Option<String>> = bundles.iter().map(|b| b.repo.clone()).collect();
@@ -857,6 +857,7 @@ pub fn scan_repos(
                 g.truncated_count,
                 g.recommendation,
                 g.goal_rank,
+                g.excluded,
             )
         }
     };
@@ -875,6 +876,7 @@ pub fn scan_repos(
     excluded_blocked.sort_by_cached_key(excl_key);
     excluded_merged.sort_by_cached_key(excl_key);
     excluded_unreadable.sort_by_cached_key(excl_key);
+    excluded_clause.sort_by_cached_key(excl_key);
     let t = truncated.copied().unwrap_or_default();
     json!({
         "status": if top.is_empty() { "no_candidates" } else { "candidates_found" },
@@ -887,6 +889,7 @@ pub fn scan_repos(
         "recommendation": recommendation,
         "excluded_blocked": excluded_blocked,
         "excluded_dependency_unreadable": excluded_unreadable,
+        "excluded_goal_clause_unreadable": excluded_clause,
         "dependency_warnings": warnings,
         "excluded_merged": excluded_merged,
         "base_branch_scan": base_branch_scan,
