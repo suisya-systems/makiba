@@ -84,7 +84,7 @@ What the range does not bound (review): a `dispatch` that names no range. That i
 
 Each change reaches the secretary, and through it the person (Issue 665). Every end is one notice from `makibad` to the secretary naming the range, the reason (the person's words or the read's error with it) and the runs of the range still open, except the secretary's own end (its own act) and `replaced` (the approval's notice names it). An end or pause that only the person can act on is a stop for the person (section 5, a pending entry `escalated` at once), whose notice is that one notice: `makibad`'s pause (line `pause`; the person's resume or end withdraws it), a `scan_error` end (line `ended`: whether a new range is proposed), and a budget end with Issues still inside (line `budget`, the budget's own key, written at the end if the budget was reached while nothing could be dispatched, for instance an Issue waiting for a dependency). The person's own pause or end needs no entry; the secretary's pause is the secretary's to put to the person.
 
-Once `budget_tasks` are all taken or `budget_hours` is past, nothing new is dispatched; the range stays `active` and is read as ending (each candidate `not_in` is `budget`, none `no_slot`) until its last task closes, and only then is it `ended` with that reason. "Ending" is that stretch, never a status of its own. In every case runs already dispatched go on to their own end: the secretary still pushes, merges per the mode and closes them. Nothing is abandoned by an ending.
+Once `budget_tasks` are all taken or `budget_hours` is past, nothing new is dispatched; the range stays `active` and is read as ending (each candidate `not_in` is `budget`, none waits for a slot) until its last task closes, and only then is it `ended` with that reason. "Ending" is that stretch, never a status of its own. In every case runs already dispatched go on to their own end: the secretary still pushes, merges per the mode and closes them. Nothing is abandoned by an ending.
 
 ## 3. The loop
 
@@ -113,7 +113,13 @@ The triage pass cannot serve the clock as it is (review): it scans only after a 
 
 ### 3.4 State table
 
-"Next candidate" is the first row of `range_candidates` in the read's order (the goal clause the Issue names, none last, then the Issue's number: step 1 does not carry the triage scan's other keys) that the records still allow (no run of its own, a slot, budget) and that does not depend on a task waiting for the person (4.2).
+"Next candidate" is the first row of `range_candidates` that the records still allow (no run of its own, a slot, budget) and that does not depend on a task waiting for the person (4.2). The order a free slot follows (`pick`, Issue 613):
+
+1. Ready candidates before those admitted for their design only (4.3).
+2. Within each, the read's order: the goal clause the Issue names, none last. Then, inside a clause, the order the range's `issues` names them (the person sets it: the first Issue named goes in first), then the Issues taken by `takes` or as follow-ups, by number. Step 1 does not carry the triage scan's other keys.
+3. A ready candidate is passed over while a dependency's landing is not in the project's clone (11.4). A design-only one is passed over while an Issue it waits for has no task it may wait for. The next row is taken instead.
+
+The approval's `candidates` and the range's `items` list the candidates not yet in in that order. An admitted candidate not in reads why (7.1): `not read since approval` (no complete read since the approval or resume), `waits_landing #<n>`, `waits_for #<n>`, `at_once`, `max_concurrent_workers` (the first that holds, in that order), and `no_slot` when both counts have room by the read (the next fill takes it). `ranges[].slots` shows the counts it compared: the range's against `at_once`, and `makibad`'s against the `max_concurrent_workers` it recorded at its start.
 
 | Event | `makibad` does | The secretary does |
 | --- | --- | --- |
@@ -268,7 +274,7 @@ A screen shows every item of the range, not only the tasks on the belt (the owne
 
 | `place` | Read from | Detail |
 | --- | --- | --- |
-| `not_in` | `range_candidates` of the newest read, with no run of the range and not skipped | `why`: `no_slot` or `budget` when admitted; otherwise its left-out reason, such as `waits_for #<n>` (an open dependency, or a task waiting for the person, 4.2) or an open pull request. |
+| `not_in` | `range_candidates` of the newest read, with no run of the range and not skipped | `why`: when admitted, `budget`, or what keeps it out (3.4: `not read since approval`, `waits_landing #<n>`, `waits_for #<n>`, `at_once`, `max_concurrent_workers`, else `no_slot`); otherwise its left-out reason, such as `waits_for #<n>` (an open dependency, or a task waiting for the person, 4.2) or an open pull request. |
 | `in_work` | runs with the range's `range_id`, `queued`, `in_use`, `suspended` or `failed` | `stage`: `launching`, `at_work`, `design_only` (4.3), `launch_failed`. |
 | `waiting_person` | the run's open entry with `stop_line` (`belt_stopped`) | `why`: the line and the reason's first line; `since`: the stop. |
 | `review` | runs at `review` or `parked` with no open stop, with the watch of their current pull request (`current_pr_sql`, Issue 345; Issue 357), of any run, at the pull request's newest registered head of any run first (Issue 569) | `stage`: `no_pr`, `ci`, `to_land` (CI passed, merge under the mode), `waits_landing #<n>` (a parked design-ahead run, 4.3). `since`: when it went into review (the done report that moved it, or its newest design report). |

@@ -306,7 +306,7 @@ The table is the English column of the wording table of 2.2: one key per thing s
 | `gap.missing` | missing: FIELD | A field the read surface does not give (section 6); drawn as the gap of 2.5, never filled | Any part | |
 | `stage.ready_to_merge` | checks passed · ready to merge | Stage `to_land` | Lists | |
 | `stage.no_pr` | no pull request yet | Stage `no_pr` | Lists | |
-| `stage.free_place` | waits for a free place | `why` `no_slot` | Lists | |
+| `stage.free_place` | waits for a free place | `why` `at_once`, `max_concurrent_workers` or `no_slot` | Lists | |
 | `stage.budget` | the budget is used up | `why` `budget` | Lists | |
 | `stage.waits_for` | waits for #N | `why` `waits_for #N` | Lists | |
 | `active.title` | Active now | Items failed to start, waiting, at work or in review | Right column | |

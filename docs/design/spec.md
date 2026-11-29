@@ -745,7 +745,7 @@ New:
 
 | Kind | Written when | Payload |
 | --- | --- | --- |
-| `dispatcher_started` / `dispatcher_stopped` | `makibad` starts, stops cleanly | `pid`, `base`, `base_version`, `merge_approval_mode` (`makibad`'s, Issue 383), `base_session` (the base session `makibad` connects to, Issue 411) |
+| `dispatcher_started` / `dispatcher_stopped` | `makibad` starts, stops cleanly | `pid`, `base`, `base_version`, `merge_approval_mode` (`makibad`'s, Issue 383), `base_session` (the base session `makibad` connects to, Issue 411), `max_concurrent_workers` (the capacity its fill holds runs against, which `ranges[].slots` shows, Issue 613) |
 | `dispatcher_stop_unrecorded` | `makibad` starts and the dispatcher row is of a `makibad` that stopped without recording it: no `dispatcher_stopped` of its pid at or after its `started_at`. Written in the transaction that overwrites the row, so its last heartbeat is kept (Issue 563) | `pid`, `started_at`, `heartbeat_at` (of that row) |
 | `tick_slow` | A tick of `makibad`'s loop took 5 s (`SLOW_TICK`) or longer; `makibad.log` gets one line naming its slowest pass (Issue 624) | `total_ms`, `slowest` (`pass`, `ms`), `passes` (each `pass`, `ms`: the passes of 1 s or longer, in the order they ran) |
 | `base_resynced` | A `Resync` was handled | `reason`, `terminals`, `restart` |
@@ -1008,6 +1008,10 @@ The ranges of `status --json` (Issue 257, section 5.8). `tests/belt.rs` compares
 | `ranges[].takes` | `ranges.takes` |
 | `ranges[].brief_head` | `ranges.brief_head` |
 | `ranges[].at_once` | `ranges.at_once` |
+| `ranges[].slots.in_range` | the runs of the range and the ranges it replaced counted against its `at_once` (`belt::range_count`; belt.md 3.2, Issue 613) |
+| `ranges[].slots.at_once` | `ranges.at_once`, the limit `slots.in_range` is compared with |
+| `ranges[].slots.busy` | `makibad`'s count against `max_concurrent_workers`: `dispatch::busy` and the queued runs whose launch is not taken yet (`belt::global_free`) |
+| `ranges[].slots.max_concurrent_workers` | the `max_concurrent_workers` the running `makibad` recorded in its `dispatcher_started` (the newest of the pid in `dispatcher`, at or after its `started_at`); null when none is recorded |
 | `ranges[].approval_mode` | `ranges.approval_mode` |
 | `ranges[].approves_under` | for a `proposed` range, the merge approval mode approving it now would fix: the status's `merge_approval_mode` (through the tool `makibad`'s, run by the person the one the running `makibad` recorded; null when not known); null for every other range (Issue 326) |
 | `ranges[].replaces` | `ranges.replaces`: the range approving this one ends; null when none |
@@ -1035,7 +1039,7 @@ The ranges of `status --json` (Issue 257, section 5.8). `tests/belt.rs` compares
 | `ranges[].items[].issue` | the whole range as a list: every Issue it dispatched (by its `belt_dispatched`) or skipped (by its `belt_skipped`), in event order, then the rest of its newest read in the read's order |
 | `ranges[].items[].title` | the run's title, else the candidate's |
 | `ranges[].items[].place` | `waiting_person` (an escalated entry), `in_work` (`queued`, `in_use`, `suspended`, `failed`), `review`, `landed` (`completed` with a `pr_merged` of its current pull request, `belt::current_pr_sql`), `closed` (`completed` with no merge of its current pull request recorded), `skipped` (skipped, or `abandoned`), `not_in` (no run) |
-| `ranges[].items[].why` | the stop's line and question, the left-out reason, `no_slot`, `budget`, `no merge recorded`, the skip's reason |
+| `ranges[].items[].why` | the stop's line and question, the left-out reason, `budget`, `no merge recorded`, the skip's reason; for an admitted candidate not in, what keeps it out (belt.md 3.4, Issue 613): `not read since approval`, `waits_landing #<n>`, `waits_for #<n>`, `at_once`, `max_concurrent_workers`, the first that holds, else `no_slot` (both counts have room by this read) |
 | `ranges[].items[].stage` | `launching`, `at_work`, `launch_failed`, `design_only` (a design-only run before its design report) in work; `no_pr`, `ci`, `to_land` (`no_pr` with no watch of its current pull request of any run; else the CI that `pull_requests[].ci` reads at the pull request's newest registered head of any run, `running` and `failed` as `ci` and `passed` as `to_land`, Issue 569; where that read has none, the watch at that head first: `to_land` when it completed `passed`), `waits_landing #<n>` (a design-only run that reported its design and waits for the landing) in review; `parked` waiting for the person with its terminal let go |
 | `ranges[].items[].since` | the dispatch (in work), the move into review (its newest `run_in_review`; for a design-only run waiting for its landing, its newest `design_reported`; a run moved into review before Issue 414 keeps the dispatch), the stop, the close or the skip |
 | `ranges[].items[].task_id` | `runs.task_id` |
