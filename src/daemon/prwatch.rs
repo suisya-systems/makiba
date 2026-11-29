@@ -4853,12 +4853,16 @@ fn scout_candidates(c: &Connection) -> Result<Vec<Candidate>> {
         let Some((Some(repo), Some(head))) = current else {
             continue;
         };
+        // The newest row of the head first, then whether it is this run's and ended: an older
+        // row of another case (written before Issue 584) is not taken up while a newer watches.
         let row: Option<(i64, String)> = c
             .query_row(
-                "SELECT id, finished_at FROM pr_watches
-                 WHERE lower(repo) = lower(?1) AND pr = ?2 AND head_oid = ?3 AND run_id = ?4
-                   AND status IN ('completed', 'failed') AND finished_at IS NOT NULL
-                 ORDER BY id DESC LIMIT 1",
+                "SELECT id, finished_at FROM
+                   (SELECT id, run_id, status, finished_at FROM pr_watches
+                    WHERE lower(repo) = lower(?1) AND pr = ?2 AND head_oid = ?3
+                    ORDER BY id DESC LIMIT 1)
+                 WHERE run_id = ?4 AND status IN ('completed', 'failed')
+                   AND finished_at IS NOT NULL",
                 params![repo, f_pr, head, run],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -6720,6 +6724,17 @@ esac"#,
             .map(|c| c.id)
             .collect();
         assert_eq!(ids, vec![first.watch_id]);
+
+        // A state from before Issue 584 with a newer row of the head under the other case, still
+        // watching: the older ended row is no candidate (diff review round 1).
+        w.conn()
+            .execute(
+                "INSERT INTO pr_watches (repo, pr, head_oid, run_id)
+                 VALUES ('O/P', 5, 'abc', (SELECT id FROM runs WHERE task_id = 't'))",
+                [],
+            )
+            .unwrap();
+        assert!(scout_candidates(w.conn()).unwrap().is_empty());
     }
 
     /// An attempt makibad took up is concluded on only by its own activation (Issue 427): a
