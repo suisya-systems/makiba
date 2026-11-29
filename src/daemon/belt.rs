@@ -1669,20 +1669,24 @@ pub(super) fn launch_failed(w: &StateWriter, task: &str) -> Result<()> {
 /// The newest read of a range, when it may be dispatched from: complete, and started after the
 /// range's newest approval or resume. Its event id.
 fn fresh_read(w: &StateWriter, id: i64) -> Result<Option<i64>> {
-    Ok(w.conn()
-        .query_row(
-            "SELECT e.id FROM events e WHERE e.kind = 'range_read'
-               AND json_extract(e.payload_json, '$.range_id') = ?1
-               AND json_extract(e.payload_json, '$.complete') = 1
-               AND json_extract(e.payload_json, '$.activation') IS (
-                   SELECT max(a.id) FROM events a WHERE a.kind IN ('range_approved','range_resumed')
-                     AND json_extract(a.payload_json, '$.range_id') = ?1)
-               AND e.id = (SELECT max(n.id) FROM events n WHERE n.kind = 'range_read'
-                             AND json_extract(n.payload_json, '$.range_id') = ?1)",
-            [id],
-            |r| r.get(0),
-        )
-        .optional()?)
+    Ok(fresh_read_in(w.conn(), id)?)
+}
+
+/// `fresh_read` on a connection, for the read surface (Issue 613).
+fn fresh_read_in(c: &Connection, id: i64) -> rusqlite::Result<Option<i64>> {
+    c.query_row(
+        "SELECT e.id FROM events e WHERE e.kind = 'range_read'
+           AND json_extract(e.payload_json, '$.range_id') = ?1
+           AND json_extract(e.payload_json, '$.complete') = 1
+           AND json_extract(e.payload_json, '$.activation') IS (
+               SELECT max(a.id) FROM events a WHERE a.kind IN ('range_approved','range_resumed')
+                 AND json_extract(a.payload_json, '$.range_id') = ?1)
+           AND e.id = (SELECT max(n.id) FROM events n WHERE n.kind = 'range_read'
+                         AND json_extract(n.payload_json, '$.range_id') = ?1)",
+        [id],
+        |r| r.get(0),
+    )
+    .optional()
 }
 
 fn count(w: &StateWriter, sql: &str, p: impl rusqlite::Params) -> Result<i64> {
@@ -1692,8 +1696,13 @@ fn count(w: &StateWriter, sql: &str, p: impl rusqlite::Params) -> Result<i64> {
 /// The room left under `max_concurrent_workers`: its count (`dispatch::busy`), and the queued runs
 /// whose launch is not taken yet, which will count once it is.
 fn global_free(w: &StateWriter, capacity: usize) -> Result<usize> {
-    let waiting: i64 = count(
-        w,
+    Ok(capacity.saturating_sub(busy_in(w.conn())?))
+}
+
+/// The count `global_free` holds against `max_concurrent_workers`: `dispatch::busy`, and the
+/// queued runs whose launch is not taken yet. The read surface shows it (`ranges[].slots.busy`).
+fn busy_in(c: &Connection) -> rusqlite::Result<usize> {
+    let waiting: i64 = c.query_row(
         &format!(
             "SELECT count(*) FROM runs r WHERE r.status = 'queued' AND NOT {WAITING}
                AND NOT EXISTS (SELECT 1 FROM run_launch l WHERE l.run_id = r.id
@@ -1702,22 +1711,28 @@ fn global_free(w: &StateWriter, capacity: usize) -> Result<usize> {
                                AND json_extract(e.payload_json, '$.spawn_id') = l.spawn_id))"
         ),
         [],
+        |r| r.get(0),
     )?;
-    Ok(capacity.saturating_sub(super::dispatch::busy(w)? + waiting as usize))
+    Ok(super::dispatch::busy_in(c)? + waiting as usize)
 }
 
 /// The runs of a range (and of the ranges it replaced) that count against its `at_once`: queued,
 /// at work or suspended, less those waiting only for the person. A run whose launch failed holds
 /// no slot: two failures in a row pause the range instead (`launch_failed`).
 fn range_count(w: &StateWriter, id: i64) -> Result<i64> {
-    count(
-        w,
+    Ok(range_count_in(w.conn(), id)?)
+}
+
+/// `range_count` on a connection, for the read surface (`ranges[].slots.in_range`).
+fn range_count_in(c: &Connection, id: i64) -> rusqlite::Result<i64> {
+    c.query_row(
         &format!(
             "{CHAIN} SELECT count(*) FROM runs r WHERE r.range_id IN (SELECT id FROM chain)
                AND {}",
             counts_sql()
         ),
         [id],
+        |r| r.get(0),
     )
 }
 
@@ -1958,12 +1973,21 @@ fn dep_runs(c: &Connection, slug: &str, d: i64) -> Result<Vec<DepRun>> {
 /// the PR watch still reads its pull request (`prwatch::followed`). A dependency no such run
 /// names, or whose run the watch no longer reads, holds nothing.
 fn landings(c: &Connection, slug: &str, body: &str) -> Result<Option<Vec<Landed>>> {
+    Ok(landings_or_held(c, slug, body)?.ok())
+}
+
+/// `landings`, or the dependency that holds the candidate, which the read names (Issue 613).
+fn landings_or_held(
+    c: &Connection,
+    slug: &str,
+    body: &str,
+) -> Result<std::result::Result<Vec<Landed>, i64>> {
     let mut out = Vec::new();
     for d in admitted_dependencies(body) {
         for r in dep_runs(c, slug, d)? {
             if r.merged {
                 let Some(merge) = r.seen else {
-                    return Ok(None);
+                    return Ok(Err(d));
                 };
                 out.push(Landed {
                     issue: d,
@@ -1971,11 +1995,11 @@ fn landings(c: &Connection, slug: &str, body: &str) -> Result<Option<Vec<Landed>
                     merge,
                 });
             } else if !super::prwatch::followed(c, Some(&r.task))?.is_empty() {
-                return Ok(None);
+                return Ok(Err(d));
             }
         }
     }
-    Ok(Some(out))
+    Ok(Ok(out))
 }
 
 /// The clone checks of the held ready candidates of the active ranges (Issue 490): each run a
@@ -3245,7 +3269,10 @@ fn admit(
                 .unwrap_or(u32::MAX),
         });
     }
-    out.sort_by_key(|c| (c.clause, c.issue));
+    // The person's order inside a clause (Issue 613): the range's `issues` in the order named,
+    // then the Issues taken by its condition or as follow-ups, by number.
+    let named = |n: i64| s.listed.iter().position(|l| *l == n).unwrap_or(usize::MAX);
+    out.sort_by_key(|c| (c.clause, named(c.issue), c.issue));
     Ok(out)
 }
 
@@ -3424,9 +3451,11 @@ fn record(
 
 /// The read of the candidates of range `id`, for the approval and the read surface.
 fn candidates(c: &Connection, id: i64) -> rusqlite::Result<Vec<Value>> {
+    // In the order a free slot follows (`pick`): ready ones before those admitted for their
+    // design only, each in the read's order.
     let mut q = c.prepare(
         "SELECT issue, title, admitted, left_out_why, waits_json FROM range_candidates
-         WHERE range_id = ?1 ORDER BY position",
+         WHERE range_id = ?1 ORDER BY waits_json IS NOT NULL, position",
     )?;
     q.query_map([id], |r| {
         let waits: Option<String> = r.get(4)?;
@@ -3539,6 +3568,14 @@ fn one_range(c: &Connection, id: i64) -> rusqlite::Result<Value> {
             .collect(),
     );
     v["candidates"] = Value::Array(candidates(c, id)?);
+    // The two counts a free slot needs below their limits (belt.md 3.2), as the read compared
+    // them (Issue 613).
+    v["slots"] = json!({
+        "in_range": range_count_in(c, id)?,
+        "at_once": v["at_once"],
+        "busy": busy_in(c)?,
+        "max_concurrent_workers": recorded_capacity(c)?,
+    });
     let items = items(c, id, &v, &skipped)?;
     let mut places = Map::new();
     for p in PLACES {
@@ -3819,15 +3856,23 @@ fn items(
             (Some(used), Some(budget)) if used >= budget
         );
     let mut q = c.prepare(
-        "SELECT issue, title, admitted, left_out_why FROM range_candidates
-         WHERE range_id = ?1 ORDER BY position",
+        "SELECT issue, title, admitted, left_out_why, body, waits_json FROM range_candidates
+         WHERE range_id = ?1 ORDER BY waits_json IS NOT NULL, position",
     )?;
-    let rest: Vec<(i64, String, bool, Option<String>)> = q
+    type Row = (i64, String, bool, Option<String>, String, Option<String>);
+    let rest: Vec<Row> = q
         .query_map([id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? == 1, r.get(3)?))
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get::<_, i64>(2)? == 1,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    for (issue, title, admitted, why) in rest {
+    for (issue, title, admitted, why, body, waits) in rest {
         if seen.contains(&issue) {
             continue;
         }
@@ -3838,11 +3883,80 @@ fn items(
             (true, _) if range["status"] != json!("active") =>
                 format!("range {}", range["status"].as_str().unwrap_or("")),
             (true, _) if budget_spent => "budget".into(),
-            (true, _) => "no_slot".into(),
+            (true, _) => kept_out(c, id, range, &body, waits.as_deref())?,
         });
         out.push(it);
     }
     Ok(out)
+}
+
+/// Why an admitted candidate of an active range with budget left is not in yet (Issue 613, belt.md
+/// 7.1): the first of these that holds. No read since the approval or resume
+/// (`not read since approval`); a ready candidate held for a dependency's landing
+/// (`waits_landing #<n>`); one admitted for its design whose waited task may not be waited for
+/// (`waits_for #<n>`); the range's count at its `at_once`; `makibad`'s count at
+/// `max_concurrent_workers` (`ranges[].slots`). `no_slot` when both counts have room by this read
+/// (the next fill takes it) or `makibad`'s capacity is not recorded.
+fn kept_out(
+    c: &Connection,
+    id: i64,
+    range: &Value,
+    body: &str,
+    waits: Option<&str>,
+) -> rusqlite::Result<String> {
+    let sqlite = |e: crate::db::Error| match e {
+        crate::db::Error::Sqlite(e) => e,
+        // Not reached: the read runs no writer call.
+        other => rusqlite::Error::InvalidParameterName(other.to_string()),
+    };
+    if fresh_read_in(c, id)?.is_none() {
+        return Ok("not read since approval".into());
+    }
+    let slug = range["project"].as_str().unwrap_or("");
+    match waits {
+        None => {
+            if let Err(d) = landings_or_held(c, slug, body).map_err(sqlite)? {
+                return Ok(format!("waits_landing #{d}"));
+            }
+        }
+        Some(j) => {
+            for d in serde_json::from_str::<Vec<i64>>(j).unwrap_or_default() {
+                if ahead_of(c, id, d)?.is_none() {
+                    return Ok(format!("waits_for #{d}"));
+                }
+            }
+        }
+    }
+    let slots = &range["slots"];
+    if slots["in_range"].as_i64() >= slots["at_once"].as_i64() {
+        return Ok("at_once".into());
+    }
+    if let (Some(busy), Some(cap)) = (
+        slots["busy"].as_i64(),
+        slots["max_concurrent_workers"].as_i64(),
+    ) && busy >= cap
+    {
+        return Ok("max_concurrent_workers".into());
+    }
+    Ok("no_slot".into())
+}
+
+/// The `max_concurrent_workers` the running `makibad` recorded in its `dispatcher_started` (the
+/// newest of the pid in `dispatcher`, at or after its `started_at`, as the person's `status` reads
+/// its mode and session): the capacity its fill holds runs against. None when none is recorded.
+fn recorded_capacity(c: &Connection) -> rusqlite::Result<Option<i64>> {
+    Ok(c.query_row(
+        "SELECT json_extract(e.payload_json, '$.max_concurrent_workers')
+         FROM events e JOIN dispatcher d ON d.id = 1
+         WHERE e.kind = 'dispatcher_started'
+           AND json_extract(e.payload_json, '$.pid') = d.pid
+           AND e.occurred_at >= d.started_at
+         ORDER BY e.id DESC LIMIT 1",
+        [],
+        |r| r.get::<_, Option<i64>>(0),
+    )
+    .optional()?
+    .flatten())
 }
 
 /// `belt[]` of `status --json` (belt.md 7, step 5; spec section 12, table "Belt field"): every run

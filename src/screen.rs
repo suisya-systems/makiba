@@ -752,9 +752,14 @@ fn detail(c: &Ctx, item: &Value, repo: Option<&str>) -> Value {
         }
     }
     match str_of(&item["why"]) {
-        Some("no_slot") => json!(c.w.get("stage.free_place")),
+        // Each count a free slot needs below its limit (Issue 613) waits for a free place.
+        Some("no_slot" | "at_once" | "max_concurrent_workers") => {
+            json!(c.w.get("stage.free_place"))
+        }
         Some("budget") => json!(c.w.get("stage.budget")),
-        Some(w) => waits(w, "waits_for", "stage.waits_for").map_or_else(|| json!(w), |s| json!(s)),
+        Some(w) => waits(w, "waits_for", "stage.waits_for")
+            .or_else(|| waits(w, "waits_landing", "stage.waits_landing"))
+            .map_or_else(|| json!(w), |s| json!(s)),
         None => Value::Null,
     }
 }

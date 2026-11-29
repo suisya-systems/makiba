@@ -195,7 +195,10 @@ fn event(w: &StateWriter, kind: &str, base: &str, version: &str) -> crate::db::R
     // `status` reads it from here. So is the base session, the organization's name (Issue 411).
     let payload = json!({"pid": std::process::id(), "base": base, "base_version": version,
                          "merge_approval_mode": gate::merge_approval_mode(),
-                         "base_session": base_session()});
+                         "base_session": base_session(),
+                         // The capacity the fill holds runs against, which the person's read of
+                         // a range compares (Issue 613: `ranges[].slots`).
+                         "max_concurrent_workers": dispatch::capacity_from_env()});
     w.append_event(&NewEvent {
         kind,
         actor: Some("makibad"),

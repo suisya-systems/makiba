@@ -35,9 +35,14 @@ const TAKEN: &str = "EXISTS (SELECT 1 FROM events e WHERE e.kind = 'run_taken'
 /// or `failed`; not a run that waits only for the person (an escalated pending entry, belt.md
 /// 4.1).
 pub fn busy(w: &StateWriter) -> Result<usize> {
+    Ok(busy_in(w.conn())?)
+}
+
+/// `busy` on a connection, for the read surface (Issue 613).
+pub(super) fn busy_in(c: &rusqlite::Connection) -> rusqlite::Result<usize> {
     // A run counts once, however it is counted. Only a run still `queued` or `in_use` can be
     // waiting on a launch (ponytail: a launch left open on a run that ended is not counted).
-    let n: i64 = w.conn().query_row(
+    let n: i64 = c.query_row(
         &format!(
             "SELECT count(*) FROM runs r WHERE (r.status = 'in_use' OR {}
              OR (r.status IN ('queued', 'suspended')
