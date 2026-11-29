@@ -660,7 +660,9 @@
           "since": "2026-11-24T08:00:10.000Z",
           "task_id": "r3-48",
           "pr": null,
-          "pr_title": null
+          "pr_title": null,
+          "current_repo": "example-org/loom",
+          "current_pr": 124
         },
         {
           "issue": 51,
@@ -671,7 +673,9 @@
           "since": "2026-11-24T08:04:31.000Z",
           "task_id": "r3-51",
           "pr": null,
-          "pr_title": null
+          "pr_title": null,
+          "current_repo": "example-org/loom",
+          "current_pr": 127
         },
         {
           "issue": 53,
@@ -682,7 +686,9 @@
           "since": "2026-11-24T07:58:05.000Z",
           "task_id": "r3-53",
           "pr": null,
-          "pr_title": null
+          "pr_title": null,
+          "current_repo": "example-org/loom",
+          "current_pr": 125
         },
         {
           "issue": 55,
@@ -957,7 +963,9 @@
           "since": "2026-11-24T08:12:00.000Z",
           "task_id": "r5-56",
           "pr": null,
-          "pr_title": null
+          "pr_title": null,
+          "current_repo": "example-org/quill",
+          "current_pr": 57
         },
         {
           "issue": 21,
@@ -1061,7 +1069,9 @@
           "since": "2026-11-24T08:05:44.000Z",
           "task_id": "r6-9",
           "pr": null,
-          "pr_title": null
+          "pr_title": null,
+          "current_repo": "example-org/harbor",
+          "current_pr": 127
         },
         {
           "issue": 15,
