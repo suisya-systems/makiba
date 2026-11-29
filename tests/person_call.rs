@@ -42,6 +42,10 @@ static HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
 /// the places agents write moved into a folder of the test's own.
 fn init() {
     INIT.call_once(|| {
+        // The umask of the incident of Issue 669, on purpose, before any folder is made: the
+        // folders this file makes have their modes whatever the umask of whoever runs it.
+        // SAFETY: umask has no preconditions; it only changes this process's file mode mask.
+        unsafe { libc::umask(0o002) };
         makibad::process_knowledge();
         let home = HOME.get_or_init(|| tempfile::tempdir().unwrap());
         let root = std::fs::canonicalize(home.path()).unwrap();
@@ -78,12 +82,9 @@ fn wait_for(secs: u64, mut f: impl FnMut() -> bool) -> bool {
 }
 
 /// A folder for scripts, under the target's temporary folder (not under `/tmp`, which the rule
-/// refuses), only the user can write.
+/// refuses), only the user can write, whatever the umask (Issue 669).
 fn scripts_folder() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("person-call-")
-        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-        .unwrap()
+    exe::private_folder("person-call-")
 }
 
 /// Whether process `pid` is alive.
