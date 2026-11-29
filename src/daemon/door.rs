@@ -4568,28 +4568,39 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
     // Issue 513: helpers changed after the test commit and helpers the base changed after it,
     // with the diff stat of each and of the declared paths the base merged in. A comparison that
     // cannot be made is never read as "none".
+    // Issue 739: a base helper the acceptance check showed the declared test still failing with
+    // is recorded and not asked (`split_base_helpers`), so its diff stat is not shown either.
     if let Some(m) = v.manifest_commit.clone() {
         let read = gate::helper_changes(&clone, &base, head, &m, &v.paths).and_then(|(c, b)| {
-            let own: Vec<&gate::Change> = c.iter().chain(v.merged_tests.iter()).collect();
-            let based: Vec<&gate::Change> = b.iter().collect();
+            v.helpers_changed = c;
+            v.base_helpers = b;
+            gate::split_base_helpers(&clone, &base, head, repo, &mut ci, &mut v);
+            let own: Vec<&gate::Change> = v
+                .helpers_changed
+                .iter()
+                .chain(v.merged_tests.iter())
+                .collect();
+            let based: Vec<&gate::Change> = v.base_helpers.iter().collect();
             let mut stats = gate::diff_stat(&clone, &m, head, &own)?;
             stats.extend(gate::diff_stat(&clone, &format!("{m}^"), &base, &based)?);
-            Ok((c, b, stats))
+            Ok(stats)
         });
         match read {
-            Ok((c, b, stats)) => {
-                v.helpers_changed = c;
-                v.base_helpers = b;
+            Ok(stats) => {
                 v.helper_stats = stats;
             }
-            Err(e) if v.result != "rejected" => {
-                v.result = "rejected".into();
-                v.reason = format!(
-                    "the test helpers at head and at the base could not be compared with those of the test commit: {}",
-                    e.0
-                );
+            Err(e) => {
+                v.helpers_changed.clear();
+                v.base_helpers.clear();
+                v.base_helpers_shown.clear();
+                if v.result != "rejected" {
+                    v.result = "rejected".into();
+                    v.reason = format!(
+                        "the test helpers at head and at the base could not be compared with those of the test commit: {}",
+                        e.0
+                    );
+                }
             }
-            Err(_) => {}
         }
     }
     // Issue 663: the person's yes to a `tests` stop of an earlier head holds for this one when the
@@ -5072,6 +5083,7 @@ impl Door {
                 ("helpers_changed", &v.helpers_changed),
                 ("merged_tests", &v.merged_tests),
                 ("base_helpers", &v.base_helpers),
+                ("base_helpers_shown", &v.base_helpers_shown),
             ] {
                 if !list.is_empty() {
                     payload[key] = json!(list.iter().map(|c| &c.path).collect::<Vec<_>>());
