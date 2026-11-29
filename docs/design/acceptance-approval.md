@@ -127,7 +127,9 @@ signature by it is not something no agent can make. A key of its own, kept as th
 - **`approval.key`**: an ed25519 SSH private key beside the person key (`$MAKIBA_APPROVAL_KEY`,
   default `approval.key` next to `person_key_path()`, as `gate_key_path()` is resolved), mode 0600
   in the 0700 folder, created by `makiba up` when absent, with its public line printed for the owner
-  (`makiba up` and a read-only `makiba approval-key`). The **resolved** path, default or custom, is
+  (`makiba up` and a read-only `makiba approval-key`). When `up` does not make it, warns of it,
+  or cannot keep it, make it or print its line, the line it prints also reaches the secretary as a
+  notice and the person as an escalated pending entry with no run (Issue 664). The **resolved** path, default or custom, is
   added to `deny_files` for every role (the secretary included, as the person key is, outside the
   role test), to the reader's masks in `review.rs` and to the read surface's mask in
   `status_local.rs`.
