@@ -2142,13 +2142,20 @@ pub fn own_github_change(repo: &Path, base: &str, head: &str) -> Result<bool, Re
 /// The failed acceptance job's log read as a closed list (Issue 682): every line the checker
 /// printed at column 0 (after the runner's timestamp, as `acceptance_records` reads them) is one
 /// of its own lines for a run whose only failure is a change under `.github/` after the test
-/// commit. Any other line refuses. The declared test targets the log names: each must fail at the
-/// test commit and pass at head. Returns (tests, helpers), each sorted.
-fn lift_log(log: &str) -> Result<(Vec<String>, Vec<String>), Reject> {
+/// commit. Any other line refuses. Each declared test target (`targets`, as `declared_targets`
+/// reads them from the test commit) must fail at the test commit and pass at head, no other target
+/// may be named, and each declared helper (`helpers`) must be named as one. The run must have
+/// ended: one `ACCEPTANCE: fail`, with no line of the checker after it, so a log cut short refuses.
+fn lift_log(
+    log: &str,
+    targets: &BTreeSet<String>,
+    declared_helpers: &BTreeSet<String>,
+) -> Result<(), Reject> {
     const RULE4: &str = " changed after the test commit (";
     let log = log.strip_prefix('\u{feff}').unwrap_or(log);
     let (mut failed, mut passed, mut helpers) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let mut github = 0;
+    let mut ended = 0;
     for raw in log.split('\n') {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         let Some((stamp, rest)) = line.split_once(' ') else {
@@ -2157,9 +2164,23 @@ fn lift_log(log: &str) -> Result<(Vec<String>, Vec<String>), Reject> {
         if !stamp.ends_with('Z') || super::prwatch::parse_time(stamp).is_none() {
             continue;
         }
+        if let Some(verdict) = rest.strip_prefix("ACCEPTANCE: ") {
+            if verdict != "fail" {
+                return reject(format!(
+                    "the acceptance job's log ends its run with ACCEPTANCE: {verdict}, not fail"
+                ));
+            }
+            ended += 1;
+            continue;
+        }
         let Some(text) = rest.strip_prefix("acceptance-check: ") else {
             continue;
         };
+        if ended > 0 {
+            return reject(format!(
+                "the acceptance job's log has a line of the checker after its ACCEPTANCE: fail: {text:?}"
+            ));
+        }
         if let Some(t) = text
             .strip_suffix(" fails at the test commit (expected)")
             .or_else(|| {
@@ -2198,12 +2219,83 @@ fn lift_log(log: &str) -> Result<(Vec<String>, Vec<String>), Reject> {
             "the acceptance job's log names no path under .github/ changed after the test commit",
         );
     }
-    if failed.is_empty() || failed != passed {
+    if ended != 1 {
         return reject(format!(
-            "the acceptance job's log does not show each declared test failing at the test commit and passing at head (failing: {failed:?}, passing: {passed:?})"
+            "the acceptance job's log has {ended} ACCEPTANCE: lines, not the one that ends a whole run: a log cut short shows no declared test"
         ));
     }
-    Ok((failed.into_iter().collect(), helpers.into_iter().collect()))
+    if targets.is_empty() || failed != *targets || passed != *targets {
+        return reject(format!(
+            "the acceptance job's log does not show each declared test target failing at the test commit and passing at head (declared: {targets:?}, failing: {failed:?}, passing: {passed:?})"
+        ));
+    }
+    if helpers != *declared_helpers {
+        return reject(format!(
+            "the acceptance job's log names other declared helpers ({helpers:?}) than the test commit declares ({declared_helpers:?})"
+        ));
+    }
+    Ok(())
+}
+
+/// The test targets and the declared helpers the acceptance checker reads from the declared paths
+/// `manifest` in the test commit's tree `t`, as its `classify` does (a copy of its rules, Issue
+/// 682): a file is a target when it is a Cargo test target (`tests/<name>.rs`,
+/// `tests/<name>/main.rs`) or a Python test (`test_*.py` under `tests/`), else a helper when it is
+/// under `tests/`; a folder holds the target of its `main.rs` (named by the folder) and every Python
+/// test under it, else it is a helper when under `tests/`. Anything else refuses, as the checker
+/// fails on it.
+fn declared_targets(
+    t: &Tree,
+    manifest: &[String],
+) -> Result<(BTreeSet<String>, BTreeSet<String>), Reject> {
+    let is_py = |p: &str| {
+        p.starts_with("tests/")
+            && p.rsplit('/')
+                .next()
+                .is_some_and(|n| n.starts_with("test_") && n.ends_with(".py"))
+    };
+    let is_test_file = |p: &str| p.starts_with("tests/") && !is_py(p) && !is_cargo_target(p);
+    let file = |q: &str| t.get(q).is_some_and(|(mode, _)| mode.starts_with("100"));
+    let (mut targets, mut helpers) = (BTreeSet::new(), BTreeSet::new());
+    for raw in manifest {
+        let p = raw.trim_end_matches('/');
+        if file(p) {
+            if is_cargo_target(p) || is_py(p) {
+                targets.insert(p.to_string());
+            } else if is_test_file(p) {
+                helpers.insert(p.to_string());
+            } else {
+                return reject(format!("the declared path {p} is not a test target"));
+            }
+            continue;
+        }
+        let inside: Vec<&String> = t.keys().filter(|k| under(k, p) && *k != p).collect();
+        if inside.is_empty() {
+            return reject(format!(
+                "the declared path {p} does not exist at the test commit"
+            ));
+        }
+        let main = format!("{p}/main.rs");
+        let mut found = false;
+        if file(&main) && is_cargo_target(&main) {
+            targets.insert(p.to_string());
+            found = true;
+        }
+        for k in inside {
+            if file(k) && is_py(k) {
+                targets.insert(k.clone());
+                found = true;
+            }
+        }
+        if !found {
+            if is_test_file(p) {
+                helpers.insert(p.to_string());
+            } else {
+                return reject(format!("the declared path {p} is not a test target"));
+            }
+        }
+    }
+    Ok((targets, helpers))
 }
 
 /// Whether the required check `context`, bound to the app `app` (`None`: any source), passed at
@@ -2332,32 +2424,14 @@ pub fn evaluate_lift(
             ));
         }
     }
-    let mut tests = None;
+    let mtree = tree(repo, &msha)?;
+    let (targets, declared_helpers) = declared_targets(&mtree, &manifest)?;
     for (_, id) in &runs {
-        let read = lift_log(&ci.job_log(slug, *id)?)?;
-        if tests.as_ref().is_some_and(|t| *t != read) {
-            return reject(format!(
-                "the failed runs of the acceptance check {check:?} at head {h12} name different tests"
-            ));
-        }
-        tests = Some(read);
-    }
-    let (tests, helpers) = tests.unwrap_or_default();
-    for p in &manifest {
-        let named = tests
-            .iter()
-            .chain(helpers.iter())
-            .any(|t| under(t, p) || t == p);
-        if !named {
-            return reject(format!(
-                "the acceptance job's log does not name the declared path {p} as a test that failed at the test commit and passes at head, nor as a declared helper"
-            ));
-        }
+        lift_log(&ci.job_log(slug, *id)?, &targets, &declared_helpers)?;
     }
     let held: BTreeSet<String> = differ.iter().map(|p| p.to_string()).collect();
     v.merged_tests = check_protected_held(repo, &msha, base, head, &manifest, &held)?;
     let first = test_first(slug, &msha, head, ci, failed_at, Some(&check))?;
-    let mtree = tree(repo, &msha)?;
     let paths: Vec<Change> = held
         .iter()
         .map(|p| Change {
@@ -2695,6 +2769,94 @@ mod tests {
 
     fn writer() -> StateWriter {
         StateWriter::new(crate::db::open_in_memory().unwrap()).unwrap()
+    }
+
+    /// Issue 682: the lift's log must show every declared test target, read from the test commit as
+    /// the checker reads it, failing first and passing at head, and the run must have ended.
+    #[test]
+    fn the_lift_log_shows_every_declared_target_of_a_whole_run() {
+        const STAMP: &str = "2026-11-29T03:04:23.8170690Z";
+        let log = |lines: &[&str]| -> String {
+            lines
+                .iter()
+                .map(|l| format!("{STAMP} {l}\n"))
+                .collect::<String>()
+        };
+        let blob = |p: &str| (p.to_string(), ("100644".to_string(), "x".to_string()));
+        let t: Tree = [
+            blob("tests/suite/test_a.py"),
+            blob("tests/suite/test_b.py"),
+            blob("tests/suite/data.json"),
+            blob("tests/answer.rs"),
+            blob("tests/common/h.rs"),
+            blob("src/lib.rs"),
+        ]
+        .into_iter()
+        .collect();
+        let manifest = vec![
+            "tests/suite".to_string(),
+            "tests/answer.rs".to_string(),
+            "tests/common/h.rs".to_string(),
+        ];
+        let (targets, helpers) = declared_targets(&t, &manifest).unwrap();
+        assert_eq!(
+            targets,
+            BTreeSet::from([
+                "tests/answer.rs".to_string(),
+                "tests/suite/test_a.py".to_string(),
+                "tests/suite/test_b.py".to_string(),
+            ])
+        );
+        assert_eq!(helpers, BTreeSet::from(["tests/common/h.rs".to_string()]));
+        assert!(declared_targets(&t, &["src/lib.rs".to_string()]).is_err());
+        assert!(declared_targets(&t, &["tests/gone".to_string()]).is_err());
+
+        let mut whole = vec![
+            "acceptance-check: test commit m declares: tests/suite tests/answer.rs tests/common/h.rs",
+            "acceptance-check: tests/common/h.rs is a declared test helper (protected, not run)",
+        ];
+        for t in [
+            "tests/answer.rs",
+            "tests/suite/test_a.py",
+            "tests/suite/test_b.py",
+        ] {
+            whole.push(Box::leak(
+                format!("acceptance-check: {t} fails at the test commit (expected)")
+                    .into_boxed_str(),
+            ));
+            whole.push(Box::leak(
+                format!("acceptance-check: {t} passes at head").into_boxed_str(),
+            ));
+        }
+        whole.push(
+            "acceptance-check: .github/workflows/ci.yml changed after the test commit (protected)",
+        );
+        whole.push("acceptance-check: not approvable");
+        let mut ended = whole.clone();
+        ended.push("ACCEPTANCE: fail");
+        ended.push("##[error]Process completed with exit code 1.");
+        assert_eq!(lift_log(&log(&ended), &targets, &helpers), Ok(()));
+        // Cut short after the first of the folder's two tests: refused.
+        let cut: Vec<&str> = whole
+            .iter()
+            .copied()
+            .filter(|l| !l.contains("test_b.py"))
+            .chain(["ACCEPTANCE: fail"])
+            .collect();
+        assert!(lift_log(&log(&cut), &targets, &helpers).is_err());
+        // No end of the run: refused, though every target shows.
+        assert!(lift_log(&log(&whole), &targets, &helpers).is_err());
+        // A checker line after the end: refused.
+        let mut after = ended.clone();
+        after.push("acceptance-check: building x");
+        assert!(lift_log(&log(&after), &targets, &helpers).is_err());
+        // The declared helper not named: refused.
+        let no_helper: Vec<&str> = ended
+            .iter()
+            .copied()
+            .filter(|l| !l.contains("declared test helper"))
+            .collect();
+        assert!(lift_log(&log(&no_helper), &targets, &helpers).is_err());
     }
 
     /// Issue 682: a check any app may set reads as null whether GitHub answers null or -1, and is

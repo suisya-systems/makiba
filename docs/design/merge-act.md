@@ -704,7 +704,13 @@ when all of these hold:
   source;
 - the failed job's log holds only the checker's own lines for this failure (a closed list of its
   lines; any other line refuses), and each declared test fails at the test commit and passes at
-  head;
+  head. Each declared path is first expanded into its test targets and declared helpers from the
+  test commit's tree, as the checker's `classify` reads them. Every target must show both lines,
+  no other target may be named, and every declared helper must show as one. The run must have
+  ended: one `ACCEPTANCE: fail` with no checker line after it, so a log cut short refuses.
+  Known limit: that expansion is a copy of the checker's rules for targets and helpers
+  (`gate::declared_targets`); a change of those rules in `scripts/acceptance-check.sh` needs the
+  same change there;
 - condition (a) holds with those `.github/` paths held back;
 - condition (b)'s second route shows the test failed first, at a test commit whose CI ran the
   base's workflow.
