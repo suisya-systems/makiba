@@ -33,9 +33,11 @@ const WAIT: Duration = Duration::from_secs(60);
 const RUNS: &[&str] = &["working", "idle", "hang"];
 /// Longer than makibad's time between two reads of the secretary's context.
 const SETTLE: Duration = Duration::from_secs(7);
-/// Over the limit, and under it.
-const LARGE: &str = "200000";
+/// At the limit (Issue 818: 300 000 tokens), and under it.
+const LARGE: &str = "300000";
 const SMALL: &str = "1000";
+/// Over the limit before Issue 818 (150 000 tokens), under the limit after it.
+const MIDDLE: &str = "200000";
 
 /// The environment is the process's: one test at a time holds it.
 static ENV: Mutex<()> = Mutex::new(());
@@ -266,6 +268,18 @@ impl Org {
         .unwrap()
     }
 
+    /// The `renew_ask` of makibad's ask to the secretary of launch `spawn`.
+    fn ask_payload(&self, spawn: &str) -> Value {
+        let payload: String = self
+            .one(
+                "SELECT json_extract(payload_json, '$.renew_ask') FROM events
+                 WHERE kind = 'message_sent' AND json_extract(payload_json, '$.renew_ask.spawn') = ?1",
+                [spawn],
+            )
+            .unwrap();
+        serde_json::from_str(&payload).unwrap()
+    }
+
     /// The message of makibad's ask to the secretary of launch `spawn`.
     fn ask_message(&self, spawn: &str) -> i64 {
         self.one(
@@ -375,4 +389,21 @@ fn an_unread_ask_does_not_reach_the_next_secretary() {
     );
     assert_eq!(o.delivery(ask).as_deref(), Some("failed"));
     assert_eq!(o.asks(&new), 0);
+}
+
+/// Issue 818: the limit is 300 000 tokens. A secretary at 200 000 (over the old limit of 150 000)
+/// is not asked; at 300 000 it is asked once, and the ask names the new limit.
+#[test]
+fn a_secretary_between_the_old_and_new_limits_is_not_asked() {
+    let mut o = org(MIDDLE);
+    o.start();
+    let old = o.running_secretary();
+    std::thread::sleep(SETTLE);
+    assert_eq!(o.asks(&old), 0, "a secretary at 200000 tokens was asked");
+
+    o.set_context(LARGE);
+    o.until("makibad asks the secretary to renew", |o| o.asks(&old) == 1);
+    let ask = o.ask_payload(&old);
+    assert_eq!(ask["limit"], 300_000, "{ask}");
+    assert_eq!(ask["tokens"], 300_000, "{ask}");
 }
