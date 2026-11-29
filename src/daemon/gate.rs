@@ -1170,6 +1170,10 @@ pub struct Verdict {
     /// Issue 663: the person's yes to a `tests` stop of an earlier head that holds for this one
     /// (`tests_carry`): the pending entry's id and the head it was given at; `None` otherwise.
     pub tests_carried: Option<(i64, String)>,
+    /// Issue 730: the refusal of a head whose CI passed is the owner's lift (`evaluate_approved`):
+    /// only the person merges it, in the GitHub web UI. The door records it on the
+    /// `acceptance_gate` row, and the belt reads it there instead of the reason text.
+    pub owner_lift: bool,
 }
 
 /// A path the gate names for the person's key, with the object ids it was judged from, in the
@@ -2119,6 +2123,7 @@ pub fn evaluate_approved(
     v: &mut Verdict,
 ) -> Result<(), Reject> {
     let Some((msha, manifest)) = manifest_of(repo, base, head, pin, v)? else {
+        v.owner_lift = true;
         return reject(format!(
             "the head the person approved has no test commit ({TRAILER}) any more: the owner's lift"
         ));
@@ -2137,6 +2142,7 @@ pub fn evaluate_approved(
             .collect())
     };
     if github(base)? != github(head)? {
+        v.owner_lift = true;
         return reject(format!(
             "a path under .github/ differs between the base and head {h12}: a head landing on an acceptance approval is judged only with .github/ as the base holds it: the owner's lift"
         ));
