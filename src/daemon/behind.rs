@@ -6,8 +6,10 @@
 //!
 //! - At start and every `MAKIBA_BUILD_BEHIND_INTERVAL_MS` (default five minutes), on a thread of
 //!   its own (one at a time, its result written by the loop's thread): each active project with a
-//!   clone has its default branch fetched into the clone (as `belt::in_clone` does, hooks off,
-//!   the child killed at makibad's stop). The project the build is of is the one project whose
+//!   clone has its default branch fetched into a ref of this pass's own,
+//!   `refs/makiba/build-behind/<branch>` (hooks off, the child killed at makibad's stop), never
+//!   into `refs/remotes/origin/*`, which the landings and the updates fetch at the same time; its
+//!   tip is read once and every read is of that commit. The project the build is of is the one project whose
 //!   default branch holds the build commit; none, or more than one (forks), is no comparison. A
 //!   fetch that fails writes nothing.
 //! - Read past the build: the tip, the landings (`--first-parent` commits) and those of them that
@@ -35,6 +37,8 @@ use std::time::{Duration, Instant};
 pub const INTERVAL_ENV: &str = "MAKIBA_BUILD_BEHIND_INTERVAL_MS";
 /// The rule name of the notice (`notify_gate`).
 pub const KIND: &str = "build_behind";
+/// Where the pass fetches each default branch in a project's clone: no other writer.
+const OWN_REFS: &str = "refs/makiba/build-behind";
 /// The folder whose change the notice is about.
 const SRC: &str = "src/";
 
@@ -263,27 +267,34 @@ fn scan(
         if !clone.join(".git").exists() && !clone.join("HEAD").exists() {
             continue;
         }
-        let tracking = format!("refs/remotes/origin/{branch}");
+        // A ref of this pass's own: the clone's `refs/remotes/origin/*` are fetched by the
+        // landings and the updates, and two fetches of one ref at once fail to lock it.
+        let own = format!("{OWN_REFS}/{branch}");
         let git = |args: &[&str]| git_in(&clone, args, cancel);
+        // `--refmap=`: without it git also updates `refs/remotes/origin/<branch>` from the
+        // remote's configured refspec.
         git(&[
             "fetch",
             "--no-tags",
             "--quiet",
+            "--refmap=",
             "origin",
-            &format!("+refs/heads/{branch}:{tracking}"),
+            &format!("+refs/heads/{branch}:{own}"),
         ])
         .ok()?;
+        // The tip read once: every read below is of this commit.
+        let tip = git(&["rev-parse", "--verify", &format!("{own}^{{commit}}")]).ok()?;
+        let tip = tip.trim();
         // Not a commit of this repository, or not an ancestor of its tip: not this project. Any
         // other failure (a timeout, a broken clone) is a scan not completed.
         let commit = format!("{build}^{{commit}}");
         if !answer(git(&["rev-parse", "--verify", "--quiet", &commit]))? {
             continue;
         }
-        if !answer(git(&["merge-base", "--is-ancestor", build, &tracking]))? {
+        if !answer(git(&["merge-base", "--is-ancestor", build, tip]))? {
             continue;
         }
-        let tip = git(&["rev-parse", "--verify", &tracking]).ok()?;
-        let range = format!("{build}..{tip}", tip = tip.trim());
+        let range = format!("{build}..{tip}");
         let count = |extra: &[&str]| -> Option<i64> {
             let mut a = vec!["rev-list", "--first-parent", "--count", range.as_str()];
             a.extend_from_slice(extra);
@@ -296,7 +307,7 @@ fn scan(
         found.push(Past {
             project: slug.clone(),
             branch: branch.clone(),
-            tip: tip.trim().to_string(),
+            tip: tip.to_string(),
             landings,
             src_changes,
             newest_src: (!newest.is_empty()).then(|| newest.to_string()),
@@ -419,6 +430,9 @@ mod tests {
             (2, Some(&*b))
         );
         assert!(past.newer);
+        // The clone's tracking ref, which other passes fetch, is not written.
+        let p = root.join("repos").join("p");
+        assert_eq!(git(&p, &["rev-parse", "refs/remotes/origin/main"]), build);
         // Told b, then main rewound to a: a is older than b, nothing newer.
         let told = ("p".to_string(), b.clone());
         git(&o, &["reset", "-q", "--hard", &a]);
