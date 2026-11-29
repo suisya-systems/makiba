@@ -554,6 +554,8 @@ fn starts(c: &[Word]) -> Vec<(usize, bool)> {
         let mut j = first + 1;
         while let Some(w) = c.get(j) {
             j += 1;
+            // A predicate's operand is not a clause, even when it reads `-exec`.
+            j += find_operands(&w.text);
             if matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
                 found.push((name_at(c, j), true));
                 while j < c.len() {
@@ -566,6 +568,21 @@ fn starts(c: &[Word]) -> Vec<(usize, bool)> {
         }
     }
     found
+}
+
+/// How many words after find's predicate `p` are its operands (GNU find's).
+fn find_operands(p: &str) -> usize {
+    match p {
+        "-fprintf" => 2,
+        "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-iwholename" | "-regex"
+        | "-iregex" | "-lname" | "-ilname" | "-type" | "-xtype" | "-user" | "-group" | "-uid"
+        | "-gid" | "-perm" | "-size" | "-atime" | "-ctime" | "-mtime" | "-amin" | "-cmin"
+        | "-mmin" | "-used" | "-inum" | "-links" | "-samefile" | "-fstype" | "-context"
+        | "-maxdepth" | "-mindepth" | "-fprint" | "-fprint0" | "-fls" | "-printf"
+        | "-regextype" | "-files0-from" => 1,
+        _ if p.starts_with("-newer") || p == "-anewer" || p == "-cnewer" => 1,
+        _ => 0,
+    }
 }
 
 /// Whether word `j` of `c` ends a find clause: a `;`, or a `+` right after `{}`; neither
@@ -714,6 +731,11 @@ mod tests {
             ),
             ("find . -exec rm -rf + \"$X\" \\;", true),
             ("find . -exec rm -rf {} + -print \"$X\"", false),
+            (
+                "find /dev/null -name -exec -o -exec rm -rf \"$X\" \\;",
+                true,
+            ),
+            ("find . -printf -exec -exec sh -c 'rm -rf \"$X\"' \\;", true),
         ]
         .into_iter()
         .filter(|(c, want)| refused(c) != *want)
