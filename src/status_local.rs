@@ -177,7 +177,8 @@ pub fn read(path: &Path) -> Result<Value, String> {
 /// "merge_approval_mode_here", "organization"}`. `merge_approval_mode` is `makibad`'s mode as `reader` can know it
 /// (null when the person's read finds no running `makibad` that recorded one);
 /// `merge_approval_mode_here` is this process's environment: the person's shell, or through the
-/// door `makibad`'s own.
+/// door `makibad`'s own. `conversation_language` is the organization's setting, else this
+/// process's environment: through the door the one the secretary's launch resolves (Issue 770).
 pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
     let conn = open(path)?;
     let row = conn.query_row(
@@ -217,7 +218,9 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
     let sql = |e: rusqlite::Error| format!("cannot read {}: {e}", path.display());
     let mut v = json!({"makibad": {"pid": pid, "heartbeat_at": beat, "subscribed": subscribed == 1,
                           "running": running}, "merge_approval_mode": mode,
-        "merge_approval_mode_here": here, "organization": organization, "projects": projects,
+        "merge_approval_mode_here": here, "organization": organization,
+        "conversation_language": crate::daemon::language::conversation_language(&conn).map_err(sql)?,
+        "projects": projects,
         "runs": runs(&conn).map_err(sql)?, "terminals": terminals(&conn).map_err(sql)?,
         "anomalies": anomalies(&conn).map_err(sql)?, "pending": pending(&conn).map_err(sql)?,
         "pr_watches": pr_watches(&conn).map_err(sql)?,
