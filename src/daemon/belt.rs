@@ -2534,6 +2534,10 @@ struct Fetched {
     views: BTreeMap<i64, Option<Value>>,
 }
 
+/// The key `read` adds to an open Issue that a merged pull request already built (Issue 782):
+/// that pull request's number. It is makiba's, not a field GitHub answers.
+const BUILT_KEY: &str = "makibaBuiltByMergedPr";
+
 /// A read, or why it failed and whether the project cannot be read at all.
 type ReadResult = std::result::Result<Fetched, (String, bool)>;
 
@@ -2985,12 +2989,42 @@ fn read(gh: &str, s: &Spec, repos_dir: &Path, cancel: &AtomicBool) -> ReadResult
         }
         Ok(rows)
     };
-    let open = list(
+    let mut open = list(
         "issue",
         ISSUE_LIMIT,
         "number,title,body,labels,milestone,comments,createdAt",
     )?;
     let prs = list("pr", PR_LIMIT, "number,closingIssuesReferences")?;
+    // The last merged pull requests, most recently updated first, as the triage scan reads them
+    // for its built check (Issue 782): a window, not a read known to be whole.
+    let limit = super::triage::BUILT_MERGES.to_string();
+    let merges = gh_json(
+        gh,
+        &[
+            "pr",
+            "list",
+            "--repo",
+            &host,
+            "--state",
+            "merged",
+            super::triage::RECENT[0],
+            super::triage::RECENT[1],
+            "--limit",
+            &limit,
+            "--json",
+            "number,title,body,mergedAt",
+        ],
+        cancel,
+    )
+    .map_err(|e| (e, false))?
+    .as_array()
+    .cloned()
+    .ok_or_else(|| ("gh pr list returned no array".to_string(), false))?;
+    for i in &mut open {
+        if let Some((pr, _)) = super::triage::built_by(i, &repo, &merges) {
+            i[BUILT_KEY] = json!(pr);
+        }
+    }
     let open_numbers: BTreeSet<i64> = open.iter().filter_map(|i| i["number"].as_i64()).collect();
     let mut need: BTreeSet<i64> = s
         .listed
@@ -3240,6 +3274,16 @@ fn admit(
         let mut why: Option<String> = None;
         if labels >= NESTED_LIMIT || comments.len() >= NESTED_LIMIT || too_many_refs {
             why = Some("unreadable (too large to read whole)".into());
+        }
+        if why.is_none()
+            && let Some(pr) = i[BUILT_KEY].as_i64()
+        {
+            // A merged pull request already built it (`read`, by the triage's check of Issue 745;
+            // Issue 782): the secretary closes it instead. The range's own records come first.
+            why = Some(match records_why(w, s, n)? {
+                Some(r) => r,
+                None => format!("built_by_merged_pr #{pr}"),
+            });
         }
         if why.is_none() && !listed && !inside && follow_of(i, &members) {
             // With `ask`, a follow-up found on the way is not in the range (belt.md Q3).
