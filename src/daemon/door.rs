@@ -1917,7 +1917,8 @@ pub(crate) const UP_BY: &str = "makiba up";
 /// A failure of `makiba up` that needs the person (Issue 664): `lines` are the lines `up` printed
 /// for it, in order. In the caller's transaction: the person's pending entry for `subject`, with
 /// no run and `escalated` at once as a belt stop of a whole range is (`belt::stop`), or the one
-/// still open or escalated, whose `lines` and `background` become this `up`'s; then one notice to
+/// still open or escalated, whose `lines` and `background` become this `up`'s unless they were
+/// printed later (`lines_at`); then one notice to
 /// the secretary, who puts the entry to the person. `up` writes it itself, before makibad starts
 /// or beside a running one: the notice waits in `event_deliveries` for the secretary's channel or
 /// its `inbox`. Returns the entry's id.
@@ -1925,8 +1926,39 @@ pub(crate) fn up_needs_person(
     w: &StateWriter,
     subject: &str,
     lines: &[String],
+    kept: Option<UpKept<'_>>,
 ) -> crate::db::Result<i64> {
+    // A record an `up` kept beside the ledger (Issue 695) is taken in once: one that an entry of
+    // `up`, whatever its status, has taken in already writes nothing more.
+    if let Some(k) = &kept
+        && let Some(id) = w
+            .conn()
+            .query_row(
+                "SELECT p.id FROM pending p, json_each(p.context_json, '$.kept') k
+                 WHERE p.run_id IS NULL AND json_extract(p.context_json, '$.by') = ?1
+                   AND k.value = ?2 LIMIT 1",
+                params![UP_BY, k.id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+    {
+        return Ok(id);
+    }
+    // When the lines were printed: a kept record's own time, else now. An older record never
+    // replaces the lines of a newer one.
+    let at: String = match &kept {
+        Some(k) => k.at.to_string(),
+        None => w
+            .conn()
+            .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
+                r.get(0)
+            })?,
+    };
     let printed = lines.join(" | ");
+    let printed = match &kept {
+        Some(k) => format!("{printed} (kept beside the ledger since {})", k.at),
+        None => printed,
+    };
     let background = format!("makiba up printed: {printed}");
     let what = subject.replace('_', " ");
     let known: Option<(i64, String)> = w
@@ -1946,10 +1978,12 @@ pub(crate) fn up_needs_person(
     let (entry, body) = match known {
         Some((id, status)) => {
             w.conn().execute(
-                "UPDATE pending SET context_json = json_patch(context_json, ?1) WHERE id = ?2",
+                "UPDATE pending SET context_json = json_patch(context_json, ?1)
+                 WHERE id = ?2 AND coalesce(json_extract(context_json, '$.lines_at'), '') <= ?3",
                 params![
-                    json!({"lines": lines, "background": background}).to_string(),
-                    id
+                    json!({"lines": lines, "background": background, "lines_at": at}).to_string(),
+                    id,
+                    at
                 ],
             )?;
             let body = format!(
@@ -1959,22 +1993,16 @@ pub(crate) fn up_needs_person(
             (id, body)
         }
         None => {
+            let t = up_texts(subject);
             let context = json!({
                 "by": UP_BY, "subject": subject, "to": crate::spec::AGENT_PERSON,
-                "lines": lines, "background": background,
-                "if_yes": "Once you have acted, the next makiba up makes or keeps the key with no warning.",
-                "if_no": "Without the key no acceptance approval can be signed; with a warning, an agent may read the key.",
-                "recommend": "Yes.",
-                "why": "makiba merge approve signs acceptance approvals only with a key no agent can read.",
+                "lines": lines, "background": background, "lines_at": at,
+                "if_yes": t.if_yes, "if_no": t.if_no, "recommend": "Yes.", "why": t.why,
             });
             w.conn().execute(
                 "INSERT INTO pending (run_id, kind, question, context_json, status)
                  VALUES (NULL, 'question', ?1, ?2, 'escalated')",
-                params![
-                    "makiba up left the approval key needing you: will you act on what its lines \
-                     say (for most of them, run makiba down --secretary, then makiba up)?",
-                    context.to_string()
-                ],
+                params![t.question, context.to_string()],
             )?;
             let id = w.conn().last_insert_rowid();
             let body = format!(
@@ -1984,8 +2012,53 @@ pub(crate) fn up_needs_person(
             (id, body)
         }
     };
+    if let Some(k) = &kept {
+        w.conn().execute(
+            "UPDATE pending SET context_json = json_set(context_json, '$.kept',
+               json_insert(coalesce(json_extract(context_json, '$.kept'), '[]'), '$[#]', ?1))
+             WHERE id = ?2",
+            params![k.id, entry],
+        )?;
+    }
     notice_untasked(w, crate::spec::AGENT_SECRETARY, &body)?;
     Ok(entry)
+}
+
+/// A record a failing `makiba up` kept beside the ledger (Issue 695): when it was kept, and its
+/// name there, which the entry that takes it in keeps in `kept`.
+pub(crate) struct UpKept<'a> {
+    pub(crate) at: &'a str,
+    pub(crate) id: &'a str,
+}
+
+/// The texts of the entry `up_needs_person` writes for a subject.
+struct UpTexts {
+    question: &'static str,
+    if_yes: &'static str,
+    if_no: &'static str,
+    why: &'static str,
+}
+
+/// `approval_key`: the key step of an `up` that went on (Issue 664); `up`: a failure that stopped
+/// `up`, non-zero (Issue 695).
+fn up_texts(subject: &str) -> UpTexts {
+    match subject {
+        "up" => UpTexts {
+            question: "makiba up stopped and needs you: will you act on what its lines say, then \
+                       run makiba up again?",
+            if_yes: "Once the cause is gone, the next makiba up goes on from there.",
+            if_no: "makiba up stops at the same place until the cause is gone.",
+            why: "makiba up starts the organization only when the machine, the base and makibad \
+                  are as it needs them.",
+        },
+        _ => UpTexts {
+            question: "makiba up left the approval key needing you: will you act on what its lines \
+                       say (for most of them, run makiba down --secretary, then makiba up)?",
+            if_yes: "Once you have acted, the next makiba up makes or keeps the key with no warning.",
+            if_no: "Without the key no acceptance approval can be signed; with a warning, an agent may read the key.",
+            why: "makiba merge approve signs acceptance approvals only with a key no agent can read.",
+        },
+    }
 }
 
 /// The entry `up_needs_person` keeps open for a subject: the newest one with no run, open or
