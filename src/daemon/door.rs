@@ -6612,16 +6612,17 @@ fn rounds_used(w: &StateWriter, task: &str, mode: &str) -> rusqlite::Result<i64>
     )
 }
 
-/// A task's diff allowance: the last `codex_round_cap_changed`, else the default; `None` is
-/// unlimited.
-fn rounds_allowed(w: &StateWriter, task: &str) -> rusqlite::Result<Option<i64>> {
+/// A task's allowance of `mode` (`diff` or `design`): the last `codex_round_cap_changed` of that
+/// mode (a row without a mode is `diff`), else the mode's default; `None` is unlimited.
+fn rounds_allowed(w: &StateWriter, task: &str, mode: &str) -> rusqlite::Result<Option<i64>> {
     let last: Option<Value> = w
         .conn()
         .query_row(
             "SELECT json_extract(payload_json, '$.allowed') FROM events
              WHERE kind = 'codex_round_cap_changed' AND json_extract(payload_json, '$.task') = ?1
+               AND COALESCE(json_extract(payload_json, '$.mode'), 'diff') = ?2
              ORDER BY id DESC LIMIT 1",
-            [task],
+            params![task, mode],
             |r| r.get::<_, Option<rusqlite::types::Value>>(0),
         )
         .optional()?
@@ -6632,6 +6633,7 @@ fn rounds_allowed(w: &StateWriter, task: &str) -> rusqlite::Result<Option<i64>> 
             _ => Value::Null,
         });
     Ok(match last {
+        None if mode == "design" => Some(super::review::DESIGN_ALLOWED),
         None => Some(super::review::DIFF_ALLOWED),
         Some(v) => v.as_i64(),
     })
@@ -6641,10 +6643,16 @@ fn allowed_json(a: Option<i64>) -> Value {
     a.map_or(json!("unlimited"), |n| json!(n))
 }
 
-/// `review` by the secretary or the person: set a task's diff allowance, with a reason.
+/// `review` by the secretary or the person: set a task's diff or design allowance (`kind`, `diff`
+/// when absent), with a reason.
 fn review_allowance(w: &StateWriter, actor: &str, args: &Value) -> Response {
     let task = str_arg(args, "task")
         .map_err(|_| usage("the secretary sets a task's allowance: task, allowed and reason"))?;
+    let mode = match args.get("kind") {
+        None | Some(Value::Null) => "diff",
+        Some(Value::String(k)) if k == "diff" || k == "design" => k.as_str(),
+        Some(_) => return Err(usage("kind is diff or design")),
+    };
     let allowed = match &args["allowed"] {
         Value::String(s) if s == "unlimited" => None,
         v => Some(
@@ -6660,8 +6668,8 @@ fn review_allowance(w: &StateWriter, actor: &str, args: &Value) -> Response {
     if !run_exists(w, task)? {
         return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
     }
-    let previous = rounds_allowed(w, task).map_err(internal)?;
-    let payload = json!({"task": task, "allowed": allowed_json(allowed),
+    let previous = rounds_allowed(w, task, mode).map_err(internal)?;
+    let payload = json!({"task": task, "mode": mode, "allowed": allowed_json(allowed),
                          "previous": allowed_json(previous), "reason": reason});
     w.append_event(&NewEvent {
         kind: "codex_round_cap_changed",
@@ -6673,6 +6681,7 @@ fn review_allowance(w: &StateWriter, actor: &str, args: &Value) -> Response {
     .map_err(internal)?;
     Ok(json!({
         "task": task,
+        "kind": mode,
         "allowed": allowed_json(allowed),
         "used": rounds_used(w, task, "diff").map_err(internal)?,
         "design_used": rounds_used(w, task, "design").map_err(internal)?,
@@ -6933,11 +6942,7 @@ impl Door {
             }
             let counted = (|| -> rusqlite::Result<(i64, Option<i64>)> {
                 let used = rounds_used(&w, &task, mode)?;
-                let allowed = if design {
-                    Some(super::review::DESIGN_ALLOWED)
-                } else {
-                    rounds_allowed(&w, &task)?
-                };
+                let allowed = rounds_allowed(&w, &task, mode)?;
                 Ok((used, allowed))
             })();
             let (used, allowed) = match counted {
@@ -7572,7 +7577,7 @@ fn tool(v: Verb) -> Value {
             &["action"],
         ),
         Verb::Review => (
-            "A worker: have a second reader review your task, once with kind design (the design as note) before code, and with kind diff after your last commit, before report done. makibad runs the reader (another model's program when usable, else the same model in a fresh session) on your committed head and answers with verdict (passed or not-established), reader, round, allowed, findings (blocker, major, minor) and text. Rounds are capped: design 1, diff 3; over the cap it is refused with REVIEW_ROUND_DENIED. The secretary: set a task's diff allowance with task, allowed (a number or unlimited) and reason.",
+            "A worker: have a second reader review your task, once with kind design (the design as note) before code, and with kind diff after your last commit, before report done. makibad runs the reader (another model's program when usable, else the same model in a fresh session) on your committed head and answers with verdict (passed or not-established), reader, round, allowed, findings (blocker, major, minor) and text. Rounds are capped: design 1, diff 3; over the cap it is refused with REVIEW_ROUND_DENIED. The secretary: set a task's diff or design allowance with task, kind (diff when absent), allowed (a number or unlimited) and reason.",
             Map::from_iter([
                 (
                     "kind".into(),
