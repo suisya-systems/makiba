@@ -480,6 +480,22 @@ fn remove_entry(entry: &Path) -> Result<(), String> {
     }
 }
 
+/// Say once per folder and error (Issue 675) that the holding folder `hold` cannot be read (its
+/// metadata) or listed (`what`); the emptier tries it again on its next round.
+fn say_folder(
+    said: &mut std::collections::HashSet<(PathBuf, String)>,
+    hold: &Path,
+    what: &str,
+    e: &std::io::Error,
+) {
+    if said.insert((hold.to_path_buf(), format!("{what}: {e}"))) {
+        eprintln!(
+            "makibad: cannot {what} the holding folder {}: {e}; tried again",
+            hold.display()
+        );
+    }
+}
+
 /// Sets the emptier's stop flag when dropped: on `makibad`'s return, an error or an unwind.
 pub struct Emptier(Arc<AtomicBool>);
 
@@ -492,7 +508,9 @@ impl Drop for Emptier {
 /// Start the emptier (Issue 644): a thread that, until the returned guard is dropped, empties each
 /// of `folders` (holding folders) every second, off the tick. A holding folder that is not a real
 /// folder (a link) is said and never listed. Each entry removed is said with its time; a failure
-/// is said once per entry and error and tried again on the next round. The thread is not joined:
+/// is said once per entry and error and tried again on the next round. A holding folder that
+/// cannot be read or listed (an error other than gone, Issue 675) is said the same way, once per
+/// folder and error, and tried again; one that is gone is not said. The thread is not joined:
 /// a removal under way is not cut short, and the next start goes on with what is left. `state`
 /// arms a test's hold (`crash::arm`).
 pub fn empty_holding(state: &Path, folders: Vec<PathBuf>) -> Emptier {
@@ -506,7 +524,11 @@ pub fn empty_holding(state: &Path, folders: Vec<PathBuf>) -> Emptier {
             while !flag.load(Ordering::SeqCst) {
                 for hold in &folders {
                     match hold.symlink_metadata() {
-                        Err(_) => continue,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            say_folder(&mut said, hold, "read", &e);
+                            continue;
+                        }
                         Ok(m) if !m.file_type().is_dir() => {
                             let why = "not a folder".to_string();
                             if said.insert((hold.clone(), why)) {
@@ -519,13 +541,26 @@ pub fn empty_holding(state: &Path, folders: Vec<PathBuf>) -> Emptier {
                         }
                         Ok(_) => {}
                     }
-                    let Ok(entries) = std::fs::read_dir(hold) else {
-                        continue;
+                    let entries = match std::fs::read_dir(hold) {
+                        Ok(entries) => entries,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            say_folder(&mut said, hold, "list", &e);
+                            continue;
+                        }
                     };
-                    for e in entries.flatten() {
+                    for e in entries {
                         if flag.load(Ordering::SeqCst) {
                             return;
                         }
+                        // What was listed before the error is removed; the rest waits a round.
+                        let e = match e {
+                            Ok(e) => e,
+                            Err(e) => {
+                                say_folder(&mut said, hold, "list", &e);
+                                break;
+                            }
+                        };
                         let (entry, at) = (e.path(), std::time::Instant::now());
                         match remove_entry(&entry) {
                             Ok(()) => eprintln!(
