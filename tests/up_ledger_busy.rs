@@ -5,6 +5,12 @@
 //!
 //! The stand-ins are those of `tests/up.rs`; the stand-in `claude` also leaves a mark, so the test
 //! knows `up` has started. The lock is taken before `up` starts, so `up` always meets it.
+//!
+//! Issue 608: the lock that is waited for is not held for a fixed time, which a slow runner can
+//! outwait (`up` runs `git`, the base's start and more between the stand-in's mark and its first
+//! try for the lock). It is held until `up` says, through the seam `MAKIBA_LEDGER_BUSY_MARK`, that
+//! a try of it was refused busy after it had waited longer than the busy timeout, and only then
+//! released.
 
 mod common;
 
@@ -17,6 +23,10 @@ use std::time::{Duration, Instant};
 
 /// Longer than the 5 s busy timeout of every connection (src/db/mod.rs).
 const HELD: Duration = Duration::from_secs(8);
+/// The busy timeout of every connection (src/db/mod.rs).
+const BUSY: Duration = Duration::from_secs(5);
+/// `up`'s test seam: the file it appends a line to each time a try for the lock is refused busy.
+const BUSY_MARK_ENV: &str = "MAKIBA_LEDGER_BUSY_MARK";
 /// Longer than any bound `up` may take; the test's own watchdog.
 const WATCHDOG: Duration = Duration::from_secs(120);
 
@@ -70,6 +80,7 @@ impl Setup {
             .env("MAKIBA_BASE", "stub")
             .env("MAKIBA_DOOR", "none")
             .env("MAKIBA_PORT", "0")
+            .env(BUSY_MARK_ENV, self.path("busy.mark"))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -98,6 +109,33 @@ impl Setup {
 
     fn daemon_pid(&self) -> Option<i32> {
         fs::read_to_string(self.lock()).ok()?.trim().parse().ok()
+    }
+
+    /// The longest wait for the lock `up` has marked as refused busy so far, if any.
+    fn waited_busy(&self) -> Option<Duration> {
+        let text = fs::read_to_string(self.path("busy.mark")).ok()?;
+        text.lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter_map(|v| v["waited_ms"].as_u64())
+            .max()
+            .map(Duration::from_millis)
+    }
+
+    /// Wait until `up` marked a try refused busy after it waited at least `BUSY` for the lock; a
+    /// child that ended first, or the watchdog, fails the test.
+    fn wait_busy(&self, child: &mut Child) {
+        let until = Instant::now() + WATCHDOG;
+        while self.waited_busy().is_none_or(|w| w < BUSY) {
+            assert!(
+                Instant::now() < until,
+                "up never waited past the busy timeout"
+            );
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "up ended before it waited past the busy timeout"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -160,7 +198,7 @@ fn a_second_up_waits_for_a_ledger_held_past_the_busy_timeout() {
     let held = hold(&s.ledger());
     let mut child = s.spawn_up();
     s.wait_started(&mut child);
-    std::thread::sleep(HELD);
+    s.wait_busy(&mut child);
     held.execute_batch("COMMIT").unwrap();
     drop(held);
 
