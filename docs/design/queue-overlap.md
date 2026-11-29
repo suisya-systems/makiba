@@ -102,9 +102,9 @@ reading that comes back after a pull request its hold names has landed writes ne
 (`door::act_awaiting`) but not an open hand stay, so a pull request the person queued is still a
 candidate today. This change gives a candidate with `Followed.act` true (an open hand stay) no
 peers, so it is never held; `Followed` (with `act`) is part of `ReadKey`, so a stay that opens
-while a reader reads changes the key and `decide` drops the reading. Whatever else readiness does
-to a hand-queued head today (an update on `DIRTY` or on a landing that counts) is not changed here
-(a proposed follow-up, section 10). A peer is
+while a reader reads changes the key and `decide` drops the reading. Since Issue 587
+(queue-ready.md section 13) a pull request with an open hand stay is no candidate at all, so it is
+neither held nor updated while it is in the queue. A peer is
 listed from the ledger in `ready_candidates`, with its task, number, branch and head, sorted by
 number, and is part of the candidate's `ReadKey`: a peer that comes, goes, or changes head makes
 the running reader not wanted (it is stopped and started again), and makes a reading that comes
@@ -363,7 +363,7 @@ the same or worse results.
 Proposed follow-up, not in this change: readiness treats a pull request the person queued by hand
 (an open hand stay) as a candidate, so it may update it while it is in the queue (on `DIRTY` or on a
 landing that counts); whether it should be no candidate, as a makibad act is, is a question for
-queue-ready.md.
+queue-ready.md. Decided by Issue 587 (queue-ready.md section 13): it is no candidate.
 
 ## 11. The design review (round 1, reader codex: passed, 2 blockers, 4 majors, 1 minor)
 

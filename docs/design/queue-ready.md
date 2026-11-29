@@ -8,6 +8,9 @@ this note was written; a claim about GitHub is marked [unverified].
 Extended by Issue 567 (section 12): a pull request that itself changes a check is also not ready
 while a test landed since its base; approved by the person on 2026-11-27 and built with it.
 
+Extended by Issue 587 (section 13): a pull request the person queued by hand is no candidate while
+it is in the merge queue, as one with a merge act of makibad is not.
+
 ## 1. The rule
 
 The person's rule (Issue 475, narrowed on 2026-11-25), which this note states once; the code holds
@@ -60,7 +63,9 @@ written; every launched code run has one, `prepare.rs`), where:
 
 1. the head is the run's newest recorded head (the query `apply_merge` uses), and its newest
    `ci_completed` is `passed`;
-2. the pull request has no act awaiting its landing (`door::act_awaiting`, merge-act.md section 7);
+2. the pull request has no act awaiting its landing (`door::act_awaiting`, merge-act.md section 7)
+   and no open stay in the merge queue that makibad did not make (`open_stay`, Issue 476; section
+   13);
 3. no `update` command of the task is `accepted`;
 4. the newest merge read of that head (`self.merges`, begun after the CI result was received, as
    `merge_of` requires; after a restart, any read) has a computed class other than `draft`;
@@ -429,3 +434,44 @@ no check is ready on the same landing; a ready check-changing head is revoked wh
 a `ready` record of the rule before is judged again with the base unmoved. Unit tests in
 `ready.rs`: a deleted test does not count, a root commit's tests are added, the own checks of a
 check renamed away.
+
+## 13. Issue 587: a pull request the person queued by hand
+
+Follow-up of Issue 573 (docs/design/queue-overlap.md section 10). Design review round 1, reader
+codex: passed, no findings. Code is cited at 2b41c3c.
+
+**The case.** Rule 2 of 3.1 kept a pull request with a merge act of makibad awaiting its landing
+out of the candidates, but not one the person queued in the web UI (an open stay,
+`prwatch::open_stay`, Issue 476). Such a head, told ready and then queued by hand, was still
+watched: a landing that counts made it `update`, and a `DIRTY` read made it `update` (`conflict`),
+so makibad merged the base into a branch that sat in the merge queue.
+
+**The decision.** A pull request with an open stay is no candidate while the stay is open, as one
+with an act is not. The reasons:
+
+- An update moves the queued head; GitHub drops the entry and the stay ends `head moved`, so
+  makibad's update undoes the person's queueing.
+- The queue itself tests the head on top of the base and the entries ahead (section 1: "the queue
+  tests the combination"), which is what an update before queueing is for; a conflict there drops
+  the entry, and Issue 575 handles an `UNMERGEABLE` one.
+- A stay is read and ended as an act is (Issue 476); readiness was the one place that told them
+  apart.
+
+Nothing is lost when the stay ends without a landing (`merge_dequeued`: `left the queue`, `head
+moved`, `closed`): the pull request is a candidate again with its newest record. A `ready` head's
+watching reader starts from the record's `base_tip`, so a landing made during the stay is read then
+and counts as it would have; a `hold` is watched again; a head with no record is a first judgement.
+A stay that ends in `pr_merged` needs nothing.
+
+**The code.** `ready_candidates` skips a followed pull request with `Followed.act` (a queue act of
+this run or an open stay), next to the `door::act_awaiting` check. The decision's transaction lists
+the candidates again (3.3), and `ReadKey` holds `Followed` with `act`, so a stay that opens while a
+reader reads drops the reading, and the pass stops the reader. The `conflict` row decided from the
+merge reads and the update of a held head on a landing (queue-overlap.md 3.5) are made for
+candidates only, so neither is made under a stay. Peers are unchanged: a pull request in the queue,
+by hand or by makibad, is still a peer of the others (queue-overlap.md 3.2 rule 1).
+
+**The declared test.** `tests/queue_ready_hand_stay.rs`: a head told ready is queued by hand; a
+landing under `tools/` and a `DIRTY` read while it is in the queue write no decision and no update,
+and leave origin's branch where it is; once the entry leaves the queue without landing, the head is
+`update` (`checks_changed`, watched, naming the landing) with makibad's update command.

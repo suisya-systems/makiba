@@ -3565,9 +3565,10 @@ fn landed_peer(c: &Connection, repo: &str, h: &Held) -> Result<Option<(i64, Stri
 
 /// The candidates (of `task` only, when given): a followed pull request, open, of a run whose
 /// project has a git repository in `repos`, at the run's newest recorded head, whose newest
-/// `ci_completed` is `passed`, with no merge act awaiting its landing and no `update` of the task
-/// `accepted`, and whose head has no `queue_readiness` yet, or a `ready` or (Issue 573) a `hold`
-/// one newest; each with its peers.
+/// `ci_completed` is `passed`, with no merge act awaiting its landing, no open stay in the merge
+/// queue that makibad did not make (Issue 587) and no `update` of the task `accepted`, and whose
+/// head has no `queue_readiness` yet, or a `ready` or (Issue 573) a `hold` one newest; each with
+/// its peers.
 fn ready_candidates(c: &Connection, repos: &Path, task: Option<&str>) -> Result<Vec<ReadyCand>> {
     let mut out = Vec::new();
     let all = followed(c, None)?;
@@ -3609,7 +3610,10 @@ fn ready_candidates(c: &Connection, repos: &Path, task: Option<&str>) -> Result<
             )
             .optional()?
             .flatten();
+        // A pull request in the merge queue (an act of makibad, or a stay the person queued by
+        // hand, `f.act`, Issue 587) is no candidate: an update would move its queued head.
         if ci.as_deref() != Some("passed")
+            || f.act
             || super::door::act_awaiting(c, &f.repo, f.pr)?.is_some()
             || update_running(c, &f.task)?.is_some()
         {
