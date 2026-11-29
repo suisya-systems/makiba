@@ -43,6 +43,8 @@ struct Word {
     /// The word starts with an unquoted `~` and its tilde prefix, up to the first unquoted `/`,
     /// is still open and holds no quoted character.
     tilde: bool,
+    /// The word's tilde prefix was closed by an unquoted `/`: it expands.
+    tilde_done: bool,
 }
 
 impl Word {
@@ -57,6 +59,7 @@ impl Word {
             '~' if self.raw.is_empty() => self.tilde = true,
             '/' if self.tilde => {
                 self.tilde = false;
+                self.tilde_done = true;
                 self.expands = true;
             }
             _ => {}
@@ -66,13 +69,14 @@ impl Word {
         self.text.push(c);
     }
 
-    /// Where in `text` the word's first brace expansion opens, found as bash finds one: from
+    /// Where in `text` each of the word's brace expansions opens, found as bash finds one: from
     /// each unquoted `{`, the first unquoted `}` at its own level that closes a body with an
     /// unquoted `,` at that level, or a body that is a sequence with no quoted character. A `}`
     /// that closes neither is passed over, and the `{` stays open.
-    fn braces(&self) -> Option<usize> {
+    fn braces(&self) -> Vec<usize> {
         let at = |k: usize| self.text[self.plain[k]..].chars().next().unwrap_or(' ');
-        for open in 0..self.plain.len() {
+        let mut opens = Vec::new();
+        'open: for open in 0..self.plain.len() {
             if at(open) != '{' {
                 continue;
             }
@@ -86,7 +90,8 @@ impl Word {
                         let body = &self.text[self.plain[open] + 1..self.plain[close]];
                         let unquoted = body.chars().count() == close - open - 1;
                         if comma || (unquoted && sequence(body)) {
-                            return Some(self.plain[open]);
+                            opens.push(self.plain[open]);
+                            continue 'open;
                         }
                     }
                     ',' if level == 0 => comma = true,
@@ -94,7 +99,7 @@ impl Word {
                 }
             }
         }
-        None
+        opens
     }
 }
 
@@ -231,12 +236,19 @@ fn scan(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
         if let Some(mut w) = word.take() {
             // A mark from the outer shell: this word expands, whatever its quotes here.
             w.expands |= w.text.contains(MARK);
-            // A tilde prefix that runs to the word's end (`~`, `~user`), or a brace expansion;
+            // An expanding tilde prefix (`~`, `~user`, `~/x`) and every brace expansion;
             // marked too, as the outer shell makes them before a body reads the word.
-            // The mark goes where the expansion stands, so the body word holding it expands.
-            if let Some(at) = w.tilde.then_some(0).or_else(|| w.braces()) {
+            // Each mark goes where its expansion stands, so the body word holding it expands;
+            // put from the last place back, so the earlier places stay where they are.
+            let mut at = w.braces();
+            if w.tilde || w.tilde_done {
+                at.insert(0, 0);
+            }
+            if !at.is_empty() {
                 w.expands = true;
-                w.text.insert(at, MARK);
+            }
+            for &k in at.iter().rev() {
+                w.text.insert(k, MARK);
             }
             match operand.take() {
                 None => cmd.push(w),
@@ -276,11 +288,13 @@ fn scan(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
                             .unwrap_or(chars.len());
                         let line: String = chars[i..stop].iter().collect();
                         i = (stop + 1).min(chars.len());
-                        let line = unmarked(&line);
+                        // The mark is left out only to compare with the delimiter: the body
+                        // keeps it for the substitutions read in it.
+                        let bare = unmarked(&line);
                         let seen = if dash {
-                            line.trim_start_matches('\t')
+                            bare.trim_start_matches('\t')
                         } else {
-                            &line
+                            &bare
                         };
                         if seen == delim {
                             break;
