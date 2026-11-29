@@ -6921,10 +6921,7 @@ impl Door {
             let _ = record(w, actor, "review", args, idem, &r);
             r
         };
-        if ["task", "allowed", "reason"]
-            .iter()
-            .any(|k| args.get(*k).is_some())
-        {
+        if ["allowed", "reason"].iter().any(|k| args.get(*k).is_some()) {
             return fail(
                 &w,
                 Err(refuse(
@@ -6935,6 +6932,24 @@ impl Door {
             );
         }
         let task = actor.strip_prefix("w-").unwrap_or(actor).to_string();
+        // Issue 760: a worker's own task in `task` is read by the other fields; any other `task`
+        // is refused by name, not as setting an allowance.
+        match args.get("task") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(t)) if *t == task => {}
+            Some(t) => {
+                return fail(
+                    &w,
+                    Err(refuse(
+                        ErrorKind::Denied,
+                        format!(
+                            "a worker reviews only its own task: task names {t}, yours is {task:?}"
+                        ),
+                        "leave task out, or give your own",
+                    )),
+                );
+            }
+        }
         let design = match args["kind"].as_str() {
             Some("design") => true,
             Some("diff") => false,
