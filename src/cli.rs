@@ -1000,6 +1000,7 @@ fn approve_preview(id: i64, yes: bool) -> Result<(i64, Result<String, &'static s
             "no"
         }
     );
+    println!("On approval: {}", on_approval(&status, range, id));
     // Issue 383: makibad's mode, the one the gate reads; this shell's only beside it. Issue 326:
     // the mode approving this draft fixes, as status shows it for the range.
     let mode = range["approves_under"].as_str().unwrap_or("unknown");
@@ -1060,6 +1061,65 @@ fn approve_preview(id: i64, yes: bool) -> Result<(i64, Result<String, &'static s
         Ok((read, fixes))
     } else {
         Err(conflict("not approved".into()))
+    }
+}
+
+/// What approving draft `id` does to the project's other ranges (Issue 764), from the same read
+/// as the rest of the preview; the door decides it again in the approval's transaction. A
+/// `replaces` naming a range `active` or `paused` replaces it; one naming a range that has ended
+/// (or that `status` no longer lists) is ignored. The project's active range, if another, is
+/// replaced; its older drafts end.
+fn on_approval(status: &Value, range: &Value, id: i64) -> String {
+    let all: Vec<&Value> = status["ranges"].as_array().into_iter().flatten().collect();
+    let project = &range["project"];
+    let of_project = |r: &&&Value| r["project"] == *project && r["id"] != json!(id);
+    let state = |n: i64| {
+        all.iter()
+            .find(|r| r["id"] == json!(n))
+            .and_then(|r| r["status"].as_str())
+            .unwrap_or("ended")
+    };
+    let mut said = Vec::new();
+    let mut replaced = Vec::new();
+    if let Some(old) = range["replaces"].as_i64() {
+        if ["active", "paused"].contains(&state(old)) {
+            replaced.push(old);
+        } else {
+            said.push(format!(
+                "range {old}, which it names to replace, has ended: ignored"
+            ));
+        }
+    }
+    for r in all.iter().filter(of_project) {
+        if r["status"] == "active"
+            && let Some(n) = r["id"].as_i64()
+            && !replaced.contains(&n)
+        {
+            replaced.push(n);
+        }
+    }
+    for old in &replaced {
+        said.push(format!(
+            "range {old} ({}) ends as replaced; its running tasks go on to their own end",
+            state(*old)
+        ));
+    }
+    let drafts: Vec<String> = all
+        .iter()
+        .filter(of_project)
+        .filter(|r| r["status"] == "proposed" && r["id"].as_i64().is_some_and(|n| n < id))
+        .map(|r| format!("range {}", r["id"]))
+        .collect();
+    if !drafts.is_empty() {
+        said.push(format!(
+            "the older drafts {} end as replaced",
+            drafts.join(", ")
+        ));
+    }
+    if said.is_empty() {
+        "no other range of the project changes".to_string()
+    } else {
+        said.join("; ")
     }
 }
 

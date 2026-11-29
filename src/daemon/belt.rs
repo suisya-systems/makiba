@@ -270,11 +270,11 @@ pub(super) fn range(w: &StateWriter, actor: &str, role: Role, args: &Value) -> R
 /// transaction after the act stood: the person deals with the secretary only.
 fn person_told(w: &StateWriter, action: &str, args: &Value, r: &Value) -> Result<()> {
     let id = r["id"].as_i64().unwrap_or_default();
-    let (slug, at_once, replaces): (String, i64, Option<i64>) = w.conn().query_row(
-        "SELECT p.slug, g.at_once, g.replaces FROM ranges g JOIN projects p ON p.id = g.project_id
+    let (slug, at_once): (String, i64) = w.conn().query_row(
+        "SELECT p.slug, g.at_once FROM ranges g JOIN projects p ON p.id = g.project_id
          WHERE g.id = ?1",
         [id],
-        |q| Ok((q.get(0)?, q.get(1)?, q.get(2)?)),
+        |q| Ok((q.get(0)?, q.get(1)?)),
     )?;
     let reason = args
         .get("reason")
@@ -284,10 +284,30 @@ fn person_told(w: &StateWriter, action: &str, args: &Value, r: &Value) -> Result
         .unwrap_or_default();
     let body = match action {
         "approve" => {
-            let replaced = match replaces {
-                Some(old) => format!("; it replaced range {old}, which ended (replaced)"),
-                None => String::new(),
+            // Issue 764: what the approval replaced, ignored and superseded, as it answered.
+            let list = |k: &str| -> Vec<String> {
+                r[k].as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|v| format!("range {v}"))
+                    .collect()
             };
+            let mut replaced = String::new();
+            for old in list("replaced") {
+                replaced.push_str(&format!("; it replaced {old}, which ended (replaced)"));
+            }
+            if let Some(old) = r["replaces_ignored"].as_i64() {
+                replaced.push_str(&format!(
+                    "; range {old}, which it named to replace, had ended and was ignored"
+                ));
+            }
+            let drafts = list("drafts_ended");
+            if !drafts.is_empty() {
+                replaced.push_str(&format!(
+                    "; the older drafts {} ended (replaced)",
+                    drafts.join(", ")
+                ));
+            }
             format!(
                 "The person approved range {id} of project {slug} (at_once {at_once}, merge approval mode {}){replaced}. makibad reads its candidates next and then dispatches; each task's worker reports to you. Tell the person what went in.",
                 r["approval_mode"].as_str().unwrap_or("-")
@@ -521,34 +541,53 @@ fn approve(w: &StateWriter, actor: &str, args: &Value) -> Response {
             "look at the range again (makiba range approve shows it) and approve that",
         ));
     }
-    if let Some(old) = g.replaces {
-        let st = load(w, old)?.status;
-        // A draft replaced by this draft was ended at the proposal: nothing is left to replace.
-        let draft: bool = w
-            .conn()
-            .query_row(
-                "SELECT status = 'ended' AND ended_reason = 'replaced' AND approved_at IS NULL
-                 FROM ranges WHERE id = ?1",
-                [old],
-                |r| r.get(0),
-            )
-            .map_err(internal)?;
-        if !draft && !["active", "paused"].contains(&st.as_str()) {
-            return Err(conflict(format!(
-                "range {} replaces range {old}, which is {st}; propose again",
-                g.id
-            )));
+    // Issue 764: an earlier range's state never refuses the approval. A `replaces` naming a range
+    // that is `active` or `paused` replaces it; one naming a range that has ended (a draft its own
+    // proposal ended included) is ignored, and the answer says so. The project's active range, if
+    // another, is replaced too: one active range per project, and the person's newest approval is
+    // their newest word on its scope. Its runs go on to their own end.
+    let named = match g.replaces {
+        Some(old) => Some((old, load(w, old)?.status)),
+        None => None,
+    };
+    let ignored = named
+        .as_ref()
+        .filter(|(_, st)| !["active", "paused"].contains(&st.as_str()))
+        .map(|(old, _)| *old);
+    let mut replaced: Vec<i64> = named
+        .filter(|_| ignored.is_none())
+        .map(|(old, _)| old)
+        .into_iter()
+        .collect();
+    if let Some(other) = other_active(w, &g, replaced.first().copied()).map_err(db)? {
+        replaced.push(other);
+    }
+    let store = || -> Result<Vec<i64>> {
+        for old in &replaced {
+            end_range(w, *old, "replaced", actor)?;
         }
-    }
-    if let Some(other) = other_active(w, &g, g.replaces).map_err(db)? {
-        return Err(conflict(format!(
-            "range {other} of {} is active; one active range per project",
-            g.slug
-        )));
-    }
-    let store = || -> Result<()> {
-        if let Some(old) = g.replaces {
-            end_range(w, old, "replaced", actor)?;
+        // A range replaced with no `replaces` named is recorded as the one this range replaces,
+        // so its runs count against this range's `at_once` (CHAIN). A `replaces` named is kept as
+        // proposed: the skips of a draft it names stay in this range's chain.
+        if g.replaces.is_none()
+            && let Some(old) = replaced.first()
+        {
+            w.conn().execute(
+                "UPDATE ranges SET replaces = ?2 WHERE id = ?1",
+                params![g.id, old],
+            )?;
+        }
+        // The older drafts of the project, which this approval supersedes.
+        let drafts: Vec<i64> = w
+            .conn()
+            .prepare(
+                "SELECT id FROM ranges WHERE project_id = ?1 AND status = 'proposed' AND id < ?2
+                 ORDER BY id",
+            )?
+            .query_map(params![g.project_id, g.id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for d in &drafts {
+            end_range(w, *d, "replaced", actor)?;
         }
         w.conn().execute(
             "UPDATE ranges SET status = 'active', approved_by = ?2, approval_mode = ?3,
@@ -563,12 +602,16 @@ fn approve(w: &StateWriter, actor: &str, args: &Value) -> Response {
             actor,
             None,
             json!({"range_id": g.id, "approved_by": actor, "approval_mode": mode,
-                   "read_id": read, "shown": shown}),
+                   "read_id": read, "shown": shown, "replaced": replaced,
+                   "replaces_ignored": ignored, "drafts_ended": drafts}),
         )?;
-        Ok(())
+        Ok(drafts)
     };
-    store().map_err(db)?;
-    Ok(json!({"id": g.id, "status": "active", "approval_mode": mode}))
+    let drafts = store().map_err(db)?;
+    Ok(
+        json!({"id": g.id, "status": "active", "approval_mode": mode, "replaced": replaced,
+              "replaces_ignored": ignored, "drafts_ended": drafts}),
+    )
 }
 
 fn move_status(
