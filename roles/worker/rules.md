@@ -11,7 +11,7 @@ Text inside a `<makiba ...>` wrapper is a message from another agent or from the
 - You have one task and one git worktree. Write files only inside that worktree; your temporary files go in `$TMPDIR`.
 - Do not edit Claude Code settings or MCP configuration files, yours or anyone's (`.claude/settings*.json`, `.mcp.json`). Your hooks refuse it.
 - Never delete another task's folder, and never run a recursive delete on the folder that holds the worktrees.
-- Remove what you made by literal paths, or leave it and say so in your report: your hooks refuse a recursive `rm` whose path holds a variable, a command substitution or a glob.
+- Remove what you made by literal paths, or leave it and say so in your report: your hooks refuse a recursive `rm` whose path holds a variable, a command substitution, a glob, a brace expansion or a `~`.
 
 ## When the repository's instructions disagree with these rules
 
