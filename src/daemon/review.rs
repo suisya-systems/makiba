@@ -52,6 +52,9 @@ pub const FRESH: &str = "fresh-session";
 /// The files the reader finds beside the tree, in its folder.
 pub const DIFF_FILE: &str = "MAKIBA_REVIEW.diff";
 pub const NOTE_FILE: &str = "MAKIBA_DESIGN.md";
+/// The longest note a diff round takes, in bytes: the note goes into the reader's prompt, which
+/// codex takes as one argument, and Linux refuses an argument over 128 KiB (`MAX_ARG_STRLEN`).
+pub const QUESTION_MAX: usize = 32 * 1024;
 
 const FORM: &str = "List each finding on its own line as `[Blocker] <file>:<line> - <finding> - <fix>` (or `[Major]`, `[Minor]`). Blocker: wrong or unsafe, must be fixed. Major: should be fixed before it lands. Minor: may be left. Do not change any file. End with exactly one line `FINDINGS: blocker=<n> major=<n> minor=<n>`.";
 
@@ -792,14 +795,23 @@ pub fn findings(text: &str) -> Option<[i64; 3]> {
     Some([n(1)?, n(2)?, n(3)?])
 }
 
-fn prompt(design: bool) -> String {
+/// The reader's prompt. A diff round's `question` (the review call's note, Issue 551) is shown to
+/// the reader as the question of the worker or the secretary who asked for the round, and the
+/// answer is asked to address it.
+fn prompt(design: bool, question: Option<&str>) -> String {
     if design {
         format!(
             "The file {NOTE_FILE} in this folder is a design for a change to the repository whose tree is this folder. Verify it against the repository: check that every file, function, flag, path and behaviour it relies on exists and works as the design assumes, and that the design reaches its stated goal without gaps. {FORM}"
         )
     } else {
+        let asked = match question {
+            Some(q) => format!(
+                " The worker or the secretary who asked for this round puts the question below to you. Address it in your answer: answer it from the code under a line `QUESTION:` before the findings, and list as a finding any defect it leads you to.\n\n--- the question ---\n{q}\n--- end of the question ---\n\n"
+            ),
+            None => " ".into(),
+        };
         format!(
-            "This folder is a repository's tree at the head of a change; the file {DIFF_FILE} here is the change (git diff from its base to its head). Read {DIFF_FILE} and the files it touches, and review the change for bugs, missing cases, broken contracts and missing tests. {FORM}"
+            "This folder is a repository's tree at the head of a change; the file {DIFF_FILE} here is the change (git diff from its base to its head). Read {DIFF_FILE} and the files it touches, and review the change for bugs, missing cases, broken contracts and missing tests.{asked}{FORM}"
         )
     }
 }
@@ -1304,6 +1316,7 @@ fn run_other(
     places: &Places,
     snap: &Snapshot,
     design: bool,
+    question: Option<&str>,
     until: Instant,
 ) -> Result<(Ran, Stream), String> {
     let mut c = bounded_reader(boundary, program, Reader::Other, places, snap)?;
@@ -1317,7 +1330,7 @@ fn run_other(
         "approval_policy=\"never\"",
         "-c",
         "mcp_servers={}",
-        &prompt(design),
+        &prompt(design, question),
     ]);
     let ran = bounded(c, None, until.saturating_duration_since(Instant::now()))?;
     let read = read_other(&ran.out, &Targets::of(snap, design));
@@ -1330,6 +1343,7 @@ fn run_same(
     places: &Places,
     snap: &Snapshot,
     design: bool,
+    question: Option<&str>,
     until: Instant,
 ) -> Result<(Ran, Stream), String> {
     let settings = same_settings(places, snap)?;
@@ -1354,7 +1368,7 @@ fn run_same(
         .args(["--tools", "Read,Grep,Glob"]);
     let ran = bounded(
         c,
-        Some(&prompt(design)),
+        Some(&prompt(design, question)),
         until.saturating_duration_since(Instant::now()),
     )?;
     let read = read_same(&ran.out, &Targets::of(snap, design));
@@ -1398,10 +1412,16 @@ fn judge(reader: String, ran: &Ran, read: Stream) -> Answer {
     }
 }
 
-/// Run one round with the readers of `plan` on `snap`.
+/// Run one round with the readers of `plan` on `snap`; `question` is a diff round's note.
 /// Both readers share one deadline: the round never runs past `BOUND`, which the tool call's own
 /// timeout is above.
-pub fn run(plan: &Plan, places: &Places, snap: &Snapshot, design: bool) -> Answer {
+pub fn run(
+    plan: &Plan,
+    places: &Places,
+    snap: &Snapshot,
+    design: bool,
+    question: Option<&str>,
+) -> Answer {
     let until = Instant::now() + BOUND;
     let boundary = match &plan.boundary {
         Ok(b) => b.clone(),
@@ -1417,7 +1437,7 @@ pub fn run(plan: &Plan, places: &Places, snap: &Snapshot, design: bool) -> Answe
         }
     };
     let fallback_reason = match &plan.other {
-        Ok(program) => match run_other(&boundary, program, places, snap, design, until) {
+        Ok(program) => match run_other(&boundary, program, places, snap, design, question, until) {
             Ok((ran, read)) => {
                 // A failure before anything was read is the program not usable: fall back once.
                 if ran.ok || read.reads > 0 || plan.same.is_none() {
@@ -1444,7 +1464,7 @@ pub fn run(plan: &Plan, places: &Places, snap: &Snapshot, design: bool) -> Answe
             text: String::new(),
         });
     };
-    let mut a = match run_same(&boundary, same, places, snap, design, until) {
+    let mut a = match run_same(&boundary, same, places, snap, design, question, until) {
         Ok((ran, read)) => judge(FRESH.into(), &ran, read),
         Err(e) => Answer {
             established: false,
