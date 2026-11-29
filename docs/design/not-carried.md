@@ -73,7 +73,7 @@ An entry is: what it does for the person; where it lives in claude-org-ja; what 
 - Does: a watcher notices that the secretary's (and the dispatcher's) context is large, and runs handover, `/clear` and resume without being asked.
 - In claude-org-ja: `docs/design/context-auto-handover.md`, `tools/context_handover_watch.py`, `tools/context_record.py`, `.hooks/context-record.sh`.
 - Nearest in makiba: `makiba renew --handover-file` (M6-5), which the secretary calls itself, and `makibad` launches a fresh secretary without typing into it.
-- Mark: **later**, after M7-2 shows how often the secretary fills up; Issue #275.
+- Mark: **later**, after M7-2 shows how often the secretary fills up; Issue #275. Built by Issue 275: `makibad` asks the secretary to renew itself when its context is large (spec section 5.3); the dispatcher has no context to hand over (N8).
 - Reason: the manual renewal exists; whether to automate it is a measurement the week of self-hosting gives.
 
 **N8. Handover and resume of the dispatcher.**

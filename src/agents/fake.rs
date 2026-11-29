@@ -97,6 +97,15 @@ impl Agent for Fake {
     fn has_channel(&self) -> bool {
         self.channel
     }
+
+    /// The number in `.fake-context` of the folder, if any.
+    fn context_tokens(&self, folder: &Path, _session: &str) -> Option<u64> {
+        std::fs::read_to_string(folder.join(".fake-context"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
 }
 
 #[cfg(test)]
