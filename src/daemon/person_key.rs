@@ -133,8 +133,10 @@ fn staging_folder(staging: &Path) -> Result<bool, String> {
 /// Make the approval key at `path`: `ssh-keygen` writes it into the staging folder `staging`
 /// (0700, denied to every agent as the key is), and a hard link puts it in place only where
 /// nothing is yet, so a second `makiba up` at the same time keeps the first one's key. The copies
-/// in the staging folder are removed; no `.pub` is kept beside the key.
-pub fn make_approval(path: &Path, staging: &Path) -> Result<(), String> {
+/// in the staging folder are removed; no `.pub` is kept beside the key. True when this call's key
+/// was put in place, false when another's was there first (Issue 673: `approval-key --make` then
+/// made nothing).
+pub fn make_approval(path: &Path, staging: &Path) -> Result<bool, String> {
     private_folder_of(path, "approval key")?;
     staging_folder(staging)?;
     private_folder(staging)?;
@@ -165,8 +167,8 @@ pub fn make_approval(path: &Path, staging: &Path) -> Result<(), String> {
             std::fs::set_permissions(&tmp, Permissions::from_mode(0o600))
                 .map_err(|e| format!("cannot chmod {}: {e}", tmp.display()))
                 .and_then(|()| match std::fs::hard_link(&tmp, path) {
-                    Ok(()) => Ok(()),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                    Ok(()) => Ok(true),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
                     Err(e) => Err(format!("cannot put the key at {}: {e}", path.display())),
                 })
         }
@@ -360,6 +362,19 @@ mod tests {
             assert!(elsewhere.join(f).exists(), "{f} was removed");
         }
         assert_eq!(mode(&elsewhere), 0o755);
+    }
+
+    /// A key another call put in place first is kept, and this call says it made none (Issue 673).
+    #[test]
+    fn a_key_put_in_place_first_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = tmp.path().join("cfg/approval.key");
+        let staging = tmp.path().join("cfg/approval.key.new");
+        assert_eq!(make_approval(&key, &staging), Ok(true));
+        let first = std::fs::read(&key).unwrap();
+        assert_eq!(make_approval(&key, &staging), Ok(false));
+        assert_eq!(std::fs::read(&key).unwrap(), first);
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
     }
 
     /// Clearing a staging folder of its own removes what a broken try left (`key-*`) and nothing
