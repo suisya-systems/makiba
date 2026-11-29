@@ -59,10 +59,20 @@ const LEDGER_WAIT: Duration = Duration::from_secs(30);
 /// it; when the wait runs out the ledger is said to be busy, not an internal error.
 fn with_ledger<T>(
     dir: &Path,
+    f: impl FnMut(&StateWriter) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    with_ledger_for(dir, LEDGER_WAIT, f)
+}
+
+/// `with_ledger`, waiting `wait` in all for the write lock. Opening the ledger may itself wait up
+/// to one connection's busy timeout (5 s) before this wait is applied.
+fn with_ledger_for<T>(
+    dir: &Path,
+    wait: Duration,
     mut f: impl FnMut(&StateWriter) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
     let path = dir.join("state.db");
-    let until = Instant::now() + LEDGER_WAIT;
+    let until = Instant::now() + wait;
     loop {
         let locked = StateWriter::open(&path).and_then(|w| {
             let left = until.saturating_duration_since(Instant::now());
@@ -85,7 +95,7 @@ fn with_ledger<T>(
                         "the ledger {} is busy: another makiba process has held its write lock for {} s; \
                          wait a moment and run `makiba up` again (`makiba status` shows what runs)",
                         path.display(),
-                        LEDGER_WAIT.as_secs()
+                        wait.as_secs()
                     ),
                 ));
             }
@@ -375,6 +385,17 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
     with_ledger(&dir, |w| {
         person_key::ensure(w, &crate::cli::person_key_path()).map_err(|e| (ErrorKind::Internal, e))
     })?;
+    // Issue 695: the failures of earlier `up`s kept beside the ledger become their notice and
+    // entry now that it can be written. One that is not taken stays for the next `up`.
+    match with_ledger(&dir, |w| {
+        take_kept(w, &dir).map_err(|e| (ErrorKind::Internal, e))
+    }) {
+        Ok(taken) => remove_kept(&taken),
+        Err((_, e)) => eprintln!(
+            "makiba up: the failures kept beside the ledger were not taken in: {e}; they stay \
+             for the next makiba up"
+        ),
+    }
     // Issue 590: outside the ledger's lock, so ssh-keygen never lengthens a hold of it. Every agent
     // runs in a terminal of a base on this machine, of this organization or of another that may
     // share the key's place. With the stand-in (`MAKIBA_BASE=stub`) nothing was probed and no
@@ -389,7 +410,7 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
     // does not stop `up`, as nothing in the key step does.
     if !needs_person.is_empty()
         && let Err((_, e)) = with_ledger(&dir, |w| {
-            daemon::door::up_needs_person(w, "approval_key", &needs_person)
+            daemon::door::up_needs_person(w, "approval_key", &needs_person, None)
                 .map_err(|e| (ErrorKind::Internal, e.to_string()))
         })
     {
@@ -1057,13 +1078,7 @@ fn beside_the_ledger(
 ) -> Result<(), String> {
     use std::io::Write as _;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let at = rusqlite::Connection::open_in_memory()
-        .and_then(|c| {
-            c.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
-                r.get::<_, String>(0)
-            })
-        })
-        .map_err(|e| format!("cannot read the time: {e}"))?;
+    let at = now()?;
     let mut line = serde_json::json!({"kind": "approval_key_made", "at": at,
                                       "ledger_error": ledger_error});
     if let (Some(fields), Some(out)) = (payload.as_object(), line.as_object_mut()) {
@@ -1091,6 +1106,197 @@ fn beside_the_ledger(
         .map_err(|e| e.to_string())
 }
 
+/// The time now, as the ledger writes it.
+fn now() -> Result<String, String> {
+    rusqlite::Connection::open_in_memory()
+        .and_then(|c| {
+            c.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
+                r.get::<_, String>(0)
+            })
+        })
+        .map_err(|e| format!("cannot read the time: {e}"))
+}
+
+/// The folder beside the ledger where a failing `up` keeps its record when the ledger cannot be
+/// written (Issue 695): one file `<at>.<pid>.json` per failure, written whole under a `.tmp` name
+/// and renamed into place, so that a reader never sees part of one.
+const KEPT: &str = "up-needs-person";
+
+/// How long a failing `up` waits for the ledger's write lock before it keeps its record beside
+/// the ledger: it has failed already, perhaps on a busy ledger.
+const FAILURE_WAIT: Duration = Duration::from_secs(2);
+
+/// The folder `KEPT` of `dir`, made (mode 0700) when `make`; a link or anything else there that is
+/// not a folder is refused, never followed. `None` when absent and not made.
+fn kept_folder(dir: &Path, make: bool) -> Result<Option<std::path::PathBuf>, String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let folder = dir.join(KEPT);
+    if make {
+        match std::fs::DirBuilder::new()
+            .recursive(false)
+            .mode(0o700)
+            .create(&folder)
+        {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                return kept_folder(dir, true);
+            }
+            Err(e) => return Err(format!("cannot make {}: {e}", folder.display())),
+        }
+    }
+    match std::fs::symlink_metadata(&folder) {
+        Ok(m) if m.is_dir() => {
+            if make {
+                std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(Some(folder))
+        }
+        Ok(_) => Err(format!("{} is not a folder", folder.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !make => Ok(None),
+        Err(e) => Err(format!("cannot read {}: {e}", folder.display())),
+    }
+}
+
+/// Keep the record of a failure of `up` beside the ledger (Issue 695): `lines` and why the ledger
+/// did not take it. Returns the file.
+fn keep_beside(
+    dir: &Path,
+    lines: &[String],
+    ledger_error: &str,
+) -> Result<std::path::PathBuf, String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let folder = kept_folder(dir, true)?.ok_or("no folder")?;
+    let at = now()?;
+    let stem = format!("{at}.{}", std::process::id());
+    let tmp = folder.join(format!("{stem}.tmp"));
+    let path = folder.join(format!("{stem}.json"));
+    let record = serde_json::json!({"subject": "up", "lines": lines, "at": at,
+                                    "ledger_error": ledger_error});
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
+        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    writeln!(f, "{record}")
+        .and_then(|()| f.sync_all())
+        .and_then(|()| std::fs::rename(&tmp, &path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("cannot write {}: {e}", path.display())
+        })?;
+    Ok(path)
+}
+
+/// In the caller's transaction: every record kept beside the ledger, oldest first, becomes its
+/// notice and entry (`door::up_needs_person`, subject `up`), so that the newest lines are the
+/// entry's. Returns the files taken, to be removed once the transaction is committed: a commit
+/// that fails leaves them for the next `up`. A file that is no record is said on stderr and taken.
+fn take_kept(w: &StateWriter, dir: &Path) -> Result<Vec<std::path::PathBuf>, String> {
+    let Some(folder) = kept_folder(dir, false)? else {
+        return Ok(Vec::new());
+    };
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&folder)
+        .map_err(|e| format!("cannot read {}: {e}", folder.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    files.sort();
+    for file in &files {
+        let record = std::fs::symlink_metadata(file)
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|_| std::fs::read_to_string(file).ok())
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+        let parsed = record.as_ref().and_then(|r| {
+            let lines: Option<Vec<String>> = r["lines"]
+                .as_array()?
+                .iter()
+                .map(|l| l.as_str().map(str::to_string))
+                .collect();
+            (r["subject"] == "up").then_some((lines?, r["at"].as_str()?.to_string()))
+        });
+        match parsed {
+            Some((lines, at)) => {
+                daemon::door::up_needs_person(w, "up", &lines, Some(&at))
+                    .map_err(|e| e.to_string())?;
+            }
+            None => eprintln!(
+                "makiba up: {} is no record of a failure of makiba up; removed",
+                file.display()
+            ),
+        }
+    }
+    Ok(files)
+}
+
+fn remove_kept(files: &[std::path::PathBuf]) {
+    for f in files {
+        if let Err(e) = std::fs::remove_file(f) {
+            eprintln!(
+                "makiba up: cannot remove {} after taking it in: {e}; the next makiba up tells \
+                 the secretary once more",
+                f.display()
+            );
+        }
+    }
+}
+
+/// A failure that stopped `up` (Issue 695): the line it printed, `printed`, reaches the next
+/// secretary and the person as a notice and the escalated entry of subject `up`, with the stall
+/// line when a stalled `makibad` holds the lock. In the ledger when it can be written (not beside
+/// a stalled `makibad`, the write lock waited for `FAILURE_WAIT`), with the records kept beside
+/// it first; otherwise kept beside it (`keep_beside`). Never inside an agent or a terminal of the
+/// base: from there any agent could put an entry before the person.
+fn record_failure(printed: String) {
+    if agent_variable().is_some() {
+        return;
+    }
+    let dir = daemon::state_dir();
+    let stall = if daemon_running(&dir).unwrap_or(false) {
+        stalled(&dir)
+    } else {
+        None
+    };
+    let mut lines = Vec::new();
+    if let Some((pid, age)) = stall {
+        lines.push(stall_line(pid, age));
+    }
+    lines.push(printed);
+    let in_ledger = match stall {
+        Some((pid, age)) => Err(format!(
+            "makibad pid {pid} is stalled (its heartbeat is {age:.0} s old) and may hold the \
+             ledger's write lock"
+        )),
+        None => with_ledger_for(&dir, FAILURE_WAIT, |w| {
+            let taken = take_kept(w, &dir).map_err(|e| (ErrorKind::Internal, e))?;
+            daemon::door::up_needs_person(w, "up", &lines, None)
+                .map_err(|e| (ErrorKind::Internal, e.to_string()))?;
+            Ok(taken)
+        })
+        .map_err(|(_, e)| e),
+    };
+    match in_ledger {
+        Ok(taken) => remove_kept(&taken),
+        Err(ledger_error) => match keep_beside(&dir, &lines, &ledger_error) {
+            Ok(path) => eprintln!(
+                "makiba up: not written to the ledger: {ledger_error}; kept in {} for the next \
+                 makiba up",
+                path.display()
+            ),
+            Err(e) => eprintln!(
+                "makiba up: this failure was not recorded for the secretary: not in the ledger \
+                 ({ledger_error}), not beside it ({e}); tell the secretary the lines above"
+            ),
+        },
+    }
+}
+
 pub fn main(args: &[String]) -> ExitCode {
     if args.iter().any(|a| a != "--no-secretary") {
         eprint!("makiba: bad arguments for up\n{USAGE}");
@@ -1101,18 +1307,23 @@ pub fn main(args: &[String]) -> ExitCode {
     let session = crate::daemon::base_session();
     let _lock = match crate::base::upgrade::up_lock(&session) {
         Ok(lock) => lock,
-        Err((kind, message)) => {
-            eprintln!("makiba: {}: {message}", kind.as_str());
-            return ExitCode::from(kind.exit_code() as u8);
-        }
+        Err(failure) => return failed(failure),
     };
     match run(!args.iter().any(|a| a == "--no-secretary")) {
         Ok(()) => ExitCode::SUCCESS,
-        Err((kind, message)) => {
-            eprintln!("makiba: {}: {message}", kind.as_str());
-            ExitCode::from(kind.exit_code() as u8)
-        }
+        Err(failure) => failed(failure),
     }
+}
+
+/// How `up` ends on `failure`: its line on stderr, and for an `unavailable` one, a failure the
+/// person acts on, its record for the next secretary (Issue 695, `record_failure`).
+fn failed((kind, message): Failure) -> ExitCode {
+    let line = format!("makiba: {}: {message}", kind.as_str());
+    eprintln!("{line}");
+    if kind == ErrorKind::Unavailable {
+        record_failure(line);
+    }
+    ExitCode::from(kind.exit_code() as u8)
 }
 
 #[cfg(test)]
