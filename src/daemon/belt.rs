@@ -148,12 +148,18 @@ pub const FIX_DUE: &str = "(r.status = 'review'
                                    = json_extract(fp.payload_json, '$.head'))))))";
 
 /// `chain`: the range `?1` and every range it replaced (each `ended` `replaced`). Their runs stay
-/// theirs (where a run came from), and count for the range that replaced them.
+/// theirs (where a run came from), and count for the range that replaced them. A range replaced
+/// is the one `replaces` names, or one its approval ended beside it (Issue 764: the approval's
+/// `range_approved` lists every range it ended as `replaced`).
 const CHAIN: &str = "WITH RECURSIVE chain(id) AS (
     SELECT ?1
     UNION SELECT g.replaces FROM ranges g JOIN chain c ON g.id = c.id
           JOIN ranges o ON o.id = g.replaces
-          WHERE o.status = 'ended' AND o.ended_reason = 'replaced')";
+          WHERE o.status = 'ended' AND o.ended_reason = 'replaced'
+    UNION SELECT j.value FROM chain c
+          JOIN events e ON e.kind = 'range_approved'
+                       AND json_extract(e.payload_json, '$.range_id') = c.id
+          JOIN json_each(e.payload_json, '$.replaced') j)";
 
 /// Whether the range `g` is past its `budget_hours`, counted from its approval (belt.md 2.1).
 const HOURS_PAST: &str = "(g.budget_hours IS NOT NULL AND g.approved_at IS NOT NULL
@@ -4186,6 +4192,107 @@ pub(in crate::daemon) mod tests {
                     "approval_mode": super::super::gate::merge_approval_mode()}),
         );
         assert_eq!(r.unwrap()["status"], json!("active"));
+    }
+
+    /// Issue 764: an active range the approval ends without its `replaces` naming it (that names
+    /// a draft its proposal ended, or a paused range) is in the approved range's chain: its runs
+    /// still at work count against the approved range's `at_once`.
+    #[test]
+    fn an_active_range_replaced_beside_the_named_one_counts_in_the_chain() {
+        let (_dir, w) = org();
+        for named in ["draft", "paused"] {
+            let project: i64 = w
+                .conn()
+                .query_row("SELECT id FROM projects WHERE slug = 'p'", [], |r| r.get(0))
+                .unwrap();
+            let insert = |status: &str| {
+                w.conn()
+                    .execute(
+                        "INSERT INTO ranges (project_id, issues_json, at_once, budget_tasks,
+                                             brief_head, proposed_by, status)
+                         VALUES (?1, '[1]', 1, 1, 'h', 'secretary', ?2)",
+                        params![project, status],
+                    )
+                    .unwrap();
+                w.conn().last_insert_rowid()
+            };
+            let active = insert("active");
+            let task = format!("t-{named}");
+            w.upsert_run(&crate::db::writer::RunUpsert {
+                task_id: &task,
+                project_slug: "p",
+                title: Some("A task"),
+                status: Some("in_use"),
+                ..Default::default()
+            })
+            .unwrap();
+            w.conn()
+                .execute(
+                    "UPDATE runs SET range_id = ?2 WHERE task_id = ?1",
+                    params![task, active],
+                )
+                .unwrap();
+            let old = if named == "draft" {
+                let draft = range(
+                    &w,
+                    "secretary",
+                    Role::Secretary,
+                    &json!({"action": "propose", "project": "p", "issues": [1], "at_once": 1,
+                            "budget_tasks": 1, "brief_head": "h"}),
+                )
+                .unwrap()["id"]
+                    .as_i64()
+                    .unwrap();
+                Some(draft)
+            } else {
+                Some(insert("paused"))
+            };
+            let new = range(
+                &w,
+                "secretary",
+                Role::Secretary,
+                &json!({"action": "propose", "project": "p", "issues": [1], "at_once": 1,
+                        "budget_tasks": 1, "brief_head": "h", "replaces": old}),
+            )
+            .unwrap()["id"]
+                .as_i64()
+                .unwrap();
+            let read = event(
+                &w,
+                "range_read",
+                "makibad",
+                None,
+                json!({"range_id": new, "complete": true}),
+            )
+            .unwrap();
+            let r = range(
+                &w,
+                "person",
+                Role::Person,
+                &json!({"action": "approve", "id": new, "read": read,
+                        "approval_mode": super::super::gate::merge_approval_mode()}),
+            )
+            .unwrap();
+            assert_eq!(
+                r["replaced"].as_array().unwrap().len(),
+                if named == "draft" { 1 } else { 2 },
+                "{r}"
+            );
+            assert_eq!(range_count(&w, new).unwrap(), 1, "{named}: {r}");
+            // The next case starts with no range of `p` active.
+            w.conn()
+                .execute(
+                    "UPDATE ranges SET status = 'ended', ended_reason = 'person' WHERE id = ?1",
+                    [new],
+                )
+                .unwrap();
+            w.conn()
+                .execute(
+                    "UPDATE runs SET status = 'completed' WHERE task_id = ?1",
+                    [task],
+                )
+                .unwrap();
+        }
     }
 
     /// Issue 337: a range proposed `design_first` says so in its read, and each task the belt
