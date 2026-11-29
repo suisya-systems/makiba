@@ -1360,7 +1360,7 @@ fn gate_stop_asking(
                 s.task,
                 sentence(s.reason)
             ),
-            if_yes: "It lands with those edits (under merge_approval_mode acceptance you merge it yourself in the GitHub web UI).".into(),
+            if_yes: "It lands with those edits: under merge_approval_mode acceptance makibad lands it when nothing else stops it. Answer with your own makiba answer <id> yes: an answer the secretary relays does not count.".into(),
             if_no: "The secretary sends the worker back to leave those tests as they were.".into(),
             recommend: "None: read the diff of those tests.",
             why: "Only a reading tells a test repaired from a test weakened to pass.",
@@ -1399,7 +1399,7 @@ fn gate_stop_asking(
                 s.task,
                 sentence(s.reason)
             ),
-            if_yes: "The secretary asks makibad to merge it (merge request); you approve the pending merge entry with your key (makiba merge approve <id>), which shows the diff stat.".into(),
+            if_yes: "Answer with your own makiba answer <id> yes (an answer the secretary relays does not count; under merge_approval_mode acceptance it is what lets edited tests named here land); the secretary asks makibad to merge it (merge request), and you approve the pending merge entry with your key (makiba merge approve <id>), which shows the diff stat of those test files.".into(),
             if_no: "The secretary sends the worker back to leave those test files as the test commit had them, or to make a new test commit on the current base.".into(),
             recommend: "None: read the diff of those test files in the pending merge entry.",
             why: "No rule tells a helper repaired from a helper weakened to pass; only a reading does.",

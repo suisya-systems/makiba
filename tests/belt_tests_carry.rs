@@ -2,9 +2,10 @@
 //! to a later head of the pull request when every commit since the approved head is a clean
 //! merge of the base, the edited tests are among those approved with the same own change against
 //! each head's merge base with the base, and the Issue 513 lines are those approved. The gate then
-//! writes no new stop and judges as at the approved head (the verdict stays; Issue 686 is the
-//! landing). Any other commit, another own change, a line the base changed or an answer the
-//! person did not give with their own key is a new stop, as before.
+//! writes no new stop and judges as at the approved head (under `acceptance` the edits no longer
+//! refuse: Issue 686, `tests/belt_tests_land.rs`). Any other commit, another own change, a line
+//! the base changed or an answer the person did not give with their own key is a new stop, as
+//! before.
 //!
 //! The helpers are those of `tests/belt_gate.rs`, copied (that file keeps its own).
 
@@ -680,7 +681,7 @@ fn an_approved_test_edit_carries_over_clean_merges_of_the_base() {
     let (_, v) = c.gate_new_head();
     assert_eq!(
         (&v["verdict"], &v["allow"]),
-        (&json!("tests_edited"), &json!(false)),
+        (&json!("passed"), &json!(true)),
         "{v}"
     );
     assert_carried(&c, &v, s, &h1);
@@ -688,7 +689,7 @@ fn an_approved_test_edit_carries_over_clean_merges_of_the_base() {
     move_base(&mut c, &[("README", Some("y\n"))]);
     merge_base_in(&c, &[]);
     let (_, v) = c.gate_new_head();
-    assert_eq!(v["verdict"], json!("tests_edited"), "{v}");
+    assert_eq!(v["verdict"], json!("passed"), "{v}");
     assert_carried(&c, &v, s, &h1);
 }
 
@@ -834,7 +835,11 @@ fn an_approved_helper_and_test_edit_carries_over_a_clean_merge() {
     move_base(&mut c, &[]);
     merge_base_in(&c, &[]);
     let (_, v) = c.gate_new_head();
-    assert_eq!(v["verdict"], json!("tests_edited"), "{v}");
+    assert_eq!(
+        (&v["verdict"], &v["allow"], &v["warn"]),
+        (&json!("passed"), &json!(true), &json!(true)),
+        "{v}"
+    );
     assert!(reason(&v).contains("tests/other.py"), "{v}");
     assert_carried(&c, &v, s, &h1);
 }
