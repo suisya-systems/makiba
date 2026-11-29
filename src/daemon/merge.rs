@@ -664,9 +664,10 @@ fn land(program: &str, a: &Attempt, reads: bool) -> Outcome {
                 }
             }
             Some((status, _)) => later(program, a, reads, format!("GitHub answered {status}")),
-            None => after(
+            None => later(
                 program,
                 a,
+                reads,
                 format!("{}, with no status that can be read", f.message),
             ),
         },
