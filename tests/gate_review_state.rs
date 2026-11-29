@@ -1,6 +1,6 @@
 //! Issue 263: the merge gate names the review state of the pull request's head. A code pull
-//! request whose head has no passed, blocker-free diff review (of that head, or of one whose own
-//! changes are byte-equal) is refused under `acceptance` (verdict `review_missing`) and, under
+//! request whose head has no passed, blocker-free diff review (of that head, or of an ancestor
+//! followed only by clean merges of the base: Issue 857) is refused under `acceptance` (verdict `review_missing`) and, under
 //! `human`, allowed with a warning for the person (Issue 433: the hook no longer asks; the verb
 //! `merge` takes the warning to the person).
 //!
@@ -643,10 +643,10 @@ fn a_join_commit_of_the_base_keeps_the_review_of_the_same_changes() {
 }
 
 #[test]
-fn a_join_that_changes_a_file_the_pr_changed_makes_the_review_stale() {
+fn a_join_that_changes_a_file_the_pr_changed_keeps_the_review() {
     if !in_mode(
         "acceptance",
-        "a_join_that_changes_a_file_the_pr_changed_makes_the_review_stale",
+        "a_join_that_changes_a_file_the_pr_changed_keeps_the_review",
     ) {
         return;
     }
@@ -664,13 +664,20 @@ fn a_join_that_changes_a_file_the_pr_changed_makes_the_review_stale() {
     let head = c.ci_all(7);
     c.tie(7, &head, "code");
     c.clean_review(&reviewed);
+    // Issue 857: a clean merge brings nothing beyond the base, even into a file the pull request
+    // changes; the review is carried although the own diffs are no longer byte-equal.
     let v = c.gate_at(7, &head);
     assert_eq!(
         (&v["verdict"], &v["allow"]),
-        (&json!("review_missing"), &json!(false)),
+        (&json!("passed"), &json!(true)),
         "{v}"
     );
-    assert_eq!(v["review"]["state"], json!("stale"), "{v}");
+    assert_eq!(v["review"]["state"], json!("passed"), "{v}");
+    assert_eq!(v["review"]["same_changes"], json!(false), "{v}");
+    assert!(
+        reason(&v).contains("only clean merges of the base since"),
+        "{v}"
+    );
 }
 
 #[test]

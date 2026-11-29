@@ -361,3 +361,5 @@ command was then refused by its own permission check): the case of Issue 424.
   relaxation: (i) judged at the pull request's head only, with the queue's CI as the check on the
   combination, or (ii) makibad also checks `same_changes` against the current `main` before it
   allows the enqueue (entries ahead in the queue still unseen; recommended)?
+  Answered by the owner, 2026-11-30 (pending entry 223, Issue 857): the relaxation of Issue 344's
+  rule is approved; a review carries over clean merges of the base (option A of #857).

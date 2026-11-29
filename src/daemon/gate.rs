@@ -797,6 +797,20 @@ pub fn tests_carry(
         && (tests.is_empty() || same_changes_in(repo, base, approved, head, tests))
 }
 
+/// `ancestor` is a commit and an ancestor of `head` (or `head` itself) (Issue 857). A git that
+/// fails, or a commit the clone lacks, is false.
+pub fn descends(repo: &Path, ancestor: &str, head: &str) -> bool {
+    git_ok(
+        repo,
+        &[
+            "merge-base",
+            "--is-ancestor",
+            &format!("{ancestor}^{{commit}}"),
+            head,
+        ],
+    )
+}
+
 /// `head`'s only new commit over `prev` is a clean merge of the base (Issue 358, the fix budget):
 /// `head` has two parents, `prev` and a commit of `base`, and its tree is the one git's own merge
 /// of those two writes with no conflict (what `update` pushes). A merge that resolved a conflict
