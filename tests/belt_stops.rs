@@ -8,6 +8,8 @@
 //! - `budget_fixes`: the head that reaches it is a stop of the task, never a refusal of the push.
 //! - `budget_hours`: once past, nothing new goes in, the budget is a stop of the range, and the
 //!   range ends `budget_hours` when its last task closes.
+//! - `budget_hours` once seen past stay past: a step back of the wall clock lets nothing new in
+//!   (Issue 772).
 //! - `escalate` refuses a range task's entry without the stop's kind and the recommended answer.
 //!
 //! The setting is that of `tests/belt.rs`: the daemon in this process on the stand-in base, a
@@ -678,6 +680,68 @@ fn past_budget_hours_nothing_goes_in_and_the_range_ends_when_its_task_closes() {
     assert_eq!(stops[0].2, "escalated");
     assert_eq!(stops[0].3["range_id"], json!(id));
     wait("the range to end", || org.range_status(id) == "ended");
+    assert_eq!(org.range(id)["ended_reason"], json!("budget_hours"));
+    assert_eq!(org.tasks(), vec![first]);
+}
+
+/// `budget_hours` latches (Issue 772): once a fill has seen the hours past, a step back of the
+/// wall clock (here `approved_at` moved forward to now, so that the clock reads the range inside
+/// its hour again) does not let anything new in; the range still ends `budget_hours`.
+#[test]
+fn budget_hours_once_past_stay_past_when_the_clock_steps_back() {
+    let org = Org::new(
+        "stop-hours-latch",
+        &[
+            issue(81, "Eighty-one", "b", "c"),
+            issue(82, "Eighty-two", "b", "c"),
+        ],
+        true,
+    );
+    let id = org.propose(&[81, 82], 2, json!({"budget_hours": 1.0}));
+    org.approve(id);
+    let first = format!("r{id}-81");
+    wait("the first task prepared", || {
+        org.stage(&first).as_deref() == Some("settings_ready")
+    });
+    let w = StateWriter::open(&org.db).unwrap();
+    w.conn()
+        .execute(
+            "UPDATE ranges SET approved_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-2 hours')
+             WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+    drop(w);
+    // The fill has seen the hours past: its stop of the range is written.
+    wait("the budget's stop of the range", || {
+        !org.stops("budget").is_empty()
+    });
+    // The wall clock steps back: by the clock, the range is inside its hour again.
+    let w = StateWriter::open(&org.db).unwrap();
+    w.conn()
+        .execute(
+            "UPDATE ranges SET approved_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+    drop(w);
+    let second = format!("r{id}-82");
+    let range = org.range(id);
+    assert_eq!(
+        item(&range, 82)["why"],
+        json!("budget"),
+        "the read still shows the hours spent: {range}"
+    );
+    // The close frees the slot and fills in its own transaction: either the range ends or the
+    // second task goes in, and the test waits on whichever is recorded.
+    org.finish(&first);
+    wait("the range to end or the second task", || {
+        org.range_status(id) == "ended" || org.run_exists(&second)
+    });
+    assert!(
+        !org.run_exists(&second),
+        "the hours were seen past: nothing new goes in after the clock steps back"
+    );
     assert_eq!(org.range(id)["ended_reason"], json!("budget_hours"));
     assert_eq!(org.tasks(), vec![first]);
 }
