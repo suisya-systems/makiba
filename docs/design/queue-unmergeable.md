@@ -90,8 +90,11 @@ its CI passed.
   (`merge::boot()`). No notice (the outcome tells).
 - In `stay_queue`, the same for an open stay (`attempt` null, `stay` the `merge_queue_entered`
   id), **only when** `MAKIBA_UNMERGEABLE_HAND` is `dequeue` (read once in `PrWatch::from_env`;
-  unset or any other value: nothing new is written, and the stay is told when it leaves the
+  unset or any other value: no request is written, and the stay is told when it leaves the
   queue, as today). Q3 asks whether an environment setting is the switch the owner wants.
+  With the switch off, such a read instead writes one notice to the secretary naming the pull
+  request and its head, once per head: a stored notice of the same pull request and head means
+  none is written (Issue 618).
 - One read suffices: the merge pass reads the entry again before it sends (3.2).
 - While a request of the act or stay is **open** (no `queue_dequeue_ended` names it), `apply_queue`
   and `stay_queue` do not end it as `left the queue`: makibad's own dequeue is ended by its own
