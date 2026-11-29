@@ -1311,29 +1311,41 @@ fn unit_tests_edited(
             "--no-ext-diff",
             "--no-textconv",
             "--text",
+            "--no-color",
             "-U0",
+            "--inter-hunk-context=0",
             mb,
             head,
             "--",
             &spec,
         ],
     )?;
-    // Each hunk `@@ -start[,count] +... @@` removes the lines start..start+count of the old file.
-    Ok(diff.lines().any(|l| {
-        let Some(old) = l.strip_prefix("@@ -") else {
-            return false;
-        };
-        let range = old.split_whitespace().next().unwrap_or("");
-        let (start, count) = match range.split_once(',') {
-            Some((s, c)) => (s.parse::<usize>(), c.parse::<usize>()),
-            None => (range.parse::<usize>(), Ok(1)),
-        };
-        // An unreadable hunk header counts as a removal there: never let it pass unseen.
-        match (start, count) {
-            (Ok(s), Ok(c)) => c > 0 && s + c > first,
-            _ => true,
+    // Walk the hunks: `@@ -start[,count] ...` sets the old file's line; a `-` line removes it, a
+    // context line (` `, or empty under `diff.suppressBlankEmpty`) passes it, and a `+` line or a
+    // `\ No newline` mark does not move it. The lines before the first hunk are the file's header.
+    // An unreadable hunk header counts as a removal there: never let it pass unseen.
+    let mut line: Option<usize> = None;
+    for l in diff.lines() {
+        if let Some(h) = l.strip_prefix("@@ -") {
+            match h.split([',', ' ']).next().map(str::parse::<usize>) {
+                Some(Ok(s)) => line = Some(s),
+                _ => return Ok(true),
+            }
+            continue;
         }
-    }))
+        let Some(n) = line.as_mut() else {
+            continue;
+        };
+        if l.starts_with('-') {
+            if *n >= first {
+                return Ok(true);
+            }
+            *n += 1;
+        } else if !l.starts_with('+') && !l.starts_with('\\') {
+            *n += 1;
+        }
+    }
+    Ok(false)
 }
 
 /// The tests a pull request edited after its test commit (Issue 282, belt.md section 5 line 5):

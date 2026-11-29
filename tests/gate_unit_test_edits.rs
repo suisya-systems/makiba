@@ -678,6 +678,11 @@ fn lib_with(from: &str, to: &str) -> String {
 /// and which, after its test commit, leaves `src/lib.rs` as `lib`; passed CI, tied to `t1`, its
 /// head reviewed clean. The case and the gate's answer at the head.
 fn edits_the_source(name: &str, lib: &str) -> (Case, String, Value) {
+    edits_the_source_with(name, lib, &[])
+}
+
+/// As `edits_the_source`, with `config` set in the project's clone, where the gate runs git.
+fn edits_the_source_with(name: &str, lib: &str, config: &[(&str, &str)]) -> (Case, String, Value) {
     let c = Case::with_base(
         name,
         &[
@@ -693,6 +698,10 @@ fn edits_the_source(name: &str, lib: &str) -> (Case, String, Value) {
     c.tie(7, &head, "code");
     c.clean_review(&head);
     c.in_range("acceptance");
+    let clone = init().join("repos").join(name);
+    for (key, value) in config {
+        git_in(&clone, &["config", key, value]);
+    }
     let v = c.gate_at(7, &head);
     (c, head, v)
 }
@@ -794,6 +803,47 @@ fn a_new_unit_test_beside_the_existing_ones_is_not_an_edited_test() {
         diff.lines()
             .all(|l| !l.starts_with('-') || l.starts_with("---")),
         "{diff}"
+    );
+    assert_lands(&c, &v);
+}
+
+#[test]
+fn a_weakened_assertion_is_seen_when_git_is_told_to_color_its_output() {
+    if !in_mode(
+        "acceptance",
+        "a_weakened_assertion_is_seen_when_git_is_told_to_color_its_output",
+    ) {
+        return;
+    }
+    let (c, _, v) = edits_the_source_with(
+        "utcolor",
+        &lib_with(WEAKENED.0, WEAKENED.1),
+        &[("color.ui", "always"), ("color.diff", "always")],
+    );
+    assert_unit_tests_edited(&c, &v);
+}
+
+#[test]
+fn lines_only_added_land_when_git_joins_near_hunks() {
+    if !in_mode(
+        "acceptance",
+        "lines_only_added_land_when_git_joins_near_hunks",
+    ) {
+        return;
+    }
+    let lib = lib_with(
+        WEAKENED.0,
+        "        assert_eq!(double(2), 4);\n        assert_eq!(double(3), 6);\n",
+    )
+    .replacen(
+        "        assert_eq!(double(0), 0);\n",
+        "        assert_eq!(double(0), 0);\n        assert_eq!(double(-1), -2);\n",
+        1,
+    );
+    let (c, _, v) = edits_the_source_with(
+        "utjoined",
+        &lib,
+        &[("diff.interHunkContext", "10"), ("diff.context", "10")],
     );
     assert_lands(&c, &v);
 }
