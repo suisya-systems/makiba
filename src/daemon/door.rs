@@ -4213,6 +4213,8 @@ impl Door {
                     v.reason =
                         "the answers to the PR's tests stops changed while the gate ran; ask again"
                             .into();
+                    // The approval the carry was judged from is no longer the newest answer.
+                    v.tests_carried = None;
                 } else if now.approvals != rows.approvals || now.attempts != rows.attempts {
                     v.result = "rejected".into();
                     v.reason = "the PR's acceptance approvals or merge attempts changed while the gate ran; ask again".into();
