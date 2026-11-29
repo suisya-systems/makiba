@@ -38,9 +38,10 @@ const RELAUNCHES: i64 = 2;
 /// How long before the renewal a message delivered to the secretary is still named in the new
 /// secretary's records part (Issue 202, a first proposal).
 const DELIVERED_WINDOW_S: f64 = 600.0;
-/// At or above this many tokens of context the secretary is asked to renew itself (Issue 275, a
-/// first proposal: under Claude Code's own compaction of a 200k window).
-const CONTEXT_LIMIT: u64 = 150_000;
+/// At or above this many tokens of context the secretary is asked to renew itself (Issue 275; Issue
+/// 818: the owner runs the secretary's model with a 1M-token window, and this is the owner's first
+/// trial value).
+const CONTEXT_LIMIT: u64 = 300_000;
 /// How often the secretary's context is read, so its transcript is not read on every tick.
 const CONTEXT_EVERY: Duration = Duration::from_secs(5);
 
