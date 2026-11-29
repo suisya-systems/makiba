@@ -47,6 +47,16 @@ fn task_of(e: &Value) -> Option<&str> {
         .or_else(|| e["task_id"].as_str())
 }
 
+/// The runs sharing the pull request a request names (its payload's `tasks`), if any.
+fn shared_by(e: &Value) -> Vec<&str> {
+    e["payload"]["tasks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
 fn is_kind(e: &Value, kind: &str) -> bool {
     e["kind"] == kind
 }
@@ -118,94 +128,124 @@ pub fn report(events: &[Value], from: i64, to: i64) -> Value {
         }
     }
     let merges: Vec<&Value> = events.iter().filter(|e| is_kind(e, "pr_merged")).collect();
+    // Issue 828: runs that share a pull request each get a `pr_merged`; the pull request landed
+    // once, at the first of them.
+    let key = |e: &Value| {
+        (
+            e["payload"]["repo"].as_str().map(str::to_lowercase),
+            e["payload"]["pr"].clone(),
+        )
+    };
+    let mut landings: Vec<Vec<&Value>> = Vec::new();
+    for m in &merges {
+        match landings.iter_mut().find(|g| key(g[0]) == key(m)) {
+            Some(g) => g.push(m),
+            None => landings.push(vec![m]),
+        }
+    }
     let mut landed = Vec::new();
     let mut counts: Vec<Option<BTreeMap<String, u64>>> = Vec::new();
     let mut approved = Vec::new();
-    for m in &merges {
+    for group in &landings {
+        let m = group[0];
         let p = &m["payload"];
-        let task = task_of(m);
+        let mut tasks: Vec<&str> = Vec::new();
+        for t in group.iter().filter_map(|e| task_of(e)) {
+            if !tasks.contains(&t) {
+                tasks.push(t);
+            }
+        }
         let what = format!(
             "person-key requests of {}#{} (event {})",
             p["repo"].as_str().unwrap_or("-"),
             p["pr"],
             id(m)
         );
-        let count = match task {
-            None => {
-                note(what, format!("pr_merged.task_id (event {})", id(m)));
-                None
+        let untasked: Vec<&Value> = group
+            .iter()
+            .copied()
+            .filter(|e| task_of(e).is_none())
+            .collect();
+        let count = if !untasked.is_empty() {
+            for e in &untasked {
+                note(what.clone(), format!("pr_merged.task_id (event {})", id(e)));
             }
-            Some(t) => {
-                let start = starts.get(t).copied().filter(|s| *s < id(m));
-                // The requests between the task's start and its landing.
-                let between = |e: &&Value| start.is_some_and(|s| id(e) >= s && id(e) < id(m));
-                let legacy: Vec<&Value> = old.iter().copied().filter(between).collect();
-                if !legacy.is_empty() {
-                    note(
-                        what.clone(),
-                        format!(
-                            "command_received.verb and task_id (events {}: recorded before Issue 699)",
-                            ids(&legacy)
-                        ),
-                    );
+            None
+        } else {
+            // The landing's start: the earliest start of its tasks; each must start in the span.
+            let mut start: Option<i64> = None;
+            let mut all_started = true;
+            for t in &tasks {
+                match starts.get(t).copied().filter(|s| *s < id(m)) {
+                    Some(s) => start = Some(start.map_or(s, |x| x.min(s))),
+                    None => {
+                        all_started = false;
+                        note(
+                            what.clone(),
+                            format!(
+                                "the start of {t} in the span (its dispatch command_received or belt_dispatched; requests before event {from} are not read)"
+                            ),
+                        );
+                    }
                 }
-                let shared: Vec<&Value> = requests
-                    .iter()
-                    .copied()
-                    .filter(between)
-                    .filter(|e| {
-                        e["payload"]["tasks"]
-                            .as_array()
-                            .is_some_and(|ts| ts.iter().any(|x| x == t))
-                    })
-                    .collect();
-                if start.is_none() {
-                    note(
-                        what.clone(),
-                        format!(
-                            "the start of {t} in the span (its dispatch command_received or belt_dispatched; requests before event {from} are not read)"
-                        ),
-                    );
-                }
-                for s in &shared {
-                    let tasks: Vec<&str> = s["payload"]["tasks"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .collect();
+            }
+            let start = start.filter(|_| all_started);
+            // The requests between the landing's start and the landing.
+            let between = |e: &&Value| start.is_some_and(|s| id(e) >= s && id(e) < id(m));
+            let legacy: Vec<&Value> = old.iter().copied().filter(between).collect();
+            if !legacy.is_empty() {
+                note(
+                    what.clone(),
+                    format!(
+                        "command_received.verb and task_id (events {}: recorded before Issue 699)",
+                        ids(&legacy)
+                    ),
+                );
+            }
+            // A request on a pull request several runs share is this landing's when every run
+            // sharing it is among the landing's tasks; when only some are, its task is not known.
+            let mut foreign = false;
+            for e in requests.iter().copied().filter(between) {
+                let by = shared_by(e);
+                if by.iter().any(|x| tasks.contains(x)) && !by.iter().all(|x| tasks.contains(x)) {
+                    foreign = true;
                     note(
                         what.clone(),
                         format!(
                             "command_received.task_id (event {} names a pull request shared by {})",
-                            id(s),
-                            tasks.join(", ")
+                            id(e),
+                            by.join(", ")
                         ),
                     );
                 }
-                match start {
-                    Some(start) if legacy.is_empty() && shared.is_empty() => {
-                        let mut by: BTreeMap<String, u64> = BTreeMap::new();
-                        for e in &requests {
-                            if id(e) >= start && id(e) < id(m) && e["payload"]["task_id"] == t {
-                                let verb = e["payload"]["verb"].as_str().unwrap_or("-");
-                                *by.entry(verb.to_string()).or_default() += 1;
-                            }
+            }
+            match start {
+                Some(_) if legacy.is_empty() && !foreign => {
+                    let mut by: BTreeMap<String, u64> = BTreeMap::new();
+                    for e in requests.iter().copied().filter(between) {
+                        let q = &e["payload"];
+                        let shared = shared_by(e);
+                        let mine = q["task_id"].as_str().is_some_and(|t| tasks.contains(&t))
+                            || (!shared.is_empty() && shared.iter().all(|x| tasks.contains(x)));
+                        if mine {
+                            let verb = q["verb"].as_str().unwrap_or("-");
+                            *by.entry(verb.to_string()).or_default() += 1;
                         }
-                        Some(by)
                     }
-                    _ => None,
+                    Some(by)
                 }
+                _ => None,
             }
         };
+        let task = tasks.first().copied();
         let person_requests = count.as_ref().map_or(
             Value::Null,
             |by| json!({"total": by.values().sum::<u64>(), "by_verb": by}),
         );
         landed.push(json!({"event_id": id(m), "repo": p["repo"], "pr": p["pr"],
-                           "task_id": task, "person_requests": person_requests}));
+                           "task_id": task, "tasks": tasks, "person_requests": person_requests}));
         counts.push(count);
-        match p["head_oid"].as_str() {
+        match group.iter().find_map(|e| e["payload"]["head_oid"].as_str()) {
             None => note(
                 format!(
                     "whether {}#{} landed by a signed approval",
@@ -227,7 +267,7 @@ pub fn report(events: &[Value], from: i64, to: i64) -> Value {
                 });
                 if let Some(a) = found {
                     approved.push(json!({"event_id": id(m), "repo": p["repo"], "pr": p["pr"],
-                                         "head": head, "task_id": task,
+                                         "head": head, "task_id": task, "tasks": tasks,
                                          "approval_event": id(a)}));
                 }
             }
@@ -301,6 +341,21 @@ pub fn report(events: &[Value], from: i64, to: i64) -> Value {
     })
 }
 
+/// The tasks of a landing, joined by ","; `-` when none.
+fn tasks_text(l: &Value) -> String {
+    let ts: Vec<&str> = l["tasks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if ts.is_empty() {
+        "-".into()
+    } else {
+        ts.join(",")
+    }
+}
+
 fn by_verb(v: &Value) -> String {
     v.as_object()
         .into_iter()
@@ -325,7 +380,7 @@ pub fn text(r: &Value) -> String {
             "  {}#{} {} (event {}): person-key requests {count}\n",
             l["repo"].as_str().unwrap_or("-"),
             l["pr"],
-            l["task_id"].as_str().unwrap_or("-"),
+            tasks_text(l),
             l["event_id"]
         );
     }
@@ -358,7 +413,7 @@ pub fn text(r: &Value) -> String {
             "  {}#{} {} (approval event {})\n",
             a["repo"].as_str().unwrap_or("-"),
             a["pr"],
-            a["task_id"].as_str().unwrap_or("-"),
+            tasks_text(a),
             a["approval_event"]
         );
     }
@@ -380,7 +435,18 @@ pub fn main(from: i64, to: i64, as_json: bool) -> ExitCode {
         return crate::cli::exit(ErrorKind::Usage.exit_code());
     }
     let path = crate::daemon::state_dir().join("state.db");
-    match span(&path, from, to) {
+    match span(&path, from, to).and_then(|events| {
+        // Issue 828: an approval recorded before the span may be of a landing in it.
+        if from <= 1 || !events.iter().any(|e| is_kind(e, "pr_merged")) {
+            return Ok(events);
+        }
+        let mut all: Vec<Value> = span(&path, 1, from - 1)?
+            .into_iter()
+            .filter(|e| is_kind(e, "acceptance_approved"))
+            .collect();
+        all.extend(events);
+        Ok(all)
+    }) {
         Ok(events) => {
             let r = report(&events, from, to);
             if as_json {
