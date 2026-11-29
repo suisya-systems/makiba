@@ -6895,6 +6895,12 @@ impl Door {
         if design && note.is_none() {
             return Err(usage("a design review needs the design as note"));
         }
+        if !design && note.is_some_and(|n| n.len() > super::review::QUESTION_MAX) {
+            return Err(usage(format!(
+                "a diff review's note is put to the reader as a question and takes at most {} bytes",
+                super::review::QUESTION_MAX
+            )));
+        }
         let mode = if design { "design" } else { "diff" };
         let run = match review_run(&w, &task) {
             Ok(r) => r,
@@ -7012,7 +7018,7 @@ impl Door {
             r?;
             (used + 1, allowed)
         };
-        let a = super::review::run(&plan, &places, &snap, design);
+        let a = super::review::run(&plan, &places, &snap, design, note.filter(|_| !design));
         let findings = a
             .findings
             .map(|[b, ma, mi]| json!({"blocker": b, "major": ma, "minor": mi}));
@@ -7595,7 +7601,7 @@ fn tool(v: Verb) -> Value {
             &["action"],
         ),
         Verb::Review => (
-            "A worker: have a second reader review your task, once with kind design (the design as note) before code, and with kind diff after your last commit, before report done. makibad runs the reader (another model's program when usable, else the same model in a fresh session) on your committed head and answers with verdict (passed or not-established), reader, round, allowed, findings (blocker, major, minor) and text. Rounds are capped: design 1, diff 3; over the cap it is refused with REVIEW_ROUND_DENIED. The secretary: set a task's diff or design allowance with task, kind (diff when absent), allowed (a number or unlimited) and reason.",
+            "A worker: have a second reader review your task, once with kind design (the design as note) before code, and with kind diff after your last commit, before report done; a note with kind diff is put to the reader as your question (at most 32 KiB) and the answer addresses it. makibad runs the reader (another model's program when usable, else the same model in a fresh session) on your committed head and answers with verdict (passed or not-established), reader, round, allowed, findings (blocker, major, minor) and text. Rounds are capped: design 1, diff 3; over the cap it is refused with REVIEW_ROUND_DENIED. The secretary: set a task's diff or design allowance with task, kind (diff when absent), allowed (a number or unlimited) and reason.",
             Map::from_iter([
                 (
                     "kind".into(),
