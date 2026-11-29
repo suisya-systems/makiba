@@ -3674,6 +3674,7 @@ fn ask_again(v: &mut super::gate::Verdict, why: &str) {
     v.result = "rejected".into();
     v.reason = why.into();
     v.tests_carried = None;
+    v.owner_lift = false;
 }
 
 impl GateRows {
@@ -4826,6 +4827,10 @@ impl Door {
             }
             if let Some(d) = &v.manifest_digest {
                 payload["manifest_digest"] = json!(d);
+            }
+            // Issue 730: the structured cause the belt reads for the pause.
+            if v.owner_lift && v.result == "rejected" {
+                payload["owner_lift"] = json!(true);
             }
         }
         if !edited.is_empty() {

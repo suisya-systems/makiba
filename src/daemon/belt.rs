@@ -1180,8 +1180,9 @@ fn recorded_head(w: &StateWriter, repo: &str, pr: i64) -> Result<Option<String>>
 /// GitHub web UI, which does not count for the pause of two refusals in a row: a passed diff
 /// review of the head, no merge order, no unapproved change to the language check, no acceptance
 /// failure without the person's approval, and a verdict that is `tests_edited` on passed CI,
-/// `no_manifest` (judged only on passed CI), or the owner's lift of a head whose CI passed. A
-/// field the row lacks makes it NULL, which the caller reads as not web-UI-only.
+/// `no_manifest` (judged only on passed CI), or the owner's lift of a head whose CI passed, which
+/// the gate records as `owner_lift` (Issue 730: the reason text is not read). A field the row
+/// lacks makes it NULL, which the caller reads as not web-UI-only.
 const WEB_UI_ONLY: &str = "json_extract(e.payload_json, '$.review.state') = 'passed'
     AND json_type(e.payload_json, '$.merge_order') IS NULL
     AND (json_type(e.payload_json, '$.language_check') IS NULL
@@ -1193,8 +1194,7 @@ const WEB_UI_ONLY: &str = "json_extract(e.payload_json, '$.review.state') = 'pas
          OR (json_extract(e.payload_json, '$.verdict') = 'no_manifest'
              AND json_extract(e.payload_json, '$.result') = 'no_manifest')
          OR (json_extract(e.payload_json, '$.verdict') = 'rejected'
-             AND json_extract(e.payload_json, '$.reason') LIKE '%: the owner''s lift'
-             AND json_extract(e.payload_json, '$.reason') NOT LIKE 'no passed ci_completed%'))";
+             AND json_extract(e.payload_json, '$.owner_lift') = 1))";
 
 /// What the gate found about a range task's pull request, to be written as a stop.
 pub(super) struct GateStop<'a> {
