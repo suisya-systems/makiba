@@ -19,6 +19,11 @@
 //! when it drops an event, one JSON line per record it will write as `observation_lost`, before
 //! that record is written. A test that holds the write lock reads it to know the event is dropped,
 //! which nothing in the ledger can show while the lock is held.
+//!
+//! Test seam (Issue 606): with `MAKIBA_WRITE_KEPT_MARK` naming a file, the monitor appends to it,
+//! when the database first refuses an event that it keeps for retry, one JSON line per record the
+//! event would write (the shape of the lost mark's lines). A test that holds the write lock reads
+//! it to know the monitor's write met the lock.
 
 use crate::base::{BaseEvent, BlockKind, State, Terminal, TerminalEvent, TerminalRef};
 use crate::db::writer::{NewEvent, StateWriter};
@@ -35,6 +40,17 @@ pub const RETRY_ENV: &str = "MAKIBA_WRITE_RETRY_MS";
 
 /// The test seam that names the file the monitor marks a dropped event in (spec section 2).
 pub const LOST_MARK_ENV: &str = "MAKIBA_WRITE_LOST_MARK";
+
+/// The test seam that names the file the monitor marks an event refused and kept for retry in
+/// (spec section 2).
+pub const KEPT_MARK_ENV: &str = "MAKIBA_WRITE_KEPT_MARK";
+
+/// The mark file a test seam names, if it is set and not empty.
+fn mark_from_env(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
 
 /// The retry window: the seam when it holds a number, otherwise `RETRY`.
 pub fn retry_from_env() -> Duration {
@@ -83,6 +99,8 @@ pub struct Monitor {
     window: Duration,
     /// The file a dropped event is marked in (`LOST_MARK_ENV`), if set.
     mark: Option<PathBuf>,
+    /// The file an event refused and kept for retry is marked in (`KEPT_MARK_ENV`), if set.
+    kept_mark: Option<PathBuf>,
 }
 
 /// The identity of a terminal in the records: its `makiba.spawn` tag as it is, `None` without one.
@@ -143,9 +161,8 @@ impl Monitor {
             queue: VecDeque::new(),
             lost: Vec::new(),
             window,
-            mark: std::env::var_os(LOST_MARK_ENV)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from),
+            mark: mark_from_env(LOST_MARK_ENV),
+            kept_mark: mark_from_env(KEPT_MARK_ENV),
         }
     }
 
@@ -200,47 +217,36 @@ impl Monitor {
                     "makibad: lost a terminal event after {} ms of retries: {e}",
                     since.elapsed().as_millis()
                 );
-                let lost: Vec<Value> = self
-                    .mem
-                    .unwritten(&self.org, &q.event)
-                    .into_iter()
-                    .map(|(kind, task, role, spawn)| {
-                        json!({
-                            "kind": kind, "task_id": task, "role": role, "spawn_id": spawn,
-                            "observed_at": q.at, "error": e.to_string(),
-                        })
-                    })
-                    .collect();
-                self.mark_dropped(&lost);
+                let lost = self.records(&q, &e);
+                mark(self.mark.as_ref(), &lost, "a dropped event");
                 self.lost.extend(lost);
                 continue;
             }
             if first {
                 eprintln!("makibad: cannot record a terminal event (tried again): {e}");
+                if self.kept_mark.is_some() {
+                    let q = self.queue.front().expect("the head was just tried");
+                    let kept = self.records(q, &e);
+                    mark(self.kept_mark.as_ref(), &kept, "an event kept for retry");
+                }
             }
             break;
         }
         self.write_lost(w);
     }
 
-    /// The test seam: one line per record of a dropped event, appended to the mark file if one is
-    /// named. A mark that cannot be written is said in the log; the drop goes on.
-    fn mark_dropped(&self, lost: &[Value]) {
-        let Some(path) = &self.mark else {
-            return;
-        };
-        let text: String = lost.iter().map(|p| format!("{p}\n")).collect();
-        let written = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .and_then(|mut f| f.write_all(text.as_bytes()));
-        if let Err(e) = written {
-            eprintln!(
-                "makibad: cannot mark a dropped event in {}: {e}",
-                path.display()
-            );
-        }
+    /// The `observation_lost` payloads of `q`, refused with `e`: one per record it would write.
+    fn records(&self, q: &Queued, e: &crate::db::Error) -> Vec<Value> {
+        self.mem
+            .unwritten(&self.org, &q.event)
+            .into_iter()
+            .map(|(kind, task, role, spawn)| {
+                json!({
+                    "kind": kind, "task_id": task, "role": role, "spawn_id": spawn,
+                    "observed_at": q.at, "error": e.to_string(),
+                })
+            })
+            .collect()
     }
 
     /// The losses recorded so far, each once; one the database refuses waits for the next tick.
@@ -283,6 +289,23 @@ impl Monitor {
         self.mem = mem;
         self.started = true;
         Ok(())
+    }
+}
+
+/// The test seams: one line per record, appended to the mark file `path` if one is named. A mark
+/// that cannot be written is said in the log; the monitor goes on.
+fn mark(path: Option<&PathBuf>, records: &[Value], what: &str) {
+    let Some(path) = path else {
+        return;
+    };
+    let text: String = records.iter().map(|p| format!("{p}\n")).collect();
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(text.as_bytes()));
+    if let Err(e) = written {
+        eprintln!("makibad: cannot mark {what} in {}: {e}", path.display());
     }
 }
 
