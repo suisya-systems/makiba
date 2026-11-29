@@ -272,12 +272,13 @@ fn scan(
         let own = format!("{OWN_REFS}/{branch}");
         let git = |args: &[&str]| git_in(&clone, args, cancel);
         // `--refmap=`: without it git also updates `refs/remotes/origin/<branch>` from the
-        // remote's configured refspec.
+        // remote's configured refspec. No `FETCH_HEAD` either: another fetch may be writing it.
         git(&[
             "fetch",
             "--no-tags",
             "--quiet",
             "--refmap=",
+            "--no-write-fetch-head",
             "origin",
             &format!("+refs/heads/{branch}:{own}"),
         ])
