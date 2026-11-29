@@ -551,14 +551,23 @@ if [ -n "$tests" ] && based_list=$(mktemp); then
       for f in "${based[@]}"; do plain "$f" || shown=0; done
       if [ "$shown" -eq 1 ] && git worktree add -q --detach "$work/b" "$first" >/dev/null 2>&1; then
         # Each by its exact name (--literal-pathspecs: a name such as tests/common/*.py is no
-        # pattern), and only a file entry: a name the base made a folder (or a submodule) is
-        # not shown, never taken from the base as a subtree.
+        # pattern), read from the base's tree entry itself (ls-tree, which looks up no object):
+        # a file entry is taken from the base, no entry is a deletion, and anything else (a
+        # folder, a submodule) or a lookup that fails is not shown, never taken as a subtree.
         for f in "${based[@]}"; do
-          case $(git cat-file -t "$base:$f" 2>/dev/null) in
-            blob) (cd "$work/b" && git --literal-pathspecs checkout -q "$base" -- "$f") || shown=0 ;;
-            '') rm -f "$work/b/$f" || shown=0 ;;
-            *) shown=0 ;;
-          esac
+          entry=
+          if ! git --literal-pathspecs ls-tree -z "$base" -- "$f" >"$based_list"; then
+            shown=0; continue
+          fi
+          IFS= read -r -d '' entry <"$based_list"
+          if [ -z "$entry" ]; then
+            rm -f "$work/b/$f" || shown=0
+          elif read -r mode type _ <<<"${entry%%$'\t'*}" && [ "${entry#*$'\t'}" = "$f" ] &&
+            [ "$type" = blob ] && [ "$mode" != 160000 ]; then
+            (cd "$work/b" && git --literal-pathspecs checkout -q "$base" -- "$f") || shown=0
+          else
+            shown=0
+          fi
         done
         [ "$shown" -eq 1 ] && fails_at_m "$work/b" || shown=0
       else

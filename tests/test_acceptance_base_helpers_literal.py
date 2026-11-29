@@ -107,3 +107,20 @@ def test_a_helper_the_base_replaced_by_a_folder_is_not_shown(tmp_path):
     rc, out = check(p, base)
     assert rc == 0, out
     assert [line for line in out.splitlines() if line.startswith(RECORD)] == [f"{RECORD}not shown {base}"], out
+
+
+def test_a_submodule_the_base_added_whose_commit_is_absent_is_not_shown(tmp_path):
+    # Review round 2 of the fix: a gitlink's commit is not in the repository, so a lookup of its
+    # object fails; that is no deletion.
+    p = tmp_path / "r"
+    repo(p, CHECK)
+
+    def add_gitlink():
+        # An empty folder is how git leaves a submodule it has not checked out.
+        (p / "tests/common/sub").mkdir()
+        g(p, "update-index", "--add", "--cacheinfo", "160000," + "1" * 40 + ",tests/common/sub")
+
+    base = land(p, add_gitlink)
+    rc, out = check(p, base)
+    assert rc == 0, out
+    assert [line for line in out.splitlines() if line.startswith(RECORD)] == [f"{RECORD}not shown {base}"], out
