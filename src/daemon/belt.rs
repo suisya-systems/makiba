@@ -150,14 +150,15 @@ pub const FIX_DUE: &str = "(r.status = 'review'
 /// `chain`: the range `?1` and every range it replaced (each `ended` `replaced`). Their runs stay
 /// theirs (where a run came from), and count for the range that replaced them. A range replaced
 /// is the one `replaces` names, or one its approval ended beside it (Issue 764: the approval's
-/// `range_approved` lists every range it ended as `replaced`).
+/// `range_approved` lists every range it ended as `replaced`), or one a resume of it ended (Issue
+/// 794: `range_resumed` lists it the same way).
 const CHAIN: &str = "WITH RECURSIVE chain(id) AS (
     SELECT ?1
     UNION SELECT g.replaces FROM ranges g JOIN chain c ON g.id = c.id
           JOIN ranges o ON o.id = g.replaces
           WHERE o.status = 'ended' AND o.ended_reason = 'replaced'
     UNION SELECT j.value FROM chain c
-          JOIN events e ON e.kind = 'range_approved'
+          JOIN events e ON e.kind IN ('range_approved', 'range_resumed')
                        AND json_extract(e.payload_json, '$.range_id') = c.id
           JOIN json_each(e.payload_json, '$.replaced') j)";
 
@@ -191,7 +192,6 @@ fn event(
 struct Range {
     id: i64,
     project_id: i64,
-    slug: String,
     status: String,
     replaces: Option<i64>,
 }
@@ -199,16 +199,14 @@ struct Range {
 fn load(w: &StateWriter, id: i64) -> std::result::Result<Range, DoorError> {
     w.conn()
         .query_row(
-            "SELECT g.id, g.project_id, p.slug, g.status, g.replaces FROM ranges g
-             JOIN projects p ON p.id = g.project_id WHERE g.id = ?1",
+            "SELECT g.id, g.project_id, g.status, g.replaces FROM ranges g WHERE g.id = ?1",
             [id],
             |r| {
                 Ok(Range {
                     id: r.get(0)?,
                     project_id: r.get(1)?,
-                    slug: r.get(2)?,
-                    status: r.get(3)?,
-                    replaces: r.get(4)?,
+                    status: r.get(2)?,
+                    replaces: r.get(3)?,
                 })
             },
         )
@@ -320,7 +318,14 @@ fn person_told(w: &StateWriter, action: &str, args: &Value, r: &Value) -> Result
             )
         }
         "resume" => format!(
-            "The person resumed range {id} of project {slug}{reason}. makibad reads its candidates again and then dispatches."
+            "The person resumed range {id} of project {slug}{reason}{}. makibad reads its candidates again and then dispatches.",
+            // Issue 794: the active range the resume replaced.
+            r["replaced"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|v| format!("; it replaced range {v}, which ended (replaced)"))
+                .collect::<String>()
         ),
         "pause" => format!(
             "The person paused range {id} of project {slug}{reason}. Nothing new goes in; work already running goes on."
@@ -425,16 +430,23 @@ fn propose(w: &StateWriter, actor: &str, args: &Value) -> Response {
     if head.trim().is_empty() {
         return Err(usage("the brief head is not empty"));
     }
+    // Issue 794: a `replaces` naming a range that has ended is ignored, as the approval ignores
+    // one (Issue 764), and the answer says so. It is not recorded: an ignored range is not in the
+    // draft's chain, so its runs and skips stay with the range that replaced it, if any.
+    let mut ignored = None;
     let replaces = match args.get("replaces").and_then(Value::as_i64) {
         None => None,
         Some(id) => {
             let old = load(w, id)?;
-            if old.project_id != project || old.status == "ended" {
-                return Err(conflict(format!(
-                    "range {id} is not a range of {slug} that has not ended"
-                )));
+            if old.project_id != project {
+                return Err(conflict(format!("range {id} is not a range of {slug}")));
             }
-            Some(old)
+            if old.status == "ended" {
+                ignored = Some(id);
+                None
+            } else {
+                Some(old)
+            }
         }
     };
     let store = || -> Result<i64> {
@@ -465,7 +477,7 @@ fn propose(w: &StateWriter, actor: &str, args: &Value) -> Response {
             actor,
             None,
             json!({"range_id": id, "project": slug, "replaces": replaces.as_ref().map(|g| g.id),
-                   "design_first": design_first}),
+                   "replaces_ignored": ignored, "design_first": design_first}),
         )?;
         // A draft replaced by a newer draft ends now; an active or paused one at the approval.
         if let Some(old) = replaces.as_ref().filter(|g| g.status == "proposed") {
@@ -474,7 +486,7 @@ fn propose(w: &StateWriter, actor: &str, args: &Value) -> Response {
         Ok(id)
     };
     let id = store().map_err(db)?;
-    Ok(json!({"id": id, "status": "proposed"}))
+    Ok(json!({"id": id, "status": "proposed", "replaces_ignored": ignored}))
 }
 
 /// The newest complete read of a range: its event id.
@@ -635,34 +647,39 @@ fn move_status(
             g.id, g.status
         )));
     }
-    if to == "active"
-        && let Some(other) = other_active(w, &g, None).map_err(db)?
-    {
-        return Err(conflict(format!(
-            "range {other} of {} is active; one active range per project",
-            g.slug
-        )));
-    }
+    // Issue 794: a resume beside the project's active range replaces it, as an approval does
+    // (Issue 764): one active range per project, and the person's resume is their newest word.
+    // Its runs go on to their own end and count against the resumed range (CHAIN).
+    let replaced: Vec<i64> = if to == "active" {
+        other_active(w, &g, None).map_err(db)?.into_iter().collect()
+    } else {
+        Vec::new()
+    };
     let reason = args.get("reason").and_then(Value::as_str);
     let store = || -> Result<()> {
+        for old in &replaced {
+            end_range(w, *old, "replaced", actor)?;
+        }
         w.conn().execute(
             "UPDATE ranges SET status = ?2 WHERE id = ?1",
             params![g.id, to],
         )?;
-        event(
-            w,
-            kind,
-            actor,
-            None,
-            json!({"range_id": g.id, "reason": reason}),
-        )?;
+        let mut payload = json!({"range_id": g.id, "reason": reason});
+        if to == "active" {
+            payload["replaced"] = json!(replaced);
+        }
+        event(w, kind, actor, None, payload)?;
         if to == "active" {
             withdraw_pause(w, g.id)?;
         }
         Ok(())
     };
     store().map_err(db)?;
-    Ok(json!({"id": g.id, "status": to}))
+    let mut answer = json!({"id": g.id, "status": to});
+    if to == "active" {
+        answer["replaced"] = json!(replaced);
+    }
+    Ok(answer)
 }
 
 fn skip(w: &StateWriter, actor: &str, args: &Value) -> Response {
@@ -1111,14 +1128,15 @@ fn acting(w: &StateWriter, range: i64) -> Result<Option<(i64, String)>> {
         let next: Option<i64> = w
             .conn()
             .query_row(
-                // Issue 764: or the range whose approval ended it beside the one it named (CHAIN).
+                // Issue 764: or the range whose approval ended it beside the one it named, or
+                // (Issue 794) whose resume ended it (CHAIN).
                 "SELECT n FROM (
                    SELECT n.id AS n FROM ranges n JOIN ranges o ON o.id = n.replaces
                     WHERE n.replaces = ?1 AND o.ended_reason = 'replaced'
                       AND n.approved_at IS NOT NULL
                    UNION SELECT json_extract(e.payload_json, '$.range_id') FROM events e
                      JOIN json_each(e.payload_json, '$.replaced') j
-                    WHERE e.kind = 'range_approved' AND j.value = ?1)
+                    WHERE e.kind IN ('range_approved', 'range_resumed') AND j.value = ?1)
                  ORDER BY n DESC LIMIT 1",
                 [id],
                 |r| r.get(0),
