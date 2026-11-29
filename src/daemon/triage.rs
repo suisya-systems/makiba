@@ -217,7 +217,7 @@ impl GhFetch {
     }
 }
 
-const RECENT: &[&str] = &["--search", "sort:updated-desc"];
+pub(crate) const RECENT: &[&str] = &["--search", "sort:updated-desc"];
 
 impl Fetch for GhFetch {
     fn open_issues(&mut self, repo: &str, limit: usize) -> std::result::Result<Vec<Value>, String> {
@@ -377,7 +377,7 @@ fn repo_with_git(
 
 /// Merged pull requests read for the built check (Issue 745), most recently updated first: wider
 /// than the recent merges of the follow-up axis, which an Issue built some merges back is behind.
-const BUILT_MERGES: usize = 100;
+pub(crate) const BUILT_MERGES: usize = 100;
 
 /// How `pr` names Issue `n` of `repo` as built, if it does: a home `#N` of its title or a ref of
 /// `repo` itself there (the refs reader's: `owner/repo-#N` is another repository's), or a
@@ -401,28 +401,34 @@ fn built_how(pr: &Value, n: i64, repo: &str) -> Option<&'static str> {
     .then_some("it closes the Issue with a closing keyword")
 }
 
-/// Take out of `b` every open Issue that one of `merges` names as built: in its title or with a
-/// closing keyword. An Issue opened after the merge was not built by it; the newest merge that
-/// names an Issue is the one reported.
-fn take_built(b: &mut wd::Bundle, repo: &str, merges: &[Value]) -> Vec<Built> {
+/// The merged pull request of `merges` that names the open Issue `issue` of `repo` as built, and
+/// how (`built_how`): in its title or with a closing keyword. An Issue opened after the merge was
+/// not built by it; the newest merge that names the Issue is the one returned. The triage scan
+/// and the range's admission (Issue 782) both ask it.
+pub(crate) fn built_by(issue: &Value, repo: &str, merges: &[Value]) -> Option<(i64, &'static str)> {
     let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let n = issue.get("number").and_then(Value::as_i64)?;
     let mut newest: Vec<&Value> = merges.iter().collect();
     newest.sort_by_key(|p| std::cmp::Reverse(text(p, "mergedAt")));
+    let created = text(issue, "createdAt");
+    newest.into_iter().find_map(|pr| {
+        let at = text(pr, "mergedAt");
+        if !created.is_empty() && !at.is_empty() && created > at {
+            return None;
+        }
+        let how = built_how(pr, n, repo)?;
+        Some((pr.get("number").and_then(Value::as_i64)?, how))
+    })
+}
+
+/// Take out of `b` every open Issue that one of `merges` names as built (`built_by`).
+fn take_built(b: &mut wd::Bundle, repo: &str, merges: &[Value]) -> Vec<Built> {
     let mut built = Vec::new();
     b.issues.retain(|issue| {
-        let Some(n) = issue.get("number").and_then(Value::as_i64) else {
-            return true;
-        };
-        let created = text(issue, "createdAt");
-        let hit = newest.iter().find_map(|pr| {
-            let at = text(pr, "mergedAt");
-            if !created.is_empty() && !at.is_empty() && created > at {
-                return None;
-            }
-            let how = built_how(pr, n, repo)?;
-            Some((pr.get("number").and_then(Value::as_i64)?, how))
-        });
-        let Some((pr, how)) = hit else {
+        let (Some(n), Some((pr, how))) = (
+            issue.get("number").and_then(Value::as_i64),
+            built_by(issue, repo, merges),
+        ) else {
             return true;
         };
         built.push(Built {
