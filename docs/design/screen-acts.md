@@ -85,6 +85,22 @@ A typed confirmation is checked by the screen only: the door cannot know it happ
 
 Approve names the read the screen showed. `makiba range approve <id> --read <read id>` exists since Issue 408 (`src/cli.rs`): the named read goes to the door as named, and a newer read makes the approval `stale` (`tests/range_approve_read.rs`). The approval also fixes the merge approval mode the person was shown (Issue 326): `--mode human|acceptance` sends the mode the screen showed (`merge_approval_mode` of `status --json`), and a mode `makibad` no longer has is `stale`. The screen therefore never sends approve without `--read` and `--mode`, and shows the mode beside the read. screen.md sections 4 and 10 still say the command has no `--read`; they were written before Issue 408 and are out of date on that point.
 
+### The conversation's acts (Issue 713, 2026-11-29)
+
+The owner's decision on the conversation region (screen.md section 3.4) adds acts that move only inside the screen, or ask the frame that draws the panel. None is a verb of the door. None sends anything, carries a key or is recorded in `commands`, so decisions 1 to 5 do not reach them and they are the same under every outcome of section 3.
+
+| Control | Vector | Before it is done | Undo from the screen |
+| --- | --- | --- | --- |
+| Open the conversation | None. The panel opens at half, and the input moves to the secretary's terminal. | A click, or Enter on the line. | Close the conversation. |
+| Close the conversation, or Escape while the panel is open | None. The panel folds to its line, and the input goes back where it was. | A click, or the key. | Open the conversation. |
+| Half the column, Whole column | None. The panel changes between its two sizes. | A click. | The other size. |
+| Discuss it first | None. It opens the panel at half, moves the input to the terminal and marks the card "Discussing". Where the frame can do so without joining a draft the person has half typed (probe P3), it puts "Question N: " into the terminal's input, unsent. | A click. | Close the conversation. Text put into the input is never sent by the screen: the person sends it or deletes it. |
+| Ask to change it | None. It opens the panel at half and moves the input to the terminal. | A click. | Close the conversation. |
+
+"Discuss it first" puts text into the secretary's terminal but does not send it. That is still more than section 3, outcome C, lets the screen do, where the screen does not type. It is allowed only because the text is a number the screen builds (the rule of screen.md section 4: no record text), it is never followed by Enter, and it is put only where it cannot join a draft. A frame that cannot tell whether the input holds a draft puts nothing.
+
+"Ask to change it" is grouped above, in the table of the subset, with the sends ("Ask for this, Ask the secretary to look, Ask to change it"). screen.md 2.4 and 3.4 say only that it opens the conversation. The owner's decision of 2026-11-29 lists it among what opens the panel and gives it no sentence, so it is listed here as an act that sends nothing. The row of the subset is left as it stands until the person says whether it should also send a fixed sentence.
+
 ## 6. The code this would change, and the tests
 
 No code is in this Issue. The build Issues below would change:
