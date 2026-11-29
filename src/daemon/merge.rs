@@ -1095,6 +1095,22 @@ fn restore(
 }
 
 /// A finding of the lift's act before anything was sent: nothing changed.
+/// A restore after a dropping write whose answer was not read (`unanswered`): that write may
+/// still take effect after the restore's read, so a read showing `before` proves nothing. The lift
+/// ends `restored` false, which keeps the hold, tells the secretary and asks the person; the
+/// re-read one interval later ends the hold only when it shows the check bound as before (and
+/// writes `before` back if the late write took the check off meanwhile).
+fn unanswered_drop(mut back: Restore, unanswered: bool) -> Restore {
+    if unanswered && back.restored {
+        back.restored = false;
+        back.why = Some(
+            "the dropping write's answer was not read: the list is read again before the hold ends"
+                .into(),
+        );
+    }
+    back
+}
+
 /// `after`: the required checks as the act last read them (null when it read none). Nothing was
 /// taken off, so nothing was put back: `restored` is null, not true.
 fn lift_not_sent(why: String, state: Value, stopped: bool, after: Value) -> Outcome {
@@ -1240,6 +1256,9 @@ fn lift_act(program: &str, a: &Attempt, stopping: &AtomicBool) -> Outcome {
     }
     let dropped = super::gate::without_check(&before, &check);
     let drop = write_required(program, &a.repo, &branch, &dropped);
+    // A dropping write whose answer was not read (an error, a timeout) may still take effect at
+    // GitHub after any read: no landing goes out on it, and the restore is not trusted (below).
+    let unanswered = drop.is_err();
     let taken = matches!(read_required(program, &a.repo, &branch), Ok(now) if now == dropped);
     let merge = if stopped() {
         Outcome::Failed {
@@ -1250,7 +1269,7 @@ fn lift_act(program: &str, a: &Attempt, stopping: &AtomicBool) -> Outcome {
             state: r.raw.clone(),
             why: "makibad stopped during the lift, before the landing was sent".into(),
         }
-    } else if !taken {
+    } else if unanswered || !taken {
         Outcome::Failed {
             sent: false,
             exit: None,
@@ -1270,7 +1289,10 @@ fn lift_act(program: &str, a: &Attempt, stopping: &AtomicBool) -> Outcome {
     };
     // The list goes back as soon as the landing call returned; only then is the pull request read
     // for an answer that could not tell, or for the state after a refusal.
-    let back = restore(program, &a.repo, &branch, &check, &before, retry_wait());
+    let back = unanswered_drop(
+        restore(program, &a.repo, &branch, &check, &before, retry_wait()),
+        unanswered,
+    );
     // While makibad stops, the record is written without that read (the stop's bound holds).
     let merge = match merge {
         Outcome::NoRead {
@@ -2257,6 +2279,37 @@ mod tests {
         if std::env::var(LIFT_RETRY_ENV).is_err() {
             assert_eq!(stop_wait(), Duration::from_secs(545));
         }
+    }
+
+    /// Issue 682: after a dropping write whose answer was not read, a restore that read `before`
+    /// back is not trusted: the lift ends not restored (the hold stays). An answered drop, or a
+    /// restore that failed anyway, is left as it is.
+    #[test]
+    fn an_unanswered_drop_keeps_the_hold_though_the_list_reads_back() {
+        use super::*;
+        let before = json!({"strict": false, "checks": [{"context": "acceptance", "app_id": 1}]});
+        let back = |restored: bool| Restore {
+            restored,
+            after: before.clone(),
+            tries: 0,
+            reads: 1,
+            first_was_before: Some(true),
+            why: None,
+        };
+        let r = unanswered_drop(back(true), true);
+        assert!(!r.restored);
+        assert!(
+            r.why
+                .as_deref()
+                .is_some_and(|w| w.contains("answer was not read")),
+            "{:?}",
+            r.why
+        );
+        assert_eq!(r.after, before);
+        let r = unanswered_drop(back(true), false);
+        assert!(r.restored && r.why.is_none());
+        let r = unanswered_drop(back(false), true);
+        assert!(!r.restored && r.why.is_none());
     }
 
     /// Issue 682: a lift that ended before its first write took nothing off: its record says

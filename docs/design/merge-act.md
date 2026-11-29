@@ -782,6 +782,18 @@ person approved, or when makibad stops first. Then nothing was taken off, so not
 back. The record says `restored` null and `dropped` false, and `after` is the list the act last
 read (null when it read none). Its notice says the lift took nothing off, and why.
 
+A dropping write whose answer was not read (an error or a timeout) may still take effect at GitHub
+after any later read. No landing goes out on it, and the restore runs as always. But a read that
+shows `before` proves nothing then: the lift ends `restored` false ("the dropping write's answer
+was not read: the list is read again before the hold ends"). That keeps the hold, sends the loud
+notice and asks the person. The re-read runs at least one interval (12 retry waits) later. It
+ends the hold only when it shows the check bound as before, and writes `before` back if the late
+write took the check off meanwhile. GitHub's REST documentation says a request that takes more
+than 10 seconds to process is ended with a timeout, which would close this window by the time of
+the read; [unverified] here, so the lift does not rely on it. Known limit: no test shows a PATCH
+that GitHub applies after the read; that needs a stand-in that applies a write late. Only the
+decision is tested (`merge::unanswered_drop`).
+
 When the list is not back, the notice starts `THE REQUIRED CHECKS OF <repo> <branch> WERE NOT PUT
 BACK`, and a pending `question` asks the person to put the check back (`question` in the record).
 The merge pass reads the list again every 12 retry waits. It writes the snapshot back while the
