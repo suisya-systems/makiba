@@ -66,8 +66,8 @@ pub struct Behind {
     job: Option<Job>,
     /// The project and tip last written by this start, `None` before the first write.
     written: Option<Option<(String, String)>>,
-    /// The newest landing that changes `src/` told by this start.
-    told: Option<String>,
+    /// The project and the newest landing that changes `src/` told by this start.
+    told: Option<(String, String)>,
 }
 
 impl Behind {
@@ -123,7 +123,7 @@ impl Behind {
             let (repos, cancel, told) = (self.repos.clone(), cancel.clone(), self.told.clone());
             std::thread::spawn(move || {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    scan(&repos, &projects, &build, told.as_deref(), &cancel)
+                    scan(&repos, &projects, &build, told.as_ref(), &cancel)
                 }))
                 .unwrap_or(None);
                 let _ = tx.send(r);
@@ -147,8 +147,7 @@ impl Behind {
         let tell = past
             .as_ref()
             .filter(|p| p.src_changes > 0 && p.newer)
-            .and_then(|p| p.newest_src.clone())
-            .filter(|n| self.told.as_ref() != Some(n));
+            .and_then(|p| Some((p.project.clone(), p.newest_src.clone()?)));
         let gate = super::notify_gate::decide(KIND);
         let mut payload = json!({
             "pid": std::process::id(), "build": build,
@@ -255,7 +254,7 @@ fn scan(
     repos: &Path,
     projects: &[(String, String)],
     build: &str,
-    told: Option<&str>,
+    told: Option<&(String, String)>,
     cancel: &AtomicBool,
 ) -> Option<Option<Past>> {
     let mut found: Vec<Past> = Vec::new();
@@ -264,13 +263,8 @@ fn scan(
         if !clone.join(".git").exists() && !clone.join("HEAD").exists() {
             continue;
         }
-        let dir = clone.display().to_string();
         let tracking = format!("refs/remotes/origin/{branch}");
-        let git = |args: &[&str]| {
-            let mut all = vec!["-C", dir.as_str(), "-c", super::run_repo::HOOKS_OFF];
-            all.extend_from_slice(args);
-            run_gh("git", &all, cancel)
-        };
+        let git = |args: &[&str]| git_in(&clone, args, cancel);
         git(&[
             "fetch",
             "--no-tags",
@@ -299,15 +293,6 @@ fn scan(
         let src_changes = count(&["--", SRC])?;
         let newest = git(&["rev-list", "-1", "--first-parent", &range, "--", SRC]).ok()?;
         let newest = newest.trim();
-        // A newer landing than the one told: not that one, and not an older one of the same
-        // history (a rewind of the branch does not tell an old landing again).
-        let newer = match (told, newest.is_empty()) {
-            (_, true) => false,
-            (None, false) => true,
-            (Some(t), false) => {
-                t != newest && !answer(git(&["merge-base", "--is-ancestor", newest, t]))?
-            }
-        };
         found.push(Past {
             project: slug.clone(),
             branch: branch.clone(),
@@ -315,10 +300,48 @@ fn scan(
             landings,
             src_changes,
             newest_src: (!newest.is_empty()).then(|| newest.to_string()),
-            newer,
+            newer: false,
         });
     }
-    Some(if found.len() == 1 { found.pop() } else { None })
+    if found.len() != 1 {
+        return Some(None);
+    }
+    let mut p = found.pop().expect("one project");
+    // A newer landing than the one told: not that one, and not an older one of the same history
+    // (a rewind of the branch does not tell an old landing again). One told of another project,
+    // or no longer in the clone, is not compared.
+    let clone = repos.join(&p.project);
+    p.newer = match (&p.newest_src, told) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(_), Some((project, _))) if *project != p.project => true,
+        (Some(n), Some((_, t))) if n == t => false,
+        (Some(n), Some((_, t))) => {
+            let commit = format!("{t}^{{commit}}");
+            !answer(git_in(
+                &clone,
+                &["rev-parse", "--verify", "--quiet", &commit],
+                cancel,
+            ))? || !answer(git_in(
+                &clone,
+                &["merge-base", "--is-ancestor", n, t],
+                cancel,
+            ))?
+        }
+    };
+    Some(Some(p))
+}
+
+/// `git -C <clone>` with the hooks off, the child killed when `cancel` is set.
+fn git_in(
+    clone: &Path,
+    args: &[&str],
+    cancel: &AtomicBool,
+) -> std::result::Result<String, GhError> {
+    let dir = clone.display().to_string();
+    let mut all = vec!["-C", dir.as_str(), "-c", super::run_repo::HOOKS_OFF];
+    all.extend_from_slice(args);
+    run_gh("git", &all, cancel)
 }
 
 #[cfg(test)]
@@ -397,8 +420,9 @@ mod tests {
         );
         assert!(past.newer);
         // Told b, then main rewound to a: a is older than b, nothing newer.
+        let told = ("p".to_string(), b.clone());
         git(&o, &["reset", "-q", "--hard", &a]);
-        let past = scan(&root.join("repos"), &projects, &build, Some(&b), &never)
+        let past = scan(&root.join("repos"), &projects, &build, Some(&told), &never)
             .unwrap()
             .unwrap();
         assert_eq!(past.newest_src.as_deref(), Some(&*a));
@@ -409,6 +433,50 @@ mod tests {
             scan(&root.join("repos"), &projects, &other, None, &never),
             Some(None)
         );
+    }
+
+    /// A fork `q` that holds the build but not the landing told in `p`: with both, no single
+    /// project (and the scan completes); with the fork alone, its landing is newer.
+    #[test]
+    fn a_fork_without_the_landing_told_does_not_stop_the_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let o = root.join("o");
+        let build = fixture(root);
+        let never = AtomicBool::new(false);
+        git(&o, &["checkout", "-q", "main"]);
+        let b = commit(&o, "src/b.rs");
+        let f = root.join("f");
+        git(root, &["clone", "-q", o.to_str().unwrap(), "f"]);
+        git(&f, &["reset", "-q", "--hard", &build]);
+        let c = commit(&f, "src/c.rs");
+        git(&f, &["checkout", "-q", "--detach"]);
+        git(
+            &root.join("repos"),
+            // Not by hard links: the fork's clone has no object of `b`.
+            &["clone", "-q", "--no-local", f.to_str().unwrap(), "q"],
+        );
+        let told = ("p".to_string(), b.clone());
+        let both = [
+            ("p".to_string(), "main".to_string()),
+            ("q".to_string(), "main".to_string()),
+        ];
+        assert_eq!(
+            scan(&root.join("repos"), &both, &build, Some(&told), &never),
+            Some(None)
+        );
+        let fork = [("q".to_string(), "main".to_string())];
+        let past = scan(&root.join("repos"), &fork, &build, Some(&told), &never)
+            .unwrap()
+            .unwrap();
+        assert_eq!(past.newest_src.as_deref(), Some(&*c));
+        assert!(past.newer);
+        // Told in q itself a commit q no longer has: compared as not told.
+        let gone = ("q".to_string(), b);
+        let past = scan(&root.join("repos"), &fork, &build, Some(&gone), &never)
+            .unwrap()
+            .unwrap();
+        assert!(past.newer);
     }
 
     #[test]
