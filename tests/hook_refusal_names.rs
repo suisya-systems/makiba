@@ -81,9 +81,20 @@ fn bash(command: &str) -> Vec<u8> {
         .into_bytes()
 }
 
-/// The line ids that are rows of lines.md.
+/// The line ids that are rows of lines.md: one file per line in `docs/design/lines/` (Issue 586).
 fn line_ids() -> Vec<String> {
-    read("docs/design/lines.md")
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/lines");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".md"))
+        .collect();
+    names.sort();
+    names
+        .iter()
+        .map(|n| read(&format!("docs/design/lines/{n}")))
+        .collect::<Vec<_>>()
+        .join("\n")
         .lines()
         .filter(|l| l.starts_with("| L-"))
         .filter_map(|l| l.trim_start_matches("| ").split_whitespace().next())

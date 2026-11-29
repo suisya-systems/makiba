@@ -596,9 +596,10 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"[
 ///     names exists here.
 #[test]
 fn the_line_in_lines_md_names_an_existing_holder() {
-    let doc =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/lines.md"))
-            .unwrap();
+    let doc = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/lines/L-K10.md"),
+    )
+    .unwrap();
     let row = doc
         .lines()
         .find(|l| l.starts_with("| L-K10 "))

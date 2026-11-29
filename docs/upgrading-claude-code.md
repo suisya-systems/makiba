@@ -18,7 +18,7 @@ Does nothing. Claude Code may update at any time; `makiba up` accepts it.
 The organisation, on a host that runs the pinned base:
 
 1. Run the reach probe in shell mode (`PROBE_MODE=shell`), then the default-mode steps that its README names for what shell mode does not cover ([`scripts/probes/README.md`](../scripts/probes/README.md): the Read and Edit tool steps, and the steps it names for `unsandboxed-run`).
-2. Record the result as a row in the Results table of [`docs/design/probes.md`](design/probes.md) (section 4), with the `claude --version` text. When the probes of that file are rerun as well (P1, P3, P4, P5, P7, P8, P9, P10, P11, and P6 only when `secretary.remote_control` is on; paddock's carried probes are listed in probes.md section 1), their rows go there too. The first-worker runbook, `docs/runbooks/first-worker.md` (M4-5), is run once when a person judges that the change calls for it.
+2. Record the result as a file of one row in [`docs/design/probes/`](design/probes/) (the Results of `docs/design/probes.md` section 4), with the `claude --version` text. When the probes of that file are rerun as well (P1, P3, P4, P5, P7, P8, P9, P10, P11, and P6 only when `secretary.remote_control` is on; paddock's carried probes are listed in probes.md section 1), their rows go there too, one file each. The first-worker runbook, `docs/runbooks/first-worker.md` (M4-5), is run once when a person judges that the change calls for it.
 3. Move `NEWEST_CHECKED` in `src/agents/version.rs` to the version. No test needs an edit: the tests build their versions from the constants.
 
 Until step 3, `makiba up` prints its one line on that version and starts as usual.

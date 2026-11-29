@@ -46,7 +46,7 @@ So under A', B, C and D the person's answers give a read-only screen, and none o
 
 ### The measured outcome: B
 
-P17 ran on 2026-11-26 ([probes.md](probes.md) P17 and section 4). M1 passed in the app (`m1-command`: an addition of herdr-app ran `makiba status --json` and showed it refreshed). M2 passed by `extension` (`m2-act`: the `commands` row is by `person`). M3 failed: an addition has no web view, so the page cannot be framed. M4 says another local program can start an addition, through `herdr-app do`, not only a click in the app. That is outcome B.
+P17 ran on 2026-11-26 ([probes.md](probes.md) P17 and its result [probes/p17-issue-404.md](probes/p17-issue-404.md)). M1 passed in the app (`m1-command`: an addition of herdr-app ran `makiba status --json` and showed it refreshed). M2 passed by `extension` (`m2-act`: the `commands` row is by `person`). M3 failed: an addition has no web view, so the page cannot be framed. M4 says another local program can start an addition, through `herdr-app do`, not only a click in the app. That is outcome B.
 
 The person's decision on B (2026-11-27, through the secretary): the screen stays read-only and only P1a is built (Issue 570; section 7). Decision 2 stays open until it is shown that no agent can reach `herdr-app do`. Until then the screen is not made to act through the app, and P1b and P1c are not built. Option (c) stays without a client, as the paragraph above says.
 
