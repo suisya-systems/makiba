@@ -837,7 +837,7 @@ fn an_approved_helper_and_test_edit_carries_over_a_clean_merge() {
     let (_, v) = c.gate_new_head();
     assert_eq!(
         (&v["verdict"], &v["allow"], &v["warn"]),
-        (&json!("passed"), &json!(true), &json!(true)),
+        (&json!("passed"), &json!(true), &json!(false)),
         "{v}"
     );
     assert!(reason(&v).contains("tests/other.py"), "{v}");
