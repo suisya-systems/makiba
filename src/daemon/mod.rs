@@ -6,6 +6,7 @@
 
 pub mod ahead;
 pub mod anomalies;
+pub mod auto_merge;
 pub mod behind;
 pub mod belt;
 mod call;
@@ -428,6 +429,19 @@ fn serve_until(
     let close = close::Close::new(Places::from_env(dir), org.to_string_lossy().into_owned());
     let mut push = push::Push::new(Places::from_env(dir));
     let mut merge = merge::Merge::new();
+    // Issue 844: makibad's own merge request of a ready head nobody asked for, through a door of
+    // its own on the same state.db (the merge verb serialises on the write transaction).
+    let mut auto_merge = auto_merge::AutoMerge::new(
+        Arc::new(door::Door::new(
+            open_state(&dir.join("state.db"))?,
+            Arc::clone(&events_base),
+            std::env::var(door::LAUNCH_AGENT_ENV)
+                .ok()
+                .filter(|a| a == "fake")
+                .unwrap_or_else(|| "claude_code".into()),
+        )),
+        auto_merge::after_from_env(),
+    );
     let mut next_beat = Instant::now() + HEARTBEAT;
     let mut subscribed = false;
     // The subscription is recorded once; a refused write is tried again on the next tick.
@@ -616,6 +630,11 @@ fn serve_until(
             clock.time("prwatch", || {
                 if let Err(e) = prwatch.pass(&w) {
                     eprintln!("makibad: pr watch: {e}");
+                }
+            });
+            clock.time("auto_merge", || {
+                if let Err(e) = auto_merge.pass(&w) {
+                    eprintln!("makibad: auto merge: {e}");
                 }
             });
             clock.time("projects", || {
