@@ -84,6 +84,7 @@ pub const EVENT_KINDS_NEW: &[&str] = &[
     "belt_skipped",
     "belt_stopped",
     "merge_order_set",
+    "approval_key_made",
 ];
 
 /// The exit code of a request that was done or accepted.
