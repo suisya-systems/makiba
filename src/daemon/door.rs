@@ -1269,8 +1269,9 @@ struct Pressing {
 /// Whether a key press that failed with `e` may still have reached the terminal: the request was
 /// written, or may have been, and no reply was read (`write`, `read`, `closed`, or a reply that
 /// could not be read). A refusal the base answered, and a failure before anything was written
-/// (`connect`, `socket`, `organization`), pressed nothing (Issue 578).
-fn key_may_have_gone(e: &crate::base::BaseError) -> bool {
+/// (`connect`, `socket`, `organization`), pressed nothing (Issue 578). The same holds for the
+/// text of a typed send (Issue 630, `delivery::send_typed`).
+pub(super) fn key_may_have_gone(e: &crate::base::BaseError) -> bool {
     use crate::base::BaseError;
     match e {
         BaseError::Unavailable(d) | BaseError::Other(d) => {

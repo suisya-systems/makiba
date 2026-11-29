@@ -482,7 +482,8 @@ pub(super) fn find_terminal(
 pub enum TypedError {
     /// The request itself is wrong (the secretary, or an agent that is not a worker or the curator).
     Usage(String),
-    /// The recipient cannot take typed text now. Nothing is stored and nothing is typed.
+    /// The recipient cannot take typed text now, or the request never reached the base. Nothing is
+    /// stored and nothing is typed.
     Conflict(String),
     /// The record or the send failed with an outcome that is not known. A message stored before
     /// the send stays `pending` and is never sent again by `makibad`.
@@ -578,13 +579,9 @@ pub fn send_typed(
             w.confirm_push(event, recipient).map_err(|e| failed(&e))?;
             Ok(id)
         }
-        // The base refused: nothing was typed, so nothing stays stored.
-        Err(
-            e @ (BaseError::StatusMismatch(_)
-            | BaseError::Blocked(_)
-            | BaseError::Finished(_)
-            | BaseError::NotFound(_)),
-        ) => {
+        // The base refused, or the request never reached it (Issue 630): nothing was typed, so
+        // nothing stays stored and the sender can send it again.
+        Err(e) if !super::door::key_may_have_gone(&e) => {
             w.transaction(|w| {
                 w.conn()
                     .execute("DELETE FROM events WHERE id = ?1", [event])?;
@@ -596,7 +593,7 @@ pub fn send_typed(
             .map_err(|e| failed(&e))?;
             Err(TypedError::Conflict(e.to_string()))
         }
-        // A timeout or the like: it may have been typed. Kept `pending`, never sent again. A run
+        // Written with no reply read (a timeout or the like): it may have been typed. Kept `pending`, never sent again. A run
         // in review stays sent back to work (Issue 654): a worker that took the text is at work,
         // and one that did not is counted until its next report, never too few.
         Err(e) => Err(TypedError::Failed(format!(
