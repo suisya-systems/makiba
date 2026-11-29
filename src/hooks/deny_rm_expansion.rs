@@ -24,6 +24,11 @@ const LINE: &str = "S-21";
 /// How deep substitutions and `eval`/`bash -c` bodies are read; deeper text is refused.
 const DEPTH: usize = 8;
 
+/// Put in a word's text before each expansion the shell makes (Issue 792). The outer shell
+/// expands it before an `eval` or `bash -c` body is read, so a word of the body that holds the
+/// mark expands, whatever its quotes there (`bash -c "rm -rf '$X'"`).
+const MARK: char = '\u{E000}';
+
 /// One word of a command: as written, as the shell reads it once quotes and escapes are gone,
 /// and whether the shell would expand it (an active `$`, a backtick, an unquoted glob, a brace
 /// expansion or a leading `~`).
@@ -61,11 +66,11 @@ impl Word {
         self.text.push(c);
     }
 
-    /// Whether the word holds a brace expansion, found as bash finds one: from each unquoted
-    /// `{`, the first unquoted `}` at its own level that closes a body with an unquoted `,` at
-    /// that level, or a body that is a sequence with no quoted character. A `}` that closes
-    /// neither is passed over, and the `{` stays open.
-    fn braces(&self) -> bool {
+    /// Where in `text` the word's first brace expansion opens, found as bash finds one: from
+    /// each unquoted `{`, the first unquoted `}` at its own level that closes a body with an
+    /// unquoted `,` at that level, or a body that is a sequence with no quoted character. A `}`
+    /// that closes neither is passed over, and the `{` stays open.
+    fn braces(&self) -> Option<usize> {
         let at = |k: usize| self.text[self.plain[k]..].chars().next().unwrap_or(' ');
         for open in 0..self.plain.len() {
             if at(open) != '{' {
@@ -81,7 +86,7 @@ impl Word {
                         let body = &self.text[self.plain[open] + 1..self.plain[close]];
                         let unquoted = body.chars().count() == close - open - 1;
                         if comma || (unquoted && sequence(body)) {
-                            return true;
+                            return Some(self.plain[open]);
                         }
                     }
                     ',' if level == 0 => comma = true,
@@ -89,7 +94,7 @@ impl Word {
                 }
             }
         }
-        false
+        None
     }
 }
 
@@ -117,15 +122,56 @@ const SKIPPED: &[&str] = &[
     "builtin", "nohup", "nice", "sudo", "doas", "env",
 ];
 
-/// The options of a wrapper (or `xargs`) that take the next word as their value.
+/// The options of a wrapper (or `xargs`) that take the next word as their value, short and long.
+/// A long option whose value is optional (`xargs --replace`) takes it only with `=`, one word.
 fn valued(wrapper: &str) -> &'static [&'static str] {
     match wrapper {
-        "xargs" => &["-I", "-n", "-P", "-L", "-s", "-d", "-E", "-a", "-i", "-l"],
-        "sudo" => &["-u", "-g", "-h", "-p", "-C", "-D", "-r", "-t", "-U", "-T"],
+        "xargs" => &[
+            "-I",
+            "-n",
+            "-P",
+            "-L",
+            "-s",
+            "-d",
+            "-E",
+            "-a",
+            "-i",
+            "-l",
+            "--max-args",
+            "--max-procs",
+            "--max-chars",
+            "--delimiter",
+            "--arg-file",
+            "--process-slot-var",
+        ],
+        "sudo" => &[
+            "-u",
+            "-g",
+            "-h",
+            "-p",
+            "-C",
+            "-D",
+            "-R",
+            "-r",
+            "-t",
+            "-U",
+            "-T",
+            "--user",
+            "--group",
+            "--host",
+            "--prompt",
+            "--close-from",
+            "--chdir",
+            "--chroot",
+            "--role",
+            "--type",
+            "--other-user",
+            "--command-timeout",
+        ],
         "doas" => &["-u", "-C"],
-        "env" => &["-u", "-C"],
-        "nice" => &["-n"],
-        "time" => &["-f", "-o"],
+        "env" => &["-u", "-C", "--unset", "--chdir"],
+        "nice" => &["-n", "--adjustment"],
+        "time" => &["-f", "-o", "--format", "--output"],
         "exec" => &["-a"],
         _ => &[],
     }
@@ -149,9 +195,10 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
     }
     for c in &commands {
         if let Some((rm, word)) = expanding_rm(c) {
+            let word = unmarked(&word);
             return Err(Refusal::new(
                 LINE,
-                rm,
+                unmarked(&rm),
                 "a recursive rm whose path holds a variable, a command substitution, a glob, a brace expansion or a ~ can delete more than you made, and stops on a permission prompt; remove what you made by literal paths, or leave it and say so in your report",
             )
             .at(word));
@@ -182,12 +229,23 @@ fn scan(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
                     operand: &mut Option<Option<bool>>,
                     heredocs: &mut Vec<(String, bool, bool)>| {
         if let Some(mut w) = word.take() {
-            // A tilde prefix that runs to the word's end (`~`, `~user`), or a brace expansion.
-            w.expands |= w.tilde || w.braces();
+            // A mark from the outer shell: this word expands, whatever its quotes here.
+            w.expands |= w.text.contains(MARK);
+            // A tilde prefix that runs to the word's end (`~`, `~user`), or a brace expansion;
+            // marked too, as the outer shell makes them before a body reads the word.
+            // The mark goes where the expansion stands, so the body word holding it expands.
+            if let Some(at) = w.tilde.then_some(0).or_else(|| w.braces()) {
+                w.expands = true;
+                w.text.insert(at, MARK);
+            }
             match operand.take() {
                 None => cmd.push(w),
                 Some(None) => {}
-                Some(Some(dash)) => heredocs.push((w.text.clone(), w.raw != w.text, dash)),
+                Some(Some(dash)) => {
+                    let delim = unmarked(&w.text);
+                    let quoted = unmarked(&w.raw) != delim;
+                    heredocs.push((delim, quoted, dash));
+                }
             }
         }
     };
@@ -218,6 +276,7 @@ fn scan(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
                             .unwrap_or(chars.len());
                         let line: String = chars[i..stop].iter().collect();
                         i = (stop + 1).min(chars.len());
+                        let line = unmarked(&line);
                         let seen = if dash {
                             line.trim_start_matches('\t')
                         } else {
@@ -322,7 +381,10 @@ fn scan(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
                         '$' | '`' => {
                             let (next, inner) = expansion(&chars, i, depth, out);
                             ok &= inner;
-                            w.expands |= next > i + 1 || chars[i] == '`';
+                            if next > i + 1 || chars[i] == '`' {
+                                w.expands = true;
+                                w.text.push(MARK);
+                            }
                             w.raw.extend(&chars[i..next]);
                             w.text.extend(&chars[i..next]);
                             i = next;
@@ -343,7 +405,10 @@ fn scan(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
                 let w = word.get_or_insert_with(Word::default);
                 let (next, inner) = expansion(&chars, i, depth, out);
                 ok &= inner;
-                w.expands |= next > i + 1 || c == '`';
+                if next > i + 1 || c == '`' {
+                    w.expands = true;
+                    w.text.push(MARK);
+                }
                 w.raw.extend(&chars[i..next]);
                 w.text.extend(&chars[i..next]);
                 i = next;
@@ -352,6 +417,7 @@ fn scan(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
                 let w = word.get_or_insert_with(Word::default);
                 w.expands = true;
                 w.raw.push(c);
+                w.text.push(MARK);
                 w.text.push(c);
                 i += 1;
             }
@@ -366,16 +432,17 @@ fn scan(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
     // The bodies of eval and bash -c, as commands of their own.
     let mut bodies = Vec::new();
     for c in &mine {
-        let start = name_at(c, 0);
-        let Some(name) = c.get(start) else { continue };
-        let base = basename(&name.text);
-        if base == "eval" {
-            let rest: Vec<&str> = c[start + 1..].iter().map(|w| w.text.as_str()).collect();
-            bodies.push(rest.join(" "));
-        } else if matches!(base, "bash" | "sh" | "zsh" | "dash")
-            && let Some(body) = shell_body(&c[start + 1..])
-        {
-            bodies.push(body);
+        for (start, _) in starts(c) {
+            let Some(name) = c.get(start) else { continue };
+            let base = basename(&name.text);
+            if base == "eval" {
+                let rest: Vec<&str> = c[start + 1..].iter().map(|w| w.text.as_str()).collect();
+                bodies.push(rest.join(" "));
+            } else if matches!(base, "bash" | "sh" | "zsh" | "dash")
+                && let Some(body) = shell_body(&c[start + 1..])
+            {
+                bodies.push(body);
+            }
         }
     }
     out.extend(mine);
@@ -514,6 +581,11 @@ fn closing(chars: &[char], from: usize, open: char, close: char) -> usize {
     chars.len()
 }
 
+/// `text` without the marks of `MARK`.
+fn unmarked(text: &str) -> String {
+    text.chars().filter(|&ch| ch != MARK).collect()
+}
+
 fn basename(text: &str) -> &str {
     text.rsplit('/').next().unwrap_or(text)
 }
@@ -558,21 +630,59 @@ fn name_at(c: &[Word], from: usize) -> usize {
     i
 }
 
-/// The recursive rm of command `c` whose path expands, if there is one: the rm as written, and
-/// the path that expands.
-fn expanding_rm(c: &[Word]) -> Option<(String, String)> {
-    // Each start, and whether it is a find clause, which a `;` or `+` word ends.
+/// Where the commands of `c` start, and whether each is a find clause, which a `;` or `+` word
+/// ends: the command's name, and the name after each `-exec`, `-execdir`, `-ok` and `-okdir` of a
+/// find, a clause's own words passed over to its end.
+fn starts(c: &[Word]) -> Vec<(usize, bool)> {
     let first = name_at(c, 0);
-    let mut starts = vec![(first, false)];
-    // find's -exec, -execdir, -ok and -okdir run a command of their own.
+    let mut found = vec![(first, false)];
     if c.get(first).is_some_and(|w| basename(&w.text) == "find") {
-        for (j, w) in c.iter().enumerate().skip(first + 1) {
+        let mut j = first + 1;
+        while let Some(w) = c.get(j) {
+            j += 1;
+            // A predicate's operand is not a clause, even when it reads `-exec`.
+            j += find_operands(&w.text);
             if matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
-                starts.push((name_at(c, j + 1), true));
+                found.push((name_at(c, j), true));
+                while j < c.len() {
+                    j += 1;
+                    if clause_end(c, j - 1) {
+                        break;
+                    }
+                }
             }
         }
     }
-    for (s, clause) in starts {
+    found
+}
+
+/// How many words after find's predicate `p` are its operands (GNU find's).
+fn find_operands(p: &str) -> usize {
+    match p {
+        "-fprintf" => 2,
+        "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-iwholename" | "-regex"
+        | "-iregex" | "-lname" | "-ilname" | "-type" | "-xtype" | "-user" | "-group" | "-uid"
+        | "-gid" | "-perm" | "-size" | "-atime" | "-ctime" | "-mtime" | "-amin" | "-cmin"
+        | "-mmin" | "-used" | "-inum" | "-links" | "-samefile" | "-fstype" | "-context"
+        | "-maxdepth" | "-mindepth" | "-fprint" | "-fprint0" | "-fls" | "-printf"
+        | "-regextype" | "-files0-from" => 1,
+        _ if p.starts_with("-newer") || p == "-anewer" || p == "-cnewer" => 1,
+        _ => 0,
+    }
+}
+
+/// Whether word `j` of `c` ends a find clause: a `;`, or a `+` right after `{}`; neither
+/// expanding.
+fn clause_end(c: &[Word], j: usize) -> bool {
+    let w = &c[j];
+    !w.expands
+        && (w.text == ";" || (w.text == "+" && j > 0 && c[j - 1].text == "{}" && !c[j - 1].expands))
+}
+
+/// The recursive rm of command `c` whose path expands, if there is one: the rm as written, and
+/// the path that expands.
+fn expanding_rm(c: &[Word]) -> Option<(String, String)> {
+    for (s, clause) in starts(c) {
         let Some(name) = c.get(s) else { continue };
         if basename(&name.text) != "rm" {
             continue;
@@ -582,7 +692,7 @@ fn expanding_rm(c: &[Word]) -> Option<(String, String)> {
         let mut expanding = None;
         let mut end = c.len();
         for (j, w) in c.iter().enumerate().skip(s + 1) {
-            if clause && matches!(w.text.as_str(), ";" | "+") && !w.expands {
+            if clause && clause_end(c, j) {
                 end = j;
                 break;
             }
@@ -682,6 +792,36 @@ mod tests {
             ("true && \\\n    rm -rf \"$X\"", true),
             ("bash -c -e 'rm -rf \"$X\"'", true),
             ("printf '%s\\n' -exec rm -rf \"$X\"", false),
+            // Issue 792.
+            ("find . -exec sh -c 'rm -rf \"$X\"' sh {} \\;", true),
+            ("find . -exec sh -c 'rm -rf /tmp/a' \\;", false),
+            (
+                "find /dev/null -exec printf '%s\\n' -exec sh -c 'rm -rf \"$X\"' \\;",
+                false,
+            ),
+            ("env --unset FOO rm -rf \"$X\"", true),
+            ("env --unset FOO rm -rf /tmp/a", false),
+            ("sudo --chroot / rm -rf \"$X\"", true),
+            ("sudo -R / rm -rf \"$X\"", true),
+            ("nice --adjustment 5 rm -rf $X", true),
+            ("bash -c \"rm -rf '$TMPDIR/build'\"", true),
+            ("eval \"rm -rf '$X'\"", true),
+            ("bash -c \"rm -rf '/tmp/a'\"", false),
+            ("cat <<$X\nhello\n$X\nrm -rf \"$Y\"", true),
+            ("cat <<$X\nrm -rf \"$Y\"\n$X", false),
+            ("env -S rm -rf \"$X\"", true),
+            ("env --split-string rm -rf \"$X\"", true),
+            (
+                "find /dev/null -exec printf '%s\\n' + -exec sh -c 'rm -rf \"$X\"' \\;",
+                false,
+            ),
+            ("find . -exec rm -rf + \"$X\" \\;", true),
+            ("find . -exec rm -rf {} + -print \"$X\"", false),
+            (
+                "find /dev/null -name -exec -o -exec rm -rf \"$X\" \\;",
+                true,
+            ),
+            ("find . -printf -exec -exec sh -c 'rm -rf \"$X\"' \\;", true),
         ]
         .into_iter()
         .filter(|(c, want)| refused(c) != *want)
@@ -718,6 +858,13 @@ mod tests {
             ("xargs rm -rf", false),
             ("find . -delete", false),
             ("rm -f ~/x /tmp/{a,b}", false),
+            // Issue 792 with 788: braces the outer shell expands before a body is read.
+            ("eval rm -rf \\'{a,b}\\'", true),
+            ("bash -c \"rm -rf '/tmp/p/'\"{a,b}", true),
+            ("eval rm -rf \\'\\{a,b}\\'", false),
+            ("eval rm -rf ~\\'/x\\'", false),
+            ("eval \"rm -rf '\"{a,b}\"'; true\"", true),
+            ("eval \"rm -rf '/tmp/a'; echo \"{a,b}", false),
         ]
         .into_iter()
         .filter(|(c, want)| refused(c) != *want)

@@ -38,6 +38,11 @@ const REFUSED: &[&str] = &[
     "rm -rf /tmp/a{1..3}",
     "rm -rf ~/x",
     "rm -rf ~",
+    // Issue 792: a find clause's shell body, a wrapper's valued long option, and an outer
+    // expansion that the body reads inside single quotes.
+    "find . -exec sh -c 'rm -rf \"$X\"' sh {} \\;",
+    "env --unset FOO rm -rf \"$X\"",
+    "bash -c \"rm -rf '$TMPDIR/build'\"",
 ];
 
 /// Recursive rm forms of literal paths, commands that only name rm, and the deletes whose paths
