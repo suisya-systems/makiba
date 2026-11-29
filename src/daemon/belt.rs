@@ -856,14 +856,16 @@ fn still_running(w: &StateWriter, id: i64) -> Result<String> {
 
 /// What is left inside range `id` that its end leaves out, as a sentence, or `None`: candidates
 /// neither dispatched nor skipped in its chain, without a run and held by no open run (as `pick`),
-/// admitted or left out only for a dependency or an unreadable Issue (those `fill` keeps a range
-/// open for before `used_up`), or a newest read that is not complete.
+/// admitted or left out only for a dependency, an unreadable Issue or an unreadable goal clause
+/// line (those `fill` keeps a range open for before `used_up`), or a newest read that is not
+/// complete.
 fn left_inside(w: &StateWriter, id: i64) -> Result<Option<String>> {
     let mut q = w.conn().prepare(&format!(
         "{CHAIN} SELECT c.issue FROM range_candidates c
          WHERE c.range_id = ?1
            AND (c.admitted = 1 OR c.left_out_why LIKE 'waits_for%'
-                OR c.left_out_why LIKE 'unreadable%' OR c.left_out_why LIKE 'dependency_unreadable%')
+                OR c.left_out_why LIKE 'unreadable%' OR c.left_out_why LIKE 'dependency_unreadable%'
+                OR c.left_out_why LIKE 'goal_clause_unreadable%')
            AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind IN ('belt_dispatched', 'belt_skipped')
                  AND json_extract(e.payload_json, '$.range_id') IN (SELECT id FROM chain)
                  AND json_extract(e.payload_json, '$.issue') = c.issue)
@@ -2394,7 +2396,8 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
                 w,
                 "SELECT count(*) FROM range_candidates WHERE range_id = ?1
                    AND (left_out_why LIKE 'waits_for%' OR left_out_why LIKE 'unreadable%'
-                        OR left_out_why LIKE 'dependency_unreadable%')",
+                        OR left_out_why LIKE 'dependency_unreadable%'
+                        OR left_out_why LIKE 'goal_clause_unreadable%')",
                 [id],
             )? == 0
         {
@@ -3257,6 +3260,17 @@ fn admit(
             why = Some(match records_why(w, s, n)? {
                 Some(r) => r,
                 None => format!("dependency_unreadable ({line})"),
+            });
+        }
+        if why.is_none()
+            && let Some(line) = crate::work_discovery::goals::goal_clause_unreadable(&body)
+        {
+            // A `Goal clause` section that names no clause it can read is not read as naming none
+            // (Issue 711, as the triage after Issue 684); like a dependency in words, it holds the
+            // range open until its line is fixed, unless the range's own records come first.
+            why = Some(match records_why(w, s, n)? {
+                Some(r) => r,
+                None => format!("goal_clause_unreadable ({line})"),
             });
         }
         let mut waits = None;
