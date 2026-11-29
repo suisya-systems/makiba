@@ -78,12 +78,28 @@ The subset of decision 4, each with the vector of section 2 (shown after `makiba
 | Start new tasks again | `range resume <range id>` | A click. | Hold new tasks. |
 | End after running tasks | `range end <range id>` | One confirmation, clicked: "Running tasks go on to their end; no new task starts." | None. |
 | Approve exactly this | `range approve <range id> --read <read id> --mode <mode> --yes` | A typed confirmation: the person types the range id shown, and the button stays off until it matches. `--yes` is passed because the screen has shown the draft and the read. | None. |
-| Ask for this, Ask the secretary to look, Ask to change it | `send secretary <fixed sentence>` | A click. The sentence is one of the screen's fixed sentences (screen.md sections 4 and 4.1). | None (a message is sent). |
+| Ask for this, Ask the secretary to look | `send secretary <fixed sentence>` | A click. The sentence is one of the screen's fixed sentences (screen.md sections 4 and 4.1). | None (a message is sent). |
 | Abandon and close… | `close <task id> --abandon` | A typed confirmation: the person types the task id shown, under the sentence "The run is abandoned, its work is not landed, and who abandoned it is recorded." | None. |
 
 A typed confirmation is checked by the screen only: the door cannot know it happened, and does not need to, since the request is still the person's own. The screen's model (screen.md section 7, step 1) produces the vector of approve and abandon only after the typed text equals the id. That is what its test asserts.
 
 Approve names the read the screen showed. `makiba range approve <id> --read <read id>` exists since Issue 408 (`src/cli.rs`): the named read goes to the door as named, and a newer read makes the approval `stale` (`tests/range_approve_read.rs`). The approval also fixes the merge approval mode the person was shown (Issue 326): `--mode human|acceptance` sends the mode the screen showed (`merge_approval_mode` of `status --json`), and a mode `makibad` no longer has is `stale`. The screen therefore never sends approve without `--read` and `--mode`, and shows the mode beside the read. screen.md sections 4 and 10 still say the command has no `--read`; they were written before Issue 408 and are out of date on that point.
+
+### The conversation's acts (Issue 713, 2026-11-29)
+
+The owner's decision on the conversation region (screen.md section 3.4) adds acts that move only inside the screen, or ask the frame that draws the panel. None is a verb of the door. None sends anything, carries a key or is recorded in `commands`, so decisions 1 to 5 do not reach them and they are the same under every outcome of section 3.
+
+| Control | Vector | Before it is done | Undo from the screen |
+| --- | --- | --- | --- |
+| Open the conversation | None. The panel opens at half, and the input moves to the secretary's terminal. | A click, or Enter on the line. | Close the conversation. |
+| Close the conversation, or the herdr-app pane's own controls | None. The panel folds to its line, and the input goes back where it was. Escape does not close it: inside the panel it goes to the terminal as it is, and interrupts the secretary's turn. | A click. | Open the conversation. |
+| Half the column, Whole column | None. The panel changes between its two sizes. | A click. | The other size. |
+| Discuss it first | None. It opens the panel at half, moves the input to the terminal and marks the card "Discussing". It puts nothing into the input in the first build. | A click. | Close the conversation. |
+| Ask to change it | None. It works as "Discuss it first" does, without the card's mark: it opens the panel at half and moves the input to the terminal. It puts nothing into the input in the first build, and it sends no sentence (the owner, 2026-11-29). | A click. | Close the conversation. |
+
+The screen types nothing into the secretary's terminal, as section 3, outcome C, requires (the person, 2026-11-29). Neither input herdr offers today could put "Question N: " or "About range N: " safely. `terminal.send` presses Enter, so it would send the text. `terminal.keys` delivers after a few seconds of quiet and does not refuse a waiting dialog, so a permission prompt or the person's own typing could take the keys. When herdr has an input that does not press Enter and checks, as it delivers, that the terminal is at its text prompt with no draft, the number is put then (screen.md 3.4): built from the number only, and never followed by Enter.
+
+Until 2026-11-29 "Ask to change it" was listed in the table of the subset with the sends. The owner decided that day that it sends no sentence, so it is no longer there.
 
 ## 6. The code this would change, and the tests
 
