@@ -1170,6 +1170,9 @@ pub struct Verdict {
     /// Issue 663: the person's yes to a `tests` stop of an earlier head that holds for this one
     /// (`tests_carry`): the pending entry's id and the head it was given at; `None` otherwise.
     pub tests_carried: Option<(i64, String)>,
+    /// Issue 843: the pending entries the person answered yes that name, in `edits_tests`, every
+    /// existing test this head edits (design-tests-approval.md); `None` otherwise.
+    pub tests_designed: Option<Vec<i64>>,
     /// Issue 730: the refusal of a head whose CI passed is the owner's lift (`evaluate_approved`):
     /// only the person merges it, in the GitHub web UI. The door records it on the
     /// `acceptance_gate` row, and the belt reads it there instead of the reason text.
