@@ -1970,6 +1970,50 @@ pub(crate) fn up_needs_person(
     Ok(entry)
 }
 
+/// The entry `up_needs_person` keeps open for a subject: the newest one with no run, open or
+/// escalated.
+const UP_ENTRY: &str = "SELECT id FROM pending
+     WHERE run_id IS NULL AND kind = 'question' AND status IN ('open', 'escalated')
+       AND json_extract(context_json, '$.by') = ?1
+       AND json_extract(context_json, '$.subject') = ?2
+     ORDER BY id DESC LIMIT 1";
+
+/// Whether `subject` has an entry `up_needs_person` wrote still open or escalated (Issue 696),
+/// read on any connection, so a clean `up` with none opens no writer for it.
+pub(crate) fn up_entry_open(c: &rusqlite::Connection, subject: &str) -> crate::db::Result<bool> {
+    Ok(c.query_row(UP_ENTRY, params![UP_BY, subject], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
+/// A `makiba up` whose step of `subject` was clean (Issue 696). In the caller's transaction: the
+/// entry `up_needs_person` keeps open or escalated for `subject` is withdrawn as makibad's own,
+/// and one notice tells the secretary it was withdrawn and why. Returns the entry's id, or `None`
+/// with nothing written when no such entry is open.
+pub(crate) fn up_clean(w: &StateWriter, subject: &str) -> crate::db::Result<Option<i64>> {
+    let Some(id) = w
+        .conn()
+        .query_row(UP_ENTRY, params![UP_BY, subject], |r| r.get::<_, i64>(0))
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    w.conn().execute(
+        "UPDATE pending SET status = 'withdrawn',
+           context_json = json_set(context_json, '$.withdrawn_by', 'makibad')
+         WHERE id = ?1",
+        [id],
+    )?;
+    let what = subject.replace('_', " ");
+    let body = format!(
+        "makiba up: the {what} no longer needs the person; pending entry {id} was withdrawn by \
+         makibad: this makiba up's {what} step was clean. Tell the person it is closed; no answer \
+         is needed."
+    );
+    notice_untasked(w, crate::spec::AGENT_SECRETARY, &body)?;
+    Ok(Some(id))
+}
+
 fn message_row(
     w: &StateWriter,
     sender: &str,

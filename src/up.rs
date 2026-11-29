@@ -357,6 +357,21 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
              the lines above"
         );
     }
+    // Issue 696: a clean step withdraws the entry an earlier `up` left open for it, with one
+    // notice; with none open, no writer is opened for it.
+    if needs_person.is_empty()
+        && read_only(&dir)
+            .is_some_and(|c| daemon::door::up_entry_open(&c, "approval_key").unwrap_or(false))
+        && let Err((_, e)) = with_ledger(&dir, |w| {
+            daemon::door::up_clean(w, "approval_key")
+                .map_err(|e| (ErrorKind::Internal, e.to_string()))
+        })
+    {
+        eprintln!(
+            "approval key: its open pending entry was not withdrawn: {e}; tell the secretary \
+             the key is made or kept with no warning"
+        );
+    }
     let internal = |e: crate::db::Error| (ErrorKind::Internal, e.to_string());
     // Suspended before the base is back: a makibad still running would otherwise see the stopped
     // workers' terminals missing on its reconnect and fail their runs first.

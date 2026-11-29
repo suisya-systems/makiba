@@ -129,7 +129,8 @@ signature by it is not something no agent can make. A key of its own, kept as th
   in the 0700 folder, created by `makiba up` when absent, with its public line printed for the owner
   (`makiba up` and a read-only `makiba approval-key`). When `up` does not make it, warns of it,
   or cannot keep it, make it or print its line, the line it prints also reaches the secretary as a
-  notice and the person as an escalated pending entry with no run (Issue 664). When `up`'s scan
+  notice and the person as an escalated pending entry with no run (Issue 664); a later `up` whose
+  key step is clean withdraws that entry, with one notice to the secretary (Issue 696). When `up`'s scan
   will not make it, the person's `makiba approval-key --make` (Issue 673) makes it the same way,
   refused inside an agent and when a key exists, and records the act with what the scan said. The
   **resolved** path, default or custom, is
