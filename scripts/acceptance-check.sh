@@ -550,12 +550,15 @@ if [ -n "$tests" ] && based_list=$(mktemp); then
       shown=1
       for f in "${based[@]}"; do plain "$f" || shown=0; done
       if [ "$shown" -eq 1 ] && git worktree add -q --detach "$work/b" "$first" >/dev/null 2>&1; then
+        # Each by its exact name (--literal-pathspecs: a name such as tests/common/*.py is no
+        # pattern), and only a file entry: a name the base made a folder (or a submodule) is
+        # not shown, never taken from the base as a subtree.
         for f in "${based[@]}"; do
-          if git cat-file -e "$base:$f" 2>/dev/null; then
-            (cd "$work/b" && git checkout -q "$base" -- "$f") || shown=0
-          else
-            rm -f "$work/b/$f" || shown=0
-          fi
+          case $(git cat-file -t "$base:$f" 2>/dev/null) in
+            blob) (cd "$work/b" && git --literal-pathspecs checkout -q "$base" -- "$f") || shown=0 ;;
+            '') rm -f "$work/b/$f" || shown=0 ;;
+            *) shown=0 ;;
+          esac
         done
         [ "$shown" -eq 1 ] && fails_at_m "$work/b" || shown=0
       else
