@@ -260,7 +260,14 @@ fn spec_md_and_spec_rs_name_the_same_things() {
 
 #[test]
 fn every_kind_of_name_is_read_from_the_document() {
-    let doc = doc_facts(SPEC);
+    check_document_reading(&doc_facts(SPEC));
+}
+
+/// The checks that the document was read whole: every kind of name is present, and the tables
+/// that have no independent list on the code side hold the rows they hold today. The event kinds
+/// are not counted: the code lists them on its own, so the set comparison catches a half-read
+/// table, and a new kind needs no edit here (Issue 732).
+fn check_document_reading(doc: &Facts) {
     for prefix in [
         "error:",
         "verb:",
@@ -284,7 +291,36 @@ fn every_kind_of_name_is_read_from_the_document() {
     assert_eq!(count("error:"), 8);
     assert_eq!(count("tag:"), 5);
     assert_eq!(count("agent-id:"), 4);
-    assert_eq!(count("event:"), 14 + 43);
+}
+
+/// A new event kind written in both spec.md's table and the code passes every check with no edit
+/// of this file; written on one side only, it is reported on that side (Issue 732).
+#[test]
+fn an_event_kind_on_both_sides_passes_and_on_one_side_fails() {
+    let anchor = "| Kind | Written when | Payload |\n| --- | --- | --- |\n";
+    assert!(
+        SPEC.contains(anchor),
+        "spec.md no longer has the event table header; update this test"
+    );
+    let row = "| `example_new_kind` | An example | `x` |\n";
+    let edited = SPEC.replacen(anchor, &format!("{anchor}{row}"), 1);
+    let doc_more = doc_facts(&edited);
+    check_document_reading(&doc_more);
+
+    let doc = doc_facts(SPEC);
+    let code = code_facts();
+    let mut code_more = code.clone();
+    code_more.insert("event:example_new_kind".into());
+
+    assert_eq!(differences(&doc_more, &code_more), Vec::<String>::new());
+    assert_eq!(
+        differences(&doc_more, &code),
+        vec!["only in spec.md: event:example_new_kind".to_string()]
+    );
+    assert_eq!(
+        differences(&doc, &code_more),
+        vec!["only in src/spec.rs: event:example_new_kind".to_string()]
+    );
 }
 
 #[test]
