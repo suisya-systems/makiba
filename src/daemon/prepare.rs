@@ -577,7 +577,8 @@ impl Prepare {
             return Self::check_existing(&gitdir, path, &branch);
         }
         // No `.git` file: a preparation cut short (it is written last), or nothing yet. At
-        // `planned` no worker has had either folder, so both are made again.
+        // `planned` no worker has had either folder, so both are made again. Both are taken out
+        // (Issue 674, `run_repo::take_out`): the emptier removes them off the tick.
         if path.exists() {
             if !gitdir.exists() {
                 return Err(format!(
@@ -585,11 +586,11 @@ impl Prepare {
                     path.display()
                 ));
             }
-            run_repo::remove_under(&self.places.workers, path)?;
+            run_repo::take_out(&self.places.workers, path)?;
         }
         let start = start_of(&repo, &l.default_branch, l.landed.as_deref())?;
         std::fs::create_dir_all(&git_root).map_err(|e| format!("{}: {e}", git_root.display()))?;
-        run_repo::remove_under(&git_root, &gitdir)?;
+        run_repo::take_out(&git_root, &gitdir)?;
         run_repo::create(&repo, &gitdir, path, &branch, &start, &self.hooks_dir()?)
     }
 }
