@@ -3174,10 +3174,22 @@ fn admit(
                 .iter()
                 .any(|f| set.contains(f) || dispatched_in(w, s.id, *f).unwrap_or(false))
     };
-    // With `inside`, a follow-up the range takes only as one stays out (asked for) when it needs a
-    // host the project does not list, or names the stop line it would hit.
+    // With `inside`, a follow-up the range takes only as one stays out when it is triaged
+    // `backlog` (the label, or a line `Triage: backlog`: it waits for its `Taken up when:`
+    // condition, Issue 803), and is asked for when it needs a host the project does not list, or
+    // names the stop line it would hit.
     let hosts = super::project::hosts_of(w.conn(), &s.slug)?;
-    let kept_out = |body: &str| -> Option<String> {
+    let kept_out = |i: &Value| -> Option<String> {
+        let body = i["body"].as_str().unwrap_or("");
+        if crate::work_discovery::refs::label_names(i)
+            .iter()
+            .any(|l| l == "backlog")
+            || values_on_lines(body, "triage:")
+                .iter()
+                .any(|v| v == "backlog")
+        {
+            return Some("follow_up (backlog)".into());
+        }
         if let Some(h) = values_on_lines(body, "needs host:")
             .into_iter()
             .find(|h| !host_listed(&hosts, h))
@@ -3203,7 +3215,7 @@ fn admit(
         for (n, i) in more {
             numbers.insert(n);
             followed.insert(n);
-            if kept_out(i["body"].as_str().unwrap_or("")).is_none() {
+            if kept_out(i).is_none() {
                 seeds.insert(n);
             }
         }
@@ -3246,7 +3258,7 @@ fn admit(
             why = Some("follow_up (ask)".into());
         }
         if why.is_none() && followed.contains(&n) {
-            why = kept_out(&body);
+            why = kept_out(i);
         }
         let deps = dependencies(&body, &f.repo);
         if why.is_none()
