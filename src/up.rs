@@ -1157,10 +1157,107 @@ const KEPT: &str = "up-needs-person";
 /// the ledger: it has failed already, perhaps on a busy ledger.
 const FAILURE_WAIT: Duration = Duration::from_secs(2);
 
-/// The folder `KEPT` of `dir`, made (mode 0700) when `make`; a link or anything else there that is
-/// not a folder is refused, never followed. `None` when absent and not made.
-fn kept_folder(dir: &Path, make: bool) -> Result<Option<std::path::PathBuf>, String> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+/// The folder `KEPT` of a state folder, opened once with `O_DIRECTORY | O_NOFOLLOW`: every later
+/// step (list, create, rename, open, remove) works on that handle with the `*at` calls, so a
+/// link put at the folder's place or at a record's place after the check is never followed.
+struct Kept {
+    dir: File,
+    path: std::path::PathBuf,
+}
+
+/// The records `take_kept` took in, removed from their folder once the transaction is committed.
+struct Taken {
+    kept: Option<Kept>,
+    names: Vec<String>,
+}
+
+impl Kept {
+    fn c_name(name: &str) -> std::io::Result<std::ffi::CString> {
+        std::ffi::CString::new(name).map_err(|_| std::io::ErrorKind::InvalidInput.into())
+    }
+
+    /// `name` in the folder, opened with `flags` (and `O_NOFOLLOW | O_CLOEXEC`), made with `mode`.
+    fn open_at(&self, name: &str, flags: libc::c_int, mode: libc::mode_t) -> std::io::Result<File> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let c = Self::c_name(name)?;
+        // SAFETY: a valid folder descriptor and a NUL-terminated name; the descriptor returned is
+        // owned by the `File` made from it.
+        let fd = unsafe {
+            libc::openat(
+                self.dir.as_raw_fd(),
+                c.as_ptr(),
+                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                mode as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just opened and is owned by nothing else.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let (a, b) = (Self::c_name(from)?, Self::c_name(to)?);
+        let fd = self.dir.as_raw_fd();
+        // SAFETY: a valid folder descriptor and NUL-terminated names.
+        if unsafe { libc::renameat(fd, a.as_ptr(), fd, b.as_ptr()) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn remove(&self, name: &str) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let c = Self::c_name(name)?;
+        // SAFETY: a valid folder descriptor and a NUL-terminated name.
+        if unsafe { libc::unlinkat(self.dir.as_raw_fd(), c.as_ptr(), 0) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// The names in the folder, read from its handle.
+    fn names(&self) -> std::io::Result<Vec<String>> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `dup` of a valid descriptor; `fdopendir` owns the copy, `closedir` ends it.
+        let copy = unsafe { libc::dup(self.dir.as_raw_fd()) };
+        if copy < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let stream = unsafe { libc::fdopendir(copy) };
+        if stream.is_null() {
+            let e = std::io::Error::last_os_error();
+            unsafe { libc::close(copy) };
+            return Err(e);
+        }
+        // The copy shares the handle's offset: start from the folder's first entry.
+        unsafe { libc::rewinddir(stream) };
+        let mut names = Vec::new();
+        loop {
+            // SAFETY: `stream` is open; an entry stays valid until the next `readdir`.
+            let entry = unsafe { libc::readdir(stream) };
+            if entry.is_null() {
+                break;
+            }
+            let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+            if let Ok(name) = name.to_str()
+                && name != "."
+                && name != ".."
+            {
+                names.push(name.to_string());
+            }
+        }
+        unsafe { libc::closedir(stream) };
+        Ok(names)
+    }
+}
+
+/// The folder `KEPT` of `dir`, made (mode 0700) when `make`, and opened; a link or anything else
+/// there that is not a folder is refused, never followed. `None` when absent and not made.
+fn kept_folder(dir: &Path, make: bool) -> Result<Option<Kept>, String> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     let folder = dir.join(KEPT);
     if make {
         match std::fs::DirBuilder::new()
@@ -1177,18 +1274,27 @@ fn kept_folder(dir: &Path, make: bool) -> Result<Option<std::path::PathBuf>, Str
             Err(e) => return Err(format!("cannot make {}: {e}", folder.display())),
         }
     }
-    match std::fs::symlink_metadata(&folder) {
-        Ok(m) if m.is_dir() => {
-            if make {
-                std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))
-                    .map_err(|e| e.to_string())?;
-            }
-            Ok(Some(folder))
+    let handle = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&folder)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !make => return Ok(None),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) => {
+            return Err(format!("{} is not a folder", folder.display()));
         }
-        Ok(_) => Err(format!("{} is not a folder", folder.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !make => Ok(None),
-        Err(e) => Err(format!("cannot read {}: {e}", folder.display())),
+        Err(e) => return Err(format!("cannot read {}: {e}", folder.display())),
+    };
+    if make {
+        handle
+            .set_permissions(std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
     }
+    Ok(Some(Kept {
+        dir: handle,
+        path: folder,
+    }))
 }
 
 /// Keep the record of a failure of `up` beside the ledger (Issue 695): `lines` and why the ledger
@@ -1199,26 +1305,21 @@ fn keep_beside(
     ledger_error: &str,
 ) -> Result<std::path::PathBuf, String> {
     use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt;
-    let folder = kept_folder(dir, true)?.ok_or("no folder")?;
+    let kept = kept_folder(dir, true)?.ok_or("no folder")?;
     let at = now()?;
     let stem = format!("{at}.{}", std::process::id());
-    let tmp = folder.join(format!("{stem}.tmp"));
-    let path = folder.join(format!("{stem}.json"));
+    let (tmp, name) = (format!("{stem}.tmp"), format!("{stem}.json"));
+    let path = kept.path.join(&name);
     let record = serde_json::json!({"subject": "up", "lines": lines, "at": at,
                                     "ledger_error": ledger_error});
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp)
-        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    let mut f = kept
+        .open_at(&tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o600)
+        .map_err(|e| format!("cannot write {}: {e}", kept.path.join(&tmp).display()))?;
     writeln!(f, "{record}")
         .and_then(|()| f.sync_all())
-        .and_then(|()| std::fs::rename(&tmp, &path))
+        .and_then(|()| kept.rename(&tmp, &name))
         .map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = kept.remove(&tmp);
             format!("cannot write {}: {e}", path.display())
         })?;
     Ok(path)
@@ -1226,34 +1327,48 @@ fn keep_beside(
 
 /// In the caller's transaction: every record kept beside the ledger, oldest first, becomes its
 /// notice and entry (`door::up_needs_person`, subject `up`), so that the newest lines are the
-/// entry's. Returns the files taken, to be removed once the transaction is committed: a commit
-/// that fails leaves them for the next `up`. A file that is no record is said on stderr and taken;
-/// one that cannot be read is said and left for the next `up`.
-fn take_kept(w: &StateWriter, dir: &Path) -> Result<Vec<std::path::PathBuf>, String> {
-    let Some(folder) = kept_folder(dir, false)? else {
-        return Ok(Vec::new());
+/// entry's. Returns the records taken, to be removed once the transaction is committed: a commit
+/// that fails leaves them for the next `up`. A file that is no record (a link, anything not a
+/// regular file, or no JSON record) is said on stderr and taken; one that cannot be read is said
+/// and left for the next `up`. Every record is opened in the folder's handle, never by its path.
+fn take_kept(w: &StateWriter, dir: &Path) -> Result<Taken, String> {
+    use std::io::Read as _;
+    let Some(kept) = kept_folder(dir, false)? else {
+        return Ok(Taken {
+            kept: None,
+            names: Vec::new(),
+        });
     };
-    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&folder)
-        .map_err(|e| format!("cannot read {}: {e}", folder.display()))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+    let mut files: Vec<String> = kept
+        .names()
+        .map_err(|e| format!("cannot read {}: {e}", kept.path.display()))?
+        .into_iter()
+        .filter(|n| n.ends_with(".json"))
         .collect();
     files.sort();
-    let mut taken = Vec::new();
-    for file in files {
-        // A record that cannot be read now stays for a later `up`; only one that is no regular
-        // file or no record is taken and removed.
-        let read = match std::fs::symlink_metadata(&file) {
-            Ok(m) if !m.is_file() => Ok(None),
-            Ok(_) => std::fs::read_to_string(&file).map(Some),
+    let mut names = Vec::new();
+    for name in files {
+        let shown = kept.path.join(&name);
+        // A link is opened as no record (`ELOOP`), never followed; a file that is no regular one
+        // is seen on the opened handle, so nothing put at the name after the check is read.
+        let read = match kept.open_at(&name, libc::O_RDONLY | libc::O_NONBLOCK, 0) {
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Ok(None),
             Err(e) => Err(e),
+            Ok(mut f) => match f.metadata() {
+                Ok(m) if !m.is_file() => Ok(None),
+                Ok(_) => {
+                    let mut text = String::new();
+                    f.read_to_string(&mut text).map(|_| Some(text))
+                }
+                Err(e) => Err(e),
+            },
         };
         let text = match read {
             Ok(text) => text,
             Err(e) => {
                 eprintln!(
                     "makiba up: cannot read {}: {e}; it stays for the next makiba up",
-                    file.display()
+                    shown.display()
                 );
                 continue;
             }
@@ -1269,35 +1384,38 @@ fn take_kept(w: &StateWriter, dir: &Path) -> Result<Vec<std::path::PathBuf>, Str
         });
         match parsed {
             Some((lines, at)) => {
-                let id = file
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                let id = name.trim_end_matches(".json");
                 daemon::door::up_needs_person(
                     w,
                     "up",
                     &lines,
-                    Some(daemon::door::UpKept { at: &at, id: &id }),
+                    Some(daemon::door::UpKept { at: &at, id }),
                 )
                 .map_err(|e| e.to_string())?;
             }
             None => eprintln!(
                 "makiba up: {} is no record of a failure of makiba up; removed",
-                file.display()
+                shown.display()
             ),
         }
-        taken.push(file);
+        names.push(name);
     }
-    Ok(taken)
+    Ok(Taken {
+        kept: Some(kept),
+        names,
+    })
 }
 
-fn remove_kept(files: &[std::path::PathBuf]) {
-    for f in files {
-        if let Err(e) = std::fs::remove_file(f) {
+fn remove_kept(taken: &Taken) {
+    let Some(kept) = &taken.kept else {
+        return;
+    };
+    for name in &taken.names {
+        if let Err(e) = kept.remove(name) {
             eprintln!(
                 "makiba up: cannot remove {} after taking it in: {e}; the next makiba up tells \
                  the secretary once more",
-                f.display()
+                kept.path.join(name).display()
             );
         }
     }
@@ -1420,7 +1538,7 @@ mod tests {
         w.commit().unwrap();
         for _ in 0..2 {
             w.begin().unwrap();
-            assert_eq!(take_kept(&w, dir.path()).unwrap().len(), 1);
+            assert_eq!(take_kept(&w, dir.path()).unwrap().names.len(), 1);
             w.commit().unwrap();
         }
         assert_eq!(up_rows(&w), (vec!["[\"new\"]".to_string()], 2));
@@ -1429,7 +1547,7 @@ mod tests {
             .execute("UPDATE pending SET status = 'answered'", [])
             .unwrap();
         w.begin().unwrap();
-        assert_eq!(take_kept(&w, dir.path()).unwrap().len(), 1);
+        assert_eq!(take_kept(&w, dir.path()).unwrap().names.len(), 1);
         w.commit().unwrap();
         assert_eq!(up_rows(&w), (vec!["[\"new\"]".to_string()], 2));
     }
@@ -1450,14 +1568,52 @@ mod tests {
         w.begin().unwrap();
         let taken = take_kept(&w, dir.path()).unwrap();
         w.commit().unwrap();
-        assert!(taken.is_empty(), "{taken:?}");
+        assert!(taken.names.is_empty(), "{:?}", taken.names);
         remove_kept(&taken);
         assert!(kept.exists());
         std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o600)).unwrap();
         w.begin().unwrap();
         let taken = take_kept(&w, dir.path()).unwrap();
         w.commit().unwrap();
-        assert_eq!(taken, vec![kept]);
+        let name = kept.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(taken.names, vec![name]);
+    }
+
+    /// Issue 695, diff review: a link at a record's name is taken as no record, never followed,
+    /// and only the link is removed; a link at the folder's place is refused, never followed.
+    #[test]
+    fn a_link_beside_the_ledger_is_never_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        // A valid record elsewhere, and a link to it in the folder.
+        let real = keep_beside(elsewhere.path(), &["elsewhere".into()], "busy").unwrap();
+        keep_beside(dir.path(), &["here".into()], "busy").unwrap();
+        let folder = dir.path().join(KEPT);
+        let link = folder.join("0000-link.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        w.begin().unwrap();
+        let taken = take_kept(&w, dir.path()).unwrap();
+        w.commit().unwrap();
+        assert_eq!(taken.names.len(), 2, "{:?}", taken.names);
+        remove_kept(&taken);
+        assert_eq!(up_rows(&w), (vec!["[\"here\"]".to_string()], 1));
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert!(real.exists());
+        // The folder replaced by a link to another: neither kept nor taken through it.
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path().join(KEPT), &folder).unwrap();
+        assert!(keep_beside(dir.path(), &["x".into()], "busy").is_err());
+        w.begin().unwrap();
+        assert!(take_kept(&w, dir.path()).is_err());
+        w.rollback().unwrap();
+        assert!(real.exists());
+        assert_eq!(
+            std::fs::read_dir(elsewhere.path().join(KEPT))
+                .unwrap()
+                .count(),
+            1
+        );
     }
 
     fn holder(pid: u32, current: bool, terminals: Option<u64>) -> base::Holder {
