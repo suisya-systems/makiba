@@ -447,6 +447,12 @@ pub enum Command {
         #[arg(long)]
         reason: String,
     },
+    /// Release a run's full-suite grant (Issue 667), with a reason.
+    Suite {
+        task_id: String,
+        #[arg(long)]
+        reason: String,
+    },
     /// Save a raw note for the curator, with the four headings.
     Note {
         #[arg(long)]
@@ -811,6 +817,10 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
                 json!({"task": task, "allowed": allowed, "reason": reason}),
             )
         }
+        Command::Suite { task_id, reason } => (
+            "suite",
+            json!({"state": "release", "task": task_id, "reason": reason}),
+        ),
         Command::Project { slug, repo, hosts } => {
             let mut args = json!({"slug": slug, "repo": repo});
             if let Some(h) = hosts {

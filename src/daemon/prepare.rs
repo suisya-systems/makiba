@@ -285,6 +285,55 @@ impl Prepare {
         Ok(())
     }
 
+    /// The full-suite grant's markers made to agree with the ledger (Issue 667, line S-1):
+    /// `<hooks path>/suite-grant/<task>` holds the id of the grant's `suite_granted` for each run
+    /// that holds it (`suite::granted`), and every other file of that folder is removed. The
+    /// worker's hook `full-suite` reads them. The door writes them too, at once (`door::suite`).
+    ///
+    /// The ledger is read and the files written under the write lock (an IMMEDIATE transaction,
+    /// read only), so that a grant, a release or a report of the door, which writes its marker
+    /// inside its own transaction, comes wholly before or after and is not undone by a stale read.
+    pub fn suite_markers(&self, w: &StateWriter) -> std::result::Result<(), String> {
+        let locked = w.begin_as("suite markers").is_ok();
+        let r = self.suite_markers_locked(w);
+        if locked {
+            let _ = w.rollback();
+        }
+        r
+    }
+
+    fn suite_markers_locked(&self, w: &StateWriter) -> std::result::Result<(), String> {
+        let holders = super::suite::granted(w.conn()).map_err(|e| format!("the grants: {e}"))?;
+        let dir = self.hooks_dir()?.join(super::suite::SUITE_GRANT);
+        let at = |e: std::io::Error, p: &Path| format!("{}: {e}", p.display());
+        for h in &holders {
+            let marker = dir.join(&h.task);
+            let want = format!("{}\n", h.event);
+            if std::fs::read_to_string(&marker).ok().as_deref() != Some(want.as_str()) {
+                std::fs::create_dir_all(&dir).map_err(|e| at(e, &dir))?;
+                std::fs::write(&marker, &want).map_err(|e| at(e, &marker))?;
+            }
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(at(e, &dir)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| at(e, &dir))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if holders.iter().any(|h| h.task == name) {
+                continue;
+            }
+            let path = entry.path();
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(at(e, &path)),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// The marker of `task` made to agree with the ledger (`design_markers`).
     fn design_marker(&self, w: &StateWriter, task: &str) -> std::result::Result<(), String> {
         let db = |e: rusqlite::Error| format!("the design approval of {task}: {e}");

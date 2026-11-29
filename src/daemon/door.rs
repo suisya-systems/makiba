@@ -726,6 +726,7 @@ fn run(
             Ok(json!({"id": id}))
         }
         Verb::Report => report(w, actor, role, args),
+        Verb::Suite => suite(w, actor, role, args),
         Verb::Close => close(w, actor, role, args),
         Verb::Show => show(w, actor, args),
         Verb::Inbox => {
@@ -2084,6 +2085,11 @@ fn report(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
     if let super::ahead::Report::Design(_, wait) = &ahead {
         super::ahead::design_reported(w, task, wait).map_err(internal)?;
     }
+    // A worker's done or blocked report ends its full-suite grant (Issue 667): its marker goes at
+    // once, not at makibad's next pass.
+    if role == Role::Worker && state != "start" {
+        suite_marker(w, task, None);
+    }
     if state == "done" {
         let from: Option<String> = w
             .conn()
@@ -2133,6 +2139,160 @@ fn report(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
             .map_err(internal)?;
     }
     Ok(json!({"id": id}))
+}
+
+/// `suite` (Issue 667, lines S-1 and S-2): the full-suite grant, one run at a time
+/// (`super::suite`). `ask`, a worker on its own task: granted when no run holds it, recorded as
+/// `suite_granted`; held already, answered so; else refused naming the holder, recorded as
+/// `suite_refused` (an answer, not an error: an error would roll the record back). `release`: a
+/// worker its own grant, the secretary or the person any, with a reason; recorded as
+/// `suite_released`.
+fn suite(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
+    let state = str_arg(args, "state")?;
+    let task = str_arg(args, "task")?;
+    if !["ask", "release"].contains(&state) {
+        return Err(usage(format!("state is ask or release, not {state:?}")));
+    }
+    if role == Role::Worker && actor != worker_agent_id(task) {
+        return Err(refuse(
+            ErrorKind::Denied,
+            format!("{actor} asks for or releases the grant of its own task only, not of {task}"),
+            "",
+        ));
+    }
+    if !run_exists(w, task)? {
+        return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
+    }
+    if state == "ask" {
+        if role != Role::Worker {
+            return Err(usage(
+                "only a run's worker asks for the full-suite grant; release takes a reason",
+            ));
+        }
+        // A run that is over gets no grant: the ledger would not count it, so a second run
+        // could be granted beside it while its terminal is still being torn down.
+        let status: String = w
+            .conn()
+            .query_row("SELECT status FROM runs WHERE task_id = ?1", [task], |r| {
+                r.get(0)
+            })
+            .map_err(internal)?;
+        if ["completed", "abandoned", "failed"].contains(&status.as_str()) {
+            return Err(refuse(
+                ErrorKind::Conflict,
+                format!("task {task} is {status}: it gets no full-suite grant"),
+                "",
+            ));
+        }
+        return match super::suite::ask(w.conn(), task).map_err(internal)? {
+            super::suite::Ask::Grant => {
+                let payload = json!({"task_id": task});
+                let event = w
+                    .append_event(&NewEvent {
+                        kind: "suite_granted",
+                        actor: Some(actor),
+                        payload: Some(&payload),
+                        run_task_id: Some(task),
+                        ..Default::default()
+                    })
+                    .map_err(internal)?;
+                suite_marker(w, task, Some(event));
+                Ok(json!({
+                    "granted": true,
+                    "task": task,
+                    "event": event,
+                    "ends": "at your next done or blocked report, a release, or the run's close; a suite still running in your worktree holds it until it ends",
+                }))
+            }
+            super::suite::Ask::Held(h) => Ok(json!({
+                "granted": true,
+                "already": true,
+                "task": task,
+                "event": h.event,
+                "since": h.since,
+            })),
+            super::suite::Ask::Refused(h) => {
+                let how = if h.granted { "granted" } else { "running" };
+                let payload = json!({
+                    "task_id": task,
+                    "holder": h.task,
+                    "holder_event": h.event,
+                    "how": how,
+                });
+                w.append_event(&NewEvent {
+                    kind: "suite_refused",
+                    actor: Some(actor),
+                    payload: Some(&payload),
+                    run_task_id: Some(task),
+                    ..Default::default()
+                })
+                .map_err(internal)?;
+                let hint = if h.granted {
+                    format!(
+                        "task {} holds the full-suite grant; do not run the full suite now: run a narrowed target, or ask again after its done or blocked report",
+                        h.task
+                    )
+                } else {
+                    format!(
+                        "a suite still runs in the worktree of task {}; ask again once it has ended",
+                        h.task
+                    )
+                };
+                Ok(json!({
+                    "granted": false,
+                    "holder": h.task,
+                    "since": h.since,
+                    "how": how,
+                    "hint": hint,
+                }))
+            }
+        };
+    }
+    let reason = match (role, args.get("reason").and_then(Value::as_str)) {
+        (_, Some(r)) if !r.trim().is_empty() => r.trim().to_string(),
+        (Role::Worker, _) => "released by its worker".to_string(),
+        _ => {
+            return Err(usage(
+                "a release by the secretary or the person takes a reason (text)",
+            ));
+        }
+    };
+    let grant = super::suite::granted_to(w.conn(), task)
+        .map_err(internal)?
+        .map(|h| h.event);
+    let payload = json!({"task_id": task, "by": actor, "reason": reason, "grant": grant});
+    let event = w
+        .append_event(&NewEvent {
+            kind: "suite_released",
+            actor: Some(actor),
+            payload: Some(&payload),
+            run_task_id: Some(task),
+            ..Default::default()
+        })
+        .map_err(internal)?;
+    suite_marker(w, task, None);
+    Ok(json!({"released": grant.is_some(), "task": task, "event": event}))
+}
+
+/// The full-suite marker of `task` written (`Some` grant event) or removed (`None`) at once, in
+/// the state folder of `w`'s database, so that the worker's hook agrees with the ledger before
+/// makibad's next pass (`prepare::suite_markers`), which repairs what this could not do. A
+/// failure is logged, not answered: the ledger holds the grant.
+fn suite_marker(w: &StateWriter, task: &str, event: Option<i64>) {
+    let Ok(db) = db_file(w) else {
+        return;
+    };
+    let Some(state) = db.parent() else {
+        return;
+    };
+    let dir = super::suite::marker_dir(state);
+    let done = match event {
+        Some(e) => super::suite::write_marker(&dir, task, e),
+        None => super::suite::remove_marker(&dir, task),
+    };
+    if let Err(e) = done {
+        eprintln!("makibad: the full-suite marker of {task}: {e}");
+    }
 }
 
 /// A message to the worker `recipient` of a run in `review` sends it back to work (Issue 654):
@@ -7424,6 +7584,18 @@ fn tool(v: Verb) -> Value {
                 ("reason".into(), text.clone()),
             ]),
             &[],
+        ),
+        Verb::Suite => (
+            "A worker: ask makibad for the full-suite grant before you run the project's full suite (state ask, your task). One run holds it at a time: granted true, run the suite; granted false names the holder, so do not run it. It ends at your next done or blocked report, at a release (state release), or at the run's close; a suite still running in your worktree holds it until it ends. The hook full-suite refuses a full suite without it. The secretary or the person: release a stuck holder's grant with state release, task and reason.",
+            Map::from_iter([
+                (
+                    "state".into(),
+                    json!({"type": "string", "enum": ["ask", "release"]}),
+                ),
+                ("task".into(), text.clone()),
+                ("reason".into(), text.clone()),
+            ]),
+            &["state", "task"],
         ),
         Verb::Merge => (
             "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Nothing is retried: ask again once the cause is dealt with. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then tells you to post the signed comment exactly and rerun the failed acceptance job, and the next request at that head and method, once CI passed there, lands on that approval. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it.",
