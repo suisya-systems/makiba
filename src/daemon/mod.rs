@@ -542,6 +542,19 @@ fn serve_until(
                     eprintln!("makibad: suite markers: {e}");
                 }
             });
+            // Issue 749: the full-suite grant handed to the first queued run once no run holds
+            // it (a holder's close, a suite that ended); the write lock only while a run waits.
+            clock.time("suite_hand_off", || {
+                let waits = suite::queued(w.conn()).map(|q| !q.is_empty());
+                let r = match waits {
+                    Ok(true) => w.transaction(door::suite_hand_off).map(|_| ()),
+                    Ok(false) => Ok(()),
+                    Err(e) => Err(e.into()),
+                };
+                if let Err(e) = r {
+                    eprintln!("makibad: suite hand-off: {e}");
+                }
+            });
             // No launch step runs until the start pass has looked for every launch's terminal.
             if !resumed {
                 clock.time("resume", || match resume::pass(&w, &*events_base) {

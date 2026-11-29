@@ -2182,6 +2182,11 @@ fn report(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
             )
             .map_err(internal)?;
     }
+    // The grant it ended goes to the first queued run (Issue 749), after the report has moved its
+    // own run: the reporter may be that run, and the hand-off sends it back to work.
+    if role == Role::Worker && state != "start" {
+        suite_hand_off(w).map_err(internal)?;
+    }
     Ok(json!({"id": id}))
 }
 
@@ -2228,7 +2233,18 @@ fn suite(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
                 "",
             ));
         }
-        return match super::suite::ask(w.conn(), task).map_err(internal)? {
+        // The first queued run is handed the grant before a later asker (Issue 749): its own ask
+        // takes it at once, and another's ask hands it on and is then refused.
+        let next = super::suite::next(w.conn()).map_err(internal)?;
+        let answer = if next.as_deref() == Some(task) {
+            super::suite::Ask::Grant
+        } else {
+            if next.is_some() {
+                suite_hand_off(w).map_err(internal)?;
+            }
+            super::suite::ask(w.conn(), task).map_err(internal)?
+        };
+        return match answer {
             super::suite::Ask::Grant => {
                 let payload = json!({"task_id": task});
                 let event = w
@@ -2257,11 +2273,17 @@ fn suite(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
             })),
             super::suite::Ask::Refused(h) => {
                 let how = if h.granted { "granted" } else { "running" };
+                // The refusal queues the asker (Issue 749): a run queued already keeps its place.
+                let place = match super::suite::place(w.conn(), task).map_err(internal)? {
+                    Some(p) => p,
+                    None => super::suite::queued(w.conn()).map_err(internal)?.len() + 1,
+                };
                 let payload = json!({
                     "task_id": task,
                     "holder": h.task,
                     "holder_event": h.event,
                     "how": how,
+                    "place": place,
                 });
                 w.append_event(&NewEvent {
                     kind: "suite_refused",
@@ -2271,19 +2293,18 @@ fn suite(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
                     ..Default::default()
                 })
                 .map_err(internal)?;
-                let hint = if h.granted {
-                    format!(
-                        "task {} holds the full-suite grant; do not run the full suite now: run a narrowed target, or ask again after its done or blocked report",
-                        h.task
-                    )
+                let why = if h.granted {
+                    format!("task {} holds the full-suite grant", h.task)
                 } else {
-                    format!(
-                        "a suite still runs in the worktree of task {}; ask again once it has ended",
-                        h.task
-                    )
+                    format!("a suite still runs in the worktree of task {}", h.task)
                 };
+                let hint = format!(
+                    "{why}; you are queued at place {place}. Do not run the full suite now and do not ask again: makibad gives you the grant when it is your turn and sends you a notice \"{SUITE_YOURS}\". Meanwhile go on with other work, or end the turn with a report: your place is kept until you release it (suite state release) or the run closes"
+                );
                 Ok(json!({
                     "granted": false,
+                    "queued": true,
+                    "place": place,
                     "holder": h.task,
                     "since": h.since,
                     "how": how,
@@ -2304,6 +2325,9 @@ fn suite(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
     let grant = super::suite::granted_to(w.conn(), task)
         .map_err(internal)?
         .map(|h| h.event);
+    let queued = super::suite::place(w.conn(), task)
+        .map_err(internal)?
+        .is_some();
     let payload = json!({"task_id": task, "by": actor, "reason": reason, "grant": grant});
     let event = w
         .append_event(&NewEvent {
@@ -2315,7 +2339,43 @@ fn suite(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
         })
         .map_err(internal)?;
     suite_marker(w, task, None);
-    Ok(json!({"released": grant.is_some(), "task": task, "event": event}))
+    suite_hand_off(w).map_err(internal)?;
+    Ok(json!({"released": grant.is_some(), "left_queue": queued, "task": task, "event": event}))
+}
+
+/// What makibad's notice to the worker handed the full-suite grant begins with (Issue 749).
+const SUITE_YOURS: &str = "the full-suite grant is yours";
+
+/// The full-suite grant handed to the first queued run when no run holds it (Issue 749, line
+/// S-20, `super::suite::next`): a `suite_granted` by `makibad` (`handed` true), its marker at
+/// once, the run back from review to `in_use`, and a notice to its worker. Called by the door after a release and a worker's done or
+/// blocked report, before an ask, and by makibad's pass (a run's close, a suite that ended, a
+/// restart). Returns the task handed it.
+pub(super) fn suite_hand_off(w: &StateWriter) -> crate::db::Result<Option<String>> {
+    let Some(task) = super::suite::next(w.conn())? else {
+        return Ok(None);
+    };
+    let payload = json!({"task_id": task, "handed": true});
+    let event = w.append_event(&NewEvent {
+        kind: "suite_granted",
+        actor: Some("makibad"),
+        payload: Some(&payload),
+        run_task_id: Some(&task),
+        ..Default::default()
+    })?;
+    suite_marker(w, &task, Some(event));
+    // The notice starts a turn that runs the suite: a run in review is at work again and counts
+    // again, as a message sends it back (`sent_back`, Issue 654).
+    sent_back(w, &worker_agent_id(&task))?;
+    notice(
+        w,
+        &worker_agent_id(&task),
+        &task,
+        &format!(
+            "{SUITE_YOURS}: you were first in its queue. Run the full suite now; do not ask again. It ends at your next done or blocked report, a release (suite state release), or the run's close."
+        ),
+    )?;
+    Ok(Some(task))
 }
 
 /// The full-suite marker of `task` written (`Some` grant event) or removed (`None`) at once, in
