@@ -162,9 +162,15 @@ const CHAIN: &str = "WITH RECURSIVE chain(id) AS (
                        AND json_extract(e.payload_json, '$.range_id') = c.id
           JOIN json_each(e.payload_json, '$.replaced') j)";
 
-/// Whether the range `g` is past its `budget_hours`, counted from its approval (belt.md 2.1).
-const HOURS_PAST: &str = "(g.budget_hours IS NOT NULL AND g.approved_at IS NOT NULL
+/// Whether the range `g` is past its `budget_hours` by the clock, counted from its approval
+/// (belt.md 2.1). `fill` records it once as `range_hours_past` and reads the record after that.
+const HOURS_PAST_NOW: &str = "(g.budget_hours IS NOT NULL AND g.approved_at IS NOT NULL
     AND julianday('now') >= julianday(g.approved_at) + g.budget_hours / 24.0)";
+
+/// Whether the range `g` has its `budget_hours` expiry recorded (Issue 772): a step back of the
+/// wall clock does not bring it inside its hours again.
+const HOURS_RECORDED: &str = "EXISTS (SELECT 1 FROM events e WHERE e.kind = 'range_hours_past'
+    AND json_extract(e.payload_json, '$.range_id') = g.id)";
 
 /// The reference a run's `issue_refs` holds for an Issue of a project: `<slug>#<n>`.
 pub fn issue_ref(slug: &str, issue: i64) -> String {
@@ -2329,9 +2335,21 @@ fn design_first(c: &Connection, id: i64) -> rusqlite::Result<bool> {
 /// Called inside the caller's transaction. Returns the task ids dispatched.
 pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
     let capacity = super::dispatch::capacity_from_env();
-    let ranges: Vec<(i64, i64, i64, String, String, bool)> = {
+    type Row = (
+        i64,
+        i64,
+        i64,
+        String,
+        String,
+        bool,
+        bool,
+        Option<String>,
+        Option<f64>,
+    );
+    let ranges: Vec<Row> = {
         let mut q = w.conn().prepare(&format!(
-            "SELECT g.id, g.at_once, g.budget_tasks, g.brief_head, p.slug, {HOURS_PAST}
+            "SELECT g.id, g.at_once, g.budget_tasks, g.brief_head, p.slug, {HOURS_RECORDED},
+                    {HOURS_PAST_NOW}, g.approved_at, g.budget_hours
              FROM ranges g JOIN projects p ON p.id = g.project_id
              WHERE g.status = 'active' ORDER BY g.approved_at, g.id"
         ))?;
@@ -2343,12 +2361,26 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
                 r.get(3)?,
                 r.get(4)?,
                 r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
             ))
         })?
         .collect::<std::result::Result<_, _>>()?
     };
     let mut out = Vec::new();
-    for (id, at_once, budget, head, slug, hours_past) in ranges {
+    for (id, at_once, budget, head, slug, recorded, past_now, approved_at, hours) in ranges {
+        // The expiry is recorded once, when first seen; later fills read the record (Issue 772).
+        if !recorded && past_now {
+            event(
+                w,
+                "range_hours_past",
+                "makibad",
+                None,
+                json!({"range_id": id, "approved_at": approved_at, "budget_hours": hours}),
+            )?;
+        }
+        let hours_past = recorded || past_now;
         let taken =
             |w: &StateWriter| count(w, "SELECT count(*) FROM runs WHERE range_id = ?1", [id]);
         if fresh_read(w, id)?.is_some() {
@@ -3997,7 +4029,12 @@ fn items(
         || matches!(
             (range["used"]["hours"].as_f64(), range["budget"]["hours"].as_f64()),
             (Some(used), Some(budget)) if used >= budget
-        );
+        )
+        || c.query_row(
+            &format!("SELECT {HOURS_RECORDED} FROM ranges g WHERE g.id = ?1"),
+            [id],
+            |r| r.get::<_, bool>(0),
+        )?;
     let mut q = c.prepare(
         "SELECT issue, title, admitted, left_out_why, body, waits_json FROM range_candidates
          WHERE range_id = ?1 ORDER BY waits_json IS NOT NULL, position",
