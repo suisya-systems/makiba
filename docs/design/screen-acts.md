@@ -99,7 +99,7 @@ The owner's decision on the conversation region (screen.md section 3.4) adds act
 
 "Discuss it first" and "Ask to change it" put text into the secretary's terminal but do not send it. That is still more than section 3, outcome C, lets the screen do, where the screen does not type. It is allowed only because the text is built from a number (the rule of screen.md section 4: no record text), it is never followed by Enter, and it is put only where it cannot join a draft. A frame that cannot tell whether the input holds a draft puts nothing.
 
-How the text is put in (screen.md 3.4): `hc send` (`terminal.send`) always presses Enter, so it is never used for this. The first build presses the characters one at a time with `hc keys` (`terminal.keys`). A paste without Enter replaces that once herdr has one. `terminal.keys` does not wait for an unsent draft, so the draft condition above stays with the frame.
+How the text is put in (screen.md 3.4): `hc send` (`terminal.send`) always presses Enter, so it is never used for this. The first build presses the characters one at a time with `hc keys` (`terminal.keys`). When herdr has a paste that does not press Enter, it replaces this. `terminal.keys` does not wait for an unsent draft and does not refuse a blocked program, so both conditions stay with the frame. The secretary's state must be `idle`, read before each key, so that no key falls on a dialog or a permission prompt as a choice. The input must hold no draft. Where either cannot be told, nothing is put.
 
 Until 2026-11-29 "Ask to change it" was listed in the table of the subset with the sends. The owner decided that day that it sends no sentence, so it is no longer there.
 
