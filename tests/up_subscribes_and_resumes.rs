@@ -19,6 +19,7 @@ use makiba::base::version::PINNED;
 use makiba::db::writer::{RunUpsert, StateWriter};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -245,6 +246,8 @@ fn start_core(socket: &Path, refuse_subscribe: bool) -> Arc<Mutex<World>> {
 struct Setup {
     root: tempfile::TempDir,
     core: Arc<Mutex<World>>,
+    /// `up` said makibad exited at once: it reaped its child, so no makibad of this setup runs.
+    exited: Cell<bool>,
 }
 
 impl Setup {
@@ -260,7 +263,11 @@ impl Setup {
         let sockets = root.path().join("run/herdr-core");
         fs::create_dir_all(&sockets).unwrap();
         let core = start_core(&sockets.join("makiba.sock"), refuse_subscribe);
-        let s = Setup { root, core };
+        let s = Setup {
+            root,
+            core,
+            exited: Cell::new(false),
+        };
         s.suspended_run();
         s
     }
@@ -333,7 +340,11 @@ impl Setup {
             .env("MAKIBA_DOCS_DIR", self.path("docs"))
             .env("MAKIBA_WORKERS_DIR", self.path("workers"))
             .env("MAKIBA_REPOS_DIR", self.path("repos"));
-        c.output().unwrap()
+        let out = c.output().unwrap();
+        if said(&out).contains("makibad exited at once") {
+            self.exited.set(true);
+        }
+        out
     }
 
     fn db(&self) -> Connection {
@@ -395,15 +406,13 @@ impl Setup {
 }
 
 impl Drop for Setup {
-    /// A `makibad` that an `up` started is ended here; a pid left by one that exited is not
-    /// signalled unless that process is a `makiba daemon`.
+    /// A `makibad` that an `up` started is ended here. The pid left by one that `up` saw exit
+    /// (and reaped) is not signalled.
     fn drop(&mut self) {
-        let Some(pid) = self.lock_pid() else { return };
-        let is_daemon = fs::read(format!("/proc/{pid}/cmdline"))
-            .is_ok_and(|c| c.split(|b| *b == 0).any(|a| a == b"daemon"));
-        if !is_daemon {
+        if self.exited.get() {
             return;
         }
+        let Some(pid) = self.lock_pid() else { return };
         let pid = pid as i32;
         unsafe { libc::kill(pid, libc::SIGTERM) };
         let until = Instant::now() + Duration::from_secs(10);
