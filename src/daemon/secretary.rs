@@ -21,6 +21,7 @@ use crate::spec::{self, TAG_ORG, TAG_SPAWN};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Set to `1` by `makiba up` on the `makibad` it starts, unless `--no-secretary`.
 pub const SECRETARY_ENV: &str = "MAKIBA_SECRETARY";
@@ -37,6 +38,11 @@ const RELAUNCHES: i64 = 2;
 /// How long before the renewal a message delivered to the secretary is still named in the new
 /// secretary's records part (Issue 202, a first proposal).
 const DELIVERED_WINDOW_S: f64 = 600.0;
+/// At or above this many tokens of context the secretary is asked to renew itself (Issue 275, a
+/// first proposal: under Claude Code's own compaction of a 200k window).
+const CONTEXT_LIMIT: u64 = 150_000;
+/// How often the secretary's context is read, so its transcript is not read on every tick.
+const CONTEXT_EVERY: Duration = Duration::from_secs(5);
 
 const BRIEF: &str = "You are the secretary of this makiba organization: the one agent the person talks to. Your rules are appended to your system prompt. Wait for the person's first request.";
 
@@ -58,6 +64,8 @@ pub struct Secretary {
     /// `makiba up` asked for the secretary at this start.
     start: bool,
     decided: bool,
+    /// When the secretary's context was last read.
+    context_read: Option<Instant>,
 }
 
 /// The renewal under way: its row, who asked, and its progress.
@@ -88,11 +96,13 @@ impl Secretary {
             agent,
             start: std::env::var(SECRETARY_ENV).as_deref() == Ok("1"),
             decided: false,
+            context_read: None,
         }
     }
 
     /// A renewal under way first; then the start decision when `makiba up` asked; then the
-    /// relaunch of a secretary that is gone.
+    /// relaunch of a secretary that is gone, and the ask to renew a secretary whose context is
+    /// large.
     pub fn pass(&mut self, w: &StateWriter, base: &dyn Base) -> Result<()> {
         if let Some(r) = renewal(w)? {
             return self.renew(w, base, r);
@@ -115,7 +125,100 @@ impl Secretary {
             }
             return Ok(());
         }
-        self.relaunch(w)
+        self.relaunch(w)?;
+        self.ask_to_renew(w, base)
+    }
+
+    /// Issue 275: the secretary of the newest launch, verified and running, whose context is at
+    /// or above `CONTEXT_LIMIT`, is asked once to write a handover and call `renew`, by a notice
+    /// sent while every secretary terminal is idle or done. The renewal it asks for waits for
+    /// idle again before anything is ended (spec section 5.3).
+    fn ask_to_renew(&mut self, w: &StateWriter, base: &dyn Base) -> Result<()> {
+        if self
+            .context_read
+            .is_some_and(|t| t.elapsed() < CONTEXT_EVERY)
+            || in_flight(w)?
+        {
+            return Ok(());
+        }
+        let newest: Option<(String, String)> = w
+            .conn()
+            .query_row(
+                "SELECT spawn_id, stage FROM run_launch WHERE role = 'secretary'
+                 ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((spawn, stage)) = newest else {
+            return Ok(());
+        };
+        let asked: bool = w.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'message_sent'
+                              AND json_extract(payload_json, '$.renew_ask.spawn') = ?1)",
+            [&spawn],
+            |r| r.get(0),
+        )?;
+        if stage != "verified" || asked {
+            return Ok(());
+        }
+        let Ok(terminals) = base.list() else {
+            return Ok(());
+        };
+        let ours: Vec<&Terminal> = terminals
+            .iter()
+            .filter(|t| self.is_ours(t) && t.alive)
+            .collect();
+        if !ours.iter().any(|t| t.tags.get(TAG_SPAWN) == Some(&spawn)) {
+            return Ok(());
+        }
+        self.context_read = Some(Instant::now());
+        let Some(agent) = crate::agents::by_name(&self.agent) else {
+            return Ok(());
+        };
+        let session = crate::agents::session_id(&spawn);
+        let Some(tokens) = agent.context_tokens(&self.folder, &session) else {
+            return Ok(());
+        };
+        if tokens < CONTEXT_LIMIT {
+            return Ok(());
+        }
+        for t in &ours {
+            let state = base.get(&t.id).ok().and_then(|t| t.status).map(|s| s.state);
+            if !matches!(state, Some(State::Idle | State::Done)) {
+                return Ok(());
+            }
+        }
+        let body = format!(
+            "Your context is large ({tokens} tokens, limit {CONTEXT_LIMIT}). Write a handover of the work in progress and of what the person is waiting for, and call renew with it now; makibad replaces you once you are idle."
+        );
+        w.transaction(|w| {
+            // The notice (spec section 5.4): the event, the message, the pending delivery.
+            let event = w.append_event(&NewEvent {
+                kind: "message_sent",
+                actor: Some("makibad"),
+                ..Default::default()
+            })?;
+            w.conn().execute(
+                "INSERT INTO messages (event_id, sender, recipient, kind, body)
+                 VALUES (?1, 'makibad', ?2, 'notice', ?3)",
+                params![event, spec::AGENT_SECRETARY, body],
+            )?;
+            let message = w.conn().last_insert_rowid();
+            let payload = json!({
+                "message_id": message,
+                "renew_ask": {"spawn": spawn, "tokens": tokens, "limit": CONTEXT_LIMIT},
+            });
+            w.conn().execute(
+                "UPDATE events SET payload_json = ?1 WHERE id = ?2",
+                params![payload.to_string(), event],
+            )?;
+            w.conn().execute(
+                "INSERT INTO event_deliveries (source_event_id, recipient) VALUES (?1, ?2)",
+                params![event, spec::AGENT_SECRETARY],
+            )?;
+            Ok(())
+        })
     }
 
     /// The start decision of Issue 43. True once it is made (one runs, or a launch was added).
@@ -163,6 +266,7 @@ impl Secretary {
             // A stored handover no verified launch carried yet is given (Issue 502), also to the
             // first secretary: the person may store one after `makiba up --no-secretary`.
             let given = unused_handover(w)?;
+            drop_asks(w)?;
             let brief = match (&given, before) {
                 (Some((_, text)), _) => launch_brief(w, Some(text), None)?,
                 (None, true) => launch_brief(w, None, None)?,
@@ -292,6 +396,7 @@ impl Secretary {
         // transaction.
         w.transaction(|w| {
             revoke_all(w)?;
+            drop_asks(w)?;
             let brief = launch_brief(w, r.handover.as_deref(), Some(r.id))?;
             match super::launch::add_launch(w, spec::Role::Secretary, &folder, &brief, None, &agent)
             {
@@ -430,6 +535,21 @@ fn insert(
                 CASE WHEN ?2 != 'accepted' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') END
          WHERE NOT EXISTS (SELECT 1 FROM commands WHERE verb = 'renew' AND status = 'accepted')",
         params![args.to_string(), status, line.to_string(), kind],
+    )?;
+    Ok(())
+}
+
+/// The asks to renew (Issue 275) still pending are for the secretary being replaced: they are
+/// `failed`, so neither a push nor `inbox` gives them to the next one.
+fn drop_asks(w: &StateWriter) -> Result<()> {
+    w.conn().execute(
+        "UPDATE event_deliveries SET status = 'failed',
+           last_error = 'the secretary it was for was replaced'
+         WHERE status = 'pending' AND recipient = ?1
+           AND source_event_id IN (
+             SELECT id FROM events WHERE kind = 'message_sent'
+               AND json_extract(payload_json, '$.renew_ask') IS NOT NULL)",
+        [spec::AGENT_SECRETARY],
     )?;
     Ok(())
 }

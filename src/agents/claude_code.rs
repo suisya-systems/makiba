@@ -165,11 +165,87 @@ impl Agent for ClaudeCode {
     fn has_channel(&self) -> bool {
         true
     }
+
+    /// From the conversation's transcript: the usage of its newest model call.
+    fn context_tokens(&self, folder: &Path, session: &str) -> Option<u64> {
+        let config = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")))?;
+        let path = config
+            .join("projects")
+            .join(project_slug(folder))
+            .join(format!("{session}.jsonl"));
+        last_usage(&tail(&path, TRANSCRIPT_TAIL).ok()?)
+    }
+}
+
+/// How much of the end of a transcript is read for its newest usage.
+const TRANSCRIPT_TAIL: u64 = 256 * 1024;
+
+/// The folder name Claude Code keeps a project's transcripts under: the absolute path with every
+/// character that is not an ASCII letter or digit replaced by `-`.
+pub fn project_slug(folder: &Path) -> String {
+    let abs = std::path::absolute(folder).unwrap_or_else(|_| folder.to_path_buf());
+    abs.to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+/// The last `max` bytes of `path`, as text (a line cut at the start does not parse and is skipped).
+fn tail(path: &Path, max: u64) -> io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(max)))?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// The context of the newest assistant line with a usage: its input, cache-creation and
+/// cache-read tokens, which is what the model saw on that call.
+pub fn last_usage(transcript: &str) -> Option<u64> {
+    transcript.lines().rev().find_map(|line| {
+        let v: serde_json::Value = serde_json::from_str(line).ok()?;
+        if v["type"] != "assistant" || v["isSidechain"] == true {
+            return None;
+        }
+        let u = v["message"]["usage"].as_object()?;
+        let n = |k: &str| u.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+        Some(n("input_tokens") + n("cache_creation_input_tokens") + n("cache_read_input_tokens"))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue 275: the newest main-chain assistant line counts, as input plus both cache parts.
+    #[test]
+    fn the_context_is_the_newest_usage_of_the_main_chain() {
+        let t = [
+            r#"{"type":"assistant","message":{"usage":{"input_tokens":5,"cache_read_input_tokens":10}}}"#,
+            r#"{"type":"assistant","message":{"usage":{"input_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":100,"output_tokens":7}}}"#,
+            r#"{"type":"assistant","isSidechain":true,"message":{"usage":{"input_tokens":9999}}}"#,
+            r#"{"type":"user","message":{"content":"hi"}}"#,
+            r#"cut line"#,
+        ]
+        .join("\n");
+        assert_eq!(last_usage(&t), Some(105));
+        assert_eq!(last_usage(r#"{"type":"user"}"#), None);
+        assert_eq!(last_usage(""), None);
+    }
+
+    /// The transcripts' folder, as Claude Code names it.
+    #[test]
+    fn the_project_slug_replaces_every_other_character() {
+        assert_eq!(
+            project_slug(Path::new("/home/a_b/x.y/secretary")),
+            "-home-a-b-x-y-secretary"
+        );
+    }
 
     fn cc() -> ClaudeCode {
         ClaudeCode::new(Path::new("claude"), Path::new("makiba"), false)

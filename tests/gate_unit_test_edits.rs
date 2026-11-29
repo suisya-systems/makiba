@@ -3,7 +3,8 @@
 //! removes or rewrites a line at or after the first `#[cfg(test)]` line of the base side's file.
 //! Lines only added there (a new unit test) are not, nor is a change before that line. Under
 //! `acceptance` such a pull request is `tests_edited` with a `tests` stop, as a file under `tests/`
-//! is, and the person's yes carries over a clean merge of the base (Issue 663).
+//! is, and the person's yes carries over a clean merge of the base (Issue 663), where it lifts the
+//! refusal (Issue 686).
 //!
 //! The helpers are those of `tests/belt_tests_carry.rs`, copied (that file keeps its own).
 
@@ -876,7 +877,12 @@ fn an_approved_unit_test_edit_carries_over_a_clean_merge_of_the_base() {
     move_base(&mut c, &[]);
     merge_base_in(&c, &[]);
     let (_, v) = c.gate_new_head();
-    assert_eq!(v["verdict"], json!("tests_edited"), "{v}");
+    // Issue 686: the carried approval lifts the `tests_edited` refusal of the edits it names.
+    assert_eq!(
+        (&v["verdict"], &v["allow"]),
+        (&json!("passed"), &json!(true)),
+        "{v}"
+    );
     assert_carried(&c, &v, s, &h1);
 }
 

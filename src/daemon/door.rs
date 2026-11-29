@@ -4338,11 +4338,14 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
     // Issue 663: the person's yes to a `tests` stop of an earlier head holds for this one when the
     // head would be asked the same thing again over clean merges of the base: the same Issue 513
     // lines (their object ids bind the contents), the edited tests among those approved with the
-    // same own change. A git that fails is "does not hold": the stop is asked as before.
+    // same own change. A git that fails is "does not hold": the stop is asked as before. Issue
+    // 686: it holds at the approved head itself too, when what is asked there now (judged again
+    // against the base as it is) is among what was approved.
     if let Some(a) = rows.tests_approval()
         && (!v.edited_tests.is_empty() || !helper_lines(&v).is_empty())
         && helper_lines(&v) == a.helpers
-        && gate::tests_carry(&clone, &base, &a.head, head, &a.tests, &v.edited_tests)
+        && ((a.head == head && v.edited_tests.iter().all(|p| a.tests.contains(p)))
+            || gate::tests_carry(&clone, &base, &a.head, head, &a.tests, &v.edited_tests))
     {
         v.tests_carried = Some((a.id, a.head));
     }
@@ -4527,12 +4530,22 @@ impl Door {
             .as_ref()
             .map(|v| v.edited_tests.clone())
             .unwrap_or_default();
+        let lists = event.as_ref().map(|v| helper_lines(v)).unwrap_or_default();
+        // Issue 663: the person's yes to these test edits at this head or an earlier one holds for
+        // this one (`gate::tests_carry`): no new stop asks it again. Issue 686: under acceptance it
+        // lifts the `tests_edited` refusal of the edits it names, and nothing else.
+        let carried: Option<(i64, String)> = event
+            .as_ref()
+            .and_then(|v| v.tests_carried.clone())
+            .filter(|_| !edited.is_empty() || !lists.is_empty());
         if !edited.is_empty() {
             let line = format!(
                 "tests edited after the test commit and not declared: {}",
                 edited.join(", ")
             );
-            if allow && mode == "acceptance" {
+            if allow && mode == "acceptance" && carried.is_some() {
+                reason = format!("{reason}; {line}");
+            } else if allow && mode == "acceptance" {
                 allow = false;
                 verdict = "tests_edited".into();
                 reason = format!(
@@ -4550,7 +4563,6 @@ impl Door {
         // a declared path the base merged in cleanly, or a helper the base changed after the test
         // commit needs the person's key under either mode. Each line names the object ids it was
         // judged from, so an approval shown other contents is refused (`shown_warnings`).
-        let lists = event.as_ref().map(|v| helper_lines(v)).unwrap_or_default();
         for line in &lists {
             if allow {
                 warn = true;
@@ -4560,18 +4572,17 @@ impl Door {
                 reason = format!("{reason}; {line}");
             }
         }
-        // Issue 663: the person's yes to these test edits at an earlier head holds for this one
-        // (`gate::tests_carry`); what it decides is unchanged (the verdict stays; Issue 686 is the
-        // landing), only no new stop asks it again.
-        let carried: Option<(i64, String)> = event
-            .as_ref()
-            .and_then(|v| v.tests_carried.clone())
-            .filter(|_| !edited.is_empty() || !lists.is_empty());
         if let Some((id, at)) = &carried {
-            reason = format!(
-                "{reason}; the person approved these test edits in pending entry {id} at {}; every commit since is a clean merge of the base and the branch's own change to them is the same",
-                &at[..at.len().min(12)]
-            );
+            reason = if *at == head {
+                format!(
+                    "{reason}; the person approved these test edits in pending entry {id} at this head"
+                )
+            } else {
+                format!(
+                    "{reason}; the person approved these test edits in pending entry {id} at {}; every commit since is a clean merge of the base and the branch's own change to them is the same",
+                    &at[..at.len().min(12)]
+                )
+            };
         }
         // Issue 592: a head whose acceptance failed by construction needs the person's signed
         // approval of its failure set (the ask), and a head landing on one names it; either is a
@@ -4940,6 +4951,7 @@ impl Door {
             approved_in,
             approved_line,
             github_repo: event.as_ref().and_then(|v| v.github_repo.clone()),
+            tests_approved: carried,
         })
     }
 }
@@ -5010,6 +5022,9 @@ struct Judged {
     approved_line: Option<String>,
     /// GitHub's spelling of the repository, which the approval text names.
     github_repo: Option<String>,
+    /// Issue 686: the person's answered `tests` stop the verdict rests on and the head it was
+    /// given at (`acceptance_gate`'s `tests_approved`), which an attempt names too.
+    tests_approved: Option<(i64, String)>,
 }
 
 // ---- merge (Issue 431, docs/design/merge-act.md) ------------------------------------------------
@@ -5582,6 +5597,9 @@ fn merge_attempt(
     });
     if let Some(id) = pending_id {
         payload["pending_id"] = json!(id);
+    }
+    if let Some((id, at)) = &j.tests_approved {
+        payload["tests_approved"] = json!({"pending_id": id, "head": at});
     }
     let attempt = w
         .append_event(&NewEvent {

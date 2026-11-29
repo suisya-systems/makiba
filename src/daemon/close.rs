@@ -24,6 +24,11 @@
 //! unsaved work, git refusing) makes the command `failed` and tells the secretary why; the door
 //! then accepts another close of the run. A base that cannot list or end leaves the command
 //! `accepted` for the next tick.
+//!
+//! Each step of a job (ending the terminals, the unsaved and unpushed checks, keep, each take-out,
+//! `git worktree prune`, each temporary take-out, the settings file delete) is timed; one of
+//! `tick::SLOW_PASS` or longer is said in `makibad.log` as `makibad: close of <task>: <step> took
+//! <n> s` (Issue 725), so a stopped tick names the step that held it.
 
 use super::prepare::Places;
 use super::run_repo;
@@ -34,6 +39,7 @@ use crate::spec::{AGENT_SECRETARY, TAG_ORG, TAG_SPAWN, TAG_TASK_ID};
 use rusqlite::params;
 use std::path::Path;
 use std::process::Command;
+use std::time::Instant;
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 
@@ -48,6 +54,22 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
     out.ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// Run the close's step `step` of `task` (Issue 725): a step of `tick::SLOW_PASS` or longer is said
+/// on standard error (`makibad.log`), so a stopped tick names the step that held it. What the
+/// step returns is returned unchanged.
+fn timed<T>(task: &str, step: &str, f: impl FnOnce() -> T) -> T {
+    let at = Instant::now();
+    let out = f();
+    let took = at.elapsed();
+    if took >= super::tick::SLOW_PASS {
+        eprintln!(
+            "makibad: close of {task}: {step} took {:.1} s",
+            took.as_secs_f64()
+        );
+    }
+    out
 }
 
 /// The paths Claude Code's sandbox masks inside a worker's work tree (Issue 318). A session that
@@ -219,7 +241,11 @@ impl Close {
             .map_err(db)?;
         let spawns: Vec<&str> = launches.iter().map(|l| l.0.as_str()).collect();
 
-        if !self.end_terminals(base, &j.task, &spawns) {
+        let ended = timed(&j.task, "ending the terminals", || {
+            super::crash::hold("close_terminals");
+            self.end_terminals(base, &j.task, &spawns)
+        });
+        if !ended {
             return Ok(false);
         }
         w.conn()
@@ -245,17 +271,22 @@ impl Close {
         // Each launch's own temporary folder (Issue 243).
         let tmp_root = super::prepare::tmp_root(&self.places.settings);
         for (.., id) in &launches {
-            run_repo::take_out(
-                &tmp_root,
-                &super::prepare::tmp_dir(&self.places.settings, *id),
-            )?;
+            timed(&j.task, &format!("take-out of tmp {id}"), || {
+                run_repo::take_out(
+                    &tmp_root,
+                    &super::prepare::tmp_dir(&self.places.settings, *id),
+                )
+            })?;
         }
         super::crash::point("close_removed");
 
         if j.task.is_empty() || j.task.starts_with('.') || j.task.contains(['/', '\\']) {
             return Err(format!("task id {:?} is not a plain name", j.task));
         }
-        match std::fs::remove_file(self.places.settings.join(format!("{}.json", j.task))) {
+        let settings = self.places.settings.join(format!("{}.json", j.task));
+        match timed(&j.task, "the settings file delete", || {
+            std::fs::remove_file(&settings)
+        }) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
             _ => Ok(true),
         }
@@ -312,13 +343,16 @@ impl Close {
                 }
                 if gitdir.join("HEAD").is_file() {
                     if !j.abandon
-                        && let Some(why) = unpushed(&gitdir, path, &repo, &j.branch)
+                        && let Some(why) = timed(&j.task, "the unpushed check", || {
+                            super::crash::hold("close_git");
+                            unpushed(&gitdir, path, &repo, &j.branch)
+                        })
                     {
                         return Err(why);
                     }
-                    keep(&gitdir, path, &repo, j)?;
+                    timed(&j.task, "keep", || keep(&gitdir, path, &repo, j))?;
                 }
-                return run_repo::take_out(&git_root, &gitdir);
+                return take_out(j, &git_root, &gitdir);
             }
             Err(e) => return Err(format!("{}: {e}", path.display())),
             Ok(_) => {}
@@ -339,25 +373,40 @@ impl Close {
                 if e.file_name() == "out" {
                     continue;
                 }
-                run_repo::take_out_entry(top, &real, &e.path())?;
+                let entry = e.path();
+                timed(&j.task, &format!("take-out of {}", entry.display()), || {
+                    run_repo::take_out_entry(top, &real, &entry)
+                })?;
             }
             return Ok(());
         }
         if !j.abandon
-            && let Some(why) = unsaved(&gitdir, &real, &repo, &j.branch)
+            && let Some(why) = timed(&j.task, "the unsaved check", || {
+                super::crash::hold("close_git");
+                unsaved(&gitdir, &real, &repo, &j.branch)
+            })
         {
             return Err(why);
         }
         // The git folder decides, not the work tree's `.git` file, which the worker can delete.
         if gitdir.join("HEAD").is_file() {
-            keep(&gitdir, &real, &repo, j)?;
+            timed(&j.task, "keep", || keep(&gitdir, &real, &repo, j))?;
         }
-        run_repo::take_out(top, &real)?;
-        run_repo::take_out(&git_root, &gitdir)?;
+        take_out(j, top, &real)?;
+        take_out(j, &git_root, &gitdir)?;
         // A worktree of the clone from before Issue 241 leaves an entry there.
-        git(&repo, &["worktree", "prune"]);
+        timed(&j.task, "git worktree prune", || {
+            git(&repo, &["worktree", "prune"])
+        });
         Ok(())
     }
+}
+
+/// `run_repo::take_out` of `path` from `top`, timed as the close's step `take-out of <path>`.
+fn take_out(j: &Job, top: &Path, path: &Path) -> std::result::Result<(), String> {
+    timed(&j.task, &format!("take-out of {}", path.display()), || {
+        run_repo::take_out(top, path)
+    })
 }
 
 /// The run's commits, kept in the project's repository before the run's own repository goes: the

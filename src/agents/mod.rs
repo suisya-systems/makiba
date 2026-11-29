@@ -426,6 +426,11 @@ pub trait Agent: Send + Sync {
     /// True when this program can take a channel push; when false a delivery goes by the wake
     /// line and the box.
     fn has_channel(&self) -> bool;
+    /// The size in tokens of the conversation `session` that runs in `folder`, as the program
+    /// last reported it (Issue 275); `None` when it cannot be read.
+    fn context_tokens(&self, _folder: &Path, _session: &str) -> Option<u64> {
+        None
+    }
 }
 
 #[cfg(test)]

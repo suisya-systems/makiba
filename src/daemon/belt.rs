@@ -1176,6 +1176,26 @@ fn recorded_head(w: &StateWriter, repo: &str, pr: i64) -> Result<Option<String>>
         .optional()?)
 }
 
+/// Issue 707: an `acceptance_gate` refusal `e` whose only cause is that the person merges in the
+/// GitHub web UI, which does not count for the pause of two refusals in a row: a passed diff
+/// review of the head, no merge order, no unapproved change to the language check, no acceptance
+/// failure without the person's approval, and a verdict that is `tests_edited` on passed CI,
+/// `no_manifest` (judged only on passed CI), or the owner's lift of a head whose CI passed. A
+/// field the row lacks makes it NULL, which the caller reads as not web-UI-only.
+const WEB_UI_ONLY: &str = "json_extract(e.payload_json, '$.review.state') = 'passed'
+    AND json_type(e.payload_json, '$.merge_order') IS NULL
+    AND (json_type(e.payload_json, '$.language_check') IS NULL
+         OR json_extract(e.payload_json, '$.language_check.approved') IS NOT NULL)
+    AND (json_type(e.payload_json, '$.acceptance_failures') IS NULL
+         OR json_type(e.payload_json, '$.approved_in') IS NOT NULL)
+    AND ((json_extract(e.payload_json, '$.verdict') = 'tests_edited'
+          AND json_extract(e.payload_json, '$.result') = 'passed')
+         OR (json_extract(e.payload_json, '$.verdict') = 'no_manifest'
+             AND json_extract(e.payload_json, '$.result') = 'no_manifest')
+         OR (json_extract(e.payload_json, '$.verdict') = 'rejected'
+             AND json_extract(e.payload_json, '$.reason') LIKE '%: the owner''s lift'
+             AND json_extract(e.payload_json, '$.reason') NOT LIKE 'no passed ci_completed%'))";
+
 /// What the gate found about a range task's pull request, to be written as a stop.
 pub(super) struct GateStop<'a> {
     pub task: &'a str,
@@ -1360,7 +1380,7 @@ fn gate_stop_asking(
                 s.task,
                 sentence(s.reason)
             ),
-            if_yes: "It lands with those edits (under merge_approval_mode acceptance you merge it yourself in the GitHub web UI).".into(),
+            if_yes: "It lands with those edits: under merge_approval_mode acceptance makibad lands it when nothing else stops it. Answer with your own makiba answer <id> yes: an answer the secretary relays does not count.".into(),
             if_no: "The secretary sends the worker back to leave those tests as they were.".into(),
             recommend: "None: read the diff of those tests.",
             why: "Only a reading tells a test repaired from a test weakened to pass.",
@@ -1399,7 +1419,7 @@ fn gate_stop_asking(
                 s.task,
                 sentence(s.reason)
             ),
-            if_yes: "The secretary asks makibad to merge it (merge request); you approve the pending merge entry with your key (makiba merge approve <id>), which shows the diff stat.".into(),
+            if_yes: "Answer with your own makiba answer <id> yes (an answer the secretary relays does not count; under merge_approval_mode acceptance it is what lets edited tests named here land); the secretary asks makibad to merge it (merge request), and you approve the pending merge entry with your key (makiba merge approve <id>), which shows the diff stat of those test files.".into(),
             if_no: "The secretary sends the worker back to leave those test files as the test commit had them, or to make a new test commit on the current base.".into(),
             recommend: "None: read the diff of those test files in the pending merge entry.",
             why: "No rule tells a helper repaired from a helper weakened to pass; only a reading does.",
@@ -1454,6 +1474,7 @@ fn gate_stop_asking(
                     AND json_extract(e.payload_json, '$.allow') = 0
                     AND coalesce(json_extract(e.payload_json, '$.verdict'),
                                  json_extract(e.payload_json, '$.result'), '') != 'unavailable'
+                    AND NOT coalesce(({WEB_UI_ONLY}), 0)
                     AND json_extract(e.payload_json, '$.head') = coalesce(
                       (SELECT json_extract(p.payload_json, '$.head_oid') FROM events p
                        WHERE p.kind IN ('pr_opened', 'fix_pushed') AND p.id < e.id
