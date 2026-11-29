@@ -125,8 +125,9 @@ impl Stub {
             .is_none_or(|org| t.tags.get("makiba.org") == Some(org))
     }
 
-    /// From now on `send` types the text and then fails with `unavailable`, as a base whose answer
-    /// timed out after the text was taken: the outcome is not known to the caller.
+    /// From now on `send` types the text and then fails as the base's client does when the answer
+    /// timed out after the text was taken (`Unavailable`, kind `read`): the outcome is not known
+    /// to the caller.
     pub fn fail_sends_after_typing(&self) {
         self.lock().fail_after_typing = true;
     }
@@ -302,7 +303,7 @@ impl Base for Stub {
         if inner.fail_after_typing {
             return Err(error(
                 BaseError::Unavailable,
-                "unavailable",
+                "read",
                 "the answer timed out",
             ));
         }
