@@ -464,12 +464,7 @@ fn approval_key(dir: &Path, on_base: Result<Vec<String>, String>) -> Vec<String>
             needs.push(line);
         }
     };
-    // The live agents whose settings do not deny the key, as the ledger knows them.
-    let lacking = match read_only(dir) {
-        None => Ok(Vec::new()),
-        Some(c) => person_key::agents_without_approval_deny(&c, &dir.join("settings"), &key)
-            .map_err(|e| format!("cannot read the agents of the ledger: {e}")),
-    };
+    let lacking = lacking_deny(dir, &key);
     // The key's line, and whether it could not be printed (on stderr, for the person).
     let signer = |how: &str| match crate::cli::approval_signer_line(&key) {
         Ok(line) => (
@@ -513,54 +508,72 @@ fn approval_key(dir: &Path, on_base: Result<Vec<String>, String>) -> Vec<String>
                 Err(e) => say(format!("approval key: warning: {e}"), false, true),
             }
         }
-        Ok(false) => {
-            // A makibad already running may be one from before the key, whose launches would
-            // not deny it: the key is made only by an `up` that starts makibad itself.
-            let not_made = if !matches!(daemon_running(dir), Ok(false)) {
-                Some("makibad is running".to_string())
-            } else if let Err(e) = &on_base {
-                Some(e.clone())
-            } else if let Ok(agents) = &on_base
-                && !agents.is_empty()
-            {
-                // Their launches may come from a makiba before the key, or from another
-                // organization, whose ledger this `up` does not read.
-                Some(format!(
-                    "agents on the base may read it: {}",
-                    agents.join(", ")
-                ))
-            } else {
-                match &lacking {
-                    Ok(ids) if ids.is_empty() => None,
-                    Ok(ids) => Some(format!(
-                        "agents launched without its deny rule: {}",
-                        ids.join(" ")
-                    )),
-                    Err(e) => Some(e.clone()),
+        Ok(false) => match approval_refusal(dir, &on_base, &lacking) {
+            Some(why) => say(format!("approval key: not made: {why}; {way}"), false, true),
+            None => match person_key::make_approval(&key, &staging) {
+                Ok(_) => {
+                    let (line, failed) = signer("created");
+                    say(line, failed, failed);
                 }
-            };
-            match not_made {
-                Some(why) => say(format!("approval key: not made: {why}; {way}"), false, true),
-                None => match person_key::make_approval(&key, &staging) {
-                    Ok(()) => {
-                        let (line, failed) = signer("created");
-                        say(line, failed, failed);
-                    }
-                    Err(e) => say(
-                        format!(
-                            "approval key: cannot make {}: {e}; makiba merge approve cannot sign \
+                Err(e) => say(
+                    format!(
+                        "approval key: cannot make {}: {e}; makiba merge approve cannot sign \
                              an acceptance approval until it exists",
-                            key.display()
-                        ),
-                        true,
-                        true,
+                        key.display()
                     ),
-                },
-            }
-        }
+                    true,
+                    true,
+                ),
+            },
+        },
         Err(e) => say(format!("approval key: {e}"), true, true),
     }
     needs
+}
+
+/// The live agents whose settings do not deny the approval key `key`, as the ledger of `dir`
+/// knows them.
+fn lacking_deny(dir: &Path, key: &Path) -> Result<Vec<String>, String> {
+    match read_only(dir) {
+        None => Ok(Vec::new()),
+        Some(c) => person_key::agents_without_approval_deny(&c, &dir.join("settings"), key)
+            .map_err(|e| format!("cannot read the agents of the ledger: {e}")),
+    }
+}
+
+/// Why `up` would not make the approval key now (Issue 590), or `None` when it would: the scan
+/// `up` and `makiba approval-key --make` (Issue 673) share. `on_base`: the agents on a base of
+/// this machine that may read it; `lacking`: the live agents launched without its deny rule.
+fn approval_refusal(
+    dir: &Path,
+    on_base: &Result<Vec<String>, String>,
+    lacking: &Result<Vec<String>, String>,
+) -> Option<String> {
+    // A makibad already running may be one from before the key, whose launches would
+    // not deny it: the key is made only by an `up` that starts makibad itself.
+    if !matches!(daemon_running(dir), Ok(false)) {
+        Some("makibad is running".to_string())
+    } else if let Err(e) = on_base {
+        Some(e.clone())
+    } else if let Ok(agents) = on_base
+        && !agents.is_empty()
+    {
+        // Their launches may come from a makiba before the key, or from another
+        // organization, whose ledger this `up` does not read.
+        Some(format!(
+            "agents on the base may read it: {}",
+            agents.join(", ")
+        ))
+    } else {
+        match lacking {
+            Ok(ids) if ids.is_empty() => None,
+            Ok(ids) => Some(format!(
+                "agents launched without its deny rule: {}",
+                ids.join(" ")
+            )),
+            Err(e) => Some(e.clone()),
+        }
+    }
 }
 
 /// This organization's `makiba.org` tag: the state folder's absolute path, as `makibad` and
@@ -838,6 +851,181 @@ pub fn resume_as(
 }
 
 /// `makiba up [--no-secretary]`.
+/// `makiba approval-key --make` (Issue 673): the person makes the approval key when `up`'s scan
+/// would not. It refuses inside an agent or a terminal of the base, as `up` does, and when a key
+/// exists; it prints what the scan says, makes the key as `up` does (`person_key::make_approval`)
+/// and records the act: an `approval_key_made` event in the ledger, or, when the ledger cannot be
+/// written (a stalled `makibad`, a ledger busy or unreadable), a line in `approval-key.log` beside it.
+pub fn approval_key_make_main() -> ExitCode {
+    match approval_key_make() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err((kind, message)) => {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "makiba approval-key: {message}");
+            ExitCode::from(kind.exit_code() as u8)
+        }
+    }
+}
+
+/// A line on standard output; a closed output is ignored, so that no failure to print stops the
+/// verb between making the key and recording it.
+fn say(line: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
+
+fn approval_key_make() -> Result<(), Failure> {
+    if let Some(v) = agent_variable() {
+        return Err((
+            ErrorKind::Denied,
+            format!(
+                "{v} is set: this shell is inside an agent or a terminal of the base; run it from \
+                 a login shell"
+            ),
+        ));
+    }
+    let key = crate::cli::approval_key_path();
+    let staging = crate::cli::approval_staging_path();
+    let exists = || {
+        (
+            ErrorKind::Conflict,
+            format!("an approval key exists at {}: nothing made", key.display()),
+        )
+    };
+    if std::fs::symlink_metadata(&key).is_ok() {
+        return Err(exists());
+    }
+    let dir = daemon::state_dir();
+    std::fs::create_dir_all(&dir).map_err(unavailable("cannot create the state folder"))?;
+    // The scan `up` runs; with the stand-in base (`MAKIBA_BASE=stub`) no base is read, as in `up`.
+    let on_base = if std::env::var("MAKIBA_BASE").as_deref() == Ok("stub") {
+        Ok(Vec::new())
+    } else {
+        base_agents_that_may_read(&dir)
+    };
+    let scan = approval_refusal(&dir, &on_base, &lacking_deny(&dir, &key));
+    match &scan {
+        Some(why) => say(&format!("approval key: the scan says: not made: {why}")),
+        None => say("approval key: the scan says: it may be made"),
+    }
+    let made = person_key::make_approval(&key, &staging).map_err(|e| {
+        (
+            ErrorKind::Unavailable,
+            format!("cannot make {}: {e}", key.display()),
+        )
+    })?;
+    // Another `up` or `--make` put its key in place first: this one made nothing.
+    if !made {
+        return Err(exists());
+    }
+    let how = "created by approval-key --make";
+    let mut payload = serde_json::json!({"path": key.to_string_lossy(), "scan": scan});
+    let shown = match crate::cli::approval_signer_line(&key) {
+        Ok(line) => {
+            let shown = format!(
+                "approval key: {} ({how}); its line for .github/acceptance-approvers: {line}",
+                key.display()
+            );
+            payload["public"] = line.into();
+            shown
+        }
+        Err(e) => {
+            let shown = format!("approval key: {} ({how}); {e}", key.display());
+            payload["public"] = serde_json::Value::Null;
+            payload["public_error"] = e.into();
+            shown
+        }
+    };
+    // Recorded before anything more is printed.
+    let in_ledger = if daemon_running(&dir).unwrap_or(false)
+        && let Some((pid, age)) = stalled(&dir)
+    {
+        Err(format!(
+            "makibad pid {pid} is stalled (its heartbeat is {age:.0} s old) and may hold the \
+             ledger's write lock"
+        ))
+    } else {
+        with_ledger(&dir, |w| {
+            w.append_event(&crate::db::writer::NewEvent {
+                kind: "approval_key_made",
+                actor: Some("person"),
+                payload: Some(&payload),
+                ..Default::default()
+            })
+            .map_err(|e| (ErrorKind::Internal, e.to_string()))
+        })
+        .map_err(|(_, e)| e)
+    };
+    let recorded = match in_ledger {
+        Ok(id) => format!("approval key: recorded as event {id} (approval_key_made)"),
+        Err(ledger_error) => {
+            let log = dir.join("approval-key.log");
+            if let Err(e) = beside_the_ledger(&log, &payload, &ledger_error) {
+                say(&shown);
+                return Err((
+                    ErrorKind::Internal,
+                    format!(
+                        "the key {} is made but not recorded: not in the ledger ({ledger_error}), \
+                         not in {} ({e})",
+                        key.display(),
+                        log.display()
+                    ),
+                ));
+            }
+            format!(
+                "approval key: not recorded in the ledger: {ledger_error}; recorded in {}",
+                log.display()
+            )
+        }
+    };
+    say(&shown);
+    say(&recorded);
+    Ok(())
+}
+
+/// Append the record `payload` of `approval-key --make` to `log` (mode 0600), with the time and
+/// why the ledger did not take it.
+fn beside_the_ledger(
+    log: &Path,
+    payload: &serde_json::Value,
+    ledger_error: &str,
+) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let at = rusqlite::Connection::open_in_memory()
+        .and_then(|c| {
+            c.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
+                r.get::<_, String>(0)
+            })
+        })
+        .map_err(|e| format!("cannot read the time: {e}"))?;
+    let mut line = serde_json::json!({"kind": "approval_key_made", "at": at,
+                                      "ledger_error": ledger_error});
+    if let (Some(fields), Some(out)) = (payload.as_object(), line.as_object_mut()) {
+        for (k, v) in fields {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    // A link at the log's place is never followed: what it leads to is not the record's to
+    // chmod or write.
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(log)
+        .map_err(|e| e.to_string())?;
+    if !f.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err(format!("{} is not a regular file", log.display()));
+    }
+    // A log that was there already is made private too.
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| e.to_string())?;
+    writeln!(f, "{line}")
+        .and_then(|()| f.sync_all())
+        .map_err(|e| e.to_string())
+}
+
 pub fn main(args: &[String]) -> ExitCode {
     if args.iter().any(|a| a != "--no-secretary") {
         eprint!("makiba: bad arguments for up\n{USAGE}");

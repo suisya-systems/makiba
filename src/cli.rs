@@ -1,5 +1,6 @@
 //! The person's command (spec section 12), defined with clap. The verbs other than `up`, `down`,
-//! `status`, `events` and `approval-key` (run locally by `main.rs`) talk to
+//! `status`, `events` and `approval-key` (run locally by `main.rs`; `approval-key --make` in
+//! `up.rs`, which writes the ledger) talk to
 //! `makibad` over the person's socket only, with the content of the person key file as its key;
 //! with no file it sends no key. It never opens `state.db` (only `src/status_local.rs` does, for
 //! `status` and `events`), so it uses no database module.
@@ -548,7 +549,11 @@ pub enum Command {
         mode: Option<String>,
     },
     /// Print the approval key's line for `.github/acceptance-approvers`; changes nothing.
-    ApprovalKey,
+    ApprovalKey {
+        /// Make the key even when `makiba up`'s scan would not, and record it (Issue 673).
+        #[arg(long)]
+        make: bool,
+    },
     /// Run the acceptance gate for a pull request at a head; merges nothing.
     Gate {
         #[arg(long)]
@@ -589,7 +594,7 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
         | Command::Base { .. }
         | Command::Status { .. }
         | Command::Events { .. }
-        | Command::ApprovalKey => {
+        | Command::ApprovalKey { .. } => {
             return Err("this verb runs locally, not over the door".into());
         }
         Command::Dispatch {
