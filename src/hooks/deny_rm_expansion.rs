@@ -1,0 +1,470 @@
+//! `makiba hook deny-rm-expansion` (Issue 750): a `PreToolUse` hook on Bash, in the worker's
+//! settings, that refuses at once a recursive `rm` (`-r`, `-R`, a bundle such as `-rf`, or
+//! `--recursive`) whose path holds a variable (`$X`, `${X}`), a command substitution (`$(...)`,
+//! backticks) or a glob (`*`, `?`, `[`). Claude Code's own check stops such a command on a
+//! permission prompt, and the worker waits there until the prompt is refused; a refusal by this
+//! hook comes before that check and tells the worker what to do instead (line S-21).
+//!
+//! It reads the command text as a shell would cut it, far enough to tell a path that expands
+//! from a literal one: quotes (single, double) and backslashes, across lines; commands split at
+//! the unquoted separators; redirections and their operands set aside; the bodies of command
+//! substitutions, of `eval` and of `bash -c` (and `sh -c`, `zsh -c`, `dash -c`) read as commands
+//! too. An `rm` counts only where a command starts: after assignments, after the wrappers and
+//! reserved words in `SKIPPED`, after `xargs` and its options, or after find's `-exec`. A path
+//! that `rm` reads from elsewhere (`xargs rm -rf` with no path, a `find -delete`) is not seen.
+
+use super::Refusal;
+use serde_json::Value;
+
+/// The line this hook holds.
+const LINE: &str = "S-21";
+
+/// How deep substitutions and `eval`/`bash -c` bodies are read; deeper text is refused.
+const DEPTH: usize = 8;
+
+/// One word of a command: as written, as the shell reads it once quotes and escapes are gone,
+/// and whether the shell would expand it (an active `$`, a backtick or an unquoted glob).
+#[derive(Debug, Clone, Default)]
+struct Word {
+    raw: String,
+    text: String,
+    expands: bool,
+}
+
+type Command = Vec<Word>;
+
+/// Words that may stand before the command's name and are passed over.
+const SKIPPED: &[&str] = &[
+    "!", "{", "}", "then", "do", "else", "elif", "if", "while", "until", "time", "command", "exec",
+    "builtin", "nohup", "nice", "sudo", "doas", "env",
+];
+
+/// The options of `xargs` that take the next word as their value.
+const XARGS_VALUED: &[&str] = &["-I", "-n", "-P", "-L", "-s", "-d", "-E", "-a", "-i", "-l"];
+
+pub fn check(payload: &Value) -> Result<(), Refusal> {
+    if super::field(payload, "/tool_name") != "Bash" {
+        return Ok(());
+    }
+    let command = super::command(payload);
+    if command.is_empty() {
+        return Ok(());
+    }
+    let mut commands = Vec::new();
+    if !scan(&command, 0, &mut commands) {
+        return Err(Refusal::new(
+            LINE,
+            command.clone(),
+            "the command nests substitutions or eval too deep to read; remove what you made by literal paths, or leave it and say so in your report",
+        ));
+    }
+    for c in &commands {
+        if let Some((rm, word)) = expanding_rm(c) {
+            return Err(Refusal::new(
+                LINE,
+                rm,
+                "a recursive rm whose path holds a variable, a command substitution or a glob can delete more than you made, and stops on a permission prompt; remove what you made by literal paths, or leave it and say so in your report",
+            )
+            .at(word));
+        }
+    }
+    Ok(())
+}
+
+/// The commands of `text`, appended to `out`; the bodies of substitutions, `eval` and
+/// `bash -c` too. False when they nest deeper than `DEPTH`.
+fn scan(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
+    if depth > DEPTH {
+        return false;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut ok = true;
+    let mut mine: Vec<Command> = Vec::new();
+    let mut cmd: Command = Vec::new();
+    let mut word: Option<Word> = None;
+    // The next word is a redirection's operand, not an argument.
+    let mut operand = false;
+    let mut i = 0;
+    let end_word = |word: &mut Option<Word>, cmd: &mut Command, operand: &mut bool| {
+        if let Some(w) = word.take() {
+            if *operand {
+                *operand = false;
+            } else {
+                cmd.push(w);
+            }
+        }
+    };
+    let end_cmd = |cmd: &mut Command, out: &mut Vec<Command>| {
+        if !cmd.is_empty() {
+            out.push(std::mem::take(cmd));
+        }
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            ' ' | '\t' => {
+                end_word(&mut word, &mut cmd, &mut operand);
+                i += 1;
+            }
+            '\n' | ';' | '|' | '(' | ')' => {
+                end_word(&mut word, &mut cmd, &mut operand);
+                end_cmd(&mut cmd, &mut mine);
+                operand = false;
+                i += 1;
+            }
+            '&' if chars.get(i + 1) != Some(&'>') => {
+                end_word(&mut word, &mut cmd, &mut operand);
+                end_cmd(&mut cmd, &mut mine);
+                operand = false;
+                i += 1;
+            }
+            '&' | '>' | '<' => {
+                // A word of digits right before the operator is its descriptor, not an argument.
+                if word
+                    .as_ref()
+                    .is_some_and(|w| !w.raw.is_empty() && w.raw.chars().all(|d| d.is_ascii_digit()))
+                {
+                    word = None;
+                }
+                end_word(&mut word, &mut cmd, &mut operand);
+                while i < chars.len() && matches!(chars[i], '&' | '>' | '<' | '|') {
+                    i += 1;
+                }
+                operand = true;
+            }
+            '#' if word.is_none() => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '\\' => {
+                let w = word.get_or_insert_with(Word::default);
+                match chars.get(i + 1) {
+                    // A continued line.
+                    Some('\n') => {}
+                    Some(&n) => {
+                        w.raw.push(c);
+                        w.raw.push(n);
+                        w.text.push(n);
+                    }
+                    None => w.raw.push(c),
+                }
+                i += 2;
+            }
+            '\'' => {
+                let w = word.get_or_insert_with(Word::default);
+                let close = (i + 1..chars.len())
+                    .find(|&j| chars[j] == '\'')
+                    .unwrap_or(chars.len());
+                w.raw.extend(&chars[i..(close + 1).min(chars.len())]);
+                w.text.extend(&chars[i + 1..close]);
+                i = close + 1;
+            }
+            '"' => {
+                let w = word.get_or_insert_with(Word::default);
+                w.raw.push(c);
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    match chars[i] {
+                        '\\' if i + 1 < chars.len() => {
+                            let n = chars[i + 1];
+                            w.raw.push('\\');
+                            w.raw.push(n);
+                            if !matches!(n, '$' | '`' | '"' | '\\' | '\n') {
+                                w.text.push('\\');
+                            }
+                            if n != '\n' {
+                                w.text.push(n);
+                            }
+                            i += 2;
+                        }
+                        '$' | '`' => {
+                            let (next, inner) = expansion(&chars, i, depth, out);
+                            ok &= inner;
+                            w.expands |= next > i + 1 || chars[i] == '`';
+                            w.raw.extend(&chars[i..next]);
+                            w.text.extend(&chars[i..next]);
+                            i = next;
+                        }
+                        d => {
+                            w.raw.push(d);
+                            w.text.push(d);
+                            i += 1;
+                        }
+                    }
+                }
+                if i < chars.len() {
+                    w.raw.push('"');
+                    i += 1;
+                }
+            }
+            '$' | '`' => {
+                let w = word.get_or_insert_with(Word::default);
+                let (next, inner) = expansion(&chars, i, depth, out);
+                ok &= inner;
+                w.expands |= next > i + 1 || c == '`';
+                w.raw.extend(&chars[i..next]);
+                w.text.extend(&chars[i..next]);
+                i = next;
+            }
+            '*' | '?' | '[' => {
+                let w = word.get_or_insert_with(Word::default);
+                w.expands = true;
+                w.raw.push(c);
+                w.text.push(c);
+                i += 1;
+            }
+            _ => {
+                let w = word.get_or_insert_with(Word::default);
+                w.raw.push(c);
+                w.text.push(c);
+                i += 1;
+            }
+        }
+    }
+    end_word(&mut word, &mut cmd, &mut operand);
+    end_cmd(&mut cmd, &mut mine);
+    // The bodies of eval and bash -c, as commands of their own.
+    let mut bodies = Vec::new();
+    for c in &mine {
+        let start = name_at(c, 0);
+        let Some(name) = c.get(start) else { continue };
+        let base = basename(&name.text);
+        if base == "eval" {
+            let rest: Vec<&str> = c[start + 1..].iter().map(|w| w.text.as_str()).collect();
+            bodies.push(rest.join(" "));
+        } else if matches!(base, "bash" | "sh" | "zsh" | "dash")
+            && let Some(at) = c[start + 1..].iter().position(|w| {
+                w.text.starts_with('-') && !w.text.starts_with("--") && w.text.contains('c')
+            })
+            && let Some(body) = c.get(start + 2 + at)
+        {
+            bodies.push(body.text.clone());
+        }
+    }
+    out.extend(mine);
+    for b in bodies {
+        ok &= scan(&b, depth + 1, out);
+    }
+    ok
+}
+
+/// The expansion that starts at `chars[i]` (`$` or a backtick): the index after it, and whether
+/// a command body inside it could be read. A body (`$(...)`, backticks) is scanned into `out`.
+fn expansion(chars: &[char], i: usize, depth: usize, out: &mut Vec<Command>) -> (usize, bool) {
+    if chars[i] == '`' {
+        let mut j = i + 1;
+        while j < chars.len() && chars[j] != '`' {
+            j += if chars[j] == '\\' { 2 } else { 1 };
+        }
+        let body: String = chars[i + 1..j.min(chars.len())].iter().collect();
+        let ok = scan(&body, depth + 1, out);
+        return ((j + 1).min(chars.len()), ok);
+    }
+    match chars.get(i + 1) {
+        Some('(') => {
+            let close = closing(chars, i + 2, '(', ')');
+            let body: String = chars[i + 2..close.min(chars.len())].iter().collect();
+            // `$((...))` is arithmetic; reading it as commands only leans to refusing.
+            let ok = scan(&body, depth + 1, out);
+            ((close + 1).min(chars.len()), ok)
+        }
+        Some('{') => {
+            let close = closing(chars, i + 2, '{', '}');
+            ((close + 1).min(chars.len()), true)
+        }
+        Some(&n) if n.is_ascii_alphanumeric() || "_@*#?$!-".contains(n) => {
+            let mut j = i + 2;
+            if n.is_ascii_alphabetic() || n == '_' {
+                while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                    j += 1;
+                }
+            }
+            (j, true)
+        }
+        // A `$` the shell keeps as it is.
+        _ => (i + 1, true),
+    }
+}
+
+/// The index of the `close` that ends a group opened just before `from`, past nested groups,
+/// quotes and escapes; the end of the text when it does not close.
+fn closing(chars: &[char], from: usize, open: char, close: char) -> usize {
+    let mut depth = 0usize;
+    let mut j = from;
+    while j < chars.len() {
+        match chars[j] {
+            '\\' => j += 1,
+            '\'' => {
+                j += 1;
+                while j < chars.len() && chars[j] != '\'' {
+                    j += 1;
+                }
+            }
+            '"' => {
+                j += 1;
+                while j < chars.len() && chars[j] != '"' {
+                    if chars[j] == '\\' {
+                        j += 1;
+                    }
+                    j += 1;
+                }
+            }
+            c if c == open => depth += 1,
+            c if c == close => {
+                if depth == 0 {
+                    return j;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    chars.len()
+}
+
+fn basename(text: &str) -> &str {
+    text.rsplit('/').next().unwrap_or(text)
+}
+
+/// Whether `w` is an assignment `NAME=value`.
+fn assignment(w: &Word) -> bool {
+    let Some((name, _)) = w.text.split_once('=') else {
+        return false;
+    };
+    let name = name.strip_suffix('+').unwrap_or(name);
+    !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The index of the command's name in `c`, from `from`: past assignments, the words of
+/// `SKIPPED` with their options, and `xargs` with its options.
+fn name_at(c: &[Word], from: usize) -> usize {
+    let mut i = from;
+    while let Some(w) = c.get(i) {
+        let base = basename(&w.text);
+        if assignment(w) {
+            i += 1;
+        } else if SKIPPED.contains(&base) || base == "xargs" {
+            i += 1;
+            while let Some(o) = c.get(i) {
+                if o.text.starts_with('-') && o.text.len() > 1 {
+                    i += 1;
+                    if base == "xargs" && XARGS_VALUED.contains(&o.text.as_str()) {
+                        i += 1;
+                    }
+                } else if base == "env" && assignment(o) {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+        } else {
+            return i;
+        }
+    }
+    i
+}
+
+/// The recursive rm of command `c` whose path expands, if there is one: the rm as written, and
+/// the path that expands.
+fn expanding_rm(c: &[Word]) -> Option<(String, String)> {
+    let mut starts = vec![name_at(c, 0)];
+    // find's -exec, -execdir, -ok and -okdir run a command of their own.
+    for (j, w) in c.iter().enumerate() {
+        if matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+            starts.push(name_at(c, j + 1));
+        }
+    }
+    for s in starts {
+        let Some(name) = c.get(s) else { continue };
+        if basename(&name.text) != "rm" {
+            continue;
+        }
+        let mut recursive = false;
+        let mut options = true;
+        let mut expanding = None;
+        let mut end = c.len();
+        for (j, w) in c.iter().enumerate().skip(s + 1) {
+            if matches!(w.text.as_str(), ";" | "+") && !w.expands {
+                end = j;
+                break;
+            }
+            if options && w.text == "--" {
+                options = false;
+            } else if options && w.text.starts_with("--") {
+                recursive |= w.text == "--recursive";
+            } else if options && w.text.starts_with('-') && w.text.len() > 1 {
+                recursive |= w.text[1..].chars().any(|ch| ch == 'r' || ch == 'R');
+            } else if w.expands && expanding.is_none() {
+                expanding = Some(w.raw.clone());
+            }
+        }
+        if recursive && let Some(path) = expanding {
+            let shown: Vec<&str> = c[s..end].iter().map(|w| w.raw.as_str()).collect();
+            return Some((shown.join(" "), path));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check;
+    use serde_json::json;
+
+    fn refused(command: &str) -> bool {
+        check(&json!({"tool_name": "Bash", "tool_input": {"command": command}})).is_err()
+    }
+
+    #[test]
+    fn expanding_paths_of_a_recursive_rm_are_refused() {
+        for c in [
+            "rm -rf \"$TMPDIR\"/*",
+            "rm -rf $TMPDIR/build",
+            "rm -rf ${TMPDIR}/x",
+            "rm -r $(mktemp -d)",
+            "rm -R `pwd`/x",
+            "rm --recursive /tmp/a*",
+            "rm -fr /tmp/a?",
+            "rm -rf /tmp/[ab]",
+            "rm -f -r \"$X\"",
+            "/bin/rm -rf $X",
+            "for d in a b; do rm -rf \"$d\"; done",
+            "rm -rf \"\n$X\"",
+            "echo \"$(rm -rf \"$X\")\"",
+            "rm -rf>/dev/null \"$X\"",
+            "rm -rf 2>/dev/null $X",
+            "X=1 sudo rm -rf $X",
+            "bash -c 'rm -rf $X'",
+            "eval \"rm -rf \\$X\"",
+            "find . -name x -exec rm -rf {}/* \\;",
+            "xargs -n 1 rm -rf $X",
+            "cd a && rm -rf ./*",
+            "rm -rf -- $X",
+        ] {
+            assert!(refused(c), "{c:?} passed");
+        }
+    }
+
+    #[test]
+    fn literal_paths_and_other_commands_pass() {
+        for c in [
+            "rm -rf /tmp/a/build target/debug",
+            "rm -rf /tmp/\\$X /tmp/\\*",
+            "rm -rf '/tmp/$X' '/tmp/*'",
+            "echo rm -rf \"$X\"",
+            "rm -f $TMPDIR/x.log",
+            "rm $X",
+            "ls $X/*; rm -rf /tmp/a",
+            "rm -rf /tmp/a # $X",
+            "git commit -m 'rm -rf $X'",
+            "rm -rf /tmp/a 2>&1",
+            "echo $",
+        ] {
+            assert!(!refused(c), "{c:?} refused");
+        }
+    }
+}

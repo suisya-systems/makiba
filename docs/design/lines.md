@@ -63,6 +63,7 @@ Steps the person or a skill decided for a task or a range, written in a brief or
 | S-17 A refused host is reported blocked, not routed around. | The worker rules. | The strict network list: `tests/network_allowlist.rs::a_workers_settings_hold_the_strict_list_and_exactly_the_projects_host`. The report: `Open`. |
 | S-18 A pushed branch is never rebased or amended; the fix goes on top. | A range brief. | `Open` |
 | S-19 A range's tasks go in as its slots free, and its stops are the range's. | The person, through a range. | `tests/belt.rs`, `tests/belt_stops.rs` |
+| S-21 A worker's recursive rm names only literal paths; what it made is removed by literal paths, or left and said in the report. | The worker rules, the delegate skill's brief. | `hook deny-rm-expansion`, `roles/worker/settings.json: hook deny-rm-expansion`, `tests/worker_rm_expansion.rs::a_recursive_rm_with_a_variable_a_substitution_or_a_glob_is_refused_at_once`, `tests/worker_rm_expansion.rs::a_recursive_rm_of_literal_paths_passes`. A path rm reads from elsewhere (xargs rm with no path, find -delete) is not seen. |
 
 ## Deny rules that refuse without a reason
 
