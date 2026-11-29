@@ -58,7 +58,11 @@ name differs only in case (`Example-Org/Repo.md`) is reported as an error, not r
    free, smaller effort, milestone, most recently updated). The order is made over all candidates
    before the list is cut to its length.
 3. A candidate naming no clause comes after those that do, in the carried order. A clause number
-   the ledger does not have counts as naming none, and the candidate says so in its signals.
+   the ledger does not have counts as naming none, and the candidate says so in its signals. An
+   Issue with a `## Goal clause` section but no list line `- G<number> ...` in it that the scan can
+   read (a bare `G2 ...` line, an empty section, a number too large) is not read as naming none:
+   it is left out of the candidates, with the kind `goal_clause_unreadable` and the line it read
+   (Issue 684).
 4. With the candidates the scan reports each ledgered project's clauses (heading and unmet-if
    lines), so the secretary can say in conversation which clause a candidate serves.
 
