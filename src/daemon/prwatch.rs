@@ -2726,6 +2726,8 @@ fn stay_queue(
         Some(true) => {
             if hand {
                 request_dequeue(w, r, &head, key)?;
+            } else {
+                tell_hand_unmergeable(w, r, &head)?;
             }
             Ok(QueueStep::Clear(stay))
         }
@@ -2823,6 +2825,36 @@ fn request_dequeue(w: &StateWriter, r: &MergeRead, head: &str, key: DequeueKey) 
         run_task_id: Some(&r.f.task),
         ..Default::default()
     })?;
+    Ok(())
+}
+
+/// In the caller's transaction, with `MAKIBA_UNMERGEABLE_HAND` off (Issue 618): for a read in the
+/// queue at `head` of a stay queued outside makibad whose entry is `UNMERGEABLE`, one notice to the
+/// secretary naming the pull request and its head, once per head: a stored notice of the same
+/// pull request and head (its first words) means nothing is written.
+fn tell_hand_unmergeable(w: &StateWriter, r: &MergeRead, head: &str) -> Result<()> {
+    if r.entry.as_ref().and_then(|e| e["state"].as_str()) != Some("UNMERGEABLE") {
+        return Ok(());
+    }
+    let (repo, pr) = (r.f.repo.as_str(), r.f.pr);
+    let start = format!("{repo}#{pr} at {head} was queued outside makibad");
+    let told: bool = w.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM messages WHERE sender = 'makibad' AND recipient = ?1
+           AND kind = 'notice' AND lower(substr(body, 1, length(?2))) = lower(?2))",
+        params![AGENT_SECRETARY, start],
+        |q| q.get(0),
+    )?;
+    if told {
+        return Ok(());
+    }
+    super::door::notice(
+        w,
+        AGENT_SECRETARY,
+        &r.f.task,
+        &format!(
+            "{start} and its merge queue entry is UNMERGEABLE; makibad leaves it in the queue ({HAND_ENV} is not dequeue). Read why on the pull request and fix the cause, or take it out of the queue. https://github.com/{repo}/pull/{pr}"
+        ),
+    )?;
     Ok(())
 }
 
