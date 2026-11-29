@@ -32,30 +32,18 @@ struct Word {
     raw: String,
     text: String,
     expands: bool,
-    /// The unquoted `{` still open in the word, innermost last.
-    braces: Vec<Brace>,
+    /// Where in `text` each unquoted character that is no other kind of expansion stands, in
+    /// order: the only characters that can delimit a brace expansion.
+    plain: Vec<usize>,
     /// The word starts with an unquoted `~` and its tilde prefix, up to the first unquoted `/`,
     /// is still open and holds no quoted character.
     tilde: bool,
 }
 
-/// An open unquoted `{` of a word: where its body starts in the word's text, whether an
-/// unquoted `,` stands in it at its own level, and whether a quoted character does.
-#[derive(Debug, Clone, Default)]
-struct Brace {
-    start: usize,
-    comma: bool,
-    quoted: bool,
-}
-
 impl Word {
-    /// A quoted or escaped character joins the word: a tilde prefix holding it stays literal,
-    /// and so does a sequence `{x..y}` around it.
+    /// A quoted or escaped character joins the word: a tilde prefix holding it stays literal.
     fn quoted(&mut self) {
         self.tilde = false;
-        for b in &mut self.braces {
-            b.quoted = true;
-        }
     }
 
     /// An unquoted character `c` that is no other kind of expansion joins the word.
@@ -66,26 +54,42 @@ impl Word {
                 self.tilde = false;
                 self.expands = true;
             }
-            ',' => {
-                if let Some(b) = self.braces.last_mut() {
-                    b.comma = true;
-                }
-            }
-            '}' => {
-                if let Some(b) = self.braces.pop() {
-                    self.expands |= b.comma || (!b.quoted && sequence(&self.text[b.start..]));
-                }
-            }
             _ => {}
         }
+        self.plain.push(self.text.len());
         self.raw.push(c);
         self.text.push(c);
-        if c == '{' {
-            self.braces.push(Brace {
-                start: self.text.len(),
-                ..Brace::default()
-            });
+    }
+
+    /// Whether the word holds a brace expansion, found as bash finds one: from each unquoted
+    /// `{`, the first unquoted `}` at its own level that closes a body with an unquoted `,` at
+    /// that level, or a body that is a sequence with no quoted character. A `}` that closes
+    /// neither is passed over, and the `{` stays open.
+    fn braces(&self) -> bool {
+        let at = |k: usize| self.text[self.plain[k]..].chars().next().unwrap_or(' ');
+        for open in 0..self.plain.len() {
+            if at(open) != '{' {
+                continue;
+            }
+            let mut level = 0usize;
+            let mut comma = false;
+            for close in open + 1..self.plain.len() {
+                match at(close) {
+                    '{' => level += 1,
+                    '}' if level > 0 => level -= 1,
+                    '}' => {
+                        let body = &self.text[self.plain[open] + 1..self.plain[close]];
+                        let unquoted = body.chars().count() == close - open - 1;
+                        if comma || (unquoted && sequence(body)) {
+                            return true;
+                        }
+                    }
+                    ',' if level == 0 => comma = true,
+                    _ => {}
+                }
+            }
         }
+        false
     }
 }
 
@@ -178,8 +182,8 @@ fn scan(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
                     operand: &mut Option<Option<bool>>,
                     heredocs: &mut Vec<(String, bool, bool)>| {
         if let Some(mut w) = word.take() {
-            // A tilde prefix that runs to the word's end: `~`, `~user`.
-            w.expands |= w.tilde;
+            // A tilde prefix that runs to the word's end (`~`, `~user`), or a brace expansion.
+            w.expands |= w.tilde || w.braces();
             match operand.take() {
                 None => cmd.push(w),
                 Some(None) => {}
@@ -691,6 +695,10 @@ mod tests {
     fn braces_and_tilde() {
         let wrong: Vec<&str> = [
             ("rm -rf /tmp/{a,b}", true),
+            ("rm -rf /tmp/{a}b,c}", true),
+            ("rm -rf /tmp/{,{}}", true),
+            ("rm -rf /tmp/{a{b}c,d}", true),
+            ("rm -rf /tmp/{a}b} /tmp/{a}b,c /tmp/{a\\,b}", false),
             ("rm -rf /tmp/a{1..3}", true),
             ("rm -rf /tmp/{a..c}", true),
             ("rm -rf /tmp/{1..9..2}", true),
