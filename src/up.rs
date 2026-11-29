@@ -342,7 +342,21 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
         None => Ok(Vec::new()),
         Some(_) => base_agents_that_may_read(&dir),
     };
-    approval_key(&dir, on_base);
+    let needs_person = approval_key(&dir, on_base);
+    // Issue 664: what needs the person reaches the secretary as a notice and the person as a
+    // pending entry, written here, before makibad starts or beside a running one. A failed write
+    // does not stop `up`, as nothing in the key step does.
+    if !needs_person.is_empty()
+        && let Err((_, e)) = with_ledger(&dir, |w| {
+            daemon::door::up_needs_person(w, "approval_key", &needs_person)
+                .map_err(|e| (ErrorKind::Internal, e.to_string()))
+        })
+    {
+        eprintln!(
+            "approval key: the notice to the secretary was not written: {e}; tell the secretary \
+             the lines above"
+        );
+    }
     let internal = |e: crate::db::Error| (ErrorKind::Internal, e.to_string());
     // Suspended before the base is back: a makibad still running would otherwise see the stopped
     // workers' terminals missing on its reconnect and fail their runs first.
@@ -433,51 +447,88 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
 /// it exists, made when it is absent and nothing that could read it runs, its line printed. `up`
 /// goes on whatever happens here: without the key no approval can be signed. `on_base`: the
 /// agents running on a base of this machine that may read it (`base_agents_that_may_read`).
-fn approval_key(dir: &Path, on_base: Result<Vec<String>, String>) {
+/// Returns the lines printed that leave the person something to do (Issue 664), in order.
+fn approval_key(dir: &Path, on_base: Result<Vec<String>, String>) -> Vec<String> {
     let key = crate::cli::approval_key_path();
     let staging = crate::cli::approval_staging_path();
     let way = "run makiba down --secretary, then makiba up";
+    // Every line goes out as before, on its stream; the ones that need the person are kept.
+    let mut needs = Vec::new();
+    let mut say = |line: String, on_stderr: bool, needs_person: bool| {
+        if on_stderr {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+        if needs_person {
+            needs.push(line);
+        }
+    };
     let lacking = lacking_deny(dir, &key);
-    let print = |how: &str| match crate::cli::approval_signer_line(&key) {
-        Ok(line) => println!(
-            "approval key: {} ({how}); its line for .github/acceptance-approvers: {line}",
-            key.display()
+    // The key's line, and whether it could not be printed (on stderr, for the person).
+    let signer = |how: &str| match crate::cli::approval_signer_line(&key) {
+        Ok(line) => (
+            format!(
+                "approval key: {} ({how}); its line for .github/acceptance-approvers: {line}",
+                key.display()
+            ),
+            false,
         ),
-        Err(e) => eprintln!("approval key: {} ({how}); {e}", key.display()),
+        Err(e) => (
+            format!("approval key: {} ({how}); {e}", key.display()),
+            true,
+        ),
     };
     match person_key::keep_approval(&key, &staging) {
         Ok(true) => {
-            print("kept");
+            let (line, failed) = signer("kept");
+            say(line, failed, failed);
             match &lacking {
                 Ok(ids) if ids.is_empty() => {}
-                Ok(ids) => println!(
-                    "approval key: warning: agents launched without its deny rule: {}; {way}",
-                    ids.join(" ")
+                Ok(ids) => say(
+                    format!(
+                        "approval key: warning: agents launched without its deny rule: {}; {way}",
+                        ids.join(" ")
+                    ),
+                    false,
+                    true,
                 ),
-                Err(e) => println!("approval key: warning: {e}"),
+                Err(e) => say(format!("approval key: warning: {e}"), false, true),
             }
             match &on_base {
                 Ok(agents) if agents.is_empty() => {}
-                Ok(agents) => println!(
-                    "approval key: warning: agents on the base may read it: {}; {way}",
-                    agents.join(", ")
+                Ok(agents) => say(
+                    format!(
+                        "approval key: warning: agents on the base may read it: {}; {way}",
+                        agents.join(", ")
+                    ),
+                    false,
+                    true,
                 ),
-                Err(e) => println!("approval key: warning: {e}"),
+                Err(e) => say(format!("approval key: warning: {e}"), false, true),
             }
         }
         Ok(false) => match approval_refusal(dir, &on_base, &lacking) {
-            Some(why) => println!("approval key: not made: {why}; {way}"),
+            Some(why) => say(format!("approval key: not made: {why}; {way}"), false, true),
             None => match person_key::make_approval(&key, &staging) {
-                Ok(_) => print("created"),
-                Err(e) => eprintln!(
-                    "approval key: cannot make {}: {e}; makiba merge approve cannot sign an \
-                         acceptance approval until it exists",
-                    key.display()
+                Ok(_) => {
+                    let (line, failed) = signer("created");
+                    say(line, failed, failed);
+                }
+                Err(e) => say(
+                    format!(
+                        "approval key: cannot make {}: {e}; makiba merge approve cannot sign \
+                             an acceptance approval until it exists",
+                        key.display()
+                    ),
+                    true,
+                    true,
                 ),
             },
         },
-        Err(e) => eprintln!("approval key: {e}"),
+        Err(e) => say(format!("approval key: {e}"), true, true),
     }
+    needs
 }
 
 /// The live agents whose settings do not deny the approval key `key`, as the ledger of `dir`

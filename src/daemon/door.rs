@@ -1166,8 +1166,10 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
             "SELECT p.kind, p.status, r.task_id, p.question,
                     coalesce(json_extract(p.context_json, '$.by') = 'makibad'
                              AND json_extract(p.context_json, '$.range_id') IS NOT NULL, 0)
+                    OR (p.run_id IS NULL
+                        AND coalesce(json_extract(p.context_json, '$.by') = ?2, 0))
              FROM pending p LEFT JOIN runs r ON r.id = p.run_id WHERE p.id = ?1",
-            [id],
+            params![id, UP_BY],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
@@ -1202,7 +1204,8 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
         body.push_str(&format!("\nNote: {note}"));
     }
     // A stop makibad wrote itself (a gate refusal, a budget; belt.md section 5) is answered to
-    // the secretary, who acts on it; it may be a stop of a whole range, with no task.
+    // the secretary, who acts on it; it may be a stop of a whole range, with no task. So is an
+    // entry `makiba up` wrote for the person (Issue 664, `up_needs_person`), which has no run.
     if belt_stop && kind == "question" {
         return Ok(Some(Question {
             id,
@@ -1887,6 +1890,83 @@ pub(super) fn person_act(
         Some(task) => notice(w, crate::spec::AGENT_SECRETARY, task, body),
         None => notice_untasked(w, crate::spec::AGENT_SECRETARY, body),
     }
+}
+
+/// Who an entry `up_needs_person` writes is by (`context.by`).
+pub(crate) const UP_BY: &str = "makiba up";
+
+/// A failure of `makiba up` that needs the person (Issue 664): `lines` are the lines `up` printed
+/// for it, in order. In the caller's transaction: the person's pending entry for `subject`, with
+/// no run and `escalated` at once as a belt stop of a whole range is (`belt::stop`), or the one
+/// still open or escalated, whose `lines` and `background` become this `up`'s; then one notice to
+/// the secretary, who puts the entry to the person. `up` writes it itself, before makibad starts
+/// or beside a running one: the notice waits in `event_deliveries` for the secretary's channel or
+/// its `inbox`. Returns the entry's id.
+pub(crate) fn up_needs_person(
+    w: &StateWriter,
+    subject: &str,
+    lines: &[String],
+) -> crate::db::Result<i64> {
+    let printed = lines.join(" | ");
+    let background = format!("makiba up printed: {printed}");
+    let what = subject.replace('_', " ");
+    let known: Option<(i64, String)> = w
+        .conn()
+        .query_row(
+            "SELECT id, status FROM pending
+             WHERE run_id IS NULL AND kind = 'question' AND status IN ('open', 'escalated')
+               AND json_extract(context_json, '$.by') = ?1
+               AND json_extract(context_json, '$.subject') = ?2
+             ORDER BY id DESC LIMIT 1",
+            params![UP_BY, subject],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let tail = "Put it to the person with its id; their answer closes it and comes back to you. \
+                If they act without answering, withdraw it with pending withdraw.";
+    let (entry, body) = match known {
+        Some((id, status)) => {
+            w.conn().execute(
+                "UPDATE pending SET context_json = json_patch(context_json, ?1) WHERE id = ?2",
+                params![
+                    json!({"lines": lines, "background": background}).to_string(),
+                    id
+                ],
+            )?;
+            let body = format!(
+                "makiba up: the {what} needs the person again; pending entry {id} is still \
+                 {status}. makiba up printed: {printed}. {tail}"
+            );
+            (id, body)
+        }
+        None => {
+            let context = json!({
+                "by": UP_BY, "subject": subject, "to": crate::spec::AGENT_PERSON,
+                "lines": lines, "background": background,
+                "if_yes": "Once you have acted, the next makiba up makes or keeps the key with no warning.",
+                "if_no": "Without the key no acceptance approval can be signed; with a warning, an agent may read the key.",
+                "recommend": "Yes.",
+                "why": "makiba merge approve signs acceptance approvals only with a key no agent can read.",
+            });
+            w.conn().execute(
+                "INSERT INTO pending (run_id, kind, question, context_json, status)
+                 VALUES (NULL, 'question', ?1, ?2, 'escalated')",
+                params![
+                    "makiba up left the approval key needing you: will you act on what its lines \
+                     say (for most of them, run makiba down --secretary, then makiba up)?",
+                    context.to_string()
+                ],
+            )?;
+            let id = w.conn().last_insert_rowid();
+            let body = format!(
+                "makiba up: the {what} needs the person; pending entry {id} is escalated for \
+                 them. makiba up printed: {printed}. {tail}"
+            );
+            (id, body)
+        }
+    };
+    notice_untasked(w, crate::spec::AGENT_SECRETARY, &body)?;
+    Ok(entry)
 }
 
 fn message_row(

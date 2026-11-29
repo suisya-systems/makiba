@@ -82,6 +82,8 @@ What the range does not bound (review): a `dispatch` that names no range. That i
 | `active` to `paused` | `pause`; two launches of the range failed in a row (a verified launch resets the count); two refusals by the gate of different pull requests in a row (a merged one resets it). | Secretary, person, `makibad` |
 | `paused` to `active` | `resume`. | Person |
 
+Each change reaches the secretary, and through it the person (Issue 665). Every end is one notice from `makibad` to the secretary naming the range, the reason (the person's words or the read's error with it) and the runs of the range still open, except the secretary's own end (its own act) and `replaced` (the approval's notice names it). An end or pause that only the person can act on is a stop for the person (section 5, a pending entry `escalated` at once), whose notice is that one notice: `makibad`'s pause (line `pause`; the person's resume or end withdraws it), a `scan_error` end (line `ended`: whether a new range is proposed), and a budget end with Issues still inside (line `budget`, the budget's own key, written at the end if the budget was reached while nothing could be dispatched, for instance an Issue waiting for a dependency). The person's own pause or end needs no entry; the secretary's pause is the secretary's to put to the person.
+
 Once `budget_tasks` are all taken or `budget_hours` is past, nothing new is dispatched; the range stays `active` and is read as ending (each candidate `not_in` is `budget`, none `no_slot`) until its last task closes, and only then is it `ended` with that reason. "Ending" is that stretch, never a status of its own. In every case runs already dispatched go on to their own end: the secretary still pushes, merges per the mode and closes them. Nothing is abandoned by an ending.
 
 ## 3. The loop
@@ -127,9 +129,9 @@ The triage pass cannot serve the clock as it is (review): it scans only after a 
 | A worker asks | Nothing yet. | Answers what it can. What is the person's: `pending add` and `escalate`. |
 | An entry is escalated to the person | The run stops counting; slot free, in the escalate's transaction (4.1). | Puts the question to the person. |
 | The person answers | The run counts again from the answer. | Carries the answer (`answer`). |
-| A launch of the range fails | Counts failures in a row; at two, pauses the range and tells the secretary. | Tells the person. |
-| Budget taken or hours past | No new dispatch; the range ends when its last task closes. | Tells the person; open tasks go on. |
-| The person or the secretary pauses | No new dispatch. The person's pause, resume, end or skip writes the secretary a notice (Issue 612); the secretary's own does not. | Says so; open tasks go on. |
+| A launch of the range fails | Counts failures in a row; at two, pauses the range: a stop of line `pause` for the person, whose notice tells the secretary (Issue 665). | Puts it to the person. |
+| Budget taken or hours past | No new dispatch; the range ends when its last task closes, with one notice to the secretary (a stop of line `budget` when Issues are left inside, Issue 665). | Tells the person; open tasks go on. |
+| The person or the secretary pauses | No new dispatch. The person's pause, resume, end or skip writes the secretary a notice (Issue 612; the end's names the runs still open, Issue 665); the secretary's own does not. | Says so; open tasks go on. |
 | The secretary is renewed | Nothing: the range is in the records. The resume brief's fixed line tells the secretary to read `status` first, which shows every range with a live run. | Reads it. |
 | `makibad` restarts | Derives everything from the records on its next pass; a task id is dispatched once, so nothing goes in twice. | Nothing. |
 
