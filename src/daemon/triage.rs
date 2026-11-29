@@ -379,31 +379,26 @@ fn repo_with_git(
 /// than the recent merges of the follow-up axis, which an Issue built some merges back is behind.
 const BUILT_MERGES: usize = 100;
 
-/// The home Issue numbers a `#N` of `title` names: not one preceded by a word character or `/`
-/// (`owner/repo#N`, `a#1`), nor followed by one.
-fn title_refs(title: &str) -> BTreeSet<i64> {
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    let mut out = BTreeSet::new();
-    for (i, _) in title.match_indices('#') {
-        if title[..i]
-            .chars()
-            .next_back()
-            .is_some_and(|p| word(p) || p == '/')
-        {
-            continue;
-        }
-        let rest = &title[i + 1..];
-        let end = rest
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(rest.len());
-        if end == 0 || rest[end..].chars().next().is_some_and(word) {
-            continue;
-        }
-        if let Ok(n) = rest[..end].parse() {
-            out.insert(n);
-        }
+/// How `pr` names Issue `n` of `repo` as built, if it does: a home `#N` of its title or a ref of
+/// `repo` itself there (the refs reader's: `owner/repo-#N` is another repository's), or a
+/// closing keyword in its title or body, home or naming `repo`.
+fn built_how(pr: &Value, n: i64, repo: &str) -> Option<&'static str> {
+    let text = |k: &str| pr.get(k).and_then(Value::as_str).unwrap_or("");
+    let ours = |r: &str| r.eq_ignore_ascii_case(repo);
+    let title = text("title");
+    if wd::refs::home_refs(title).contains(&n)
+        || wd::refs::cross_tokens(title)
+            .iter()
+            .any(|(r, m)| *m == n && ours(r))
+    {
+        return Some("it names the Issue in its title");
     }
-    out
+    let whole = format!("{title}\n{}", text("body"));
+    (wd::refs::pr_close_refs(&whole).contains(&n)
+        || wd::refs::cross_keyword_refs(&whole, true)
+            .iter()
+            .any(|(r, m)| *m == n && ours(r)))
+    .then_some("it closes the Issue with a closing keyword")
 }
 
 /// Take out of `b` every open Issue that one of `merges` names as built: in its title or with a
@@ -420,19 +415,11 @@ fn take_built(b: &mut wd::Bundle, repo: &str, merges: &[Value]) -> Vec<Built> {
         };
         let created = text(issue, "createdAt");
         let hit = newest.iter().find_map(|pr| {
-            let (title, at) = (text(pr, "title"), text(pr, "mergedAt"));
+            let at = text(pr, "mergedAt");
             if !created.is_empty() && !at.is_empty() && created > at {
                 return None;
             }
-            let how = if title_refs(&title).contains(&n) {
-                "it names the Issue in its title"
-            } else if wd::refs::pr_close_refs(&format!("{title}\n{}", text(pr, "body")))
-                .contains(&n)
-            {
-                "it closes the Issue with a closing keyword"
-            } else {
-                return None;
-            };
+            let how = built_how(pr, n, repo)?;
             Some((pr.get("number").and_then(Value::as_i64)?, how))
         });
         let Some((pr, how)) = hit else {
@@ -981,6 +968,33 @@ mod tests {
             "https://github.com.evil.example/o/r",
         ] {
             assert_eq!(f(u), None, "{u}");
+        }
+    }
+
+    /// Issue 745: which merged pull requests name Issue 94 of `o/built` as built.
+    #[test]
+    fn a_merged_pr_names_an_issue_of_its_repository_as_built() {
+        let pr = |title: &str, body: &str| serde_json::json!({"title": title, "body": body});
+        let how = |p: &serde_json::Value| super::built_how(p, 94, "o/built");
+        for p in [
+            pr("Do it (#94)", ""),
+            pr("Do it (o/Built#94)", ""),
+            pr("Do it", "Closes #94"),
+            pr("Do it", "Closes o/built#94"),
+            pr("Do it", "Fixes https://github.com/o/built/issues/94"),
+        ] {
+            assert!(how(&p).is_some(), "{p}");
+        }
+        for p in [
+            pr("Port it (other/repo-#94)", ""),
+            pr("Port it (other/repo.#94)", ""),
+            pr("Port it (o/other#94)", ""),
+            pr("Do it (#945)", ""),
+            pr("Do it", "Closes o/other#94"),
+            pr("Do it", "This does not close #94 yet."),
+            pr("Do it", "Refs #94"),
+        ] {
+            assert_eq!(how(&p), None, "{p}");
         }
     }
 }
