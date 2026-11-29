@@ -468,7 +468,7 @@ fn approval_key(dir: &Path, on_base: Result<Vec<String>, String>) {
         Ok(false) => match approval_refusal(dir, &on_base, &lacking) {
             Some(why) => println!("approval key: not made: {why}; {way}"),
             None => match person_key::make_approval(&key, &staging) {
-                Ok(()) => print("created"),
+                Ok(_) => print("created"),
                 Err(e) => eprintln!(
                     "approval key: cannot make {}: {e}; makiba merge approve cannot sign an \
                          acceptance approval until it exists",
@@ -741,10 +741,18 @@ pub fn approval_key_make_main() -> ExitCode {
     match approval_key_make() {
         Ok(()) => ExitCode::SUCCESS,
         Err((kind, message)) => {
-            eprintln!("makiba approval-key: {message}");
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "makiba approval-key: {message}");
             ExitCode::from(kind.exit_code() as u8)
         }
     }
+}
+
+/// A line on standard output; a closed output is ignored, so that no failure to print stops the
+/// verb between making the key and recording it.
+fn say(line: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stdout(), "{line}");
 }
 
 fn approval_key_make() -> Result<(), Failure> {
@@ -759,11 +767,14 @@ fn approval_key_make() -> Result<(), Failure> {
     }
     let key = crate::cli::approval_key_path();
     let staging = crate::cli::approval_staging_path();
-    if std::fs::symlink_metadata(&key).is_ok() {
-        return Err((
+    let exists = || {
+        (
             ErrorKind::Conflict,
             format!("an approval key exists at {}: nothing made", key.display()),
-        ));
+        )
+    };
+    if std::fs::symlink_metadata(&key).is_ok() {
+        return Err(exists());
     }
     let dir = daemon::state_dir();
     std::fs::create_dir_all(&dir).map_err(unavailable("cannot create the state folder"))?;
@@ -775,32 +786,38 @@ fn approval_key_make() -> Result<(), Failure> {
     };
     let scan = approval_refusal(&dir, &on_base, &lacking_deny(&dir, &key));
     match &scan {
-        Some(why) => println!("approval key: the scan says: not made: {why}"),
-        None => println!("approval key: the scan says: it may be made"),
+        Some(why) => say(&format!("approval key: the scan says: not made: {why}")),
+        None => say("approval key: the scan says: it may be made"),
     }
-    person_key::make_approval(&key, &staging).map_err(|e| {
+    let made = person_key::make_approval(&key, &staging).map_err(|e| {
         (
             ErrorKind::Unavailable,
             format!("cannot make {}: {e}", key.display()),
         )
     })?;
+    // Another `up` or `--make` put its key in place first: this one made nothing.
+    if !made {
+        return Err(exists());
+    }
     let how = "created by approval-key --make";
-    // Read from the key in place: a concurrent `up` whose link came first made the key named.
     let mut payload = serde_json::json!({"path": key.to_string_lossy(), "scan": scan});
-    match crate::cli::approval_signer_line(&key) {
+    let shown = match crate::cli::approval_signer_line(&key) {
         Ok(line) => {
-            println!(
+            let shown = format!(
                 "approval key: {} ({how}); its line for .github/acceptance-approvers: {line}",
                 key.display()
             );
             payload["public"] = line.into();
+            shown
         }
         Err(e) => {
-            println!("approval key: {} ({how}); {e}", key.display());
+            let shown = format!("approval key: {} ({how}); {e}", key.display());
             payload["public"] = serde_json::Value::Null;
             payload["public_error"] = e.into();
+            shown
         }
-    }
+    };
+    // Recorded before anything more is printed.
     let in_ledger = if daemon_running(&dir).unwrap_or(false)
         && let Some((pid, age)) = stalled(&dir)
     {
@@ -820,15 +837,13 @@ fn approval_key_make() -> Result<(), Failure> {
         })
         .map_err(|(_, e)| e)
     };
-    match in_ledger {
-        Ok(id) => {
-            println!("approval key: recorded as event {id} (approval_key_made)");
-            Ok(())
-        }
+    let recorded = match in_ledger {
+        Ok(id) => format!("approval key: recorded as event {id} (approval_key_made)"),
         Err(ledger_error) => {
             let log = dir.join("approval-key.log");
-            beside_the_ledger(&log, &payload, &ledger_error).map_err(|e| {
-                (
+            if let Err(e) = beside_the_ledger(&log, &payload, &ledger_error) {
+                say(&shown);
+                return Err((
                     ErrorKind::Internal,
                     format!(
                         "the key {} is made but not recorded: not in the ledger ({ledger_error}), \
@@ -836,15 +851,17 @@ fn approval_key_make() -> Result<(), Failure> {
                         key.display(),
                         log.display()
                     ),
-                )
-            })?;
-            println!(
+                ));
+            }
+            format!(
                 "approval key: not recorded in the ledger: {ledger_error}; recorded in {}",
                 log.display()
-            );
-            Ok(())
+            )
         }
-    }
+    };
+    say(&shown);
+    say(&recorded);
+    Ok(())
 }
 
 /// Append the record `payload` of `approval-key --make` to `log` (mode 0600), with the time and
@@ -855,7 +872,7 @@ fn beside_the_ledger(
     ledger_error: &str,
 ) -> Result<(), String> {
     use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let at = rusqlite::Connection::open_in_memory()
         .and_then(|c| {
             c.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
@@ -875,6 +892,9 @@ fn beside_the_ledger(
         .append(true)
         .mode(0o600)
         .open(log)
+        .map_err(|e| e.to_string())?;
+    // A log that was there already is made private too.
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))
         .map_err(|e| e.to_string())?;
     writeln!(f, "{line}")
         .and_then(|()| f.sync_all())
