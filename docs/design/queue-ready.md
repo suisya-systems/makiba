@@ -189,6 +189,10 @@ judgement of a new head.
 
 Only the ready notice says "can be queued", so the phrase is the one ready signal.
 
+A ready head that no merge request names for the set time (15 minutes) is asked for by makibad
+itself, through the same gate, unless the secretary holds it (Issue 844,
+docs/design/auto-merge.md); the secretary is told afterwards.
+
 ### 3.6 The `BEHIND` sentence
 
 The CI notice's merge sentence for `BEHIND` (`prwatch.rs` `merge_sentence`) today tells the

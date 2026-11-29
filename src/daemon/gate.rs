@@ -38,7 +38,9 @@
 //! changed, added or deleted after it), `merged_tests` (a declared path head holds as git's clean
 //! merge of the test commit and the base: no condition (a) refusal) and `base_helpers` (a helper
 //! the base changed after the test commit's parent). A helper is no edited test; test
-//! infrastructure stays under condition (a).
+//! infrastructure stays under condition (a). Issue 739: a base helper the repository's acceptance
+//! check showed the declared test still failing with, without the fix, is recorded as
+//! `base_helpers_shown` and not asked (`split_base_helpers`).
 //!
 //! Merge order (Issue 331, docs/design/merge-order.md): a pull request whose own changes touch
 //! `landing::CHECKS` may add or tighten a check over `tests/`; `merge_order` reads, git only,
@@ -1149,6 +1151,9 @@ pub struct Verdict {
     pub helpers_changed: Vec<Change>,
     pub merged_tests: Vec<Change>,
     pub base_helpers: Vec<Change>,
+    /// Issue 739: the base's helpers the repository's acceptance check showed the declared test
+    /// still failing with, at the test commit (`split_base_helpers`): recorded, not asked.
+    pub base_helpers_shown: Vec<Change>,
     /// `git diff --stat` of those (test commit to head, test commit's parent to base), for the
     /// pending merge entry's text.
     pub helper_stats: Vec<String>,
@@ -1170,6 +1175,9 @@ pub struct Verdict {
     /// Issue 663: the person's yes to a `tests` stop of an earlier head that holds for this one
     /// (`tests_carry`): the pending entry's id and the head it was given at; `None` otherwise.
     pub tests_carried: Option<(i64, String)>,
+    /// Issue 843: the pending entries the person answered yes that name, in `edits_tests`, every
+    /// existing test this head edits (design-tests-approval.md); `None` otherwise.
+    pub tests_designed: Option<Vec<i64>>,
     /// Issue 730: the refusal of a head whose CI passed is the owner's lift (`evaluate_approved`):
     /// only the person merges it, in the GitHub web UI. The door records it on the
     /// `acceptance_gate` row, and the belt reads it there instead of the reason text.
@@ -1743,14 +1751,8 @@ pub fn evaluate(
     let check = repo_check(repo, base)?;
     // The job behind the name is the base's: neither the PR nor an older branch point may swap in
     // another one.
-    let workflows = |sha: &str| -> Result<Tree, Reject> {
-        Ok(tree(repo, sha)?
-            .into_iter()
-            .filter(|(p, _)| p.starts_with(WORKFLOWS))
-            .collect())
-    };
     if let Some(check) = &check
-        && workflows(base)? == workflows(head)?
+        && workflows(repo, base)? == workflows(repo, head)?
     {
         let at_head: Vec<String> = ci
             .check_runs(slug, head)?
@@ -1799,6 +1801,95 @@ pub fn evaluate(
         &bases_m.iter().next().map_or("", |b| &b[..b.len().min(12)])
     );
     Ok(())
+}
+
+/// The entries of `.github/workflows/` at `sha`.
+fn workflows(repo: &Path, sha: &str) -> Result<Tree, Reject> {
+    Ok(tree(repo, sha)?
+        .into_iter()
+        .filter(|(p, _)| p.starts_with(WORKFLOWS))
+        .collect())
+}
+
+/// Issue 739 (the owner's answer: the second example only): the base's helpers (`base_helpers`)
+/// the machine showed the declared test still failing with, without the fix, move to
+/// `base_helpers_shown`, and are no longer asked. The machine is the repository's acceptance check
+/// as path 1 of condition (b) trusts it (named in `.github/acceptance-check` at `base`, with
+/// `.github/workflows/` at head as at the base): its one run at head, whose log holds exactly one
+/// record of the base's `scripts/acceptance-check.sh` at column 0, `acceptance-check: base
+/// helpers shown failing <base> <path>...`, naming `base` and exactly the paths of
+/// `base_helpers` in their order. The checker built the test commit with those paths taken from
+/// that base and saw every declared test fail there. Anything else (no check, several runs, a
+/// log that cannot be read, no record or several, `not shown`, another base, other paths) moves
+/// nothing: the question is asked as before. A read that fails is never an error here.
+pub fn split_base_helpers(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    slug: &str,
+    ci: &mut Ci,
+    v: &mut Verdict,
+) {
+    if v.base_helpers.is_empty() {
+        return;
+    }
+    let Ok(Some(check)) = repo_check(repo, base) else {
+        return;
+    };
+    match (workflows(repo, base), workflows(repo, head)) {
+        (Ok(b), Ok(h)) if b == h => {}
+        _ => return,
+    }
+    let Ok(runs) = ci.check_run_ids(slug, head) else {
+        return;
+    };
+    let ids: Vec<i64> = runs
+        .iter()
+        .filter(|(k, _)| k.1 == check)
+        .map(|(_, (_, id))| *id)
+        .collect();
+    let [id] = ids.as_slice() else {
+        return;
+    };
+    let Ok(log) = ci.job_log(slug, *id) else {
+        return;
+    };
+    let records: Vec<&str> = checker_lines(&log)
+        .filter_map(|t| t.strip_prefix("base helpers "))
+        .collect();
+    let [record] = records.as_slice() else {
+        return;
+    };
+    let Some(rest) = record.strip_prefix("shown failing ") else {
+        return;
+    };
+    let mut words = rest.split(' ');
+    if words.next() != Some(base) {
+        return;
+    }
+    let paths: Vec<&str> = words.collect();
+    let asked: Vec<&str> = v.base_helpers.iter().map(|c| c.path.as_str()).collect();
+    if paths == asked {
+        v.base_helpers_shown = std::mem::take(&mut v.base_helpers);
+    }
+}
+
+/// The text of each line the acceptance checker printed in a downloaded job log, after
+/// `acceptance-check: ` (Issue 591, 4.1): a byte order mark at the start and a `\r` at a line's
+/// end are dropped, each line loses exactly one leading runner timestamp (RFC 3339, ending in
+/// `Z`) and the one space after it, and a line without one is not read. Only a line that then
+/// starts with `acceptance-check: ` at column 0 is the checker's: an indented line is the output
+/// of a test.
+fn checker_lines(log: &str) -> impl Iterator<Item = &str> {
+    let log = log.strip_prefix('\u{feff}').unwrap_or(log);
+    log.split('\n').filter_map(|raw| {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let (stamp, rest) = line.split_once(' ')?;
+        if !stamp.ends_with('Z') || super::prwatch::parse_time(stamp).is_none() {
+            return None;
+        }
+        rest.strip_prefix("acceptance-check: ")
+    })
 }
 
 /// The test commit and its declared paths, recorded in `v` with their digest and held to the
@@ -1854,19 +1945,8 @@ fn plain_token(t: &str) -> bool {
 /// `acceptance-check: ` at column 0 is the checker's: an indented line is the output of a test.
 /// `acceptance-check: not approvable`, a malformed `approvable` record or no record refuses.
 pub fn acceptance_records(log: &str) -> Result<Vec<String>, Reject> {
-    let log = log.strip_prefix('\u{feff}').unwrap_or(log);
     let mut set = BTreeSet::new();
-    for raw in log.split('\n') {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        let Some((stamp, rest)) = line.split_once(' ') else {
-            continue;
-        };
-        if !stamp.ends_with('Z') || super::prwatch::parse_time(stamp).is_none() {
-            continue;
-        }
-        let Some(text) = rest.strip_prefix("acceptance-check: ") else {
-            continue;
-        };
+    for text in checker_lines(log) {
         if text == "not approvable" {
             return reject(
                 "the acceptance check failed for a reason that is not approvable (acceptance-check: not approvable): the owner's lift",

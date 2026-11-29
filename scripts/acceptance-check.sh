@@ -369,7 +369,7 @@ tmp_root() { # tmp_root <resolved dir>: prints the temporary folder that holds i
 gitdir=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && gitdir=$(cd -P "$gitdir" && pwd -P) &&
   mkdir -p "$gitdir/acceptance-check" && work=$(mktemp -d "$gitdir/acceptance-check/run.XXXXXX") ||
   { no "cannot make a work folder under the repository's git folder"; finish; }
-trap 'git worktree remove --force "$work/t" >/dev/null 2>&1; git worktree remove --force "$work/h" >/dev/null 2>&1; rm -rf "$work"; rmdir "$gitdir/acceptance-check" 2>/dev/null' EXIT
+trap 'git worktree remove --force "$work/t" >/dev/null 2>&1; git worktree remove --force "$work/h" >/dev/null 2>&1; git worktree remove --force "$work/b" >/dev/null 2>&1; rm -rf "$work"; rmdir "$gitdir/acceptance-check" 2>/dev/null' EXIT
 if root=$(tmp_root "$work"); then
   if top=$(git rev-parse --show-toplevel 2>/dev/null) && top=$(cd -P "$top" && pwd -P) && ! tmp_root "$top" >/dev/null; then
     no "the git folder $gitdir is under a temporary folder ($root) while the checkout $top is not; declared tests would see a path the tests job does not"
@@ -512,6 +512,76 @@ while read -r kind t n; do
     no "$t does not pass at head $head: $res"
   fi
 done <<<"$tests"
+
+# The base's helpers (Issue 739): the test files the base changed after the test commit's parent
+# that are not test targets, not test infrastructure and not changed by the test commit (the set
+# the merge gate names as base_helpers, src/daemon/gate.rs helper_changes). The test commit is
+# built once more with them taken from the base, and the declared tests run there as at the test
+# commit: the declared test without the fix, on the base's helpers. The record says whether every
+# one still fails there; it changes no verdict, and the merge gate reads it from this job's log.
+base_helpers() { # NUL-delimited, sorted; fails when git fails
+  local f out
+  out=$(mktemp) || return 2
+  git diff --no-renames --name-only -z "$first^" "$base" >"$out" || { rm -f "$out"; return 2; }
+  while IFS= read -r -d '' f; do
+    [ -n "$f" ] && is_test_file "$f" && ! is_infra "$f" && [ -z "${in_test_commit[$f]+x}" ] && printf '%s\0' "$f"
+  done <"$out" | LC_ALL=C sort -z
+  rm -f "$out"
+}
+fails_at_m() { # fails_at_m <tree>: every declared test fails there, read as rule 3 reads the test commit
+  local kind t n cfg rc
+  while read -r kind t n; do
+    [ -n "$kind" ] || continue
+    if [ "$kind" = py ]; then
+      cfg=$(py_found "$1" "$t") || return 1
+      run_py "$1" "$t" "$cfg"; rc=$?
+      [ "$rc" -ne 0 ] && [ "$rc" -ne 5 ] || return 1
+      continue
+    fi
+    run_rs "$1" "$n" "the test commit with the base's helpers"; rc=$?
+    grep -qF "error: could not compile \`makiba\` (test \"$n\")" "$work/out" && continue
+    [ "$rc" -ne 0 ] && [ -n "$(ran)" ] && [ "$(ran)" != 0 ] || return 1
+  done <<<"$tests"
+}
+if [ -n "$tests" ] && based_list=$(mktemp); then
+  if base_helpers >"$based_list"; then
+    mapfile -d '' -t based <"$based_list"
+    if [ "${#based[@]}" -gt 0 ]; then
+      shown=1
+      for f in "${based[@]}"; do plain "$f" || shown=0; done
+      if [ "$shown" -eq 1 ] && git worktree add -q --detach "$work/b" "$first" >/dev/null 2>&1; then
+        # Each by its exact name (--literal-pathspecs: a name such as tests/common/*.py is no
+        # pattern), read from the base's tree entry itself (ls-tree, which looks up no object):
+        # a file entry is taken from the base, no entry is a deletion, and anything else (a
+        # folder, a submodule) or a lookup that fails is not shown, never taken as a subtree.
+        for f in "${based[@]}"; do
+          entry=
+          if ! git --literal-pathspecs ls-tree -z "$base" -- "$f" >"$based_list"; then
+            shown=0; continue
+          fi
+          IFS= read -r -d '' entry <"$based_list"
+          if [ -z "$entry" ]; then
+            rm -f "$work/b/$f" || shown=0
+          elif read -r mode type _ <<<"${entry%%$'\t'*}" && [ "${entry#*$'\t'}" = "$f" ] &&
+            [ "$type" = blob ] && [ "$mode" != 160000 ]; then
+            (cd "$work/b" && git --literal-pathspecs checkout -q "$base" -- "$f") || shown=0
+          else
+            shown=0
+          fi
+        done
+        [ "$shown" -eq 1 ] && fails_at_m "$work/b" || shown=0
+      else
+        shown=0
+      fi
+      if [ "$shown" -eq 1 ]; then
+        echo "acceptance-check: base helpers shown failing $base ${based[*]}"
+      else
+        echo "acceptance-check: base helpers not shown $base"
+      fi
+    fi
+  fi
+  rm -f "$based_list"
+fi
 
 for f in "${helpers_changed[@]}"; do
   echo "acceptance-check: test helper $f changed after the test commit; the person accepts it at the merge"

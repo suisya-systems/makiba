@@ -1,0 +1,171 @@
+# makibad asks for the merge of a ready head itself (Issue 844): a design
+
+Status: design, reviewed once (section 9), each finding answered in this text. Code is cited at 7a72060.
+
+## 1. The case
+
+On 2026-11-29/30 three pull requests whose heads makibad had told the secretary "can be queued"
+(docs/design/queue-ready.md section 3.5) waited 8, 20 and 47 minutes outside the merge queue,
+because their workers ran a local suite CI had already run (Issue 837), and nobody noticed until
+the owner read the pull request list. The owner's rule (2026-11-30): where a stall can be undone,
+makibad undoes it itself, instead of a watch or a notice that asks someone to act.
+
+## 2. The rule
+
+A head is **waiting** when all of these hold, read from the ledger each pass:
+
+1. its pull request is followed (`prwatch::followed`, not closed; a landed pull request is not
+   followed), the head is the run's newest recorded head (`prwatch::newest_head`), and the newest
+   `queue_readiness` of that head has verdict `ready` (the event of the "can be queued" notice);
+2. the pull request has no act awaiting its landing (`door::act_awaiting`) and no open stay in the
+   merge queue (`Followed.act`, Issue 587);
+3. no **merge request** for that head has come: no `commands` row of verb `merge`, action
+   `request` (or none), whose `repo` (any case), `pr` and `head` are this head's, by any actor
+   (makibad's own request included);
+4. no **hold** stands for that head (section 4).
+
+A head waiting for longer than the **set time** since the later of its `ready` record and the end
+of its last hold (a `merge_hold_lifted` of that head) is asked for once: makibad makes the merge
+request of that head itself, through the door's `merge` verb, as the secretary's request would be
+made (section 3).
+
+So the wait of a head ends with: a new head (rule 1, the newest head changes), a merge request
+(rule 3), a landing or a close (rule 1, no longer followed or followed closed), the pull request
+leaving makibad's watch (rule 1), a readiness other than `ready` (an `update` or `hold` of
+queue-ready.md, rule 1), an act or a stay in the queue (rule 2), or a hold (rule 4). Nothing is
+kept in memory but the requests in flight; a restart lists the waiting heads again from the
+ledger.
+
+## 3. The request
+
+**Owner.** A new pass, `src/daemon/auto_merge.rs`, `AutoMerge`, run by makibad's loop right after the
+PR watch's pass (the merge pass, earlier in the tick, runs an attempt on the next tick). It owns only this request; it neither judges readiness
+(the PR watch does) nor runs the act (the merge pass does). It holds its own `Door`
+(`Door::new` on its own `StateWriter` of the same `state.db`, the events base and the launch agent
+of the loop), made at start whether or not the door listens: the merge verb serialises on the
+database's write transaction (`begin_as`), not on one door's mutex, so a second `Door` value is as
+safe as the door's own connection threads.
+
+**The call.** For each waiting head past the set time with no request in flight, the pass starts
+one thread that calls `Door::merge_by_makibad(repo, pr, head)`, a new public function that calls
+the existing `merge` with actor `makibad`, role `Secretary`, args `{"action": "request", "repo",
+"pr", "head", "method": "squash"}` (the verb's default method), idem
+`auto-merge:<repo>#<pr>@<head>`, and a flag `auto`. The verb releases its lock while the gate
+reads GitHub; with `auto`, its final transaction (after `merge_check` is run again, before the
+attempt or the entry is written, and before a refusal is recorded) checks section 2's rule again
+for the head, the set time aside (`auto_merge::waiting`, the same function the pass lists with).
+A head no longer waiting (a hold, a merge request, a new head or a new readiness committed while
+the gate ran): the transaction is rolled back and nothing is recorded, no command, no gate row, no
+event, no notice; the next pass finds the head not waiting. So a hold committed while the gate
+runs stops the request. Otherwise the request is the secretary's in every respect the gate
+judges: under `acceptance` with no warning the attempt is committed and the merge pass lands it;
+under `human`, or with a warning, it is a pending entry for the person; a refusal of the gate (a
+stop) answers its verdict, writes `rejected` and sends nothing. No rule of the gate or the verb
+changes.
+
+**The record, from the ledger.** The pass does not take the thread's answer as the record. Each
+pass it lists makibad's `merge` commands (actor `makibad`, idem beginning `auto-merge:`) that no
+`merge_auto_requested` names (`command`), whatever the head's state now (an attempt, a landing or
+a new head since do not matter), and for each writes, in one transaction, from the command's
+stored `args_json` and `result_json`:
+
+- the event `merge_auto_requested` (actor `makibad`, on the task's run): `repo`, `pr`, `head`,
+  `task_id`, `readiness` (the `queue_readiness` id), `after_ms` (the set time), `waited_ms` (from
+  the start of the wait to the request), `command` (the id of the `merge` command makibad's call
+  wrote, or null), `status` (the answer's `status`, or the error's kind: `accepted`, `pending`,
+  `refused`, `unavailable`, `conflict`, ...), `verdict` and `reason` (the gate's, when it judged;
+  the error's message for an error), `attempt` and `pending_id` (when the answer has them);
+- one notice to the secretary: "makibad asked for the merge of <repo>#<pr> at <7> itself: it was
+  told ready for the queue (queue_readiness <id>) <n> min ago and no merge request for that head
+  came. <answer> <link>", with <answer> one of "The gate allowed it (attempt <id>); the merge act's
+  notice follows.", "The gate needs the person: pending entry <id> (makiba merge approve <id>).",
+  "The gate refused it (<verdict>): <reason>. Nothing runs.", "The door answered <kind>:
+  <message>. Nothing runs." The notice asks nothing.
+
+**A restart in between.** makibad stopped after the door committed its request and before the
+event was written: the command is in the ledger with no `merge_auto_requested`, so the next pass
+after the start writes the event and the notice from it; rule 3 keeps the head from being asked
+again. Nothing is replayed through the verb. A call that returns with no command written (the
+door could not take the write lock, or the final check dropped it) leaves the head as it was; it
+is asked again on a later pass if it still waits. So one head gets at most one request and one
+notice.
+
+## 4. The hold
+
+The secretary (or the person) holds a pull request on purpose with the `merge` verb, as merge
+orders are recorded (merge-order.md):
+
+| `action` | Arguments | What it does |
+| --- | --- | --- |
+| `hold` | `repo`, `pr`, `reason` (required) | Refused `conflict` for a pull request makibad does not follow (the check of `merge_check`'s first part). Else records `merge_held` (`repo`, `pr`, `head`: the pull request's newest recorded head, `task_id`, `reason`, `by`) and answers `{"status": "held", "hold": <event id>, "head"}`. A hold that already stands for that head is answered again (no second event). |
+| `lift` | `repo`, `pr`, optional `reason` | A standing hold: records `merge_hold_lifted` (`repo`, `pr`, `head`, `hold`: its id, `reason`, `by`) and answers `{"status": "lifted", "hold", "head"}`. None: refused `not_found`. |
+
+A hold **stands** for a head while the newest `merge_held` of the pull request names that head,
+no `merge_hold_lifted` of the pull request follows it, and no event of kind `pr_opened`,
+`fix_pushed`, `pr_closed`, `pr_merged` or `run_closed` on the task's run follows it. So a hold
+ends when the secretary lifts it, when any head is recorded after it (also the same head again:
+head A held, then B, then A recorded again ends it; the secretary holds again if it still wants
+to), and when the pull request is closed, lands or its run closes. An ended hold never stands
+again, since the events that end it stay in the ledger. The
+wait of a head starts again at a lift (section 2), so the secretary who lifts a hold has the set
+time before makibad asks. A hold stops only makibad's own request: the secretary's request of a
+held head is judged by the gate as any other. A person's hold or lift tells the secretary, as
+every act of the person's key does (`door::person_act`, Issue 612).
+
+## 5. The set time
+
+`MAKIBA_AUTO_MERGE_AFTER_MS`, read once at start as the other intervals are (`park::after_from_env`
+pattern): a number of milliseconds, default 900000 (15 minutes); an unreadable value is the
+default. The reason for 15 minutes: the secretary acts on a "can be queued" notice within its next
+turn, which is minutes; the waits of section 1 were 8 to 47 minutes; 15 minutes leaves the
+secretary room to hold one pull request to land another first, and bounds a stall that nobody
+notices at 15 minutes. An environment variable and not a project setting: it is a property of
+makibad's loop, as the PR watch interval is, and the tests set it short.
+
+## 6. Files
+
+New: `src/daemon/auto_merge.rs`, `tests/auto_merge.rs` (the declared test), this note.
+Changed: `src/daemon/mod.rs` (the module, the pass in the loop), `src/daemon/door.rs`
+(`merge_by_makibad`, the actions `hold` and `lift`, the tool description and its `action` enum),
+`docs/design/spec.md` (section 2 the variable, 5.6 a paragraph, section 10 the three events in
+prose, kept out of the folder spec/events/ as the merge act's are, the `merge` verb's actions),
+`docs/design/queue-ready.md` (a pointer from 3.5 to this note). No schema, key, hook, script,
+`.github/`, gate verdict or existing test changes.
+
+## 7. The declared test
+
+`Acceptance-Test: tests/auto_merge.rs`. As `tests/merge_act.rs`: a local origin, the project's
+clone in the repositories folder, `gh` a stand-in (written through `tests/common/exe.rs`), the gate
+allowing the head under `acceptance`, the door in process; a `queue_readiness` `ready` of the head
+is written; `AutoMerge::new(door, after)` and its `pass` are called by the test.
+
+1. A ready head past the time: passes until the request is recorded, then more passes: exactly
+   one `merge` command by `makibad` for the head, one `merge_attempted`, one
+   `merge_auto_requested` (`status` `accepted`), one notice containing "itself".
+2. The secretary's request before the time: none of makibad's command, event or notice.
+3. A held pull request past the time: none; after `lift` and the time again, one. A hold followed
+   by the same head recorded again does not stand.
+4. A gate stop (the head has no passed diff review): makibad's request is answered `refused`, its
+   command `rejected`, no `merge_attempted`, one `merge_auto_requested` with `status` `refused`,
+   one notice, and no second request on later passes.
+5. A hold committed while makibad's request is in the gate (the stand-in `gh` waits on a file
+   before it answers the check runs): no `merge_attempted`, no `merge` command of makibad, no
+   event, no notice.
+
+## 8. Known limits
+
+- The method is always `squash`, the verb's default; a project that lands otherwise has the
+  secretary request in time or hold.
+- A head held and never lifted waits until a new head; the hold is the secretary's decision.
+
+## 9. The design review (round 1, reader codex: passed, 1 blocker, 2 majors)
+
+- Blocker, a hold committed while the verb's gate runs (lock released) cannot stop the request:
+  with `auto`, the final transaction checks the rule again and drops the request (section 3);
+  test case 5.
+- Major, the restart case cannot be found through the waiting rule (an attempt or a landing ends
+  the wait), and a replay through `merge` meets `merge_check` first: the record is written from
+  makibad's commands in the ledger, independently of the head's state, and nothing is replayed
+  (section 3).
+- Major, a hold of head A stands again after A, B, A: a hold ends at any head recorded after it,
+  and at a close, a landing or the run's close (section 4); test case 3.

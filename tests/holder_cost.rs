@@ -541,3 +541,98 @@ fn a_send_to_a_worker_counts_for_its_task() {
     assert_eq!(r["unattributed"], 0, "{r}");
     assert_eq!(unknowns(&r), Vec::<String>::new(), "{r}");
 }
+
+/// Issue 828: runs that share a pull request each get a `pr_merged`; the pull request landed
+/// once, so it is listed once, with every task that shared it, and weighs once in the median.
+#[test]
+fn a_shared_pull_request_lands_once() {
+    let (org, w) = Org::new();
+    for task in ["t5", "t6", "t7"] {
+        run(&w, task);
+    }
+    let person = issue_key(&w, Role::Person, "person", None, None).unwrap();
+    std::fs::write(org.root.join("config/person.key"), format!("{person}\n")).unwrap();
+    let first = dispatched(&w, "t5", 401);
+    dispatched(&w, "t6", 402);
+    dispatched(&w, "t7", 403);
+    let head = "5".repeat(40);
+    for task in ["t5", "t6"] {
+        event(
+            &w,
+            "pr_opened",
+            "secretary",
+            Some(task),
+            json!({"repo": REPO, "pr": 20, "head_oid": head}),
+        );
+    }
+    let door = Door::new(w, Arc::new(Stub::new()), "claude_code".into());
+    let w = StateWriter::open(&org.db()).unwrap();
+    ask(
+        &door,
+        &person,
+        "merge",
+        json!({"action": "order", "repo": REPO, "pr": 20, "after_pr": 21, "reason": "after 21"}),
+    );
+    merged(&w, "t5", 20, Some(&head));
+    merged(&w, "t6", 20, Some(&head));
+    let last = merged(&w, "t7", 30, Some(&"7".repeat(40)));
+    drop(door);
+    drop(w);
+    let r = org.report(first, last);
+    let shared: Vec<&Value> = r["landed"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no landed list: {r}"))
+        .iter()
+        .filter(|l| l["pr"] == 20)
+        .collect();
+    assert_eq!(
+        shared.len(),
+        1,
+        "pull request 20 landed once, though t5 and t6 each got a pr_merged: {r}"
+    );
+    assert_eq!(shared[0]["tasks"], json!(["t5", "t6"]), "{r}");
+    assert_eq!(
+        shared[0]["person_requests"],
+        json!({"total": 1, "by_verb": {"merge": 1}}),
+        "the merge request named pull request 20, which only t5 and t6 share: {r}"
+    );
+    assert_eq!(r["landed"].as_array().unwrap().len(), 2, "{r}");
+    assert_eq!(
+        r["median"]["total"].as_f64(),
+        Some(0.5),
+        "the median of 1 (pull request 20) and 0 (pull request 30): {r}"
+    );
+    assert_eq!(unknowns(&r), Vec::<String>::new(), "{r}");
+}
+
+/// Issue 828: an approval recorded before `--from` is read, so the landing in the span it
+/// approved is listed as landed by a signed approval.
+#[test]
+fn an_approval_before_the_span_is_seen() {
+    let (org, w) = Org::new();
+    run(&w, "t2");
+    let head = "2".repeat(40);
+    let approval = event(
+        &w,
+        "acceptance_approved",
+        "person",
+        Some("t2"),
+        json!({"repo": REPO, "github_repo": REPO, "pr": 12, "head": head, "method": "squash",
+               "pending_id": 7, "task_id": "t2"}),
+    );
+    let first = dispatched(&w, "t2", 501);
+    let last = merged(&w, "t2", 12, Some(&head));
+    drop(w);
+    let r = org.report(first, last);
+    let approved: Vec<(i64, i64)> = r["approved_landings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no approved_landings list: {r}"))
+        .iter()
+        .filter_map(|a| Some((a["pr"].as_i64()?, a["approval_event"].as_i64()?)))
+        .collect();
+    assert_eq!(
+        approved,
+        vec![(12, approval)],
+        "pull request 12 landed by the approval of event {approval}, before the span: {r}"
+    );
+}

@@ -335,7 +335,7 @@ impl Door {
             return self.gate(w, &actor, &args, idem);
         }
         if v == Verb::Merge {
-            return self.merge(w, &actor, role, &args, idem);
+            return self.merge(w, &actor, role, &args, idem, false);
         }
         if v == Verb::Review && role == Role::Worker {
             return self.review(w, &actor, &args, idem);
@@ -992,6 +992,14 @@ fn pending(w: &StateWriter, args: &Value) -> Response {
             if let Value::Object(m) = &mut context {
                 m.extend(super::belt::stop_fields(args)?);
             }
+            // Issue 843: the existing tests the design edits, each named on the question's first
+            // line (the line every view of the entry shows), so the person's yes is to what they
+            // were shown.
+            if let Some(list) = edits_tests_arg(args, q)?
+                && let Value::Object(m) = &mut context
+            {
+                m.insert("edits_tests".into(), json!(list));
+            }
             if !run_exists(w, task)? {
                 return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
             }
@@ -1122,6 +1130,40 @@ fn pending(w: &StateWriter, args: &Value) -> Response {
 /// The parts of a pending entry's context (Issue 255), each required to escalate an entry made
 /// by `add`.
 pub const CONTEXT_PARTS: [&str; 5] = ["background", "if_yes", "if_no", "recommend", "why"];
+
+/// Issue 843: `pending add`'s `edits_tests`, an array of non-blank paths, each of which the
+/// question's first line holds word for word; `None` when it is not given.
+fn edits_tests_arg(args: &Value, question: &str) -> Result<Option<Vec<String>>, DoorError> {
+    let list = match args.get("edits_tests") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(a)) => a,
+        Some(_) => return Err(usage("the argument edits_tests is an array of paths")),
+    };
+    let mut paths = Vec::new();
+    for v in list {
+        match v.as_str().map(str::trim) {
+            Some(p) if !p.is_empty() => paths.push(p.to_string()),
+            _ => return Err(usage("the argument edits_tests is an array of paths")),
+        }
+    }
+    let first = question.lines().next().unwrap_or_default();
+    let missing: Vec<&str> = paths
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !first.contains(p))
+        .collect();
+    if !missing.is_empty() {
+        return Err(refuse(
+            ErrorKind::Usage,
+            format!(
+                "the question's first line does not name {} of edits_tests",
+                missing.join(", ")
+            ),
+            "name each existing test the design edits on the question's first line, the line the person is shown",
+        ));
+    }
+    Ok(Some(paths))
+}
 
 /// The context parts `add` was given, not blank, as one object.
 fn context_arg(args: &Value) -> Result<Value, DoorError> {
@@ -3847,6 +3889,10 @@ struct GateRows {
     /// answer, who answered, context); read again when the verdict is recorded, a difference
     /// there is "ask again".
     tests_answer: Option<(i64, String, String, Value)>,
+    /// Issue 843: the pending entries of the PR's task that the person answered yes and that name,
+    /// in `edits_tests`, the existing test files the design edits (id, paths), oldest first; read
+    /// again when the verdict is recorded, a difference there is "ask again".
+    design_tests: Vec<(i64, Vec<String>)>,
 }
 
 /// Issue 663: the person's own yes to a `tests` stop that recorded what it asked (the edited
@@ -3877,7 +3923,7 @@ fn changed_while_gate_ran(
         Some("the PR's task or its reviews changed while the gate ran; ask again")
     } else if now.others != rows.others {
         Some("the open pull requests of the repository changed while the gate ran; ask again")
-    } else if now.tests_answer != rows.tests_answer {
+    } else if now.tests_answer != rows.tests_answer || now.design_tests != rows.design_tests {
         Some("the answers to the PR's tests stops changed while the gate ran; ask again")
     } else if now.approvals != rows.approvals || now.attempts != rows.attempts {
         Some(
@@ -3895,6 +3941,7 @@ fn ask_again(v: &mut super::gate::Verdict, why: &str) {
     v.result = "rejected".into();
     v.reason = why.into();
     v.tests_carried = None;
+    v.tests_designed = None;
     v.owner_lift = false;
 }
 
@@ -4069,6 +4116,31 @@ fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<GateRows>
             .optional()?
             .map(|(id, a, by, ctx)| (id, a, by, serde_json::from_str(&ctx).unwrap_or_default())),
     };
+    // Issue 843: the person's yes to an entry of the task that names the existing tests it edits.
+    let design_tests = match &task {
+        None => Vec::new(),
+        Some(t) => {
+            let mut st = c.prepare(
+                "SELECT p.id, json_extract(p.context_json, '$.edits_tests') FROM pending p
+                   JOIN runs r ON r.id = p.run_id
+                 WHERE r.task_id = ?1 AND p.kind = 'question' AND p.status = 'answered'
+                   AND p.answer = 'yes' AND p.answered_by = ?2
+                   AND coalesce(json_extract(p.context_json, '$.by'), '') != 'makibad'
+                   AND json_type(p.context_json, '$.edits_tests') = 'array'
+                 ORDER BY p.id",
+            )?;
+            st.query_map(params![t, crate::spec::AGENT_PERSON], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|(id, list)| {
+                let paths: Vec<String> = serde_json::from_str(&list).unwrap_or_default();
+                (id, paths)
+            })
+            .collect()
+        }
+    };
     Ok(GateRows {
         latest_ci: ci
             .last()
@@ -4083,6 +4155,7 @@ fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<GateRows>
         approvals,
         attempts,
         tests_answer,
+        design_tests,
     })
 }
 
@@ -4577,28 +4650,39 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
     // Issue 513: helpers changed after the test commit and helpers the base changed after it,
     // with the diff stat of each and of the declared paths the base merged in. A comparison that
     // cannot be made is never read as "none".
+    // Issue 739: a base helper the acceptance check showed the declared test still failing with
+    // is recorded and not asked (`split_base_helpers`), so its diff stat is not shown either.
     if let Some(m) = v.manifest_commit.clone() {
         let read = gate::helper_changes(&clone, &base, head, &m, &v.paths).and_then(|(c, b)| {
-            let own: Vec<&gate::Change> = c.iter().chain(v.merged_tests.iter()).collect();
-            let based: Vec<&gate::Change> = b.iter().collect();
+            v.helpers_changed = c;
+            v.base_helpers = b;
+            gate::split_base_helpers(&clone, &base, head, repo, &mut ci, &mut v);
+            let own: Vec<&gate::Change> = v
+                .helpers_changed
+                .iter()
+                .chain(v.merged_tests.iter())
+                .collect();
+            let based: Vec<&gate::Change> = v.base_helpers.iter().collect();
             let mut stats = gate::diff_stat(&clone, &m, head, &own)?;
             stats.extend(gate::diff_stat(&clone, &format!("{m}^"), &base, &based)?);
-            Ok((c, b, stats))
+            Ok(stats)
         });
         match read {
-            Ok((c, b, stats)) => {
-                v.helpers_changed = c;
-                v.base_helpers = b;
+            Ok(stats) => {
                 v.helper_stats = stats;
             }
-            Err(e) if v.result != "rejected" => {
-                v.result = "rejected".into();
-                v.reason = format!(
-                    "the test helpers at head and at the base could not be compared with those of the test commit: {}",
-                    e.0
-                );
+            Err(e) => {
+                v.helpers_changed.clear();
+                v.base_helpers.clear();
+                v.base_helpers_shown.clear();
+                if v.result != "rejected" {
+                    v.result = "rejected".into();
+                    v.reason = format!(
+                        "the test helpers at head and at the base could not be compared with those of the test commit: {}",
+                        e.0
+                    );
+                }
             }
-            Err(_) => {}
         }
     }
     // Issue 663: the person's yes to a `tests` stop of an earlier head holds for this one when the
@@ -4614,6 +4698,22 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
             || gate::tests_carry(&clone, &base, &a.head, head, &a.tests, &v.edited_tests))
     {
         v.tests_carried = Some((a.id, a.head));
+    }
+    // Issue 843 (design-tests-approval.md): the person's yes to entries of the task that name the
+    // existing tests it edits covers this head when every edited test is among them. The content
+    // is not bound: the yes was given at design, before any.
+    if !v.edited_tests.is_empty()
+        && v.edited_tests
+            .iter()
+            .all(|p| rows.design_tests.iter().any(|(_, l)| l.contains(p)))
+    {
+        let ids: Vec<i64> = rows
+            .design_tests
+            .iter()
+            .filter(|(_, l)| v.edited_tests.iter().any(|p| l.contains(p)))
+            .map(|(id, _)| *id)
+            .collect();
+        v.tests_designed = Some(ids);
     }
     // The merge order (Issue 331): read here, with no lock held, as every fetch of the gate. A
     // read that fails is never read as "not check-adding".
@@ -4797,6 +4897,8 @@ impl Door {
             .map(|v| v.edited_tests.clone())
             .unwrap_or_default();
         let lists = event.as_ref().map(|v| helper_lines(v)).unwrap_or_default();
+        // Issue 843: the person's design-stage yes that names every edited test.
+        let designed: Option<Vec<i64>> = event.as_ref().and_then(|v| v.tests_designed.clone());
         // Issue 663: the person's yes to these test edits at this head or an earlier one holds for
         // this one (`gate::tests_carry`): no new stop asks it again. Issue 686: under acceptance it
         // lifts the `tests_edited` refusal of the edits it names, and nothing else.
@@ -4809,7 +4911,7 @@ impl Door {
                 "tests edited after the test commit and not declared: {}",
                 edited.join(", ")
             );
-            if allow && mode == "acceptance" && carried.is_some() {
+            if allow && mode == "acceptance" && (carried.is_some() || designed.is_some()) {
                 reason = format!("{reason}; {line}");
             } else if allow && mode == "acceptance" {
                 allow = false;
@@ -4841,6 +4943,13 @@ impl Door {
             } else {
                 reason = format!("{reason}; {line}");
             }
+        }
+        if let Some(ids) = &designed {
+            let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
+            reason = format!(
+                "{reason}; the person approved editing these tests in pending entry {}",
+                ids.join(", ")
+            );
         }
         if let Some((id, at)) = &carried {
             reason = if *at == head {
@@ -5081,6 +5190,7 @@ impl Door {
                 ("helpers_changed", &v.helpers_changed),
                 ("merged_tests", &v.merged_tests),
                 ("base_helpers", &v.base_helpers),
+                ("base_helpers_shown", &v.base_helpers_shown),
             ] {
                 if !list.is_empty() {
                     payload[key] = json!(list.iter().map(|c| &c.path).collect::<Vec<_>>());
@@ -5141,8 +5251,10 @@ impl Door {
         // The belt: a refusal, or edited tests, on a range task's pull request is a stop written
         // here, then the pause rule, then the fill (belt.md 3.4), all with the verdict's record.
         let mut pending_id = None;
+        // Issue 843: edited tests the person approved at design are no stop of their own.
+        let stop_edited: &[String] = if designed.is_some() { &[] } else { &edited };
         if let Some(t) = now.task.as_deref().filter(|_| range.is_some())
-            && (!allow || !edited.is_empty() || !lists.is_empty())
+            && (!allow || !stop_edited.is_empty() || !lists.is_empty())
         {
             let stop = super::belt::GateStop {
                 task: t,
@@ -5153,7 +5265,7 @@ impl Door {
                 refused: !allow && verdict != "tests_edited",
                 unavailable: verdict == "unavailable",
                 reason: &reason,
-                edited_tests: &edited,
+                edited_tests: stop_edited,
                 helpers: &lists,
             };
             // A refusal for the language check asks the gate's own question (Issue 339), so the
@@ -5189,7 +5301,7 @@ impl Door {
                 &repo,
                 pr,
                 &head,
-                edited.is_empty() && lists.is_empty(),
+                stop_edited.is_empty() && lists.is_empty(),
             )
         {
             let _ = w.rollback();
@@ -6069,6 +6181,10 @@ impl Door {
     /// secretary, or with a warning) writes a pending entry of kind `merge` instead (Issue 432,
     /// section 5), which only the person's `approve` turns into an attempt; `refuse` and
     /// `withdraw` end it.
+    ///
+    /// `auto` (Issue 844, docs/design/auto-merge.md section 3): makibad's own request of a head
+    /// that waited past the set time; its final transaction checks that the head still waits and
+    /// records nothing when it no longer does.
     fn merge(
         &self,
         w: MutexGuard<'_, StateWriter>,
@@ -6076,6 +6192,7 @@ impl Door {
         role: Role,
         args: &Value,
         idem: Option<&str>,
+        auto: bool,
     ) -> Response {
         let fail = |w: &StateWriter, r: Response| {
             let _ = record(w, actor, "merge", args, idem, &r);
@@ -6084,12 +6201,14 @@ impl Door {
         let action = match args.get("action") {
             None | Some(Value::Null) => "request",
             Some(a) => match a.as_str() {
-                Some(a @ ("request" | "order" | "approve" | "refuse" | "withdraw")) => a,
+                Some(
+                    a @ ("request" | "order" | "approve" | "refuse" | "withdraw" | "hold" | "lift"),
+                ) => a,
                 _ => {
                     return fail(
                         &w,
                         Err(usage(
-                            "action is request, order, approve, refuse or withdraw",
+                            "action is request, order, approve, refuse, withdraw, hold or lift",
                         )),
                     );
                 }
@@ -6109,6 +6228,7 @@ impl Door {
             "approve" => return self.merge_approve(w, actor, args, idem),
             "refuse" | "withdraw" => return merge_end(&w, actor, role, action, args, idem),
             "order" => return merge_order_set(&w, actor, role, args, idem),
+            "hold" | "lift" => return merge_hold(&w, actor, role, action, args, idem),
             _ => {}
         }
         let parsed = (|| -> Result<_, DoorError> {
@@ -6158,6 +6278,28 @@ impl Door {
                 return fail(&w, Err(e));
             }
         };
+        // Issue 844: makibad's own request stands only while the head still waits (a hold, a
+        // request, a new head or readiness committed while the gate ran ends the wait); else
+        // nothing of it is recorded.
+        if auto {
+            match super::auto_merge::waiting(w.conn(), &repo, pr, &head) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    let _ = w.rollback();
+                    return Err(refuse(
+                        ErrorKind::Conflict,
+                        format!(
+                            "{repo}#{pr} at {head} no longer waits for a merge request; nothing was recorded"
+                        ),
+                        "",
+                    ));
+                }
+                Err(e) => {
+                    let _ = w.rollback();
+                    return Err(internal(e));
+                }
+            }
+        }
         if !j.allow {
             let (status, recorded) = merge_refusal(&j.verdict);
             let mut answer = json!({"status": status, "verdict": j.verdict, "allow": false, "reason": j.reason,
@@ -6310,6 +6452,23 @@ impl Door {
             return Err(internal(e));
         }
         Ok(answer)
+    }
+
+    /// makibad's own merge request of `head` of `repo#pr` (Issue 844, docs/design/auto-merge.md
+    /// section 3): the `merge` verb's `request` as the secretary's, by the actor `makibad`, with
+    /// the default method and one idem per head; `auto` is kept in the command's arguments for
+    /// the record the pass writes from the ledger.
+    pub fn merge_by_makibad(&self, repo: &str, pr: i64, head: &str, auto: Value) -> Response {
+        let args = json!({"action": "request", "repo": repo, "pr": pr, "head": head,
+                          "method": "squash", "auto": auto});
+        let idem = format!(
+            "{}{}#{pr}@{}",
+            super::auto_merge::IDEM_PREFIX,
+            repo.to_ascii_lowercase(),
+            head.to_ascii_lowercase()
+        );
+        let w = self.writer();
+        self.merge(w, "makibad", Role::Secretary, &args, Some(&idem), true)
     }
 
     /// `merge approve` (Issue 432, merge-act.md section 5.2), the person only: the gate runs again
@@ -6781,6 +6940,138 @@ fn merge_order_set(
         Ok(Ok(
             json!({"status": "recorded", "event_id": event_id, "repo": repo, "pr": pr,
                      "after": after, "number": number, "landed": landed}),
+        ))
+    })();
+    match done {
+        Ok(Ok(v)) => merge_finish(w, actor, args, idem, "done", Ok(v)),
+        Ok(Err(e)) => {
+            let _ = w.rollback();
+            fail(Err(e))
+        }
+        Err(e) => {
+            let _ = w.rollback();
+            Err(internal(e))
+        }
+    }
+}
+
+/// `merge hold` and `merge lift` (Issue 844, docs/design/auto-merge.md section 4), the secretary
+/// or the person: a hold keeps makibad from asking for the merge of the pull request's newest
+/// recorded head itself while it stands; a lift ends the hold that stands.
+fn merge_hold(
+    w: &StateWriter,
+    actor: &str,
+    role: Role,
+    action: &str,
+    args: &Value,
+    idem: Option<&str>,
+) -> Response {
+    let fail = |r: Response| {
+        let _ = record(w, actor, "merge", args, idem, &r);
+        r
+    };
+    let parsed = (|| -> Result<(String, i64, Option<String>), DoorError> {
+        let repo = repo_arg(args)?;
+        let pr = args
+            .get("pr")
+            .and_then(Value::as_i64)
+            .filter(|n| *n > 0)
+            .ok_or_else(|| usage("the argument pr (a pull request number) is missing"))?;
+        let reason = args
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(str::to_string);
+        if action == "hold" && reason.is_none() {
+            return Err(usage(
+                "the argument reason (why the pull request is held) is missing",
+            ));
+        }
+        Ok((repo.to_string(), pr, reason))
+    })();
+    let (repo, pr, reason) = match parsed {
+        Ok(p) => p,
+        Err(e) => return fail(Err(e)),
+    };
+    if let Err(e) = begin_as(w, "door merge_hold") {
+        return Err(internal(e));
+    }
+    let done = (|| -> crate::db::Result<Response> {
+        let Some(f) = super::prwatch::followed(w.conn(), None)?
+            .into_iter()
+            .find(|f| !f.closed && f.pr == pr && f.repo.eq_ignore_ascii_case(&repo))
+        else {
+            return Ok(Err(refuse(
+                ErrorKind::Conflict,
+                format!("{repo}#{pr} is not a pull request makibad follows; nothing was recorded"),
+                "makibad asks for the merge only of pull requests it follows",
+            )));
+        };
+        let Some(head) = super::prwatch::newest_head(w.conn(), &f.task)? else {
+            return Ok(Err(refuse(
+                ErrorKind::Conflict,
+                format!("{repo}#{pr} has no recorded head; nothing was recorded"),
+                "",
+            )));
+        };
+        let standing = super::auto_merge::standing_hold(w.conn(), &f.task, &repo, pr, &head)?;
+        let short = &head[..head.len().min(7)];
+        if action == "hold" {
+            let hold = match standing {
+                Some(id) => id,
+                None => {
+                    let payload = json!({"repo": repo, "pr": pr, "head": head, "task_id": f.task,
+                                         "reason": reason, "by": actor});
+                    let id = w.append_event(&NewEvent {
+                        kind: "merge_held",
+                        actor: Some(actor),
+                        payload: Some(&payload),
+                        run_task_id: Some(&f.task),
+                        ..Default::default()
+                    })?;
+                    if role == Role::Person {
+                        person_act(
+                            w,
+                            Some(&f.task),
+                            &format!(
+                                "The person held {repo}#{pr} at {short}: makibad does not ask for its merge itself while the hold stands: {}",
+                                reason.as_deref().unwrap_or_default()
+                            ),
+                        )?;
+                    }
+                    id
+                }
+            };
+            return Ok(Ok(
+                json!({"status": "held", "hold": hold, "repo": repo, "pr": pr, "head": head}),
+            ));
+        }
+        let Some(hold) = standing else {
+            return Ok(Err(refuse(
+                ErrorKind::NotFound,
+                format!("no hold stands for {repo}#{pr} at {short}"),
+                "",
+            )));
+        };
+        let payload = json!({"repo": repo, "pr": pr, "head": head, "hold": hold,
+                             "reason": reason, "by": actor});
+        w.append_event(&NewEvent {
+            kind: "merge_hold_lifted",
+            actor: Some(actor),
+            payload: Some(&payload),
+            run_task_id: Some(&f.task),
+            ..Default::default()
+        })?;
+        if role == Role::Person {
+            person_act(
+                w,
+                Some(&f.task),
+                &format!("The person lifted the hold of {repo}#{pr} at {short}."),
+            )?;
+        }
+        Ok(Ok(
+            json!({"status": "lifted", "hold": hold, "repo": repo, "pr": pr, "head": head}),
         ))
     })();
     match done {
@@ -7771,7 +8062,7 @@ fn tool(v: Verb) -> Value {
             &["task_id"],
         ),
         Verb::Pending => (
-            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer.",
+            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files.",
             Map::from_iter(
                 [
                     (
@@ -7788,6 +8079,10 @@ fn tool(v: Verb) -> Value {
                     (
                         "recommend_answer".into(),
                         json!({"type": "string", "enum": ["yes", "no", "none"]}),
+                    ),
+                    (
+                        "edits_tests".into(),
+                        json!({"type": "array", "items": {"type": "string"}}),
                     ),
                 ]
                 .into_iter()
@@ -7916,11 +8211,11 @@ fn tool(v: Verb) -> Value {
             &["state", "task"],
         ),
         Verb::Merge => (
-            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Nothing is retried: ask again once the cause is dealt with. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then tells you to post the signed comment exactly and rerun the failed acceptance job, and the next request at that head and method, once CI passed there, lands on that approval. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it.",
+            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Nothing is retried: ask again once the cause is dealt with. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then tells you to post the signed comment exactly and rerun the failed acceptance job, and the next request at that head and method, once CI passed there, lands on that approval. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it. A head makibad told you can be queued and that no merge request named for the set time (MAKIBA_AUTO_MERGE_AFTER_MS, 15 minutes by default) is asked for by makibad itself, through the same gate, and you get a notice afterwards. action hold with repo, pr and reason keeps makibad from asking for the merge of that pull request's newest head itself (for example, to land another one first); the hold ends at action lift (repo, pr, optional reason), at any head recorded after it, a close or a landing. A hold does not stop your own request.",
             Map::from_iter([
                 (
                     "action".into(),
-                    json!({"type": "string", "enum": ["request", "order", "withdraw"]}),
+                    json!({"type": "string", "enum": ["request", "order", "withdraw", "hold", "lift"]}),
                 ),
                 ("after_pr".into(), json!({"type": "integer"})),
                 ("after_issue".into(), json!({"type": "integer"})),
