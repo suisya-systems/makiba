@@ -1419,9 +1419,9 @@ fn gate_stop_asking(
                 s.task,
                 sentence(s.reason)
             ),
-            if_yes: "Answer with your own makiba answer <id> yes (an answer the secretary relays does not count; under merge_approval_mode acceptance it is what lets edited tests named here land); the secretary asks makibad to merge it (merge request), and you approve the pending merge entry with your key (makiba merge approve <id>), which shows the diff stat of those test files.".into(),
+            if_yes: "Answer with your own makiba answer <id> yes (an answer the secretary relays does not count). Under merge_approval_mode acceptance that yes stands for the test files named here while they stay as they are, so makibad lands it when nothing else stops it; under human the secretary asks makibad to merge it (merge request), and you approve the pending merge entry with your key (makiba merge approve <id>), which shows the diff stat of those test files.".into(),
             if_no: "The secretary sends the worker back to leave those test files as the test commit had them, or to make a new test commit on the current base.".into(),
-            recommend: "None: read the diff of those test files in the pending merge entry.",
+            recommend: "None: read the diff of those test files from the test commit to the head.",
             why: "No rule tells a helper repaired from a helper weakened to pass; only a reading does.",
             recommend_answer: "none",
             more: tests_more,
