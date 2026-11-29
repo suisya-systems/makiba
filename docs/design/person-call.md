@@ -144,7 +144,7 @@ What the test does not show: the log line after the third failure (the daemon wr
 - After three failures under one setting an entry is not called again until the command is set again; only makibad's log and the events say so (`makiba status` does not show it yet).
 - What a command leaves behind after it exits 0 is not killed (a sender may start a helper on purpose).
 - The checks of 2.1 cannot see a place an agent writes that is not among those named (a folder the person added to a worker's write list by hand); the ownership and mode checks are the second line.
-- Group-writable is refused even where the group is the user's own private group (a umask of 002, the default for users on some systems): such a folder must be made 0755 first. For the same reason the declared test passes only where the folders it makes are not group-writable (a umask of 022, as in CI), and under a sandbox that shows root's files as owned by the overflow user (`nobody`) the ownership rule refuses `/` itself.
+- Group-writable is refused even where the group is the user's own private group (a umask of 002, the default for users on some systems): such a folder must be made 0755 first. The declared test therefore makes its scripts' folder 0700 and clears group and other write on `target/` and `target/tmp` when the user owns them (`common::exe::private_folder`), and runs under a umask of 002 on purpose (Issue 669). A group-writable folder above the target (the checkout, home) still fails it, and under a sandbox that shows root's files as owned by the overflow user (`nobody`) the ownership rule refuses `/` itself.
 
 ## 9. Proposed follow-ups (not in this diff)
 
