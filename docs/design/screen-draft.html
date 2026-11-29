@@ -380,8 +380,8 @@ p, h2, h3, h4, .t, .d, .who, .m, .sum, small, .q2, .why, .what, .cap, .fold, .ey
 /* at half, the card and the view's heading line share the upper half; the panel is the lower half */
 .view.shrunk:has(+ .cpanel.half) { flex: 1 1 auto; border-bottom: 0; }
 .answer.kept .eyebrow > span { min-width: 0; }
-.answer.kept .eyebrow > span:nth-of-type(3) { overflow: hidden; text-overflow: ellipsis; text-wrap: nowrap; }
-.answer.kept .eyebrow > span:nth-of-type(3) * { text-wrap: nowrap; }
+.answer.kept .eyebrow > .tk { overflow: hidden; text-overflow: ellipsis; text-wrap: nowrap; }
+.answer.kept .eyebrow > .tk * { text-wrap: nowrap; }
 .answer.kept .eyebrow .k, .answer.kept .eyebrow .mark-disc, .answer.kept .eyebrow .nav2 { flex: none; }
 /* the selected view, shrunk to its one heading line */
 .view.shrunk { flex: none; padding: 10px var(--s6); border-bottom: 1px solid var(--border); }
@@ -611,7 +611,7 @@ p, h2, h3, h4, .t, .d, .who, .m, .sum, small, .q2, .why, .what, .cap, .fold, .ey
   </div></div>
   <div class="foot"><span>Checked GitHub 09:41</span> · <span>read 10:00</span></div>
 </nav><main class="main"><section class="answer kept" data-region="answer" aria-label="Needs your answer">
-  <div class="eyebrow"><span class="k"><svg class="i m-wait" aria-hidden="true"><use href="#wait"/></svg>Needs your answer</span><span class="mark-disc">Discussing</span><span><span class="rk" title="loom"><span class="p">loom</span><span class="n">#47</span></span> Cache parsed files between runs · a decision on design · 12 min ago</span>
+  <div class="eyebrow"><span class="k"><svg class="i m-wait" aria-hidden="true"><use href="#wait"/></svg>Needs your answer</span><span class="mark-disc">Discussing</span><span class="tk"><span class="rk" title="loom"><span class="p">loom</span><span class="n">#47</span></span> Cache parsed files between runs · a decision on design · 12 min ago</span>
     <span class="nav2"><span>1 of 4</span><span class="link">Next <svg class="i sm" aria-hidden="true"><use href="#chev"/></svg></span></span></div>
   <h2>Should the cache key include the locale?</h2>
   <p class="q2">The parsed form differs only in the error messages, which are translated.</p>
@@ -653,7 +653,7 @@ p, h2, h3, h4, .t, .d, .who, .m, .sum, small, .q2, .why, .what, .cap, .fold, .ey
   </div></div>
   <div class="foot"><span>Checked GitHub 09:41</span> · <span>read 10:00</span></div>
 </nav><main class="main"><section class="answer kept" data-region="answer" aria-label="Needs your answer">
-  <div class="eyebrow"><span class="k"><svg class="i m-wait" aria-hidden="true"><use href="#wait"/></svg>Needs your answer</span><span><span class="rk" title="loom"><span class="p">loom</span><span class="n">#47</span></span> Cache parsed files between runs · a decision on design · 12 min ago</span>
+  <div class="eyebrow"><span class="k"><svg class="i m-wait" aria-hidden="true"><use href="#wait"/></svg>Needs your answer</span><span class="tk"><span class="rk" title="loom"><span class="p">loom</span><span class="n">#47</span></span> Cache parsed files between runs · a decision on design · 12 min ago</span>
     <span class="nav2"><span>1 of 4</span><span class="link">Next <svg class="i sm" aria-hidden="true"><use href="#chev"/></svg></span></span></div>
   <h2>Should the cache key include the locale?</h2>
   <p class="q2">The parsed form differs only in the error messages, which are translated.</p>
@@ -677,7 +677,7 @@ p, h2, h3, h4, .t, .d, .who, .m, .sum, small, .q2, .why, .what, .cap, .fold, .ey
 <div class="conv"><span class="ring"></span><b>Secretary</b><span class="ph">idle · 1 min</span><span class="ph">1 question with the secretary</span><span class="flex"></span><span class="btn sm">Open the conversation</span></div>
 <span class="lk">Waiting for your input: the secretary's state is blocked. Amber, the colour of what waits for you</span>
 <div class="conv waiting"><svg class="i m-wait" aria-hidden="true"><use href="#wait"/></svg><b>The secretary is waiting for your input</b><span class="ph">2 min</span><span class="ph">1 question with the secretary</span><span class="flex"></span><span class="btn sm">Open the conversation</span></div>
-<span class="lk">Sent: after "Ask the secretary to look" or "Ask to start", which do not open the panel, until the secretary has taken it and finished its turn</span>
+<span class="lk">Sent: after "Ask the secretary to look" or "Ask to start", which do not open the panel, until the secretary's terminal has stopped working after the send (which does not say the message was handled)</span>
 <div class="conv sent"><svg class="i sm m-ok" aria-hidden="true"><use href="#work"/></svg><b>Secretary</b><span class="ph s">Sent · the secretary is working</span><span class="ph">1 question with the secretary</span><span class="flex"></span><span class="btn sm">Open the conversation</span></div>
 <span class="lk">No terminal beside the screen (a page on 127.0.0.1): the same line, and where the conversation is in place of the button. No input, no empty panel</span>
 <div class="conv"><span class="ring"></span><b>Secretary</b><span class="ph">idle · 1 min</span><span class="ph">1 question with the secretary</span><span class="flex"></span><span class="where">The conversation is in the terminal · terminal <code>secretary</code></span></div>
@@ -689,7 +689,7 @@ p, h2, h3, h4, .t, .d, .who, .m, .sum, small, .q2, .why, .what, .cap, .fold, .ey
 <div class="conv"><span class="ring"></span><b>Secretary</b><span class="ph">idle · 1 min</span><span class="ph">1 question with the secretary</span><span class="flex"></span><span class="btn sm">Open the conversation</span></div>
 <span class="lk">Waiting for your input: the secretary's state is blocked. Amber, the colour of what waits for you</span>
 <div class="conv waiting"><svg class="i m-wait" aria-hidden="true"><use href="#wait"/></svg><b>The secretary is waiting for your input</b><span class="ph">2 min</span><span class="ph">1 question with the secretary</span><span class="flex"></span><span class="btn sm">Open the conversation</span></div>
-<span class="lk">Sent: after "Ask the secretary to look" or "Ask to start", which do not open the panel, until the secretary has taken it and finished its turn</span>
+<span class="lk">Sent: after "Ask the secretary to look" or "Ask to start", which do not open the panel, until the secretary's terminal has stopped working after the send (which does not say the message was handled)</span>
 <div class="conv sent"><svg class="i sm m-ok" aria-hidden="true"><use href="#work"/></svg><b>Secretary</b><span class="ph s">Sent · the secretary is working</span><span class="ph">1 question with the secretary</span><span class="flex"></span><span class="btn sm">Open the conversation</span></div>
 <span class="lk">No terminal beside the screen (a page on 127.0.0.1): the same line, and where the conversation is in place of the button. No input, no empty panel</span>
 <div class="conv"><span class="ring"></span><b>Secretary</b><span class="ph">idle · 1 min</span><span class="ph">1 question with the secretary</span><span class="flex"></span><span class="where">The conversation is in the terminal · terminal <code>secretary</code></span></div>
