@@ -561,6 +561,18 @@ fn http(out: &str) -> Option<(u16, Value)> {
     ))
 }
 
+/// `after` when `reads`; otherwise (Issue 682: a lift puts the required checks back before it
+/// reads anything more) the read is left to the caller, as `NoRead` with the act's why.
+fn later(program: &str, a: &Attempt, reads: bool, why: String) -> Outcome {
+    if reads {
+        return after(program, a, why);
+    }
+    Outcome::NoRead {
+        act: Some(why),
+        read: "not read yet".into(),
+    }
+}
+
 /// Run an attempt of this start, once.
 fn act(program: &str, a: &Attempt) -> Outcome {
     let not_sent = |why: String, state: Value| Outcome::Failed {
@@ -593,14 +605,14 @@ fn act(program: &str, a: &Attempt) -> Outcome {
         return not_sent(why, r.raw);
     };
     if queue {
-        enqueue(program, a, &r)
+        enqueue(program, a, &r, true)
     } else {
-        land(program, a)
+        land(program, a, true)
     }
 }
 
 /// The REST landing bound to the head.
-fn land(program: &str, a: &Attempt) -> Outcome {
+fn land(program: &str, a: &Attempt, reads: bool) -> Outcome {
     let path = format!("repos/{}/pulls/{}/merge", a.repo, a.pr);
     let answer = call(
         program,
@@ -622,12 +634,18 @@ fn land(program: &str, a: &Attempt) -> Outcome {
                 merge_commit: body["sha"].clone(),
                 answer: body["message"].clone(),
             },
-            Some((status, _)) => after(
+            Some((status, _)) => later(
                 program,
                 a,
+                reads,
                 format!("GitHub answered {status} without saying the pull request merged"),
             ),
-            None => after(program, a, "GitHub's answer could not be read".into()),
+            None => later(
+                program,
+                a,
+                reads,
+                "GitHub's answer could not be read".into(),
+            ),
         },
         Err(GhError::Failed(f)) => match http(&f.stdout) {
             Some((status, body)) if DEFINITIVE_REST.contains(&status) => {
@@ -637,23 +655,27 @@ fn land(program: &str, a: &Attempt) -> Outcome {
                     exit: f.exit,
                     http_status: Some(status),
                     stderr: bounded(&f.stderr),
-                    state: state_after(program, a),
+                    state: if reads {
+                        state_after(program, a)
+                    } else {
+                        Value::Null
+                    },
                     why: format!("{status}: {message}"),
                 }
             }
-            Some((status, _)) => after(program, a, format!("GitHub answered {status}")),
+            Some((status, _)) => later(program, a, reads, format!("GitHub answered {status}")),
             None => after(
                 program,
                 a,
                 format!("{}, with no status that can be read", f.message),
             ),
         },
-        Err(e) => after(program, a, gh_why(&e)),
+        Err(e) => later(program, a, reads, gh_why(&e)),
     }
 }
 
 /// The merge-queue enqueue bound to the head.
-fn enqueue(program: &str, a: &Attempt, r: &PrRead) -> Outcome {
+fn enqueue(program: &str, a: &Attempt, r: &PrRead, reads: bool) -> Outcome {
     let answer = call(
         program,
         &[
@@ -670,14 +692,14 @@ fn enqueue(program: &str, a: &Attempt, r: &PrRead) -> Outcome {
     let (out, failure) = match answer {
         Ok(out) => (out, None),
         Err(GhError::Failed(f)) => (f.stdout.clone(), Some(f)),
-        Err(e) => return after(program, a, gh_why(&e)),
+        Err(e) => return later(program, a, reads, gh_why(&e)),
     };
     let unreadable = || match &failure {
         Some(f) => format!("{}, with no answer that can be read", f.message),
         None => "GitHub's answer could not be read".into(),
     };
     let Ok(v) = serde_json::from_str::<Value>(out.trim()) else {
-        return after(program, a, unreadable());
+        return later(program, a, reads, unreadable());
     };
     let errors: Vec<&Value> = v["errors"]
         .as_array()
@@ -711,16 +733,21 @@ fn enqueue(program: &str, a: &Attempt, r: &PrRead) -> Outcome {
                 .as_ref()
                 .map(|f| bounded(&f.stderr))
                 .unwrap_or_default(),
-            state: state_after(program, a),
+            state: if reads {
+                state_after(program, a)
+            } else {
+                Value::Null
+            },
             why: message,
         };
     }
     if errors.is_empty() {
-        return after(program, a, unreadable());
+        return later(program, a, reads, unreadable());
     }
-    after(
+    later(
         program,
         a,
+        reads,
         format!(
             "GitHub answered the enqueue with errors that do not say it was refused: {}",
             errors
@@ -1202,11 +1229,36 @@ fn lift_act(program: &str, a: &Attempt, stopping: &AtomicBool) -> Outcome {
             ),
         }
     } else if queue {
-        settled(enqueue(program, a, &r))
+        enqueue(program, a, &r, false)
     } else {
-        settled(land(program, a))
+        land(program, a, false)
     };
+    // The list goes back as soon as the landing call returned; only then is the pull request read
+    // for an answer that could not tell, or for the state after a refusal.
     let back = restore(program, &a.repo, &branch, &check, &before);
+    // While makibad stops, the record is written without that read (the stop's bound holds).
+    let merge = match merge {
+        Outcome::NoRead {
+            act: Some(why),
+            read,
+        } if read == "not read yet" && !stopped() => settled(after(program, a, why)),
+        Outcome::Failed {
+            sent: true,
+            exit,
+            http_status,
+            stderr,
+            state: Value::Null,
+            why,
+        } if !stopped() => Outcome::Failed {
+            sent: true,
+            exit,
+            http_status,
+            stderr,
+            state: state_after(program, a),
+            why,
+        },
+        o => settled(o),
+    };
     let others = others_in_queue(program, &a.repo, &branch, a.pr);
     Outcome::Lifted {
         end: json!({
@@ -1395,15 +1447,28 @@ pub(super) fn lift_holds(c: &rusqlite::Connection) -> rusqlite::Result<HashSet<S
     Ok(held)
 }
 
+/// Whether the list `now` requires the check `check` again as `before` required it: the same
+/// context bound to the same app (or to any source, as `before` had it). A check of that name
+/// from another app does not end the hold.
+fn requires_again(before: &Value, check: &str, now: &Value) -> bool {
+    let of = |v: &Value| -> Vec<Value> {
+        v["checks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| c["context"].as_str() == Some(check))
+            .cloned()
+            .collect()
+    };
+    let (wanted, there) = (of(before), of(now));
+    !wanted.is_empty() && wanted.iter().all(|c| there.contains(c))
+}
+
 /// One read again of an unrestored lift: the snapshot without the check is written back (the
 /// list the lift set, as it was); the list read when it requires the check again; `None`
 /// otherwise.
 fn recheck(program: &str, u: &Unrestored) -> Option<Value> {
-    let requires = |v: &Value| {
-        v["checks"]
-            .as_array()
-            .is_some_and(|c| c.iter().any(|x| x["context"].as_str() == Some(&u.check)))
-    };
+    let requires = |v: &Value| requires_again(&u.before, &u.check, v);
     let now = read_required(program, &u.repo, &u.branch).ok()?;
     if requires(&now) {
         return Some(now);
@@ -2107,6 +2172,26 @@ fn finish_dequeue(w: &StateWriter, r: &Request, o: &DqOutcome) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// Issue 682: a hold ends only when the check is required again as it was before the lift,
+    /// bound to the same app; a check of that name from another app does not end it.
+    #[test]
+    fn a_lift_hold_ends_only_on_the_check_bound_as_before() {
+        use serde_json::json;
+        let before = json!({"strict": false, "checks": [
+            {"context": "acceptance", "app_id": 15368}, {"context": "lint", "app_id": 15368}]});
+        let back = json!({"strict": true, "checks": [
+            {"context": "acceptance", "app_id": 15368}, {"context": "extra", "app_id": 1}]});
+        assert!(super::requires_again(&before, "acceptance", &back));
+        let other_app = json!({"strict": false, "checks": [
+            {"context": "acceptance", "app_id": 4242}, {"context": "lint", "app_id": 15368}]});
+        assert!(!super::requires_again(&before, "acceptance", &other_app));
+        let gone = json!({"strict": false, "checks": [{"context": "lint", "app_id": 15368}]});
+        assert!(!super::requires_again(&before, "acceptance", &gone));
+        let any = json!({"strict": false, "checks": [{"context": "acceptance", "app_id": null}]});
+        assert!(super::requires_again(&any, "acceptance", &any));
+        assert!(!super::requires_again(&any, "acceptance", &before));
+    }
+
     #[test]
     fn the_status_line_and_the_body_are_read_from_an_included_answer() {
         let (status, body) =

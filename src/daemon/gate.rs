@@ -1068,7 +1068,7 @@ impl Ci {
     pub fn head_surface(&mut self, repo: &str, head: &str) -> Result<(Vec<Value>, bool), Reject> {
         let mut all = self.lines(
             &format!("repos/{repo}/commits/{head}/check-runs?per_page=100"),
-            ".check_runs[] | {name, status, conclusion, id, app: .app.slug}",
+            ".check_runs[] | {name, status, conclusion, id, app: .app.slug, app_id: .app.id}",
         )?;
         all.extend(self.lines(
             &format!("repos/{repo}/commits/{head}/status?per_page=100"),
@@ -2178,6 +2178,27 @@ fn lift_log(log: &str) -> Result<(Vec<String>, Vec<String>), Reject> {
     Ok((failed.into_iter().collect(), helpers.into_iter().collect()))
 }
 
+/// Whether the required check `context`, bound to the app `app` (`None`: any source), passed at
+/// head: a run of that name by that app among the pull request's own workflow runs (`selected`),
+/// or in the head's surface (every check run, with its app id, and every commit status, which has
+/// no app and so meets only a requirement of any source).
+fn required_passed(
+    context: &str,
+    app: Option<i64>,
+    selected: &BTreeMap<CheckKey, (String, i64)>,
+    surface: &[Value],
+) -> bool {
+    let by_run = selected.iter().any(|(k, (concl, _))| {
+        k.1 == context && app.is_none_or(|a| k.0 == a) && concluded_pass(concl)
+    });
+    let by_surface = surface.iter().any(|e| {
+        e["name"].as_str().or(e["context"].as_str()) == Some(context)
+            && app.is_none_or(|a| e["app_id"].as_i64() == Some(a))
+            && matches!(super::prwatch::bucket(e), "pass" | "skipping")
+    });
+    by_run || by_surface
+}
+
 /// Whether a check run's conclusion is a pass by prwatch's buckets.
 fn concluded_pass(c: &str) -> bool {
     let entry = json!({"status": "completed", "conclusion": c});
@@ -2276,15 +2297,7 @@ pub fn evaluate_lift(
             continue;
         }
         let app = c["app_id"].as_i64().filter(|a| *a >= 0);
-        let by_run = selected.iter().any(|(k, (concl, _))| {
-            k.1 == context && app.is_none_or(|a| k.0 == a) && concluded_pass(concl)
-        });
-        let by_surface = app.is_none()
-            && surface.iter().any(|e| {
-                e["name"].as_str().or(e["context"].as_str()) == Some(context)
-                    && matches!(super::prwatch::bucket(e), "pass" | "skipping")
-            });
-        if !by_run && !by_surface {
+        if !required_passed(context, app, &selected, &surface) {
             return reject(format!(
                 "the required check {context:?} (app {}) has no passed run at head {h12}",
                 app.map_or("any".to_string(), |a| a.to_string())
@@ -2654,6 +2667,35 @@ mod tests {
 
     fn writer() -> StateWriter {
         StateWriter::new(crate::db::open_in_memory().unwrap()).unwrap()
+    }
+
+    /// Issue 682: a required check is met only by a passed run of its name from the app it names,
+    /// whether that run is one of the pull request's Actions workflow runs or only on the head's
+    /// surface (an app outside Actions); a commit status meets only a requirement of any source.
+    #[test]
+    fn a_required_check_is_met_by_its_own_app_only() {
+        let mut selected: BTreeMap<CheckKey, (String, i64)> = BTreeMap::new();
+        selected.insert((15368, "tests".into(), 1), ("success".into(), 1));
+        let surface = vec![
+            json!({"name": "ext", "status": "completed", "conclusion": "success", "app_id": 999}),
+            json!({"context": "legacy", "state": "success"}),
+        ];
+        assert!(required_passed("tests", Some(15368), &selected, &surface));
+        assert!(!required_passed("tests", Some(1), &selected, &surface));
+        assert!(required_passed("ext", Some(999), &selected, &surface));
+        assert!(!required_passed("ext", Some(15368), &selected, &surface));
+        assert!(required_passed("ext", None, &selected, &surface));
+        assert!(required_passed("legacy", None, &selected, &surface));
+        assert!(!required_passed("legacy", Some(999), &selected, &surface));
+        let failed = vec![
+            json!({"name": "ext", "status": "completed", "conclusion": "failure", "app_id": 999}),
+        ];
+        assert!(!required_passed(
+            "ext",
+            Some(999),
+            &BTreeMap::new(),
+            &failed
+        ));
     }
 
     fn event(w: &StateWriter, kind: &str, task: &str, payload: Value) {

@@ -699,7 +699,9 @@ when all of these hold:
 - the acceptance check is the one thing that failed at head;
 - every other check that branch protection requires (read from
   `repos/<o>/<r>/branches/<b>/protection/required_status_checks`) passed at head from the app it
-  names;
+  names. The run can be one of the pull request's Actions workflow runs, or any check run on the
+  head with that app's id. A commit status has no app, so it meets only a requirement of any
+  source;
 - the failed job's log holds only the checker's own lines for this failure (a closed list of its
   lines; any other line refuses), and each declared test fails at the test commit and passes at
   head;
@@ -741,7 +743,9 @@ watcher; the lift adds no poller. One thread, once, in this start:
 3. PATCH the required checks to `before` without the check, from a file (`--input`), then read
    them back.
 4. Land bound to the head: the enqueue on a branch that requires the queue, else the REST merge.
-5. Put the list back (13.4).
+5. Put the list back (13.4) as soon as the landing call returned. Only then is the pull request
+   read, for an answer that could not tell, or for its state after a refusal. While makibad
+   stops, that read is left out.
 6. Read the queue again: any other entry that came in during the window is recorded and told.
 
 On a queue branch the list is put back as soon as GitHub answered the enqueue, not after the
@@ -769,7 +773,9 @@ BACK`, and a pending `question` asks the person to put the check back (`question
 The merge pass reads the list again every 12 retry waits. It writes the snapshot back while the
 list is still the one the lift set, and writes `merge_lift_restored` (`attempt`, `repo`,
 `branch`, `check`, `after`, `question`) once a read shows the check required again; the question
-is withdrawn then. The person's answer releases nothing; makibad's own read does.
+is withdrawn then. The check counts as required again only with the context and app binding
+`before` gave it: the same name from another app does not end the hold. The person's answer
+releases nothing; makibad's own read does.
 
 ### 13.5 Interrupts
 
