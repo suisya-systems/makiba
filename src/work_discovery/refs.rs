@@ -125,7 +125,7 @@ fn keyword_lead_runs<'a>(text: &'a str, keyword: &Regex) -> Vec<&'a str> {
 
 /// The home `#N` of a run; a `#N` right after a word char or `/`, or inside a cross ref
 /// (`owner/repo-#N`, a repository name may end in `-` or `.`), is not one.
-fn home_refs(run: &str) -> Vec<i64> {
+pub fn home_refs(run: &str) -> Vec<i64> {
     let cross: Vec<(usize, usize)> = CROSS_REF_TOKEN
         .find_iter(run)
         .map(|m| (m.start(), m.end()))
@@ -144,7 +144,8 @@ fn home_refs(run: &str) -> Vec<i64> {
         .collect()
 }
 
-fn cross_tokens(run: &str) -> Vec<(String, i64)> {
+/// The cross refs of a run (`owner/repo#N`, GitHub Issue and pull URLs), the repository as written.
+pub fn cross_tokens(run: &str) -> Vec<(String, i64)> {
     CROSS_REF_TOKEN
         .captures_iter(run)
         .filter_map(|c| {
