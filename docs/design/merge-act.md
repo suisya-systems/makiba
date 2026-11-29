@@ -674,3 +674,131 @@ request's timeline shows the entry makibad made is the one that landed (section 
 allowance counting only for a merge seen within some minutes) is replaced by section 7: there is no
 window, the act record is the evidence. Its ask 1 (tell the secretary of every merge, whatever made
 it) is not replaced; it is built by 424, first, and build Issue 4 here depends on it.
+
+## 13. The owner's lift (Issue 682)
+
+A pull request that changes `.github/` after its test commit fails `acceptance` by construction:
+the checker refuses any such change, and no signed approval covers it (acceptance-approval.md
+section 5). Until Issue 682 the owner lifted it by hand: take `acceptance` off main's required
+checks, merge in the web UI, put the check back. Now the lift goes through the one verb the person
+already has, `makiba merge approve <id>`. There is no other verb, and agents cannot approve (the
+door's `merge` verb lets only the person approve).
+
+### 13.1 The verdict
+
+The owner is `src/daemon/gate.rs` (`evaluate_lift`). The door routes a head to it when the newest
+`ci_completed` failed there and the pull request's own changes (merge base to head) touch
+`.github/`; any other failed head is judged by `evaluate_failed` as before. The verdict holds only
+when all of these hold:
+
+- the test commit is the first own commit;
+- the base names the acceptance check;
+- every path under `.github/` that differs from the base is the pull request's own change after
+  the test commit, and the test commit itself changes nothing there;
+- `scripts/acceptance-check.sh` is not changed after the test commit;
+- the acceptance check is the one thing that failed at head;
+- every other check that branch protection requires (read from
+  `repos/<o>/<r>/branches/<b>/protection/required_status_checks`) passed at head from the app it
+  names;
+- the failed job's log holds only the checker's own lines for this failure (a closed list of its
+  lines; any other line refuses), and each declared test fails at the test commit and passes at
+  head;
+- condition (a) holds with those `.github/` paths held back;
+- condition (b)'s second route shows the test failed first, at a test commit whose CI ran the
+  base's workflow.
+
+What no verdict can show: CI at head ran under the pull request's changed workflow. The entry says
+so and shows that change (its paths, object ids and diff stat). Reading it is the person's part of
+the lift, as it always was.
+
+The door makes the lift a warning under both modes (`the owner's lift: ...`). The warning names the
+paths and their ids, the required checks as read (`strict`, each context with its app id) and the
+SHA-256 of that snapshot, so a change of any of them is a warning the person was not shown. A lift
+needs a passed diff review of the head under both modes.
+
+### 13.2 The entry and the approval
+
+The entry is an ordinary pending merge entry, raised by `merge request` as every warning's is. Its
+context and its text carry `lift`: the check, the branch, `before` (the snapshot), and the paths.
+`makiba merge approve <id>` prints it and sends it as for any entry: no signature, no change in
+`src/cli.rs`. The approval runs the gate again (a moved head, a refusal or a new warning acts as for
+any entry). It is also refused, and nothing changes, when:
+
+- the reading has no lift any more (`stale`);
+- the merge queue of the branch, read whole, is not empty or could not be read (`conflict`);
+- another `merge_attempted` of the repository is open;
+- a lift of the repository holds (13.6).
+
+Otherwise `merge_attempted` carries `lift` with `before`, how the queue was read, and the hold.
+
+### 13.3 The act
+
+The owner is `src/daemon/merge.rs`, the only sender of landings. The PR watch stays the only
+watcher; the lift adds no poller. One thread, once, in this start:
+
+1. Read the pull request: open, at the head, on the branch.
+2. Read the required checks (they must equal `before`) and the queue (it must be empty).
+3. PATCH the required checks to `before` without the check, from a file (`--input`), then read
+   them back.
+4. Land bound to the head: the enqueue on a branch that requires the queue, else the REST merge.
+5. Put the list back (13.4).
+6. Read the queue again: any other entry that came in during the window is recorded and told.
+
+On a queue branch the list is put back as soon as GitHub answered the enqueue, not after the
+landing (the owner's answer to Q1 of the design, 2026-11-29). The window in which another pull
+request could be enqueued without `acceptance` is then seconds long. The queue's own `acceptance`
+run passes on `merge_group` (Issue 401). [unverified] whether GitHub takes an entry back out when a
+required check is added back while it waits; if it does, the PR watch records `merge_dequeued`.
+
+### 13.4 Restore and record
+
+The list is read first, and the snapshot is written back only over the list the lift set: `before`
+without the check. A list equal to `before` needs no write. Any other list was changed by someone
+else during the window, and makibad does not write over it. After each write the list is read
+back, at most three writes, `MAKIBA_LIFT_RETRY_MS` apart (default 5000 ms).
+
+`merge_lift_ended` is written in one transaction with the landing's outcome, with one notice to the
+secretary. Its fields: `attempt`, `repo`, `pr`, `head`, `branch`, `check`, `before`, `by`
+(`person`), `pending_id`, `dropped`, `after` (the list read last), `restored`, `tries`, `landing`
+(`merged` with the merge commit, `enqueued` with the entry, `refused`, or `unknown`),
+`others_in_window`, `interrupted` (`stop`, `restart` or null), `why`, `boot` and `task_id`. A
+queued landing's merge commit is the PR watch's `pr_merged`, whose `attempt` leads here.
+
+When the list is not back, the notice starts `THE REQUIRED CHECKS OF <repo> <branch> WERE NOT PUT
+BACK`, and a pending `question` asks the person to put the check back (`question` in the record).
+The merge pass reads the list again every 12 retry waits. It writes the snapshot back while the
+list is still the one the lift set, and writes `merge_lift_restored` (`attempt`, `repo`,
+`branch`, `check`, `after`, `question`) once a read shows the check required again; the question
+is withdrawn then. The person's answer releases nothing; makibad's own read does.
+
+### 13.5 Interrupts
+
+When makibad stops (SIGTERM, SIGINT), `Merge::stop` sets a flag each lift thread reads between its
+steps: a thread not yet at its landing sends none, and every thread puts the list back. Only a
+lift's own thread writes its list, so a stop cannot race a write still in flight. The stop waits
+for their records, bounded by one landing call (120 s), then a restore's reads and writes (30 s
+each, nine at most) and the waits between them. In the worst case a stop waits about 420 s with
+the default `MAKIBA_LIFT_RETRY_MS`; a lift that is still running then is put back by the next
+start.
+
+Any other end (kill, crash) leaves the attempt open. The next start reads it as an attempt of an
+earlier start: it puts the list back first (the same rule as 13.4), then reads the pull request and
+never lands it again (`merge_unknown`, `interrupted` `restart`). `before` is committed in
+`merge_attempted` before anything is written to GitHub, so a restore never depends on memory. Kept
+in memory beside the ledger: only the threads and the stop flag.
+
+### 13.6 The hold
+
+While a lift of a repository has no `merge_lift_ended`, or ended with `restored` false and no
+`merge_lift_restored` since, the merge pass runs no other attempt of that repository: they wait,
+still bound to their heads. The door also refuses another lift there. Both read this from the
+ledger.
+
+Told apart in makibad's records:
+
+- the attempt's `lift`;
+- the entry's `lift`;
+- `merge_lift_ended` and `merge_lift_restored`.
+
+Issue 666 (letting one stopped case past a holder) has not landed. The lift is a verdict that every
+other rule of the gate still applies to, not a way past a holder.

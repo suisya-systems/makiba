@@ -30,6 +30,17 @@
 //! `boot` is drawn once per process: a restart draws a new one, so every attempt an earlier start
 //! left open is read, never sent. The claims about GitHub this relies on (merge-act.md section 10,
 //! 1-4) are [unverified] until the first real landing.
+//!
+//! The owner's lift (Issue 682, merge-act.md section 13) is an attempt whose `merge_attempted`
+//! carries `lift`: the snapshot of the branch's required checks the person approved, committed
+//! before anything is written. Its one thread reads the pull request, that snapshot and the merge
+//! queue (empty), takes the check off and reads it back, lands bound to the head, puts the snapshot
+//! back only over the list it set and reads it back (at most three writes), and reads the queue
+//! again; the landing's outcome and `merge_lift_ended` are written in one transaction. While a lift
+//! of a repository has not ended, or ended without its check back (then a pending question asks the
+//! person, and the list is read again every minute until it requires the check: `merge_lift_restored`),
+//! no other attempt of that repository runs. `stop` lets a running lift put its checks back before
+//! makibad exits; a lift an earlier start left open is put back first, then only read.
 
 use super::door::{self, Awaiting, MERGE_OUTCOMES};
 use super::gh::{self, GhError};
@@ -41,8 +52,9 @@ use rusqlite::params;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -62,7 +74,7 @@ const DEFINITIVE_REST: [u16; 5] = [403, 404, 405, 409, 422];
 const DEFINITIVE_GRAPHQL: [&str; 3] = ["UNPROCESSABLE", "FORBIDDEN", "NOT_FOUND"];
 
 /// The read of the act: the pull request's node id, state, head, queue and landing.
-const READ_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id state headRefOid isMergeQueueEnabled isInMergeQueue mergeQueueEntry{id state position} mergeCommit{oid} mergedAt}}}";
+const READ_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id state headRefOid baseRefName isMergeQueueEnabled isInMergeQueue mergeQueueEntry{id state position} mergeCommit{oid} mergedAt}}}";
 /// The enqueue, bound to the judged head.
 const ENQUEUE_MUTATION: &str = "mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{id state position}}}";
 
@@ -95,6 +107,9 @@ struct Attempt {
     command: Option<i64>,
     task: Option<String>,
     boot: String,
+    /// Issue 682: the owner's lift the person approved (`check`, `branch`, `before`, ...).
+    lift: Option<Value>,
+    pending_id: Option<i64>,
 }
 
 /// What a thread found.
@@ -126,6 +141,11 @@ enum Outcome {
         act: Option<String>,
         read: String,
     },
+    /// Issue 682: a lift's act, its landing's outcome and what `merge_lift_ended` records.
+    Lifted {
+        merge: Box<Outcome>,
+        end: Value,
+    },
 }
 
 /// The pull request as the act reads it.
@@ -155,6 +175,16 @@ pub struct Merge {
     dq: Dequeues,
     dq_tx: Sender<(Request, DqOutcome)>,
     dq_rx: Receiver<(Request, DqOutcome)>,
+    /// Issue 682: set by `stop`; every lift thread reads it between its steps.
+    stopping: Arc<AtomicBool>,
+    /// The lift attempts with a thread.
+    lifting: HashSet<i64>,
+    /// The lifts that ended without the check back (`merge_lift_ended` `restored` false), read
+    /// again: those with a thread, and when the next read may start.
+    rechecking: HashSet<i64>,
+    next_recheck: HashMap<i64, Instant>,
+    rs_tx: Sender<(Unrestored, Option<Value>)>,
+    rs_rx: Receiver<(Unrestored, Option<Value>)>,
 }
 
 impl Default for Merge {
@@ -167,7 +197,14 @@ impl Merge {
     pub fn new() -> Merge {
         let (tx, rx) = channel();
         let (dq_tx, dq_rx) = channel();
+        let (rs_tx, rs_rx) = channel();
         Merge {
+            stopping: Arc::new(AtomicBool::new(false)),
+            lifting: HashSet::new(),
+            rechecking: HashSet::new(),
+            next_recheck: HashMap::new(),
+            rs_tx,
+            rs_rx,
             dq: Dequeues::default(),
             dq_tx,
             dq_rx,
@@ -184,60 +221,98 @@ impl Merge {
 
     fn release(&mut self, a: &Attempt) {
         self.running.remove(&a.id);
+        self.lifting.remove(&a.id);
         self.busy.remove(&(a.repo.to_lowercase(), a.pr));
+    }
+
+    /// Issue 682: makibad stops. Every lift thread is told to stop (one not yet at its landing
+    /// sends none; each puts the required checks back), and their records are written as they
+    /// come, for at most `STOP_WAIT`. A lift still running then is put back by the next start.
+    pub fn stop(&mut self, w: &StateWriter) {
+        self.stopping.store(true, Ordering::SeqCst);
+        let until = Instant::now() + stop_wait();
+        while !self.lifting.is_empty() && Instant::now() < until {
+            match self.rx.recv_timeout(Duration::from_millis(50)) {
+                Ok((a, o)) => {
+                    if !self.take(w, a, o) {
+                        break;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(_) => break,
+            }
+        }
+        if !self.lifting.is_empty() {
+            eprintln!(
+                "makibad: merge: lift attempt(s) {:?} did not end before the stop; the next start puts their required checks back",
+                self.lifting
+            );
+        }
+    }
+
+    /// Write one thread's finding; false when it could not be written (tried again later).
+    fn take(&mut self, w: &StateWriter, a: Attempt, o: Outcome) -> bool {
+        let o = match o {
+            Outcome::NoRead { act, read } => {
+                if let Some(act) = act {
+                    self.why.entry(a.id).or_insert(act);
+                }
+                let first = *self
+                    .first_unreadable
+                    .entry(a.id)
+                    .or_insert_with(Instant::now);
+                if first.elapsed() < READ_BUDGET {
+                    self.next_read.insert(a.id, Instant::now() + READ_AGAIN);
+                    self.release(&a);
+                    return true;
+                }
+                Outcome::Unknown {
+                    observed: "unreadable",
+                    state: Value::Null,
+                    why: format!(
+                        "{}; the pull request could not be read for {} s ({read})",
+                        self.why_of(&a),
+                        READ_BUDGET.as_secs()
+                    ),
+                }
+            }
+            o => o,
+        };
+        match finish(w, &a, &o) {
+            Ok(()) => {
+                self.release(&a);
+                self.first_unreadable.remove(&a.id);
+                self.next_read.remove(&a.id);
+                self.why.remove(&a.id);
+                true
+            }
+            Err(e) => {
+                eprintln!(
+                    "makibad: merge attempt {}: cannot record its outcome: {e}",
+                    a.id
+                );
+                // Tried again on the next tick.
+                let _ = self.tx.send((a, o));
+                false
+            }
+        }
     }
 
     /// Write what the threads found, then give every open attempt without a thread one.
     pub fn pass(&mut self, w: &StateWriter) -> Result<()> {
         while let Ok((a, o)) = self.rx.try_recv() {
-            let o = match o {
-                Outcome::NoRead { act, read } => {
-                    if let Some(act) = act {
-                        self.why.entry(a.id).or_insert(act);
-                    }
-                    let first = *self
-                        .first_unreadable
-                        .entry(a.id)
-                        .or_insert_with(Instant::now);
-                    if first.elapsed() < READ_BUDGET {
-                        self.next_read.insert(a.id, Instant::now() + READ_AGAIN);
-                        self.release(&a);
-                        continue;
-                    }
-                    Outcome::Unknown {
-                        observed: "unreadable",
-                        state: Value::Null,
-                        why: format!(
-                            "{}; the pull request could not be read for {} s ({read})",
-                            self.why_of(&a),
-                            READ_BUDGET.as_secs()
-                        ),
-                    }
-                }
-                o => o,
-            };
-            match finish(w, &a, &o) {
-                Ok(()) => {
-                    self.release(&a);
-                    self.first_unreadable.remove(&a.id);
-                    self.next_read.remove(&a.id);
-                    self.why.remove(&a.id);
-                }
-                Err(e) => {
-                    eprintln!(
-                        "makibad: merge attempt {}: cannot record its outcome: {e}",
-                        a.id
-                    );
-                    // Tried again on the next tick.
-                    let _ = self.tx.send((a, o));
-                    break;
-                }
+            if !self.take(w, a, o) {
+                break;
             }
         }
+        self.rechecks(w)?;
+        // Issue 682: no attempt of a repository runs while a lift of it holds, but the lift.
+        let held = lift_holds(w.conn())?;
         for a in open_attempts(w)? {
             let pair = (a.repo.to_lowercase(), a.pr);
             if self.running.contains(&a.id)
                 || self.busy.contains(&pair)
+                || (a.lift.is_none() && held.contains(&pair.0))
                 || self
                     .next_read
                     .get(&a.id)
@@ -253,6 +328,19 @@ impl Merge {
             self.running.insert(a.id);
             self.busy.insert(pair);
             let (tx, program) = (self.tx.clone(), gh::program());
+            if a.lift.is_some() {
+                self.lifting.insert(a.id);
+                let stopping = Arc::clone(&self.stopping);
+                std::thread::spawn(move || {
+                    let o = if run {
+                        lift_act(&program, &a, &stopping)
+                    } else {
+                        lift_reconcile(&program, &a)
+                    };
+                    let _ = tx.send((a, o));
+                });
+                continue;
+            }
             std::thread::spawn(move || {
                 let o = if run {
                     act(&program, &a)
@@ -263,6 +351,43 @@ impl Merge {
             });
         }
         self.dequeues(w)
+    }
+
+    /// Issue 682: the lifts that ended without the check back are read again, at most once per
+    /// `recheck_every()`: the snapshot without the check is put back as it was; a list that
+    /// requires the check again ends the hold (`merge_lift_restored`); any other list waits for
+    /// the person.
+    fn rechecks(&mut self, w: &StateWriter) -> Result<()> {
+        while let Ok((u, after)) = self.rs_rx.try_recv() {
+            self.rechecking.remove(&u.attempt);
+            self.next_recheck
+                .insert(u.attempt, Instant::now() + recheck_every());
+            if let Some(after) = after
+                && let Err(e) = lift_restored(w, &u, &after)
+            {
+                eprintln!(
+                    "makibad: merge: lift {}: cannot record that its checks are back: {e}",
+                    u.attempt
+                );
+            }
+        }
+        for u in unrestored(w.conn())? {
+            // The restore has just tried its writes: the first read again waits a whole interval.
+            let next = *self
+                .next_recheck
+                .entry(u.attempt)
+                .or_insert_with(|| Instant::now() + recheck_every());
+            if self.rechecking.contains(&u.attempt) || Instant::now() < next {
+                continue;
+            }
+            self.rechecking.insert(u.attempt);
+            let (tx, program) = (self.rs_tx.clone(), gh::program());
+            std::thread::spawn(move || {
+                let after = recheck(&program, &u);
+                let _ = tx.send((u, after));
+            });
+        }
+        Ok(())
     }
 
     /// Why an attempt read only cannot be sent, or why its run cannot tell its outcome.
@@ -304,6 +429,8 @@ fn open_attempts(w: &StateWriter) -> Result<Vec<Attempt>> {
             command: v["command"].as_i64(),
             task: v["task_id"].as_str().map(String::from),
             boot: s("boot"),
+            lift: Some(v["lift"].clone()).filter(Value::is_object),
+            pending_id: v["pending_id"].as_i64(),
         });
     }
     Ok(out)
@@ -608,7 +735,21 @@ fn enqueue(program: &str, a: &Attempt, r: &PrRead) -> Outcome {
 /// The outcome event, the command's end and the notice, together; nothing when the attempt has an
 /// outcome already.
 fn finish(w: &StateWriter, a: &Attempt, o: &Outcome) -> Result<()> {
-    w.transaction(|w| {
+    // Issue 682: a lift's landing and its record in one transaction.
+    if let Outcome::Lifted { merge, end } = o {
+        return w.transaction(|w| {
+            if finish_tx(w, a, merge)? {
+                lift_ended(w, a, end)?;
+            }
+            Ok(())
+        });
+    }
+    w.transaction(|w| finish_tx(w, a, o).map(|_| ()))
+}
+
+/// `finish` inside the caller's transaction; whether it wrote the outcome.
+fn finish_tx(w: &StateWriter, a: &Attempt, o: &Outcome) -> Result<bool> {
+    {
         let ended: bool = w.conn().query_row(
             &format!(
                 "SELECT EXISTS (SELECT 1 FROM events WHERE kind IN ({MERGE_OUTCOMES})
@@ -618,7 +759,7 @@ fn finish(w: &StateWriter, a: &Attempt, o: &Outcome) -> Result<()> {
             |r| r.get(0),
         )?;
         if ended {
-            return Ok(());
+            return Ok(false);
         }
         let at = format!("{}#{} at {}", a.repo, a.pr, a.head);
         let (kind, payload, body, done) = match o {
@@ -687,7 +828,7 @@ fn finish(w: &StateWriter, a: &Attempt, o: &Outcome) -> Result<()> {
                 ),
                 false,
             ),
-            Outcome::NoRead { .. } => return Ok(()),
+            Outcome::NoRead { .. } | Outcome::Lifted { .. } => return Ok(false),
         };
         w.append_event(&NewEvent {
             kind,
@@ -743,6 +884,578 @@ fn finish(w: &StateWriter, a: &Attempt, o: &Outcome) -> Result<()> {
                 )?;
             }
         }
+        Ok(true)
+    }
+}
+
+// ---- the owner's lift (Issue 682, docs/design/merge-act.md section 13) --------------------------
+
+/// The most of one gh call of a lift's own reads and writes of branch protection.
+const LIFT_CALL: Duration = Duration::from_secs(30);
+/// How many times a lift writes the snapshot back before it says it could not.
+const RESTORE_TRIES: u32 = 3;
+/// The test seam: the wait in milliseconds between two tries of a restore (default 5000); a lift
+/// that ended without the check back is read again every 12 such waits.
+pub const LIFT_RETRY_ENV: &str = "MAKIBA_LIFT_RETRY_MS";
+
+fn retry_wait() -> Duration {
+    let ms = std::env::var(LIFT_RETRY_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(5000);
+    Duration::from_millis(ms)
+}
+
+fn recheck_every() -> Duration {
+    retry_wait() * 12
+}
+
+/// How long `stop` waits for the lifts: a landing call, then a restore's reads and writes, each
+/// bounded, with the waits between them.
+fn stop_wait() -> Duration {
+    CALL_TIMEOUT + LIFT_CALL * (2 * RESTORE_TRIES + 3) + retry_wait() * (2 * RESTORE_TRIES)
+}
+
+/// One gh call bounded at `LIFT_CALL`.
+fn lift_call(program: &str, args: &[&str]) -> std::result::Result<String, String> {
+    let never = AtomicBool::new(false);
+    gh::run_bounded(program, args, None, &never, LIFT_CALL, "gh")
+        .map(|out| String::from_utf8_lossy(&out).into_owned())
+        .map_err(|e| match e {
+            GhError::Failed(f) => {
+                let first = f.stderr.lines().map(str::trim).find(|l| !l.is_empty());
+                match first {
+                    Some(l) => format!("{}: {l}", f.message),
+                    None => f.message,
+                }
+            }
+            e => gh_why(&e),
+        })
+}
+
+/// The required checks of `branch` now, in `gate::required_snapshot`'s form: one read.
+fn read_required(program: &str, repo: &str, branch: &str) -> std::result::Result<Value, String> {
+    let path = super::gate::required_path(repo, branch);
+    let out = lift_call(program, &["api", &path])?;
+    let v: Value = serde_json::from_str(out.trim())
+        .map_err(|e| format!("the read of {path} answered no JSON: {e}"))?;
+    super::gate::required_snapshot(&v)
+        .ok_or_else(|| format!("the read of {path} answered no required checks: {v}"))
+}
+
+/// Set the required checks of `branch` to `to` (`{strict, checks}`): `PATCH` with the body in a
+/// file of its own, removed after.
+fn write_required(
+    program: &str,
+    repo: &str,
+    branch: &str,
+    to: &Value,
+) -> std::result::Result<(), String> {
+    let path = super::gate::required_path(repo, branch);
+    let mut bytes = [0u8; 8];
+    let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
+    let name: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let file = std::env::temp_dir().join(format!("makiba-lift-{}-{name}.json", std::process::id()));
+    std::fs::write(&file, to.to_string())
+        .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+    let input = file.to_string_lossy().into_owned();
+    let r = lift_call(program, &["api", "-X", "PATCH", &path, "--input", &input]);
+    let _ = std::fs::remove_file(&file);
+    r.map(|_| ())
+}
+
+/// What a restore found: whether the snapshot is back, the list read last, how many writes it
+/// made, whether the first read already showed the snapshot, and why it is not back.
+struct Restore {
+    restored: bool,
+    after: Value,
+    tries: u32,
+    first_was_before: Option<bool>,
+    why: Option<String>,
+}
+
+/// Put back `before` (Issue 682, merge-act.md 13.4): only over the list the lift set (`before`
+/// without the check), never over another; read back until it is `before`, at most
+/// `RESTORE_TRIES` writes `retry_wait()` apart.
+fn restore(program: &str, repo: &str, branch: &str, check: &str, before: &Value) -> Restore {
+    let dropped = super::gate::without_check(before, check);
+    let (mut tries, mut reads, mut after, mut why) = (0, 0, Value::Null, String::new());
+    let mut first: Option<bool> = None;
+    loop {
+        reads += 1;
+        match read_required(program, repo, branch) {
+            Ok(now) => {
+                first.get_or_insert(now == *before);
+                if now == *before {
+                    return Restore {
+                        restored: true,
+                        after: now,
+                        tries,
+                        first_was_before: first,
+                        why: None,
+                    };
+                }
+                if now != dropped {
+                    let words = super::gate::snapshot_words(&now);
+                    return Restore {
+                        restored: false,
+                        after: now,
+                        tries,
+                        first_was_before: first,
+                        why: Some(format!(
+                            "the required checks were changed by someone else during the lift (now: {words}); makibad does not write over them"
+                        )),
+                    };
+                }
+                after = now;
+                if tries == RESTORE_TRIES {
+                    break;
+                }
+                tries += 1;
+                if let Err(e) = write_required(program, repo, branch, before) {
+                    why = e;
+                }
+            }
+            Err(e) => why = e,
+        }
+        if reads > 2 * RESTORE_TRIES + 1 {
+            break;
+        }
+        std::thread::sleep(retry_wait());
+    }
+    Restore {
+        restored: false,
+        after,
+        tries,
+        first_was_before: first,
+        why: Some(format!(
+            "the required checks could not be put back after {tries} write(s): {why}"
+        )),
+    }
+}
+
+/// A finding of the lift's act before anything was sent: nothing changed.
+fn lift_not_sent(a: &Attempt, why: String, state: Value, stopped: bool) -> Outcome {
+    Outcome::Lifted {
+        merge: Box::new(Outcome::Failed {
+            sent: false,
+            exit: None,
+            http_status: None,
+            stderr: String::new(),
+            state,
+            why: why.clone(),
+        }),
+        end: json!({
+            "dropped": false, "after": a.lift.as_ref().map(|l| l["before"].clone()),
+            "restored": true, "tries": 0, "landing": {"kind": "refused", "why": why},
+            "others_in_window": [], "interrupted": if stopped { json!("stop") } else { Value::Null },
+            "why": null,
+        }),
+    }
+}
+
+/// An outcome of the landing with no read left to make: one that could not read is `unreadable`.
+fn settled(o: Outcome) -> Outcome {
+    match o {
+        Outcome::NoRead { act, read } => Outcome::Unknown {
+            observed: "unreadable",
+            state: Value::Null,
+            why: format!(
+                "{}; the pull request could not be read ({read})",
+                act.unwrap_or_else(|| "makibad cannot read the answer of its call".into())
+            ),
+        },
+        o => o,
+    }
+}
+
+/// The landing in `merge_lift_ended`'s words.
+fn landing_of(o: &Outcome) -> Value {
+    match o {
+        Outcome::Done { merge_commit, .. } => {
+            json!({"kind": "merged", "merge_commit": merge_commit})
+        }
+        Outcome::Enqueued { entry } => json!({"kind": "enqueued", "entry": entry}),
+        Outcome::Failed { why, .. } => json!({"kind": "refused", "why": why}),
+        Outcome::Unknown { observed, why, .. } => {
+            json!({"kind": "unknown", "observed": observed, "why": why})
+        }
+        _ => json!({"kind": "unknown"}),
+    }
+}
+
+/// The pull requests in the queue of `branch` other than `pr`, read after the restore: what
+/// entered during the window. `null` when the read failed.
+fn others_in_queue(program: &str, repo: &str, branch: &str, pr: i64) -> Value {
+    match queue_entries(program, repo, branch) {
+        Ok(entries) => json!(
+            entries
+                .iter()
+                .filter(|(_, n)| *n != pr)
+                .map(|(_, n)| *n)
+                .collect::<Vec<_>>()
+        ),
+        Err(_) => Value::Null,
+    }
+}
+
+/// The lift's act, run once by the start that wrote the attempt (merge-act.md 13.3): read the pull
+/// request (open, at the head, on the branch), the required checks (the snapshot the person
+/// approved) and the queue (empty); drop the check and read back; land bound to the head; put the
+/// snapshot back whatever happened; read the queue again.
+fn lift_act(program: &str, a: &Attempt, stopping: &AtomicBool) -> Outcome {
+    let lift = a.lift.clone().unwrap_or_default();
+    let (check, branch) = (
+        lift["check"].as_str().unwrap_or_default().to_string(),
+        lift["branch"].as_str().unwrap_or_default().to_string(),
+    );
+    let before = lift["before"].clone();
+    let stopped = || stopping.load(Ordering::SeqCst);
+    if stopped() {
+        return lift_not_sent(
+            a,
+            "makibad stopped before the lift began".into(),
+            Value::Null,
+            true,
+        );
+    }
+    let r = match read(program, a) {
+        Ok(r) => r,
+        Err(e) => {
+            let why = format!("the pull request could not be read before the lift ({e})");
+            return lift_not_sent(a, why, Value::Null, false);
+        }
+    };
+    if r.state != "OPEN" {
+        let why = format!("the pull request is {}", r.state.to_lowercase());
+        return lift_not_sent(a, why, r.raw, false);
+    }
+    if r.head != a.head {
+        let why = format!("the pull request's head is {}, not {}", r.head, a.head);
+        return lift_not_sent(a, why, r.raw, false);
+    }
+    if r.raw["baseRefName"].as_str() != Some(branch.as_str()) {
+        let why = format!(
+            "the pull request's base is {}, not {branch}, whose required checks the person approved lifting",
+            r.raw["baseRefName"]
+        );
+        return lift_not_sent(a, why, r.raw, false);
+    }
+    let Some(queue) = r.queue_required else {
+        let why = "the read cannot tell whether the branch requires the merge queue".into();
+        return lift_not_sent(a, why, r.raw, false);
+    };
+    match read_required(program, &a.repo, &branch) {
+        Ok(now) if now == before => {}
+        Ok(now) => {
+            let why = format!(
+                "the required checks of {branch} changed since the approval (now: {})",
+                super::gate::snapshot_words(&now)
+            );
+            return lift_not_sent(a, why, r.raw, false);
+        }
+        Err(e) => return lift_not_sent(a, e, r.raw, false),
+    }
+    match queue_entries(program, &a.repo, &branch) {
+        Ok(entries) if entries.is_empty() => {}
+        Ok(entries) => {
+            let n: Vec<String> = entries.iter().map(|(_, n)| format!("#{n}")).collect();
+            let why = format!("the merge queue of {branch} is not empty: {}", n.join(", "));
+            return lift_not_sent(a, why, r.raw, false);
+        }
+        Err(e) => {
+            let why = format!("the merge queue of {branch} could not be read: {}", e.why());
+            return lift_not_sent(a, why, r.raw, false);
+        }
+    }
+    if stopped() {
+        return lift_not_sent(
+            a,
+            "makibad stopped before the lift began".into(),
+            r.raw,
+            true,
+        );
+    }
+    let dropped = super::gate::without_check(&before, &check);
+    let drop = write_required(program, &a.repo, &branch, &dropped);
+    let taken = matches!(read_required(program, &a.repo, &branch), Ok(now) if now == dropped);
+    let merge = if stopped() {
+        Outcome::Failed {
+            sent: false,
+            exit: None,
+            http_status: None,
+            stderr: String::new(),
+            state: r.raw.clone(),
+            why: "makibad stopped during the lift, before the landing was sent".into(),
+        }
+    } else if !taken {
+        Outcome::Failed {
+            sent: false,
+            exit: None,
+            http_status: None,
+            stderr: String::new(),
+            state: r.raw.clone(),
+            why: format!(
+                "the required check {check:?} could not be taken off {branch} ({}); nothing was landed",
+                drop.err()
+                    .unwrap_or_else(|| "the read back still shows it".into())
+            ),
+        }
+    } else if queue {
+        settled(enqueue(program, a, &r))
+    } else {
+        settled(land(program, a))
+    };
+    let back = restore(program, &a.repo, &branch, &check, &before);
+    let others = others_in_queue(program, &a.repo, &branch, a.pr);
+    Outcome::Lifted {
+        end: json!({
+            "dropped": true, "after": back.after, "restored": back.restored, "tries": back.tries,
+            "landing": landing_of(&merge), "others_in_window": others,
+            "interrupted": if stopped() { json!("stop") } else { Value::Null },
+            "why": back.why,
+        }),
+        merge: Box::new(merge),
+    }
+}
+
+/// A lift attempt an earlier start left open (merge-act.md 13.5): the snapshot is put back first,
+/// over the list the lift set only; the pull request is read and never landed again.
+fn lift_reconcile(program: &str, a: &Attempt) -> Outcome {
+    let lift = a.lift.clone().unwrap_or_default();
+    let (check, branch) = (
+        lift["check"].as_str().unwrap_or_default(),
+        lift["branch"].as_str().unwrap_or_default(),
+    );
+    let back = restore(program, &a.repo, branch, check, &lift["before"]);
+    let why = "makibad started again with this lift open; the required checks were put back first, and the pull request is read, never landed again".to_string();
+    let merge = match read(program, a) {
+        Ok(r) => Outcome::Unknown {
+            observed: observed(a, &r),
+            state: r.raw,
+            why,
+        },
+        Err(e) => Outcome::Unknown {
+            observed: "unreadable",
+            state: Value::Null,
+            why: format!("{why} ({e})"),
+        },
+    };
+    let others = others_in_queue(program, &a.repo, branch, a.pr);
+    Outcome::Lifted {
+        end: json!({
+            "dropped": back.first_was_before.map(|b| !b), "after": back.after,
+            "restored": back.restored, "tries": back.tries, "landing": landing_of(&merge),
+            "others_in_window": others, "interrupted": "restart", "why": back.why,
+        }),
+        merge: Box::new(merge),
+    }
+}
+
+/// `merge_lift_ended` (merge-act.md 13.4) in the transaction of the landing's outcome, with one
+/// notice to the secretary; when the snapshot is not back, the notice says so loudly and the
+/// person is asked with a pending question.
+fn lift_ended(w: &StateWriter, a: &Attempt, end: &Value) -> Result<()> {
+    let lift = a.lift.clone().unwrap_or_default();
+    let (check, branch) = (
+        lift["check"].as_str().unwrap_or_default(),
+        lift["branch"].as_str().unwrap_or_default(),
+    );
+    let before = &lift["before"];
+    let words = super::gate::snapshot_words(before);
+    let at = format!("{}#{} at {}", a.repo, a.pr, a.head);
+    let mut payload = end.clone();
+    for (k, v) in [
+        ("attempt", json!(a.id)),
+        ("repo", json!(a.repo)),
+        ("pr", json!(a.pr)),
+        ("head", json!(a.head)),
+        ("branch", json!(branch)),
+        ("check", json!(check)),
+        ("before", before.clone()),
+        ("by", json!("person")),
+        ("pending_id", json!(a.pending_id)),
+        ("boot", json!(a.boot)),
+        ("task_id", json!(a.task)),
+    ] {
+        payload[k] = v;
+    }
+    let restored = end["restored"] == json!(true);
+    let mut body = if restored {
+        format!(
+            "The owner's lift of {at}: the required checks of {} {branch} are back ({words}); landing: {}.",
+            a.repo, end["landing"]
+        )
+    } else {
+        format!(
+            "THE REQUIRED CHECKS OF {} {branch} WERE NOT PUT BACK after the owner's lift of {at}: {}. Required before the lift: {words}; read last: {}. makibad holds its merges and enqueues in {} until it reads {check:?} required again; the person is asked to put it back. Landing: {}.",
+            a.repo,
+            end["why"].as_str().unwrap_or("not known"),
+            super::gate::snapshot_words(&end["after"]),
+            a.repo,
+            end["landing"]
+        )
+    };
+    if let Some(others) = end["others_in_window"].as_array().filter(|o| !o.is_empty()) {
+        body.push_str(&format!(
+            " OTHER PULL REQUESTS ENTERED THE MERGE QUEUE OF {branch} DURING THE LIFT: {}.",
+            others
+                .iter()
+                .map(|n| format!("#{n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !restored {
+        let question = format!(
+            "Put back the required check {check:?} of {} {branch} (the list before the lift: {}); answer yes once it is back. makibad reads it every minute and holds its merges in {} until it reads {check:?} required again.",
+            a.repo, before, a.repo
+        );
+        let context = json!({"lift_attempt": a.id, "repo": a.repo, "branch": branch,
+                             "check": check, "before": before});
+        w.conn().execute(
+            "INSERT INTO pending (run_id, kind, question, context_json)
+             VALUES ((SELECT id FROM runs WHERE task_id = ?1), 'question', ?2, ?3)",
+            params![a.task, question, context.to_string()],
+        )?;
+        payload["question"] = json!(w.conn().last_insert_rowid());
+    }
+    w.append_event(&NewEvent {
+        kind: "merge_lift_ended",
+        actor: Some("makibad"),
+        payload: Some(&payload),
+        run_task_id: a.task.as_deref(),
+        ..Default::default()
+    })?;
+    match a.task.as_deref() {
+        Some(task) => door::notice(w, AGENT_SECRETARY, task, &body)?,
+        None => door::notice_untasked(w, AGENT_SECRETARY, &body)?,
+    };
+    Ok(())
+}
+
+/// A lift that ended without its snapshot back and is not restored since.
+#[derive(Debug, Clone)]
+pub(super) struct Unrestored {
+    attempt: i64,
+    repo: String,
+    branch: String,
+    check: String,
+    before: Value,
+    question: Option<i64>,
+    task: Option<String>,
+}
+
+/// The lifts whose `merge_lift_ended` says `restored` false and that no `merge_lift_restored`
+/// names, oldest first.
+fn unrestored(c: &rusqlite::Connection) -> rusqlite::Result<Vec<Unrestored>> {
+    let mut st = c.prepare(
+        "SELECT e.payload_json FROM events e WHERE e.kind = 'merge_lift_ended'
+           AND json_extract(e.payload_json, '$.restored') = 0
+           AND NOT EXISTS (SELECT 1 FROM events r WHERE r.kind = 'merge_lift_restored'
+                           AND json_extract(r.payload_json, '$.attempt')
+                             = json_extract(e.payload_json, '$.attempt'))
+         ORDER BY e.id",
+    )?;
+    let rows = st.query_map([], |r| r.get::<_, Option<String>>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let v: Value = row?
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Value::Null);
+        let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+        out.push(Unrestored {
+            attempt: v["attempt"].as_i64().unwrap_or_default(),
+            repo: s("repo"),
+            branch: s("branch"),
+            check: s("check"),
+            before: v["before"].clone(),
+            question: v["question"].as_i64(),
+            task: v["task_id"].as_str().map(String::from),
+        });
+    }
+    Ok(out)
+}
+
+/// The repositories (lower case) a lift holds (merge-act.md 13.6): one of its lift attempts has no
+/// `merge_lift_ended` yet, or ended without its snapshot back and is not restored since. The door
+/// refuses a new lift there, and the merge pass runs no other attempt there.
+pub(super) fn lift_holds(c: &rusqlite::Connection) -> rusqlite::Result<HashSet<String>> {
+    let mut st = c.prepare(
+        "SELECT lower(json_extract(e.payload_json, '$.repo')) FROM events e
+         WHERE e.kind = 'merge_attempted' AND json_extract(e.payload_json, '$.lift') IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM events d WHERE d.kind = 'merge_lift_ended'
+                           AND json_extract(d.payload_json, '$.attempt') = e.id)",
+    )?;
+    let mut held: HashSet<String> = st
+        .query_map([], |r| r.get::<_, Option<String>>(0))?
+        .filter_map(|r| r.ok().flatten())
+        .collect();
+    held.extend(unrestored(c)?.into_iter().map(|u| u.repo.to_lowercase()));
+    Ok(held)
+}
+
+/// One read again of an unrestored lift: the snapshot without the check is written back (the
+/// list the lift set, as it was); the list read when it requires the check again; `None`
+/// otherwise.
+fn recheck(program: &str, u: &Unrestored) -> Option<Value> {
+    let requires = |v: &Value| {
+        v["checks"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|x| x["context"].as_str() == Some(&u.check)))
+    };
+    let now = read_required(program, &u.repo, &u.branch).ok()?;
+    if requires(&now) {
+        return Some(now);
+    }
+    if now != super::gate::without_check(&u.before, &u.check) {
+        return None;
+    }
+    write_required(program, &u.repo, &u.branch, &u.before).ok()?;
+    read_required(program, &u.repo, &u.branch)
+        .ok()
+        .filter(requires)
+}
+
+/// `merge_lift_restored`: the check is required again, read `after`; the question is withdrawn and
+/// the secretary told, in one transaction.
+fn lift_restored(w: &StateWriter, u: &Unrestored, after: &Value) -> Result<()> {
+    w.transaction(|w| {
+        let done: bool = w.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'merge_lift_restored'
+               AND json_extract(payload_json, '$.attempt') = ?1)",
+            [u.attempt],
+            |r| r.get(0),
+        )?;
+        if done {
+            return Ok(());
+        }
+        w.append_event(&NewEvent {
+            kind: "merge_lift_restored",
+            actor: Some("makibad"),
+            payload: Some(&json!({"attempt": u.attempt, "repo": u.repo, "branch": u.branch,
+                                  "check": u.check, "after": after, "question": u.question})),
+            run_task_id: u.task.as_deref(),
+            ..Default::default()
+        })?;
+        if let Some(q) = u.question {
+            w.conn().execute(
+                "UPDATE pending SET status = 'withdrawn'
+                 WHERE id = ?1 AND kind = 'question' AND status IN ('open', 'escalated')",
+                [q],
+            )?;
+        }
+        let body = format!(
+            "The required check {:?} of {} {} is required again (read: {}); makibad's merges there go on.",
+            u.check,
+            u.repo,
+            u.branch,
+            super::gate::snapshot_words(after)
+        );
+        match u.task.as_deref() {
+            Some(task) => door::notice(w, AGENT_SECRETARY, task, &body)?,
+            None => door::notice_untasked(w, AGENT_SECRETARY, &body)?,
+        };
         Ok(())
     })
 }
@@ -982,20 +1695,29 @@ fn dq_read(program: &str, r: &Request) -> std::result::Result<DqRead, String> {
 }
 
 /// Why a queue read gave no whole list.
-enum QueueErr {
+pub(super) enum QueueErr {
     Read(String),
     /// A queue makibad cannot take as every entry ahead: longer than it reads, or an entry
     /// without a readable position or pull request (GitHub's fields are nullable). Why.
     Incomplete(String),
 }
 
-/// Every entry of the queue of `base`: (position, number), page after page.
-fn queue_entries(
+impl QueueErr {
+    pub(super) fn why(&self) -> &str {
+        match self {
+            QueueErr::Read(w) | QueueErr::Incomplete(w) => w,
+        }
+    }
+}
+
+/// Every entry of the queue of `base` in `repo`: (position, number), page after page (at most
+/// `QUEUE_PAGES`). Also the owner's lift's read (Issue 682).
+pub(super) fn queue_entries(
     program: &str,
-    r: &Request,
+    repo: &str,
     base: &str,
 ) -> std::result::Result<Vec<(i64, i64)>, QueueErr> {
-    let (owner, name) = owner_name(&r.repo);
+    let (owner, name) = owner_name(repo);
     let mut out = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..QUEUE_PAGES {
@@ -1105,7 +1827,7 @@ fn dequeue(program: &str, r: &Request) -> DqOutcome {
     if let Some(why) = not_to_send(&read, r, r.entry_id.as_deref()) {
         return not_sent(&read, why);
     }
-    let entries = match queue_entries(program, r, &read.base) {
+    let entries = match queue_entries(program, &r.repo, &read.base) {
         Ok(e) => e,
         Err(QueueErr::Read(e)) => return unread(e),
         Err(QueueErr::Incomplete(why)) => {
@@ -1274,7 +1996,7 @@ fn dequeue_read_only(program: &str, r: &Request, known: Option<Vec<i64>>) -> DqO
     }
     let ahead = match known {
         Some(a) => a,
-        None => match queue_entries(program, r, &read.base) {
+        None => match queue_entries(program, &r.repo, &read.base) {
             Ok(e) => all_ahead(&e, r.pr),
             Err(QueueErr::Read(e)) => {
                 return DqOutcome::NoRead {

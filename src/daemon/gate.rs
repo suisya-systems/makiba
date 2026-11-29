@@ -61,6 +61,15 @@
 //! note's section 5, requires that check to be the one thing that failed at head and `.github/`
 //! to be the base's, holds condition (a)'s refusals back for exactly the `changed` paths and
 //! judges no condition (b). The door's route to it is build step 4's.
+//!
+//! The owner's lift (Issue 682, docs/design/merge-act.md section 13): a failed head whose own
+//! changes touch `.github/` is judged by `evaluate_lift` instead. It allows only a head whose
+//! acceptance check failed only because the pull request changed `.github/` after its test commit:
+//! every other check branch protection requires passed at head from the app it names (read with
+//! `required_checks`), the failed job's log holds only the checker's own lines for that failure,
+//! condition (a) holds with those paths held back, and condition (b)'s second route shows the test
+//! failed first. `Verdict::lift` names what the lift takes off and puts back; the door makes it a
+//! warning under both modes, and makibad's merge pass carries it out (`merge.rs`).
 
 use super::gh::{self, GhError};
 use serde_json::{Value, json};
@@ -1119,6 +1128,9 @@ pub struct Verdict {
     /// `owner/name` as GitHub spells it in the pull request's url (`github_repo_of`), which the
     /// approval text names; `None` when the url does not name the pull request.
     pub github_repo: Option<String>,
+    /// Issue 682: what the owner's lift of this head takes away and puts back
+    /// (`evaluate_lift`); `None` on every other path.
+    pub lift: Option<Lift>,
 }
 
 /// A path the gate names for the person's key, with the object ids it was judged from, in the
@@ -1618,16 +1630,37 @@ pub fn evaluate(
             return Ok(());
         }
     }
-    if !failed_at(&msha)? {
+    v.reason = test_first(slug, &msha, head, ci, failed_at, None)?;
+    v.result = "passed".into();
+    Ok(())
+}
+
+/// Condition (b)'s second route, shared by `evaluate` and (Issue 682) `evaluate_lift`: a failed
+/// `ci_completed` at the test commit `msha` is recorded, a CI job other than `skip` concluded
+/// `failure` there and `success` at head, and the runs of both were made on one and the same
+/// base. The verdict's reason.
+fn test_first(
+    slug: &str,
+    msha: &str,
+    head: &str,
+    ci: &mut Ci,
+    failed_at: FailedAt,
+    skip: Option<&str>,
+) -> Result<String, Reject> {
+    if !failed_at(msha)? {
         return reject(format!(
             "no failed CI run recorded at the test commit {}: push the test commit alone first, record it with the pr tool and let CI fail on it",
             &msha[..12]
         ));
     }
-    let (at_m, at_head) = (ci.check_runs(slug, &msha)?, ci.check_runs(slug, head)?);
+    let (at_m, at_head) = (ci.check_runs(slug, msha)?, ci.check_runs(slug, head)?);
     let flipped: Vec<&(i64, String, i64)> = at_m
         .iter()
-        .filter(|(k, c)| *c == "failure" && at_head.get(*k).map(String::as_str) == Some("success"))
+        .filter(|(k, c)| {
+            *c == "failure"
+                && skip != Some(k.1.as_str())
+                && at_head.get(*k).map(String::as_str) == Some("success")
+        })
         .map(|(k, _)| k)
         .collect();
     if flipped.is_empty() {
@@ -1635,21 +1668,19 @@ pub fn evaluate(
             "no CI job failed at the test commit and succeeded at head (test commit: {at_m:?}, head: {at_head:?})"
         ));
     }
-    let (bases_m, bases_head) = (ci.run_bases(slug, &msha)?, ci.run_bases(slug, head)?);
+    let (bases_m, bases_head) = (ci.run_bases(slug, msha)?, ci.run_bases(slug, head)?);
     if bases_m.len() != 1 || bases_m != bases_head {
         return reject(format!(
             "the CI runs at the test commit and at head are not on one known base (different bases or unknown: {bases_m:?} vs {bases_head:?}): push the test commit alone again on the current base"
         ));
     }
     let jobs: Vec<&str> = flipped.iter().map(|k| k.1.as_str()).collect();
-    v.result = "passed".into();
-    v.reason = format!(
+    Ok(format!(
         "CI job(s) {} failed at the test commit {} and succeeded at head, on base {}",
         jobs.join(", "),
         &msha[..12],
         &bases_m.iter().next().map_or("", |b| &b[..b.len().min(12)])
-    );
-    Ok(())
+    ))
 }
 
 /// The test commit and its declared paths, recorded in `v` with their digest and held to the
@@ -1822,6 +1853,59 @@ pub fn evaluate_failed(
         ));
     };
     let h12 = &head[..head.len().min(12)];
+    let (runs, _) = failed_alone(ci, slug, head, &check)?;
+    let github = |sha: &str| -> Result<Tree, Reject> {
+        Ok(tree(repo, sha)?
+            .into_iter()
+            .filter(|(p, _)| under(p, ".github"))
+            .collect())
+    };
+    if github(base)? != github(head)? {
+        return reject(format!(
+            "a path under .github/ differs between the base and head {h12}: a head whose acceptance failed is judged only with .github/ as the base holds it (the workflow runs the verification): the owner's lift"
+        ));
+    }
+    let mut set: Option<Vec<String>> = None;
+    for (_, id) in &runs {
+        let records = acceptance_records(&ci.job_log(slug, *id)?)?;
+        if set.as_ref().is_some_and(|s| *s != records) {
+            return reject(format!(
+                "the failed runs of the acceptance check {check:?} at head {h12} name different failure sets"
+            ));
+        }
+        set = Some(records);
+    }
+    let set = set.unwrap_or_default();
+    let held = approvable_held(repo, &msha, base, head, &manifest, &set)?;
+    v.merged_tests = check_protected_held(repo, &msha, base, head, &manifest, &held)?;
+    v.result = "passed".into();
+    v.reason = format!(
+        "the repository's acceptance check {check:?} ({REPO_CHECK} at base) failed at head {h12} by construction ({} approvable record(s)); condition (b) is not judged on this path",
+        set.len()
+    );
+    v.acceptance_failures = set;
+    Ok(())
+}
+
+/// What CI shows at `head` when the acceptance check `check` is the one thing that failed there
+/// (shared by `evaluate_failed` and, Issue 682, `evaluate_lift`): nothing is running, every run of
+/// `check` failed, and every other check passed, in the head's surface and in the pull request's
+/// own workflow runs. The failed runs of `check` (conclusion, job id), the pull request's runs
+/// with their (app id, name, workflow), and the surface.
+#[allow(clippy::type_complexity)]
+fn failed_alone(
+    ci: &mut Ci,
+    slug: &str,
+    head: &str,
+    check: &str,
+) -> Result<
+    (
+        Vec<(String, i64)>,
+        (BTreeMap<CheckKey, (String, i64)>, Vec<Value>),
+    ),
+    Reject,
+> {
+    let h12 = &head[..head.len().min(12)];
     let (surface, going) = ci.head_surface(slug, head)?;
     if going {
         return reject(format!(
@@ -1858,51 +1942,401 @@ pub fn evaluate_failed(
     // request's: the pull request's own runs (filter=all, as condition (b) reads them) are judged
     // too. A run of them still going is a workflow run not finished, refused above.
     let selected = ci.check_run_ids(slug, head)?;
-    if let Some(other) = other_failed(&selected, &check) {
+    if let Some(other) = other_failed(&selected, check) {
         return reject(format!(
             "another check than the acceptance check failed at head {h12} in this pull request's workflow runs: {other}"
         ));
     }
     let runs: Vec<(String, i64)> = selected
-        .into_iter()
+        .iter()
         .filter(|(k, _)| k.1 == check)
-        .map(|(_, r)| r)
+        .map(|(_, r)| r.clone())
         .collect();
     if failed == 0 || runs.is_empty() || runs.iter().any(|(c, id)| c != "failure" || *id < 0) {
         return reject(format!(
             "the repository's acceptance check {check:?} did not fail at head {h12} in this pull request's workflow runs"
         ));
     }
+    Ok((runs, (selected, surface)))
+}
+
+// ---- the owner's lift (Issue 682, docs/design/merge-act.md section 13) --------------------------
+
+/// What the owner's lift of a head takes away and puts back: the required `check` of `branch`,
+/// whose branch protection required `before` (`required_snapshot`'s form) when the gate read it,
+/// for the pull request's own `.github/` changes after the test commit (`paths`, ids at the test
+/// commit and at head).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lift {
+    pub check: String,
+    pub branch: String,
+    pub before: Value,
+    pub paths: Vec<Change>,
+    /// `git diff --stat` of those paths from the test commit to head, for the entry's text.
+    pub stats: Vec<String>,
+}
+
+impl Lift {
+    /// The warning the gate's answer carries for the lift (one line): the paths with their ids,
+    /// the snapshot in words and its SHA-256, so that a change of any is a warning the person was
+    /// not shown.
+    pub fn warning(&self) -> String {
+        let paths: Vec<String> = self
+            .paths
+            .iter()
+            .map(|c| {
+                format!(
+                    "{} (test commit {}, head {})",
+                    c.path,
+                    c.ids.first().map_or("none", String::as_str),
+                    c.ids.get(1).map_or("none", String::as_str)
+                )
+            })
+            .collect();
+        format!(
+            "the owner's lift: acceptance fails by construction, .github/ changed after the test commit ({}); approving removes the required check {:?} of {} (required now: {}; snapshot {}) for this one landing and puts the list back",
+            paths.join("; "),
+            self.check,
+            self.branch,
+            snapshot_words(&self.before),
+            snapshot_sum(&self.before)
+        )
+    }
+
+    /// The lift as the pending entry and the attempt hold it.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "check": self.check, "branch": self.branch, "before": self.before,
+            "paths": self.paths.iter().map(|c| json!({"path": c.path, "ids": c.ids})).collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// The required status checks of a branch as GitHub answers them
+/// (`repos/<o>/<r>/branches/<b>/protection/required_status_checks`), in one form whatever the
+/// order: `{"strict": <bool>, "checks": [{"context", "app_id"}, ...]}`, the checks sorted by
+/// context, then app id. `None` when the answer has not that shape.
+pub fn required_snapshot(answer: &Value) -> Option<Value> {
+    let strict = answer["strict"].as_bool()?;
+    let mut checks: Vec<(String, Value)> = Vec::new();
+    for c in answer["checks"].as_array()? {
+        let context = c["context"].as_str()?.to_string();
+        let app = match &c["app_id"] {
+            Value::Null => Value::Null,
+            Value::Number(n) if n.is_i64() => Value::Number(n.clone()),
+            _ => return None,
+        };
+        checks.push((context, app));
+    }
+    checks.sort_by(|a, b| {
+        (a.0.as_str(), a.1.as_i64().unwrap_or(i64::MIN))
+            .cmp(&(b.0.as_str(), b.1.as_i64().unwrap_or(i64::MIN)))
+    });
+    Some(json!({
+        "strict": strict,
+        "checks": checks.into_iter().map(|(c, a)| json!({"context": c, "app_id": a})).collect::<Vec<_>>(),
+    }))
+}
+
+/// The snapshot without the required check `check`: what the lift sets while it lands.
+pub fn without_check(before: &Value, check: &str) -> Value {
+    let checks: Vec<Value> = before["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["context"].as_str() != Some(check))
+        .cloned()
+        .collect();
+    json!({"strict": before["strict"], "checks": checks})
+}
+
+/// A snapshot in words: `strict <bool>; <context> (app <id or any>), ...`.
+pub fn snapshot_words(before: &Value) -> String {
+    let checks: Vec<String> = before["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            let app = c["app_id"]
+                .as_i64()
+                .map_or("any".to_string(), |a| a.to_string());
+            format!("{} (app {app})", c["context"].as_str().unwrap_or_default())
+        })
+        .collect();
+    format!("strict {}; {}", before["strict"], checks.join(", "))
+}
+
+/// The SHA-256 of a snapshot's JSON text (its keys sorted).
+pub fn snapshot_sum(before: &Value) -> String {
+    Sha256::digest(before.to_string().as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The path of a branch's required status checks.
+pub fn required_path(slug: &str, branch: &str) -> String {
+    format!("repos/{slug}/branches/{branch}/protection/required_status_checks")
+}
+
+/// The required status checks of `branch` (`required_snapshot`), read with the gate's tries.
+pub fn required_checks(program: &str, slug: &str, branch: &str) -> Result<Value, Fault> {
+    let path = required_path(slug, branch);
+    let what = format!("cannot read {path} from GitHub");
+    let out = with_tries(|| gh_try(program, &["api", &path], &what))?;
+    let v: Value = serde_json::from_str(out.trim())
+        .map_err(|e| Fault::Refused(format!("{what}: no JSON ({e})")))?;
+    required_snapshot(&v)
+        .ok_or_else(|| Fault::Refused(format!("{what}: not the shape of required checks ({v})")))
+}
+
+/// Whether the pull request's own changes (from its merge base with `base` to `head`) touch
+/// `.github/`: the door's route to `evaluate_lift` (Issue 682).
+pub fn own_github_change(repo: &Path, base: &str, head: &str) -> Result<bool, Reject> {
+    let mb = git(repo, &["merge-base", base, head])?;
+    let mb = mb.trim();
+    Ok(!git(
+        repo,
+        &[
+            "diff",
+            "--no-renames",
+            "--name-only",
+            mb,
+            head,
+            "--",
+            ".github",
+        ],
+    )?
+    .trim()
+    .is_empty())
+}
+
+/// The failed acceptance job's log read as a closed list (Issue 682): every line the checker
+/// printed at column 0 (after the runner's timestamp, as `acceptance_records` reads them) is one
+/// of its own lines for a run whose only failure is a change under `.github/` after the test
+/// commit. Any other line refuses. The declared test targets the log names: each must fail at the
+/// test commit and pass at head. Returns (tests, helpers), each sorted.
+fn lift_log(log: &str) -> Result<(Vec<String>, Vec<String>), Reject> {
+    const RULE4: &str = " changed after the test commit (";
+    let log = log.strip_prefix('\u{feff}').unwrap_or(log);
+    let (mut failed, mut passed, mut helpers) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let mut github = 0;
+    for raw in log.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let Some((stamp, rest)) = line.split_once(' ') else {
+            continue;
+        };
+        if !stamp.ends_with('Z') || super::prwatch::parse_time(stamp).is_none() {
+            continue;
+        }
+        let Some(text) = rest.strip_prefix("acceptance-check: ") else {
+            continue;
+        };
+        if let Some(t) = text
+            .strip_suffix(" fails at the test commit (expected)")
+            .or_else(|| {
+                text.strip_suffix(
+                    " does not compile at the test commit (expected: counts as failing)",
+                )
+            })
+        {
+            failed.insert(t.to_string());
+        } else if let Some(t) = text.strip_suffix(" passes at head") {
+            passed.insert(t.to_string());
+        } else if let Some(p) = text.strip_suffix(" is a declared test helper (protected, not run)")
+        {
+            helpers.insert(p.to_string());
+        } else if (text.starts_with("test commit ") && text.contains(" declares: "))
+            || text.starts_with("building ")
+            || (text.starts_with("test helper ")
+                && text.ends_with(
+                    " changed after the test commit; the person accepts it at the merge",
+                ))
+            || text == "approvals not read: a failure is not approvable"
+            || text == "not approvable"
+        {
+        } else if let Some((f, _)) = text.split_once(RULE4)
+            && under(f, ".github")
+        {
+            github += 1;
+        } else {
+            return reject(format!(
+                "the acceptance job's log has a line that is not the checker's own for a failure by a change under .github/ alone: {text:?}"
+            ));
+        }
+    }
+    if github == 0 {
+        return reject(
+            "the acceptance job's log names no path under .github/ changed after the test commit",
+        );
+    }
+    if failed.is_empty() || failed != passed {
+        return reject(format!(
+            "the acceptance job's log does not show each declared test failing at the test commit and passing at head (failing: {failed:?}, passing: {passed:?})"
+        ));
+    }
+    Ok((failed.into_iter().collect(), helpers.into_iter().collect()))
+}
+
+/// Whether a check run's conclusion is a pass by prwatch's buckets.
+fn concluded_pass(c: &str) -> bool {
+    let entry = json!({"status": "completed", "conclusion": c});
+    matches!(super::prwatch::bucket(&entry), "pass" | "skipping")
+}
+
+/// The gate for the owner's lift (Issue 682, docs/design/merge-act.md section 13): a head whose
+/// repository's acceptance check failed there only because the pull request changed `.github/`
+/// after its test commit. It allows only when the test commit is the first own commit and the base
+/// names the check; every path under `.github/` that differs from the base is the pull request's
+/// own change after the test commit; the checker is not; that check is the one thing that failed
+/// at head; every other check branch protection of `branch` requires passed at head from the app
+/// it names; the failed job's log holds only the checker's own lines for such a failure, each
+/// declared test failing at the test commit and passing at head; condition (a) holds with those
+/// `.github/` paths held back; and condition (b)'s second route shows the test failed first, at a
+/// test commit whose CI ran the base's workflow. CI at head ran under the pull request's changed
+/// workflow: the person reads that change in the entry. `v.lift` holds what the lift changes.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_lift(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    slug: &str,
+    branch: &str,
+    pin: Option<&Pin>,
+    ci: &mut Ci,
+    failed_at: FailedAt,
+    v: &mut Verdict,
+) -> Result<(), Reject> {
+    let Some((msha, manifest)) = manifest_of(repo, base, head, pin, v)? else {
+        return reject(format!(
+            "a head whose acceptance check failed has no test commit ({TRAILER}), so no failure there is by construction: the person merges it in the GitHub web UI"
+        ));
+    };
+    check_first(repo, &msha, base, head)?;
+    let Some(check) = repo_check(repo, base)? else {
+        return reject(format!(
+            "the base names no acceptance check ({REPO_CHECK}): a failed one is not judged"
+        ));
+    };
+    let h12 = &head[..head.len().min(12)];
     let github = |sha: &str| -> Result<Tree, Reject> {
         Ok(tree(repo, sha)?
             .into_iter()
             .filter(|(p, _)| under(p, ".github"))
             .collect())
     };
-    if github(base)? != github(head)? {
+    let (at_base, at_head) = (github(base)?, github(head)?);
+    if github(&format!("{msha}^"))? != github(&msha)? {
         return reject(format!(
-            "a path under .github/ differs between the base and head {h12}: a head whose acceptance failed is judged only with .github/ as the base holds it (the workflow runs the verification): the owner's lift"
+            "the test commit {} changes .github/: not a change after the test commit",
+            &msha[..12]
         ));
     }
-    let mut set: Option<Vec<String>> = None;
-    for (_, id) in &runs {
-        let records = acceptance_records(&ci.job_log(slug, *id)?)?;
-        if set.as_ref().is_some_and(|s| *s != records) {
+    let differ: BTreeSet<&String> = at_base
+        .keys()
+        .chain(at_head.keys())
+        .filter(|p| at_base.get(*p) != at_head.get(*p))
+        .collect();
+    if differ.is_empty() {
+        return reject(format!(
+            "nothing under .github/ differs between the base and head {h12}: no owner's lift"
+        ));
+    }
+    for p in &differ {
+        if !own_change(repo, &msha, base, head, p)? {
             return reject(format!(
-                "the failed runs of the acceptance check {check:?} at head {h12} name different failure sets"
+                "{p} under .github/ differs between the base and head {h12} but is not the pull request's own change after the test commit"
             ));
         }
-        set = Some(records);
     }
-    let set = set.unwrap_or_default();
-    let held = approvable_held(repo, &msha, base, head, &manifest, &set)?;
+    if own_change(repo, &msha, base, head, CHECKER_PATH)? {
+        return reject(format!(
+            "{CHECKER_PATH} changed after the test commit: a second cause of the acceptance check's failure, not the owner's lift"
+        ));
+    }
+    let (runs, (selected, surface)) = failed_alone(ci, slug, head, &check)?;
+    let before = match required_checks(&ci.program, slug, branch) {
+        Ok(b) => b,
+        Err(Fault::Unavailable(why)) => {
+            ci.unavailable = Some(why.clone());
+            return reject(why);
+        }
+        Err(Fault::Refused(why)) => return reject(why),
+    };
+    let checks = before["checks"].as_array().cloned().unwrap_or_default();
+    if !checks.iter().any(|c| c["context"].as_str() == Some(&check)) {
+        return reject(format!(
+            "branch protection of {branch} does not require the check {check:?} ({}): nothing to lift",
+            snapshot_words(&before)
+        ));
+    }
+    for c in &checks {
+        let context = c["context"].as_str().unwrap_or_default();
+        if context == check {
+            continue;
+        }
+        let app = c["app_id"].as_i64().filter(|a| *a >= 0);
+        let by_run = selected.iter().any(|(k, (concl, _))| {
+            k.1 == context && app.is_none_or(|a| k.0 == a) && concluded_pass(concl)
+        });
+        let by_surface = app.is_none()
+            && surface.iter().any(|e| {
+                e["name"].as_str().or(e["context"].as_str()) == Some(context)
+                    && matches!(super::prwatch::bucket(e), "pass" | "skipping")
+            });
+        if !by_run && !by_surface {
+            return reject(format!(
+                "the required check {context:?} (app {}) has no passed run at head {h12}",
+                app.map_or("any".to_string(), |a| a.to_string())
+            ));
+        }
+    }
+    let mut tests = None;
+    for (_, id) in &runs {
+        let read = lift_log(&ci.job_log(slug, *id)?)?;
+        if tests.as_ref().is_some_and(|t| *t != read) {
+            return reject(format!(
+                "the failed runs of the acceptance check {check:?} at head {h12} name different tests"
+            ));
+        }
+        tests = Some(read);
+    }
+    let (tests, helpers) = tests.unwrap_or_default();
+    for p in &manifest {
+        let named = tests
+            .iter()
+            .chain(helpers.iter())
+            .any(|t| under(t, p) || t == p);
+        if !named {
+            return reject(format!(
+                "the acceptance job's log does not name the declared path {p} as a test that failed at the test commit and passes at head, nor as a declared helper"
+            ));
+        }
+    }
+    let held: BTreeSet<String> = differ.iter().map(|p| p.to_string()).collect();
     v.merged_tests = check_protected_held(repo, &msha, base, head, &manifest, &held)?;
+    let first = test_first(slug, &msha, head, ci, failed_at, Some(&check))?;
+    let mtree = tree(repo, &msha)?;
+    let paths: Vec<Change> = held
+        .iter()
+        .map(|p| Change {
+            path: p.clone(),
+            ids: vec![entry_id(mtree.get(p)), entry_id(at_head.get(p))],
+        })
+        .collect();
+    let stats = diff_stat(repo, &msha, head, &paths.iter().collect::<Vec<_>>())?;
+    v.lift = Some(Lift {
+        check: check.clone(),
+        branch: branch.to_string(),
+        before,
+        paths,
+        stats,
+    });
     v.result = "passed".into();
     v.reason = format!(
-        "the repository's acceptance check {check:?} ({REPO_CHECK} at base) failed at head {h12} by construction ({} approvable record(s)); condition (b) is not judged on this path",
-        set.len()
+        "the repository's acceptance check {check:?} failed at head {h12} only by the pull request's own change under .github/ after the test commit ({} path(s)); {first}; CI at this head ran under the pull request's changed workflow",
+        held.len()
     );
-    v.acceptance_failures = set;
     Ok(())
 }
 

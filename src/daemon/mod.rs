@@ -618,6 +618,8 @@ fn serve_until(
     }
 
     // A stop: end the pollers (their `gh` children too), say so, release the lock, leave no pid behind.
+    // Issue 682: first, a running owner's lift puts the required checks back and is recorded.
+    merge.stop(&w);
     person_call.stop(&w);
     drop(prwatch);
     drop(triage);

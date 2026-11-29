@@ -3903,7 +3903,22 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
         .approvals
         .iter()
         .rfind(|(_, a)| a["head"].as_str() == Some(head));
-    let judged = if failed_here {
+    // Issue 682: a failed head whose own changes touch .github/ is judged for the owner's lift.
+    let lift_route = failed_here && gate::own_github_change(&clone, &base, head).unwrap_or(false);
+    let judged = if lift_route {
+        gate::evaluate_lift(
+            &clone,
+            &base,
+            head,
+            repo,
+            &base_branch,
+            rows.pin.as_ref(),
+            &mut ci,
+            &failed,
+            &mut v,
+        )
+        .map_err(|e| gate::Reject(format!("{no_pass}; not the owner's lift: {}", e.0)))
+    } else if failed_here {
         gate::evaluate_failed(&clone, &base, head, repo, rows.pin.as_ref(), &mut ci, &mut v)
             .and_then(|()| match &v.github_repo {
                 Some(_) => Ok(()),
@@ -4161,6 +4176,8 @@ impl Door {
         // acceptance no person is asked, so it is refused; under human the person decides and the
         // hook asks them. An earlier refusal keeps its own verdict; the review line is appended.
         let mut reason = reason;
+        // Issue 682: the owner's lift of this head, when the gate read one.
+        let lift = event.as_ref().and_then(|v| v.lift.clone());
         if let Some(rv) = &review {
             let line = gate_review_line(rv);
             let state = rv["state"].as_str().unwrap_or_default();
@@ -4171,6 +4188,13 @@ impl Door {
                 verdict = "review_missing".into();
                 reason = format!(
                     "{line}; an unreviewed head is not merged under either merge_approval_mode: have the worker run a diff review round at this head (a worker out of rounds needs the secretary to raise its allowance with mcp__makiba__review task, allowed and reason) ({reason})"
+                );
+            } else if allow && lift.is_some() && state != "passed" {
+                // Issue 682: the owner's lift holds only for a head the diff review read and passed.
+                allow = false;
+                verdict = "review_missing".into();
+                reason = format!(
+                    "{line}; the owner's lift needs a passed diff review of this head under either merge_approval_mode ({reason})"
                 );
             } else if allow && bad && mode == "acceptance" {
                 allow = false;
@@ -4254,11 +4278,25 @@ impl Door {
                 approved_line = Some(line);
             }
         }
-        let stats: Vec<String> = event
+        // Issue 682: the owner's lift is a warning under both modes, so the person's key decides.
+        if let Some(l) = &lift {
+            let line = l.warning();
+            if allow {
+                warn = true;
+                warnings.push(line.clone());
+                reason = format!("{reason}; WARNING {line}: the person decides this landing");
+            } else {
+                reason = format!("{reason}; {line}");
+            }
+        }
+        let mut stats: Vec<String> = event
             .as_ref()
             .filter(|_| !lists.is_empty())
             .map(|v| v.helper_stats.clone())
             .unwrap_or_default();
+        if let Some(l) = &lift {
+            stats.extend(l.stats.iter().cloned());
+        }
         // Issue 331 (docs/design/merge-order.md 3.3): a pull request that may add or tighten a
         // check over tests/ waits while other open pull requests have test commits, whose declared
         // tests cannot change. Under acceptance no person is asked, so it is refused; under human
@@ -4435,6 +4473,9 @@ impl Door {
         if let Some((event, pending)) = approved_in {
             payload["approved_in"] = json!({"event": event, "pending_id": pending});
         }
+        if let Some(l) = &lift {
+            payload["lift"] = l.to_json();
+        }
         if !language.is_empty() {
             payload["language_check"] = json!({
                 "paths": language.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
@@ -4584,6 +4625,7 @@ impl Door {
             approved_in,
             approved_line,
             github_repo: event.as_ref().and_then(|v| v.github_repo.clone()),
+            lift: lift.filter(|_| allow),
         })
     }
 }
@@ -4654,6 +4696,8 @@ struct Judged {
     approved_line: Option<String>,
     /// GitHub's spelling of the repository, which the approval text names.
     github_repo: Option<String>,
+    /// Issue 682: the owner's lift an allowed verdict reads at this head.
+    lift: Option<super::gate::Lift>,
 }
 
 // ---- merge (Issue 431, docs/design/merge-act.md) ------------------------------------------------
@@ -4986,6 +5030,7 @@ fn merge_entry_text(
     warnings: &[String],
     stats: &[String],
     approval: Option<&str>,
+    lift: Option<&super::gate::Lift>,
     requested_by: &str,
 ) -> String {
     let mut text = format!(
@@ -4993,6 +5038,15 @@ fn merge_entry_text(
     );
     for w in warnings {
         text.push_str(&format!("Warning: {w}\n"));
+    }
+    if let Some(l) = lift {
+        text.push_str(&format!(
+            "Lift: approving removes {:?} from the required checks of {} (now: {}), lands {repo}#{pr} bound to head {head} (on a branch that requires the merge queue, adds it to the queue), then puts back exactly that list. makibad holds its own merges and enqueues of {repo} meanwhile and refuses while the merge queue of {} is not empty. CI at this head ran under this pull request's changed workflow: read its change below.\n",
+            l.check,
+            l.branch,
+            super::gate::snapshot_words(&l.before),
+            l.branch
+        ));
     }
     for line in stats {
         text.push_str(&format!("Diff: {line}\n"));
@@ -5045,6 +5099,7 @@ fn merge_entry_context(
         &j.warnings,
         &j.stats,
         approval.as_deref(),
+        j.lift.as_ref(),
         requested_by,
     );
     let mut context = json!({
@@ -5054,6 +5109,9 @@ fn merge_entry_context(
     });
     if let Some(a) = approval {
         context["approval"] = json!(a);
+    }
+    if let Some(l) = &j.lift {
+        context["lift"] = l.to_json();
     }
     Ok(context)
 }
@@ -5202,8 +5260,104 @@ fn merge_finish(
     r
 }
 
+/// A lift's read of the merge queue: its branch, when (ms since the epoch), and the entries
+/// (position, number) or why they could not be read.
+type QueueRead = (String, i64, Result<Vec<(i64, i64)>, String>);
+
+/// Issue 682 (merge-act.md 13.2): the owner's lift an approval of entry context `c` carries into
+/// its attempt, checked in the approval's transaction; `None` for an entry without a lift. A lift
+/// entry whose reading `j` has no lift any more is `stale`; the lift is refused (`conflict`) while
+/// the merge queue of its branch, read whole with the gate (`queue_read`: branch, when, entries),
+/// is not empty or was not read, while another attempt of the repository is open, and while a
+/// lift of the repository holds.
+fn lift_window(
+    w: &StateWriter,
+    j: &Judged,
+    c: &Value,
+    repo: &str,
+    queue_read: Option<QueueRead>,
+) -> Result<Option<Value>, DoorError> {
+    let Some((branch, at, read)) = queue_read.filter(|_| c["lift"].is_object()) else {
+        return Ok(None);
+    };
+    let id = c["pending_id"].as_i64();
+    let Some(l) = &j.lift else {
+        return Err(refuse(
+            ErrorKind::Stale,
+            format!(
+                "pending merge entry{} asks the owner's lift, and the gate's reading now has none ({}); nothing was merged and nothing changed",
+                id.map_or(String::new(), |i| format!(" {i}")),
+                j.reason
+            ),
+            "the secretary asks merge again at the head: the gate decides anew",
+        ));
+    };
+    let nothing = "nothing was merged and nothing changed";
+    let entries = read.map_err(|why| {
+        refuse(
+            ErrorKind::Conflict,
+            format!("the merge queue of {repo} {branch} could not be read ({why}); {nothing}"),
+            "approve again once GitHub can be read",
+        )
+    })?;
+    if !entries.is_empty() {
+        let n: Vec<String> = entries.iter().map(|(_, n)| format!("#{n}")).collect();
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "the merge queue of {repo} {branch} is not empty ({}; read whole with mergeQueue(branch: {branch})); the owner's lift waits for an empty queue; {nothing}",
+                n.join(", ")
+            ),
+            "approve again once the queue is empty",
+        ));
+    }
+    let open: Vec<i64> = {
+        let mut st = w
+            .conn()
+            .prepare(&format!(
+                "SELECT e.id FROM events e WHERE e.kind = 'merge_attempted'
+               AND lower(json_extract(e.payload_json, '$.repo')) = lower(?1)
+               AND NOT EXISTS (SELECT 1 FROM events o WHERE o.kind IN ({MERGE_OUTCOMES})
+                               AND json_extract(o.payload_json, '$.attempt') = e.id)"
+            ))
+            .map_err(internal)?;
+        st.query_map([repo], |r| r.get(0))
+            .map_err(internal)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(internal)?
+    };
+    if !open.is_empty() {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "makibad has open merge attempt(s) {open:?} in {repo}; the owner's lift waits until they end; {nothing}"
+            ),
+            "approve again once their notices came",
+        ));
+    }
+    let held = super::merge::lift_holds(w.conn()).map_err(internal)?;
+    if held.contains(&repo.to_lowercase()) {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "a lift of {repo} has not ended, or its required checks are not back; {nothing}"
+            ),
+            "approve again once makibad reads them back",
+        ));
+    }
+    let mut lift = l.to_json();
+    lift["queue"] = json!({"branch": branch, "entries": 0, "read_at_ms": at,
+                           "read": "mergeQueue(branch) read whole, at most 10 pages"});
+    lift["open_attempts"] = json!(0);
+    lift["held"] = json!(format!(
+        "makibad's merges and enqueues in {repo} wait until this lift ends"
+    ));
+    Ok(Some(lift))
+}
+
 /// The attempt (`merge_attempted`, merge-act.md section 4.1) with its command `accepted`, in the
-/// open transaction; the answer. `pending_id`: the entry the person approved.
+/// open transaction; the answer. `pending_id`: the entry the person approved. `lift` (Issue 682):
+/// the owner's lift the attempt carries out, in its payload and its answer.
 #[allow(clippy::too_many_arguments)]
 fn merge_attempt(
     w: &StateWriter,
@@ -5215,6 +5369,7 @@ fn merge_attempt(
     task: &str,
     approved_by: Option<&str>,
     pending_id: Option<i64>,
+    lift: Option<Value>,
 ) -> Result<Value, String> {
     let provisional: Response = Err(internal("the attempt was not recorded"));
     let command = insert_command(w, actor, "merge", args, idem, "accepted", &provisional)
@@ -5226,6 +5381,9 @@ fn merge_attempt(
     });
     if let Some(id) = pending_id {
         payload["pending_id"] = json!(id);
+    }
+    if let Some(l) = &lift {
+        payload["lift"] = l.clone();
     }
     let attempt = w
         .append_event(&NewEvent {
@@ -5240,6 +5398,9 @@ fn merge_attempt(
                             "head": head, "method": method, "mode": j.mode});
     if let Some(id) = pending_id {
         answer["pending_id"] = json!(id);
+    }
+    if let Some(l) = lift {
+        answer["lift"] = l;
     }
     w.conn()
         .execute(
@@ -5641,6 +5802,7 @@ impl Door {
                 &task,
                 approved_by,
                 authorized,
+                None,
             )
         });
         let answer = match attempted {
@@ -5760,6 +5922,15 @@ impl Door {
         };
         drop(w);
         let found = gate_outside(&rows, &repo, pr, &head);
+        // Issue 682: a lift entry's merge queue, read whole with the gate's reads (no lock held).
+        let queue_read = c["lift"]["branch"].as_str().map(|branch| {
+            let at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64);
+            let read = super::merge::queue_entries(&super::gh::program(), &repo, branch)
+                .map_err(|e| e.why().to_string());
+            (branch.to_string(), at, read)
+        });
         let w = self.writer();
         if let Some(idem) = idem
             && let Some(first) = replay(&w, actor, idem).map_err(internal)?
@@ -5891,6 +6062,15 @@ impl Door {
             let _ = w.rollback();
             return fail(&w, Err(no_signature(id)));
         }
+        // Issue 682: a lift entry lands only on a reading that is still the owner's lift, with the
+        // merge queue empty and nothing else of makibad's landing in the repository.
+        let lift = match lift_window(&w, &j, c, &repo, queue_read) {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = w.rollback();
+                return fail(&w, Err(e));
+            }
+        };
         let consumed = w.conn().execute(
             "UPDATE pending SET status = 'answered', answer = 'approved', answered_by = 'person',
                answered_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
@@ -5948,6 +6128,7 @@ impl Door {
             &task,
             Some("person"),
             Some(id),
+            lift,
         );
         let answer = match attempted {
             Ok(a) => a,
@@ -7230,7 +7411,7 @@ fn tool(v: Verb) -> Value {
             &[],
         ),
         Verb::Merge => (
-            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Nothing is retried: ask again once the cause is dealt with. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then tells you to post the signed comment exactly and rerun the failed acceptance job, and the next request at that head and method, once CI passed there, lands on that approval. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it.",
+            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Nothing is retried: ask again once the cause is dealt with. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then tells you to post the signed comment exactly and rerun the failed acceptance job, and the next request at that head and method, once CI passed there, lands on that approval. A head whose only failed check is acceptance, failed because the pull request changed .github/ after its test commit, gives a pending entry for the owner's lift: the person's makiba merge approve <id> takes acceptance off the required checks, lands the pull request at that head and puts the list back (the merge queue must be empty); a notice says how it ended, and one that starts THE REQUIRED CHECKS OF goes to the person at once. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it.",
             Map::from_iter([
                 (
                     "action".into(),
