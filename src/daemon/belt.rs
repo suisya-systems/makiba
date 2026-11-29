@@ -5891,8 +5891,9 @@ pub(in crate::daemon) mod tests {
         assert_eq!(stage(), json!("ci"));
     }
 
-    /// Two runs register one head of one pull request with the repository in another case, so
-    /// there are two watch rows of it: while either still watches, both items are at `ci`, as
+    /// Two runs register one head of one pull request with the repository in another case, and
+    /// the state holds two watch rows of it (written before `register` kept one row of a head
+    /// whatever the case, Issue 584): while either still watches, both items are at `ci`, as
     /// `pull_requests[].ci` reads `running`, and once both finished the stage follows the result
     /// `ci` reads, the newest `ci_completed` (Issue 569, diff review rounds 1 to 3).
     #[test]
@@ -5928,6 +5929,13 @@ pub(in crate::daemon) mod tests {
         let h = "6".repeat(40);
         super::super::prwatch::register(&w, "pr_opened", "r1-1", "o/p", 7, &h).unwrap();
         super::super::prwatch::register(&w, "pr_opened", "r1-2", "O/P", 7, &h).unwrap();
+        w.conn()
+            .execute(
+                "INSERT INTO pr_watches (repo, pr, head_oid, run_id)
+                 VALUES ('O/P', 7, ?1, (SELECT id FROM runs WHERE task_id = 'r1-2'))",
+                [&h],
+            )
+            .unwrap();
         let rows: i64 = w
             .conn()
             .query_row("SELECT count(*) FROM pr_watches WHERE pr = 7", [], |r| {

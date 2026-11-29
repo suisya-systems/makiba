@@ -4538,7 +4538,7 @@ pub fn register_with(
         w.conn().execute(
             "UPDATE pr_watches SET status = 'superseded',
                finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-             WHERE repo = ?1 AND pr = ?2 AND head_oid != ?3 AND status = 'watching'",
+             WHERE lower(repo) = lower(?1) AND pr = ?2 AND head_oid != ?3 AND status = 'watching'",
             params![repo, pr, head],
         )?;
         let run_id: Option<i64> = w
@@ -4550,7 +4550,9 @@ pub fn register_with(
         let existing: Option<(i64, String)> = w
             .conn()
             .query_row(
-                "SELECT id, status FROM pr_watches WHERE repo = ?1 AND pr = ?2 AND head_oid = ?3",
+                "SELECT id, status FROM pr_watches
+                 WHERE lower(repo) = lower(?1) AND pr = ?2 AND head_oid = ?3
+                 ORDER BY id DESC LIMIT 1",
                 params![repo, pr, head],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -4631,28 +4633,32 @@ pub fn rerun(
         if !recorded {
             return Ok(Err(RerunRefused::NotRecorded));
         }
-        // The head recorded last, with the repository as that record spelled it: `register`
-        // keys the rows by that exact spelling, so another spelling's row is an older watch.
-        let current: Option<(Option<String>, Option<String>)> = c
+        // The head recorded last; `register` keeps one row of a head whatever the case of the
+        // repository (Issue 584), and the newest is the one it took up.
+        let current_head: Option<String> = c
             .query_row(
-                "SELECT json_extract(payload_json, '$.repo'), json_extract(payload_json, '$.head_oid')
+                "SELECT json_extract(payload_json, '$.head_oid')
                  FROM events
                  WHERE kind IN ('pr_opened', 'fix_pushed')
                    AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
                    AND json_extract(payload_json, '$.pr') = ?2
                  ORDER BY id DESC LIMIT 1",
                 params![repo, pr],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )
-            .optional()?;
-        let (current_repo, current_head) = current.unwrap_or_default();
+            .optional()?
+            .flatten();
         if current_head.as_deref() != Some(head) {
-            return Ok(Err(RerunRefused::NotCurrent(current_head.unwrap_or_default())));
+            return Ok(Err(RerunRefused::NotCurrent(
+                current_head.unwrap_or_default(),
+            )));
         }
         let existing: Option<(i64, String)> = c
             .query_row(
-                "SELECT id, status FROM pr_watches WHERE repo = ?1 AND pr = ?2 AND head_oid = ?3",
-                params![current_repo.as_deref().unwrap_or(repo), pr, head],
+                "SELECT id, status FROM pr_watches
+                 WHERE lower(repo) = lower(?1) AND pr = ?2 AND head_oid = ?3
+                 ORDER BY id DESC LIMIT 1",
+                params![repo, pr, head],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
@@ -4831,7 +4837,7 @@ fn scouted_runs(c: &Connection) -> Result<Vec<(i64, String, String, i64)>> {
 fn scout_candidates(c: &Connection) -> Result<Vec<Candidate>> {
     let mut out: Vec<Candidate> = Vec::new();
     for (run, task, f_repo, f_pr) in scouted_runs(c)? {
-        // The head recorded last, with the repository as that record spelled it, as `rerun`.
+        // The head recorded last; its row whatever the case of the repository, as `rerun`.
         let current: Option<(Option<String>, Option<String>)> = c
             .query_row(
                 "SELECT json_extract(payload_json, '$.repo'), json_extract(payload_json, '$.head_oid')
@@ -4850,8 +4856,9 @@ fn scout_candidates(c: &Connection) -> Result<Vec<Candidate>> {
         let row: Option<(i64, String)> = c
             .query_row(
                 "SELECT id, finished_at FROM pr_watches
-                 WHERE repo = ?1 AND pr = ?2 AND head_oid = ?3 AND run_id = ?4
-                   AND status IN ('completed', 'failed') AND finished_at IS NOT NULL",
+                 WHERE lower(repo) = lower(?1) AND pr = ?2 AND head_oid = ?3 AND run_id = ?4
+                   AND status IN ('completed', 'failed') AND finished_at IS NOT NULL
+                 ORDER BY id DESC LIMIT 1",
                 params![repo, f_pr, head, run],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -5434,9 +5441,10 @@ esac"#,
         }
     }
 
-    /// A rerun takes up the watch of the head recorded last, as that record spelled the
-    /// repository: the rows are keyed by the exact spelling, so the same head recorded earlier
-    /// under another case is an older row and is left as it is (Issue 375).
+    /// A rerun takes up the newest watch row of the head recorded last, whatever the case it is
+    /// asked in: a state written before `register` kept one row of a head whatever the case
+    /// (Issue 584) may hold an older row of the same head under another case, which is left as
+    /// it is (Issue 375).
     #[test]
     fn a_rerun_takes_up_the_row_of_the_spelling_recorded_last() {
         let dir = tempfile::tempdir().unwrap();
@@ -5458,7 +5466,25 @@ esac"#,
         };
         let old = register(&w, "pr_opened", "t", "O/r", 5, "abc").unwrap();
         end(old.watch_id);
-        let new = register(&w, "fix_pushed", "t", "o/r", 5, "abc").unwrap();
+        w.append_event(&NewEvent {
+            kind: "fix_pushed",
+            actor: Some("makibad"),
+            payload: Some(&json!({"repo": "o/r", "pr": 5, "head_oid": "abc"})),
+            run_task_id: Some("t"),
+            ..Default::default()
+        })
+        .unwrap();
+        w.conn()
+            .execute(
+                "INSERT INTO pr_watches (repo, pr, head_oid, run_id)
+                 VALUES ('o/r', 5, 'abc', (SELECT id FROM runs WHERE task_id = 't'))",
+                [],
+            )
+            .unwrap();
+        let new = Registered {
+            watch_id: w.conn().last_insert_rowid(),
+            status: "watching".to_string(),
+        };
         assert_ne!(old.watch_id, new.watch_id);
         end(new.watch_id);
         for asked in ["o/r", "O/R"] {
@@ -6648,6 +6674,52 @@ esac"#,
         )
         .unwrap();
         assert_eq!(told, 2);
+    }
+
+    /// The scout's candidate of a failed run is the one watch row of its head, which
+    /// `register` keeps whatever the case of the repository: `o/p`, then `O/P` recorded last
+    /// (Issue 584).
+    #[test]
+    fn a_head_registered_in_another_case_is_still_scouted() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        w.upsert_run(&crate::db::writer::RunUpsert {
+            task_id: "t",
+            project_slug: "p",
+            status: Some("failed"),
+            ..Default::default()
+        })
+        .unwrap();
+        w.conn()
+            .execute(
+                "UPDATE runs SET completed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                 WHERE task_id = 't'",
+                [],
+            )
+            .unwrap();
+        let first = register(&w, "pr_opened", "t", "o/p", 5, "abc").unwrap();
+        let again = register(&w, "fix_pushed", "t", "O/P", 5, "abc").unwrap();
+        assert_eq!(first.watch_id, again.watch_id);
+        w.conn()
+            .execute(
+                "UPDATE pr_watches SET status = 'completed', conclusion = 'failed',
+                   finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?1",
+                [first.watch_id],
+            )
+            .unwrap();
+        event(
+            &w,
+            "ci_completed",
+            "makibad",
+            Some("t"),
+            json!({"repo": "O/P", "pr": 5, "head_oid": "abc", "status": "failed"}),
+        );
+        let ids: Vec<i64> = scout_candidates(w.conn())
+            .unwrap()
+            .iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(ids, vec![first.watch_id]);
     }
 
     /// An attempt makibad took up is concluded on only by its own activation (Issue 427): a
