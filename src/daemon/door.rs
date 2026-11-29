@@ -2345,7 +2345,7 @@ const SUITE_YOURS: &str = "the full-suite grant is yours";
 
 /// The full-suite grant handed to the first queued run when no run holds it (Issue 749, line
 /// S-20, `super::suite::next`): a `suite_granted` by `makibad` (`handed` true), its marker at
-/// once, and a notice to its worker. Called by the door after a release and a worker's done or
+/// once, the run back from review to `in_use`, and a notice to its worker. Called by the door after a release and a worker's done or
 /// blocked report, before an ask, and by makibad's pass (a run's close, a suite that ended, a
 /// restart). Returns the task handed it.
 pub(super) fn suite_hand_off(w: &StateWriter) -> crate::db::Result<Option<String>> {
@@ -2361,6 +2361,9 @@ pub(super) fn suite_hand_off(w: &StateWriter) -> crate::db::Result<Option<String
         ..Default::default()
     })?;
     suite_marker(w, &task, Some(event));
+    // The notice starts a turn that runs the suite: a run in review is at work again and counts
+    // again, as a message sends it back (`sent_back`, Issue 654).
+    sent_back(w, &worker_agent_id(&task))?;
     notice(
         w,
         &worker_agent_id(&task),
