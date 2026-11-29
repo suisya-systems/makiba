@@ -78,7 +78,7 @@ The subset of decision 4, each with the vector of section 2 (shown after `makiba
 | Start new tasks again | `range resume <range id>` | A click. | Hold new tasks. |
 | End after running tasks | `range end <range id>` | One confirmation, clicked: "Running tasks go on to their end; no new task starts." | None. |
 | Approve exactly this | `range approve <range id> --read <read id> --mode <mode> --yes` | A typed confirmation: the person types the range id shown, and the button stays off until it matches. `--yes` is passed because the screen has shown the draft and the read. | None. |
-| Ask for this, Ask the secretary to look, Ask to change it | `send secretary <fixed sentence>` | A click. The sentence is one of the screen's fixed sentences (screen.md sections 4 and 4.1). | None (a message is sent). |
+| Ask for this, Ask the secretary to look | `send secretary <fixed sentence>` | A click. The sentence is one of the screen's fixed sentences (screen.md sections 4 and 4.1). | None (a message is sent). |
 | Abandon and close… | `close <task id> --abandon` | A typed confirmation: the person types the task id shown, under the sentence "The run is abandoned, its work is not landed, and who abandoned it is recorded." | None. |
 
 A typed confirmation is checked by the screen only: the door cannot know it happened, and does not need to, since the request is still the person's own. The screen's model (screen.md section 7, step 1) produces the vector of approve and abandon only after the typed text equals the id. That is what its test asserts.
@@ -92,14 +92,16 @@ The owner's decision on the conversation region (screen.md section 3.4) adds act
 | Control | Vector | Before it is done | Undo from the screen |
 | --- | --- | --- | --- |
 | Open the conversation | None. The panel opens at half, and the input moves to the secretary's terminal. | A click, or Enter on the line. | Close the conversation. |
-| Close the conversation, or Escape while the panel is open | None. The panel folds to its line, and the input goes back where it was. | A click, or the key. | Open the conversation. |
+| Close the conversation, or the herdr-app pane's own controls | None. The panel folds to its line, and the input goes back where it was. Escape does not close it: inside the panel it goes to the terminal as it is, and interrupts the secretary's turn. | A click. | Open the conversation. |
 | Half the column, Whole column | None. The panel changes between its two sizes. | A click. | The other size. |
 | Discuss it first | None. It opens the panel at half, moves the input to the terminal and marks the card "Discussing". Where the frame can do so without joining a draft the person has half typed (probe P3), it puts "Question N: " into the terminal's input, unsent. | A click. | Close the conversation. Text put into the input is never sent by the screen: the person sends it or deletes it. |
-| Ask to change it | None. It opens the panel at half and moves the input to the terminal. | A click. | Close the conversation. |
+| Ask to change it | None. It works as "Discuss it first" does, without the card's mark: it opens the panel at half, moves the input to the terminal and, where the frame can do so without joining a draft, puts "About range N: " into the terminal's input, unsent. It sends no sentence (the owner, 2026-11-29). | A click. | Close the conversation. Text put into the input is never sent by the screen. |
 
-"Discuss it first" puts text into the secretary's terminal but does not send it. That is still more than section 3, outcome C, lets the screen do, where the screen does not type. It is allowed only because the text is a number the screen builds (the rule of screen.md section 4: no record text), it is never followed by Enter, and it is put only where it cannot join a draft. A frame that cannot tell whether the input holds a draft puts nothing.
+"Discuss it first" and "Ask to change it" put text into the secretary's terminal but do not send it. That is still more than section 3, outcome C, lets the screen do, where the screen does not type. It is allowed only because the text is built from a number (the rule of screen.md section 4: no record text), it is never followed by Enter, and it is put only where it cannot join a draft. A frame that cannot tell whether the input holds a draft puts nothing.
 
-"Ask to change it" is grouped above, in the table of the subset, with the sends ("Ask for this, Ask the secretary to look, Ask to change it"). screen.md 2.4 and 3.4 say only that it opens the conversation. The owner's decision of 2026-11-29 lists it among what opens the panel and gives it no sentence, so it is listed here as an act that sends nothing. The row of the subset is left as it stands until the person says whether it should also send a fixed sentence.
+How the text is put in (screen.md 3.4): `hc send` (`terminal.send`) always presses Enter, so it is never used for this. The first build presses the characters one at a time with `hc keys` (`terminal.keys`). A paste without Enter replaces that once herdr has one. `terminal.keys` does not wait for an unsent draft, so the draft condition above stays with the frame.
+
+Until 2026-11-29 "Ask to change it" was listed in the table of the subset with the sends. The owner decided that day that it sends no sentence, so it is no longer there.
 
 ## 6. The code this would change, and the tests
 
