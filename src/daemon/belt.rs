@@ -32,6 +32,13 @@
 //!   (`launch_failed`); a failed run holds no slot.
 //! - `stop_parts_missing`: what a range task's entry lacks to be escalated.
 //!
+//! Issue 665: a range that ends or pauses reaches the secretary and the person (`end_told`,
+//! `pause`). Every end but the secretary's own and `replaced` is one notice naming the range, the
+//! reason and what of it still runs; an end that needs the person's act (`scan_error`, line
+//! `ended`; a budget end with Issues left inside, line `budget`) and `makibad`'s pause (line
+//! `pause`) are a stop, whose notice is that one notice. A resume or an end withdraws a pause's
+//! stop.
+//!
 //! Step 5 (Issue 248): the read surface's `belt[]` (spec section 12, table "Belt field"), one
 //! row per open run of a range, placed by the same `run_item` as `ranges[].items[]` and counted
 //! by the same `counts_sql` as the fill. Computed on each read; nothing is kept beside the ledger.
@@ -244,7 +251,8 @@ pub(super) fn range(w: &StateWriter, actor: &str, role: Role, args: &Value) -> R
             } else {
                 "secretary"
             };
-            end_range(w, g.id, reason, actor).map_err(db)?;
+            let words = args.get("reason").and_then(Value::as_str);
+            end_told(w, g.id, reason, actor, words).map_err(db)?;
             Ok(json!({"id": g.id, "status": "ended", "ended_reason": reason}))
         }
         "skip" => skip(w, actor, args),
@@ -291,9 +299,8 @@ fn person_told(w: &StateWriter, action: &str, args: &Value, r: &Value) -> Result
         "pause" => format!(
             "The person paused range {id} of project {slug}{reason}. Nothing new goes in; work already running goes on."
         ),
-        "end" => format!(
-            "The person ended range {id} of project {slug}{reason}. Nothing new goes in; work already running goes on."
-        ),
+        // The end's one notice is `end_told`'s, which names what still runs (Issue 665).
+        "end" => return Ok(()),
         "skip" => format!(
             "The person skipped #{} in range {id} of project {slug}{reason}.",
             r["issue"]
@@ -600,6 +607,9 @@ fn move_status(
             None,
             json!({"range_id": g.id, "reason": reason}),
         )?;
+        if to == "active" {
+            withdraw_pause(w, g.id)?;
+        }
         Ok(())
     };
     store().map_err(db)?;
@@ -646,21 +656,204 @@ fn skip(w: &StateWriter, actor: &str, args: &Value) -> Response {
 }
 
 fn end_range(w: &StateWriter, id: i64, reason: &str, actor: &str) -> Result<()> {
+    end_told(w, id, reason, actor, None)
+}
+
+/// End range `id` for `reason` (belt.md 2.4), in the caller's transaction, and tell the secretary
+/// (Issue 665): one notice naming the range, the reason (with `words`: the person's reason, or the
+/// read's error) and what of it is still running. An end that needs the person's act is that
+/// notice's stop instead: a `scan_error` end (line `ended`), and a budget end with Issues left
+/// inside (line `budget`, the key of the budget's stop). Not told: the secretary's own end, and
+/// `replaced`, which the approval's own notice names. A pause's stop goes with the end.
+fn end_told(
+    w: &StateWriter,
+    id: i64,
+    reason: &str,
+    actor: &str,
+    words: Option<&str>,
+) -> Result<()> {
     let changed = w.conn().execute(
         "UPDATE ranges SET status = 'ended', ended_reason = ?2,
            ended_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
          WHERE id = ?1 AND status != 'ended'",
         params![id, reason],
     )?;
-    if changed == 1 {
-        event(
-            w,
-            "range_ended",
-            actor,
-            None,
-            json!({"range_id": id, "reason": reason}),
-        )?;
+    if changed != 1 {
+        return Ok(());
     }
+    event(
+        w,
+        "range_ended",
+        actor,
+        None,
+        json!({"range_id": id, "reason": reason}),
+    )?;
+    withdraw_pause(w, id)?;
+    if ["secretary", "replaced"].contains(&reason) {
+        return Ok(());
+    }
+    let slug = slug_of(w, id)?;
+    let running = still_running(w, id)?;
+    let words = words
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| format!(": {t}"))
+        .unwrap_or_default();
+    let ended = format!("Range {id} of project {slug} ended ({reason}){words}.");
+    if reason == "scan_error" {
+        stop(
+            w,
+            &Stop {
+                range: id,
+                task: None,
+                line: "ended",
+                key: format!("ended:{id}"),
+                question: format!(
+                    "{ended} {running} Should a new range be proposed once the project can be read?"
+                ),
+                background: "makibad could not read the range's project (it has no GitHub repository, or its read failed for good), so the range ended; work already running goes on.".into(),
+                if_yes: "The secretary drafts a new range once the project reads again, for you to approve.".into(),
+                if_no: "Nothing more goes in for this project until you say otherwise.".into(),
+                recommend: "None: whether the work goes on is yours.",
+                why: "Only you approve a range.",
+                recommend_answer: "none",
+                more: json!({}),
+            },
+        )?;
+        return Ok(());
+    }
+    if ["budget_tasks", "budget_hours"].contains(&reason)
+        && let Some(left) = left_inside(w, id)?
+    {
+        let (entry, new) = stop(
+            w,
+            &Stop {
+                range: id,
+                task: None,
+                line: "budget",
+                key: format!("{reason}:{id}"),
+                question: format!(
+                    "{ended} {left} {running} Should a new range be proposed for what is left?"
+                ),
+                background: format!(
+                    "The range's {reason} is spent and its tasks are closed: makibad puts nothing new in."
+                ),
+                if_yes: "The secretary drafts a new range for what is left, for you to approve."
+                    .into(),
+                if_no: "The Issues left stay out until you say otherwise.".into(),
+                recommend: "None: the budget was your bound.",
+                why: "Only you widen a range.",
+                recommend_answer: "none",
+                more: json!({}),
+            },
+        )?;
+        if new {
+            return Ok(());
+        }
+        let escalated: bool = w.conn().query_row(
+            "SELECT status = 'escalated' FROM pending WHERE id = ?1",
+            [entry],
+            |r| r.get(0),
+        )?;
+        if escalated {
+            super::door::notice_untasked(
+                w,
+                crate::spec::AGENT_SECRETARY,
+                &format!(
+                    "{ended} {left} {running} Nothing new goes in. Its question to the person is pending entry {entry}."
+                ),
+            )?;
+            return Ok(());
+        }
+    }
+    super::door::notice_untasked(
+        w,
+        crate::spec::AGENT_SECRETARY,
+        &format!("{ended} {running} Nothing new goes in."),
+    )?;
+    Ok(())
+}
+
+fn slug_of(w: &StateWriter, id: i64) -> Result<String> {
+    Ok(w.conn().query_row(
+        "SELECT p.slug FROM ranges g JOIN projects p ON p.id = g.project_id WHERE g.id = ?1",
+        [id],
+        |r| r.get(0),
+    )?)
+}
+
+/// What of range `id` and its chain is still running, as a sentence: the runs not closed (those
+/// `open_runs` counts) with their status.
+fn still_running(w: &StateWriter, id: i64) -> Result<String> {
+    let mut q = w.conn().prepare(&format!(
+        "{CHAIN} SELECT r.task_id, r.status FROM runs r WHERE r.range_id IN (SELECT id FROM chain)
+           AND r.status NOT IN ('completed', 'abandoned') ORDER BY r.id"
+    ))?;
+    let runs: Vec<String> = q
+        .query_map([id], |r| {
+            Ok(format!(
+                "{} ({})",
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?
+            ))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(if runs.is_empty() {
+        "Nothing of it is still running.".to_string()
+    } else {
+        format!("Still running: {}.", runs.join(", "))
+    })
+}
+
+/// What is left inside range `id` that its end leaves out, as a sentence, or `None`: candidates
+/// neither dispatched nor skipped in its chain and without a run, admitted or left out only for a
+/// dependency or an unreadable Issue (those `fill` keeps a range open for before `used_up`), or a
+/// newest read that is not complete.
+fn left_inside(w: &StateWriter, id: i64) -> Result<Option<String>> {
+    let mut q = w.conn().prepare(&format!(
+        "{CHAIN} SELECT c.issue FROM range_candidates c
+         WHERE c.range_id = ?1
+           AND (c.admitted = 1 OR c.left_out_why LIKE 'waits_for%'
+                OR c.left_out_why LIKE 'unreadable%' OR c.left_out_why LIKE 'dependency_unreadable%')
+           AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind IN ('belt_dispatched', 'belt_skipped')
+                 AND json_extract(e.payload_json, '$.range_id') IN (SELECT id FROM chain)
+                 AND json_extract(e.payload_json, '$.issue') = c.issue)
+           AND NOT EXISTS (SELECT 1 FROM runs t WHERE t.task_id = 'r' || ?1 || '-' || c.issue)
+         ORDER BY c.position"
+    ))?;
+    let issues: Vec<String> = q
+        .query_map([id], |r| Ok(format!("#{}", r.get::<_, i64>(0)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    let incomplete: bool = w
+        .conn()
+        .query_row(
+            "SELECT coalesce(json_extract(payload_json, '$.complete'), 0) = 0 FROM events
+             WHERE kind = 'range_read' AND json_extract(payload_json, '$.range_id') = ?1
+             ORDER BY id DESC LIMIT 1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(false);
+    Ok(if !issues.is_empty() {
+        Some(format!("Left inside it: {}.", issues.join(", ")))
+    } else if incomplete {
+        Some("Its newest read was not complete, so Issues may be left inside it.".to_string())
+    } else {
+        None
+    })
+}
+
+/// Withdraw the escalated stops of makibad's pauses of range `id` (Issue 665): a resume or an end
+/// answers them.
+fn withdraw_pause(w: &StateWriter, id: i64) -> Result<()> {
+    w.conn().execute(
+        "UPDATE pending SET status = 'withdrawn',
+           context_json = json_set(context_json, '$.withdrawn_by', 'makibad')
+         WHERE status = 'escalated' AND json_extract(context_json, '$.range_id') = ?1
+           AND json_extract(context_json, '$.key') LIKE 'pause:%'",
+        [id],
+    )?;
     Ok(())
 }
 
@@ -886,19 +1079,37 @@ fn pause(w: &StateWriter, id: i64, reason: &str) -> Result<()> {
         [id],
     )?;
     if changed == 1 {
-        event(
+        let paused = event(
             w,
             "range_paused",
             "makibad",
             None,
             json!({"range_id": id, "reason": reason}),
         )?;
-        super::door::notice_untasked(
+        // Only the person resumes it, so the pause is a stop for the person (Issue 665); the
+        // stop's notice is the pause's one notice.
+        let slug = slug_of(w, id)?;
+        let running = still_running(w, id)?;
+        stop(
             w,
-            crate::spec::AGENT_SECRETARY,
-            &format!(
-                "Range {id} is paused by makibad: {reason}. Nothing new goes in; work already running goes on. Tell the person: only they resume it (makiba range resume {id})."
-            ),
+            &Stop {
+                range: id,
+                task: None,
+                line: "pause",
+                key: format!("pause:{id}:{paused}"),
+                question: format!(
+                    "Range {id} of project {slug} is paused by makibad: {reason}. {running} Nothing new goes in. Should it be resumed? Only you resume it: makiba range resume {id}."
+                ),
+                background: "makibad paused the range itself; work already running goes on.".into(),
+                if_yes: format!(
+                    "You resume it with your key (makiba range resume {id}); makibad reads it again and dispatches."
+                ),
+                if_no: "It stays paused until you resume or end it.".into(),
+                recommend: "None: whether what paused it is mended is yours to judge.",
+                why: "Only you resume a range.",
+                recommend_answer: "none",
+                more: json!({}),
+            },
         )?;
     }
     Ok(())
@@ -3071,7 +3282,7 @@ fn record(
                                "candidate_refs": ""}),
                     )?;
                     if *fatal && status == "active" {
-                        end_range(w, s.id, "scan_error", "makibad")?;
+                        end_told(w, s.id, "scan_error", "makibad", Some(error))?;
                     }
                 }
                 Ok(f) => {
@@ -4711,9 +4922,15 @@ pub(in crate::daemon) mod tests {
         watch(&w, "b", 8, &h);
         let first = refused(&w, "a", 7, &h).unwrap();
         refused(&w, "b", 8, &h).unwrap();
-        w.conn()
-            .execute("UPDATE ranges SET status = 'active' WHERE id = ?1", [id])
-            .unwrap();
+        move_status(
+            &w,
+            "person",
+            &json!({"id": id}),
+            "paused",
+            "active",
+            "range_resumed",
+        )
+        .unwrap();
         assert_eq!(range_count(&w, id).unwrap(), 0);
         gate_allowed(&w, "O/p", 7, &h, true).unwrap();
         assert_eq!(escalated(&w), 1, "only the stop of that pull request goes");
