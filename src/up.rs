@@ -1196,7 +1196,8 @@ fn keep_beside(
 /// In the caller's transaction: every record kept beside the ledger, oldest first, becomes its
 /// notice and entry (`door::up_needs_person`, subject `up`), so that the newest lines are the
 /// entry's. Returns the files taken, to be removed once the transaction is committed: a commit
-/// that fails leaves them for the next `up`. A file that is no record is said on stderr and taken.
+/// that fails leaves them for the next `up`. A file that is no record is said on stderr and taken;
+/// one that cannot be read is said and left for the next `up`.
 fn take_kept(w: &StateWriter, dir: &Path) -> Result<Vec<std::path::PathBuf>, String> {
     let Some(folder) = kept_folder(dir, false)? else {
         return Ok(Vec::new());
@@ -1207,12 +1208,26 @@ fn take_kept(w: &StateWriter, dir: &Path) -> Result<Vec<std::path::PathBuf>, Str
         .filter(|p| p.extension().is_some_and(|x| x == "json"))
         .collect();
     files.sort();
-    for file in &files {
-        let record = std::fs::symlink_metadata(file)
-            .ok()
-            .filter(|m| m.is_file())
-            .and_then(|_| std::fs::read_to_string(file).ok())
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let mut taken = Vec::new();
+    for file in files {
+        // A record that cannot be read now stays for a later `up`; only one that is no regular
+        // file or no record is taken and removed.
+        let read = match std::fs::symlink_metadata(&file) {
+            Ok(m) if !m.is_file() => Ok(None),
+            Ok(_) => std::fs::read_to_string(&file).map(Some),
+            Err(e) => Err(e),
+        };
+        let text = match read {
+            Ok(text) => text,
+            Err(e) => {
+                eprintln!(
+                    "makiba up: cannot read {}: {e}; it stays for the next makiba up",
+                    file.display()
+                );
+                continue;
+            }
+        };
+        let record = text.and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
         let parsed = record.as_ref().and_then(|r| {
             let lines: Option<Vec<String>> = r["lines"]
                 .as_array()?
@@ -1231,8 +1246,9 @@ fn take_kept(w: &StateWriter, dir: &Path) -> Result<Vec<std::path::PathBuf>, Str
                 file.display()
             ),
         }
+        taken.push(file);
     }
-    Ok(files)
+    Ok(taken)
 }
 
 fn remove_kept(files: &[std::path::PathBuf]) {
@@ -1329,6 +1345,32 @@ fn failed((kind, message): Failure) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue 695, diff review: a kept record that cannot be read now is left in place for a later
+    /// `up`, not taken as no record and removed.
+    #[test]
+    fn an_unreadable_kept_record_stays_for_a_later_up() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let kept = keep_beside(dir.path(), &["makiba: unavailable: x".into()], "busy").unwrap();
+        std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Run as root, the mode does not stop the read: nothing to show then.
+        if std::fs::read(&kept).is_ok() {
+            return;
+        }
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        w.begin().unwrap();
+        let taken = take_kept(&w, dir.path()).unwrap();
+        w.commit().unwrap();
+        assert!(taken.is_empty(), "{taken:?}");
+        remove_kept(&taken);
+        assert!(kept.exists());
+        std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o600)).unwrap();
+        w.begin().unwrap();
+        let taken = take_kept(&w, dir.path()).unwrap();
+        w.commit().unwrap();
+        assert_eq!(taken, vec![kept]);
+    }
 
     fn holder(pid: u32, current: bool, terminals: Option<u64>) -> base::Holder {
         base::Holder {
