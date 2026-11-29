@@ -14,6 +14,7 @@ copy below has at least one. The read step and the checker step are also run wit
 step with a stand-in `gh` first on PATH, the checker step in a temporary repository.
 """
 
+import json
 import os
 import re
 import subprocess
@@ -228,8 +229,6 @@ APPROVAL_B = HEADER + "\nrepo o/r\npr 7\n---\n-----BEGIN SSH SIGNATURE-----\nBBB
 
 
 def test_the_read_step_writes_each_approval_comment_by_its_id(tmp_path):
-    import json
-
     page1 = [
         {"id": 11, "body": APPROVAL_A},
         {"id": 12, "body": "looks good to me"},
@@ -254,19 +253,19 @@ def test_the_read_step_writes_each_approval_comment_by_its_id(tmp_path):
     assert "approval comments: 2" in r.stdout
 
 
-@pytest.mark.parametrize(
-    "case",
-    ["gh fails", "malformed json", "not a list"],
-)
-def test_a_read_that_fails_leaves_the_folder_empty_and_succeeds(tmp_path, case):
-    import json
+# Each failed read, built only when its case runs, so that a case's fixture is the only one in its
+# tmp_path: the stand-in gh prints one good page and then what the case names.
+FAILED_READS = {
+    "gh fails": lambda tmp, good: fixture_gh(tmp, good) + "exit 1\n",
+    "malformed json": lambda tmp, good: fixture_gh(tmp, good + "[{"),
+    "not a list": lambda tmp, good: fixture_gh(tmp, good + json.dumps({"id": 22, "body": APPROVAL_B})),
+}
 
+
+@pytest.mark.parametrize("case", ["gh fails", "malformed json", "not a list"])
+def test_a_read_that_fails_leaves_the_folder_empty_and_succeeds(tmp_path, case):
     good = json.dumps([{"id": 21, "body": APPROVAL_B}])
-    body = {
-        "gh fails": f'printf "%s" {json.dumps(good)!r}\nexit 1\n',
-        "malformed json": fixture_gh(tmp_path, good + "[{"),
-        "not a list": fixture_gh(tmp_path, good + json.dumps({"id": 22, "body": APPROVAL_B})),
-    }[case]
+    body = FAILED_READS[case](tmp_path, good)
     r, out = run_read(tmp_path, body)
     assert r.returncode == 0, r.stdout + r.stderr
     assert out.is_dir()
