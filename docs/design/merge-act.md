@@ -787,7 +787,9 @@ lift's own thread writes its list, so a stop cannot race a write still in flight
 for their records, bounded by one landing call (120 s), then a restore's reads and writes (30 s
 each, nine at most) and the waits between them. In the worst case a stop waits about 420 s with
 the default `MAKIBA_LIFT_RETRY_MS`; a lift that is still running then is put back by the next
-start.
+start. A record that cannot be written does not end the wait: the stop goes on until every lift
+thread has reported, tries such a record again until a second after the last report, and leaves
+one still unwritten to the next start (its thread has put the checks back).
 
 Any other end (kill, crash) leaves the attempt open. The next start reads it as an attempt of an
 earlier start: it puts the list back first (the same rule as 13.4), then reads the pull request and

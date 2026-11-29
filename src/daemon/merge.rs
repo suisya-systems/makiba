@@ -227,15 +227,32 @@ impl Merge {
 
     /// Issue 682: makibad stops. Every lift thread is told to stop (one not yet at its landing
     /// sends none; each puts the required checks back), and their records are written as they
-    /// come, for at most `STOP_WAIT`. A lift still running then is put back by the next start.
+    /// come, for at most `stop_wait()`. A record that cannot be written ends nothing: the wait goes
+    /// on until every lift thread has reported, and such a record is tried again meanwhile and for
+    /// `STOP_GRACE` after the last report. A lift still running at the deadline is put back by the
+    /// next start; so is a record still not written (its thread has put the checks back).
     pub fn stop(&mut self, w: &StateWriter) {
         self.stopping.store(true, Ordering::SeqCst);
-        let until = Instant::now() + stop_wait();
+        self.stop_until(w, Instant::now() + stop_wait());
+    }
+
+    fn stop_until(&mut self, w: &StateWriter, until: Instant) {
+        // The lift threads that have reported, written or not.
+        let mut reported: HashSet<i64> = HashSet::new();
+        let mut grace: Option<Instant> = None;
         while !self.lifting.is_empty() && Instant::now() < until {
+            if self.lifting.iter().all(|id| reported.contains(id)) {
+                let end = *grace.get_or_insert_with(|| Instant::now() + STOP_GRACE);
+                if Instant::now() >= end {
+                    break;
+                }
+            }
             match self.rx.recv_timeout(Duration::from_millis(50)) {
                 Ok((a, o)) => {
+                    reported.insert(a.id);
                     if !self.take(w, a, o) {
-                        break;
+                        // `take` sent it back to the channel: tried again shortly.
+                        std::thread::sleep(Duration::from_millis(50));
                     }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -937,6 +954,9 @@ fn retry_wait() -> Duration {
 fn recheck_every() -> Duration {
     retry_wait() * 12
 }
+
+/// How long `stop` keeps trying a record it could not write once every lift thread has reported.
+const STOP_GRACE: Duration = Duration::from_secs(1);
 
 /// How long `stop` waits for the lifts: a landing call, then a restore's reads and writes, each
 /// bounded, with the waits between them.
@@ -2173,6 +2193,71 @@ fn finish_dequeue(w: &StateWriter, r: &Request, o: &DqOutcome) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// Issue 682: while makibad stops, a lift's record that cannot be written does not end the
+    /// wait for the other lifts: the one that reports later is still written.
+    #[test]
+    fn a_record_that_cannot_be_written_does_not_end_the_stop_wait() {
+        use super::*;
+        let w = StateWriter::new(crate::db::open_in_memory().unwrap()).unwrap();
+        w.conn()
+            .execute_batch(
+                "CREATE TRIGGER refuse_first BEFORE INSERT ON events
+                 WHEN json_extract(NEW.payload_json, '$.attempt') = 1
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
+        fn attempt(id: i64) -> Attempt {
+            Attempt {
+                id,
+                repo: "o/r".into(),
+                pr: id,
+                head: "a".repeat(40),
+                method: "squash".into(),
+                command: None,
+                task: None,
+                boot: boot().to_string(),
+                lift: Some(json!({"check": "acceptance", "branch": "main"})),
+                pending_id: None,
+            }
+        }
+        let mut m = Merge::new();
+        m.lifting.insert(1);
+        m.lifting.insert(2);
+        let tx = m.tx.clone();
+        tx.send((
+            attempt(1),
+            Outcome::Enqueued {
+                entry: json!({"id": "E1"}),
+            },
+        ))
+        .unwrap();
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            tx.send((
+                attempt(2),
+                Outcome::Enqueued {
+                    entry: json!({"id": "E2"}),
+                },
+            ))
+            .unwrap();
+        });
+        m.stop_until(&w, Instant::now() + Duration::from_secs(20));
+        late.join().unwrap();
+        let written = |id: i64| -> i64 {
+            w.conn()
+                .query_row(
+                    "SELECT count(*) FROM events WHERE kind = 'merge_enqueued'
+                     AND json_extract(payload_json, '$.attempt') = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(written(2), 1, "the later lift's record is written");
+        assert_eq!(written(1), 0);
+        assert_eq!(m.lifting, HashSet::from([1]));
+    }
+
     /// Issue 682: a hold ends only when the check is required again as it was before the lift,
     /// bound to the same app; a check of that name from another app does not end it.
     #[test]
