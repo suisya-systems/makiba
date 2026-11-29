@@ -578,22 +578,73 @@ fn organization(dir: &Path) -> String {
 /// gives every organization's terminals on a connection without one (Issue 661: `list` refuses
 /// there, and gives only one organization's). A session nothing listens at runs none; any other
 /// failure to list one is an error, so the key is not made.
+///
+/// Issue 672: a socket of the folder is a session only when it answers `hello` as the pinned
+/// base. One that does not (the base's own holder, or a real base failing) is skipped, with a
+/// line, only when a session that answered names the process serving it in its `server.status`
+/// (`vouched`); otherwise it is an error, so a failing real base never lets the key be made.
 fn base_agents_that_may_read(dir: &Path) -> Result<Vec<String>, String> {
+    let timeout = Duration::from_secs(5);
     let mut per_session = Vec::new();
+    // The pids each session that answered names, by session.
+    let mut named: Vec<(String, Vec<u32>)> = Vec::new();
+    // The sockets that did not answer as the base: (socket, the hello error).
+    let mut unanswered = Vec::new();
     for session in base::sessions()? {
+        let socket = base::session_socket(&session);
         // Only a socket nothing listens at, or one gone, is a stopped session: the base's own
         // error names every failure to connect alike, so the socket is tried here first.
-        if let Err(e) = std::os::unix::net::UnixStream::connect(base::session_socket(&session)) {
+        if let Err(e) = std::os::unix::net::UnixStream::connect(&socket) {
             if stopped_session(e.kind()) {
                 continue;
             }
             return Err(format!("cannot connect to session {session}: {e}"));
         }
-        match base::connect_session(&session, Duration::from_secs(5)).list_session() {
-            Ok(ts) => per_session.push((session, ts)),
+        let the_base = base::connect_session(&session, timeout);
+        if let Err(e) = the_base.hello() {
+            unanswered.push((socket, e));
+            continue;
+        }
+        match the_base.list_session() {
+            Ok(ts) => per_session.push((session.clone(), ts)),
             Err(e) => {
                 return Err(format!(
                     "cannot list the terminals of session {session}: {e}"
+                ));
+            }
+        }
+        if let Ok(status) = base::server_status(&socket, timeout) {
+            named.push((session, vouched(&status)));
+        }
+    }
+    let all_named = || {
+        let pids: Vec<String> = named
+            .iter()
+            .flat_map(|(_, p)| p.iter().map(u32::to_string))
+            .collect();
+        if pids.is_empty() {
+            "none".to_string()
+        } else {
+            pids.join(" ")
+        }
+    };
+    for (socket, e) in unanswered {
+        let pid = base::socket_server_pid(&socket);
+        let by = pid.and_then(|p| named.iter().find(|(_, pids)| pids.contains(&p)));
+        match (pid, by) {
+            (Some(pid), Some((session, _))) => println!(
+                "approval key: skipped {}: it did not answer hello as the base ({e}); its server \
+                 (pid {pid}; the bases name: {}) belongs to the base of session {session}",
+                socket.display(),
+                all_named()
+            ),
+            _ => {
+                return Err(format!(
+                    "cannot tell whether {} is a base: it did not answer hello as the base ({e}), \
+                     and no base of this machine names its server (pid {}; the bases name: {})",
+                    socket.display(),
+                    pid.map_or("unknown".to_string(), |p| p.to_string()),
+                    all_named()
                 ));
             }
         }
@@ -611,6 +662,23 @@ fn base_agents_that_may_read(dir: &Path) -> Result<Vec<String>, String> {
         &organization(dir),
         &denies,
     ))
+}
+
+/// The processes a core vouches for as its own (Issue 672): its pid, and each holder that is
+/// current or runs no terminal. An older holder that still runs terminals is not one: whether
+/// the core's `terminal.list` covers its terminals is not established.
+fn vouched(status: &base::ServerStatus) -> Vec<u32> {
+    status
+        .pid
+        .into_iter()
+        .chain(
+            status
+                .holders
+                .iter()
+                .filter(|h| h.current || h.terminals == Some(0))
+                .map(|h| h.pid),
+        )
+        .collect()
 }
 
 /// Whether a failure to connect to a session's socket means the session is stopped: refused (no

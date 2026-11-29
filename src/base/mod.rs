@@ -84,9 +84,10 @@ pub fn worker_denies() -> BaseDenies {
     herdr::denies(runtime.as_deref(), &crate::cli::base_config_home())
 }
 
-/// The sessions whose socket is in the base's socket folder (`$XDG_RUNTIME_DIR/herdr-core/`),
-/// sorted: every organization's base on this machine, a stopped one's left socket included. No
-/// folder: none.
+/// The names of the sockets in the base's socket folder (`$XDG_RUNTIME_DIR/herdr-core/`), as
+/// `<name>.sock`, sorted: every organization's base on this machine, a stopped one's left socket
+/// included, and the sockets the base keeps there for itself (its holders'). A name is no proof
+/// of a session: what answers at the socket is (Issue 672). No folder: none.
 pub fn sessions() -> Result<Vec<String>, String> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     let socket = herdr::socket_path(runtime.as_deref(), "x");
@@ -100,7 +101,34 @@ pub fn session_socket(session: &str) -> PathBuf {
     herdr::socket_path(runtime.as_deref(), session)
 }
 
-/// The sessions whose socket (`<session>.sock`) is in `dir`, sorted.
+/// The process serving the Unix socket `socket`, by its pid (`SO_PEERCRED`, Linux only; nothing
+/// is sent). `None` when nothing listens, or it cannot be read.
+pub fn socket_server_pid(socket: &Path) -> Option<u32> {
+    herdr::server_process(socket).map(|(pid, _)| pid)
+}
+
+/// A core's account of itself (`server.status`, Issue 672): its pid and its holders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerStatus {
+    pub pid: Option<u32>,
+    pub holders: Vec<Holder>,
+}
+
+/// A process that runs a core's terminals: the current one takes new terminals, the others run
+/// theirs to the end. `terminals`: the live ones it runs, when the core says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder {
+    pub pid: u32,
+    pub current: bool,
+    pub terminals: Option<u64>,
+}
+
+/// `server.status` of the core listening at `socket`.
+pub fn server_status(socket: &Path, timeout: Duration) -> Result<ServerStatus, BaseError> {
+    herdr::Herdr::new(socket.to_path_buf(), timeout).server_status()
+}
+
+/// The sockets (`<name>.sock`) in `dir`, by name, sorted.
 fn sessions_in(dir: &Path) -> Result<Vec<String>, String> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,

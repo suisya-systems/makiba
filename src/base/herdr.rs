@@ -345,6 +345,33 @@ impl Herdr {
             .cloned()
             .ok_or_else(|| other("reply", "terminal.list answered without a list"))
     }
+
+    /// `server.status`: the core's own pid and its holders (Issue 672).
+    pub fn server_status(&self) -> Result<super::ServerStatus, BaseError> {
+        let result = self.call("server.status", json!({}))?;
+        let pid = |v: &Value| {
+            v.get("pid")
+                .and_then(Value::as_u64)
+                .and_then(|p| u32::try_from(p).ok())
+        };
+        let holders = result
+            .get("holders")
+            .and_then(Value::as_array)
+            .ok_or_else(|| other("reply", "server.status answered without holders"))?
+            .iter()
+            .map(|h| {
+                Ok(super::Holder {
+                    pid: pid(h).ok_or_else(|| other("reply", "a holder without a pid"))?,
+                    current: h.get("current").and_then(Value::as_bool).unwrap_or(false),
+                    terminals: h.get("terminals").and_then(Value::as_u64),
+                })
+            })
+            .collect::<Result<Vec<_>, BaseError>>()?;
+        Ok(super::ServerStatus {
+            pid: pid(&result),
+            holders,
+        })
+    }
 }
 
 /// A terminal's labels, where `terminal_of` reads them, are absent, null or an object of strings.
