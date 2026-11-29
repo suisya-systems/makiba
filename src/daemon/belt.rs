@@ -1202,7 +1202,16 @@ pub(super) struct GateStop<'a> {
 /// the pause rule: two refusals in a row of different pull requests pause the range. The caller
 /// fills after this, so the refusal that pauses puts nothing in. Returns the entry's id.
 pub(super) fn gate_stop(w: &StateWriter, s: &GateStop) -> Result<Option<i64>> {
-    gate_stop_asking(w, s, None)
+    gate_stop_asking(w, s, None, None)
+}
+
+/// Issue 663: the gate found that the person's yes to the `tests` stop `approved`, given at an
+/// earlier head, holds for this one (`gate::tests_carry`). No stop is written and the answered
+/// entry stands for this head; a `tests` stop still escalated for this pull request and head is
+/// withdrawn as `makibad`'s own; then the pause rule, as at the approved head. Returns `approved`
+/// when the head is the one recorded last.
+pub(super) fn tests_carried(w: &StateWriter, s: &GateStop, approved: i64) -> Result<Option<i64>> {
+    gate_stop_asking(w, s, None, Some(approved))
 }
 
 /// A refusal for a change to the language check (Issue 339) as a stop of line `gate` that asks
@@ -1210,10 +1219,15 @@ pub(super) fn gate_stop(w: &StateWriter, s: &GateStop) -> Result<Option<i64>> {
 /// the person's yes to it, with their own key, is the approval the gate reads; then the pause
 /// rule as for any refusal.
 pub(super) fn language_stop(w: &StateWriter, s: &GateStop, question: &str) -> Result<Option<i64>> {
-    gate_stop_asking(w, s, Some(question))
+    gate_stop_asking(w, s, Some(question), None)
 }
 
-fn gate_stop_asking(w: &StateWriter, s: &GateStop, language: Option<&str>) -> Result<Option<i64>> {
+fn gate_stop_asking(
+    w: &StateWriter,
+    s: &GateStop,
+    language: Option<&str>,
+    carried: Option<i64>,
+) -> Result<Option<i64>> {
     let Some(range) = range_of(w, s.task)? else {
         return Ok(None);
     };
@@ -1224,6 +1238,10 @@ fn gate_stop_asking(w: &StateWriter, s: &GateStop, language: Option<&str>) -> Re
     let short = &s.head[..s.head.len().min(12)];
     let tests = s.edited_tests.join(", ");
     let more = json!({"pr": subject, "head": s.head});
+    // Issue 663: a `tests` stop records what it asks (the edited tests and the Issue 513 lines),
+    // so that the person's yes to it can be carried to a later head that asks the same.
+    let tests_more = json!({"pr": subject, "head": s.head, "tests": s.edited_tests,
+                            "helpers": s.helpers});
     // One question per head (Issue 512): a stop on the content (a refusal, line `gate`, also one
     // for the language check, or edited tests and Issue 513's test helpers, line `tests`) still
     // escalated stands over a read of GitHub that failed later, and a stop on the content
@@ -1347,7 +1365,7 @@ fn gate_stop_asking(w: &StateWriter, s: &GateStop, language: Option<&str>) -> Re
             recommend: "None: read the diff of those tests.",
             why: "Only a reading tells a test repaired from a test weakened to pass.",
             recommend_answer: "none",
-            more,
+            more: tests_more,
         }
     } else {
         // Issue 513: the key holds the warning lines' sum, so other contents at the same head (a
@@ -1386,12 +1404,18 @@ fn gate_stop_asking(w: &StateWriter, s: &GateStop, language: Option<&str>) -> Re
             recommend: "None: read the diff of those test files in the pending merge entry.",
             why: "No rule tells a helper repaired from a helper weakened to pass; only a reading does.",
             recommend_answer: "none",
-            more,
+            more: tests_more,
         }
     };
     // Issue 513: a `tests` stop is the one reading of its head; a stop of that line still
     // escalated for the same pull request and head under another key (other warning lines, or
-    // edited tests only) asks about a reading the gate no longer makes, and is withdrawn.
+    // edited tests only) asks about a reading the gate no longer makes, and is withdrawn. Issue
+    // 663: with a carried approval every such stop is withdrawn (no key is kept).
+    let keep = if carried.is_some() {
+        String::new()
+    } else {
+        made.key.clone()
+    };
     if made.line == "tests" {
         w.conn().execute(
             "UPDATE pending SET status = 'withdrawn',
@@ -1403,10 +1427,13 @@ fn gate_stop_asking(w: &StateWriter, s: &GateStop, language: Option<&str>) -> Re
                AND json_extract(context_json, '$.pr') = ?2
                AND json_extract(context_json, '$.head') = ?3
                AND json_extract(context_json, '$.key') != ?4",
-            params![range, subject, s.head, made.key],
+            params![range, subject, s.head, keep],
         )?;
     }
-    let (id, _) = stop(w, &made)?;
+    let id = match carried {
+        Some(approved) => approved,
+        None => stop(w, &made)?.0,
+    };
     // The pause is for refusals: an answer that allows (edited tests under human) pauses nothing,
     // and neither does a read of GitHub that failed (Issue 512).
     if !s.allow

@@ -3397,6 +3397,7 @@ fn network_hosts(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Re
 // ---- the acceptance gate (Issue 47) ------------------------------------------------------------
 
 /// What the gate reads from `state.db` for one PR.
+#[derive(Default)]
 struct GateRows {
     /// `(status, head_oid)` of the PR's latest `ci_completed`.
     latest_ci: Option<(String, String)>,
@@ -3417,6 +3418,79 @@ struct GateRows {
     /// is "ask again".
     approvals: Vec<(i64, Value)>,
     attempts: Vec<(i64, String)>,
+    /// Issue 663: the newest answered `tests` stop makibad wrote for the PR on its task's run (id,
+    /// answer, who answered, context); read again when the verdict is recorded, a difference
+    /// there is "ask again".
+    tests_answer: Option<(i64, String, String, Value)>,
+}
+
+/// Issue 663: the person's own yes to a `tests` stop that recorded what it asked (the edited
+/// tests, `tests`, and the Issue 513 lines, `helpers`); a stop written before Issue 663 has
+/// neither and approves nothing that carries.
+struct TestsApproval {
+    id: i64,
+    head: String,
+    tests: Vec<String>,
+    helpers: Vec<String>,
+}
+
+/// What changed in the rows the gate judged from while it ran (read again in the verdict's
+/// transaction): the reason to ask again, or `None`.
+fn changed_while_gate_ran(
+    rows: &GateRows,
+    now: &GateRows,
+    v: &super::gate::Verdict,
+) -> Option<&'static str> {
+    if now.latest_ci != rows.latest_ci {
+        Some("the PR's CI result changed while the gate ran; ask again")
+    } else if rows.pin.is_none()
+        && let Some(p) = &now.pin
+        && Some(&p.digest) != v.manifest_digest.as_ref()
+    {
+        Some("another verdict pinned a different test commit while the gate ran - ask the person")
+    } else if now.task != rows.task || now.review != rows.review {
+        Some("the PR's task or its reviews changed while the gate ran; ask again")
+    } else if now.others != rows.others {
+        Some("the open pull requests of the repository changed while the gate ran; ask again")
+    } else if now.tests_answer != rows.tests_answer {
+        Some("the answers to the PR's tests stops changed while the gate ran; ask again")
+    } else if now.approvals != rows.approvals || now.attempts != rows.attempts {
+        Some(
+            "the PR's acceptance approvals or merge attempts changed while the gate ran; ask again",
+        )
+    } else {
+        None
+    }
+}
+
+/// A verdict whose rows changed while the gate ran is `rejected` with `why`. Issue 663: whatever
+/// changed, the carry of a `tests` approval was judged from rows that no longer stand, so neither
+/// the reason nor `acceptance_gate` names it.
+fn ask_again(v: &mut super::gate::Verdict, why: &str) {
+    v.result = "rejected".into();
+    v.reason = why.into();
+    v.tests_carried = None;
+}
+
+impl GateRows {
+    fn tests_approval(&self) -> Option<TestsApproval> {
+        let (id, answer, by, c) = self.tests_answer.as_ref()?;
+        if answer != "yes" || by != crate::spec::AGENT_PERSON {
+            return None;
+        }
+        let list = |k: &str| -> Option<Vec<String>> {
+            c[k].as_array()?
+                .iter()
+                .map(|v| v.as_str().map(String::from))
+                .collect()
+        };
+        Some(TestsApproval {
+            id: *id,
+            head: c["head"].as_str()?.to_string(),
+            tests: list("tests")?,
+            helpers: list("helpers")?,
+        })
+    }
 }
 
 /// One other open pull request of the repository (Issue 331, merge-order.md 3.3): its task,
@@ -3544,6 +3618,31 @@ fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<GateRows>
         .into_iter()
         .map(|(id, v)| (id, text(&v, "head")))
         .collect();
+    // Issue 663: the newest answer decides, whatever it was.
+    let tests_answer = match &task {
+        None => None,
+        Some(t) => c
+            .query_row(
+                "SELECT p.id, p.answer, p.answered_by, p.context_json FROM pending p
+                   JOIN runs r ON r.id = p.run_id
+                 WHERE r.task_id = ?1 AND p.kind = 'question' AND p.status = 'answered'
+                   AND json_extract(p.context_json, '$.by') = 'makibad'
+                   AND json_extract(p.context_json, '$.stop_line') = 'tests'
+                   AND json_extract(p.context_json, '$.pr') = ?2
+                 ORDER BY p.id DESC LIMIT 1",
+                params![t, format!("{}#{pr}", repo.to_lowercase())],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                        r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+            .map(|(id, a, by, ctx)| (id, a, by, serde_json::from_str(&ctx).unwrap_or_default())),
+    };
     Ok(GateRows {
         latest_ci: ci
             .last()
@@ -3557,6 +3656,7 @@ fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<GateRows>
         orders,
         approvals,
         attempts,
+        tests_answer,
     })
 }
 
@@ -4075,6 +4175,17 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
             Err(_) => {}
         }
     }
+    // Issue 663: the person's yes to a `tests` stop of an earlier head holds for this one when the
+    // head would be asked the same thing again over clean merges of the base: the same Issue 513
+    // lines (their object ids bind the contents), the edited tests among those approved with the
+    // same own change. A git that fails is "does not hold": the stop is asked as before.
+    if let Some(a) = rows.tests_approval()
+        && (!v.edited_tests.is_empty() || !helper_lines(&v).is_empty())
+        && helper_lines(&v) == a.helpers
+        && gate::tests_carry(&clone, &base, &a.head, head, &a.tests, &v.edited_tests)
+    {
+        v.tests_carried = Some((a.id, a.head));
+    }
     // The merge order (Issue 331): read here, with no lock held, as every fetch of the gate. A
     // read that fails is never read as "not check-adding".
     let others: Vec<(String, i64)> = rows.others.iter().map(|o| (o.task.clone(), o.pr)).collect();
@@ -4200,25 +4311,8 @@ impl Door {
             ),
             Found::Ran(mut v, docs, rv) => {
                 // What changed while the gate ran: a new CI result, or a first pin of another test.
-                if now.latest_ci != rows.latest_ci {
-                    v.result = "rejected".into();
-                    v.reason = "the PR's CI result changed while the gate ran; ask again".into();
-                } else if rows.pin.is_none()
-                    && let Some(p) = &now.pin
-                    && Some(&p.digest) != v.manifest_digest.as_ref()
-                {
-                    v.result = "rejected".into();
-                    v.reason = "another verdict pinned a different test commit while the gate ran - ask the person".into();
-                } else if now.task != rows.task || now.review != rows.review {
-                    v.result = "rejected".into();
-                    v.reason =
-                        "the PR's task or its reviews changed while the gate ran; ask again".into();
-                } else if now.others != rows.others {
-                    v.result = "rejected".into();
-                    v.reason = "the open pull requests of the repository changed while the gate ran; ask again".into();
-                } else if now.approvals != rows.approvals || now.attempts != rows.attempts {
-                    v.result = "rejected".into();
-                    v.reason = "the PR's acceptance approvals or merge attempts changed while the gate ran; ask again".into();
+                if let Some(why) = changed_while_gate_ran(rows, &now, &v) {
+                    ask_again(&mut v, why);
                 }
                 // A CI read that failed (Issue 512) is held as allowed while the rules on the
                 // content run; if none refuses, it becomes `unavailable` below.
@@ -4305,6 +4399,19 @@ impl Door {
             } else {
                 reason = format!("{reason}; {line}");
             }
+        }
+        // Issue 663: the person's yes to these test edits at an earlier head holds for this one
+        // (`gate::tests_carry`); what it decides is unchanged (the verdict stays; Issue 686 is the
+        // landing), only no new stop asks it again.
+        let carried: Option<(i64, String)> = event
+            .as_ref()
+            .and_then(|v| v.tests_carried.clone())
+            .filter(|_| !edited.is_empty() || !lists.is_empty());
+        if let Some((id, at)) = &carried {
+            reason = format!(
+                "{reason}; the person approved these test edits in pending entry {id} at {}; every commit since is a clean merge of the base and the branch's own change to them is the same",
+                &at[..at.len().min(12)]
+            );
         }
         // Issue 592: a head whose acceptance failed by construction needs the person's signed
         // approval of its failure set (the ask), and a head landing on one names it; either is a
@@ -4512,6 +4619,9 @@ impl Door {
         if !failures.is_empty() {
             payload["acceptance_failures"] = json!(failures);
         }
+        if let Some((id, at)) = &carried {
+            payload["tests_approved"] = json!({"pending_id": id, "head": at});
+        }
         if let Some((event, pending)) = approved_in {
             payload["approved_in"] = json!({"event": event, "pending_id": pending});
         }
@@ -4608,7 +4718,13 @@ impl Door {
                 .filter(|_| verdict == "language_check")
             {
                 Some(q) => super::belt::language_stop(w, &stop, q),
-                None => super::belt::gate_stop(w, &stop),
+                // Issue 663: a `tests` stop the person already answered yes at an earlier head.
+                None => match &carried {
+                    Some((id, _)) if !stop.refused && !stop.unavailable => {
+                        super::belt::tests_carried(w, &stop, *id)
+                    }
+                    _ => super::belt::gate_stop(w, &stop),
+                },
             };
             let stopped = asked.and_then(|id| super::belt::fill(w, &self.agent).map(|_| id));
             match stopped {
@@ -7540,5 +7656,92 @@ mod merge_order_tests {
             )
             .unwrap();
         assert_eq!(n, 0);
+    }
+}
+
+#[cfg(test)]
+mod gate_ask_again_tests {
+    use super::{GateRows, OpenPr, ReviewRows, ask_again, changed_while_gate_ran, json};
+    use crate::daemon::gate::{Pin, Verdict};
+
+    /// One change of the rows the gate read again, named.
+    type Change = (&'static str, Box<dyn Fn(&mut GateRows)>);
+
+    /// Issue 663: every change the gate's second read finds rejects the verdict and drops a
+    /// carried `tests` approval, whichever rows changed.
+    #[test]
+    fn every_change_while_the_gate_ran_drops_a_carried_tests_approval() {
+        let carried = || Verdict {
+            result: "passed".into(),
+            manifest_digest: Some("d1".into()),
+            tests_carried: Some((5, "a".repeat(40))),
+            ..Default::default()
+        };
+        let changes: Vec<Change> = vec![
+            (
+                "CI result",
+                Box::new(|r| r.latest_ci = Some(("passed".into(), "b".repeat(40)))),
+            ),
+            (
+                "pinned",
+                Box::new(|r| {
+                    r.pin = Some(Pin {
+                        id: 1,
+                        commit: "c".repeat(40),
+                        paths: json!([]),
+                        digest: "d2".into(),
+                    })
+                }),
+            ),
+            ("task", Box::new(|r| r.task = Some("t2".into()))),
+            (
+                "reviews",
+                Box::new(|r| {
+                    r.review = ReviewRows {
+                        kind: Some("code".into()),
+                        ..Default::default()
+                    }
+                }),
+            ),
+            (
+                "open pull requests",
+                Box::new(|r| {
+                    r.others = vec![OpenPr {
+                        task: "t3".into(),
+                        pr: 8,
+                        gen_reg: 1,
+                        gen_close: 0,
+                    }]
+                }),
+            ),
+            (
+                "tests stops",
+                Box::new(|r| r.tests_answer = Some((5, "no".into(), "person".into(), json!({})))),
+            ),
+            (
+                "acceptance approvals",
+                Box::new(|r| r.approvals = vec![(1, json!({}))]),
+            ),
+            (
+                "merge attempts",
+                Box::new(|r| r.attempts = vec![(1, "a".repeat(40))]),
+            ),
+        ];
+        let rows = GateRows::default();
+        assert_eq!(
+            changed_while_gate_ran(&rows, &GateRows::default(), &carried()),
+            None
+        );
+        for (what, change) in changes {
+            let mut now = GateRows::default();
+            change(&mut now);
+            let mut v = carried();
+            let why = changed_while_gate_ran(&rows, &now, &v)
+                .unwrap_or_else(|| panic!("a change of the {what} is not seen"));
+            ask_again(&mut v, why);
+            assert_eq!(v.result, "rejected", "{what}");
+            assert_eq!(v.reason, why, "{what}");
+            assert_eq!(v.tests_carried, None, "{what}: the carried approval stays");
+        }
     }
 }
