@@ -1,0 +1,3 @@
+| Probe | Date | `hc --version` | `claude --version` | Result | Notes |
+| --- | --- | --- | --- | --- | --- |
+| P1 (0.1.22 pin move) | 2026-11-23 | 0.1.22 | not used | skipped: the 0.1.22 changelog adds only the `--doc` filter of `hc events`; unfiltered subscriptions and terminal filters keep their behaviour (release notes, #273) | The 0.1.22 definition (`hc schema` of an isolated core) shows more than the notes: `events.subscribe` gains the optional `docs` parameter; `terminal.put_begin`, `put_chunk`, `put_finish` and `put_abort` are new (a put in pieces between cores); some `terminal.*` calls list an `unavailable` error. makiba uses none of the put methods (`src/base/uses.rs`), and `base_compat` names nothing |
