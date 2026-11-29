@@ -958,10 +958,23 @@ fn recheck_every() -> Duration {
 /// How long `stop` keeps trying a record it could not write once every lift thread has reported.
 const STOP_GRACE: Duration = Duration::from_secs(1);
 
-/// How long `stop` waits for the lifts: a landing call, then a restore's reads and writes, each
-/// bounded, with the waits between them.
+/// The most reads of the required checks one restore makes (`restore` stops at this many), and
+/// the most waits between its calls (one fewer).
+const RESTORE_READS: u32 = 2 * RESTORE_TRIES + 2;
+const RESTORE_WAITS: u32 = RESTORE_READS - 1;
+
+/// The longest one restore can take: each of its reads and writes bounded at `LIFT_CALL`, with a
+/// `wait` between two calls.
+fn restore_worst(wait: Duration) -> Duration {
+    LIFT_CALL * (RESTORE_READS + RESTORE_TRIES) + wait * RESTORE_WAITS
+}
+
+/// How long `stop` waits for the lifts. A lift thread sees the stop before it takes a check off,
+/// and then changes nothing; one already taking it off makes at most the dropping write and its
+/// read back, the landing call, and a whole restore. Its queue read after the restore is left out
+/// while makibad stops.
 fn stop_wait() -> Duration {
-    CALL_TIMEOUT + LIFT_CALL * (2 * RESTORE_TRIES + 3) + retry_wait() * (2 * RESTORE_TRIES)
+    LIFT_CALL * 2 + CALL_TIMEOUT + restore_worst(retry_wait())
 }
 
 /// One gh call bounded at `LIFT_CALL`.
@@ -1018,42 +1031,48 @@ struct Restore {
     restored: bool,
     after: Value,
     tries: u32,
+    /// How many reads it made (at most `RESTORE_READS`).
+    reads: u32,
     first_was_before: Option<bool>,
     why: Option<String>,
 }
 
 /// Put back `before` (Issue 682, merge-act.md 13.4): only over the list the lift set (`before`
 /// without the check), never over another; read back until it is `before`, at most
-/// `RESTORE_TRIES` writes `retry_wait()` apart.
-fn restore(program: &str, repo: &str, branch: &str, check: &str, before: &Value) -> Restore {
+/// `RESTORE_TRIES` writes and `RESTORE_READS` reads, `wait` apart (`retry_wait()`).
+fn restore(
+    program: &str,
+    repo: &str,
+    branch: &str,
+    check: &str,
+    before: &Value,
+    wait: Duration,
+) -> Restore {
     let dropped = super::gate::without_check(before, check);
     let (mut tries, mut reads, mut after, mut why) = (0, 0, Value::Null, String::new());
     let mut first: Option<bool> = None;
+    let end = |restored, after, tries, reads, first, why| Restore {
+        restored,
+        after,
+        tries,
+        reads,
+        first_was_before: first,
+        why,
+    };
     loop {
         reads += 1;
         match read_required(program, repo, branch) {
             Ok(now) => {
                 first.get_or_insert(now == *before);
                 if now == *before {
-                    return Restore {
-                        restored: true,
-                        after: now,
-                        tries,
-                        first_was_before: first,
-                        why: None,
-                    };
+                    return end(true, now, tries, reads, first, None);
                 }
                 if now != dropped {
                     let words = super::gate::snapshot_words(&now);
-                    return Restore {
-                        restored: false,
-                        after: now,
-                        tries,
-                        first_was_before: first,
-                        why: Some(format!(
-                            "the required checks were changed by someone else during the lift (now: {words}); makibad does not write over them"
-                        )),
-                    };
+                    let why = format!(
+                        "the required checks were changed by someone else during the lift (now: {words}); makibad does not write over them"
+                    );
+                    return end(false, now, tries, reads, first, Some(why));
                 }
                 after = now;
                 if tries == RESTORE_TRIES {
@@ -1066,24 +1085,19 @@ fn restore(program: &str, repo: &str, branch: &str, check: &str, before: &Value)
             }
             Err(e) => why = e,
         }
-        if reads > 2 * RESTORE_TRIES + 1 {
+        if reads >= RESTORE_READS {
             break;
         }
-        std::thread::sleep(retry_wait());
+        std::thread::sleep(wait);
     }
-    Restore {
-        restored: false,
-        after,
-        tries,
-        first_was_before: first,
-        why: Some(format!(
-            "the required checks could not be put back after {tries} write(s): {why}"
-        )),
-    }
+    let why = format!("the required checks could not be put back after {tries} write(s): {why}");
+    end(false, after, tries, reads, first, Some(why))
 }
 
 /// A finding of the lift's act before anything was sent: nothing changed.
-fn lift_not_sent(a: &Attempt, why: String, state: Value, stopped: bool) -> Outcome {
+/// `after`: the required checks as the act last read them (null when it read none). Nothing was
+/// taken off, so nothing was put back: `restored` is null, not true.
+fn lift_not_sent(why: String, state: Value, stopped: bool, after: Value) -> Outcome {
     Outcome::Lifted {
         merge: Box::new(Outcome::Failed {
             sent: false,
@@ -1094,10 +1108,10 @@ fn lift_not_sent(a: &Attempt, why: String, state: Value, stopped: bool) -> Outco
             why: why.clone(),
         }),
         end: json!({
-            "dropped": false, "after": a.lift.as_ref().map(|l| l["before"].clone()),
-            "restored": true, "tries": 0, "landing": {"kind": "refused", "why": why},
-            "others_in_window": [], "interrupted": if stopped { json!("stop") } else { Value::Null },
-            "why": null,
+            "dropped": false, "after": after, "restored": null, "tries": 0,
+            "landing": {"kind": "refused", "why": why}, "others_in_window": [],
+            "interrupted": if stopped { json!("stop") } else { Value::Null },
+            "why": format!("nothing was taken off: {why}"),
         }),
     }
 }
@@ -1161,37 +1175,37 @@ fn lift_act(program: &str, a: &Attempt, stopping: &AtomicBool) -> Outcome {
     let stopped = || stopping.load(Ordering::SeqCst);
     if stopped() {
         return lift_not_sent(
-            a,
             "makibad stopped before the lift began".into(),
             Value::Null,
             true,
+            Value::Null,
         );
     }
     let r = match read(program, a) {
         Ok(r) => r,
         Err(e) => {
             let why = format!("the pull request could not be read before the lift ({e})");
-            return lift_not_sent(a, why, Value::Null, false);
+            return lift_not_sent(why, Value::Null, false, Value::Null);
         }
     };
     if r.state != "OPEN" {
         let why = format!("the pull request is {}", r.state.to_lowercase());
-        return lift_not_sent(a, why, r.raw, false);
+        return lift_not_sent(why, r.raw, false, Value::Null);
     }
     if r.head != a.head {
         let why = format!("the pull request's head is {}, not {}", r.head, a.head);
-        return lift_not_sent(a, why, r.raw, false);
+        return lift_not_sent(why, r.raw, false, Value::Null);
     }
     if r.raw["baseRefName"].as_str() != Some(branch.as_str()) {
         let why = format!(
             "the pull request's base is {}, not {branch}, whose required checks the person approved lifting",
             r.raw["baseRefName"]
         );
-        return lift_not_sent(a, why, r.raw, false);
+        return lift_not_sent(why, r.raw, false, Value::Null);
     }
     let Some(queue) = r.queue_required else {
         let why = "the read cannot tell whether the branch requires the merge queue".into();
-        return lift_not_sent(a, why, r.raw, false);
+        return lift_not_sent(why, r.raw, false, Value::Null);
     };
     match read_required(program, &a.repo, &branch) {
         Ok(now) if now == before => {}
@@ -1200,28 +1214,28 @@ fn lift_act(program: &str, a: &Attempt, stopping: &AtomicBool) -> Outcome {
                 "the required checks of {branch} changed since the approval (now: {})",
                 super::gate::snapshot_words(&now)
             );
-            return lift_not_sent(a, why, r.raw, false);
+            return lift_not_sent(why, r.raw, false, now);
         }
-        Err(e) => return lift_not_sent(a, e, r.raw, false),
+        Err(e) => return lift_not_sent(e, r.raw, false, Value::Null),
     }
     match queue_entries(program, &a.repo, &branch) {
         Ok(entries) if entries.is_empty() => {}
         Ok(entries) => {
             let n: Vec<String> = entries.iter().map(|(_, n)| format!("#{n}")).collect();
             let why = format!("the merge queue of {branch} is not empty: {}", n.join(", "));
-            return lift_not_sent(a, why, r.raw, false);
+            return lift_not_sent(why, r.raw, false, before.clone());
         }
         Err(e) => {
             let why = format!("the merge queue of {branch} could not be read: {}", e.why());
-            return lift_not_sent(a, why, r.raw, false);
+            return lift_not_sent(why, r.raw, false, before.clone());
         }
     }
     if stopped() {
         return lift_not_sent(
-            a,
             "makibad stopped before the lift began".into(),
             r.raw,
             true,
+            before.clone(),
         );
     }
     let dropped = super::gate::without_check(&before, &check);
@@ -1256,7 +1270,7 @@ fn lift_act(program: &str, a: &Attempt, stopping: &AtomicBool) -> Outcome {
     };
     // The list goes back as soon as the landing call returned; only then is the pull request read
     // for an answer that could not tell, or for the state after a refusal.
-    let back = restore(program, &a.repo, &branch, &check, &before);
+    let back = restore(program, &a.repo, &branch, &check, &before, retry_wait());
     // While makibad stops, the record is written without that read (the stop's bound holds).
     let merge = match merge {
         Outcome::NoRead {
@@ -1280,11 +1294,17 @@ fn lift_act(program: &str, a: &Attempt, stopping: &AtomicBool) -> Outcome {
         },
         o => settled(o),
     };
-    let others = others_in_queue(program, &a.repo, &branch, a.pr);
+    // While makibad stops, the queue is not read again (it changes nothing on GitHub): null.
+    let others = if stopped() {
+        Value::Null
+    } else {
+        others_in_queue(program, &a.repo, &branch, a.pr)
+    };
     Outcome::Lifted {
         end: json!({
-            "dropped": true, "after": back.after, "restored": back.restored, "tries": back.tries,
+            "dropped": true, "after": back.after, "restored": back.restored, "tries": back.tries, "reads": back.reads,
             "landing": landing_of(&merge), "others_in_window": others,
+            "queue_read": if stopped() { "not read: makibad stopped" } else { "read" },
             "interrupted": if stopped() { json!("stop") } else { Value::Null },
             "why": back.why,
         }),
@@ -1300,7 +1320,14 @@ fn lift_reconcile(program: &str, a: &Attempt) -> Outcome {
         lift["check"].as_str().unwrap_or_default(),
         lift["branch"].as_str().unwrap_or_default(),
     );
-    let back = restore(program, &a.repo, branch, check, &lift["before"]);
+    let back = restore(
+        program,
+        &a.repo,
+        branch,
+        check,
+        &lift["before"],
+        retry_wait(),
+    );
     let why = "makibad started again with this lift open; the required checks were put back first, and the pull request is read, never landed again".to_string();
     let merge = match read(program, a) {
         Ok(r) => Outcome::Unknown {
@@ -1318,7 +1345,7 @@ fn lift_reconcile(program: &str, a: &Attempt) -> Outcome {
     Outcome::Lifted {
         end: json!({
             "dropped": back.first_was_before.map(|b| !b), "after": back.after,
-            "restored": back.restored, "tries": back.tries, "landing": landing_of(&merge),
+            "restored": back.restored, "tries": back.tries, "reads": back.reads, "landing": landing_of(&merge),
             "others_in_window": others, "interrupted": "restart", "why": back.why,
         }),
         merge: Box::new(merge),
@@ -1353,8 +1380,16 @@ fn lift_ended(w: &StateWriter, a: &Attempt, end: &Value) -> Result<()> {
     ] {
         payload[k] = v;
     }
-    let restored = end["restored"] == json!(true);
-    let mut body = if restored {
+    // `restored` null: nothing was taken off (the act ended before its first write).
+    let untouched = end["restored"].is_null();
+    let restored = untouched || end["restored"] == json!(true);
+    let mut body = if untouched {
+        format!(
+            "The owner's lift of {at} took nothing off: {}. makibad did not change the required checks of {} {branch}.",
+            end["landing"]["why"].as_str().unwrap_or("not known"),
+            a.repo
+        )
+    } else if restored {
         format!(
             "The owner's lift of {at}: the required checks of {} {branch} are back ({words}); landing: {}.",
             a.repo, end["landing"]
@@ -2193,6 +2228,62 @@ fn finish_dequeue(w: &StateWriter, r: &Request, o: &DqOutcome) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// Issue 682: the stop waits at least as long as a lift that is taking its check off can
+    /// still take: the dropping write and its read back, the landing call, and a whole restore,
+    /// whose reads `restore` itself stops at `RESTORE_READS`.
+    #[test]
+    fn the_stop_waits_out_a_whole_restore() {
+        use super::*;
+        let before = json!({"strict": false, "checks": [{"context": "acceptance", "app_id": 1}]});
+        // Every read fails at once: the restore makes all its reads and no write.
+        let back = restore(
+            "/nonexistent/makiba-test-gh",
+            "o/r",
+            "main",
+            "acceptance",
+            &before,
+            Duration::ZERO,
+        );
+        assert!(!back.restored);
+        assert_eq!(back.reads, RESTORE_READS);
+        assert_eq!(back.tries, 0);
+        let wait = retry_wait();
+        assert!(
+            restore_worst(wait)
+                >= LIFT_CALL * (back.reads + RESTORE_TRIES) + wait * (RESTORE_READS - 1)
+        );
+        assert!(stop_wait() >= LIFT_CALL * 2 + CALL_TIMEOUT + restore_worst(wait));
+        // The default: 2 x 30 s + 120 s + (8 + 3) x 30 s + 7 x 5 s.
+        if std::env::var(LIFT_RETRY_ENV).is_err() {
+            assert_eq!(stop_wait(), Duration::from_secs(545));
+        }
+    }
+
+    /// Issue 682: a lift that ended before its first write took nothing off: its record says
+    /// `restored` null, `dropped` false, and the list it read last, not the approved snapshot.
+    #[test]
+    fn a_lift_that_took_nothing_off_says_so() {
+        use super::*;
+        let now = json!({"strict": false, "checks": [{"context": "extra", "app_id": 1}]});
+        let Outcome::Lifted { merge, end } =
+            lift_not_sent("the list changed".into(), Value::Null, false, now.clone())
+        else {
+            panic!("not a lift's outcome");
+        };
+        assert!(matches!(*merge, Outcome::Failed { sent: false, .. }));
+        assert_eq!(end["restored"], Value::Null, "{end}");
+        assert_eq!(end["dropped"], json!(false), "{end}");
+        assert_eq!(end["after"], now, "{end}");
+        assert_eq!(end["tries"], json!(0), "{end}");
+        let Outcome::Lifted { end, .. } =
+            lift_not_sent("no read".into(), Value::Null, true, Value::Null)
+        else {
+            panic!("not a lift's outcome");
+        };
+        assert_eq!(end["after"], Value::Null, "{end}");
+        assert_eq!(end["interrupted"], json!("stop"), "{end}");
+    }
+
     /// Issue 682: while makibad stops, a lift's record that cannot be written does not end the
     /// wait for the other lifts: the one that reports later is still written.
     #[test]

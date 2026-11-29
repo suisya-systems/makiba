@@ -771,10 +771,16 @@ back, at most three writes, `MAKIBA_LIFT_RETRY_MS` apart (default 5000 ms).
 
 `merge_lift_ended` is written in one transaction with the landing's outcome, with one notice to the
 secretary. Its fields: `attempt`, `repo`, `pr`, `head`, `branch`, `check`, `before`, `by`
-(`person`), `pending_id`, `dropped`, `after` (the list read last), `restored`, `tries`, `landing`
-(`merged` with the merge commit, `enqueued` with the entry, `refused`, or `unknown`),
-`others_in_window`, `interrupted` (`stop`, `restart` or null), `why`, `boot` and `task_id`. A
-queued landing's merge commit is the PR watch's `pr_merged`, whose `attempt` leads here.
+(`person`), `pending_id`, `dropped`, `after` (the list read last), `restored`, `tries`, `reads`,
+`landing` (`merged` with the merge commit, `enqueued` with the entry, `refused`, or `unknown`),
+`others_in_window` (null when not read), `queue_read`, `interrupted` (`stop`, `restart` or null),
+`why`, `boot` and `task_id`. A queued landing's merge commit is the PR watch's `pr_merged`, whose
+`attempt` leads here.
+
+A lift can end before its first write, for example when the list or the queue is not what the
+person approved, or when makibad stops first. Then nothing was taken off, so nothing was put
+back. The record says `restored` null and `dropped` false, and `after` is the list the act last
+read (null when it read none). Its notice says the lift took nothing off, and why.
 
 When the list is not back, the notice starts `THE REQUIRED CHECKS OF <repo> <branch> WERE NOT PUT
 BACK`, and a pending `question` asks the person to put the check back (`question` in the record).
@@ -790,10 +796,16 @@ releases nothing; makibad's own read does.
 When makibad stops (SIGTERM, SIGINT), `Merge::stop` sets a flag each lift thread reads between its
 steps: a thread not yet at its landing sends none, and every thread puts the list back. Only a
 lift's own thread writes its list, so a stop cannot race a write still in flight. The stop waits
-for their records, bounded by one landing call (120 s), then a restore's reads and writes (30 s
-each, nine at most) and the waits between them. In the worst case a stop waits about 420 s with
-the default `MAKIBA_LIFT_RETRY_MS`; a lift that is still running then is put back by the next
-start. A record that cannot be written does not end the wait: the stop goes on until every lift
+for their records. A thread that sees the stop before its first write changes nothing. One
+already taking the check off can still make four kinds of call, so the wait is bounded by their
+sum (`stop_wait`, computed from the same constants the restore loop stops at):
+- the dropping write and its read back, 30 s each;
+- the landing call, 120 s;
+- a whole restore: at most 8 reads and 3 writes of 30 s each, with 7 waits between them.
+
+The queue read after the restore is left out while makibad stops; the record says the queue was
+not read. In the worst case a stop waits about 545 s with the default `MAKIBA_LIFT_RETRY_MS`. A
+lift that is still running then is put back by the next start. A record that cannot be written does not end the wait: the stop goes on until every lift
 thread has reported, tries such a record again until a second after the last report, and leaves
 one still unwritten to the next start (its thread has put the checks back).
 
