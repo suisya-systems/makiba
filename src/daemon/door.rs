@@ -1899,7 +1899,8 @@ pub(crate) const UP_BY: &str = "makiba up";
 /// A failure of `makiba up` that needs the person (Issue 664): `lines` are the lines `up` printed
 /// for it, in order. In the caller's transaction: the person's pending entry for `subject`, with
 /// no run and `escalated` at once as a belt stop of a whole range is (`belt::stop`), or the one
-/// still open or escalated, whose `lines` and `background` become this `up`'s; then one notice to
+/// still open or escalated, whose `lines` and `background` become this `up`'s unless they were
+/// printed later (`lines_at`); then one notice to
 /// the secretary, who puts the entry to the person. `up` writes it itself, before makibad starts
 /// or beside a running one: the notice waits in `event_deliveries` for the secretary's channel or
 /// its `inbox`. Returns the entry's id.
@@ -1907,12 +1908,37 @@ pub(crate) fn up_needs_person(
     w: &StateWriter,
     subject: &str,
     lines: &[String],
-    kept_since: Option<&str>,
+    kept: Option<UpKept<'_>>,
 ) -> crate::db::Result<i64> {
+    // A record an `up` kept beside the ledger (Issue 695) is taken in once: one that an entry of
+    // `up`, whatever its status, has taken in already writes nothing more.
+    if let Some(k) = &kept
+        && let Some(id) = w
+            .conn()
+            .query_row(
+                "SELECT p.id FROM pending p, json_each(p.context_json, '$.kept') k
+                 WHERE p.run_id IS NULL AND json_extract(p.context_json, '$.by') = ?1
+                   AND k.value = ?2 LIMIT 1",
+                params![UP_BY, k.id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+    {
+        return Ok(id);
+    }
+    // When the lines were printed: a kept record's own time, else now. An older record never
+    // replaces the lines of a newer one.
+    let at: String = match &kept {
+        Some(k) => k.at.to_string(),
+        None => w
+            .conn()
+            .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
+                r.get(0)
+            })?,
+    };
     let printed = lines.join(" | ");
-    // A record an `up` kept beside the ledger (Issue 695) says since when.
-    let printed = match kept_since {
-        Some(at) => format!("{printed} (kept beside the ledger since {at})"),
+    let printed = match &kept {
+        Some(k) => format!("{printed} (kept beside the ledger since {})", k.at),
         None => printed,
     };
     let background = format!("makiba up printed: {printed}");
@@ -1934,10 +1960,12 @@ pub(crate) fn up_needs_person(
     let (entry, body) = match known {
         Some((id, status)) => {
             w.conn().execute(
-                "UPDATE pending SET context_json = json_patch(context_json, ?1) WHERE id = ?2",
+                "UPDATE pending SET context_json = json_patch(context_json, ?1)
+                 WHERE id = ?2 AND coalesce(json_extract(context_json, '$.lines_at'), '') <= ?3",
                 params![
-                    json!({"lines": lines, "background": background}).to_string(),
-                    id
+                    json!({"lines": lines, "background": background, "lines_at": at}).to_string(),
+                    id,
+                    at
                 ],
             )?;
             let body = format!(
@@ -1950,7 +1978,7 @@ pub(crate) fn up_needs_person(
             let t = up_texts(subject);
             let context = json!({
                 "by": UP_BY, "subject": subject, "to": crate::spec::AGENT_PERSON,
-                "lines": lines, "background": background,
+                "lines": lines, "background": background, "lines_at": at,
                 "if_yes": t.if_yes, "if_no": t.if_no, "recommend": "Yes.", "why": t.why,
             });
             w.conn().execute(
@@ -1966,8 +1994,23 @@ pub(crate) fn up_needs_person(
             (id, body)
         }
     };
+    if let Some(k) = &kept {
+        w.conn().execute(
+            "UPDATE pending SET context_json = json_set(context_json, '$.kept',
+               json_insert(coalesce(json_extract(context_json, '$.kept'), '[]'), '$[#]', ?1))
+             WHERE id = ?2",
+            params![k.id, entry],
+        )?;
+    }
     notice_untasked(w, crate::spec::AGENT_SECRETARY, &body)?;
     Ok(entry)
+}
+
+/// A record a failing `makiba up` kept beside the ledger (Issue 695): when it was kept, and its
+/// name there, which the entry that takes it in keeps in `kept`.
+pub(crate) struct UpKept<'a> {
+    pub(crate) at: &'a str,
+    pub(crate) id: &'a str,
 }
 
 /// The texts of the entry `up_needs_person` writes for a subject.

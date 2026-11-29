@@ -1238,8 +1238,17 @@ fn take_kept(w: &StateWriter, dir: &Path) -> Result<Vec<std::path::PathBuf>, Str
         });
         match parsed {
             Some((lines, at)) => {
-                daemon::door::up_needs_person(w, "up", &lines, Some(&at))
-                    .map_err(|e| e.to_string())?;
+                let id = file
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                daemon::door::up_needs_person(
+                    w,
+                    "up",
+                    &lines,
+                    Some(daemon::door::UpKept { at: &at, id: &id }),
+                )
+                .map_err(|e| e.to_string())?;
             }
             None => eprintln!(
                 "makiba up: {} is no record of a failure of makiba up; removed",
@@ -1345,6 +1354,54 @@ fn failed((kind, message): Failure) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn up_rows(w: &StateWriter) -> (Vec<String>, i64) {
+        let c = w.conn();
+        let lines: Vec<String> = c
+            .prepare("SELECT json_extract(context_json, '$.lines') FROM pending ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let notices = c
+            .query_row(
+                "SELECT count(*) FROM messages WHERE body LIKE 'makiba up:%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (lines, notices)
+    }
+
+    /// Issue 695, diff review: a kept record taken in twice (a crash between the commit and the
+    /// removal, or two `up`s) writes once, also after its entry was answered; an older record
+    /// never replaces the lines of a newer failure.
+    #[test]
+    fn a_kept_record_is_taken_in_once_and_never_over_newer_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        keep_beside(dir.path(), &["old".into()], "busy").unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        // A newer failure written in the ledger first.
+        std::thread::sleep(Duration::from_millis(5));
+        w.begin().unwrap();
+        daemon::door::up_needs_person(&w, "up", &["new".into()], None).unwrap();
+        w.commit().unwrap();
+        for _ in 0..2 {
+            w.begin().unwrap();
+            assert_eq!(take_kept(&w, dir.path()).unwrap().len(), 1);
+            w.commit().unwrap();
+        }
+        assert_eq!(up_rows(&w), (vec!["[\"new\"]".to_string()], 2));
+        // Answered, then taken in again: no new entry, no notice.
+        w.conn()
+            .execute("UPDATE pending SET status = 'answered'", [])
+            .unwrap();
+        w.begin().unwrap();
+        assert_eq!(take_kept(&w, dir.path()).unwrap().len(), 1);
+        w.commit().unwrap();
+        assert_eq!(up_rows(&w), (vec!["[\"new\"]".to_string()], 2));
+    }
 
     /// Issue 695, diff review: a kept record that cannot be read now is left in place for a later
     /// `up`, not taken as no record and removed.
