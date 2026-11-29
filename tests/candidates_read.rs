@@ -415,9 +415,15 @@ fn the_next_work_table_of_the_spec_is_what_is_printed() {
     let doc = documented(SPEC, "Next work field");
     assert!(!doc.is_empty(), "spec.md has no table Next work field");
     assert_eq!(doc, printed);
+    // The Status field table is one file per field (Issue 586).
+    let status_row = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("docs/design/spec/status/next_work.md"),
+    )
+    .unwrap_or_default();
     assert!(
-        SPEC.contains("| `next_work` |"),
-        "the Status field table has no row next_work"
+        status_row.contains("| `next_work` |"),
+        "the Status field table (docs/design/spec/status/) has no row next_work"
     );
 }
 

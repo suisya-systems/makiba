@@ -1,0 +1,3 @@
+| Kind | Written when | Payload |
+| --- | --- | --- |
+| `run_taken` | A pass of `makibad` took a `queued` run within `max_concurrent_workers` (counted: runs `in_use` plus launches not yet `verified` or `failed`; oldest `dispatched_at` first). The launch steps start from it. Also written with a relaunch (`launch::add_relaunch`, section 5.3): by `makiba up` for each `suspended` run before it starts `makibad`, actor `person` (so it can fall between a `dispatcher_stopped` and the next `dispatcher_started`, Issue 385), and by `makibad`'s wake of a parked run and its fresh launch after a failed resume, actor `makibad` | `task_id`, `spawn_id` (of the run's newest `run_launch` row) |

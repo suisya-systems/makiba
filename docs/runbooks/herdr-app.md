@@ -1,6 +1,6 @@
 # Runbook: seeing the organization in herdr-app (Issue 196)
 
-herdr-app shows a terminal when two things hold (measured, [probes.md](../design/probes.md) P12):
+herdr-app shows a terminal when two things hold (measured, [probes.md](../design/probes.md) P12, result [probes/p12.md](../design/probes/p12.md)):
 
 1. The app dials the base's session. `makiba up` starts a core of its own session (`makiba`, or `MAKIBA_BASE_SESSION`). The app's machine for WSL is bound to WSL's default session and never dials it, so the session is registered on the app's side once.
 2. The terminal carries the labels `herdr.space`, `herdr.tab` and `where`. Every terminal `makibad` launches carries them (spec section 6.3): one space per organization, one tab per terminal.

@@ -1,0 +1,3 @@
+| Probe | Date | `hc --version` | `claude --version` | Result | Notes |
+| --- | --- | --- | --- | --- | --- |
+| `shell-mode-reach` (run 2, PR 152) | 2026-11-19 (16:19Z; 2026-11-20 in the owner's time zone) | 0.1.21 | 2.1.328 (Claude Code) | PASS (0 failing cases) | With `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` a shell-mode line was taken without a Bash tool call, the read of the decoy was refused with a sandbox-style error and the write in the workplace was allowed; without the variable the same decoy was read, so the variable made the difference. 0 safeguard-flag lines on both screens. `makibad` passed the startup dialogs in both launches. Script commit 4dcd7b4 |
