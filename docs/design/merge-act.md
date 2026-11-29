@@ -741,7 +741,9 @@ watcher; the lift adds no poller. One thread, once, in this start:
 1. Read the pull request: open, at the head, on the branch.
 2. Read the required checks (they must equal `before`) and the queue (it must be empty).
 3. PATCH the required checks to `before` without the check, from a file (`--input`), then read
-   them back.
+   them back. A check any app may set reads as `null` (whether GitHub answers `null` or `-1`)
+   and is written as `app_id` `-1`, as GitHub's update asks; [unverified] which of the two
+   GitHub's read answers. The branch is percent-encoded as one path segment.
 4. Land bound to the head: the enqueue on a branch that requires the queue, else the REST merge.
 5. Put the list back (13.4) as soon as the landing call returned. Only then is the pull request
    read, for an answer that could not tell, or for its state after a refusal. While makibad

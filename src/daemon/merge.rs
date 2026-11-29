@@ -984,7 +984,7 @@ fn write_required(
     let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
     let name: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     let file = std::env::temp_dir().join(format!("makiba-lift-{}-{name}.json", std::process::id()));
-    std::fs::write(&file, to.to_string())
+    std::fs::write(&file, super::gate::required_body(to).to_string())
         .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
     let input = file.to_string_lossy().into_owned();
     let r = lift_call(program, &["api", "-X", "PATCH", &path, "--input", &input]);

@@ -2015,7 +2015,8 @@ impl Lift {
 /// The required status checks of a branch as GitHub answers them
 /// (`repos/<o>/<r>/branches/<b>/protection/required_status_checks`), in one form whatever the
 /// order: `{"strict": <bool>, "checks": [{"context", "app_id"}, ...]}`, the checks sorted by
-/// context, then app id. `None` when the answer has not that shape.
+/// context, then app id. A check any app may set (`app_id` null, missing, or below 0) is held as
+/// `null`. `None` when the answer has not that shape.
 pub fn required_snapshot(answer: &Value) -> Option<Value> {
     let strict = answer["strict"].as_bool()?;
     let mut checks: Vec<(String, Value)> = Vec::new();
@@ -2023,6 +2024,7 @@ pub fn required_snapshot(answer: &Value) -> Option<Value> {
         let context = c["context"].as_str()?.to_string();
         let app = match &c["app_id"] {
             Value::Null => Value::Null,
+            Value::Number(n) if n.as_i64().is_some_and(|a| a < 0) => Value::Null,
             Value::Number(n) if n.is_i64() => Value::Number(n.clone()),
             _ => return None,
         };
@@ -2076,7 +2078,33 @@ pub fn snapshot_sum(before: &Value) -> String {
 
 /// The path of a branch's required status checks.
 pub fn required_path(slug: &str, branch: &str) -> String {
-    format!("repos/{slug}/branches/{branch}/protection/required_status_checks")
+    // The branch is one path segment of the URL: every byte but the unreserved ones and `/`
+    // (which GitHub's branch paths keep as it is) is percent-encoded, so `#`, `%`, `?` and the
+    // like name the branch, not a fragment or a query.
+    let mut b = String::new();
+    for byte in branch.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
+            b.push(byte as char);
+        } else {
+            b.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    format!("repos/{slug}/branches/{b}/protection/required_status_checks")
+}
+
+/// The body of a PATCH that sets the required checks to `snapshot` (`required_snapshot`'s form):
+/// a check any app may set is sent with `app_id` -1, as GitHub's update asks for it, not null.
+pub fn required_body(snapshot: &Value) -> Value {
+    let checks: Vec<Value> = snapshot["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            let app = c["app_id"].as_i64().map_or(json!(-1), |a| json!(a));
+            json!({"context": c["context"], "app_id": app})
+        })
+        .collect();
+    json!({"strict": snapshot["strict"], "checks": checks})
 }
 
 /// The required status checks of `branch` (`required_snapshot`), read with the gate's tries.
@@ -2667,6 +2695,37 @@ mod tests {
 
     fn writer() -> StateWriter {
         StateWriter::new(crate::db::open_in_memory().unwrap()).unwrap()
+    }
+
+    /// Issue 682: a check any app may set reads as null whether GitHub answers null or -1, and is
+    /// written back as -1; the branch is one encoded path segment.
+    #[test]
+    fn required_checks_are_read_written_and_named_in_one_form() {
+        let answer = json!({"strict": true, "url": "x", "contexts": ["b", "a"], "checks": [
+            {"context": "b", "app_id": -1}, {"context": "a", "app_id": 15368},
+            {"context": "c", "app_id": null}]});
+        let snap = required_snapshot(&answer).unwrap();
+        assert_eq!(
+            snap,
+            json!({"strict": true, "checks": [
+                {"context": "a", "app_id": 15368}, {"context": "b", "app_id": null},
+                {"context": "c", "app_id": null}]})
+        );
+        assert_eq!(
+            required_body(&snap),
+            json!({"strict": true, "checks": [
+                {"context": "a", "app_id": 15368}, {"context": "b", "app_id": -1},
+                {"context": "c", "app_id": -1}]})
+        );
+        assert_eq!(required_snapshot(&required_body(&snap)).unwrap(), snap);
+        assert_eq!(
+            required_path("o/r", "main"),
+            "repos/o/r/branches/main/protection/required_status_checks"
+        );
+        assert_eq!(
+            required_path("o/r", "rel/1.0#a%b c?"),
+            "repos/o/r/branches/rel/1.0%23a%25b%20c%3F/protection/required_status_checks"
+        );
     }
 
     /// Issue 682: a required check is met only by a passed run of its name from the app it names,
