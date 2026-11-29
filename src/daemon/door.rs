@@ -4381,14 +4381,17 @@ fn gate_review(rows: &GateRows, clone: &Path, base: &str, head: &str, docs: bool
     r
 }
 
-/// Issue 344: a review of `rh` is carried to `head` only over clean merges of the base that keep
-/// the own changes (and, for code, only a passed one: `passed`). Not carried, `r` becomes `stale`
-/// and names the commits no review read; `same_changes` says which.
+/// Issue 344: a review of `rh` is carried to `head` only over clean merges of the base (and, for
+/// code, only a passed one: `passed`). Issue 857: `rh` must be an ancestor of `head`, and the own
+/// changes need not be byte-equal (a clean merge brings nothing beyond the base, even into a file
+/// the pull request changes); `same_changes` still says whether they are. Not carried, `r` becomes
+/// `stale` and names the commits no review read.
 fn carry(r: &mut Value, clone: &Path, base: &str, rh: &str, head: &str, passed: bool) {
     let after = super::gate::after_review(clone, base, rh, head);
     let merges_only = matches!(&after, Ok((_, not_merges)) if not_merges.is_empty());
-    let same = merges_only && passed && super::gate::same_changes(clone, base, rh, head);
-    if !same {
+    let carried = merges_only && passed && super::gate::descends(clone, rh, head);
+    let same = carried && super::gate::same_changes(clone, base, rh, head);
+    if !carried {
         r["state"] = json!("stale");
         match after {
             Ok((all, not_merges)) => {
@@ -4439,6 +4442,11 @@ fn gate_review_line(r: &Value) -> String {
         }
         "passed" if r["same_changes"] == json!(true) => format!(
             "{} (read {}, same changes)",
+            review_line(r),
+            short(&r["reviewed_head"])
+        ),
+        "passed" if r["same_changes"] == json!(false) => format!(
+            "{} (read {}, only clean merges of the base since)",
             review_line(r),
             short(&r["reviewed_head"])
         ),
