@@ -189,7 +189,7 @@ fn status_of(r: &Response) -> Option<&'static str> {
 }
 
 /// A verb that has a tool for agents (spec section 12: all but `up`, `down`, `base`, `config`,
-/// `gate`, `events`, `approval-key`).
+/// `gate`, `events`, `approval-key`, `holder-cost`).
 pub fn has_tool(v: Verb) -> bool {
     !matches!(
         v,
@@ -200,6 +200,7 @@ pub fn has_tool(v: Verb) -> bool {
             | Verb::Gate
             | Verb::Events
             | Verb::ApprovalKey
+            | Verb::HolderCost
     )
 }
 
@@ -601,6 +602,60 @@ fn replay(w: &StateWriter, actor: &str, idem: &str) -> rusqlite::Result<Option<R
     }))
 }
 
+/// The run a request names, for its `command_received` (Issue 699).
+enum RequestTask {
+    None,
+    One(String),
+    /// A pull request several runs share as their current one: the runs, sorted.
+    Shared(Vec<String>),
+}
+
+/// The run a request names: the string argument `task_id` or `task`; else, for `pending`,
+/// `answer` and `merge`, the task of the pending entry its integer `id` names; else the run whose
+/// current pull request is its `repo` and `pr`, or the runs when several share it.
+fn request_task(w: &StateWriter, verb: &str, args: &Value) -> rusqlite::Result<RequestTask> {
+    if let Some(t) = ["task_id", "task"]
+        .iter()
+        .find_map(|k| args.get(*k).and_then(Value::as_str))
+    {
+        return Ok(RequestTask::One(t.to_string()));
+    }
+    if ["pending", "answer", "merge"].contains(&verb)
+        && let Some(id) = args.get("id").and_then(Value::as_i64)
+    {
+        let t: Option<String> = w
+            .conn()
+            .query_row(
+                "SELECT r.task_id FROM pending p JOIN runs r ON r.id = p.run_id WHERE p.id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        return Ok(t.map_or(RequestTask::None, RequestTask::One));
+    }
+    let (Some(repo), Some(pr)) = (
+        args.get("repo").and_then(Value::as_str),
+        args.get("pr").and_then(Value::as_i64),
+    ) else {
+        return Ok(RequestTask::None);
+    };
+    let sql = format!(
+        "SELECT r.task_id FROM runs r WHERE lower({}) = lower(?1) AND {} = ?2 ORDER BY r.task_id",
+        super::belt::current_pr_sql("r", "repo"),
+        super::belt::current_pr_sql("r", "pr")
+    );
+    let mut tasks: Vec<String> = w
+        .conn()
+        .prepare(&sql)?
+        .query_map(params![repo, pr], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(match tasks.len() {
+        0 => RequestTask::None,
+        1 => RequestTask::One(tasks.remove(0)),
+        _ => RequestTask::Shared(tasks),
+    })
+}
+
 /// One `commands` row and its `command_received` event. Returns the row's id.
 fn insert_command(
     w: &StateWriter,
@@ -629,7 +684,12 @@ fn insert_command(
             ],
         )?;
         let id = w.conn().last_insert_rowid();
-        let payload = json!({"command_id": id});
+        let mut payload = json!({"command_id": id, "verb": verb, "task_id": null});
+        match request_task(w, verb, args)? {
+            RequestTask::One(t) => payload["task_id"] = json!(t),
+            RequestTask::Shared(ts) => payload["tasks"] = json!(ts),
+            RequestTask::None => {}
+        }
         w.append_event(&NewEvent {
             kind: "command_received",
             actor: Some(actor),

@@ -194,6 +194,7 @@ pub enum Verb {
     Suite,
     Merge,
     ApprovalKey,
+    HolderCost,
 }
 
 impl Verb {
@@ -228,6 +229,7 @@ impl Verb {
         Verb::Suite,
         Verb::Merge,
         Verb::ApprovalKey,
+        Verb::HolderCost,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -262,6 +264,7 @@ impl Verb {
             Verb::Suite => "suite",
             Verb::Merge => "merge",
             Verb::ApprovalKey => "approval-key",
+            Verb::HolderCost => "holder-cost",
         }
     }
 }

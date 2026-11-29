@@ -1,4 +1,5 @@
-"""Check docs/design/incidents.md: every row names a Test file that exists (G3).
+"""Check docs/design/incidents.md: every row names a Test file that exists (G3), and its
+Origin is `work` or `holder` (Issue 699).
 
 A missing file is allowed only if listed in docs/design/incidents-pending.txt
 (one path per line, '#' comments); that list must be empty by M7-1.
@@ -8,6 +9,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+ORIGINS = ("work", "holder")
 
 
 def check(table, pending, root):
@@ -22,10 +24,15 @@ def check(table, pending, root):
             cols = cells  # header row
             if "Test" not in cols:
                 return ["no 'Test' column"]
+            if "Origin" not in cols:
+                return ["no 'Origin' column"]
             continue
         if set("".join(cells)) <= set("-: "):
             continue  # separator row
         row = cells[0]
+        origin = cells[cols.index("Origin")] if len(cells) > cols.index("Origin") else ""
+        if origin not in ORIGINS:
+            errors.append(f"{row}: Origin is work or holder, not '{origin}'")
         files = re.findall(r"`([^`]+)`", cells[cols.index("Test")])
         if not files:
             errors.append(f"{row}: empty Test cell")

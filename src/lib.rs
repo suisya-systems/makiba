@@ -9,6 +9,7 @@ pub mod cli;
 pub mod daemon;
 pub mod db;
 pub mod down;
+pub mod holder_cost;
 pub mod hooks;
 pub mod screen;
 pub mod spec;

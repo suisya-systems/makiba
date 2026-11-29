@@ -29,6 +29,7 @@ fn main() -> ExitCode {
             task,
             json,
         } => makiba::status_local::events_main(after, limit, task.as_deref(), json),
+        Command::HolderCost { from, to, json } => makiba::holder_cost::main(from, to, json),
         Command::ApprovalKey { make: true } => makiba::up::approval_key_make_main(),
         Command::ApprovalKey { make: false } => makiba::cli::approval_key_main(),
         other => makiba::cli::main(other),
