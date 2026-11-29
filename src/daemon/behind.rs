@@ -14,10 +14,11 @@
 //!   change `src/`, and the newest of these.
 //! - `build_behind` is written when the project or the tip differs from the last one this start
 //!   wrote (with `project` null once no single project holds the build); one notice to the
-//!   secretary when a landing that changes `src/` is newer than the last one told. A landing that
-//!   changes only other paths tells nothing. Kept in memory: a new start tells again.
+//!   secretary when a landing that changes `src/` is newer than the last one told (not it, and not
+//!   one of its ancestors, so a rewind tells nothing). A landing that changes only other paths
+//!   tells nothing. Kept in memory: a new start tells again.
 
-use super::gh::run_gh;
+use super::gh::{GhError, run_gh};
 use crate::db::Result;
 use crate::db::writer::{NewEvent, StateWriter};
 use crate::spec::AGENT_SECRETARY;
@@ -46,6 +47,8 @@ struct Past {
     landings: i64,
     src_changes: i64,
     newest_src: Option<String>,
+    /// `newest_src` is newer than the landing last told.
+    newer: bool,
 }
 
 struct Job {
@@ -117,10 +120,10 @@ impl Behind {
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let handle = {
-            let (repos, cancel) = (self.repos.clone(), cancel.clone());
+            let (repos, cancel, told) = (self.repos.clone(), cancel.clone(), self.told.clone());
             std::thread::spawn(move || {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    scan(&repos, &projects, &build, &cancel)
+                    scan(&repos, &projects, &build, told.as_deref(), &cancel)
                 }))
                 .unwrap_or(None);
                 let _ = tx.send(r);
@@ -143,7 +146,7 @@ impl Behind {
         }
         let tell = past
             .as_ref()
-            .filter(|p| p.src_changes > 0)
+            .filter(|p| p.src_changes > 0 && p.newer)
             .and_then(|p| p.newest_src.clone())
             .filter(|n| self.told.as_ref() != Some(n));
         let gate = super::notify_gate::decide(KIND);
@@ -238,11 +241,21 @@ fn send(w: &StateWriter, body: &str) -> Result<()> {
     Ok(())
 }
 
-/// The scan on its thread. `None`: a fetch or a read failed, so nothing is known.
+/// The answer of a yes-or-no call of git: exit 0 yes, exit 1 no, anything else unknown (`None`).
+fn answer(r: std::result::Result<String, GhError>) -> Option<bool> {
+    match r {
+        Ok(_) => Some(true),
+        Err(GhError::Failed(f)) if f.exit == Some(1) => Some(false),
+        Err(_) => None,
+    }
+}
+
+/// The scan on its thread, `told` the newest landing that changes `src/` told by this start. `None`: a fetch or a read failed, so nothing is known.
 fn scan(
     repos: &Path,
     projects: &[(String, String)],
     build: &str,
+    told: Option<&str>,
     cancel: &AtomicBool,
 ) -> Option<Option<Past>> {
     let mut found: Vec<Past> = Vec::new();
@@ -266,8 +279,13 @@ fn scan(
             &format!("+refs/heads/{branch}:{tracking}"),
         ])
         .ok()?;
-        // Not an ancestor, or not a commit of this repository at all: not this project.
-        if git(&["merge-base", "--is-ancestor", build, &tracking]).is_err() {
+        // Not a commit of this repository, or not an ancestor of its tip: not this project. Any
+        // other failure (a timeout, a broken clone) is a scan not completed.
+        let commit = format!("{build}^{{commit}}");
+        if !answer(git(&["rev-parse", "--verify", "--quiet", &commit]))? {
+            continue;
+        }
+        if !answer(git(&["merge-base", "--is-ancestor", build, &tracking]))? {
             continue;
         }
         let tip = git(&["rev-parse", "--verify", &tracking]).ok()?;
@@ -281,6 +299,15 @@ fn scan(
         let src_changes = count(&["--", SRC])?;
         let newest = git(&["rev-list", "-1", "--first-parent", &range, "--", SRC]).ok()?;
         let newest = newest.trim();
+        // A newer landing than the one told: not that one, and not an older one of the same
+        // history (a rewind of the branch does not tell an old landing again).
+        let newer = match (told, newest.is_empty()) {
+            (_, true) => false,
+            (None, false) => true,
+            (Some(t), false) => {
+                t != newest && !answer(git(&["merge-base", "--is-ancestor", newest, t]))?
+            }
+        };
         found.push(Past {
             project: slug.clone(),
             branch: branch.clone(),
@@ -288,6 +315,7 @@ fn scan(
             landings,
             src_changes,
             newest_src: (!newest.is_empty()).then(|| newest.to_string()),
+            newer,
         });
     }
     Some(if found.len() == 1 { found.pop() } else { None })
@@ -296,6 +324,92 @@ fn scan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn commit(dir: &Path, file: &str) -> String {
+        std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(file), file).unwrap();
+        git(dir, &["add", file]);
+        git(dir, &["commit", "-q", "-m", file]);
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn exit_one_is_no_and_other_failures_are_unknown() {
+        let never = AtomicBool::new(false);
+        assert_eq!(answer(run_gh("true", &[], &never)), Some(true));
+        assert_eq!(answer(run_gh("false", &[], &never)), Some(false));
+        assert_eq!(answer(run_gh("sh", &["-c", "exit 128"], &never)), None);
+        assert_eq!(answer(Err(GhError::Cancelled)), None);
+    }
+
+    /// The origin `o` with a base commit, its clone `repos/p`; the base's id.
+    fn fixture(root: &Path) -> String {
+        let o = root.join("o");
+        std::fs::create_dir_all(&o).unwrap();
+        git(&o, &["init", "-q", "-b", "main"]);
+        let base = commit(&o, "README.md");
+        git(&o, &["checkout", "-q", "--detach"]);
+        std::fs::create_dir_all(root.join("repos")).unwrap();
+        git(
+            &root.join("repos"),
+            &["clone", "-q", o.to_str().unwrap(), "p"],
+        );
+        base
+    }
+
+    #[test]
+    fn a_rewind_is_not_a_newer_landing_and_another_build_is_not_this_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let o = root.join("o");
+        let build = fixture(root);
+        let never = AtomicBool::new(false);
+        let projects = [("p".to_string(), "main".to_string())];
+        git(&o, &["checkout", "-q", "main"]);
+        let a = commit(&o, "src/a.rs");
+        let b = commit(&o, "src/b.rs");
+        let past = scan(&root.join("repos"), &projects, &build, None, &never)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (past.src_changes, past.newest_src.as_deref()),
+            (2, Some(&*b))
+        );
+        assert!(past.newer);
+        // Told b, then main rewound to a: a is older than b, nothing newer.
+        git(&o, &["reset", "-q", "--hard", &a]);
+        let past = scan(&root.join("repos"), &projects, &build, Some(&b), &never)
+            .unwrap()
+            .unwrap();
+        assert_eq!(past.newest_src.as_deref(), Some(&*a));
+        assert!(!past.newer);
+        // A commit not in this repository: no project holds it, and the scan is complete.
+        let other = "0".repeat(40);
+        assert_eq!(
+            scan(&root.join("repos"), &projects, &other, None, &never),
+            Some(None)
+        );
+    }
 
     #[test]
     fn the_line_names_the_short_build_and_the_count() {
