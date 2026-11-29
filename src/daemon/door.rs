@@ -4606,9 +4606,13 @@ impl Door {
         // Issue 513 (docs/design/helper-fix.md, option D): a helper changed after the test commit,
         // a declared path the base merged in cleanly, or a helper the base changed after the test
         // commit needs the person's key under either mode. Each line names the object ids it was
-        // judged from, so an approval shown other contents is refused (`shown_warnings`).
+        // judged from, so an approval shown other contents is refused (`shown_warnings`). Issue
+        // 728: under acceptance the person's yes carried here recorded these very lines (the carry
+        // holds only when they are the same word for word), so it stands for them: no warning.
         for line in &lists {
-            if allow {
+            if allow && mode == "acceptance" && carried.is_some() {
+                reason = format!("{reason}; {line}");
+            } else if allow {
                 warn = true;
                 warnings.push(line.clone());
                 reason = format!("{reason}; WARNING {line}: the person decides this landing");
