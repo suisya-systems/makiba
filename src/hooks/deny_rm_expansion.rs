@@ -91,7 +91,7 @@ fn valued(wrapper: &str) -> &'static [&'static str] {
             "--command-timeout",
         ],
         "doas" => &["-u", "-C"],
-        "env" => &["-u", "-C", "-S", "--unset", "--chdir", "--split-string"],
+        "env" => &["-u", "-C", "--unset", "--chdir"],
         "nice" => &["-n", "--adjustment"],
         "time" => &["-f", "-o", "--format", "--output"],
         "exec" => &["-a"],
@@ -556,9 +556,9 @@ fn starts(c: &[Word]) -> Vec<(usize, bool)> {
             j += 1;
             if matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
                 found.push((name_at(c, j), true));
-                while let Some(a) = c.get(j) {
+                while j < c.len() {
                     j += 1;
-                    if matches!(a.text.as_str(), ";" | "+") && !a.expands {
+                    if clause_end(c, j - 1) {
                         break;
                     }
                 }
@@ -566,6 +566,14 @@ fn starts(c: &[Word]) -> Vec<(usize, bool)> {
         }
     }
     found
+}
+
+/// Whether word `j` of `c` ends a find clause: a `;`, or a `+` right after `{}`; neither
+/// expanding.
+fn clause_end(c: &[Word], j: usize) -> bool {
+    let w = &c[j];
+    !w.expands
+        && (w.text == ";" || (w.text == "+" && j > 0 && c[j - 1].text == "{}" && !c[j - 1].expands))
 }
 
 /// The recursive rm of command `c` whose path expands, if there is one: the rm as written, and
@@ -581,7 +589,7 @@ fn expanding_rm(c: &[Word]) -> Option<(String, String)> {
         let mut expanding = None;
         let mut end = c.len();
         for (j, w) in c.iter().enumerate().skip(s + 1) {
-            if clause && matches!(w.text.as_str(), ";" | "+") && !w.expands {
+            if clause && clause_end(c, j) {
                 end = j;
                 break;
             }
@@ -698,6 +706,14 @@ mod tests {
             ("bash -c \"rm -rf '/tmp/a'\"", false),
             ("cat <<$X\nhello\n$X\nrm -rf \"$Y\"", true),
             ("cat <<$X\nrm -rf \"$Y\"\n$X", false),
+            ("env -S rm -rf \"$X\"", true),
+            ("env --split-string rm -rf \"$X\"", true),
+            (
+                "find /dev/null -exec printf '%s\\n' + -exec sh -c 'rm -rf \"$X\"' \\;",
+                false,
+            ),
+            ("find . -exec rm -rf + \"$X\" \\;", true),
+            ("find . -exec rm -rf {} + -print \"$X\"", false),
         ]
         .into_iter()
         .filter(|(c, want)| refused(c) != *want)
