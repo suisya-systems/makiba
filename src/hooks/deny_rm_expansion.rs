@@ -195,11 +195,11 @@ fn scan(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
                     i += 1;
                 }
             }
+            // A continued line: gone, as if it were not there; it starts no word.
+            '\\' if chars.get(i + 1) == Some(&'\n') => i += 2,
             '\\' => {
                 let w = word.get_or_insert_with(Word::default);
                 match chars.get(i + 1) {
-                    // A continued line.
-                    Some('\n') => {}
                     Some(&n) => {
                         w.raw.push(c);
                         w.raw.push(n);
@@ -292,12 +292,9 @@ fn scan(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
             let rest: Vec<&str> = c[start + 1..].iter().map(|w| w.text.as_str()).collect();
             bodies.push(rest.join(" "));
         } else if matches!(base, "bash" | "sh" | "zsh" | "dash")
-            && let Some(at) = c[start + 1..].iter().position(|w| {
-                w.text.starts_with('-') && !w.text.starts_with("--") && w.text.contains('c')
-            })
-            && let Some(body) = c.get(start + 2 + at)
+            && let Some(body) = shell_body(&c[start + 1..])
         {
-            bodies.push(body.text.clone());
+            bodies.push(body);
         }
     }
     out.extend(mine);
@@ -305,6 +302,34 @@ fn scan(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
         ok &= scan(&b, depth + 1, out);
     }
     ok
+}
+
+/// The command string of a shell run with `-c`, given the words after the shell's name: its
+/// first operand once the options (`-c` among them, alone or in a bundle) are passed over.
+fn shell_body(args: &[Word]) -> Option<String> {
+    let mut with_c = false;
+    let mut i = 0;
+    while let Some(w) = args.get(i) {
+        let t = w.text.as_str();
+        if t == "--" {
+            i += 1;
+            break;
+        } else if matches!(t, "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file") {
+            i += 2;
+        } else if t.starts_with("--") {
+            i += 1;
+        } else if (t.starts_with('-') || t.starts_with('+')) && t.len() > 1 {
+            with_c |= t.starts_with('-') && t.contains('c');
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if with_c {
+        args.get(i).map(|w| w.text.clone())
+    } else {
+        None
+    }
 }
 
 /// The expansion that starts at `chars[i]` (`$` or a backtick): the index after it, and whether
@@ -456,11 +481,14 @@ fn name_at(c: &[Word], from: usize) -> usize {
 /// the path that expands.
 fn expanding_rm(c: &[Word]) -> Option<(String, String)> {
     // Each start, and whether it is a find clause, which a `;` or `+` word ends.
-    let mut starts = vec![(name_at(c, 0), false)];
+    let first = name_at(c, 0);
+    let mut starts = vec![(first, false)];
     // find's -exec, -execdir, -ok and -okdir run a command of their own.
-    for (j, w) in c.iter().enumerate() {
-        if matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
-            starts.push((name_at(c, j + 1), true));
+    if c.get(first).is_some_and(|w| basename(&w.text) == "find") {
+        for (j, w) in c.iter().enumerate().skip(first + 1) {
+            if matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                starts.push((name_at(c, j + 1), true));
+            }
         }
     }
     for (s, clause) in starts {
@@ -570,6 +598,9 @@ mod tests {
             ("time -o t.log rm -rf $X", true),
             ("echo \"${X:-plain}\"", false),
             ("find . -exec rm -rf {} \\; -print $X", false),
+            ("true && \\\n    rm -rf \"$X\"", true),
+            ("bash -c -e 'rm -rf \"$X\"'", true),
+            ("printf '%s\\n' -exec rm -rf \"$X\"", false),
         ]
         .into_iter()
         .filter(|(c, want)| refused(c) != *want)
