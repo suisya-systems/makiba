@@ -8386,7 +8386,7 @@ fn tool(v: Verb) -> Value {
             &["handover"],
         ),
         Verb::Note => (
-            "Save a raw note for the curator: makibad writes it to <knowledge>/raw/<date>-<topic>[-n].md with the line Task: <task> first. topic is English kebab-case; text must have the four headings ## Facts, ## Judgment, ## Grounds, ## Where it applies. Returns the file.",
+            "Save a raw note for the curator: makibad writes it to <knowledge>/raw/<date>-<topic>[-n].md with the line Task: <task> first, then the line Issue: <owner/name>#<n> when the run has an Issue on a GitHub project. topic is English kebab-case; text must have the four headings ## Facts, ## Judgment, ## Grounds, ## Where it applies. Returns the file.",
             Map::from_iter([
                 ("task".into(), text.clone()),
                 ("topic".into(), text.clone()),
