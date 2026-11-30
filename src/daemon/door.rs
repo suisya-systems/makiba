@@ -2910,6 +2910,9 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
             run_task_id: Some(task),
             ..Default::default()
         })?;
+        // Issue 727: the closed run's grant ends with this transaction, and its marker with it,
+        // so that its hook refuses a suite before makibad's next pass.
+        suite_marker(w, task, None);
         Ok(())
     };
     store().map_err(internal)?;

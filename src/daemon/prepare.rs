@@ -357,11 +357,11 @@ impl Prepare {
     /// read only), so that a grant, a release or a report of the door, which writes its marker
     /// inside its own transaction, comes wholly before or after and is not undone by a stale read.
     pub fn suite_markers(&self, w: &StateWriter) -> std::result::Result<(), String> {
-        let locked = w.begin_as("suite markers").is_ok();
+        // Issue 727: without the lock the read may be stale, so nothing is written this pass.
+        w.begin_as("suite markers")
+            .map_err(|e| format!("the write lock: {e}"))?;
         let r = self.suite_markers_locked(w);
-        if locked {
-            let _ = w.rollback();
-        }
+        let _ = w.rollback();
         r
     }
 
