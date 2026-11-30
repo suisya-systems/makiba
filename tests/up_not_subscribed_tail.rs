@@ -3,8 +3,9 @@
 //! when makibad exits at once, not only the log's path (G1: the person deals with the secretary
 //! only).
 //!
-//! The core is a stand-in on the base's socket of session `makiba` under a temporary
-//! `XDG_RUNTIME_DIR` (as tests/up_exit_cause_said.rs places it): it answers `hello` and
+//! The core is a stand-in on the test transport (Issue 945) whose endpoint file is at the base's
+//! socket of session `makiba` under a temporary `XDG_RUNTIME_DIR` (as tests/up_exit_cause_said.rs
+//! places it); `up` and the makibad it starts run with `MAKIBA_TEST_TRANSPORT=tcp`. It answers `hello` and
 //! `terminal.list` and refuses every other method. makibad is kept alive and not subscribed by
 //! the debug build's hold point `tick` (`makibad.hold-at`, src/daemon/crash.rs), which stops its
 //! loop before the first receive. Before that, an `approval-key.log` that is a folder makes it
@@ -17,7 +18,7 @@ use makiba::base::version::PINNED;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -38,7 +39,7 @@ fn script(path: &Path, body: &str) {
 }
 
 /// One connection: every request answered on one line.
-fn serve(stream: UnixStream) {
+fn serve(stream: TcpStream) {
     let mut writer = stream.try_clone().unwrap();
     for line in BufReader::new(stream).lines() {
         let Ok(line) = line else { return };
@@ -63,7 +64,7 @@ fn serve(stream: UnixStream) {
 }
 
 fn start_core(socket: &Path) {
-    let listener = UnixListener::bind(socket).unwrap();
+    let listener = common::stand_in::listen(socket);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { return };
@@ -118,7 +119,8 @@ impl Setup {
             .env("MAKIBA_PERSON_KEY", self.path("config/person.key"))
             .env("MAKIBA_DOCS_DIR", self.path("docs"))
             .env("MAKIBA_WORKERS_DIR", self.path("workers"))
-            .env("MAKIBA_REPOS_DIR", self.path("repos"));
+            .env("MAKIBA_REPOS_DIR", self.path("repos"))
+            .env(common::stand_in::ENV.0, common::stand_in::ENV.1);
         c.output().unwrap()
     }
 }

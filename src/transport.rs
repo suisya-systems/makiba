@@ -209,12 +209,19 @@ pub fn read_endpoint(path: &Path) -> Option<Endpoint> {
 }
 
 /// Connect to the socket at `path`: with the test transport on and an endpoint there, to its
-/// loopback port; otherwise to the Unix socket, as before.
+/// loopback port; otherwise to the Unix socket, as before. With the test transport on, nothing at
+/// `path` is NotFound before any Unix socket is made (Issue 945): a sandbox that refuses
+/// `socket(AF_UNIX)` would otherwise answer EPERM, and a stopped stand-in would not look stopped.
 pub fn connect(path: &Path) -> io::Result<Stream> {
-    if test_endpoints_on()
-        && let Some(e) = read_endpoint(path)
-    {
-        return TcpStream::connect_timeout(&e.addr, DEADLINE).map(Stream::Tcp);
+    if test_endpoints_on() {
+        if let Some(e) = read_endpoint(path) {
+            return TcpStream::connect_timeout(&e.addr, DEADLINE).map(Stream::Tcp);
+        }
+        if let Err(e) = std::fs::symlink_metadata(path)
+            && e.kind() == io::ErrorKind::NotFound
+        {
+            return Err(e);
+        }
     }
     UnixStream::connect(path).map(Stream::Unix)
 }

@@ -10,8 +10,10 @@
 //! the base (`connect_as`), so the errors are the client's own:
 //! - refused: no core at the socket's path (the base is down), so `connect` fails; once the base
 //!   is back, `send` goes to the stub, which types the text on its terminal;
-//! - dropped: a stand-in core on a Unix socket that reads the request, keeps its text and closes
-//!   with no reply, so the client reads the end of the stream (`closed`).
+//! - dropped: a stand-in core on the test transport (Issue 945) that reads the request, keeps its
+//!   text and closes with no reply, so the client reads the end of the stream (`closed`).
+
+mod common;
 
 use makiba::base::stub::Stub;
 use makiba::base::{
@@ -24,7 +26,6 @@ use makiba::spec::Role;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
-use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -130,7 +131,7 @@ impl Base for Split {
 /// A stand-in core at `socket`: it reads each request, keeps the text of each `terminal.send`
 /// and closes with no reply.
 fn dropping_core(socket: &Path) -> Arc<Mutex<Vec<String>>> {
-    let listener = UnixListener::bind(socket).unwrap();
+    let listener = common::stand_in::listen(socket);
     let texts: Arc<Mutex<Vec<String>>> = Arc::default();
     let kept = texts.clone();
     thread::spawn(move || {
