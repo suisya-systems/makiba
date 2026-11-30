@@ -38,7 +38,7 @@ const IO_LIMIT: Duration = Duration::from_secs(5);
 /// MCP protocol versions answered as asked; any other gets the first.
 const PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 /// The settings `config` knows (spec section 12).
-const CONFIG_KEYS: [&str; 7] = [
+const CONFIG_KEYS: [&str; 8] = [
     "max_concurrent_workers",
     "merge_approval_mode",
     "conversation_language",
@@ -46,6 +46,7 @@ const CONFIG_KEYS: [&str; 7] = [
     super::project::OWNERS_KEY,
     super::project::HOSTS_KEY,
     super::call::KEY,
+    super::required_checks::KEY,
 ];
 
 /// What a request comes to: the response's `result`, or its `error`.
@@ -3702,6 +3703,9 @@ fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
     if key == super::call::KEY {
         return notify_command(w, actor, action, args);
     }
+    if key == super::required_checks::KEY {
+        return required_checks(w, actor, action, args);
+    }
     let Some((kind, per_project)) = super::language::kind_of(key) else {
         return match action {
             "get" => Ok(json!({"key": key, "value": null})),
@@ -3859,6 +3863,41 @@ fn network_hosts(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Re
         "at the next launch of each worker of the project (makiba down, then makiba up, relaunches running ones)"
     );
     Ok(v)
+}
+
+/// `config get|set required_checks --project <slug>` (Issue 621): the checks the project's
+/// default branch is expected to require, a comma list of check names. Stored as `config_set`;
+/// the merge verb compares it with the newest read of the branch (`required_checks::refusal`).
+fn required_checks(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {
+    let key = super::required_checks::KEY;
+    let project = args
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| usage(format!("{key} is a project's: name it with --project")))?;
+    plain_name("project", project)?;
+    let shown = |v: Option<&str>| json!({"key": key, "project": project, "value": v});
+    if action == "get" {
+        let v = super::language::get(w.conn(), project, key).map_err(internal)?;
+        return Ok(shown(v.as_deref()));
+    }
+    let value = super::required_checks::value(str_arg(args, "value")?).map_err(usage)?;
+    w.append_event(&NewEvent {
+        kind: "config_set",
+        actor: Some(actor),
+        payload: Some(&json!({"project": project, "key": key, "value": value})),
+        ..Default::default()
+    })
+    .map_err(internal)?;
+    let mut v = shown(Some(&value));
+    v["applies"] = json!("to the next merge request, against the newest read of the branch");
+    Ok(v)
+}
+
+/// Issue 621: the refusal of a merge into a default branch that does not require a check of its
+/// project's expected set, in the open transaction.
+fn required_checks_refusal(w: &StateWriter, repo: &str) -> Result<Option<String>, DoorError> {
+    super::required_checks::refusal(w.conn(), repo).map_err(internal)
 }
 
 // ---- the acceptance gate (Issue 47) ------------------------------------------------------------
@@ -6273,6 +6312,21 @@ impl Door {
         if let Err(e) = begin_as(&w, "door merge") {
             return Err(internal(e));
         }
+        // Issue 621: read in the transaction that records the request, so a read or a setting
+        // committed while the lock was released is the one judged.
+        match required_checks_refusal(&w, &repo) {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                let answer = json!({"status": "refused", "verdict": "required_checks_missing",
+                                    "allow": false, "reason": reason, "repo": repo, "pr": pr,
+                                    "head": head});
+                return merge_finish(&w, actor, args, idem, "rejected", Ok(answer));
+            }
+            Err(e) => {
+                let _ = w.rollback();
+                return fail(&w, Err(e));
+            }
+        }
         let j = match self.judge(&w, actor, &repo, pr, &head, &rows, found, "merge") {
             Ok(j) => j,
             Err(e) => return fail(&w, Err(e)),
@@ -6583,6 +6637,25 @@ impl Door {
         }
         if let Err(e) = begin_as(&w, "door merge_approve") {
             return Err(internal(e));
+        }
+        // Issue 621: as for a request, in the transaction that would record the attempt.
+        match required_checks_refusal(&w, &repo) {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                let _ = w.rollback();
+                return fail(
+                    &w,
+                    Err(refuse(
+                        ErrorKind::Conflict,
+                        format!("{reason}; pending merge entry {id} stays open"),
+                        "approve it again once the branch requires the checks again",
+                    )),
+                );
+            }
+            Err(e) => {
+                let _ = w.rollback();
+                return fail(&w, Err(e));
+            }
         }
         let j = match self.judge(&w, actor, &repo, pr, &head, &rows, found, "merge") {
             Ok(j) => j,
