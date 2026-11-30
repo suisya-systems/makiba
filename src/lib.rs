@@ -12,6 +12,7 @@ pub mod down;
 pub mod holder_cost;
 pub mod hooks;
 pub mod screen;
+pub mod screen_verb;
 pub mod spec;
 pub mod status_local;
 pub mod up;

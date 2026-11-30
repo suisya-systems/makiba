@@ -1,5 +1,5 @@
 //! The person's command (spec section 12), defined with clap. The verbs other than `up`, `down`,
-//! `status`, `events` and `approval-key` (run locally by `main.rs`; `approval-key --make` in
+//! `status`, `events`, `holder-cost`, `screen` and `approval-key` (run locally by `main.rs`; `approval-key --make` in
 //! `up.rs`, which writes the ledger) talk to
 //! `makibad` over the person's socket only, with the content of the person key file as its key;
 //! with no file it sends no key. It never opens `state.db` (only `src/status_local.rs` does, for
@@ -304,6 +304,24 @@ pub enum Command {
         to: i64,
         #[arg(long)]
         json: bool,
+    },
+    /// The screen's model, one task's history, or the line of a typed confirmation, as JSON
+    /// with an interface version (Issue 939). Read from state.db without makibad; acts on nothing.
+    Screen {
+        #[arg(value_parser = ["model", "history", "confirm"])]
+        part: String,
+        /// The task whose history is read (`history`).
+        #[arg(long)]
+        task: Option<String>,
+        /// The control the frame showed, as JSON (`confirm`).
+        #[arg(long, allow_hyphen_values = true)]
+        control: Option<String>,
+        /// The text the person typed (`confirm`).
+        #[arg(long, allow_hyphen_values = true)]
+        typed: Option<String>,
+        /// The display language (`model`, `history`); else the conversation language.
+        #[arg(long)]
+        lang: Option<String>,
     },
     /// Create a queued run and its first launch. --project is required for code.
     Dispatch {
@@ -615,6 +633,7 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
         | Command::Status { .. }
         | Command::Events { .. }
         | Command::HolderCost { .. }
+        | Command::Screen { .. }
         | Command::ApprovalKey { .. } => {
             return Err("this verb runs locally, not over the door".into());
         }
