@@ -4693,20 +4693,6 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
             }
         }
     }
-    // Issue 663: the person's yes to a `tests` stop of an earlier head holds for this one when the
-    // head would be asked the same thing again over clean merges of the base: the same Issue 513
-    // lines (their object ids bind the contents), the edited tests among those approved with the
-    // same own change. A git that fails is "does not hold": the stop is asked as before. Issue
-    // 686: it holds at the approved head itself too, when what is asked there now (judged again
-    // against the base as it is) is among what was approved.
-    if let Some(a) = rows.tests_approval()
-        && (!v.edited_tests.is_empty() || !helper_lines(&v).is_empty())
-        && helper_lines(&v) == a.helpers
-        && ((a.head == head && v.edited_tests.iter().all(|p| a.tests.contains(p)))
-            || gate::tests_carry(&clone, &base, &a.head, head, &a.tests, &v.edited_tests))
-    {
-        v.tests_carried = Some((a.id, a.head));
-    }
     // Issue 843 (design-tests-approval.md): the person's yes to entries of the task that name the
     // existing tests it edits covers this head when every edited test is among them. The content
     // is not bound: the yes was given at design, before any.
@@ -4722,6 +4708,27 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
             .map(|(id, _)| *id)
             .collect();
         v.tests_designed = Some(ids);
+    }
+    // Issue 663: the person's yes to a `tests` stop of an earlier head holds for this one when the
+    // head would be asked the same thing again over clean merges of the base: the same Issue 513
+    // lines (their object ids bind the contents), the edited tests among those approved with the
+    // same own change. A git that fails is "does not hold": the stop is asked as before. Issue
+    // 686: it holds at the approved head itself too, when what is asked there now (judged again
+    // against the base as it is) is among what was approved.
+    // Issue 867: the edited tests the person approved at design are not asked in the stop (the
+    // door's `stop_edited`), so they are not compared with its tests either.
+    let asked: &[String] = if v.tests_designed.is_some() {
+        &[]
+    } else {
+        &v.edited_tests
+    };
+    if let Some(a) = rows.tests_approval()
+        && (!v.edited_tests.is_empty() || !helper_lines(&v).is_empty())
+        && helper_lines(&v) == a.helpers
+        && ((a.head == head && asked.iter().all(|p| a.tests.contains(p)))
+            || gate::tests_carry(&clone, &base, &a.head, head, &a.tests, asked))
+    {
+        v.tests_carried = Some((a.id, a.head));
     }
     // The merge order (Issue 331): read here, with no lock held, as every fetch of the gate. A
     // read that fails is never read as "not check-adding".
