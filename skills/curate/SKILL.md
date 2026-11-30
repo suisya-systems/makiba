@@ -1,7 +1,7 @@
 ---
 name: curate
-description: Keep a worker's raw lesson note in the knowledge folder, read the curator's report, put pending candidates to the person with their form, record the decision, have an approved candidate made into its form and record its landing.
-when_to_use: A worker's done report ends with a note under the four headings; the curator's report arrives; skill candidates are pending; the person decides a candidate; the pull request fulfilling an approved candidate merges.
+description: Keep a worker's raw lesson note and its `Lessons:` line (a use record) in the knowledge folder, read the curator's report, put pending candidates to the person with their form, record the decision, have an approved candidate made into its form and record its landing.
+when_to_use: A worker's done report ends with a note under the four headings or carries a `Lessons:` line; the curator's report arrives; skill candidates are pending; the person decides a candidate; the pull request fulfilling an approved candidate merges.
 ---
 
 # curate
@@ -14,12 +14,20 @@ You save a raw note with mcp__makiba__note and record a candidate's decision wit
 
 ## A raw note
 
-A worker may end its done report with a note under the four headings `## Facts`, `## Judgment`, `## Grounds`, `## Where it applies`. A report with no note needs nothing. When it has one, save it **before** you close that worker: `makibad` counts the raw notes when a close is recorded, so a note written after the close is not counted until the next one.
+A worker may end its done report with a note under the four headings `## Facts`, `## Judgment`, `## Grounds`, `## Where it applies`. A report with no note needs nothing here (its `Lessons:` line is a use record, below). When it has one, save it **before** you close that worker: `makibad` counts the raw notes when a close is recorded, so a note written after the close is not counted until the next one.
 
 - Call mcp__makiba__note with `task` the worker's task_id, `topic` in English kebab-case, `text` the note as the worker wrote it, and an `idem` of your own (a retry with the same `idem` saves nothing new).
 - `makibad` writes `<knowledge>/raw/<YYYY-MM-DD>-<topic>.md` (with `-2`, `-3`, and so on when the name is taken in `raw/` or `raw/archive/`; it never overwrites), first line `Task: <task_id>`, then `Issue: <owner/name>#<n>` when the run has an Issue (Issue 546), then a blank line, then the note. The curator counts different Issues by the note's `Issue:` line, and a note without one by this `Task:` line. The answer names the file.
 - All four headings must be there; the verb refuses a note missing one (`usage`), and that note goes back to the worker (mcp__makiba__send).
 - Never edit a note once saved.
+
+## A use record
+
+A worker's design note and done report end with a line `Lessons:` naming each lesson it selected from the index or was named, as `used`, `not applicable` or `wrong` (`roles/worker/rules.md`, Lessons; `docs/design/lessons.md` 5.4). When a done report carries one, save it as a use record, at the same point as a lesson note: **before** you close that worker.
+
+- Call mcp__makiba__note with `task` the worker's task_id, `topic` `lesson-use`, `text` the four headings with the `Lessons:` line word for word under `## Facts` and the words "a use record (Issue 330)" under each of the other three, and `idem` `lesson-use-<the report's message id>`, so that a retry, or a secretary renewed between the report and the save, writes it once.
+- Save it also when it says `Lessons: none matched`: the curator counts which tasks a lesson reached from these records.
+- A report with both a lesson note and a `Lessons:` line gives two notes: the lesson note as it is, and the use record.
 
 ## The curator
 
