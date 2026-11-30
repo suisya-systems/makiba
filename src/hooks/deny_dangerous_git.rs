@@ -29,6 +29,9 @@ const PROTECTED: &[&str] = &["main", "master", "develop", "production"];
 
 const KNOWN: &str = " add am annotate apply archive bisect blame branch bundle cat-file check-attr check-ignore checkout cherry-pick clean clone column commit commit-tree config count-objects credential describe diff difftool fetch filter-branch filter-repo for-each-ref format-patch fsck gc grep hash-object help init interpret-trailers lfs log ls-files ls-remote ls-tree maintenance merge merge-base mergetool mv name-rev notes p4 patch-id prune pull push range-diff read-tree rebase reflog remote repack replace request-pull reset restore rev-list rev-parse revert rm send-email shortlog show show-branch sparse-checkout status stripspace submodule svn switch symbolic-ref tag update-index update-ref var verify-commit verify-tag whatchanged worktree write-tree ";
 
+/// git's own commands that `KNOWN` leaves out: with `KNOWN`, the names an alias cannot take over.
+const BUILTIN_MORE: &str = " version stash stage hook rerere cherry init-db show-ref mktag mktree merge-file merge-tree pack-refs pack-objects unpack-objects index-pack verify-pack checkout-index check-ref-format bugreport diagnose upload-pack receive-pack ";
+
 fn has(flat: &str, pattern: &str) -> bool {
     Re::new(pattern).any_line(flat)
 }
@@ -252,7 +255,14 @@ fn check_call(f: &[String], depth: usize, known: &[Alias]) -> Result<(), String>
         let name = alias_key(&f[j + 1 + k]).unwrap_or_default().to_lowercase();
         defined.push((name, f[j + 2 + k..].join(" ")));
     }
-    let run = all.iter().rposition(|(n, _)| *n == sub.to_lowercase());
+    // git runs its own command of a name before an alias of that name.
+    let run = all
+        .iter()
+        .rposition(|(n, _)| *n == sub.to_lowercase())
+        .filter(|_| {
+            let w = format!(" {sub} ");
+            !KNOWN.contains(&w) && !BUILTIN_MORE.contains(&w)
+        });
     if let Some(r) = run {
         check_alias(&all[r].1, &f[j + 1..], depth, &all)?;
     }
@@ -318,14 +328,15 @@ fn check_alias(text: &str, args: &[String], depth: usize, known: &[Alias]) -> Re
     check_call(&f, depth + 1, known)
 }
 
-/// The shell line `line` with its positional parameters replaced by the words `args`, each word
-/// single-quoted so that it stays one word: `$@`, `$*`, `${@}`, `${*}` by all of them, `$N` and
-/// `${N}` by the Nth (empty when there is none). Inside double quotes the quote is closed around
-/// the words and opened again; inside single quotes nothing is replaced. An unquoted `$@` the
-/// shell would split is kept as one word per argument, which leans to reading a flag less.
+/// The shell line `line` with its positional parameters replaced by the words `args`: `$@`, `$*`,
+/// `${@}`, `${*}` by all of them, `$N` and `${N}` by the Nth (empty when there is none). Inside
+/// double quotes each word is single-quoted, the double quote closed around the words and opened
+/// again, so each stays one word; outside quotes the words are put in as they are, so the reader
+/// splits them at blanks as the shell does; inside single quotes nothing is replaced.
 fn positional(line: &str, args: &[String]) -> String {
     let quote = |a: &str| format!("'{}'", a.replace('\'', r"'\''"));
     let all = args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ");
+    let raw_all = args.join(" ");
     let c: Vec<char> = line.chars().collect();
     let (mut single, mut double) = (false, false);
     let mut out = String::new();
@@ -362,20 +373,19 @@ fn positional(line: &str, args: &[String]) -> String {
                 if end > start && closed {
                     let name: String = c[start..end].iter().collect();
                     // `$0` is the alias line itself, not a word of the call.
-                    let words = match name.as_str() {
-                        "@" | "*" => Some(all.clone()),
-                        n => n
-                            .parse::<usize>()
-                            .ok()
-                            .filter(|&n| n > 0)
-                            .map(|n| quote(args.get(n - 1).map(String::as_str).unwrap_or(""))),
+                    let nth = name
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .map(|n| args.get(n - 1).map(String::as_str).unwrap_or(""));
+                    let words = match (name.as_str(), double) {
+                        ("@" | "*", true) => Some(format!("\"{all}\"")),
+                        ("@" | "*", false) => Some(raw_all.clone()),
+                        (_, true) => nth.map(|a| format!("\"{}\"", quote(a))),
+                        (_, false) => nth.map(str::to_string),
                     };
                     if let Some(words) = words {
-                        if double {
-                            out.push_str(&format!("\"{words}\""));
-                        } else {
-                            out.push_str(&words);
-                        }
+                        out.push_str(&words);
                         i = end + usize::from(braced);
                         continue;
                     }
@@ -643,12 +653,17 @@ mod tests {
             // Round 4: a word handed on keeps its bounds, so a path is not read as a flag.
             "git -c alias.r='!f() { git restore \"$@\"; }; f' r --source=HEAD 'x --staged'",
             "git -c alias.r='!f() { git restore --source=HEAD \"${1}\"; }; f' r 'x --staged'",
+            // Round 5: an unquoted parameter is split at blanks, as the shell splits it.
+            "git -c alias.r='!f() { git reset $1; }; f' r '--hard HEAD'",
         ] {
             assert_eq!(code(command), 2, "{command}");
         }
         for command in [
             "git -c Alias.st=status st",
             "git -c alias.l='!f() { git log \"$@\"; }; f' l --oneline",
+            // Round 5: git runs its own command before an alias of the same name.
+            "git -c alias.version=version version",
+            "git -c alias.status=status status",
         ] {
             assert_eq!(code(command), 0, "{command}");
         }
