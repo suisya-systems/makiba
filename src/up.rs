@@ -722,7 +722,7 @@ fn base_agents_that_may_read(dir: &Path) -> Result<Vec<String>, String> {
         let socket = base::session_socket(&session);
         // Only a socket nothing listens at, or one gone, is a stopped session: the base's own
         // error names every failure to connect alike, so the socket is tried here first.
-        if let Err(e) = std::os::unix::net::UnixStream::connect(&socket) {
+        if let Err(e) = crate::transport::connect(&socket) {
             if stopped_session(e.kind()) {
                 continue;
             }
