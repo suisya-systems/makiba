@@ -356,8 +356,10 @@ fn word_tokens(w: &Word, pairs: &[String], count: &HashMap<String, usize>) -> Ve
         return vec![(Kind::Lit, w.value.clone())];
     }
     // The shell splits an expansion outside quotes, read at its own place: `$C""` splits though
-    // another part of the word is quoted (Issue 1144).
-    let split = words::unquoted_param(&w.raw);
+    // another part of the word is quoted (Issue 1144). A word with no quote at all is split too,
+    // as before, also when its `$` follows a backslash: a substitution beside it may give words
+    // this reader does not know.
+    let split = words::unquoted_param(&w.raw) || !w.raw.contains(['"', '\'']);
     let guessed = expanded_names(&w.value)
         .iter()
         .any(|n| count.get(*n).is_some_and(|c| *c > 1));
@@ -539,6 +541,8 @@ mod tests {
             "X=' '; read -r X <<< cargo; $X\"\" test",
             "X=; read -r X <<< test; cargo $X\"\"",
             "X=' '; read -r X <<< test; cargo $X\"\"",
+            // A substitution beside an escaped `$C` of a name assigned twice.
+            "C=x; C=y; $(printf cargo\\ test\\ --target-dir=target/)\\$C",
         ] {
             let simple = super::words::simple_commands(full).expect("cut");
             assert!(!super::own_words(&simple).is_empty(), "{full} runs it");
