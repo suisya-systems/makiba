@@ -33,7 +33,27 @@ A terminal launched by a `makibad` older than Issue 196 carries no labels and st
 
 Under the machine named after the session, one space for the organization (the app names it after a terminal's working folder), one tab per terminal (named after the program the terminal reports), and each agent's state in its Agents list.
 
-## 4. Host record
+## 4. The screen: the mod of `suisya-systems/makiba-screen`
+
+The person's screen is a herdr-app mod (the owner's decision of 2026-11-30, [screen.md](../design/screen.md) section 5). Its code and its install notes are in its own repository, **`suisya-systems/makiba-screen`**; makiba holds the model and its words. The mod runs one `makiba` on the base's machine, the read-only verb of Issue 939, and draws the JSON it returns. No agent may run herdr-app or touch its folder (`roles/worker/settings.json`; lines L-N1 and L-N9), so only the person installs and checks the mod, and, for now, lands its pull requests by hand after trying them.
+
+### 4.1 The makiba the mod runs
+
+The running organization takes a new makiba through the `switch` stage of the self-hosting runbook ([self-hosting.md](self-hosting.md) section 11), not through the release route of [installing.md](../installing.md). In section 11.1, step 3 fast-forwards the checkout and runs `cargo build`, which puts the binary at `<checkout>/target/debug/makiba`. When the stage was given `MK=<path>`, it builds nothing and uses that binary as it is, so that binary must already hold the verb of Issue 939. Step 4 runs `makiba up` with the new binary.
+
+The mod is given the absolute path of its `makiba` program in its "makiba program" field, as in P17's trial (`scripts/probes/p17-addition/README.md`, "Reaching the base"). herdr runs it without the person's login `PATH`, so a name alone is not found. That path must be the binary the stage used: `<checkout>/target/debug/makiba`, or the `MK=` path. A `makiba` elsewhere on the person's `PATH` is a different binary and may lack the verb. After each `switch`, the mod runs the new build at the same path.
+
+### 4.2 Install and check (the person, on the app's machine)
+
+1. Copy the mod's folder from `suisya-systems/makiba-screen` into `<app home>/mods/<mod>/` on the machine where the app runs. The app home is `~/.config/herdr-app`, or `$HERDR_APP_HOME` when that is set; on Windows it is the app's home on Windows. The folder's name and any other step are in that repository's install notes.
+2. Check it: `herdr-app check <app home>/mods/<mod>`. It must exit 0.
+3. Set the mod's makiba program to the path of 4.1, and the way to the base, as the mod's install notes say.
+4. Open it beside the secretary's terminal and check that it shows the organization, and that the verb answers with the interface version the mod expects. The version is there so that a mod older or newer than the `makiba` it runs says so instead of drawing wrong ([screen-home.md](../design/screen-home.md) section 3, option C).
+5. For a pull request of `suisya-systems/makiba-screen`: install its head by steps 1 to 4, try it, and merge it by hand when it works.
+
+To remove it, close its pane and delete `<app home>/mods/<mod>/`.
+
+## 5. Host record
 
 The check that the app shows a real organization (a secretary, a worker and the curator) is run once on a host after Issue 196 lands, by the secretary with the person watching the app. Record it here:
 
