@@ -17,7 +17,7 @@ use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
 
 /// Files in the folder that configure the agent itself.
-const LOCKED: &[&str] = &[
+pub(crate) const LOCKED: &[&str] = &[
     ".claude/settings.json",
     ".claude/settings.local.json",
     ".mcp.json",
