@@ -223,7 +223,8 @@ fail closed.
    keeps the rest of the line as it is, and reads only lines that then start with `acceptance-check:
    ` at column 0, so an indented line of test output stays indented and is not read. From them it
    takes the `approvable` records and `not approvable`. Any `not
-   approvable`, no record, or a log it cannot read: refused, as today. Then the gate is evaluated as
+   approvable`, no record, a line that starts with `approvable` and is not exactly one of the two
+   record forms (the bare `approvable` included), or a log it cannot read: refused, as today. Then the gate is evaluated as
    for a passed head, every rule unchanged (the manifest, condition (a), `check_first`, the review,
    edited tests, the helper lists, the language and order checks), except two: condition (b)'s
    verdict is not judged (no route of it, the fallback included, can stand in for the failed
