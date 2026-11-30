@@ -332,6 +332,8 @@ fn read(program: &str, a: &Attempt) -> std::result::Result<PrRead, String> {
         &[
             "api",
             "graphql",
+            "--hostname",
+            "github.com",
             "-f",
             &format!("query={READ_QUERY}"),
             "-f",
@@ -532,6 +534,8 @@ fn enqueue(program: &str, a: &Attempt, r: &PrRead) -> Outcome {
         &[
             "api",
             "graphql",
+            "--hostname",
+            "github.com",
             "-f",
             &format!("query={ENQUEUE_MUTATION}"),
             "-f",
