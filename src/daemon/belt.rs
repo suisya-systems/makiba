@@ -4251,7 +4251,7 @@ fn items(
             (true, _) if range["status"] != json!("active") =>
                 format!("range {}", range["status"].as_str().unwrap_or("")),
             (true, _) if budget_spent => "budget".into(),
-            (true, _) => kept_out(c, id, range, &body, waits.as_deref())?,
+            (true, _) => kept_out(c, id, range, issue, &body, waits.as_deref())?,
         });
         out.push(it);
     }
@@ -4260,15 +4260,17 @@ fn items(
 
 /// Why an admitted candidate of an active range with budget left is not in yet (Issue 613, belt.md
 /// 7.1): the first of these that holds. No read since the approval or resume
-/// (`not read since approval`); a ready candidate held for a dependency's landing
-/// (`waits_landing #<n>`); one admitted for its design whose waited task may not be waited for
-/// (`waits_for #<n>`); the range's count at its `at_once`; `makibad`'s count at
-/// `max_concurrent_workers` (`ranges[].slots`). `no_slot` when both counts have room by this read
-/// (the next fill takes it) or `makibad`'s capacity is not recorded.
+/// (`not read since approval`); an open run that names the Issue, opened since the read admitted
+/// it (`run <task>`, the words the read writes when it leaves such a candidate out; Issue 755); a
+/// ready candidate held for a dependency's landing (`waits_landing #<n>`); one admitted for its
+/// design whose waited task may not be waited for (`waits_for #<n>`); the range's count at its
+/// `at_once`; `makibad`'s count at `max_concurrent_workers` (`ranges[].slots`). `no_slot` when both
+/// counts have room by this read (the next fill takes it) or `makibad`'s capacity is not recorded.
 fn kept_out(
     c: &Connection,
     id: i64,
     range: &Value,
+    issue: i64,
     body: &str,
     waits: Option<&str>,
 ) -> rusqlite::Result<String> {
@@ -4281,6 +4283,19 @@ fn kept_out(
         return Ok("not read since approval".into());
     }
     let slug = range["project"].as_str().unwrap_or("");
+    let other: Option<String> = c
+        .query_row(
+            "SELECT o.task_id FROM runs o
+             JOIN json_each(CASE WHEN json_valid(o.issue_refs) THEN o.issue_refs ELSE '[]' END) j
+             WHERE o.status NOT IN ('completed', 'abandoned') AND j.value = ?1
+             ORDER BY o.id LIMIT 1",
+            [issue_ref(slug, issue)],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(t) = other {
+        return Ok(format!("run {t}"));
+    }
     match waits {
         None => {
             if let Err(d) = landings_or_held(c, slug, body).map_err(sqlite)? {

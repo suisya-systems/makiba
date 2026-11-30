@@ -264,7 +264,7 @@ enum Core {
 /// refuses (a core that ended). Any other error (a socket that cannot be reached, for one)
 /// says nothing of the core, and the core is not taken as stopped.
 fn nothing_listens(socket: &Path) -> bool {
-    match std::os::unix::net::UnixStream::connect(socket) {
+    match crate::transport::connect(socket) {
         Ok(_) => false,
         Err(e) => matches!(
             e.kind(),

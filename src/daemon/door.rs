@@ -21,12 +21,12 @@ use crate::spec::{
     DoorError, ErrorKind, KIND_REPORT_DONE, KIND_RUN_CLOSED, Role, Verb, close_command,
     worker_agent_id,
 };
+use crate::transport::{self, Published, Stream};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -7744,6 +7744,12 @@ impl Door {
                 super::review::QUESTION_MAX
             )));
         }
+        // Issue 757: codex takes the prompt as one argument, which cannot hold a NUL byte.
+        if !design && note.is_some_and(|n| n.contains('\0')) {
+            return Err(usage(
+                "a diff review's note is put to the reader as a question and cannot hold a NUL byte",
+            ));
+        }
         let mode = if design { "design" } else { "diff" };
         let run = match review_run(&w, &task) {
             Ok(r) => r,
@@ -7965,12 +7971,17 @@ impl Config {
 pub struct Running {
     pub socket: Option<PathBuf>,
     pub addr: SocketAddr,
+    /// The endpoint file published at the socket's path with the test transport on (Issue 944).
+    pub endpoint: Option<Published>,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         if let Some(socket) = &self.socket {
             let _ = std::fs::remove_file(socket);
+        }
+        if let Some(endpoint) = &self.endpoint {
+            endpoint.remove();
         }
     }
 }
@@ -8021,16 +8032,16 @@ pub fn start(cfg: &Config, db: &Path, base: Arc<dyn Base>, hub: Hub) -> Result<R
     let tcp = TcpListener::bind(("127.0.0.1", cfg.port))
         .map_err(|e| format!("cannot listen on 127.0.0.1:{}: {e}", cfg.port))?;
     let addr = tcp.local_addr().map_err(|e| e.to_string())?;
-    let unix = match &cfg.socket {
-        Some(path) => Some(bind_socket(path)?),
-        None => {
-            eprintln!("makibad: MAKIBA_DOOR=none: the door's socket is off");
-            None
-        }
-    };
+    let (mut unix, mut test) = (None, None);
+    match &cfg.socket {
+        Some(path) if transport::test_endpoints_on() => test = Some(transport::listen(path)?),
+        Some(path) => unix = Some(bind_socket(path)?),
+        None => eprintln!("makibad: MAKIBA_DOOR=none: the door's socket is off"),
+    }
     let running = Running {
-        socket: cfg.socket.clone(),
+        socket: cfg.socket.clone().filter(|_| test.is_none()),
         addr,
+        endpoint: test.as_ref().map(transport::Listener::published),
     };
     let door = Arc::new(Door::new(w, base, cfg.agent.clone()));
     let d = Arc::clone(&door);
@@ -8038,9 +8049,13 @@ pub fn start(cfg: &Config, db: &Path, base: Arc<dyn Base>, hub: Hub) -> Result<R
         std::thread::spawn(move || {
             for s in unix.incoming().flatten() {
                 let d = Arc::clone(&d);
-                std::thread::spawn(move || serve_socket(&d, s));
+                std::thread::spawn(move || serve_socket(&d, s.into()));
             }
         });
+    }
+    if let Some(test) = test {
+        let d = Arc::clone(&door);
+        std::thread::spawn(move || test.serve(move |s| serve_socket(&d, s)));
     }
     std::thread::spawn(move || {
         for s in tcp.incoming().flatten() {
@@ -8051,38 +8066,10 @@ pub fn start(cfg: &Config, db: &Path, base: Arc<dyn Base>, hub: Hub) -> Result<R
     Ok(running)
 }
 
-#[cfg(target_os = "linux")]
-fn peer_uid(s: &UnixStream) -> Option<u32> {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: the buffer is a ucred of the length given, owned by this frame.
-    let rc = unsafe {
-        libc::getsockopt(
-            s.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    };
-    (rc == 0).then_some(cred.uid)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn peer_uid(s: &UnixStream) -> Option<u32> {
-    let (mut uid, mut gid) = (0, 0);
-    // SAFETY: both out-parameters are owned by this frame.
-    let rc = unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) };
-    (rc == 0).then_some(uid)
-}
-
-/// The person's socket: refuse another user id before reading, then one line in, one out.
-fn serve_socket(door: &Door, mut s: UnixStream) {
-    if peer_uid(&s) != Some(euid()) {
+/// The person's socket: refuse another user id before reading, then one line in, one out. A test
+/// endpoint's connection (Issue 944) has no user id to check; the key check of `handle` remains.
+fn serve_socket(door: &Door, mut s: Stream) {
+    if matches!(s, Stream::Unix(_)) && s.peer_uid() != Some(euid()) {
         return;
     }
     let _ = s.set_read_timeout(Some(IO_LIMIT));

@@ -279,19 +279,21 @@ fn start_daemon(dir: &Path, secretary: bool) -> Result<(), Failure> {
     Err((
         ErrorKind::Unavailable,
         format!(
-            "makibad is not subscribed to the base after 20 s; see {}",
-            dir.join("makibad.log").display()
+            "makibad is not subscribed to the base after 20 s; see {}{}",
+            dir.join("makibad.log").display(),
+            log_tail(&dir.join("makibad.log"), start)
         ),
     ))
 }
 
-/// How many of the log's last lines `up` prints when makibad exits at once (Issue 716).
+/// How many of the log's last lines `up` prints when makibad exits at once (Issue 716) or is not
+/// subscribed in time (Issue 768).
 const TAIL_LINES: usize = 5;
 /// The most characters of one such line that `up` prints.
 const TAIL_LINE_CHARS: usize = 500;
 
 /// The last lines written to `log` after byte `start`, bounded by `TAIL_LINES` and
-/// `TAIL_LINE_CHARS`, as text to append to the notice of its exit; empty when it wrote none.
+/// `TAIL_LINE_CHARS`, as text to append to the notice of its failure; empty when it wrote none.
 fn log_tail(log: &Path, start: u64) -> String {
     use std::io::{Read, Seek, SeekFrom};
     let mut bytes = Vec::new();
@@ -720,7 +722,7 @@ fn base_agents_that_may_read(dir: &Path) -> Result<Vec<String>, String> {
         let socket = base::session_socket(&session);
         // Only a socket nothing listens at, or one gone, is a stopped session: the base's own
         // error names every failure to connect alike, so the socket is tried here first.
-        if let Err(e) = std::os::unix::net::UnixStream::connect(&socket) {
+        if let Err(e) = crate::transport::connect(&socket) {
             if stopped_session(e.kind()) {
                 continue;
             }

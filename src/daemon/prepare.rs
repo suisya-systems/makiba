@@ -126,6 +126,27 @@ fn make_tmp_dir(settings: &Path, id: i64) -> std::result::Result<PathBuf, String
     Ok(dir)
 }
 
+/// The secretary's memory folder for the working folder `workplace`, made (Issue 930); `None`,
+/// said on standard error, when it has no place or cannot be made.
+fn secretary_memory(workplace: &Path) -> Option<PathBuf> {
+    let Some(dir) = agents::claude_code::memory_dir(workplace) else {
+        eprintln!(
+            "makibad: no Claude Code configuration folder; the secretary's memory stays read-only"
+        );
+        return None;
+    };
+    match std::fs::create_dir_all(&dir) {
+        Ok(()) => Some(dir),
+        Err(e) => {
+            eprintln!(
+                "makibad: the secretary's memory folder {}: {e}; it stays read-only",
+                dir.display()
+            );
+            None
+        }
+    }
+}
+
 pub struct Prepare {
     places: Places,
     /// What the base says a role must not reach (spec section 6.2).
@@ -505,6 +526,16 @@ impl Prepare {
         // `CLAUDE_CODE_TMPDIR` name it in the settings and in the launch's environment.
         let tmp = make_tmp_dir(&self.places.settings, l.id)?;
         write_dirs.push(tmp.clone());
+        // The secretary's own memory folder (Issue 930), and nothing else under Claude Code's
+        // configuration folder. A folder that cannot be made leaves the launch as before.
+        let memory = if role == Role::Secretary {
+            secretary_memory(&workplace)
+        } else {
+            None
+        };
+        if let Some(m) = &memory {
+            write_dirs.push(m.clone());
+        }
         // Claude Code's own shared folder, which its sandbox adds to the write surface itself.
         deny_write_dirs.extend(agents::CLAUDE_SHARED_TMP.map(PathBuf::from));
         // No credential to push with or to write to GitHub (Issue 140, line L-K2).
@@ -561,6 +592,9 @@ impl Prepare {
             .write_task_settings(&settings_file, &settings)
             .map_err(|e| e.to_string())?;
         agents::set_tmp_dir(&settings_file, &tmp).map_err(|e| e.to_string())?;
+        if let Some(m) = &memory {
+            agents::set_memory_dir(&settings_file, m).map_err(|e| e.to_string())?;
+        }
         super::crash::hold("settings_ready");
         let n = w
             .conn()
