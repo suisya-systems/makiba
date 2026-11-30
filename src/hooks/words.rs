@@ -93,7 +93,7 @@ pub fn commands(text: &str) -> Result<Vec<Command>, Lost> {
             }
             expanded.push(Word { value, raw: w.raw });
         }
-        resolve(&expanded, Vec::new(), &mut out, 0);
+        resolve(&expanded, Vec::new(), &mut out, 0)?;
     }
     Ok(out)
 }
@@ -173,8 +173,16 @@ pub fn names(program: &str, name: &str) -> bool {
 }
 
 /// `words` as the commands the shell runs: through the wrappers to the program word, and the
-/// commands after find's `-exec`.
-fn resolve(words: &[Word], mut assigns: Vec<Word>, out: &mut Vec<Command>, depth: usize) {
+/// commands after find's `-exec`. Wrappers nested deeper than `DEPTH` lose the parse.
+fn resolve(
+    words: &[Word],
+    mut assigns: Vec<Word>,
+    out: &mut Vec<Command>,
+    depth: usize,
+) -> Result<(), Lost> {
+    if depth > DEPTH {
+        return Err(Lost);
+    }
     let mut k = 0;
     while k < words.len() && is_assignment(&words[k]) {
         assigns.push(words[k].clone());
@@ -186,11 +194,12 @@ fn resolve(words: &[Word], mut assigns: Vec<Word>, out: &mut Vec<Command>, depth
             assigns,
             words: vec![],
         });
-        return;
+        return Ok(());
     };
-    if depth < 8
-        && let Some(skip) = wrapper(rest)
-    {
+    if let Some(split) = env_split_string(rest) {
+        return resolve(&split, assigns, out, depth + 1);
+    }
+    if let Some(skip) = wrapper(rest) {
         // `env NAME=value cmd`: the assignments are the command's.
         assigns.extend(
             rest[1..skip.min(rest.len())]
@@ -199,14 +208,13 @@ fn resolve(words: &[Word], mut assigns: Vec<Word>, out: &mut Vec<Command>, depth
                 .cloned(),
         );
         if skip < rest.len() {
-            resolve(&rest[skip..], assigns, out, depth + 1);
-        } else {
-            out.push(Command {
-                assigns,
-                words: rest.to_vec(),
-            });
+            return resolve(&rest[skip..], assigns, out, depth + 1);
         }
-        return;
+        out.push(Command {
+            assigns,
+            words: rest.to_vec(),
+        });
+        return Ok(());
     }
     if names(&first.value, "find") {
         let mut j = 1;
@@ -221,7 +229,7 @@ fn resolve(words: &[Word], mut assigns: Vec<Word>, out: &mut Vec<Command>, depth
                     e += 1;
                 }
                 if start < e {
-                    resolve(&rest[start..e], Vec::new(), out, depth + 1);
+                    resolve(&rest[start..e], Vec::new(), out, depth + 1)?;
                 }
                 j = e;
             }
@@ -232,6 +240,51 @@ fn resolve(words: &[Word], mut assigns: Vec<Word>, out: &mut Vec<Command>, depth
         assigns,
         words: rest.to_vec(),
     });
+    Ok(())
+}
+
+/// When `words` is an `env` whose `-S` (`--split-string`) gives the command line: that string
+/// split at blanks, then the words after it, as env runs them.
+fn env_split_string(words: &[Word]) -> Option<Vec<Word>> {
+    if base(&words[0].value) != "env" {
+        return None;
+    }
+    let piece = |v: &str| Word {
+        raw: v.to_string(),
+        value: v.to_string(),
+    };
+    let mut j = 1;
+    while j < words.len() {
+        let v = words[j].value.as_str();
+        let (string, next) = if v == "--split-string" {
+            (words.get(j + 1)?.value.clone(), j + 2)
+        } else if let Some(s) = v.strip_prefix("--split-string=") {
+            (s.to_string(), j + 1)
+        } else if v.starts_with('-') && !v.starts_with("--") && v.contains('S') {
+            let after = &v[v.find('S')? + 1..];
+            if after.is_empty() {
+                (words.get(j + 1)?.value.clone(), j + 2)
+            } else {
+                (after.to_string(), j + 1)
+            }
+        } else if v.starts_with('-') && v.len() > 1 {
+            j += if matches!(v, "-u" | "--unset" | "-C" | "--chdir") {
+                2
+            } else {
+                1
+            };
+            continue;
+        } else if is_assignment(&words[j]) {
+            j += 1;
+            continue;
+        } else {
+            return None;
+        };
+        let mut out: Vec<Word> = string.split_whitespace().map(piece).collect();
+        out.extend(words.get(next..).unwrap_or(&[]).iter().cloned());
+        return Some(out);
+    }
+    None
 }
 
 /// When `words[0]` is a wrapper, how many words to skip to its program word (all of them when it
@@ -574,6 +627,9 @@ impl Parser {
         mute: bool,
         f: impl FnOnce(&mut Parser) -> Result<(), Lost>,
     ) -> Result<(), Lost> {
+        if self.depth >= DEPTH {
+            return Err(Lost);
+        }
         let saved = self.mute;
         self.mute = mute;
         self.depth += 1;
@@ -648,8 +704,9 @@ impl Parser {
             return;
         }
         match cur[0].raw.as_str() {
+            // `time` stays: it is read as a wrapper, with its `-p`.
             "if" | "then" | "else" | "elif" | "fi" | "do" | "done" | "while" | "until" | "!"
-            | "{" | "}" | "time" => cur.clear(),
+            | "{" | "}" => cur.clear(),
             "esac" if *cases > 0 => {
                 *cases -= 1;
                 cur.clear();
@@ -795,81 +852,34 @@ impl Parser {
                 self.nested(arith, |p| p.list(Some(')')))
             }
             '{' => {
-                self.i += 2;
-                w.raw.push_str("${");
-                w.value.push_str("${");
-                loop {
-                    if self.i >= self.c.len() {
-                        return Err(Lost);
-                    }
-                    let ch = self.at(self.i);
-                    match ch {
-                        '}' => {
-                            self.i += 1;
-                            w.raw.push('}');
-                            w.value.push('}');
-                            return Ok(());
-                        }
-                        '\\' => {
-                            w.raw.push(ch);
-                            w.raw.push(self.at(self.i + 1));
-                            w.value.push(self.at(self.i + 1));
-                            self.i += 2;
-                        }
-                        '`' => self.backtick(w)?,
-                        '$' => self.dollar(w, bare)?,
-                        '"' => {
-                            self.i += 1;
-                            w.raw.push('"');
-                            self.text(Some('"'), w)?;
-                            w.raw.push('"');
-                        }
-                        '\'' if bare => {
-                            self.i += 1;
-                            w.raw.push('\'');
-                            loop {
-                                if self.i >= self.c.len() {
-                                    return Err(Lost);
-                                }
-                                let c = self.at(self.i);
-                                self.i += 1;
-                                w.raw.push(c);
-                                if c == '\'' {
-                                    break;
-                                }
-                                w.value.push(c);
-                            }
-                        }
-                        _ => {
-                            w.raw.push(ch);
-                            w.value.push(ch);
-                            self.i += 1;
-                        }
-                    }
-                }
+                let mute = self.mute;
+                self.nested(mute, |p| p.param(w, bare))
             }
             '\'' if bare => {
                 self.i += 2;
                 w.raw.push_str("$'");
+                let mut body = String::new();
                 loop {
                     if self.i >= self.c.len() {
                         return Err(Lost);
                     }
                     let c = self.at(self.i);
-                    if c == '\\' {
-                        w.raw.push(c);
-                        w.raw.push(self.at(self.i + 1));
-                        w.value.push(self.at(self.i + 1));
+                    if c == '\\' && self.i + 1 < self.c.len() {
+                        body.push(c);
+                        body.push(self.at(self.i + 1));
                         self.i += 2;
                         continue;
                     }
                     self.i += 1;
-                    w.raw.push(c);
                     if c == '\'' {
-                        return Ok(());
+                        break;
                     }
-                    w.value.push(c);
+                    body.push(c);
                 }
+                w.raw.push_str(&body);
+                w.raw.push('\'');
+                w.value.push_str(&ansi_c(&body)?);
+                Ok(())
             }
             '"' if bare => {
                 self.i += 2;
@@ -886,6 +896,128 @@ impl Parser {
             }
         }
     }
+
+    /// A `${...}` at `self.i`: a parameter, whose substitutions are the line's.
+    fn param(&mut self, w: &mut Word, bare: bool) -> Result<(), Lost> {
+        self.i += 2;
+        w.raw.push_str("${");
+        w.value.push_str("${");
+        loop {
+            if self.i >= self.c.len() {
+                return Err(Lost);
+            }
+            let ch = self.at(self.i);
+            match ch {
+                '}' => {
+                    self.i += 1;
+                    w.raw.push('}');
+                    w.value.push('}');
+                    return Ok(());
+                }
+                '\\' => {
+                    w.raw.push(ch);
+                    w.raw.push(self.at(self.i + 1));
+                    w.value.push(self.at(self.i + 1));
+                    self.i += 2;
+                }
+                '`' => self.backtick(w)?,
+                '$' => self.dollar(w, bare)?,
+                '"' => {
+                    self.i += 1;
+                    w.raw.push('"');
+                    self.text(Some('"'), w)?;
+                    w.raw.push('"');
+                }
+                '\'' if bare => {
+                    self.i += 1;
+                    w.raw.push('\'');
+                    loop {
+                        if self.i >= self.c.len() {
+                            return Err(Lost);
+                        }
+                        let c = self.at(self.i);
+                        self.i += 1;
+                        w.raw.push(c);
+                        if c == '\'' {
+                            break;
+                        }
+                        w.value.push(c);
+                    }
+                }
+                _ => {
+                    w.raw.push(ch);
+                    w.value.push(ch);
+                    self.i += 1;
+                }
+            }
+        }
+    }
+}
+
+/// The value of the text of a `$'...'` word, as bash decodes its escapes; an escape it cannot
+/// decode loses the parse.
+fn ansi_c(body: &str) -> Result<String, Lost> {
+    let c: Vec<char> = body.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    let digits = |from: usize, max: usize, radix: u32| {
+        let mut n = 0;
+        while n < max && c.get(from + n).is_some_and(|d| d.is_digit(radix)) {
+            n += 1;
+        }
+        let s: String = c[from..from + n].iter().collect();
+        (u32::from_str_radix(&s, radix).ok(), n)
+    };
+    while i < c.len() {
+        if c[i] != '\\' || i + 1 >= c.len() {
+            out.push(c[i]);
+            i += 1;
+            continue;
+        }
+        let e = c[i + 1];
+        i += 2;
+        let simple = match e {
+            'a' => Some('\u{7}'),
+            'b' => Some('\u{8}'),
+            'e' | 'E' => Some('\u{1b}'),
+            'f' => Some('\u{c}'),
+            'n' => Some('\n'),
+            'r' => Some('\r'),
+            't' => Some('\t'),
+            'v' => Some('\u{b}'),
+            '\\' | '\'' | '"' | '?' => Some(e),
+            _ => None,
+        };
+        if let Some(ch) = simple {
+            out.push(ch);
+            continue;
+        }
+        let (code, n) = match e {
+            '0'..='7' => {
+                let (v, n) = digits(i - 1, 3, 8);
+                (v, n.saturating_sub(1))
+            }
+            'x' => digits(i, 2, 16),
+            'u' => digits(i, 4, 16),
+            'U' => digits(i, 8, 16),
+            'c' => {
+                let x = c.get(i).ok_or(Lost)?;
+                out.push(char::from_u32((*x as u32) & 0x1f).ok_or(Lost)?);
+                i += 1;
+                continue;
+            }
+            _ => {
+                // Bash keeps an unknown escape as written.
+                out.push('\\');
+                out.push(e);
+                continue;
+            }
+        };
+        let code = code.ok_or(Lost)?;
+        out.push(char::from_u32(code).ok_or(Lost)?);
+        i += n;
+    }
+    Ok(out)
 }
 
 fn empty() -> Word {

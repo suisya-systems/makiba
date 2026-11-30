@@ -227,9 +227,6 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
 fn git_push(f: &[&str]) -> bool {
     let mut j = 1;
     while j < f.len() && f[j].starts_with('-') {
-        if f.get(j + 1) == Some(&"push") {
-            return true;
-        }
         j += if shell::git_takes_value(f[j]) { 2 } else { 1 };
     }
     f.get(j) == Some(&"push")
@@ -760,4 +757,69 @@ fn strip_data_literals(seg: &str) -> String {
         i += 1;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check;
+    use serde_json::json;
+
+    fn code(command: &str) -> i32 {
+        match check(&json!({"tool_name": "Bash", "tool_input": {"command": command}})) {
+            Ok(()) => 0,
+            Err(_) => 2,
+        }
+    }
+
+    /// Issue 1092's diff review: commands the shell runs behind `time -p`, `env -S`, many
+    /// wrappers, or a program word spelt with `$'...'` escapes are read.
+    #[test]
+    fn programs_behind_time_env_s_deep_wrappers_and_ansi_c_quotes_are_read() {
+        let deep = format!("{}git push", "env ".repeat(80));
+        for command in [
+            "time -p git push",
+            "time -p gh pr create -t x -b y",
+            "env -S 'git push origin main'",
+            "env -S git push",
+            "env -Sgit push",
+            "env --split-string='gh pr merge 1'",
+            "env -i -S 'gh api -X POST /repos/o/r/issues'",
+            deep.as_str(),
+            "$'\\x67it' push",
+            "$'\\147h' pr merge 1",
+            "$'g\\u0068' pr merge 1",
+            "$'\\x67\\x68' pr merge 1",
+        ] {
+            assert_eq!(code(command), 2, "{command}");
+        }
+    }
+
+    /// A directory named push after `git -C` is not the subcommand.
+    #[test]
+    fn a_value_of_a_git_option_is_not_its_subcommand() {
+        assert_eq!(code("git -C push status"), 0);
+        assert_eq!(code("git -C push push"), 2);
+    }
+
+    /// Deeply nested parameters and substitutions, up to the payload's size limit, get a
+    /// verdict, not a stack overflow: the reader loses the parse past its depth, and the text
+    /// reading takes over. Run on a thread with the stack the hook's check thread has
+    /// (`CHECK_STACK`, 512 MiB, reserved for the text reading).
+    #[test]
+    fn deep_nesting_gets_a_verdict() {
+        let n = 9_000;
+        let commands = [
+            format!("echo {}x{}", "${x:-".repeat(n), "}".repeat(n)),
+            format!("echo \"{}x{}\"", "${x:-\"".repeat(n), "\"}".repeat(n)),
+            format!("echo {}x{}", "$(".repeat(n), ")".repeat(n)),
+            format!("echo {}", "(".repeat(n * 6)),
+        ];
+        let run = std::thread::Builder::new()
+            .stack_size(512 * 1024 * 1024)
+            .spawn(move || commands.iter().map(|c| code(c)).collect::<Vec<_>>())
+            .unwrap();
+        for c in run.join().expect("no stack overflow") {
+            assert!(c == 0 || c == 2);
+        }
+    }
 }
