@@ -36,6 +36,7 @@ pub mod prwatch;
 mod push;
 pub mod ready;
 mod recover;
+pub mod required_checks;
 mod resume;
 pub mod review;
 pub mod run_repo;
@@ -423,6 +424,7 @@ fn serve_until(
     let mut belt = belt::Belt::from_env(Places::from_env(dir).repos);
     let mut landing = landing::Landing::from_env(Places::from_env(dir).repos);
     let mut behind = behind::Behind::from_env(Places::from_env(dir).repos);
+    let mut required_checks = required_checks::RequiredChecks::from_env();
     let mut triage =
         triage::Triage::from_env(Places::from_env(dir).repos, dispatch::capacity_from_env());
     let mut projects = project::Projects::from_env(Places::from_env(dir).repos);
@@ -538,6 +540,12 @@ fn serve_until(
             clock.time("landing", || {
                 if let Err(e) = landing.pass(&w) {
                     eprintln!("makibad: landing: {e}");
+                }
+            });
+            // Issue 621: the default branch's required checks against the expected set.
+            clock.time("required_checks", || {
+                if let Err(e) = required_checks.pass(&w) {
+                    eprintln!("makibad: required checks: {e}");
                 }
             });
             // Issue 735: the running build against the default branch.
@@ -674,6 +682,7 @@ fn serve_until(
     drop(triage);
     drop(belt);
     drop(landing);
+    drop(required_checks);
     drop(projects);
     event(&w, "dispatcher_stopped", &info.name, &info.version).map_err(|e| e.to_string())?;
     w.conn()

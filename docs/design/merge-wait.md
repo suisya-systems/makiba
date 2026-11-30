@@ -295,7 +295,7 @@ the first two landings through the queue on this repository (observed on PR 428 
 2026-11-24, read by the secretary with `gh`). The protection then: a repository ruleset
 `merge_queue` with merge method SQUASH, `max_entries_to_build` 5, `min_entries_to_merge` and
 `max_entries_to_merge` 1, grouping ALLGREEN, `check_response_timeout` 60 minutes; branch protection
-requiring `tests`, `lint`, `real-base` and `acceptance`, with `strict` false.
+requiring `tests`, `lint`, `real-base` and `acceptance`, with `strict` false. Since Issue 621 makibad reads that set and compares it with the project's `required_checks` (spec.md section 5.8): on 2026-11-28 `acceptance` was found no longer required.
 
 1. Merge queue availability: **verified** (observed on PR 428 and PR 429, 2026-11-24): the queue
    is enabled on this repository and both pull requests landed through it.

@@ -211,8 +211,9 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
         .map(|(slug, repo, branch)| {
             let hosts = crate::daemon::hosts_of(&conn, &slug).unwrap_or_default();
             let goal = ledger(&conn, repo.as_deref());
+            let checks = crate::daemon::required_checks::surface(&conn, &slug);
             json!({"slug": slug, "repo": repo, "default_branch": branch, "network_hosts": hosts.join(","),
-                   "goal_ledger": goal})
+                   "goal_ledger": goal, "required_checks": checks})
         })
         .collect();
     let sql = |e: rusqlite::Error| format!("cannot read {}: {e}", path.display());
@@ -1203,6 +1204,11 @@ fn projects_text(conn: &Connection) -> String {
             None => text.push_str(&format!(
                 "  {slug}: repository not recorded (network hosts: {hosts}; {goal})\n"
             )),
+        }
+        // Issue 621: only when the branch's required checks differ from the expected set.
+        let checks = crate::daemon::required_checks::surface(conn, &slug);
+        if let Some(line) = crate::daemon::required_checks::surface_line(&checks) {
+            text.push_str(&format!("    {line}\n"));
         }
     }
     text
