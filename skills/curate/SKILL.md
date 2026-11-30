@@ -17,7 +17,7 @@ You save a raw note with mcp__makiba__note and record a candidate's decision wit
 A worker may end its done report with a note under the four headings `## Facts`, `## Judgment`, `## Grounds`, `## Where it applies`. A report with no note needs nothing. When it has one, save it **before** you close that worker: `makibad` counts the raw notes when a close is recorded, so a note written after the close is not counted until the next one.
 
 - Call mcp__makiba__note with `task` the worker's task_id, `topic` in English kebab-case, `text` the note as the worker wrote it, and an `idem` of your own (a retry with the same `idem` saves nothing new).
-- `makibad` writes `<knowledge>/raw/<YYYY-MM-DD>-<topic>.md` (with `-2`, `-3`, and so on when the name is taken in `raw/` or `raw/archive/`; it never overwrites), first line `Task: <task_id>`, then a blank line, then the note. The curator counts different tasks by this line. The answer names the file.
+- `makibad` writes `<knowledge>/raw/<YYYY-MM-DD>-<topic>.md` (with `-2`, `-3`, and so on when the name is taken in `raw/` or `raw/archive/`; it never overwrites), first line `Task: <task_id>`, then `Issue: <owner/name>#<n>` when the run has an Issue (Issue 546), then a blank line, then the note. The curator counts different tasks by this line. The answer names the file.
 - All four headings must be there; the verb refuses a note missing one (`usage`), and that note goes back to the worker (mcp__makiba__send).
 - Never edit a note once saved.
 
