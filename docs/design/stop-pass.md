@@ -217,9 +217,11 @@ writes a new entry.
 the hook's fix. A hook line gets a pass only when its own build Issue shows a case that the
 command text binds. These are the reasons:
 
-- **`deny-rm-expansion`.** It refuses exactly the deletions whose targets the text does not fix:
-  a variable, a substitution, a glob. `rm -rf "$TARGET"` with the same text and folder can delete
-  other paths. A pass would approve paths that the person was never shown.
+- **`deny-rm-expansion`.** It refuses a recursive deletion whose path holds a variable, a
+  substitution, a glob, a brace expansion or a `~`. Most of these leave the targets unfixed by the
+  text: `rm -rf "$TARGET"` with the same text and folder can delete other paths. A pass would
+  approve paths that the person was never shown. A brace expansion (`rm -rf a/{b,c}`) is fixed by
+  the text, but the worker can write it as literal paths, which already pass.
 - **`full-suite`.** It does not judge the text alone. It also reads the grant marker and the
   cargo processes running in the worktree (`src/hooks/full_suite.rs`). The grant and its queue
   (lines S-1, S-2, S-20) are already this holder's way.
