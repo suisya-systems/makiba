@@ -38,7 +38,7 @@ const IO_LIMIT: Duration = Duration::from_secs(5);
 /// MCP protocol versions answered as asked; any other gets the first.
 const PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 /// The settings `config` knows (spec section 12).
-const CONFIG_KEYS: [&str; 7] = [
+const CONFIG_KEYS: [&str; 8] = [
     "max_concurrent_workers",
     "merge_approval_mode",
     "conversation_language",
@@ -46,6 +46,7 @@ const CONFIG_KEYS: [&str; 7] = [
     super::project::OWNERS_KEY,
     super::project::HOSTS_KEY,
     super::call::KEY,
+    super::required_checks::KEY,
 ];
 
 /// What a request comes to: the response's `result`, or its `error`.
@@ -3724,6 +3725,9 @@ fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
     if key == super::call::KEY {
         return notify_command(w, actor, action, args);
     }
+    if key == super::required_checks::KEY {
+        return required_checks(w, actor, action, args);
+    }
     let Some((kind, per_project)) = super::language::kind_of(key) else {
         return match action {
             "get" => Ok(json!({"key": key, "value": null})),
@@ -3881,6 +3885,41 @@ fn network_hosts(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Re
         "at the next launch of each worker of the project (makiba down, then makiba up, relaunches running ones)"
     );
     Ok(v)
+}
+
+/// `config get|set required_checks --project <slug>` (Issue 621): the checks the project's
+/// default branch is expected to require, a comma list of check names. Stored as `config_set`;
+/// the merge verb compares it with the newest read of the branch (`required_checks::refusal`).
+fn required_checks(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {
+    let key = super::required_checks::KEY;
+    let project = args
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| usage(format!("{key} is a project's: name it with --project")))?;
+    plain_name("project", project)?;
+    let shown = |v: Option<&str>| json!({"key": key, "project": project, "value": v});
+    if action == "get" {
+        let v = super::language::get(w.conn(), project, key).map_err(internal)?;
+        return Ok(shown(v.as_deref()));
+    }
+    let value = super::required_checks::value(str_arg(args, "value")?).map_err(usage)?;
+    w.append_event(&NewEvent {
+        kind: "config_set",
+        actor: Some(actor),
+        payload: Some(&json!({"project": project, "key": key, "value": value})),
+        ..Default::default()
+    })
+    .map_err(internal)?;
+    let mut v = shown(Some(&value));
+    v["applies"] = json!("to the next merge request, against the newest read of the branch");
+    Ok(v)
+}
+
+/// Issue 621: the refusal of a merge into a default branch that does not require a check of its
+/// project's expected set, in the open transaction.
+fn required_checks_refusal(w: &StateWriter, repo: &str) -> Result<Option<String>, DoorError> {
+    super::required_checks::refusal(w.conn(), repo).map_err(internal)
 }
 
 // ---- the acceptance gate (Issue 47) ------------------------------------------------------------
@@ -6346,6 +6385,21 @@ impl Door {
         if let Err(e) = begin_as(&w, "door merge") {
             return Err(internal(e));
         }
+        // Issue 621: read in the transaction that records the request, so a read or a setting
+        // committed while the lock was released is the one judged.
+        match required_checks_refusal(&w, &repo) {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                let answer = json!({"status": "refused", "verdict": "required_checks_missing",
+                                    "allow": false, "reason": reason, "repo": repo, "pr": pr,
+                                    "head": head});
+                return merge_finish(&w, actor, args, idem, "rejected", Ok(answer));
+            }
+            Err(e) => {
+                let _ = w.rollback();
+                return fail(&w, Err(e));
+            }
+        }
         let j = match self.judge(&w, actor, &repo, pr, &head, &rows, found, "merge") {
             Ok(j) => j,
             Err(e) => return fail(&w, Err(e)),
@@ -6643,6 +6697,25 @@ impl Door {
         }
         if let Err(e) = begin_as(&w, "door merge_approve") {
             return Err(internal(e));
+        }
+        // Issue 621: as for a request, in the transaction that would record the attempt.
+        match required_checks_refusal(&w, &repo) {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                let _ = w.rollback();
+                return fail(
+                    &w,
+                    Err(refuse(
+                        ErrorKind::Conflict,
+                        format!("{reason}; pending merge entry {id} stays open"),
+                        "approve it again once the branch requires the checks again",
+                    )),
+                );
+            }
+            Err(e) => {
+                let _ = w.rollback();
+                return fail(&w, Err(e));
+            }
         }
         let j = match self.judge(&w, actor, &repo, pr, &head, &rows, found, "merge") {
             Ok(j) => j,
@@ -7482,6 +7555,80 @@ fn review_run(w: &StateWriter, task: &str) -> Result<ReviewRun, DoorError> {
 /// Removes the task from the door's set of running reviews when the round ends, however.
 struct Reviewing<'a>(&'a Mutex<std::collections::HashSet<String>>, String);
 
+/// The fewest bytes a design note holds, trimmed (Issue 527): a placeholder such as `SEE_BELOW`
+/// is below it.
+const DESIGN_NOTE_MIN: usize = 16;
+
+/// What a refused design note is told (Issue 527).
+const SEES_ONLY: &str = "the reader sees only the committed head plus the note, so the whole design text must be the note; no round was spent";
+
+/// The first path the design `note` names that exists in the worktree `workplace` but is not
+/// among the paths the committed head `recorded` (Issue 527), as a path relative to the
+/// worktree. A path is a run of path characters holding a `/` or a `.`, as Markdown links, code
+/// spans, emphasis and line references (`a.rs:12`) leave it; a path the design will create does
+/// not exist yet and is not named here.
+fn unseen_path(
+    note: &str,
+    workplace: &Path,
+    recorded: &std::collections::BTreeSet<String>,
+) -> Option<String> {
+    // A file the head records, or a folder holding one.
+    let in_head = |rel: &str| {
+        let folder = format!("{rel}/");
+        recorded.contains(rel)
+            || recorded
+                .range(folder.clone()..)
+                .next()
+                .is_some_and(|f| f.starts_with(&folder))
+    };
+    let top = std::fs::canonicalize(workplace).unwrap_or_else(|_| workplace.to_path_buf());
+    let path_char = |c: char| c.is_alphanumeric() || "._/-~+@%".contains(c);
+    // The path a token names, when it is in the worktree but not recorded at the head.
+    let unseen = |t: &str| -> Option<String> {
+        // A bare word names a path only as a file in the worktree's top (`DESIGN`), so that a
+        // word such as an untracked build folder's name stays prose.
+        if !t.contains('/')
+            && !t.contains('.')
+            && !workplace
+                .join(t)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+        {
+            return None;
+        }
+        let p = Path::new(t);
+        let rel = if p.is_absolute() {
+            p.strip_prefix(workplace)
+                .or_else(|_| p.strip_prefix(&top))
+                .ok()?
+        } else {
+            p
+        };
+        let mut parts = vec![];
+        for c in rel.components() {
+            match c {
+                std::path::Component::Normal(s) => parts.push(s.to_str()?),
+                std::path::Component::CurDir => {}
+                _ => return None,
+            }
+        }
+        let rel = parts.join("/");
+        (!rel.is_empty() && workplace.join(&rel).symlink_metadata().is_ok() && !in_head(&rel))
+            .then_some(rel)
+    };
+    // A code span as a whole first (it may hold a space), then each token as written, else
+    // without the Markdown emphasis and strike marks around it (`_p_`, `__p__`, `~~p~~`),
+    // which are path characters too.
+    let spans = note.split('`').skip(1).step_by(2).map(str::trim);
+    spans.clone().find_map(unseen).or_else(|| {
+        note.split(|c: char| !path_char(c))
+            .map(|t| t.trim_end_matches('.'))
+            .find_map(|t| {
+                unseen(t).or_else(|| unseen(t.trim_matches(['_', '~']).trim_end_matches('.')))
+            })
+    })
+}
+
 impl Drop for Reviewing<'_> {
     fn drop(&mut self) {
         self.0
@@ -7542,6 +7689,11 @@ impl Door {
         let note = args["note"].as_str().filter(|n| !n.trim().is_empty());
         if design && note.is_none() {
             return Err(usage("a design review needs the design as note"));
+        }
+        if design && note.is_some_and(|n| n.trim().len() < DESIGN_NOTE_MIN) {
+            return Err(usage(format!(
+                "a design note of fewer than {DESIGN_NOTE_MIN} bytes is not a design: {SEES_ONLY}"
+            )));
         }
         if !design && note.is_some_and(|n| n.len() > super::review::QUESTION_MAX) {
             return Err(usage(format!(
@@ -7606,6 +7758,29 @@ impl Door {
                 );
             }
         };
+        // Issue 527: a design note pointing at a file the reader will not see spends no round.
+        if let Some(n) = note.filter(|_| design) {
+            let recorded = match super::review::recorded(&places, &task, &run.workplace, &snap.head)
+            {
+                Ok(r) => r,
+                Err(why) => {
+                    let w = self.writer();
+                    return fail(
+                        &w,
+                        Err(refuse(
+                            ErrorKind::Conflict,
+                            format!("the review could not be prepared: {why}"),
+                            "no round was spent",
+                        )),
+                    );
+                }
+            };
+            if let Some(p) = unseen_path(n, &run.workplace, &recorded) {
+                return Err(usage(format!(
+                    "the design note names {p}, which is in the worktree but not in the committed head: {SEES_ONLY}"
+                )));
+            }
+        }
         // Admission: count and record the round, or refuse it, in one short transaction.
         let (round, allowed) = {
             let w = self.writer();
@@ -7632,7 +7807,8 @@ impl Door {
             } else {
                 payload["round"] = json!(used + 1);
             }
-            if let Some(n) = note.filter(|_| design) {
+            // A diff round's note (its question) is recorded as a design's is (Issue 743).
+            if let Some(n) = note {
                 payload["note_sha256"] = json!(sha256_hex(n));
             }
             let written = w.append_event(&NewEvent {
@@ -8317,6 +8493,50 @@ fn tool(v: Verb) -> Value {
 #[cfg(test)]
 mod tests {
     use super::{CONTEXT_PARTS, Verb, curator_at_work, dispatch_issue, json, save_note, tool};
+
+    /// Issue 527: a path wrapped in underscore emphasis or strike marks is still found; a
+    /// committed file with underscores in its name, and a file still to be made, are not named.
+    #[test]
+    fn a_design_note_path_is_found_through_markdown_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path();
+        std::fs::create_dir_all(top.join("docs/design")).unwrap();
+        std::fs::write(top.join("docs/design/plan.md"), "x").unwrap();
+        std::fs::write(top.join("_kept_.md"), "x").unwrap();
+        let recorded: std::collections::BTreeSet<String> = ["_kept_.md".to_string()].into();
+        for note in [
+            "see _docs/design/plan.md_ for the rest",
+            "see __docs/design/plan.md__.",
+            "see ~~docs/design/plan.md~~ now",
+        ] {
+            assert_eq!(
+                super::unseen_path(note, top, &recorded).as_deref(),
+                Some("docs/design/plan.md"),
+                "{note}"
+            );
+        }
+        assert_eq!(
+            super::unseen_path("change _kept_.md and add docs/new_file.md", top, &recorded),
+            None
+        );
+        // A code span with a space, and an extensionless file at the top, are named; an
+        // untracked folder's bare name is prose.
+        std::fs::write(top.join("docs/design plan.md"), "x").unwrap();
+        std::fs::write(top.join("DESIGN"), "x").unwrap();
+        std::fs::create_dir_all(top.join("target/debug")).unwrap();
+        assert_eq!(
+            super::unseen_path("read `docs/design plan.md` first", top, &recorded).as_deref(),
+            Some("docs/design plan.md")
+        );
+        assert_eq!(
+            super::unseen_path("Read DESIGN for the complete design", top, &recorded).as_deref(),
+            Some("DESIGN")
+        );
+        assert_eq!(
+            super::unseen_path("the build target and the docs folder", top, &recorded),
+            None
+        );
+    }
 
     /// Issue 317: the project becomes a path in the read, so a dispatch that `dispatch` would
     /// refuse for its project or kind reads nothing, neither git nor GitHub.

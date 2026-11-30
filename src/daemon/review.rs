@@ -55,6 +55,13 @@ pub const NOTE_FILE: &str = "MAKIBA_DESIGN.md";
 /// The longest note a diff round takes, in bytes: the note goes into the reader's prompt, which
 /// codex takes as one argument, and Linux refuses an argument over 128 KiB (`MAX_ARG_STRLEN`).
 pub const QUESTION_MAX: usize = 32 * 1024;
+/// The most bytes of an answer's text (Issue 743): every message of the reader's final turn.
+pub const ANSWER_MAX: usize = 64 * 1024;
+
+/// The design reader's check of the cut (Issue 539; docs/design/task-cut.md sections 5.1 and 5.3).
+/// The signals are carried in the prompt, since the tree under review may be another project's,
+/// without that document.
+const CUT: &str = "Also check the design's cut against the signals of a split (section 5.3 of makiba's docs/design/task-cut.md, given here): (1) two behaviours a user would notice that could each land and be useful alone; (2) groups of assertions in the declared test that could fail for separate causes in other modules; (3) two existing owners of separate duties extended, not one owner and its callers; (4) a part that waits for another open task or carries a risk another task closes, while the rest does not; (5) a part that must change a test helper, `.github/`, the merge gate or the acceptance checker while the rest does not. These are judgments found in the code, not counts. A part that no declared test of its own can show, or that is useful only with the rest, stays with it. When the design carries more than one such concern without saying why they stay together, list it as a [Major] finding that names the concerns.";
 
 const FORM: &str = "List each finding on its own line as `[Blocker] <file>:<line> - <finding> - <fix>` (or `[Major]`, `[Minor]`). Blocker: wrong or unsafe, must be fixed. Major: should be fixed before it lands. Minor: may be left. Do not change any file. End with exactly one line `FINDINGS: blocker=<n> major=<n> minor=<n>`.";
 
@@ -346,6 +353,33 @@ pub fn snapshot(
     Ok(snap)
 }
 
+/// Every path the run's commit `head` records (`git ls-tree -r`, submodules included), as paths
+/// relative to the repository's top (Issue 527).
+pub fn recorded(
+    places: &Places,
+    task: &str,
+    workplace: &Path,
+    head: &str,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let gitdir = run_repo::dir(&places.settings, task);
+    let list = run_repo::git(&gitdir, workplace)
+        .args(["ls-tree", "-r", "-z", "--name-only", "--full-tree", head])
+        .output()
+        .map_err(|e| format!("git ls-tree: {e}"))?;
+    if !list.status.success() {
+        return Err(format!(
+            "git ls-tree: {}",
+            String::from_utf8_lossy(&list.stderr).trim()
+        ));
+    }
+    Ok(list
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|n| !n.is_empty())
+        .map(|n| String::from_utf8_lossy(n).into_owned())
+        .collect())
+}
+
 /// Write the commit `head` of the run into `tree` as it is recorded: every blob byte for byte
 /// (no export or filter attribute applies, as it would in `git archive`), a link as a plain file
 /// holding its target (so nothing in the folder leads out of it), submodules left out.
@@ -531,7 +565,8 @@ struct Stream {
     reads: usize,
     /// Every action seen (a command or a tool call), for the reason of a round without a read.
     seen: Vec<String>,
-    text: String,
+    /// The messages of the reader's final turn, in order (Issue 743).
+    messages: Vec<String>,
     error: Option<String>,
 }
 
@@ -689,7 +724,7 @@ fn command_opens(command: &str, t: &Targets) -> bool {
         .any(|c| c[1..].iter().any(|w| t.names(w)))
 }
 
-/// `codex exec --json`: completed command executions and the last agent message.
+/// `codex exec --json`: completed command executions and the agent messages of the last turn.
 fn read_other(out: &str, t: &Targets) -> Stream {
     let mut r = Stream::default();
     for v in out
@@ -705,9 +740,10 @@ fn read_other(out: &str, t: &Targets) -> Stream {
                     r.reads += 1
                 }
             }
-            (Some("item.completed"), Some("agent_message")) => {
-                r.text = item["text"].as_str().unwrap_or_default().to_string()
-            }
+            (Some("turn.started"), _) => r.messages.clear(),
+            (Some("item.completed"), Some("agent_message")) => r
+                .messages
+                .push(item["text"].as_str().unwrap_or_default().to_string()),
             (Some("turn.failed"), _) => r.error = v["error"]["message"].as_str().map(String::from),
             (Some("error"), _) => r.error = v["message"].as_str().map(String::from),
             _ => {}
@@ -717,7 +753,8 @@ fn read_other(out: &str, t: &Targets) -> Stream {
 }
 
 /// `claude -p --output-format stream-json`: a `Read` of a file (or a `Grep` naming one) whose
-/// tool result is not an error, and the result.
+/// tool result is not an error, and the text of every assistant message (one `-p` prompt is one
+/// turn), or the result when there is none.
 fn read_same(out: &str, t: &Targets) -> Stream {
     let mut r = Stream::default();
     // tool_use id -> whether the call opened a file of `t`
@@ -729,7 +766,15 @@ fn read_same(out: &str, t: &Targets) -> Stream {
         let blocks = v["message"]["content"].as_array().into_iter().flatten();
         match v["type"].as_str() {
             Some("assistant") => {
-                for c in blocks.filter(|c| c["type"] == "tool_use") {
+                let blocks: Vec<&Value> = blocks.collect();
+                r.messages.extend(
+                    blocks
+                        .iter()
+                        .filter(|c| c["type"] == "text")
+                        .filter_map(|c| c["text"].as_str())
+                        .map(String::from),
+                );
+                for c in blocks.into_iter().filter(|c| c["type"] == "tool_use") {
                     let (name, input) = (c["name"].as_str().unwrap_or("?"), &c["input"]);
                     let path = match name {
                         "Read" => input["file_path"].as_str(),
@@ -750,7 +795,11 @@ fn read_same(out: &str, t: &Targets) -> Stream {
                     .count()
             }
             Some("result") => {
-                r.text = v["result"].as_str().unwrap_or_default().to_string();
+                // The result is the last assistant text: kept only when no message was seen.
+                if r.messages.is_empty() {
+                    r.messages
+                        .push(v["result"].as_str().unwrap_or_default().to_string());
+                }
                 if v["is_error"] == json!(true) {
                     r.error = Some(format!(
                         "the session ended in error: {}",
@@ -803,7 +852,7 @@ pub fn findings(text: &str) -> Option<[i64; 3]> {
 fn prompt(design: bool, question: Option<&str>) -> String {
     if design {
         format!(
-            "The file {NOTE_FILE} in this folder is a design for a change to the repository whose tree is this folder. Verify it against the repository: check that every file, function, flag, path and behaviour it relies on exists and works as the design assumes, and that the design reaches its stated goal without gaps. {FORM}"
+            "The file {NOTE_FILE} in this folder is a design for a change to the repository whose tree is this folder. Verify it against the repository: check that every file, function, flag, path and behaviour it relies on exists and works as the design assumes, and that the design reaches its stated goal without gaps. {CUT} {FORM}"
         )
     } else {
         let asked = match question {
@@ -1379,7 +1428,8 @@ fn run_same(
 
 /// Judge one reader's run.
 fn judge(reader: String, ran: &Ran, read: Stream) -> Answer {
-    let found = findings(&read.text);
+    // The findings are the final message's: an earlier message's line does not stand for it.
+    let found = read.messages.last().and_then(|m| findings(m));
     let reason = if ran.timed_out {
         Some(format!(
             "stopped at the round's bound of {} minutes",
@@ -1410,7 +1460,7 @@ fn judge(reader: String, ran: &Ran, read: Stream) -> Answer {
         fallback_reason: None,
         reason,
         findings: found,
-        text: read.text,
+        text: read.messages.join("\n\n"),
     }
 }
 
@@ -1517,7 +1567,23 @@ fn withheld(mut a: Answer) -> Answer {
         a.findings = None;
         a.text = String::new();
     }
+    a.text = bounded_text(a.text);
     a
+}
+
+/// An answer's text within `ANSWER_MAX` bytes, its notice included: the earliest text is cut
+/// first, as the findings line ends the answer. It runs after the secret scan of the whole text.
+fn bounded_text(text: String) -> String {
+    if text.len() <= ANSWER_MAX {
+        return text;
+    }
+    // The notice's number has at most as many digits as the text's length.
+    let room = ANSWER_MAX - format!("(the answer's first {} bytes were cut)\n", text.len()).len();
+    let mut at = text.len() - room;
+    while !text.is_char_boundary(at) {
+        at += 1;
+    }
+    format!("(the answer's first {at} bytes were cut)\n{}", &text[at..])
 }
 
 #[cfg(test)]

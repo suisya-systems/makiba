@@ -37,6 +37,8 @@ pub fn decide(kind: &str) -> Decision {
         "binary_replaced" => d(true, "actionable"),
         // Issue 735: the secretary has the person rebuild and restart makibad.
         "build_behind" => d(true, "actionable"),
+        // Issue 621: the secretary has the person restore the branch's required checks.
+        "required_checks" => d(true, "actionable"),
         _ => d(true, "unknown_kind"),
     }
 }

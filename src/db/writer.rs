@@ -31,6 +31,8 @@ pub struct StateWriter {
     conn: Connection,
     /// The open transaction's start and site; `None` in autocommit.
     hold: Cell<Option<Hold>>,
+    /// An autocommit write is being timed by `write`, so a helper it calls is not timed again.
+    timing: Cell<bool>,
     hold_log: Box<dyn Fn(&str) + Send>,
 }
 
@@ -184,6 +186,7 @@ impl StateWriter {
         Ok(StateWriter {
             conn,
             hold: Cell::new(None),
+            timing: Cell::new(false),
             hold_log: Box::new(|line| eprintln!("{line}")),
         })
     }
@@ -206,6 +209,42 @@ impl StateWriter {
 
     pub fn conn(&self) -> &Connection {
         &self.conn
+    }
+
+    /// The connection, for what rusqlite only sets on `&mut` (a test's busy handler or commit hook).
+    pub fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
+    /// Run the autocommit write `f`, timed from before its first statement, the wait for the
+    /// write lock included (Issue 625): one of `SLOW_HOLD` or more, failed or not, is logged as
+    /// `state.db: a write took {secs:.1} s at {file}:{line}`, the caller's site. Inside a
+    /// transaction, or inside a write already timed, `f` only runs: that time is already counted.
+    #[track_caller]
+    pub(crate) fn write<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        if !self.conn.is_autocommit() || self.timing.get() {
+            return f();
+        }
+        let at = Location::caller();
+        struct Timing<'a>(&'a Cell<bool>);
+        impl Drop for Timing<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        self.timing.set(true);
+        let _timing = Timing(&self.timing);
+        let since = Instant::now();
+        let out = f();
+        let took = since.elapsed();
+        if took >= SLOW_HOLD {
+            (self.hold_log)(&format!(
+                "state.db: a write took {:.1} s at {}",
+                took.as_secs_f64(),
+                site(at)
+            ));
+        }
+        out
     }
 
     // ---- transactions -------------------------------------------------------------------
@@ -236,7 +275,17 @@ impl StateWriter {
     fn open_at(&self, site: String) -> Result<()> {
         // A transaction SQLite ended by itself left its hold behind: that hold ends now.
         self.end_hold();
-        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        // The wait for the lock is timed apart from the hold (Issue 625), failed or not.
+        let asked = Instant::now();
+        let begun = self.conn.execute_batch("BEGIN IMMEDIATE");
+        let waited = asked.elapsed();
+        if waited >= SLOW_HOLD {
+            (self.hold_log)(&format!(
+                "state.db: waited {:.1} s for the write lock at {site}",
+                waited.as_secs_f64(),
+            ));
+        }
+        begun?;
         self.hold.set(Some(Hold {
             since: Instant::now(),
             site,
@@ -261,12 +310,16 @@ impl StateWriter {
         }
     }
 
+    /// Commit the open transaction. A COMMIT that fails and leaves the connection in autocommit
+    /// (SQLite rolled it back) still ends and logs its hold (Issue 625).
     pub fn commit(&self) -> Result<()> {
-        if !self.conn.is_autocommit() {
-            self.conn.execute_batch("COMMIT")?;
-        }
+        let done = if self.conn.is_autocommit() {
+            Ok(())
+        } else {
+            self.conn.execute_batch("COMMIT")
+        };
         self.end_hold();
-        Ok(())
+        Ok(done?)
     }
 
     /// Roll back the open transaction. With none open it only ends the hold a transaction SQLite
@@ -353,23 +406,26 @@ impl StateWriter {
     // ---- the session row ----------------------------------------------------------------
 
     /// Write the given columns of the session row. With none given it only stamps `last_writer_at`.
+    #[track_caller]
     pub fn update_session(&self, fields: &[(SessionField, Patch)]) -> Result<()> {
-        let mut sets = Sets::default();
-        for (field, patch) in fields {
-            match patch {
-                Patch::Set(v) => sets.put(field.column(), v.clone()),
-                Patch::Clear => sets.put(field.column(), Sql::Null),
+        self.write(|| {
+            let mut sets = Sets::default();
+            for (field, patch) in fields {
+                match patch {
+                    Patch::Set(v) => sets.put(field.column(), v.clone()),
+                    Patch::Clear => sets.put(field.column(), Sql::Null),
+                }
             }
-        }
-        sets.cols.push(format!("last_writer_at = {NOW}"));
-        self.conn.execute(
-            &format!(
-                "UPDATE org_sessions SET {} WHERE id = 1",
-                sets.cols.join(", ")
-            ),
-            params_from_iter(sets.vals),
-        )?;
-        Ok(())
+            sets.cols.push(format!("last_writer_at = {NOW}"));
+            self.conn.execute(
+                &format!(
+                    "UPDATE org_sessions SET {} WHERE id = 1",
+                    sets.cols.join(", ")
+                ),
+                params_from_iter(sets.vals),
+            )?;
+            Ok(())
+        })
     }
 
     pub fn get_session(&self) -> Result<Option<Row>> {
@@ -379,183 +435,199 @@ impl StateWriter {
     // ---- worker folders -----------------------------------------------------------------
 
     /// Insert a worker folder, or update the fields given of one already registered. Returns its id.
+    #[track_caller]
     pub fn register_worker_dir(&self, d: &WorkerDir) -> Result<i64> {
-        let existing = id_of(
-            &self.conn,
-            "SELECT id FROM worker_dirs WHERE abs_path = ?1",
-            [d.abs_path],
-        )?;
-        let Some(id) = existing else {
-            self.conn.execute(
-                "INSERT INTO worker_dirs (abs_path, layout, is_git_repo, is_worktree, origin_url, \
-                 current_branch, size_mb, lifecycle) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    d.abs_path,
-                    d.layout.unwrap_or("flat"),
-                    d.is_git_repo.unwrap_or(false),
-                    d.is_worktree.unwrap_or(false),
-                    d.origin_url,
-                    d.current_branch,
-                    d.size_mb,
-                    d.lifecycle.unwrap_or("active"),
-                ],
+        self.write(|| {
+            let existing = id_of(
+                &self.conn,
+                "SELECT id FROM worker_dirs WHERE abs_path = ?1",
+                [d.abs_path],
             )?;
-            return Ok(self.conn.last_insert_rowid());
-        };
-        let mut sets = Sets::default();
-        sets.maybe("layout", d.layout);
-        if let Some(b) = d.is_git_repo {
-            sets.put("is_git_repo", b);
-        }
-        if let Some(b) = d.is_worktree {
-            sets.put("is_worktree", b);
-        }
-        sets.maybe("origin_url", d.origin_url);
-        sets.maybe("current_branch", d.current_branch);
-        if let Some(mb) = d.size_mb {
-            sets.put("size_mb", mb);
-        }
-        sets.maybe("lifecycle", d.lifecycle);
-        sets.cols.push(format!("last_seen_at = {NOW}"));
-        sets.vals.push(Sql::from(d.abs_path.to_string()));
-        self.conn.execute(
-            &format!(
-                "UPDATE worker_dirs SET {} WHERE abs_path = ?",
-                sets.cols.join(", ")
-            ),
-            params_from_iter(sets.vals),
-        )?;
-        Ok(id)
+            let Some(id) = existing else {
+                self.conn.execute(
+                    "INSERT INTO worker_dirs (abs_path, layout, is_git_repo, is_worktree, origin_url, \
+                     current_branch, size_mb, lifecycle) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        d.abs_path,
+                        d.layout.unwrap_or("flat"),
+                        d.is_git_repo.unwrap_or(false),
+                        d.is_worktree.unwrap_or(false),
+                        d.origin_url,
+                        d.current_branch,
+                        d.size_mb,
+                        d.lifecycle.unwrap_or("active"),
+                    ],
+                )?;
+                return Ok(self.conn.last_insert_rowid());
+            };
+            let mut sets = Sets::default();
+            sets.maybe("layout", d.layout);
+            if let Some(b) = d.is_git_repo {
+                sets.put("is_git_repo", b);
+            }
+            if let Some(b) = d.is_worktree {
+                sets.put("is_worktree", b);
+            }
+            sets.maybe("origin_url", d.origin_url);
+            sets.maybe("current_branch", d.current_branch);
+            if let Some(mb) = d.size_mb {
+                sets.put("size_mb", mb);
+            }
+            sets.maybe("lifecycle", d.lifecycle);
+            sets.cols.push(format!("last_seen_at = {NOW}"));
+            sets.vals.push(Sql::from(d.abs_path.to_string()));
+            self.conn.execute(
+                &format!(
+                    "UPDATE worker_dirs SET {} WHERE abs_path = ?",
+                    sets.cols.join(", ")
+                ),
+                params_from_iter(sets.vals),
+            )?;
+            Ok(id)
+        })
     }
 
     /// Move a worker folder to another lifecycle (`active`, `scratch`, `archived`, `delete_pending`).
+    #[track_caller]
     pub fn update_worker_dir_lifecycle(&self, abs_path: &str, lifecycle: &str) -> Result<()> {
-        self.conn.execute(
-            &format!(
-                "UPDATE worker_dirs SET lifecycle = ?1, last_seen_at = {NOW} WHERE abs_path = ?2"
-            ),
-            [lifecycle, abs_path],
-        )?;
-        Ok(())
+        self.write(|| {
+            self.conn.execute(
+                &format!(
+                    "UPDATE worker_dirs SET lifecycle = ?1, last_seen_at = {NOW} WHERE abs_path = ?2"
+                ),
+                [lifecycle, abs_path],
+            )?;
+            Ok(())
+        })
     }
 
     /// Delete a worker folder's row. Runs keep their history (`runs.worker_dir_id` becomes NULL).
+    #[track_caller]
     pub fn remove_worker_dir(&self, abs_path: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM worker_dirs WHERE abs_path = ?1", [abs_path])?;
-        Ok(())
+        self.write(|| {
+            self.conn
+                .execute("DELETE FROM worker_dirs WHERE abs_path = ?1", [abs_path])?;
+            Ok(())
+        })
     }
 
     // ---- projects and runs --------------------------------------------------------------
 
     /// The id of the project `slug`, created if it is new (named after its slug unless a name is given).
     /// A name or URL given replaces the stored one; one not given leaves it.
+    #[track_caller]
     pub fn ensure_project(
         &self,
         slug: &str,
         display_name: Option<&str>,
         origin_url: Option<&str>,
     ) -> Result<i64> {
-        self.conn.execute(
-            "INSERT INTO projects (slug, display_name, origin_url) VALUES (?1, COALESCE(?2, ?1), ?3) \
-             ON CONFLICT(slug) DO UPDATE SET \
-               display_name = COALESCE(?2, projects.display_name), \
-               origin_url = COALESCE(?3, projects.origin_url)",
-            params![slug, display_name, origin_url],
-        )?;
-        Ok(self
-            .conn
-            .query_row("SELECT id FROM projects WHERE slug = ?1", [slug], |r| {
-                r.get(0)
-            })?)
+        self.write(|| {
+            self.conn.execute(
+                "INSERT INTO projects (slug, display_name, origin_url) VALUES (?1, COALESCE(?2, ?1), ?3) \
+                 ON CONFLICT(slug) DO UPDATE SET \
+                   display_name = COALESCE(?2, projects.display_name), \
+                   origin_url = COALESCE(?3, projects.origin_url)",
+                params![slug, display_name, origin_url],
+            )?;
+            Ok(self
+                .conn
+                .query_row("SELECT id FROM projects WHERE slug = ?1", [slug], |r| {
+                    r.get(0)
+                })?)
+        })
     }
 
     /// Insert a run, or update the fields given of the one with this `task_id`. Returns `runs.id`.
     /// A worker folder or workstream that is named but not found is written as NULL.
+    #[track_caller]
     pub fn upsert_run(&self, r: &RunUpsert) -> Result<i64> {
-        let project_id = self.ensure_project(r.project_slug, None, None)?;
-        let existing = id_of(
-            &self.conn,
-            "SELECT id FROM runs WHERE task_id = ?1",
-            [r.task_id],
-        )?;
-        let worker_dir_id = match r.worker_dir_abs_path {
-            Some(p) => Some(id_of(
+        self.write(|| {
+            let project_id = self.ensure_project(r.project_slug, None, None)?;
+            let existing = id_of(
                 &self.conn,
-                "SELECT id FROM worker_dirs WHERE abs_path = ?1",
-                [p],
-            )?),
-            None => None,
-        };
-        let workstream_id = match r.workstream_slug {
-            Some(s) => Some(id_of(
-                &self.conn,
-                "SELECT id FROM workstreams WHERE project_id = ?1 AND slug = ?2",
-                params![project_id, s],
-            )?),
-            None => None,
-        };
-        let issue_refs = r
-            .issue_refs
-            .map(|v| serde_json::to_string(v).expect("strings serialize"));
-
-        let Some(id) = existing else {
-            self.conn.execute(
-                "INSERT INTO runs (task_id, project_id, workstream_id, pattern, title, status, \
-                 branch, pr_url, pr_state, issue_refs, verification, worker_dir_id, commit_short, \
-                 commit_full, outcome_note) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-                params![
-                    r.task_id,
-                    project_id,
-                    workstream_id.flatten(),
-                    r.pattern.unwrap_or("B"),
-                    r.title.unwrap_or(r.task_id),
-                    r.status.unwrap_or("in_use"),
-                    r.branch,
-                    r.pr_url,
-                    r.pr_state,
-                    issue_refs,
-                    r.verification.unwrap_or("standard"),
-                    worker_dir_id.flatten(),
-                    r.commit_short,
-                    r.commit_full,
-                    r.outcome_note,
-                ],
+                "SELECT id FROM runs WHERE task_id = ?1",
+                [r.task_id],
             )?;
-            return Ok(self.conn.last_insert_rowid());
-        };
-        let mut sets = Sets::default();
-        sets.put("project_id", project_id);
-        sets.maybe("pattern", r.pattern);
-        sets.maybe("title", r.title);
-        sets.maybe("status", r.status);
-        sets.maybe("branch", r.branch);
-        sets.maybe("pr_url", r.pr_url);
-        sets.maybe("pr_state", r.pr_state);
-        sets.maybe("verification", r.verification);
-        sets.maybe("commit_short", r.commit_short);
-        sets.maybe("commit_full", r.commit_full);
-        sets.maybe("outcome_note", r.outcome_note);
-        if let Some(j) = issue_refs {
-            sets.put("issue_refs", j);
-        }
-        if let Some(w) = worker_dir_id {
-            sets.put("worker_dir_id", w);
-        }
-        if let Some(w) = workstream_id {
-            sets.put("workstream_id", w);
-        }
-        sets.vals.push(Sql::from(r.task_id.to_string()));
-        self.conn.execute(
-            &format!("UPDATE runs SET {} WHERE task_id = ?", sets.cols.join(", ")),
-            params_from_iter(sets.vals),
-        )?;
-        Ok(id)
+            let worker_dir_id = match r.worker_dir_abs_path {
+                Some(p) => Some(id_of(
+                    &self.conn,
+                    "SELECT id FROM worker_dirs WHERE abs_path = ?1",
+                    [p],
+                )?),
+                None => None,
+            };
+            let workstream_id = match r.workstream_slug {
+                Some(s) => Some(id_of(
+                    &self.conn,
+                    "SELECT id FROM workstreams WHERE project_id = ?1 AND slug = ?2",
+                    params![project_id, s],
+                )?),
+                None => None,
+            };
+            let issue_refs = r
+                .issue_refs
+                .map(|v| serde_json::to_string(v).expect("strings serialize"));
+
+            let Some(id) = existing else {
+                self.conn.execute(
+                    "INSERT INTO runs (task_id, project_id, workstream_id, pattern, title, status, \
+                     branch, pr_url, pr_state, issue_refs, verification, worker_dir_id, commit_short, \
+                     commit_full, outcome_note) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    params![
+                        r.task_id,
+                        project_id,
+                        workstream_id.flatten(),
+                        r.pattern.unwrap_or("B"),
+                        r.title.unwrap_or(r.task_id),
+                        r.status.unwrap_or("in_use"),
+                        r.branch,
+                        r.pr_url,
+                        r.pr_state,
+                        issue_refs,
+                        r.verification.unwrap_or("standard"),
+                        worker_dir_id.flatten(),
+                        r.commit_short,
+                        r.commit_full,
+                        r.outcome_note,
+                    ],
+                )?;
+                return Ok(self.conn.last_insert_rowid());
+            };
+            let mut sets = Sets::default();
+            sets.put("project_id", project_id);
+            sets.maybe("pattern", r.pattern);
+            sets.maybe("title", r.title);
+            sets.maybe("status", r.status);
+            sets.maybe("branch", r.branch);
+            sets.maybe("pr_url", r.pr_url);
+            sets.maybe("pr_state", r.pr_state);
+            sets.maybe("verification", r.verification);
+            sets.maybe("commit_short", r.commit_short);
+            sets.maybe("commit_full", r.commit_full);
+            sets.maybe("outcome_note", r.outcome_note);
+            if let Some(j) = issue_refs {
+                sets.put("issue_refs", j);
+            }
+            if let Some(w) = worker_dir_id {
+                sets.put("worker_dir_id", w);
+            }
+            if let Some(w) = workstream_id {
+                sets.put("workstream_id", w);
+            }
+            sets.vals.push(Sql::from(r.task_id.to_string()));
+            self.conn.execute(
+                &format!("UPDATE runs SET {} WHERE task_id = ?", sets.cols.join(", ")),
+                params_from_iter(sets.vals),
+            )?;
+            Ok(id)
+        })
     }
 
     /// Set a run's status. `completed_at` and `outcome_note` are kept when not given.
     /// Returns whether a run with this `task_id` exists.
+    #[track_caller]
     pub fn update_run_status(
         &self,
         task_id: &str,
@@ -563,73 +635,78 @@ impl StateWriter {
         completed_at: Option<&str>,
         outcome_note: Option<&str>,
     ) -> Result<bool> {
-        let n = self.conn.execute(
-            "UPDATE runs SET status = ?1, completed_at = COALESCE(?2, completed_at), \
-             outcome_note = COALESCE(?3, outcome_note) WHERE task_id = ?4",
-            params![status, completed_at, outcome_note, task_id],
-        )?;
-        Ok(n > 0)
+        self.write(|| {
+            let n = self.conn.execute(
+                "UPDATE runs SET status = ?1, completed_at = COALESCE(?2, completed_at), \
+                 outcome_note = COALESCE(?3, outcome_note) WHERE task_id = ?4",
+                params![status, completed_at, outcome_note, task_id],
+            )?;
+            Ok(n > 0)
+        })
     }
 
     // ---- events -------------------------------------------------------------------------
 
     /// Append one event and return its id. The payload is stored as JSON with sorted keys.
+    #[track_caller]
     pub fn append_event(&self, e: &NewEvent) -> Result<i64> {
-        let (mut run_id, mut project_id, mut workstream_id) = (None, None, None);
-        if let Some(t) = e.run_task_id.filter(|t| !t.is_empty()) {
-            let row = self
-                .conn
-                .query_row(
-                    "SELECT id, project_id, workstream_id FROM runs WHERE task_id = ?1",
-                    [t],
-                    |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, i64>(1)?,
-                            r.get::<_, Option<i64>>(2)?,
-                        ))
-                    },
-                )
-                .optional()?;
-            if let Some((r, p, w)) = row {
-                (run_id, project_id, workstream_id) = (Some(r), Some(p), w);
+        self.write(|| {
+            let (mut run_id, mut project_id, mut workstream_id) = (None, None, None);
+            if let Some(t) = e.run_task_id.filter(|t| !t.is_empty()) {
+                let row = self
+                    .conn
+                    .query_row(
+                        "SELECT id, project_id, workstream_id FROM runs WHERE task_id = ?1",
+                        [t],
+                        |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, Option<i64>>(2)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                if let Some((r, p, w)) = row {
+                    (run_id, project_id, workstream_id) = (Some(r), Some(p), w);
+                }
             }
-        }
-        if let (Some(s), None) = (e.project_slug.filter(|s| !s.is_empty()), project_id) {
-            project_id = id_of(&self.conn, "SELECT id FROM projects WHERE slug = ?1", [s])?;
-        }
-        if let (Some(s), None, Some(p)) = (
-            e.workstream_slug.filter(|s| !s.is_empty()),
-            workstream_id,
-            project_id,
-        ) {
-            workstream_id = id_of(
-                &self.conn,
-                "SELECT id FROM workstreams WHERE project_id = ?1 AND slug = ?2",
-                params![p, s],
-            )?;
-        }
-        let payload = match e.payload {
-            Some(v) => serde_json::to_string(v).expect("a JSON value serializes"),
-            None => "{}".to_string(),
-        };
-        let at = e.occurred_at.filter(|a| !a.is_empty());
-        self.conn.execute(
-            &format!(
-                "INSERT INTO events (occurred_at, actor, kind, run_id, workstream_id, project_id, \
-                 payload_json) VALUES (COALESCE(?1, {NOW}), ?2, ?3, ?4, ?5, ?6, ?7)"
-            ),
-            params![
-                at,
-                e.actor,
-                e.kind,
-                run_id,
+            if let (Some(s), None) = (e.project_slug.filter(|s| !s.is_empty()), project_id) {
+                project_id = id_of(&self.conn, "SELECT id FROM projects WHERE slug = ?1", [s])?;
+            }
+            if let (Some(s), None, Some(p)) = (
+                e.workstream_slug.filter(|s| !s.is_empty()),
                 workstream_id,
                 project_id,
-                payload
-            ],
-        )?;
-        Ok(self.conn.last_insert_rowid())
+            ) {
+                workstream_id = id_of(
+                    &self.conn,
+                    "SELECT id FROM workstreams WHERE project_id = ?1 AND slug = ?2",
+                    params![p, s],
+                )?;
+            }
+            let payload = match e.payload {
+                Some(v) => serde_json::to_string(v).expect("a JSON value serializes"),
+                None => "{}".to_string(),
+            };
+            let at = e.occurred_at.filter(|a| !a.is_empty());
+            self.conn.execute(
+                &format!(
+                    "INSERT INTO events (occurred_at, actor, kind, run_id, workstream_id, project_id, \
+                     payload_json) VALUES (COALESCE(?1, {NOW}), ?2, ?3, ?4, ?5, ?6, ?7)"
+                ),
+                params![
+                    at,
+                    e.actor,
+                    e.kind,
+                    run_id,
+                    workstream_id,
+                    project_id,
+                    payload
+                ],
+            )?;
+            Ok(self.conn.last_insert_rowid())
+        })
     }
 
     // ---- the delivery ledger ------------------------------------------------------------
@@ -683,86 +760,101 @@ impl StateWriter {
     /// Record that a relay of the event is being attempted, before the send, and return the attempt
     /// number. The first call creates the row as `pending`; later calls count up. A `delivered` row
     /// keeps its status.
+    #[track_caller]
     pub fn begin_delivery_attempt(&self, source_event_id: i64, recipient: &str) -> Result<i64> {
-        self.conn.execute(
-            &format!(
-                "INSERT INTO event_deliveries (source_event_id, recipient, status, attempt, \
-                 first_attempt_at, last_attempt_at) VALUES (?1, ?2, 'pending', 1, {NOW}, {NOW}) \
-                 ON CONFLICT(source_event_id, recipient) DO UPDATE SET \
-                   attempt = attempt + 1, last_attempt_at = {NOW}"
-            ),
-            params![source_event_id, recipient],
-        )?;
-        Ok(self.conn.query_row(
-            "SELECT attempt FROM event_deliveries WHERE source_event_id = ?1 AND recipient = ?2",
-            params![source_event_id, recipient],
-            |r| r.get(0),
-        )?)
+        self.write(|| {
+            self.conn.execute(
+                &format!(
+                    "INSERT INTO event_deliveries (source_event_id, recipient, status, attempt, \
+                     first_attempt_at, last_attempt_at) VALUES (?1, ?2, 'pending', 1, {NOW}, {NOW}) \
+                     ON CONFLICT(source_event_id, recipient) DO UPDATE SET \
+                       attempt = attempt + 1, last_attempt_at = {NOW}"
+                ),
+                params![source_event_id, recipient],
+            )?;
+            Ok(self.conn.query_row(
+                "SELECT attempt FROM event_deliveries WHERE source_event_id = ?1 AND recipient = ?2",
+                params![source_event_id, recipient],
+                |r| r.get(0),
+            )?)
+        })
     }
 
     /// Mark the event delivered to `recipient`, after a confirmed send. Creates the row if no attempt
     /// was recorded, and is harmless to repeat.
+    #[track_caller]
     pub fn mark_delivered(&self, source_event_id: i64, recipient: &str) -> Result<()> {
-        self.conn.execute(
-            &format!(
-                "INSERT INTO event_deliveries (source_event_id, recipient, status, attempt, \
-                 first_attempt_at, last_attempt_at, delivered_at) \
-                 VALUES (?1, ?2, 'delivered', 1, {NOW}, {NOW}, {NOW}) \
-                 ON CONFLICT(source_event_id, recipient) DO UPDATE SET \
-                   status = 'delivered', delivered_at = {NOW}, last_attempt_at = {NOW}"
-            ),
-            params![source_event_id, recipient],
-        )?;
-        Ok(())
+        self.write(|| {
+            self.conn.execute(
+                &format!(
+                    "INSERT INTO event_deliveries (source_event_id, recipient, status, attempt, \
+                     first_attempt_at, last_attempt_at, delivered_at) \
+                     VALUES (?1, ?2, 'delivered', 1, {NOW}, {NOW}, {NOW}) \
+                     ON CONFLICT(source_event_id, recipient) DO UPDATE SET \
+                       status = 'delivered', delivered_at = {NOW}, last_attempt_at = {NOW}"
+                ),
+                params![source_event_id, recipient],
+            )?;
+            Ok(())
+        })
     }
 
     /// Record a failed delivery, to be retried. A row already `delivered` stays delivered.
+    #[track_caller]
     pub fn mark_delivery_failed(
         &self,
         source_event_id: i64,
         recipient: &str,
         error: &str,
     ) -> Result<()> {
-        self.conn.execute(
-            &format!(
-                "INSERT INTO event_deliveries (source_event_id, recipient, status, attempt, \
-                 first_attempt_at, last_attempt_at, last_error) \
-                 VALUES (?1, ?2, 'failed', 1, {NOW}, {NOW}, ?3) \
-                 ON CONFLICT(source_event_id, recipient) DO UPDATE SET \
-                   status = CASE WHEN status = 'delivered' THEN 'delivered' ELSE 'failed' END, \
-                   last_error = excluded.last_error, last_attempt_at = {NOW}"
-            ),
-            params![source_event_id, recipient, error],
-        )?;
-        Ok(())
+        self.write(|| {
+            self.conn.execute(
+                &format!(
+                    "INSERT INTO event_deliveries (source_event_id, recipient, status, attempt, \
+                     first_attempt_at, last_attempt_at, last_error) \
+                     VALUES (?1, ?2, 'failed', 1, {NOW}, {NOW}, ?3) \
+                     ON CONFLICT(source_event_id, recipient) DO UPDATE SET \
+                       status = CASE WHEN status = 'delivered' THEN 'delivered' ELSE 'failed' END, \
+                       last_error = excluded.last_error, last_attempt_at = {NOW}"
+                ),
+                params![source_event_id, recipient, error],
+            )?;
+            Ok(())
+        })
     }
 
     /// Record that a push of the event to `recipient` was accepted, after the send: the attempt
     /// goes up and `last_attempt_at` is now. A crash before this call leaves the row at its old
     /// `attempt`, so the message is pushed again. The status is not touched.
+    #[track_caller]
     pub fn record_push(&self, source_event_id: i64, recipient: &str) -> Result<()> {
-        self.conn.execute(
-            &format!(
-                "INSERT INTO event_deliveries (source_event_id, recipient, status, attempt, \
-                 first_attempt_at, last_attempt_at) VALUES (?1, ?2, 'pending', 1, {NOW}, {NOW}) \
-                 ON CONFLICT(source_event_id, recipient) DO UPDATE SET \
-                   attempt = attempt + 1, last_attempt_at = {NOW}, \
-                   first_attempt_at = COALESCE(first_attempt_at, {NOW})"
-            ),
-            params![source_event_id, recipient],
-        )?;
-        Ok(())
+        self.write(|| {
+            self.conn.execute(
+                &format!(
+                    "INSERT INTO event_deliveries (source_event_id, recipient, status, attempt, \
+                     first_attempt_at, last_attempt_at) VALUES (?1, ?2, 'pending', 1, {NOW}, {NOW}) \
+                     ON CONFLICT(source_event_id, recipient) DO UPDATE SET \
+                       attempt = attempt + 1, last_attempt_at = {NOW}, \
+                       first_attempt_at = COALESCE(first_attempt_at, {NOW})"
+                ),
+                params![source_event_id, recipient],
+            )?;
+            Ok(())
+        })
     }
 
     /// A `pending` row becomes `delivered` on a confirmation. `last_attempt_at` stays the push time.
+    #[track_caller]
     pub fn confirm_push(&self, source_event_id: i64, recipient: &str) -> Result<()> {
-        self.conn.execute(
-            &format!(
-                "UPDATE event_deliveries SET status = 'delivered', delivered_at = {NOW} \
-                 WHERE source_event_id = ?1 AND recipient = ?2 AND status = 'pending'"
-            ),
-            params![source_event_id, recipient],
-        )?;
-        Ok(())
+        self.write(|| {
+            self.conn.execute(
+                &format!(
+                    "UPDATE event_deliveries SET status = 'delivered', delivered_at = {NOW} \
+                     WHERE source_event_id = ?1 AND recipient = ?2 AND status = 'pending'"
+                ),
+                params![source_event_id, recipient],
+            )?;
+            Ok(())
+        })
     }
 }
