@@ -249,6 +249,8 @@ pub struct Door {
     review: super::review::Programs,
     /// The tasks whose review runs now: one at a time per task.
     reviewing: Mutex<std::collections::HashSet<String>>,
+    /// The entries an answer could not reopen, for the tick to reopen (Issue 629).
+    reopens: Reopens,
 }
 
 impl Door {
@@ -265,7 +267,13 @@ impl Door {
             state,
             review: super::review::Programs::from_env(),
             reviewing: Mutex::new(Default::default()),
+            reopens: Reopens::default(),
         }
+    }
+
+    /// The entries this door's answers could not reopen (Issue 629): the tick's to reopen.
+    pub fn reopens(&self) -> Reopens {
+        self.reopens.clone()
     }
 
     /// The readers of `review` (Issue 135): the other model's program and the same model's.
@@ -474,7 +482,7 @@ impl Door {
         // door's lock stays held: no other request of the door comes between.
         let peeked = (v == Verb::Peek).then(|| peek(&w, &*self.base, &args));
         if v == Verb::Answer && matches!(question(&w, &args), Ok(None)) {
-            return answer_prompt(&w, &*self.base, &actor, role, &args, idem);
+            return answer_prompt(&w, &*self.base, &self.reopens, &actor, role, &args, idem);
         }
         // The verb's writes and its record are one transaction (a verb's own transaction joins it).
         // IMMEDIATE takes the write lock first: a deferred one that reads, then writes after
@@ -1436,6 +1444,80 @@ pub(super) fn key_may_have_gone(e: &crate::base::BaseError) -> bool {
 /// How many times the reopening of an entry whose key the base refused is tried (Issue 578).
 const UNDO_TRIES: usize = 3;
 
+/// A prompt entry reserved as answered whose key the base refused, with no key pressed, and
+/// what the reservation wrote: put back by `reopen`.
+#[derive(Debug, Clone)]
+struct Reopen {
+    pending: i64,
+    /// The entry's status before the reservation: `open` or `escalated`.
+    was: String,
+    /// The reservation's `prompt_answered`.
+    event: i64,
+    /// The `commands` row of the answer, finished with `refusal`.
+    command: i64,
+    refusal: Response,
+}
+
+/// The reservation undone, in one transaction: the entry back to what it was, its event gone, and
+/// the command finished with the refusal.
+fn reopen(w: &StateWriter, r: &Reopen) -> crate::db::Result<()> {
+    w.transaction(|w| {
+        w.conn().execute(
+            "UPDATE pending SET status = ?1, answer = NULL, answered_by = NULL,
+               answered_at = NULL WHERE id = ?2 AND status = 'answered'",
+            params![r.was, r.pending],
+        )?;
+        w.conn()
+            .execute("DELETE FROM events WHERE id = ?1", [r.event])?;
+        finish_command(w, r.command, &r.refusal)?;
+        Ok(())
+    })
+}
+
+/// The entries whose key the base refused and whose reopening did not land in the answer's tries
+/// (Issue 629): the write lock was held each time. The tick's `pass` reopens them once it gets
+/// the lock.
+///
+/// They are kept in makibad's memory, since the ledger cannot be written while the lock is held.
+/// Restart rule: an entry whose reopening had not landed when makibad stopped stays answered,
+/// its command accepted with the outcome not known, as a request ended inside the key press
+/// leaves it; no key is pressed again for it.
+#[derive(Clone, Default)]
+pub struct Reopens(Arc<Mutex<Vec<Reopen>>>);
+
+impl Reopens {
+    fn push(&self, r: Reopen) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).push(r);
+    }
+
+    /// Reopen every entry kept, each in its own transaction; one that fails stays for the next
+    /// pass. With none kept, nothing is written. Returns how many were reopened.
+    pub fn pass(&self, w: &StateWriter) -> crate::db::Result<usize> {
+        let kept = std::mem::take(&mut *self.0.lock().unwrap_or_else(|p| p.into_inner()));
+        let mut done = 0;
+        let mut first = None;
+        let mut left = Vec::new();
+        for r in kept {
+            match reopen(w, &r) {
+                Ok(()) => done += 1,
+                Err(e) => {
+                    first.get_or_insert(e);
+                    left.push(r);
+                }
+            }
+        }
+        if !left.is_empty() {
+            let mut q = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            left.append(&mut q);
+            *q = left;
+        }
+        match first {
+            Some(e) => Err(e),
+            None => Ok(done),
+        }
+    }
+}
+
 fn prompt_stale(id: i64, why: String) -> DoorError {
     refuse(
         ErrorKind::Stale,
@@ -1565,11 +1647,13 @@ fn finish_command(w: &StateWriter, id: i64, r: &Response) -> rusqlite::Result<us
 ///    prompts pass withdraws only open or escalated entries, so it leaves a reserved one alone;
 /// 3. the key;
 /// 4. the command finished: `done`; or, when the base refused and nothing was pressed, the entry
-///    back to what it was and its event gone, in one transaction; or, when the outcome of the
-///    press is not known, the entry answered and the command `failed`.
+///    back to what it was and its event gone, in one transaction (tried `UNDO_TRIES` times, then
+///    left to the tick's `Reopens::pass`, Issue 629); or, when the outcome of the press is not
+///    known, the entry answered and the command `failed`.
 fn answer_prompt(
     w: &StateWriter,
     base: &dyn Base,
+    reopens: &Reopens,
     actor: &str,
     role: Role,
     args: &Value,
@@ -1656,32 +1740,29 @@ fn answer_prompt(
                 format!("the base: {e}; no key was pressed"),
                 "",
             ));
-            // Tried again while the lock is held elsewhere (each try waits the busy timeout): an
-            // entry left answered with no key pressed would never be recorded again.
-            let undo = |w: &StateWriter| -> crate::db::Result<()> {
-                w.conn().execute(
-                    "UPDATE pending SET status = ?1, answer = NULL, answered_by = NULL,
-                       answered_at = NULL WHERE id = ?2 AND status = 'answered'",
-                    params![was, p.id],
-                )?;
-                w.conn()
-                    .execute("DELETE FROM events WHERE id = ?1", [event])?;
-                finish_command(w, command, &r)?;
-                Ok(())
+            // Tried again while the lock is held elsewhere (each try waits the busy timeout); an
+            // entry left answered with no key pressed is the tick's to reopen (Issue 629).
+            let undo = Reopen {
+                pending: p.id,
+                was,
+                event,
+                command,
+                refusal: r.clone(),
             };
-            let mut undone = w.transaction(undo);
+            let mut undone = reopen(w, &undo);
             for _ in 1..UNDO_TRIES {
                 if undone.is_ok() {
                     break;
                 }
-                undone = w.transaction(undo);
+                undone = reopen(w, &undo);
             }
             if let Err(e) = undone {
-                eprintln!("makibad: cannot reopen pending entry {}: {e}", p.id);
+                eprintln!("makibad: cannot reopen pending entry {} yet: {e}", p.id);
+                reopens.push(undo);
                 return Err(internal(format!(
                     "pending entry {}: no key was pressed (the base: {}), but the entry could not be \
-                     reopened ({e}); it stays answered, and the prompt is still on the worker's \
-                     screen",
+                     reopened yet ({e}); it stays answered until makibad's next pass reopens it, \
+                     and the prompt is still on the worker's screen",
                     p.id,
                     r.as_ref().err().map_or("", |e| e.message.as_str())
                 )));
@@ -7916,6 +7997,8 @@ impl Config {
 pub struct Running {
     pub socket: Option<PathBuf>,
     pub addr: SocketAddr,
+    /// The started door's entries to reopen (Issue 629), for the tick.
+    pub reopens: Reopens,
 }
 
 impl Drop for Running {
@@ -7979,11 +8062,12 @@ pub fn start(cfg: &Config, db: &Path, base: Arc<dyn Base>, hub: Hub) -> Result<R
             None
         }
     };
+    let door = Arc::new(Door::new(w, base, cfg.agent.clone()));
     let running = Running {
         socket: cfg.socket.clone(),
         addr,
+        reopens: door.reopens(),
     };
-    let door = Arc::new(Door::new(w, base, cfg.agent.clone()));
     let d = Arc::clone(&door);
     if let Some(unix) = unix {
         std::thread::spawn(move || {
