@@ -22,7 +22,7 @@ Today the person is the clock: a run closes, `makibad` scans, the secretary prop
 | Field | Meaning | Who evaluates it |
 | --- | --- | --- |
 | `id` | Integer, from `makibad`. | - |
-| `project` | One registered project (its slug). One active range per project in the first version, not a property of the records (section 10): an approval replaces the project's active range (Issue 764), and so does a `resume` (Issue 794). | `makibad` |
+| `project` | One registered project (its slug). One active range per project in the first version, not a property of the records (section 10): an approval replaces the project's active range (Issue 764), and so does a `resume` (Issue 794), which also replaces the project's other paused ranges, as the approval does (Issues 798, 1081). | `makibad` |
 | `issues` | An explicit list of Issue numbers, or empty. | `makibad` |
 | `takes` | A condition over open Issues, or empty. A fixed grammar, joined by AND: `label:<l>`, `no-label:<l>`, `milestone:<m>`, `clause:<=G<n>` (the goal clause the Issue names, `docs/goals.md`). A candidate is in the range when it is in `issues` or matches `takes`. | `makibad`, on its own read of the project's open Issues (section 3.3). No model. |
 | always | Every candidate must also be open; have no run of its own not `completed` or `abandoned` (by `runs.issue_refs`, which a range dispatch fills), and no run of this range at all (an abandoned one included: a retry is the secretary's dispatch naming the range); have no open pull request that closes it; not be named as built by a merged pull request of the repository (in its title, or with a closing keyword, merged after the Issue was opened: the triage's check of Issue 745; read from the last 100 merges and, for each Issue the range could admit that those do not name, by a search of the merged pull requests by its number, so an older merge is seen too, Issue 1071), else it is left out as `built_by_merged_pr #<pr>` for the secretary to close (Issue 782); and have every Issue its body depends on closed (a `Blocked by`, `Depends on` or `Requires` line, read by the one parser the triage uses, Issue 356). A dependency whose state cannot be read counts as open. A dependency is written in one form: one keyword, an optional colon and a run of Issue refs, with nothing else on the line (emphasis and code marks aside); a dependency line of its body in any other form leaves it out as `dependency_unreadable` (Issues 299, 356). A `Goal clause` section of its body that names no clause the read can read (no list line `- G<n> ...`) leaves it out as `goal_clause_unreadable (<the line>)`, and `clause:<=G<n>` does not take it (Issue 711). | `makibad` |
@@ -65,7 +65,7 @@ Why not a file (claude-org-ja keeps `.state/conveyor/scope-contract.md`):
 | `propose [--replaces <id>]` | yes | yes | A `proposed` row and a read for it (3.3); `--replaces` ends the earlier draft (`replaced`). A `--replaces` naming a range that has ended is ignored, not recorded, and the answer says so (`replaces_ignored`, Issue 794). Changes nothing else, so the secretary drafts freely. |
 | `approve <id>` | no | yes (person key) | Prints the draft and its newest read (section 1) with what the approval does to the project's other ranges, asks for confirmation, then `proposed` to `active`; the ranges it replaces and the older drafts it supersedes end (`replaced`, Issue 764); `approval_mode`, `approved_by`, `approved_at`, `approved_read_at` written; a fresh read and the first dispatches follow (section 3). |
 | `pause <id>` | yes | yes | No new dispatch. Narrowing, so the secretary may. |
-| `resume <id>` | no | yes | `paused` to `active`; the project's active range, if another, ends (`replaced`, Issue 794), and the answer and the notice name it (`replaced`). |
+| `resume <id>` | no | yes | `paused` to `active`; the project's other active and paused ranges end (`replaced`, Issues 794, 1081), and the answer and the notice name them (`replaced`). |
 | `end <id>` | yes | yes | `ended`, reason `secretary` or `person`. |
 | `skip <id> <issue> --reason` | yes | yes | Takes one candidate out of the range before it is dispatched (`belt_skipped`). |
 
@@ -260,7 +260,7 @@ The table `Event field` does not change; the new kinds go into spec section 10 w
 
 | Kind | Payload |
 | --- | --- |
-| `range_proposed`, `range_paused`, `range_resumed` | `range_id`, `reason` (for a pause); `replaces_ignored` (a proposal's ended `replaces`), `replaced` (the active range a resume ended) |
+| `range_proposed`, `range_paused`, `range_resumed` | `range_id`, `reason` (for a pause); `replaces_ignored` (a proposal's ended `replaces`), `replaced` (the project's other active and paused ranges a resume ended) |
 | `range_approved` | `range_id`, `approved_by`, `approval_mode`, `shown`: the read printed at approval (each Issue in order, admitted or with its left-out reason) |
 | `range_ended` | `range_id`, `reason` |
 | `range_read` | `range_id`, `candidate_refs`, `complete` |

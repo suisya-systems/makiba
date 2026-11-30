@@ -70,6 +70,12 @@ answer.why	理由
 answer.yes	はいと答える
 answer.no	いいえと答える
 answer.discuss	先に相談する
+answer.discussing	相談中
+conv.open	会話を開く
+conv.waiting_input	入力待ち
+conv.sent_only	送信済み
+conv.sent	送信済み
+conv.in_terminal	会話は端末で
 fail.title	失敗
 fail.fold_stuck	停止中 {n} 件（{x}）
 fail.degree_stuck	停止中、誰も対応していない

@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MAKIBA: &str = env!("CARGO_BIN_EXE_makiba");
 
 /// The interface version this test is written for, as a frame is.
-const INTERFACE: i64 = 1;
+const INTERFACE: i64 = 2;
 
 struct Org {
     _tmp: tempfile::TempDir,
