@@ -91,25 +91,20 @@ fn check_with(payload: &Value, commit_flag: bool) -> Result<(), Refusal> {
     let mut gits = Vec::new();
     // The words that set the environment git runs in, by their value with quotes removed: the
     // leading assignments of each command (also those `env` passes), the arguments of export and
-    // its kin, and the words before git in its own command (`env "HUSKY=0" git ...`, a wrapper
-    // that passes `NAME=value` on). An option's value or a pathspec after git is not one.
+    // its kin (in both readings, so `export "$E"` is read as its value), and the words before git
+    // in its own command (`env "HUSKY=0" git ...`, a wrapper that passes `NAME=value` on). An
+    // option's value or a pathspec after git is not one.
     let mut env: Vec<&str> = Vec::new();
-    for w in &simple {
-        let k = w.iter().take_while(|w| words::is_assignment(w)).count();
-        env.extend(w[..k].iter().map(|w| w.value.as_str()));
-        if w.get(k).is_some_and(|p| {
-            matches!(
-                p.value.as_str(),
-                "export" | "declare" | "typeset" | "local" | "readonly"
-            )
-        }) {
-            env.extend(w[k + 1..].iter().map(|w| w.value.as_str()));
-        }
-    }
     for c in expanded.iter().chain(&written) {
         env.extend(c.assigns.iter().map(|w| w.value.as_str()));
         let f: Vec<&str> = c.words.iter().map(|w| w.value.as_str()).collect();
-        for i in c.calls("git") {
+        if matches!(
+            c.program(),
+            "export" | "declare" | "typeset" | "local" | "readonly"
+        ) {
+            env.extend(&f[1..]);
+        }
+        for i in git_calls(c) {
             let git = &f[i..];
             let (options, sub) = git_subcommand(git);
             let Some(sub) = sub.filter(|s| SUBS.contains(&git[*s])) else {
@@ -168,6 +163,39 @@ fn check_with(payload: &Value, commit_flag: bool) -> Result<(), Refusal> {
         }
     }
     Ok(())
+}
+
+/// Where command `c` calls git: where `Command::calls` finds it, and a quoted git word whose
+/// earlier words are all `env`, options or `NAME=value` by their value. The reader takes a
+/// quoted assignment after `env` for the program (`env "HUSKY=0" "git" push`), so the git after
+/// it is the program env runs.
+fn git_calls(c: &Command) -> Vec<usize> {
+    let mut at = c.calls("git");
+    for (i, w) in c.words.iter().enumerate() {
+        if i > 0
+            && !at.contains(&i)
+            && words::names(&w.value, "git")
+            && c.words[..i].iter().all(|b| {
+                words::names(&b.value, "env")
+                    || b.value.starts_with('-')
+                    || assignment_value(&b.value)
+            })
+        {
+            at.push(i);
+        }
+    }
+    at.sort_unstable();
+    at
+}
+
+/// True when `value` reads as `NAME=...`.
+fn assignment_value(value: &str) -> bool {
+    value.split_once('=').is_some_and(|(n, _)| {
+        n.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
 }
 
 /// git's options before the subcommand (each with its value) and where the subcommand stands,
@@ -469,6 +497,9 @@ mod tests {
             "declare -x \"NO_VERIFY=1\"; git push origin x",
             "HUSKY=0 git commit -m x",
             "stdbuf -o0 env HUSKY=0 git commit -m x",
+            "E=HUSKY=0; export \"$E\"; git commit -m x",
+            "env \"HUSKY=0\" \"git\" commit -m x",
+            "env \"X=1\" \"git\" push --no-verify",
         ] {
             assert!(check(&bash(c)).is_err(), "{c}");
             assert!(check_code_run(&bash(c)).is_err(), "{c}");
@@ -479,6 +510,7 @@ mod tests {
             "git commit -m x -- HUSKY=0",
             "git push origin HUSKY=0",
             "echo HUSKY=0; git commit -m x",
+            "echo \"git\" push --no-verify",
         ] {
             assert!(check(&bash(c)).is_ok(), "{c}");
             assert!(check_code_run(&bash(c)).is_ok(), "{c}");
