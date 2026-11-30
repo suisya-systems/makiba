@@ -899,6 +899,7 @@ The ranges of `status --json` (Issue 257, section 5.8). `tests/belt.rs` compares
 | `ranges[].budget.hours` | `ranges.budget_hours`, null when the range has none |
 | `ranges[].budget.fixes` | `ranges.budget_fixes` |
 | `ranges[].used.tasks` | runs with the range's `range_id` |
+| `ranges[].used.counted` | the runs of those that count toward `budget_tasks` (Issue 927): not a follow-up taken inside, not closed `abandoned` with no pull request landed; the screen's "N of M tasks started" reads it (Issue 941) |
 | `ranges[].used.hours` | hours from `approved_at` to now, or to `ended_at`; null for a draft |
 | `ranges[].approved_by` | `ranges.approved_by` |
 | `ranges[].approved_at` | `ranges.approved_at` |

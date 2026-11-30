@@ -893,7 +893,8 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
             "ended" => c.w.get("range.ended"),
             other => other.to_string(),
         };
-        let budget_words = match (r["used"]["tasks"].as_i64(), r["budget"]["tasks"].as_i64()) {
+        // The runs that count toward the budget (Issue 941), not every run of the range.
+        let budget_words = match (r["used"]["counted"].as_i64(), r["budget"]["tasks"].as_i64()) {
             (Some(u), Some(b)) => json!(c.w.fill("range.budget", &[n(u), ("m", b.to_string())])),
             _ => Value::Null,
         };

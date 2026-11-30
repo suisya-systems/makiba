@@ -3908,15 +3908,17 @@ pub fn read_ranges(c: &Connection) -> rusqlite::Result<Vec<Value>> {
 
 fn one_range(c: &Connection, id: i64) -> rusqlite::Result<Value> {
     let mut v = c.query_row(
-        "SELECT g.id, p.slug, g.status, g.ended_reason, g.issues_json, g.takes, g.brief_head,
+        &format!(
+            "SELECT g.id, p.slug, g.status, g.ended_reason, g.issues_json, g.takes, g.brief_head,
                 g.at_once, g.approval_mode, g.budget_tasks, g.approved_by, g.approved_at,
                 g.approved_read_id,
                 (SELECT occurred_at FROM events WHERE id = g.approved_read_id),
                 (SELECT count(*) FROM runs WHERE range_id = g.id),
                 g.budget_hours, g.budget_fixes,
                 round((julianday(coalesce(g.ended_at, 'now')) - julianday(g.approved_at)) * 24.0, 3),
-                g.follow_ups, g.design_ahead = 1, g.replaces
-         FROM ranges g JOIN projects p ON p.id = g.project_id WHERE g.id = ?1",
+                g.follow_ups, g.design_ahead = 1, g.replaces, {COUNTED}
+         FROM ranges g JOIN projects p ON p.id = g.project_id WHERE g.id = ?1"
+        ),
         [id],
         |r| {
             let issues: String = r.get(4)?;
@@ -3931,7 +3933,10 @@ fn one_range(c: &Connection, id: i64) -> rusqlite::Result<Value> {
                 "approved_by": r.get::<_, Option<String>>(10)?,
                 "approved_at": r.get::<_, Option<String>>(11)?,
                 "approved_read_at": r.get::<_, Option<String>>(13)?,
-                "used": {"tasks": r.get::<_, i64>(14)?, "hours": r.get::<_, Option<f64>>(17)?},
+                // `tasks`: every run of the range; `counted`: the runs that count toward
+                // `budget_tasks`, as the fill counts them (Issues 927, 941).
+                "used": {"tasks": r.get::<_, i64>(14)?, "hours": r.get::<_, Option<f64>>(17)?,
+                         "counted": r.get::<_, i64>(21)?},
                 "follow_ups": r.get::<_, String>(18)?,
                 "design_ahead": r.get::<_, bool>(19)?,
                 "replaces": r.get::<_, Option<i64>>(20)?,
@@ -4252,12 +4257,7 @@ fn items(
     placed.sort_by_key(|(e, _)| *e);
     let mut out: Vec<Value> = placed.into_iter().map(|(_, i)| i).collect();
     // The runs that count toward `budget_tasks`, as the fill counts them (Issue 927).
-    let counted: i64 = c.query_row(
-        &format!("SELECT {COUNTED} FROM ranges g WHERE g.id = ?1"),
-        [id],
-        |r| r.get(0),
-    )?;
-    let budget_spent = Some(counted) >= range["budget"]["tasks"].as_i64()
+    let budget_spent = range["used"]["counted"].as_i64() >= range["budget"]["tasks"].as_i64()
         || matches!(
             (range["used"]["hours"].as_f64(), range["budget"]["hours"].as_f64()),
             (Some(used), Some(budget)) if used >= budget
