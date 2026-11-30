@@ -12,7 +12,6 @@ use crate::spec::{EXIT_OK, ErrorKind};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -930,7 +929,7 @@ fn ask(verb: &str, args: Value) -> Result<Value, (ErrorKind, String)> {
     if let Some(key) = person_key() {
         req["key"] = Value::String(key);
     }
-    let mut s = UnixStream::connect(&path)
+    let mut s = crate::transport::connect(&path)
         .map_err(|e| unavailable(format!("makibad is not running ({}: {e})", path.display())))?;
     let io = |e: std::io::Error| unavailable(format!("the door: {e}"));
     s.set_read_timeout(Some(wait_for(verb))).map_err(io)?;

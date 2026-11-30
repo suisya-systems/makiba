@@ -13,7 +13,6 @@ use super::{
 };
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -93,7 +92,10 @@ pub struct Herdr {
 #[cfg(target_os = "linux")]
 pub fn server_process(socket: &Path) -> Option<(u32, Option<PathBuf>)> {
     use std::os::fd::AsRawFd;
-    let stream = UnixStream::connect(socket).ok()?;
+    // A test endpoint (Issue 944) has no peer credentials: none, as on another system.
+    let crate::transport::Stream::Unix(stream) = crate::transport::connect(socket).ok()? else {
+        return None;
+    };
     let mut cred = libc::ucred {
         pid: 0,
         uid: 0,
@@ -289,7 +291,7 @@ impl Herdr {
 
     /// One request, one reply, on a connection of its own.
     fn call(&self, method: &str, params: Value) -> Result<Value, BaseError> {
-        let stream = UnixStream::connect(&self.socket)
+        let stream = crate::transport::connect(&self.socket)
             .map_err(|e| self.unavailable("connect", "cannot connect to", &e))?;
         for set in [
             stream.set_read_timeout(Some(self.timeout)),
