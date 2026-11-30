@@ -89,7 +89,9 @@ jobs:
         with:
           python-version: "3.11"
       # pyyaml: tests/test_ci_merge_group.py and tests/test_ci_test_commit_scope.py read this file.
-      - run: python3 -m pip install pytest pyyaml
+      # pytest is pinned: the checker's tests rely on its private locate_config (Issue 605,
+      # docs/acceptance-check.md); an upgrade changes both jobs and tests/test_ci_pytest_pin.py.
+      - run: python3 -m pip install pytest==9.1.1 pyyaml
       - name: Test commit - only the declared tests
         # One Cargo call for every declared target (--no-fail-fast, so each one runs), then pytest on
         # the declared Python tests whatever Cargo returned; a kind with none declared is not run.
@@ -333,7 +335,8 @@ jobs:
         with:
           python-version: "3.11"
       # pyyaml: a declared Python test may read this file (tests/test_ci_test_commit_scope.py), as in the tests job.
-      - run: python3 -m pip install pytest pyyaml
+      # pytest is pinned: the checker calls its private locate_config (Issue 605, docs/acceptance-check.md).
+      - run: python3 -m pip install pytest==9.1.1 pyyaml
         if: github.event_name == 'pull_request' && needs.scope.outputs.test_commit != 'true'
       - name: Declared tests fail at the test commit, pass at head, stay unchanged
         if: github.event_name == 'pull_request' && needs.scope.outputs.test_commit != 'true'
