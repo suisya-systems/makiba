@@ -184,7 +184,7 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
     let alias = Re::icase(ALIAS_RE);
     for c in &commands {
         let program = c.program();
-        let git = shell::plain_git(program) == "git";
+        let gits = c.calls("git");
         let f: Vec<&str> = c.words.iter().map(|w| w.value.as_str()).collect();
         // Where git's configuration is set: the command's assignments (`GIT_CONFIG_*`), the
         // arguments of export and its kin, and git's `-c`, `--config-env` and `config` words.
@@ -195,13 +195,13 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
         ) {
             defs.extend(&f);
         }
-        if git {
-            defs.extend(git_config_words(&f));
+        for &i in &gits {
+            defs.extend(git_config_words(&f[i..]));
         }
         if alias.any_line(&defs.join(" ").replace(['"', '\'', '\\'], "")) {
             return refuse_at(c.shown(), "alias", ALIAS_REASON);
         }
-        if c.calls("git").into_iter().any(|i| git_push(&f[i..])) {
+        if gits.iter().any(|&i| git_push(&f[i..])) {
             return refuse_at(c.shown(), "push", PUSH_REASON);
         }
         let mut verdicts = Vec::new();
@@ -802,6 +802,13 @@ mod tests {
             // A program this reader does not know as a wrapper, before git or gh as a word.
             "stdbuf -o0 git push",
             "setsid gh pr merge 1",
+            // Round 3 of the diff review.
+            "env -S $'git\\rpush'",
+            "env -S $'git\\vpush'",
+            "env -S $'gh\\fpr merge 1'",
+            "P='gh pr merge'; stdbuf -o0 $P\"\" 1",
+            "stdbuf -o0 git -c alias.x=push x",
+            "stdbuf -o0 git -c alias.x='!gh pr merge 1' x",
         ] {
             assert_eq!(code(command), 2, "{command}");
         }

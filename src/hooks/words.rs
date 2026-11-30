@@ -96,10 +96,11 @@ pub fn commands(text: &str) -> Result<Vec<Command>, Lost> {
         for w in words {
             let value = super::shell::expand(&w.value, &pairs);
             // An unquoted expansion is split into words at blanks, as the shell splits it (the
-            // whole word is split, also its quoted parts: that leans to reading more words).
+            // whole word is split, also its quoted parts: that leans to reading more words). Each
+            // field is a word of its own, written as its value: no quote of the word was its.
             if unquoted_param(&w.raw) && !is_assignment(&w) && value != w.value {
                 expanded.extend(value.split_whitespace().map(|v| Word {
-                    raw: w.raw.clone(),
+                    raw: v.to_string(),
                     value: v.to_string(),
                 }));
                 continue;
@@ -345,7 +346,8 @@ fn split_string(s: &str) -> Vec<String> {
     while i < c.len() {
         let ch = c[i];
         match ch {
-            ' ' | '\t' | '\n' => {
+            // GNU env's blanks: C's isspace.
+            ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}' => {
                 out.extend(cur.take());
                 i += 1;
             }
