@@ -292,11 +292,12 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Whether `text` holds a token whose name is `rm`, the text cut at blanks, quotes and the
-/// shell's operators.
+/// Whether `text` holds a token whose name is `rm`: the text cut at blanks and the shell's
+/// operators, each piece read with its quotes and backslashes taken out (`r\m`, `"r"m`).
 fn names_rm(text: &str) -> bool {
-    text.split(|c: char| c.is_whitespace() || "'\"`;|&()<>$".contains(c))
-        .any(|t| basename(t) == "rm")
+    text.split(|c: char| c.is_whitespace() || "`;|&()<>".contains(c))
+        .map(|t| t.replace(['\\', '\'', '"'], ""))
+        .any(|t| basename(&t) == "rm")
 }
 
 /// The index after the expansion that starts at `chars[i]` (`$` or a backtick); `i + 1` for a
@@ -362,12 +363,7 @@ fn closing(chars: &[char], from: usize, open: char, close: char) -> usize {
     chars.len()
 }
 
-/// The name a program word names: its last path part; none for a word holding a blank, which
-/// names no program (`eval "echo /bin/rm" -rf $X` does not run rm).
 fn basename(text: &str) -> &str {
-    if text.chars().any(char::is_whitespace) {
-        return "";
-    }
     text.rsplit('/').next().unwrap_or(text)
 }
 
@@ -403,6 +399,14 @@ fn name_at(c: &[Word], from: usize) -> usize {
                 } else {
                     break;
                 }
+            }
+            // A word holding a blank after eval is a quoted body, which eval cuts again: it
+            // names no program here (`eval "echo /bin/rm" -rf $X` does not run rm).
+            if base == "eval"
+                && c.get(i)
+                    .is_some_and(|w| w.text.chars().any(char::is_whitespace))
+            {
+                return c.len();
             }
         } else {
             return i;
@@ -552,6 +556,22 @@ mod tests {
             "eval \"rm -rf \\$X\"",
             "eval \"echo /bin/rm\" -rf \"$X\"",
         ] {
+            assert!(!refused(c), "{c:?} refused");
+        }
+    }
+
+    /// A program path holding a blank is still rm outside eval, and a lost parse names rm also
+    /// through quotes and backslashes (Issue 1097).
+    #[test]
+    fn a_spaced_rm_path_and_an_escaped_rm_in_a_lost_parse_are_refused() {
+        for c in [
+            "\"/tmp/my tools/rm\" -rf \"$X\"",
+            "r\\m -rf \"$X\"; cat <<$EOF\ntext\n$EOF",
+            "\"r\"m -rf \"$X\"; cat <<$EOF\ntext\n$EOF",
+        ] {
+            assert!(refused(c), "{c:?} passed");
+        }
+        for c in ["cat <<$EOF\ntext\n$EOF", "eval \"rm -rf\" \"$X\""] {
             assert!(!refused(c), "{c:?} refused");
         }
     }
