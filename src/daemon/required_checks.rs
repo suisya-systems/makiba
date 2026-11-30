@@ -279,11 +279,36 @@ fn failure(e: GhError) -> String {
     }
 }
 
+/// Of the projects due, the one never read by this start, else the one read longest ago, so a
+/// project read again and again cannot keep another from its read.
+fn oldest<T>(due: Vec<(Option<Instant>, Target, T)>) -> Option<(Target, T)> {
+    due.into_iter()
+        .enumerate()
+        .min_by_key(|(i, (at, _, _))| (*at, *i))
+        .map(|(_, (_, t, x))| (t, x))
+}
+
+/// A branch name as a part of an API path: every byte but letters, digits, `-`, `.`, `_`, `~`
+/// and `/` percent-encoded, so `#`, `?` or `%` in a name cannot cut or change the path.
+fn path_part(branch: &str) -> String {
+    branch
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
 /// The read on its thread.
 fn read(gh: &str, t: &Target, cancel: &AtomicBool) -> std::result::Result<Found, String> {
+    let branch = path_part(&t.branch);
     let path = format!(
-        "repos/{}/branches/{}/protection/required_status_checks",
-        t.repo, t.branch
+        "repos/{}/branches/{branch}/protection/required_status_checks",
+        t.repo
     );
     let protection = match run_gh(gh, &["api", &path], cancel) {
         Ok(out) => {
@@ -303,7 +328,7 @@ fn read(gh: &str, t: &Target, cancel: &AtomicBool) -> std::result::Result<Found,
         Err(GhError::Failed(f)) if not_found(&f) => Vec::new(),
         Err(e) => return Err(format!("reading {path}: {}", failure(e))),
     };
-    let path = format!("repos/{}/rules/branches/{}", t.repo, t.branch);
+    let path = format!("repos/{}/rules/branches/{branch}", t.repo);
     let out = run_gh(gh, &["api", "--paginate", &path], cancel)
         .map_err(|e| format!("reading {path}: {}", failure(e)))?;
     let mut rulesets = Vec::new();
@@ -384,26 +409,26 @@ impl RequiredChecks {
         }
         let followed = super::prwatch::followed(w.conn(), None)?;
         let now = Instant::now();
-        let mut due = None;
+        let mut due = Vec::new();
         for t in targets(w.conn())? {
             let landed = newest_landing(w.conn(), &t.slug)?;
-            let go = match self.last.get(&t.slug) {
-                None => true,
-                Some((read, after, at)) => {
+            let (go, at) = match self.last.get(&t.slug) {
+                None => (true, None),
+                Some((read, after, at)) => (
                     *read != t
                         || landed > *after
                         || (now.duration_since(*at) >= self.interval
                             && followed
                                 .iter()
-                                .any(|f| f.repo.eq_ignore_ascii_case(&t.repo)))
-                }
+                                .any(|f| f.repo.eq_ignore_ascii_case(&t.repo))),
+                    Some(*at),
+                ),
             };
             if go {
-                due = Some((t, landed));
-                break;
+                due.push((at, t, landed));
             }
         }
-        let Some((target, landed)) = due else {
+        let Some((target, landed)) = oldest(due) else {
             return Ok(());
         };
         let (tx, rx) = channel();
@@ -548,6 +573,36 @@ fn write(w: &StateWriter, t: &Target, got: std::result::Result<Found, String>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_branch_name_cannot_cut_the_api_path() {
+        assert_eq!(path_part("main"), "main");
+        assert_eq!(path_part("release/1.x"), "release/1.x");
+        assert_eq!(path_part("release#1"), "release%231");
+        assert_eq!(path_part("a?b%c d"), "a%3Fb%25c%20d");
+        assert_eq!(path_part("ä"), "%C3%A4");
+    }
+
+    #[test]
+    fn the_project_due_longest_is_read_first() {
+        let t = |s: &str| Target {
+            slug: s.into(),
+            repo: format!("o/{s}"),
+            branch: "main".into(),
+        };
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        // Never read comes first, whatever the order of the ids.
+        let got = oldest(vec![(Some(now), t("a"), ()), (None, t("b"), ())]);
+        assert_eq!(got.map(|(t, _)| t.slug).as_deref(), Some("b"));
+        // Of those read, the one read longest ago, not the first by id.
+        let got = oldest(vec![(Some(later), t("a"), ()), (Some(now), t("b"), ())]);
+        assert_eq!(got.map(|(t, _)| t.slug).as_deref(), Some("b"));
+        // Equal: the first by id.
+        let got = oldest(vec![(None, t("a"), ()), (None, t("b"), ())]);
+        assert_eq!(got.map(|(t, _)| t.slug).as_deref(), Some("a"));
+        assert!(oldest::<()>(Vec::new()).is_none());
+    }
 
     #[test]
     fn the_setting_is_a_list_of_names() {
