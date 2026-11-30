@@ -2042,7 +2042,7 @@ pub(super) fn notice_untasked(
 /// the person deals with the secretary only, so the secretary hears of it in the act's own
 /// transaction. Tied to `task` when the act has one. The callers write it only for the role
 /// `person`; the secretary's own acts are not told back to it.
-pub(super) fn person_act(
+pub(crate) fn person_act(
     w: &StateWriter,
     task: Option<&str>,
     body: &str,

@@ -1068,13 +1068,18 @@ fn approval_key_make() -> Result<(), Failure> {
         ))
     } else {
         with_ledger(&dir, |w| {
-            w.append_event(&crate::db::writer::NewEvent {
-                kind: "approval_key_made",
-                actor: Some("person"),
-                payload: Some(&payload),
-                ..Default::default()
-            })
-            .map_err(|e| (ErrorKind::Internal, e.to_string()))
+            let id = w
+                .append_event(&crate::db::writer::NewEvent {
+                    kind: "approval_key_made",
+                    actor: Some("person"),
+                    payload: Some(&payload),
+                    ..Default::default()
+                })
+                .map_err(|e| (ErrorKind::Internal, e.to_string()))?;
+            // Issue 702: the secretary hears of it in the same transaction (Issue 612).
+            daemon::door::person_act(w, None, &made_notice(&key, id, &payload))
+                .map_err(|e| (ErrorKind::Internal, e.to_string()))?;
+            Ok(id)
         })
         .map_err(|(_, e)| e)
     };
@@ -1103,6 +1108,24 @@ fn approval_key_make() -> Result<(), Failure> {
     say(&shown);
     say(&recorded);
     Ok(())
+}
+
+/// The notice to the secretary of the key `approval-key --make` made and recorded as event `id`
+/// (Issue 702): its path and its line for `.github/acceptance-approvers`, or why that line could
+/// not be read.
+fn made_notice(key: &Path, id: i64, payload: &serde_json::Value) -> String {
+    let line = match payload["public"].as_str() {
+        Some(line) => format!("Its line for .github/acceptance-approvers: {line}"),
+        None => format!(
+            "Its line for .github/acceptance-approvers could not be read: {}",
+            payload["public_error"].as_str().unwrap_or("-")
+        ),
+    };
+    format!(
+        "The person made the approval key at {} with makiba approval-key --make (event {id}, \
+         approval_key_made). {line}",
+        key.display()
+    )
 }
 
 /// Append the record `payload` of `approval-key --make` to `log` (mode 0600), with the time and
