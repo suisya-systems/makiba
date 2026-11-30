@@ -437,6 +437,26 @@ What follows (screen.md section 5): M3 passes: the page is built and the app fra
 
 If it fails: nothing in makiba changes. The result picks the row of section 5's table that Issue 404's design follows.
 
+### P18. A path rule loads in a worker's worktree on Read or Edit of a matching file (Issue 547)
+
+Why: docs/design/lessons.md section 5.1 delivers a lesson whose trigger is a set of files as a Claude Code rule, `.claude/rules/<pattern>.md` with `paths` globs, loaded when the agent reads or edits a matching file. Claude Code's documentation says so; nothing had measured it on the pinned version in a worker's worktree, under the worker's hooks, sandbox and the masks its launch puts over `.claude/` (build Issue 4 of lessons.md section 8).
+
+Unlike the other probes, this one runs from inside an agent: the condition to measure is a worker's own session, which a script started from a person's login shell does not reproduce. So it has no script under `scripts/probes/`; a worker runs the steps in its own worktree.
+
+Steps, in a worker's worktree (`<wt>`), each probe rule a new file with a marker line no other file holds:
+
+1. With the Bash tool, write `<wt>/.claude/rules/probe-a.md`: front matter `paths:` with one entry `"probe-a/**"`, and a body of one marker line. Write `<wt>/probe-a/target.txt`. Read it with the Read tool. Expected: the turn carries the rule's body (front matter removed) as `Contents of <wt>/.claude/rules/probe-a.md`.
+2. The same with `probe-b/**`, but first Read a file that matches no rule (`Cargo.toml`), then Edit `probe-b/t.txt` (not read before). Expected: no rule after the Read; the rule's body after the Edit.
+3. The same with `probe-c/**`, but read and change `probe-c/t.txt` only with Bash (`cat`, `sed -i`). Measures whether a Bash read counts.
+4. A rule with two `paths` entries, a glob and an exact file; Read the file of the second entry. Expected: loaded.
+5. A copy of the real rule with its `paths` moved to probe folders (`probe-i/**`, `probe-j/anomalies.rs`); Read a file two levels under `probe-i/`. Expected: its whole body loaded.
+6. A rule written with the Write tool rather than Bash; Read a matching file. Measures whether a rule the session wrote itself is shown again.
+7. Remove the probe rules and files by their literal paths.
+
+Pass: steps 1, 2, 4 and 5 load the rule, and step 2's Read of an unmatched file does not. Steps 3 and 6 are measurements: they say what the rule does not reach.
+
+If it fails: a path rule does not reach a worker, and the form `rule` of lessons.md section 5.1 falls back to a role item in `roles/worker/rules.md` naming the files ("when you change src/db/ ..."); its first case is `sqlite-state-db-changes`.
+
 ## 3. If a move to Orca is considered
 
 Not part of this plan's work. herdr-core is the base (plan.md section 3.1), and Orca's orchestration is not used whatever these checks say. They are kept for the day one of the reasons listed there applies, and they concern Orca only as a base: its terminals, its status, its notifications.

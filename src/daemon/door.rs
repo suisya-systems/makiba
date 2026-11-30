@@ -206,7 +206,7 @@ fn status_of(r: &Response) -> Option<&'static str> {
 }
 
 /// A verb that has a tool for agents (spec section 12: all but `up`, `down`, `base`, `config`,
-/// `gate`, `events`, `approval-key`, `holder-cost`).
+/// `gate`, `events`, `approval-key`, `holder-cost`, `screen`).
 pub fn has_tool(v: Verb) -> bool {
     !matches!(
         v,
@@ -218,6 +218,7 @@ pub fn has_tool(v: Verb) -> bool {
             | Verb::Events
             | Verb::ApprovalKey
             | Verb::HolderCost
+            | Verb::Screen
     )
 }
 
@@ -3148,7 +3149,34 @@ fn note(w: &StateWriter, actor: &str, args: &Value) -> Response {
         .conn()
         .query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))
         .map_err(internal)?;
-    let mut body = format!("Task: {task}\n\n{text}");
+    // Issue 546: the run's Issue, `<owner/name>#<n>`, from its `<slug>#<n>` and the project's
+    // GitHub URL; none when it has no Issue or its project no such URL.
+    let issues: Vec<String> = {
+        let c = w.conn();
+        let mut q = c
+            .prepare(
+                "SELECT j.value, p.origin_url FROM runs r
+                   JOIN json_each(CASE WHEN json_valid(r.issue_refs) THEN r.issue_refs ELSE '[]' END) j
+                   LEFT JOIN projects p ON p.slug = substr(j.value, 1, instr(j.value, '#') - 1)
+                  WHERE r.task_id = ?1 ORDER BY j.key",
+            )
+            .map_err(internal)?;
+        let rows = q
+            .query_map([task], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .map_err(internal)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(internal)?;
+        rows.into_iter()
+            .filter_map(|(r, url)| {
+                let (_, n) = r.rsplit_once('#')?;
+                let repo = super::triage::owner_repo_from_url(url.as_deref()?)?;
+                Some(format!("Issue: {repo}#{n}\n"))
+            })
+            .collect()
+    };
+    let mut body = format!("Task: {task}\n{}\n{text}", issues.concat());
     if !body.ends_with('\n') {
         body.push('\n');
     }
