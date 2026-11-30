@@ -2,7 +2,7 @@
 //! worktree prepared by `makibad` refuses a commit that adds a line shaped like a token, in a file
 //! or in the message; a benign commit lands; the hooks path is absolute, outside the worktree and
 //! denied for write in the run's settings; a missing scanner refuses with the path it misses; and
-//! the line in `lines.md` names the hook, which the binary knows.
+//! the line in `src/lines.rs` names the hook, which the binary knows.
 //!
 //! The token-shaped test data is joined from two halves at run time, so that no file in the
 //! repository holds a line a scanner would flag.
@@ -305,17 +305,11 @@ fn a_missing_scanner_refuses_the_commit_and_names_its_path() {
 
 #[test]
 fn the_line_in_lines_md_names_the_scanner_and_the_binary_knows_it() {
-    let doc = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/lines/L-K12.md"),
-    )
-    .unwrap();
-    let row = doc
-        .lines()
-        .find(|l| l.starts_with("| L-K12 "))
-        .expect("lines.md has no row L-K12");
-    assert!(row.contains("`hook pre-commit`"), "{row}");
-    assert!(!row.contains("Open: #136"), "{row}");
-    assert!(row.contains("#140") && row.contains("#231"), "{row}");
+    use makiba::lines::{self, Holder};
+    // The holders are kept in src/lines.rs (Issue 1127).
+    let held = lines::entry(lines::L_K12).holders;
+    assert!(held.contains(&Holder::Hook("pre-commit")), "{held:?}");
+    assert!(!held.contains(&Holder::Open(Some(136))), "{held:?}");
 
     // The binary knows the hook: it does not answer with its usage line.
     let dir = tempfile::tempdir().unwrap();

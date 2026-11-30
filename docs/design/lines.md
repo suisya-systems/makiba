@@ -1,6 +1,6 @@
 # Lines makiba holds
 
-Status: checked by `tests/role_settings.rs` (Issue M4-3): every reference in the last column names a role settings entry, a hook, a test or an Issue that exists.
+Status: the ids, statements and holders of the lines and steps, and the silent deny rules with their reasons, are kept in `src/lines.rs` (Issue 1127); `tests/lines_registry.rs` and `tests/role_settings.rs` check that every holder it names is a role settings entry, a hook, a test or an Issue that exists. The holder column below repeats them with each row's history and limits; until the documents move (a later slice of Issue 1114), a change of holder is made in both.
 
 These are the lines of paddock's predecessor inventory (section 6.2), the things that must not happen, with what holds each in makiba. "Kept" lines (L-K) were held in claude-org-ja and paddock and are carried; "New" lines (L-N) exist because the base that runs the terminals is not a sandbox or a permission broker. A rule in a role's rules file (`roles/<role>/rules.md`) says the same to the agent, but a rule alone does not count as a holder: each line is held by a setting, a hook or a test, or names the Issue that will hold it (`Open`).
 
@@ -17,7 +17,7 @@ One file per line in [lines/](lines/) (Issue 586), each a table of one row with 
 
 ## Steps decided for a task or a range
 
-Steps the person or a skill decided for a task or a range, written in a brief or a skill, that the lines above do not cover (Issue 667, goal G5). Each names what holds it outside the agent, read as the references above, or `Open` where only the brief's text holds it today. `tests/suite_grant.rs::lines_md_lists_the_steps_with_a_holder_or_open` checks that every reference of the last column exists.
+Steps the person or a skill decided for a task or a range, written in a brief or a skill, that the lines above do not cover (Issue 667, goal G5). Each names what holds it outside the agent, read as the references above, or `Open` where only the brief's text holds it today. The steps' holders are kept in `src/lines.rs` (Issue 1127), where `tests/role_settings.rs` and `tests/lines_registry.rs` check that each exists.
 
 | Step | Decided in | Held by |
 | --- | --- | --- |
@@ -45,7 +45,7 @@ Steps the person or a skill decided for a task or a range, written in a brief or
 
 ## Deny rules that refuse without a reason
 
-Claude Code refuses a call that a `permissions.deny` rule of a role's settings matches with only "Permission to use ... has been denied": the rule is not named (Issue 306). A role's `PreToolUse` hooks run before those rules, so a rule refuses silently only what the hooks let through. Each rule of the worker's, the secretary's and the curator's settings is listed here with why it stays; `tests/hook_refusal_names.rs` checks that the list and the settings agree. No role keeps a rule on the text of a git commit command (Issue 300): such a rule matched a commit message holding the flag's letters too and refused it with no reason; git's own prepare-commit-msg and the no-verify hooks hold the flag instead (L-K3).
+Claude Code refuses a call that a `permissions.deny` rule of a role's settings matches with only "Permission to use ... has been denied": the rule is not named (Issue 306). A role's `PreToolUse` hooks run before those rules, so a rule refuses silently only what the hooks let through. Each rule of the worker's, the secretary's and the curator's settings is listed here with why it stays, and in `SILENT_DENY_RULES` of `src/lines.rs` (Issue 1127); `tests/hook_refusal_names.rs` checks that that list and the settings agree. No role keeps a rule on the text of a git commit command (Issue 300): such a rule matched a commit message holding the flag's letters too and refused it with no reason; git's own prepare-commit-msg and the no-verify hooks hold the flag instead (L-K3).
 
 - `Bash(git push:*)`: the push hook refuses every git push it reads first, naming itself and L-K2. The rule matches the start of a command as Claude Code splits it, not text inside a message, so it is silent only on a spelling the hook does not read, where it is a second layer.
 - `Bash(hc:*)`, `Bash(herdr-core:*)`, `Bash(herdr-app:*)`: the same, after the base hook, which refuses the base's commands naming itself and L-N2.

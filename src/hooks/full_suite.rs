@@ -15,9 +15,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// The line held by asking first.
-const ASK: &str = "S-1";
+const ASK: crate::lines::Id = crate::lines::S_1;
 /// The line held by one suite at a time.
-const ONE: &str = "S-2";
+const ONE: crate::lines::Id = crate::lines::S_2;
 
 /// The options of `cargo test` and `cargo nextest run` that narrow a run to some targets.
 const NARROW: &[&str] = &[

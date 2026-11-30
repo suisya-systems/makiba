@@ -123,7 +123,7 @@ pub(super) fn staged() -> Result<Vec<(String, String)>, String> {
 }
 
 /// The line the scanner holds.
-const LINE: &str = "L-K12";
+const LINE: crate::lines::Id = crate::lines::L_K12;
 
 fn check(name: &str, args: &[String]) -> Result<(), Refusal> {
     let found = if name == "commit-msg" || name == "applypatch-msg" {
@@ -184,7 +184,7 @@ pub fn main(name: &str, args: &[String]) -> ExitCode {
 pub const FLAG_HOOK: &str = "prepare-commit-msg";
 
 /// The line the flag check holds.
-const FLAG_LINE: &str = "L-K3";
+const FLAG_LINE: crate::lines::Id = crate::lines::L_K3;
 
 /// git commit's short options that take a value (required `m F C c t`, stuck-optional `S u`):
 /// what follows one of them in a bundle is its value.

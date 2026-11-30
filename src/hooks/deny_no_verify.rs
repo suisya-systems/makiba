@@ -23,7 +23,7 @@ use super::shell;
 use serde_json::Value;
 
 /// The line this hook holds.
-const LINE: &str = "L-K3";
+const LINE: crate::lines::Id = crate::lines::L_K3;
 
 /// What a commit whose message holds the flag's letters does instead.
 const REMEDY: &str =
