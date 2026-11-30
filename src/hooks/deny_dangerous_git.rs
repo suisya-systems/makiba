@@ -171,61 +171,78 @@ pub fn check(payload: &Value) -> Result<(), super::Refusal> {
     if let Some((matched, why)) = shell::unreadable_at(&command) {
         return Err(super::Refusal::new(LINE, matched, why));
     }
-    // Expanded, and as written, since the expansion can read a value the shell would not give
-    // (Issue 1126): a command either reading refuses is refused.
-    let (Ok(expanded), Ok(written)) = (
-        words::commands(&command),
-        words::commands_as_written(&command),
-    ) else {
-        return check_text(&command);
-    };
+    match check_line(&command, 0) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err((shown, why))) => Err(super::Refusal::new(LINE, shown, why)),
+        Err(words::Lost) => check_text(&command),
+    }
+}
+
+/// How deep an alias may stand for another alias's call before the hook stops reading.
+const ALIAS_DEPTH: usize = 8;
+
+/// The git calls of the command line `text`: `Err(Lost)` when it cannot be cut into words, else
+/// the first refusal, with the command as written. Each call is read with the known variables
+/// expanded and as written, since the expansion can read a value the shell would not give
+/// (Issue 1126): a command either reading refuses is refused.
+#[allow(clippy::type_complexity)]
+fn check_line(text: &str, depth: usize) -> Result<Result<(), (String, String)>, words::Lost> {
+    let expanded = words::commands(text)?;
+    let written = words::commands_as_written(text)?;
     for c in expanded.iter().chain(&written) {
         for at in c.calls("git") {
-            let f: Vec<&str> = c.words[at..].iter().map(|w| w.value.as_str()).collect();
-            check_call(&f).map_err(|why| super::Refusal::new(LINE, c.shown(), why))?;
+            let f: Vec<String> = c.words[at..].iter().map(|w| w.value.clone()).collect();
+            if let Err(why) = check_call(&f, depth) {
+                return Ok(Err((c.shown(), why)));
+            }
         }
     }
-    Ok(())
+    Ok(Ok(()))
 }
 
 /// One git call of the command's own words, `f[0]` naming git (maybe by a path). Its subcommand
 /// is the first word after git's options and their values, and only that subcommand's checks
 /// apply, so a word of a message is never read as a subcommand. Each word stays one word: a blank
 /// inside it is read as `_`, so a message is never searched for flags. An alias the call defines
-/// (`-c alias.x=...`, `config alias.x ...`) is read as the git call it stands for. A subcommand
-/// the reader cannot know (`$X`, `$(…)`) is looked for among all the call's words, as the text
-/// reading did.
-fn check_call(f: &[&str]) -> Result<(), String> {
+/// (`-c alias.x=...`, `config alias.x ...`) is read as the call it stands for, with the call's
+/// words after it when the call runs it. A subcommand the reader cannot know (`$X`, `$(…)`) is
+/// looked for among all the call's words, as the text reading did.
+fn check_call(f: &[String], depth: usize) -> Result<(), String> {
+    if depth > ALIAS_DEPTH {
+        return Err("an alias that stands for other aliases this deep cannot be read; run the command by its own name".into());
+    }
     let flat = std::iter::once("git".to_string())
         .chain(f[1..].iter().map(|w| w.replace(char::is_whitespace, "_")))
         .collect::<Vec<_>>()
         .join(" ");
     let mut j = 1;
-    let mut aliases = Vec::new();
+    // (name, text) of each alias the call defines.
+    let mut aliases: Vec<(String, String)> = Vec::new();
     while j < f.len() && f[j].starts_with('-') {
-        let value = match f[j] {
-            "-c" => f.get(j + 1).copied(),
+        let value = match f[j].as_str() {
+            "-c" => f.get(j + 1).map(String::as_str),
             w => w.strip_prefix("-c"),
         };
-        if let Some(text) = value.and_then(|v| v.strip_prefix("alias.")) {
-            aliases.extend(text.split_once('=').map(|(_, t)| t.to_string()));
+        if let Some(def) = value.and_then(|v| v.strip_prefix("alias.")) {
+            aliases.extend(
+                def.split_once('=')
+                    .map(|(n, t)| (n.to_string(), t.to_string())),
+            );
         }
-        j += if shell::git_takes_value(f[j]) { 2 } else { 1 };
+        j += if shell::git_takes_value(&f[j]) { 2 } else { 1 };
     }
-    let Some(&sub) = f.get(j) else {
+    let Some(sub) = f.get(j) else {
         return Ok(());
     };
     if sub == "config"
         && let Some(k) = f[j + 1..].iter().position(|w| w.starts_with("alias."))
     {
-        aliases.push(f[j + 2 + k..].join(" "));
+        let name = f[j + 1 + k].trim_start_matches("alias.").to_string();
+        aliases.push((name, f[j + 2 + k..].join(" ")));
     }
-    for text in &aliases {
-        // git splits an alias's text into words itself; a `!` alias runs it in a shell.
-        match text.strip_prefix('!') {
-            Some(shell_text) => check_flat(&shell::plain_git(shell_text))?,
-            None => check_flat(&format!("git {text}"))?,
-        }
+    for (name, text) in &aliases {
+        let args: &[String] = if name == sub { &f[j + 1..] } else { &[] };
+        check_alias(text, args, depth)?;
     }
     if sub.contains(['$', '`']) {
         return check_flat(&flat);
@@ -238,7 +255,7 @@ fn check_call(f: &[&str]) -> Result<(), String> {
     check_with(&flat, &|s| s == sub, &|s| {
         let mut out: Vec<String> = aliases
             .iter()
-            .filter(|t| t.contains(s))
+            .filter(|(_, t)| t.contains(s))
             .map(|_| "__alias__".to_string())
             .collect();
         if s == sub {
@@ -246,6 +263,71 @@ fn check_call(f: &[&str]) -> Result<(), String> {
         }
         out
     })
+}
+
+/// The alias text `text` run with the words `args` after it, as git runs it: a `!` alias is a
+/// shell command line the words are appended to; any other is split by git's own quoting rules
+/// into git's words.
+fn check_alias(text: &str, args: &[String], depth: usize) -> Result<(), String> {
+    if let Some(line) = text.strip_prefix('!') {
+        let mut line = line.to_string();
+        for a in args {
+            line.push_str(&format!(" '{}'", a.replace('\'', r"'\''")));
+        }
+        return match check_line(&line, depth + 1) {
+            Ok(verdict) => verdict.map_err(|(_, why)| why),
+            Err(words::Lost) => check_flat(&shell::plain_git(&line)),
+        };
+    }
+    let Some(split) = git_split(text) else {
+        return check_flat(&format!("git {text}"));
+    };
+    let f: Vec<String> = std::iter::once("git".to_string())
+        .chain(split)
+        .chain(args.iter().cloned())
+        .collect();
+    check_call(&f, depth + 1)
+}
+
+/// `text` split into words as git splits an alias (its `split_cmdline`): at blanks outside
+/// quotes, single and double quotes removed, a backslash outside single quotes taking the next
+/// character as it is. `None` for a quote that does not close or a backslash at the end.
+fn git_split(text: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut quote: Option<char> = None;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match (c, quote) {
+            ('\\', q) if q != Some('\'') => {
+                word.push(chars.next()?);
+                started = true;
+            }
+            ('\'' | '"', None) => {
+                quote = Some(c);
+                started = true;
+            }
+            (c, Some(q)) if c == q => quote = None,
+            (c, None) if c.is_whitespace() => {
+                if started {
+                    out.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            (c, _) => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if started {
+        out.push(word);
+    }
+    Some(out)
 }
 
 /// The hook as it read the command before Issue 1093, for a command that cannot be cut into
@@ -390,4 +472,40 @@ fn check_with(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check;
+    use serde_json::json;
+
+    fn code(command: &str) -> i32 {
+        match check(&json!({"tool_name": "Bash", "tool_input": {"command": command}})) {
+            Ok(()) => 0,
+            Err(_) => 2,
+        }
+    }
+
+    /// Issue 1093's diff review: an alias the call defines is read with the call's words after
+    /// it, and split by git's own quoting rules.
+    #[test]
+    fn an_alias_is_read_with_its_arguments_and_gits_quoting() {
+        for command in [
+            "git -c alias.r='reset' r --hard",
+            "git -c alias.r='reset \"--hard\"' r",
+            "git -c alias.r='reset \\--hard' r",
+            "git -c alias.r='!git reset' r --hard",
+            "git -c alias.r='!git reset \"--hard\"' r",
+            "git -c alias.k=checkout k -- src",
+        ] {
+            assert_eq!(code(command), 2, "{command}");
+        }
+        for command in [
+            "git -c alias.r=reset r --soft HEAD~1",
+            "git -c alias.c=commit c -m 'reset --hard'",
+            "git -c alias.st=status st",
+        ] {
+            assert_eq!(code(command), 0, "{command}");
+        }
+    }
 }
