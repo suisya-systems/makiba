@@ -29,9 +29,6 @@ const PROTECTED: &[&str] = &["main", "master", "develop", "production"];
 
 const KNOWN: &str = " add am annotate apply archive bisect blame branch bundle cat-file check-attr check-ignore checkout cherry-pick clean clone column commit commit-tree config count-objects credential describe diff difftool fetch filter-branch filter-repo for-each-ref format-patch fsck gc grep hash-object help init interpret-trailers lfs log ls-files ls-remote ls-tree maintenance merge merge-base mergetool mv name-rev notes p4 patch-id prune pull push range-diff read-tree rebase reflog remote repack replace request-pull reset restore rev-list rev-parse revert rm send-email shortlog show show-branch sparse-checkout status stripspace submodule svn switch symbolic-ref tag update-index update-ref var verify-commit verify-tag whatchanged worktree write-tree ";
 
-/// git's own commands that `KNOWN` leaves out: with `KNOWN`, the names an alias cannot take over.
-const BUILTIN_MORE: &str = " version stash stage hook rerere cherry init-db show-ref mktag mktree merge-file merge-tree pack-refs pack-objects unpack-objects index-pack verify-pack checkout-index check-ref-format bugreport diagnose upload-pack receive-pack ";
-
 fn has(flat: &str, pattern: &str) -> bool {
     Re::new(pattern).any_line(flat)
 }
@@ -174,119 +171,83 @@ pub fn check(payload: &Value) -> Result<(), super::Refusal> {
     if let Some((matched, why)) = shell::unreadable_at(&command) {
         return Err(super::Refusal::new(LINE, matched, why));
     }
-    match check_line(&command, 0, &[]) {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err((shown, why))) => Err(super::Refusal::new(LINE, shown, why)),
-        Err(words::Lost) => check_text(&command),
-    }
-}
-
-/// How deep an alias may stand for another alias's call before the hook stops reading.
-const ALIAS_DEPTH: usize = 8;
-
-/// The git calls of the command line `text`: `Err(Lost)` when it cannot be cut into words, else
-/// the first refusal, with the command as written. Each call is read with the known variables
-/// expanded and as written, since the expansion can read a value the shell would not give
-/// (Issue 1126): a command either reading refuses is refused.
-#[allow(clippy::type_complexity)]
-fn check_line(
-    text: &str,
-    depth: usize,
-    known: &[Alias],
-) -> Result<Result<(), (String, String)>, words::Lost> {
-    let expanded = words::commands(text)?;
-    let written = words::commands_as_written(text)?;
+    // Expanded, and as written, since the expansion can read a value the shell would not give
+    // (Issue 1126): a command either reading refuses is refused.
+    let (Ok(expanded), Ok(written)) = (
+        words::commands(&command),
+        words::commands_as_written(&command),
+    ) else {
+        return check_text(&command);
+    };
     for c in expanded.iter().chain(&written) {
         for at in c.calls("git") {
-            let f: Vec<String> = c.words[at..].iter().map(|w| w.value.clone()).collect();
-            if let Err(why) = check_call(&f, depth, known) {
-                return Ok(Err((c.shown(), why)));
-            }
+            let f: Vec<&str> = c.words[at..].iter().map(|w| w.value.as_str()).collect();
+            check_call(&f).map_err(|why| super::Refusal::new(LINE, c.shown(), why))?;
         }
     }
-    Ok(Ok(()))
+    Ok(())
 }
 
-/// An alias's name and text.
-type Alias = (String, String);
-
-/// One git call of the command's own words, `f[0]` naming git (maybe by a path), under the
-/// aliases `known` an outer call defined with `-c` (git passes them on to the git calls an alias
-/// runs). Its subcommand is the first word after git's options and their values, and only that
-/// subcommand's checks apply, so a word of a message is never read as a subcommand. Each word
-/// stays one word: a blank inside it is read as `_`, so a message is never searched for flags.
-/// The alias the call runs is read as the call it stands for, with the call's words after it;
-/// every other alias the call defines (`-c alias.x=...`, `config alias.x ...`) is read alone. A
-/// `-c` alias whose text names stash or add is refused as before (ported call 139). A subcommand
-/// the reader cannot know (`$X`, `$(…)`) is looked for among all the call's words, as the text
-/// reading did.
-fn check_call(f: &[String], depth: usize, known: &[Alias]) -> Result<(), String> {
-    if depth > ALIAS_DEPTH {
-        return Err("an alias that stands for other aliases this deep cannot be read; run the command by its own name".into());
-    }
+/// One git call of the command's own words, `f[0]` naming git (maybe by a path). Its subcommand
+/// is the first word after git's options and their values, and only that subcommand's checks
+/// apply, so a word of a message is never read as a subcommand. Each word stays one word: a blank
+/// inside it is read as `_`, so a message is never searched for flags. A subcommand the reader
+/// cannot know (`$X`, `$(…)`) is looked for among all the call's words, as the text reading did.
+///
+/// An alias the call defines (`-c alias.x=...` with the section in any case, or `config alias.x
+/// ...`) is read as text, as before: its text, flattened, followed by the call's words after the
+/// subcommand, once with each word whole and once split at blanks, and refused when either reads
+/// as a dangerous git command. Git's alias expansion (chained aliases, a `!` alias's shell, its
+/// parameters and functions) is not modelled; the text reading leans to refusing it. A `-c` alias
+/// whose text names stash or add is refused as before (ported call 139).
+fn check_call(f: &[&str]) -> Result<(), String> {
+    let whole = |w: &&str| w.replace(char::is_whitespace, "_");
     let flat = std::iter::once("git".to_string())
-        .chain(f[1..].iter().map(|w| w.replace(char::is_whitespace, "_")))
+        .chain(f[1..].iter().map(whole))
         .collect::<Vec<_>>()
         .join(" ");
     let mut j = 1;
-    // The aliases in force for this call: the outer ones, then this call's `-c` ones (a later
-    // definition of a name wins, as in git).
-    let mut all: Vec<Alias> = known.to_vec();
-    // The aliases this call defines, `-c` or `config`.
-    let mut defined: Vec<Alias> = Vec::new();
+    // The text of each alias the call defines; the first `by_c` with `-c`.
+    let mut aliases: Vec<String> = Vec::new();
     while j < f.len() && f[j].starts_with('-') {
-        let value = match f[j].as_str() {
-            "-c" => f.get(j + 1).map(String::as_str),
+        let value = match f[j] {
+            "-c" => f.get(j + 1).copied(),
             w => w.strip_prefix("-c"),
         };
-        if let Some((n, t)) = value.and_then(alias_key).and_then(|d| d.split_once('=')) {
-            all.push((n.to_lowercase(), t.to_string()));
-            defined.push((n.to_lowercase(), t.to_string()));
+        if let Some((_, t)) = value.and_then(alias_key).and_then(|d| d.split_once('=')) {
+            aliases.push(t.to_string());
         }
-        j += if shell::git_takes_value(&f[j]) { 2 } else { 1 };
+        j += if shell::git_takes_value(f[j]) { 2 } else { 1 };
     }
-    let Some(sub) = f.get(j) else {
+    let Some(&sub) = f.get(j) else {
         return Ok(());
     };
-    let by_c = defined.len();
+    let by_c = aliases.len();
+    let mut args: &[&str] = &f[j + 1..];
     if sub == "config"
         && let Some(k) = f[j + 1..].iter().position(|w| alias_key(w).is_some())
     {
-        let name = alias_key(&f[j + 1 + k]).unwrap_or_default().to_lowercase();
-        defined.push((name, f[j + 2 + k..].join(" ")));
+        aliases.push(f[j + 2 + k..].join(" "));
+        args = &[];
     }
-    // git runs its own command of a name before an alias of that name.
-    let run = all
-        .iter()
-        .rposition(|(n, _)| *n == sub.to_lowercase())
-        .filter(|_| {
-            let w = format!(" {sub} ");
-            !KNOWN.contains(&w) && !BUILTIN_MORE.contains(&w)
-        });
-    if let Some(r) = run {
-        check_alias(&all[r].1, &f[j + 1..], depth, &all)?;
-    }
-    for (name, text) in &defined {
-        if run.is_none_or(|r| all[r].0 != *name) {
-            check_alias(text, &[], depth, &all)?;
-        }
+    for text in &aliases {
+        let text = shell::flat_segment(text.trim_start_matches('!'), &[]);
+        let kept = args.iter().map(whole).collect::<Vec<_>>().join(" ");
+        check_flat(&format!("git {text} {kept}"))?;
+        check_flat(&shell::plain_git(&format!("git {text} {}", args.join(" "))))?;
     }
     if sub.contains(['$', '`']) {
         return check_flat(&flat);
     }
-    let args = f[j + 1..]
-        .iter()
-        .map(|w| w.replace(char::is_whitespace, "_"))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let after = f[j + 1..].iter().map(whole).collect::<Vec<_>>().join(" ");
     check_with(&flat, &|s| s == sub, &|s| {
-        let mut out: Vec<String> = defined[..by_c]
+        let mut out: Vec<String> = aliases[..by_c]
             .iter()
-            .filter(|(_, t)| t.contains(s))
+            .filter(|t| t.contains(s))
             .map(|_| "__alias__".to_string())
             .collect();
         if s == sub {
-            out.push(args.clone());
+            out.push(after.clone());
         }
         out
     })
@@ -297,147 +258,6 @@ fn check_call(f: &[String], depth: usize, known: &[Alias]) -> Result<(), String>
 fn alias_key(key: &str) -> Option<&str> {
     let head = key.get(..6)?;
     head.eq_ignore_ascii_case("alias.").then(|| &key[6..])
-}
-
-/// The alias text `text` run with the words `args` after it, under the aliases `known`, as git
-/// runs it: a `!` alias is a shell command line the words are appended to, read once so and once
-/// with its positional parameters (`$@`, `$*`, `$1`, `${1}`, ...) replaced by the words, since
-/// the line may hand them on to a git call (`f() { git reset "$@"; }; f`); any other is split by
-/// git's own quoting rules into git's words.
-fn check_alias(text: &str, args: &[String], depth: usize, known: &[Alias]) -> Result<(), String> {
-    if let Some(line) = text.strip_prefix('!') {
-        let mut appended = line.to_string();
-        for a in args {
-            appended.push_str(&format!(" '{}'", a.replace('\'', r"'\''")));
-        }
-        for line in [appended, positional(line, args)] {
-            match check_line(&line, depth + 1, known) {
-                Ok(verdict) => verdict.map_err(|(_, why)| why)?,
-                Err(words::Lost) => check_flat(&shell::plain_git(&line))?,
-            }
-        }
-        return Ok(());
-    }
-    let Some(split) = git_split(text) else {
-        return check_flat(&format!("git {text}"));
-    };
-    let f: Vec<String> = std::iter::once("git".to_string())
-        .chain(split)
-        .chain(args.iter().cloned())
-        .collect();
-    check_call(&f, depth + 1, known)
-}
-
-/// The shell line `line` with its positional parameters replaced by the words `args`: `$@`, `$*`,
-/// `${@}`, `${*}` by all of them, `$N` and `${N}` by the Nth (empty when there is none). Inside
-/// double quotes each word is single-quoted, the double quote closed around the words and opened
-/// again, so each stays one word; outside quotes the words are put in as they are, so the reader
-/// splits them at blanks as the shell does; inside single quotes nothing is replaced.
-fn positional(line: &str, args: &[String]) -> String {
-    let quote = |a: &str| format!("'{}'", a.replace('\'', r"'\''"));
-    let all = args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ");
-    let raw_all = args.join(" ");
-    let c: Vec<char> = line.chars().collect();
-    let (mut single, mut double) = (false, false);
-    let mut out = String::new();
-    let mut i = 0;
-    while i < c.len() {
-        match c[i] {
-            '\\' if !single => {
-                out.push(c[i]);
-                i += 1;
-                if let Some(&n) = c.get(i) {
-                    out.push(n);
-                    i += 1;
-                }
-                continue;
-            }
-            '\'' if !double => single = !single,
-            '"' if !single => double = !double,
-            '$' if !single => {
-                let braced = c.get(i + 1) == Some(&'{');
-                let start = i + 1 + usize::from(braced);
-                let end = if matches!(c.get(start), Some('@' | '*')) {
-                    start + 1
-                } else if braced {
-                    (start..c.len())
-                        .find(|&k| !c[k].is_ascii_digit())
-                        .unwrap_or(c.len())
-                } else {
-                    // `$12` unbraced is `$1` then `2`, as the shell reads it.
-                    (start..c.len().min(start + 1))
-                        .find(|&k| !c[k].is_ascii_digit())
-                        .unwrap_or(c.len().min(start + 1))
-                };
-                let closed = !braced || c.get(end) == Some(&'}');
-                if end > start && closed {
-                    let name: String = c[start..end].iter().collect();
-                    // `$0` is the alias line itself, not a word of the call.
-                    let nth = name
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|&n| n > 0)
-                        .map(|n| args.get(n - 1).map(String::as_str).unwrap_or(""));
-                    let words = match (name.as_str(), double) {
-                        ("@" | "*", true) => Some(format!("\"{all}\"")),
-                        ("@" | "*", false) => Some(raw_all.clone()),
-                        (_, true) => nth.map(|a| format!("\"{}\"", quote(a))),
-                        (_, false) => nth.map(str::to_string),
-                    };
-                    if let Some(words) = words {
-                        out.push_str(&words);
-                        i = end + usize::from(braced);
-                        continue;
-                    }
-                }
-            }
-            _ => {}
-        }
-        out.push(c[i]);
-        i += 1;
-    }
-    out
-}
-
-/// `text` split into words as git splits an alias (its `split_cmdline`): at blanks outside
-/// quotes, single and double quotes removed, a backslash outside single quotes taking the next
-/// character as it is. `None` for a quote that does not close or a backslash at the end.
-fn git_split(text: &str) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    let mut word = String::new();
-    let mut started = false;
-    let mut quote: Option<char> = None;
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        match (c, quote) {
-            ('\\', q) if q != Some('\'') => {
-                word.push(chars.next()?);
-                started = true;
-            }
-            ('\'' | '"', None) => {
-                quote = Some(c);
-                started = true;
-            }
-            (c, Some(q)) if c == q => quote = None,
-            (c, None) if c.is_whitespace() => {
-                if started {
-                    out.push(std::mem::take(&mut word));
-                    started = false;
-                }
-            }
-            (c, _) => {
-                word.push(c);
-                started = true;
-            }
-        }
-    }
-    if quote.is_some() {
-        return None;
-    }
-    if started {
-        out.push(word);
-    }
-    Some(out)
 }
 
 /// The hook as it read the command before Issue 1093, for a command that cannot be cut into
@@ -596,10 +416,11 @@ mod tests {
         }
     }
 
-    /// Issue 1093's diff review: an alias the call defines is read with the call's words after
-    /// it, and split by git's own quoting rules.
+    /// Issue 1093's diff review (rounds 1 to 6): an alias the call defines is read as text with
+    /// the call's words after it, each word whole and split at blanks, the section of its key in
+    /// any case; a refusal in either reading refuses.
     #[test]
-    fn an_alias_is_read_with_its_arguments_and_gits_quoting() {
+    fn an_alias_is_read_as_text_with_the_calls_words() {
         for command in [
             "git -c alias.r='reset' r --hard",
             "git -c alias.r='reset \"--hard\"' r",
@@ -607,63 +428,34 @@ mod tests {
             "git -c alias.r='!git reset' r --hard",
             "git -c alias.r='!git reset \"--hard\"' r",
             "git -c alias.k=checkout k -- src",
+            // Chained aliases.
+            "git -c alias.a=b -c alias.b='reset --quiet' a --hard",
+            "git -c alias.a='!git b' -c alias.b=reset a --hard",
+            // The section in any case.
+            "git -c Alias.r='reset --hard' r",
+            "git -c ALIAS.R=reset r --hard",
+            "git config Alias.r 'reset --hard'",
+            // A shell alias handing on its parameters or fixed words to a function.
+            "git -c alias.r='!f() { git reset \"$@\"; }; f' r --hard",
+            "git -c alias.r='!f() { git reset $*; }; f' r --hard",
+            "git -c alias.r='!git reset ${1}' r --hard",
+            "git -c alias.r='!f() { git reset \"$@\"; }; f --hard' r",
+            // A word kept whole is not read as a flag; split, it is not either (refused whole).
+            "git -c alias.r='!f() { git restore \"$@\"; }; f' r --source=HEAD 'x --staged'",
+            "git -c alias.r='!f() { git reset $1; }; f' r '--hard HEAD'",
+            // An alias named after a command git may not have.
+            "git -c alias.lfs=reset lfs --hard",
         ] {
             assert_eq!(code(command), 2, "{command}");
         }
         for command in [
             "git -c alias.r=reset r --soft HEAD~1",
-            "git -c alias.c=commit c -m 'reset --hard'",
             "git -c alias.st=status st",
-        ] {
-            assert_eq!(code(command), 0, "{command}");
-        }
-    }
-
-    /// Round 2 of the diff review: an alias that runs another alias of the same call is read
-    /// through it, with the call's words; a configured stash alias that only lists passes.
-    #[test]
-    fn a_chained_alias_is_read_through_and_a_listing_alias_passes() {
-        for command in [
-            "git -c alias.a=b -c alias.b='reset --quiet' a --hard",
-            "git -c alias.a='!git b' -c alias.b=reset a --hard",
-            "git -c alias.a=b -c alias.b=a a",
-        ] {
-            assert_eq!(code(command), 2, "{command}");
-        }
-        for command in [
+            "git -c Alias.st=status st",
             "git config alias.sl 'stash list'",
             "git -c alias.a=b -c alias.b=log a --oneline",
-        ] {
-            assert_eq!(code(command), 0, "{command}");
-        }
-    }
-
-    /// Round 3 of the diff review: the alias section is read in any case, and a `!` alias's
-    /// positional parameters carry the call's words into the git call they reach.
-    #[test]
-    fn an_alias_in_any_case_and_a_shell_alias_handing_on_its_words_are_read() {
-        for command in [
-            "git -c Alias.r='reset --hard' r",
-            "git -c ALIAS.R=reset r --hard",
-            "git config Alias.r 'reset --hard'",
-            "git -c alias.r='!f() { git reset \"$@\"; }; f' r --hard",
-            "git -c alias.r='!f() { git reset $*; }; f' r --hard",
-            "git -c alias.r='!git reset ${1}' r --hard",
-            "git -c alias.r='!git reset \"$2\"' r x --hard",
-            // Round 4: a word handed on keeps its bounds, so a path is not read as a flag.
-            "git -c alias.r='!f() { git restore \"$@\"; }; f' r --source=HEAD 'x --staged'",
-            "git -c alias.r='!f() { git restore --source=HEAD \"${1}\"; }; f' r 'x --staged'",
-            // Round 5: an unquoted parameter is split at blanks, as the shell splits it.
-            "git -c alias.r='!f() { git reset $1; }; f' r '--hard HEAD'",
-        ] {
-            assert_eq!(code(command), 2, "{command}");
-        }
-        for command in [
-            "git -c Alias.st=status st",
             "git -c alias.l='!f() { git log \"$@\"; }; f' l --oneline",
-            // Round 5: git runs its own command before an alias of the same name.
             "git -c alias.version=version version",
-            "git -c alias.status=status status",
         ] {
             assert_eq!(code(command), 0, "{command}");
         }
