@@ -76,8 +76,8 @@ Tasks per line, text kinds only, and the line's holder that does not read the co
 
 | Line | Kinds | Tasks | Holder that does not read the command |
 | --- | --- | --- | --- |
-| L-K2 | (a), (b) under deny-push; (c) | 32 named; any of the 55 tasks of (a) or (b) may have been refused by deny-push too | no credential to push or write with is reachable from a worker's Bash, and the strict network list without GitHub's hosts |
-| L-K3 | (a), (b) under deny-dangerous-git and deny-no-verify | 21 named; the same 55 may have been refused by them too | origin's history is out of a worker's reach (no credential; makibad pushes only the run's branch); the ruleset is `Open: #242`; none for the worker's own uncommitted work |
+| L-K2 | (a), (b) under deny-push; (c) | 32 named; any of the 54 worker tasks of (a) or (b) may have been refused by deny-push too (the secretary has no deny-push) | no credential to push or write with is reachable from a worker's Bash, and the strict network list without GitHub's hosts |
+| L-K3 | (a), (b) under deny-dangerous-git, deny-no-verify and deny-no-verify-code-run | 21 named; any of the 55 tasks of (a) or (b) may have been refused by them too | origin's history is out of a worker's reach (no credential; makibad pushes only the run's branch); the ruleset is `Open: #242`; none for the worker's own uncommitted work |
 | L-N2 | (d) | 5 | the sandbox denies the base's socket and folders |
 | L-K6 | (e) | 4 | the sandbox's write surface, except the worker's own worktree, where the hook is the only layer |
 
@@ -95,7 +95,7 @@ Kind, hook as the note names it, line and verdict for each task; the note files 
 | r2-169 | 2026-11-22 | (d) unnamed, L-N2, needless; (a) unnamed, L-K2 / L-K3, needless | `archive/2026-11-22-read-surface-row-lifetimes.md` |
 | r3-299 | 2026-11-23 | (a) unnamed, L-K2 / L-K3, needless | `archive/2026-11-23-a-guard-shares-the-readers-grammar.md` |
 | r4-355 | 2026-11-23 | (c) unnamed, L-K2, needless | `archive/2026-11-23-bounded-runner-background-children.md` |
-| pr-test-first | 2026-11-23 | (b) unnamed (secretary), L-K2 / L-K3, needless; (a) unnamed (secretary), L-K2 / L-K3, needless | `archive/2026-11-23-guard-irreversible-order-at-the-last-repairable-point.md` |
+| pr-test-first | 2026-11-23 | (b) unnamed (secretary), L-K3 / L-K9, needless; (a) unnamed (secretary), L-K3 / L-K9, needless | `archive/2026-11-23-guard-irreversible-order-at-the-last-repairable-point.md` |
 | belt-ahead-284 | 2026-11-23 | (a) unnamed, L-K2 / L-K3, needless | `archive/2026-11-23-pin-the-current-pull-request-once.md` |
 | refusal-names | 2026-11-23 | (a) deny-no-verify, L-K3, needless; (b) unnamed, L-K2 / L-K3, needless | `archive/2026-11-23-scripted-edits-under-text-reading-hooks.md` |
 | r3-341 | 2026-11-23 | (a) deny-push, L-K2, needless | `archive/2026-11-23-show-a-test-passes-before-committing-only-the-test.md` |
@@ -139,7 +139,7 @@ Kind, hook as the note names it, line and verdict for each task; the note files 
 | r43-696 | 2026-11-29 | (a) deny-dangerous-git, L-K3, needless | `archive/2026-11-29-fail-output-after-fmt.md` |
 | ci-713 | 2026-11-29 | (d) unnamed, L-N2, needless | `archive/2026-11-29-guard-terminal-input-at-delivery.md` |
 | r34-593 | 2026-11-29 | (a) deny-no-verify-code-run, L-K3, needless; (f) deny-dangerous-git, L-K3, act | `archive/2026-11-29-set-work-aside-with-a-patch-before-a-clean-push.md` |
-| r40-551 | 2026-11-29 | (a) deny-no-verify-code-run, deny-dangerous-git, L-K2 / L-K3, needless | `archive/2026-11-29-worker-hooks-heredoc-and-patch-aside.md` |
+| r40-551 | 2026-11-29 | (a) deny-no-verify-code-run, deny-dangerous-git, L-K3, needless | `archive/2026-11-29-worker-hooks-heredoc-and-patch-aside.md` |
 | r36-679 | 2026-11-29 | (c) deny-push, L-K2, needless | `archive/2026-11-29-test-only-fix-through-acceptance.md` |
 | r44-711 | 2026-11-30 | (f) deny-dangerous-git, L-K3, act | `2026-11-30-keep-range-end-rules-counting-new-left-out-reasons.md` |
 | r44-782 | 2026-11-30 | (c) unnamed, L-K2, needless; (a) unnamed, L-K2 / L-K3, needless | `2026-11-30-mark-read-rows-not-struct-field.md` |
