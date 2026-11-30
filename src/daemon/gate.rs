@@ -714,11 +714,14 @@ fn manifest_digest(repo: &Path, msha: &str, manifest: &[String]) -> Result<Strin
 pub fn docs_only(repo: &Path, base: &str, head: &str) -> bool {
     // --no-renames: a rename lists its source, so code moved into docs/ is not docs-only.
     // ponytail: git quotes unusual names ("docs/\346..."), which fail the check -> refused.
+    // --ignore-submodules=none (Issue 1103): a submodule moved beside a doc is listed even when
+    // `.gitmodules` says `ignore = all`, so it is not docs-only.
     match git(
         repo,
         &[
             "diff",
             "--no-renames",
+            "--ignore-submodules=none",
             "--name-only",
             &format!("{base}...{head}"),
         ],
@@ -3033,6 +3036,43 @@ mod tests {
         let head = run(&dir, &["rev-parse", "HEAD"]);
         assert!(!test_only(&dir, &base, &head));
         assert!(leaves_github(&dir, &base, &head));
+    }
+
+    /// Issue 1103: README.md plus a moved submodule that `.gitmodules` marks `ignore = all` is
+    /// not docs-only (it would need no review); README.md alone is.
+    #[test]
+    fn a_doc_with_a_moved_ignored_submodule_is_not_docs_only() {
+        let (_tmp, dir) = repo();
+        let a = "1111111111111111111111111111111111111111";
+        let b = "2222222222222222222222222222222222222222";
+        // An empty folder at the gitlink: an unpopulated submodule, which `git add` keeps.
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        run(
+            &dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{a},lib"),
+            ],
+        );
+        let base = commit(
+            &dir,
+            "base",
+            &[(
+                ".gitmodules",
+                "[submodule \"lib\"]\n\tpath = lib\n\turl = ../lib\n\tignore = all\n",
+            )],
+        );
+        let doc = commit(&dir, "doc", &[("README.md", "x\n")]);
+        assert!(docs_only(&dir, &base, &doc));
+        run(
+            &dir,
+            &["update-index", "--cacheinfo", &format!("160000,{b},lib")],
+        );
+        run(&dir, &["commit", "-q", "-m", "move lib"]);
+        let head = run(&dir, &["rev-parse", "HEAD"]);
+        assert!(!docs_only(&dir, &base, &head));
     }
 
     const LINES: &str = "one\ntwo\nthree\nfour\nfive\nsix\n";
