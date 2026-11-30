@@ -3406,7 +3406,8 @@ fn host_listed(listed: &[String], host: &str) -> bool {
 
 /// Apply the range to a read: every Issue the list names or the condition matches, and with
 /// `follow_ups` `inside` every follow-up of these, admitted or left out with why (belt.md 2.1), in
-/// the read's order (goal clause, then number).
+/// the read's order: the Issues the range's `issues` names, in the order named, then the others
+/// by goal clause, then number (Issue 754).
 fn admit(
     w: &StateWriter,
     s: &Spec,
@@ -3651,10 +3652,11 @@ fn admit(
                 .unwrap_or(u32::MAX),
         });
     }
-    // The person's order inside a clause (Issue 613): the range's `issues` in the order named,
-    // then the Issues taken by its condition or as follow-ups, by number.
+    // The person's order rules over the clause (Issues 613, 754): the range's `issues` in the
+    // order named, whatever their clause, then the Issues taken by its condition or as
+    // follow-ups, by goal clause (none last), then number.
     let named = |n: i64| s.listed.iter().position(|l| *l == n).unwrap_or(usize::MAX);
-    out.sort_by_key(|c| (c.clause, named(c.issue), c.issue));
+    out.sort_by_key(|c| (named(c.issue), c.clause, c.issue));
     Ok(out)
 }
 
