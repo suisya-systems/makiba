@@ -88,7 +88,13 @@ pub fn check(payload: &Value) -> Result<(), super::Refusal> {
     if command.is_empty() {
         return Ok(());
     }
-    let Ok(commands) = words::commands(&command) else {
+    // Read twice: with the reader's expansion of known variables, and as written. The expansion
+    // is a guess (a name assigned twice, a `$X` in single quotes), so a `--` or a path it makes
+    // must not hide a recursive rm that the words as written show, nor the other way round.
+    let (Ok(expanded), Ok(written)) = (
+        words::commands(&command),
+        words::commands_as_written(&command),
+    ) else {
         // The folder is not searched for in a command that cannot be cut into words: its
         // heredoc bodies and quoted text would be read with it.
         if recursive_text(&command) {
@@ -101,7 +107,7 @@ pub fn check(payload: &Value) -> Result<(), super::Refusal> {
         return Ok(());
     };
     let forms = forms();
-    for c in &commands {
+    for c in expanded.iter().chain(&written) {
         if !words::names(c.program(), "rm") {
             continue;
         }
@@ -109,9 +115,7 @@ pub fn check(payload: &Value) -> Result<(), super::Refusal> {
         let mut options = true;
         for w in &c.words[1..] {
             let v = w.value.as_str();
-            // Only a `--` written as such ends the options: the reader expands a variable in
-            // single quotes too (`'$X'`), which the shell keeps as it is.
-            if options && v == "--" && w.raw.replace(['"', '\''], "") == "--" {
+            if options && v == "--" {
                 options = false;
             } else if options && v.starts_with("--") {
                 recursive |= v == "--recursive";
