@@ -20,9 +20,16 @@
 //!    requests 315 and 316. Only a test that names makiba (its crate or binary) is scanned: the
 //!    rule is makiba's own, and another project's test may well say "daemon".
 //!
-//! Known limit: lines below a scissors line are not counted, but git keeps a scissors line
-//! written by hand, and what is below it, in a commit made with `-F`; such a key line passes here
-//! and is refused at the push (`daemon::gate::stray_trailer`).
+//! Lines below git's own scissors block (its scissors line followed by its comment "Do not modify
+//! or remove the line above.", written when git opens the editor itself) are not counted, since
+//! git drops them; a scissors line written by hand cuts nothing, since git keeps it and what is
+//! below it in a commit made with `-F`, and the push counts a key line there
+//! (`daemon::gate::stray_trailer`; Issue 532). Known limits: a `-F` message that copies git's
+//! whole block by hand is cut here and kept by git, so a key line below it passes here and is
+//! refused at the push; git's block is not recognised under a translated git (another comment
+//! text), with `core.commentChar=auto`, or where git cuts at a hand-written line (`-e` with `-F`
+//! and `--cleanup=scissors`), and then the lines below it are counted, so the hook may refuse a
+//! commit git would cut.
 //!
 //! A message with no such line and no such trailer is not read further. What cannot be read
 //! refuses, as the scanner does.
@@ -37,8 +44,13 @@ const LINE: &str = "L-K9";
 /// The trailer key, as the merge gate reads it.
 const KEY: &str = crate::daemon::gate::TRAILER;
 
-/// What git's scissors line holds after the comment character; git drops it and all below.
+/// What git's scissors line holds after the comment character.
 const CUT: &str = " ------------------------ >8 ------------------------";
+
+/// What the line git writes after its scissors line holds after the comment character. Only a
+/// scissors line followed by it is git's own, and git drops it and all below; git keeps a
+/// scissors line written by hand in a commit made with `-F` (Issue 532).
+const CUT_NOTE: &str = " Do not modify or remove the line above.";
 
 /// Why each refusal matters, said once.
 const FINAL: &str = "a test commit cannot change once anything past it is pushed";
@@ -132,21 +144,29 @@ fn under(file: &str, path: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// The lines of `message` git keeps: those above the scissors line, when there is one with
-/// git's comment character (`#`, or `core.commentChar`). Another character cuts nothing, so a
-/// line is never dropped that git would keep.
+/// The lines of `message` git keeps: those above git's own scissors block, when there is one
+/// with git's comment character (`#`, or `core.commentChar`): the scissors line followed by
+/// git's comment `CUT_NOTE` with the same character. A scissors line without it, or with another
+/// character, cuts nothing, so a line is never dropped that git would keep.
 fn kept(message: &str) -> Vec<&str> {
     let configured = git(&["config", "--get", "core.commentChar"])
         .map(text)
         .unwrap_or_default();
     let configured = configured.trim();
-    message
-        .lines()
-        .take_while(|l| {
-            !l.strip_suffix(CUT)
-                .is_some_and(|c| c == "#" || (!configured.is_empty() && c == configured))
+    let lines: Vec<&str> = message.lines().collect();
+    let gits_own = |i: usize| {
+        lines[i].strip_suffix(CUT).is_some_and(|c| {
+            (c == "#" || (!configured.is_empty() && c == configured))
+                && lines
+                    .get(i + 1)
+                    .and_then(|next| next.strip_suffix(CUT_NOTE))
+                    .is_some_and(|n| n == c)
         })
-        .collect()
+    };
+    let end = (0..lines.len())
+        .find(|&i| gits_own(i))
+        .unwrap_or(lines.len());
+    lines[..end].to_vec()
 }
 
 /// The values git reads under the key in the message file `file` (`--no-divider`: a commit's
