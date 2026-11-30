@@ -312,12 +312,15 @@ pub fn snapshot(
     for d in [".claude", ".codex"] {
         remove_in(&snap.tree, &snap.tree.join(d))?;
     }
+    // Issue 1103: every submodule revision change is shown, whatever a `.gitmodules` `ignore`
+    // setting says, so a reader asked to check a refactor-only claim sees a moved dependency.
     let mut diff = run_repo::git(&gitdir, workplace);
     diff.args([
         "diff",
         "--no-ext-diff",
         "--no-textconv",
         "--no-color",
+        "--ignore-submodules=none",
         &snap.base,
         &snap.head,
     ]);
@@ -336,6 +339,7 @@ pub fn snapshot(
             "--no-renames",
             "--no-ext-diff",
             "--no-textconv",
+            "--ignore-submodules=none",
             &snap.base,
             &snap.head,
         ])
