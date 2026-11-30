@@ -56,6 +56,11 @@ pub const NOTE_FILE: &str = "MAKIBA_DESIGN.md";
 /// codex takes as one argument, and Linux refuses an argument over 128 KiB (`MAX_ARG_STRLEN`).
 pub const QUESTION_MAX: usize = 32 * 1024;
 
+/// The design reader's check of the cut (Issue 539; docs/design/task-cut.md sections 5.1 and 5.3).
+/// The signals are carried in the prompt, since the tree under review may be another project's,
+/// without that document.
+const CUT: &str = "Also check the design's cut against the signals of a split (section 5.3 of makiba's docs/design/task-cut.md, given here): (1) two behaviours a user would notice that could each land and be useful alone; (2) groups of assertions in the declared test that could fail for separate causes in other modules; (3) two existing owners of separate duties extended, not one owner and its callers; (4) a part that waits for another open task or carries a risk another task closes, while the rest does not; (5) a part that must change a test helper, `.github/`, the merge gate or the acceptance checker while the rest does not. These are judgments found in the code, not counts. A part that no declared test of its own can show, or that is useful only with the rest, stays with it. When the design carries more than one such concern without saying why they stay together, list it as a [Major] finding that names the concerns.";
+
 const FORM: &str = "List each finding on its own line as `[Blocker] <file>:<line> - <finding> - <fix>` (or `[Major]`, `[Minor]`). Blocker: wrong or unsafe, must be fixed. Major: should be fixed before it lands. Minor: may be left. Do not change any file. End with exactly one line `FINDINGS: blocker=<n> major=<n> minor=<n>`.";
 
 /// The two programs and the boundary they run in, read when makibad starts
@@ -803,7 +808,7 @@ pub fn findings(text: &str) -> Option<[i64; 3]> {
 fn prompt(design: bool, question: Option<&str>) -> String {
     if design {
         format!(
-            "The file {NOTE_FILE} in this folder is a design for a change to the repository whose tree is this folder. Verify it against the repository: check that every file, function, flag, path and behaviour it relies on exists and works as the design assumes, and that the design reaches its stated goal without gaps. {FORM}"
+            "The file {NOTE_FILE} in this folder is a design for a change to the repository whose tree is this folder. Verify it against the repository: check that every file, function, flag, path and behaviour it relies on exists and works as the design assumes, and that the design reaches its stated goal without gaps. {CUT} {FORM}"
         )
     } else {
         let asked = match question {
