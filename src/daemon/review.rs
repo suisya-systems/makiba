@@ -206,6 +206,9 @@ pub struct Snapshot {
     /// The files the diff changes (paths in the tree, as `git diff --name-only` gives them).
     changed: Vec<String>,
     top: PathBuf,
+    /// Issue 1103: the `Refactor-Only` values of the own commits of `base..head`
+    /// (`gate::refactor_values`), which a diff round puts to the reader to check.
+    pub refactor: Option<String>,
 }
 
 impl Snapshot {
@@ -297,7 +300,13 @@ pub fn snapshot(
         head,
         changed: vec![],
         top,
+        refactor: None,
     };
+    snap.refactor = super::gate::refactor_values(
+        &|a| run_repo::read(&gitdir, workplace, a),
+        &snap.base,
+        &snap.head,
+    )?;
     // The tree at the head, without the folders an agent program reads its settings from.
     write_tree(&gitdir, workplace, &snap.head, &snap.tree)?;
     for d in [".claude", ".codex"] {
@@ -873,7 +882,7 @@ pub fn findings(text: &str) -> Option<[i64; 3]> {
 /// The reader's prompt. A diff round's `question` (the review call's note, Issue 551) is shown to
 /// the reader as the question of the worker or the secretary who asked for the round, and the
 /// answer is asked to address it. A diff round with `rules` names the rules file (Issue 1010).
-fn prompt(design: bool, question: Option<&str>, rules: bool) -> String {
+fn prompt(design: bool, question: Option<&str>, rules: bool, refactor: Option<&str>) -> String {
     if design {
         format!(
             "The file {NOTE_FILE} in this folder is a design for a change to the repository whose tree is this folder. Verify it against the repository: check that every file, function, flag, path and behaviour it relies on exists and works as the design assumes, and that the design reaches its stated goal without gaps. {CUT} {FORM}"
@@ -892,8 +901,17 @@ fn prompt(design: bool, question: Option<&str>, rules: bool) -> String {
         } else {
             String::new()
         };
+        // Issue 1103: a change declared refactor-only lands without a failing test only on a
+        // passed round that was asked to check the claim.
+        let refactor = match refactor {
+            Some(r) => format!(
+                " The change declares itself refactor-only (trailer `{}: {r}`): it must change no behaviour that a user, a caller of a public item, a test or CI can observe. List every change of behaviour you find as a [Blocker], and say under a line `REFACTOR:` whether the claim holds.",
+                super::gate::REFACTOR
+            ),
+            None => String::new(),
+        };
         format!(
-            "This folder is a repository's tree at the head of a change; the file {DIFF_FILE} here is the change (git diff from its base to its head). Read {DIFF_FILE} and the files it touches, and review the change for bugs, missing cases, broken contracts and missing tests.{rules}{asked}{FORM}"
+            "This folder is a repository's tree at the head of a change; the file {DIFF_FILE} here is the change (git diff from its base to its head). Read {DIFF_FILE} and the files it touches, and review the change for bugs, missing cases, broken contracts and missing tests.{rules}{refactor}{asked}{FORM}"
         )
     }
 }
@@ -1412,7 +1430,7 @@ fn run_other(
         "approval_policy=\"never\"",
         "-c",
         "mcp_servers={}",
-        &prompt(design, question, snap.has_rules()),
+        &prompt(design, question, snap.has_rules(), snap.refactor.as_deref()),
     ]);
     let ran = bounded(c, None, until.saturating_duration_since(Instant::now()))?;
     let read = read_other(&ran.out, &Targets::of(snap, design));
@@ -1450,7 +1468,12 @@ fn run_same(
         .args(["--tools", "Read,Grep,Glob"]);
     let ran = bounded(
         c,
-        Some(&prompt(design, question, snap.has_rules())),
+        Some(&prompt(
+            design,
+            question,
+            snap.has_rules(),
+            snap.refactor.as_deref(),
+        )),
         until.saturating_duration_since(Instant::now()),
     )?;
     let read = read_same(&ran.out, &Targets::of(snap, design));
@@ -1733,6 +1756,7 @@ mod tests {
             head: String::new(),
             changed: vec![],
             top: state.join("tmp"),
+            refactor: None,
         };
         let c = bounded_reader(Path::new("bwrap"), &found, Reader::Other, &places, &snap).unwrap();
         let args: Vec<String> = c
@@ -1818,6 +1842,7 @@ mod tests {
             head: String::new(),
             changed: vec![],
             top: state.join("tmp"),
+            refactor: None,
         });
         let home_of = |c: &Command| {
             c.get_envs()

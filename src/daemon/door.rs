@@ -4576,6 +4576,10 @@ fn gate_review(rows: &GateRows, clone: &Path, base: &str, head: &str, docs: bool
         Some("passed") => "passed",
         _ => "not-established",
     });
+    // Issue 1103: the round judged from was asked to check a refactor-only claim.
+    if passed && judged["refactor_claimed"] == json!(true) {
+        r["refactor_claimed"] = json!(true);
+    }
     r
 }
 
@@ -4954,7 +4958,20 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
     }
     let docs = gate::docs_only(&clone, &base, head);
     let review = gate_review(rows, &clone, &base, head, docs);
-    let docs_pass = v.result == "no_manifest" && docs;
+    // Issue 1103: a pull request with no test commit that changes only tests, or that declares a
+    // refactor the passed diff review of this head was asked to check (and leaves `.github/`
+    // alone), lands under acceptance as a docs-only one does; every later rule still applies.
+    if v.result == "no_manifest" && !docs {
+        if gate::test_only(&clone, &base, head) {
+            v.without_test = Some("test_only");
+        } else if review["refactor_claimed"] == json!(true)
+            && gate::refactor_declared(&clone, &base, head).is_some()
+            && gate::leaves_github(&clone, &base, head)
+        {
+            v.without_test = Some("refactor_only");
+        }
+    }
+    let docs_pass = v.result == "no_manifest" && (docs || v.without_test.is_some());
     Found::Ran(Box::new(v), docs_pass, review)
 }
 
@@ -5054,7 +5071,21 @@ impl Door {
                     || (v.result == "no_manifest" && (mode == "human" || docs));
                 let reason = if v.result == "no_manifest" && !allow {
                     format!(
-                        "{}: a PR without a declared acceptance test needs the person under merge_approval_mode acceptance (only a docs-only change passes); the person merges it in the GitHub web UI",
+                        "{}: a PR without a declared acceptance test needs the person under merge_approval_mode acceptance (only a docs-only, test-only, or reviewed refactor-only change passes); the person merges it in the GitHub web UI",
+                        v.reason
+                    )
+                } else if v.result == "no_manifest"
+                    && let Some(kind) = v.without_test
+                {
+                    let what = match kind {
+                        "test_only" => "a test-only change".to_string(),
+                        _ => format!(
+                            "a refactor-only change ({} trailer) the passed diff review was asked to check",
+                            super::gate::REFACTOR
+                        ),
+                    };
+                    format!(
+                        "{}; {what}: lands without an acceptance test (Issue 1103)",
                         v.reason
                     )
                 } else {
@@ -5369,6 +5400,12 @@ impl Door {
             // Issue 730: the structured cause the belt reads for the pause.
             if v.owner_lift && v.result == "rejected" {
                 payload["owner_lift"] = json!(true);
+            }
+            // Issue 1103: the kind of change that lands without a failing test.
+            if let Some(k) = v.without_test
+                && v.result == "no_manifest"
+            {
+                payload["without_test"] = json!(k);
             }
         }
         if !edited.is_empty() {
@@ -8002,6 +8039,10 @@ impl Door {
         });
         if let Some(f) = a.fallback_reason {
             answer["fallback_reason"] = json!(f);
+        }
+        // Issue 1103: the reader of this diff round was asked to check a refactor-only claim.
+        if !design && snap.refactor.is_some() {
+            answer["refactor_claimed"] = json!(true);
         }
         if let Some(r) = a.reason {
             answer["reason"] = json!(r);
