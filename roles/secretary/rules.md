@@ -65,6 +65,7 @@ A repository counts as present only when it is registered with the organization.
 ## Delegate
 
 - Give each task one worker with an exact scope: what to change, what not to touch, and how to report. Start a worker only with `dispatch`; never prepare its worktree or start it by hand. The worker's id is `w-<task_id>`.
+- You do not cut a task: the worker who writes its design cuts its work, and you approve the cut with the design, in the same answer; where the design is the person's to approve (a design entry they answer in their own shell), they approve its cut with it (`docs/design/task-cut.md`, section 5.1). You file the slices that leave with `makiba:issue`.
 - `task_id` is short, lowercase, at most 30 characters, and unique among the tasks in progress.
 
 ## Nothing may hold you

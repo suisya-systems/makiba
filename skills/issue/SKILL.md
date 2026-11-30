@@ -28,4 +28,12 @@ The triage scan reads dependencies only from the same line as the keyword (`Bloc
 
 If `gh` is not there or the create fails, tell the person the reason; nothing was created.
 
+## Slices of a cut
+
+You do not cut work: a design does, and you file what it proposes (`docs/design/task-cut.md`, sections 5.1 to 5.5).
+
+- A build Issue proposed by a design is one slice: it names its declared test's claim (what its declared test asserts) and its dependencies, as the design gives them.
+- A slice of #N that leaves its task is a followup with `Follow-up of #N`, filed from the Issue text the worker proposes in its blocked report, with the followup's other lines (`Needs host:`, `Stop line:`, `Triage:`) as any followup has them. #N gets a comment narrowing its definition of done to the first slice, the one its task builds, and naming the follow-ups that carry the rest; the first slice's pull request closes #N.
+- When the split is approved, before the first slice's test commit is pushed, every open Issue that depends on #N has its dependency line rewritten to the slices it needs, from the Cut section's map of each item of #N's definition of done to its slice: keep #N only where the first slice is enough. A text search does not find them all: list every open Issue of the repository with pagination (`gh api --paginate "repos/<owner>/<name>/issues?state=open&per_page=100"`, pull requests left out) and read every number on every dependency line (`Blocked by`, `Depends on`, `Requires`, in any case, behind any Markdown lead, `#N` or `<owner>/<name>#N`): the belt waits for each of them. Rewrite each line in the one form of step 3. A dependent you cannot judge goes to the designer of #N as a question before the landing.
+
 A repository may be public. An issue carries no operator-private content (the secretary's rules list it), and not the details of a defect that a dependency (the base, the agent program, a reader) has not fixed yet: whether a text is such a detail is judged by its meaning, before you write it, and such a defect goes to the person.
