@@ -2422,6 +2422,12 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
                 [id],
             )
         };
+        // A run closed abandoned with no pull request landed gives its place back (Issue 927): a
+        // `budget_tasks` stop still escalated then asks about a budget no longer spent, and is
+        // withdrawn as makibad's own before the refill, so that a later spend asks again.
+        if taken(w)? < budget {
+            withdraw_budget(w, id)?;
+        }
         if fresh_read(w, id)?.is_some() {
             while !hours_past
                 && taken(w)? < budget
@@ -2442,12 +2448,6 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
             } else {
                 None
             };
-            // A run closed abandoned with no pull request landed gives its place back (Issue
-            // 927): a `budget_tasks` stop still escalated then asks about a budget no longer
-            // spent, and is withdrawn as makibad's own, so that a later spend asks again.
-            if taken(w)? < budget {
-                withdraw_budget(w, id)?;
-            }
             // A range with no open run ends below in this fill: its end writes the stop, so that
             // the end is one notice (Issue 665).
             if let Some(which) = spent
@@ -5707,6 +5707,57 @@ pub(in crate::daemon) mod tests {
             )
             .unwrap();
         assert_eq!((run, line.as_str()), (None, "budget"));
+    }
+
+    /// Issue 927 (diff review): a run closed abandoned with no pull request gives its place back;
+    /// the budget stop it left is withdrawn before the refill takes the place again, so it does not
+    /// stand asking about a candidate no longer left.
+    #[test]
+    fn an_abandoned_run_withdraws_the_budget_stop_before_the_refill() {
+        let (_dir, w) = org();
+        let id = active_range(&w, None);
+        w.conn()
+            .execute("UPDATE ranges SET budget_tasks = 1 WHERE id = ?1", [id])
+            .unwrap();
+        let activation = event(
+            &w,
+            "range_approved",
+            "person",
+            None,
+            json!({"range_id": id}),
+        )
+        .unwrap();
+        let read = event(
+            &w,
+            "range_read",
+            "makibad",
+            None,
+            json!({"range_id": id, "complete": true, "activation": activation}),
+        )
+        .unwrap();
+        run_of(&w, id, "r-taken");
+        w.conn()
+            .execute(
+                "INSERT INTO range_candidates (range_id, read_id, position, issue, title, body,
+                   admitted) VALUES (?1, ?2, 0, 5, 't', '', 1)",
+                params![id, read],
+            )
+            .unwrap();
+        fill(&w, "fake").unwrap();
+        assert_eq!(escalated(&w), 1, "the budget keeps #5 out");
+        w.conn()
+            .execute(
+                "UPDATE runs SET status = 'abandoned' WHERE task_id = 'r-taken'",
+                [],
+            )
+            .unwrap();
+        let dispatched = fill(&w, "fake").unwrap();
+        assert_eq!(dispatched, vec![format!("r{id}-5")]);
+        assert_eq!(
+            escalated(&w),
+            0,
+            "nothing is left: the old stop is withdrawn"
+        );
     }
 
     #[test]
