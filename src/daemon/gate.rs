@@ -1380,13 +1380,16 @@ fn test_attribute(line: &str) -> bool {
 
 /// Issue 928: the test items of the Rust source `text`, each as its first and last line (1-based,
 /// inclusive): an item whose outer attribute `#[cfg(test)]` or `#[test]` begins a line of code,
-/// from that line to the line that ends the item (its `;`, or the `}` that closes its first
-/// brace, at the attribute's nesting depth; or the line that closes the block holding it; or the
-/// end of the file), widened upward over the attribute and comment lines (`#[`, `//`) right
-/// above it (a `#[should_panic]` over a `#[test]`). Comments, string literals (raw and byte ones
-/// too) and character literals are skipped, so a bracket inside them moves nothing. The text is
-/// lexed, not parsed: when the lexing ends inside a comment or a string, or its brackets do not
-/// balance, the file is read as before Issue 928, every line from its first such attribute on.
+/// from that line to its last token before what ends it: its `;` at the attribute's nesting
+/// depth, a line at that depth that begins another item (an attribute, or `pub`, `fn`, `mod`,
+/// `impl` and the like), the bracket that closes the block holding it, or the end of the file. A
+/// `}` alone ends nothing (`const X: i32 = { 1 }` may go on with `+ 1;`), so an item can only
+/// reach too far down, never stop short. It is widened upward over the attribute and comment
+/// lines (`#[`, `//`) right above it (a `#[should_panic]` over a `#[test]`). Comments, string
+/// literals (raw, byte and C ones too) and character literals are skipped, so a bracket inside
+/// them moves nothing. The text is lexed, not parsed: when the lexing ends inside a comment or a
+/// string, or its brackets do not pair, the file is read as before Issue 928, every line from its
+/// first such attribute on.
 fn test_items(text: &str) -> Vec<(usize, usize)> {
     let lines: Vec<&str> = text.lines().collect();
     let Some(items) = lex_test_items(text) else {
@@ -1411,15 +1414,60 @@ fn test_items(text: &str) -> Vec<(usize, usize)> {
         .collect()
 }
 
+/// The words that begin an item at the start of a line: when a test item has begun, such a line
+/// at its depth is the next item.
+fn item_start(rest: &str) -> bool {
+    const WORDS: [&str; 16] = [
+        "pub",
+        "fn",
+        "struct",
+        "enum",
+        "union",
+        "impl",
+        "mod",
+        "use",
+        "const",
+        "static",
+        "type",
+        "trait",
+        "unsafe",
+        "async",
+        "extern",
+        "macro_rules",
+    ];
+    if rest.starts_with("#[") || rest.starts_with("#!") {
+        return true;
+    }
+    WORDS.iter().any(|w| {
+        rest.strip_prefix(w)
+            .is_some_and(|after| !after.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+    })
+}
+
+/// A test item being read by `lex_test_items`.
+struct TestItem {
+    /// Its first line.
+    start: usize,
+    /// The nesting depth of its attribute.
+    depth: usize,
+    /// It has a token outside its attributes.
+    begun: bool,
+    /// The line of its last token.
+    last: usize,
+}
+
 /// The lexing of `test_items`: `None` when it ends inside a comment or a string, or a closing
-/// bracket has no opening one, or an opening one is not closed.
+/// bracket does not pair with the last open one, or an opening one is not closed.
 fn lex_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
     let b = text.as_bytes();
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let mut out = Vec::new();
-    // The item being read: its first line, the depth of its attribute and whether its body opened.
-    let mut open: Option<(usize, usize, bool)> = None;
-    let (mut i, mut line, mut depth, mut code_on_line) = (0usize, 1usize, 0usize, false);
+    let mut open: Option<TestItem> = None;
+    // The open brackets, and the depth inside an attribute's `[` while one is read.
+    let mut stack: Vec<u8> = Vec::new();
+    let mut attr: Option<usize> = None;
+    let mut hash = false;
+    let (mut i, mut line, mut code_on_line) = (0usize, 1usize, false);
     while i < b.len() {
         let c = b[i];
         if c == b'\n' {
@@ -1432,43 +1480,61 @@ fn lex_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
             i += 1;
             continue;
         }
-        if !code_on_line && open.is_none() && test_attribute(&text[i..]) {
-            open = Some((line, depth, false));
+        // A comment is no token: it neither starts a line of code nor ends an item.
+        if b[i..].starts_with(b"//") {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
         }
-        code_on_line = true;
-        match c {
-            b'/' if b.get(i + 1) == Some(&b'/') => {
-                while i < b.len() && b[i] != b'\n' {
+        if b[i..].starts_with(b"/*") {
+            let mut nest = 0usize;
+            while i < b.len() {
+                if b[i..].starts_with(b"/*") {
+                    nest += 1;
+                    i += 2;
+                } else if b[i..].starts_with(b"*/") {
+                    nest -= 1;
+                    i += 2;
+                    if nest == 0 {
+                        break;
+                    }
+                } else {
+                    line += usize::from(b[i] == b'\n');
                     i += 1;
                 }
-                continue;
             }
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                let mut nest = 0usize;
-                while i < b.len() {
-                    if b[i..].starts_with(b"/*") {
-                        nest += 1;
-                        i += 2;
-                    } else if b[i..].starts_with(b"*/") {
-                        nest -= 1;
-                        i += 2;
-                        if nest == 0 {
-                            break;
-                        }
-                    } else {
-                        line += usize::from(b[i] == b'\n');
-                        i += 1;
-                    }
-                }
-                if nest != 0 {
-                    return None;
-                }
-                continue;
+            if nest != 0 {
+                return None;
             }
-            b'r' | b'b' if i == 0 || !ident(b[i - 1]) => {
-                // A raw string: `r`, `br`, then `#`s, then `"`; else an identifier.
+            continue;
+        }
+        let depth = stack.len();
+        if !code_on_line {
+            if let Some(item) = &open
+                && item.begun
+                && depth == item.depth
+                && item_start(&text[i..])
+            {
+                out.push((item.start, item.last));
+                open = None;
+            }
+            if open.is_none() && test_attribute(&text[i..]) {
+                open = Some(TestItem {
+                    start: line,
+                    depth,
+                    begun: false,
+                    last: line,
+                });
+            }
+        }
+        code_on_line = true;
+        let first = line;
+        match c {
+            b'r' | b'b' | b'c' if i == 0 || !ident(b[i - 1]) => {
+                // A raw string: `r`, `br` or `cr`, then `#`s, then `"`; else an identifier.
                 let mut j = i + 1;
-                if c == b'b' && b.get(j) == Some(&b'r') {
+                if c != b'r' && b.get(j) == Some(&b'r') {
                     j += 1;
                 }
                 let hashes = b[j..].iter().take_while(|&&h| h == b'#').count();
@@ -1486,12 +1552,11 @@ fn lex_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
                         return None;
                     }
                     i = k + 1 + hashes;
-                    continue;
+                } else {
+                    while i < b.len() && ident(b[i]) {
+                        i += 1;
+                    }
                 }
-                while i < b.len() && ident(b[i]) {
-                    i += 1;
-                }
-                continue;
             }
             b'"' => {
                 i += 1;
@@ -1506,7 +1571,6 @@ fn lex_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
                     return None;
                 }
                 i += 1;
-                continue;
             }
             b'\'' => {
                 // A character literal (`'x'`, `'\n'`, `'\u{..}'`) or a lifetime (`'a`).
@@ -1516,51 +1580,62 @@ fn lex_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
                         i += 1;
                     }
                     i += 1;
-                    continue;
+                } else {
+                    let width = text[i + 1..].chars().next().map_or(1, char::len_utf8);
+                    i += if b.get(i + 1 + width) == Some(&b'\'') {
+                        2 + width
+                    } else {
+                        1
+                    };
                 }
-                let width = text[i + 1..].chars().next().map_or(1, char::len_utf8);
-                if b.get(i + 1 + width) == Some(&b'\'') {
-                    i += 2 + width;
-                    continue;
-                }
-                i += 1;
-                continue;
             }
             b'{' | b'(' | b'[' => {
-                if let Some((s, d, false)) = open
-                    && c == b'{'
-                    && depth == d
-                {
-                    open = Some((s, d, true));
+                if c == b'[' && hash && attr.is_none() {
+                    attr = Some(depth + 1);
                 }
-                depth += 1;
+                stack.push(c);
+                i += 1;
             }
             b'}' | b')' | b']' => {
-                depth = depth.checked_sub(1)?;
-                if let Some((s, d, body)) = open
-                    && (depth < d || (body && c == b'}' && depth == d))
+                let want = match c {
+                    b'}' => b'{',
+                    b')' => b'(',
+                    _ => b'[',
+                };
+                if stack.pop() != Some(want) {
+                    return None;
+                }
+                if attr.is_some_and(|a| stack.len() < a) {
+                    attr = None;
+                }
+                if let Some(item) = &open
+                    && stack.len() < item.depth
                 {
-                    out.push((s, line));
+                    // The block holding the item closed: the item ended before this bracket.
+                    out.push((item.start, item.last));
                     open = None;
                 }
+                i += 1;
             }
-            b';' => {
-                if let Some((s, d, _)) = open
-                    && depth == d
-                {
-                    out.push((s, line));
-                    open = None;
-                }
-            }
-            _ => {}
+            _ => i += 1,
         }
-        i += 1;
+        hash = c == b'#' || (hash && c == b'!');
+        if let Some(item) = open.as_mut() {
+            item.last = line.max(first);
+            if attr.is_none() && depth == item.depth && !matches!(c, b'#' | b'!' | b']') {
+                item.begun = true;
+            }
+            if c == b';' && depth == item.depth && attr.is_none() {
+                out.push((item.start, item.last));
+                open = None;
+            }
+        }
     }
-    if depth != 0 {
+    if !stack.is_empty() {
         return None;
     }
-    if let Some((s, _, _)) = open {
-        out.push((s, line));
+    if let Some(item) = open {
+        out.push((item.start, item.last));
     }
     Some(out)
 }
@@ -2989,5 +3064,43 @@ mod tests {
                 "{c}"
             );
         }
+    }
+
+    // ---- Issue 928: the test items of a source file -------------------------------------------
+
+    #[test]
+    fn a_closing_brace_does_not_end_an_item_that_goes_on() {
+        let text = "#[cfg(test)]\nconst E: i32 = { 1 }\n    + 1;\npub fn p() {}\n";
+        assert_eq!(test_items(text), vec![(1, 3)]);
+    }
+
+    #[test]
+    fn const_generic_braces_do_not_end_a_test_before_its_body() {
+        let text = "#[test]\nfn t() -> Foo<{ N }> {\n    assert!(true);\n}\n\nfn p() {}\n";
+        assert_eq!(test_items(text), vec![(1, 4)]);
+    }
+
+    #[test]
+    fn a_raw_c_string_hides_its_braces() {
+        let text = "#[test]\nfn t() {\n    let _ = cr#\"\" } { \"\"#;\n    assert!(x);\n}\n";
+        assert_eq!(test_items(text), vec![(1, 5)]);
+    }
+
+    #[test]
+    fn mismatched_brackets_fall_back_to_every_line_from_the_first_attribute() {
+        let text = "fn p() {}\n#[test]\nfn t() {}\n\nfn q() { (] }\n";
+        assert_eq!(test_items(text), vec![(2, usize::MAX)]);
+    }
+
+    #[test]
+    fn the_next_item_and_its_doc_comment_are_not_the_test() {
+        let text = "#[test]\nfn t() {\n}\n\n/// p.\npub fn p() {\n}\n";
+        assert_eq!(test_items(text), vec![(1, 3)]);
+    }
+
+    #[test]
+    fn a_test_statement_ends_at_its_semicolon_or_its_block() {
+        let text = "fn p() {\n    #[cfg(test)]\n    let x = 1;\n    #[cfg(test)]\n    x.y()\n}\n";
+        assert_eq!(test_items(text), vec![(2, 3), (4, 5)]);
     }
 }
