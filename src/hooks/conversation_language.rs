@@ -4,10 +4,10 @@
 //! person written after a run of English tool output, agents' messages or a brief stays in that
 //! language. Issue 770 holds only the first reply after a launch.
 //!
-//! The language is the one `status` gives (`daemon::language::conversation_language`): the
-//! setting, read from `state.db` in `MAKIBA_STATE_DIR` (the secretary's launch names
-//! `makibad`'s folder), else this process's locale variables. When it is null, or the database
-//! cannot be read, nothing is added.
+//! The language is the one `status` gives: the setting, read from `state.db` in
+//! `MAKIBA_STATE_DIR` (the secretary's launch names `makibad`'s folder), else `makibad`'s
+//! environment language, which the launch carries in `language::FALLBACK_ENV`. When it is null,
+//! or the database cannot be read, nothing is added.
 //!
 //! It reminds; it does not check the reply. It never refuses: it exits 0 on every input, as
 //! premise-check does. Unlike premise-check it does not skip messages wrapped for the secretary:
@@ -41,7 +41,13 @@ fn language() -> Option<String> {
         rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .ok()?;
     let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
-    crate::daemon::language::conversation_language(&conn).ok()?
+    match crate::daemon::language::get(&conn, "", "conversation_language").ok()? {
+        Some(code) => Some(code),
+        // makibad's own fallback, as `status` reads it, not this terminal's locale.
+        None => std::env::var(crate::daemon::language::FALLBACK_ENV)
+            .ok()
+            .filter(|v| !v.is_empty()),
+    }
 }
 
 /// Read the payload; print the line as the event's `additionalContext`. Always exit 0.

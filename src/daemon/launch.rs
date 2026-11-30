@@ -397,13 +397,21 @@ impl Launch {
             "MAKIBA_SHARE_DIR".to_string(),
             crate::cli::share_dir().display().to_string(),
         )]);
+        let mut unset: Vec<String> = UNSET.iter().map(|v| v.to_string()).collect();
         // The secretary's conversation-language hook (Issue 1018) reads the setting from this
         // organization's state.db: the folder this process uses, absolute, since the terminal
         // inherits the base's environment and its own working folder.
+        // Its fallback is makibad's environment language, as `status` gives it, not the
+        // terminal's locale.
         if role == Role::Secretary {
             env.insert("MAKIBA_STATE_DIR".to_string(), self.org.clone());
+            match super::language::environment_language() {
+                Some(code) => {
+                    env.insert(super::language::FALLBACK_ENV.to_string(), code);
+                }
+                None => unset.push(super::language::FALLBACK_ENV.to_string()),
+            }
         }
-        let mut unset: Vec<String> = UNSET.iter().map(|v| v.to_string()).collect();
         // Workers and the curator (spec section 6.4, Issue 297): a GitHub CLI folder of the
         // launch, never empty (the CLI reads an empty value as unset); and the person's
         // XDG_CONFIG_HOME, as makibad has it, only when the settings prepared for the launch deny
