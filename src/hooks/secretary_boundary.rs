@@ -23,11 +23,31 @@ use std::path::{Path, PathBuf};
 pub const MEMORY_VAR: &str = "MAKIBA_SECRETARY_MEMORY";
 
 pub fn check(payload: &Value) -> Result<(), Refusal> {
-    let mut path = super::field(payload, "/tool_input/file_path");
-    if path.is_empty() {
-        path = super::field(payload, "/tool_input/notebook_path");
-    }
     let root = std::env::var("CLAUDE_PROJECT_DIR").unwrap_or_default();
+    let others: Vec<String> = [MEMORY_VAR, "TMPDIR"]
+        .iter()
+        .filter_map(|v| std::env::var(v).ok())
+        .collect();
+    judge(payload, &root, &others)
+}
+
+/// `check` with the secretary's folder `root` and its other folders `others` (empty ones are
+/// none).
+fn judge(payload: &Value, root: &str, others: &[String]) -> Result<(), Refusal> {
+    // The path as the tool will open it, byte for byte: a trimmed name could be another file.
+    let given = |key: &str| match payload.pointer(&format!("/tool_input/{key}")) {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(_) => Err(Refusal::new(
+            super::FAIL_CLOSED,
+            "the hook payload",
+            format!("the file tool's {key} is not a string"),
+        )),
+    };
+    let mut path = given("file_path")?;
+    if path.is_empty() {
+        path = given("notebook_path")?;
+    }
     if root.is_empty() {
         return Err(Refusal::new(
             "L-K5",
@@ -43,7 +63,7 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
         ));
     }
     let file = resolve(Path::new(&path));
-    let root = resolve(Path::new(&root));
+    let root = resolve(Path::new(root));
     if LOCKED
         .iter()
         .any(|l| file == root.join(l) || file == resolve(&root.join(l)))
@@ -56,10 +76,10 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
     }
     let mut folders: Vec<PathBuf> = vec![root];
     folders.extend(
-        [MEMORY_VAR, "TMPDIR"]
+        others
             .iter()
-            .filter_map(|v| std::env::var(v).ok().filter(|d| !d.is_empty()))
-            .map(|d| resolve(Path::new(&d))),
+            .filter(|d| !d.is_empty())
+            .map(|d| resolve(Path::new(d))),
     );
     if folders.iter().any(|d| file.starts_with(d) && file != *d) {
         return Ok(());
@@ -73,4 +93,34 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
             shown.join(", ")
         ),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A link in the secretary's folder whose name ends in a newline, pointing outside: a Write
+    /// of it writes the outside file, so it is refused, whatever a trimmed name would resolve to.
+    #[test]
+    fn a_link_whose_name_ends_in_a_newline_is_judged_by_its_own_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("secretary");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let link = root.join("escape\n");
+        std::os::unix::fs::symlink(outside.join("target.md"), &link).unwrap();
+        let root_text = root.display().to_string();
+        for key in ["file_path", "notebook_path"] {
+            let payload = json!({"tool_input": {key: link.display().to_string()}});
+            assert!(
+                judge(&payload, &root_text, &[]).is_err(),
+                "{key}: a Write through {link:?} was let through"
+            );
+        }
+        let inside =
+            json!({"tool_input": {"file_path": root.join("notes.md").display().to_string()}});
+        assert_eq!(judge(&inside, &root_text, &[]), Ok(()));
+    }
 }
