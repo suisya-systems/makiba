@@ -16,6 +16,7 @@ pub mod screen;
 pub mod screen_verb;
 pub mod spec;
 pub mod status_local;
+pub mod stop_pass;
 pub mod transport;
 pub mod up;
 pub mod work_discovery;

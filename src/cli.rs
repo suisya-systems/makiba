@@ -615,6 +615,16 @@ pub enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Let one stopped case past its holder, once (Issue 948, docs/design/stop-pass.md): prints
+    /// the stop's case, checks that its texts give its sums, and asks before the person's key
+    /// passes it.
+    Pass {
+        /// The stop's pending id (`makiba status` lists it).
+        pending_id: i64,
+        /// pass without asking (the case is still printed).
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 fn read(path: &Path) -> Result<String, String> {
@@ -920,6 +930,8 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
             }
             ("merge", args)
         }
+        // `shown` is put in by `main`, from the case it printed.
+        Command::Pass { pending_id, .. } => ("pass", json!({"id": pending_id})),
     })
 }
 
@@ -1183,8 +1195,51 @@ fn merge_preview(id: i64, yes: bool) -> Result<(String, String), Refusal> {
     }
 }
 
+/// Before `pass` (Issue 948, docs/design/stop-pass.md sections 2 and 3.1): read the stop from
+/// `state.db`, check that its texts give its sums before anything is printed, print its case and
+/// sum, and ask on the terminal unless `yes`. The sum goes with the pass, so an entry changed
+/// since is refused (`stale`). A `state.db` that cannot be read is `unavailable`; the entry's own
+/// state (no such entry, no case, not open, sums its texts do not give, the person's no) is
+/// `conflict`, and nothing is sent.
+fn pass_preview(id: i64, yes: bool) -> Result<String, Refusal> {
+    let conflict = |e: String| (ErrorKind::Conflict, e);
+    let pass = crate::status_local::pass_entry_here(id).map_err(|(unreadable, e)| {
+        if unreadable {
+            (ErrorKind::Unavailable, e)
+        } else {
+            conflict(e)
+        }
+    })?;
+    crate::stop_pass::check(&pass).map_err(|e| {
+        conflict(format!(
+            "pending entry {id}: its texts do not give its sums ({e}); nothing shown, nothing passed"
+        ))
+    })?;
+    let sum = pass["case_sum"].as_str().unwrap_or_default().to_string();
+    print!("{}", pass["case_text"].as_str().unwrap_or_default());
+    println!("case sum: {sum}");
+    if yes {
+        return Ok(sum);
+    }
+    print!("Pass the stop of entry {id} once? [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| conflict(format!("cannot read the answer: {e}")))?;
+    if answer.trim().eq_ignore_ascii_case("y") {
+        Ok(sum)
+    } else {
+        Err(conflict("not passed".into()))
+    }
+}
+
 /// A verb that goes over the door: send it and print the answer.
 pub fn main(c: Command) -> ExitCode {
+    let pass_preview_of = match &c {
+        Command::Pass { pending_id, yes } => Some((*pending_id, *yes)),
+        _ => None,
+    };
     let merge_preview_of = match &c {
         Command::Merge {
             action,
@@ -1210,6 +1265,15 @@ pub fn main(c: Command) -> ExitCode {
             return exit(ErrorKind::Usage.exit_code());
         }
     };
+    if let Some((id, yes)) = pass_preview_of {
+        match pass_preview(id, yes) {
+            Ok(shown) => request["shown"] = shown.into(),
+            Err((kind, e)) => {
+                eprintln!("makiba: {e}");
+                return exit(kind.exit_code());
+            }
+        }
+    }
     if let Some((id, yes)) = merge_preview_of {
         match merge_preview(id, yes).and_then(|(text, shown)| {
             merge_signature(id, &text)
