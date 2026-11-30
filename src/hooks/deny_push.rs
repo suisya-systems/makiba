@@ -198,6 +198,14 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
         for &i in &gits {
             defs.extend(git_config_words(&f[i..]));
         }
+        // `NAME=value` words a wrapper this reader does not know passes on (`stdbuf env
+        // GIT_CONFIG_KEY_0=alias.x ...`).
+        defs.extend(
+            c.words
+                .iter()
+                .filter(|w| words::is_assignment(w))
+                .map(|w| w.value.as_str()),
+        );
         if alias.any_line(&defs.join(" ").replace(['"', '\'', '\\'], "")) {
             return refuse_at(c.shown(), "alias", ALIAS_REASON);
         }
@@ -809,6 +817,9 @@ mod tests {
             "P='gh pr merge'; stdbuf -o0 $P\"\" 1",
             "stdbuf -o0 git -c alias.x=push x",
             "stdbuf -o0 git -c alias.x='!gh pr merge 1' x",
+            // Round 4 of the diff review.
+            "stdbuf -o0 env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0=push git x",
+            "setsid env GIT_CONFIG_PARAMETERS=\"'alias.x'='!gh pr merge 1'\" git x",
         ] {
             assert_eq!(code(command), 2, "{command}");
         }
