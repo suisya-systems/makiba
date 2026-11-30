@@ -530,7 +530,8 @@ fn scan(
 // ---- the loop's side: the event and the notice ---------------------------------------------------
 
 /// The keys of the scan: its candidates and its diagnostics (the scan's `unset:` / `error:` lines
-/// and a `norepo:<slug>` line per project with no repository), sorted, comma-joined.
+/// and a `norepo:<slug>` line per project with no repository, and a key per Issue left out that
+/// asks the secretary to act, `left_out_keys`), sorted, comma-joined.
 fn keys(o: &Outcome) -> (String, Vec<String>) {
     let Ok(scan) = &o.scan else {
         return (String::new(), Vec::new());
@@ -542,8 +543,58 @@ fn keys(o: &Outcome) -> (String, Vec<String>) {
         .filter(|l| !l.is_empty())
         .map(str::to_string)
         .chain(o.norepo.iter().map(|s| format!("norepo:{s}")))
+        .chain(left_out_keys(scan, &o.built).into_iter().map(|(k, _)| k))
         .collect();
     (k.candidate_refs, diag.into_iter().collect())
+}
+
+/// The Issues left out that ask the secretary to act on them (Issue 784), each as its key of the
+/// scan's diagnostics and its line of the notice: built by a merged pull request (close it), and a
+/// dependency line or a goal clause not in its form (rewrite it).
+fn left_out_keys(scan: &Value, built: &[Built]) -> Vec<(String, String)> {
+    let arr = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let s = |v: &Value| v.as_str().unwrap_or("").to_string();
+    let mut out: Vec<(String, String)> = built
+        .iter()
+        .map(|b| {
+            (
+                format!("built:{}#{}", b.repo, b.issue),
+                format!(
+                    "Built by a merged pull request: {}#{} {}: #{} ({}); close the Issue instead of dispatching it.",
+                    b.repo,
+                    b.issue,
+                    s(&b.title),
+                    b.pr,
+                    b.how
+                ),
+            )
+        })
+        .collect();
+    for d in arr(&scan["excluded_dependency_unreadable"]) {
+        out.push((
+            format!("dependency_unreadable:{}#{}", s(&d["repo"]), d["issue"]),
+            format!(
+                "Dependency line not in the one form: {}#{} {}: \"{}\"; write it as Depends on #<n> (one keyword, Issue numbers, nothing else on the line), or remove it.",
+                s(&d["repo"]),
+                d["issue"],
+                s(&d["title"]),
+                s(&d["line"])
+            ),
+        ));
+    }
+    for d in arr(&scan["excluded_goal_clause_unreadable"]) {
+        out.push((
+            format!("goal_clause_unreadable:{}#{}", s(&d["repo"]), d["issue"]),
+            format!(
+                "Goal clause not in the form `- G<number> ...`: {}#{} {}: \"{}\"; write it as one list line - G<number> <heading>, from the project's goal ledger.",
+                s(&d["repo"]),
+                d["issue"],
+                s(&d["title"]),
+                s(&d["line"])
+            ),
+        ));
+    }
+    out
 }
 
 fn record(
@@ -604,7 +655,7 @@ fn record(
                 .split(',')
                 .filter(|l| !l.is_empty())
                 .collect();
-            let body = notice(scan, free, &o.norepo, &seen, goals, repos_dir);
+            let body = notice(scan, free, o, &seen, goals, repos_dir);
             super::door::notice_untasked(w, AGENT_SECRETARY, &body)?;
         }
         Ok(())
@@ -777,7 +828,7 @@ const RECORD_MAX: usize = 100;
 fn notice(
     scan: &Value,
     free: usize,
-    norepo: &[String],
+    o: &Outcome,
     seen: &BTreeSet<&str>,
     goals: &Path,
     repos_dir: &Path,
@@ -913,12 +964,17 @@ fn notice(
             ));
         }
     }
-    for slug in norepo {
+    for slug in &o.norepo {
         if new(format!("norepo:{slug}")) {
             out.push(format!(
                 "No GitHub repository: project {slug} (no origin URL, and no github.com remote origin in {}).",
                 repos_dir.join(slug).display()
             ));
+        }
+    }
+    for (key, line) in left_out_keys(scan, &o.built) {
+        if new(key) {
+            out.push(line);
         }
     }
     out.join("\n")
