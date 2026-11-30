@@ -4898,6 +4898,54 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
             .collect();
         v.tests_designed = Some(ids);
     }
+    // Issue 994 (design-tests-approval.md section 7): a declared existing test the test commit
+    // names under `Acceptance-Edit` is not held by the acceptance checker to fail at the test
+    // commit; the checker cannot read the ledger, so the gate requires each such path among those
+    // the person approved in `edits_tests`, under either mode. A read that fails refuses.
+    if let Some(m) = v.manifest_commit.clone()
+        && v.result != "rejected"
+    {
+        match gate::edits_named(&clone, &base, head, &m) {
+            Err(e) => {
+                v.result = "rejected".into();
+                v.reason = format!(
+                    "the {} lines of the test commit could not be read: {}",
+                    gate::EDIT_TRAILER,
+                    e.0
+                );
+            }
+            Ok(named) if !named.is_empty() => {
+                let missing: Vec<&String> = named
+                    .iter()
+                    .filter(|p| !rows.design_tests.iter().any(|(_, l)| l.contains(p)))
+                    .collect();
+                if missing.is_empty() {
+                    let ids: Vec<String> = rows
+                        .design_tests
+                        .iter()
+                        .filter(|(_, l)| named.iter().any(|p| l.contains(p)))
+                        .map(|(id, _)| id.to_string())
+                        .collect();
+                    v.reason = format!(
+                        "{}; approved edits of existing tests not held to fail at the test commit ({}): {} (the person approved them in pending entry {})",
+                        v.reason,
+                        gate::EDIT_TRAILER,
+                        named.join(", "),
+                        ids.join(", ")
+                    );
+                } else {
+                    let missing: Vec<&str> = missing.iter().map(|p| p.as_str()).collect();
+                    v.result = "rejected".into();
+                    v.reason = format!(
+                        "the test commit names {} {}, which no pending entry of the task that the person answered yes names in edits_tests (design-tests-approval.md): an existing test not approved at design must fail at the test commit",
+                        gate::EDIT_TRAILER,
+                        missing.join(", ")
+                    );
+                }
+            }
+            Ok(_) => {}
+        }
+    }
     // Issue 663: the person's yes to a `tests` stop of an earlier head holds for this one when the
     // head would be asked the same thing again over clean merges of the base: the same Issue 513
     // lines (their object ids bind the contents), the edited tests among those approved with the

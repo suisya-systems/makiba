@@ -52,3 +52,15 @@ Decision: it passes. The yes is given at design, before any content exists, so t
 
 - `docs/design/lines.md`, S-9: the gate reads the person's yes to a pending entry that names the files (`edits_tests`) as what lets an edited existing test pass, with the test.
 - `docs/design/spec/verbs/pending.md`: the `edits_tests` argument.
+
+## 7. A declared edit (Issue 994)
+
+Status: design for Issue 994, 2026-12-01, approved by the person (pending entry 246); one design review.
+
+Sections 2 to 4 cover an existing test edited after the test commit and not declared (`edited_tests`). An edit that must be in the test commit has to be declared (the test commit changes only declared paths), and the acceptance checker then held it to fail at the test commit, which an edit that keeps what the test checked does not do; the failure was not approvable, so the pull request landed by hand.
+
+The test commit now names such an edit in its trailer block, `Acceptance-Edit: <path>`, beside `Acceptance-Test: <path>`. The checker (`scripts/acceptance-check.sh`, [docs/acceptance-check.md](../acceptance-check.md), rule 3) does not run it at the test commit when it is declared, a test target file, and a regular file at the test commit's parent; it still must pass at head, rule 4 still protects it, and at least one other declared target must fail at the test commit. The checker runs in CI without the ledger, so the gate checks the claim: after the section 3 reading of the approvals, `gate::edits_named` reads the `Acceptance-Edit` paths of the test commit (another commit of `base..head` that names one is refused), and every path must be among the `edits_tests` of the approvals of section 2. Otherwise the verdict is rejected, under either mode: the trailer claims an approval, and a claim the ledger does not hold is refused, not asked. When every path is approved, the reason names them and the pending entries. A read that fails rejects.
+
+The trailer is not bound by the pin (the digest covers the declared paths and their tree entries, not trailers), and need not be: each verdict reads the set from the test commit it judges and checks it against the ledger then, so adding a path needs the person's yes and removing one puts the test back under "fails at the test commit".
+
+Tests: `tests/test_acceptance_check_approved_edit.py` (the checker, Python and Rust targets) and `tests/gate_acceptance_edit_approved.rs` (the gate: an approved edit lands; no approval, the secretary's yes or the person's no is refused, also under `human`; a later commit naming `Acceptance-Edit` is refused).

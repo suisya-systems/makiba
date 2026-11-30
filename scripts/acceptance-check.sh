@@ -15,6 +15,12 @@
 #     target is tests/<name>.rs or tests/<name>/ holding main.rs (or that main.rs), run as
 #     `cargo test --locked --test <name>`; a Python test is tests/**/test_*.py (a directory: every
 #     test_*.py under it), run as `python3 -m pytest <path>`. See docs/acceptance-check.md;
+#   - "Acceptance-Edit: <path>" (Issue 994) names a declared test target file that the test commit's
+#     parent already held as a regular file: an edit of an existing test the person approved at
+#     design in a pending entry's edits_tests. It is not run at the test commit (it need not fail
+#     there) and must pass at HEAD as any target; at least one declared target that is not such an
+#     edit must fail at the test commit. The checker cannot see the approval: the merge gate
+#     refuses a pull request whose Acceptance-Edit path no such entry names (src/daemon/door.rs);
 #   - the test commit is not a merge, and the branch's own commits after it leave the declared
 #     paths, every path the test commit changed, the test infrastructure by file name wherever it
 #     is (gate.rs INFRA_NAMES, INFRA_PREFIXES; Issue 576), every file under tests/ that is not a
@@ -52,8 +58,8 @@ set -u
 # them (src/daemon/gate.rs, find_manifest): "./tests/a.rs" and "tests//a.rs" declare tests/a.rs.
 # A declaration that is nothing but such segments ("." or "./") stays declared, as ".", and fails
 # as no test target; it does not vanish into "nothing declared".
-declared() {
-  git log -1 --format='%(trailers:key=Acceptance-Test,valueonly)' "$1" |
+declared() { # declared <sha> [key]: the values of the trailer key (Acceptance-Test by default)
+  git log -1 --format="%(trailers:key=${2:-Acceptance-Test},valueonly)" "$1" |
     sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' -e 's#//*#/#g' -e ':a' -e 's#\(^\|/\)\./#\1#' -e 'ta' \
       -e 's#/\.$##' -e 's#^$#.#'
 }
@@ -245,6 +251,7 @@ first=$(printf '%s\n' "$commits" | head -1)
 [ -n "$first" ] && paths=$(declared "$first") || paths=
 for c in $(printf '%s\n' "$commits" | tail -n +2); do
   [ -z "$(declared "$c")" ] || no "commit $c declares Acceptance-Test but is not the first commit of the branch"
+  [ -z "$(declared "$c" Acceptance-Edit)" ] || no "commit $c declares Acceptance-Edit but is not the first commit of the branch"
 done
 if [ -z "$paths" ]; then
   [ "$bad" -eq 0 ] || finish
@@ -405,6 +412,33 @@ while IFS= read -r line; do
 done < <(classify "$work/t")
 tests=$(printf '%s' "$tests" | sed '/^$/d')
 [ -n "$tests" ] || no "no declared path is a test target; declare at least one that fails at the test commit"
+# Issue 994: the approved edits of existing tests (Acceptance-Edit). Each is a declared test target
+# file that the test commit's parent held as a regular file; it is not held to fail at the test
+# commit. The merge gate checks the person's approval of each: the checker has no ledger.
+declare -A decl=() target=() edit=()
+while IFS= read -r p; do [ -z "${p%/}" ] || decl[${p%/}]=1; done <<<"$paths"
+while read -r kind t n; do [ -z "$kind" ] || target[$t]=1; done <<<"$tests"
+while IFS= read -r p; do
+  [ -n "$p" ] || continue
+  p=${p%/}
+  if [ -z "${decl[$p]+x}" ]; then
+    no "Acceptance-Edit $p is not declared by Acceptance-Test"
+  elif [ -z "${target[$p]+x}" ]; then
+    no "Acceptance-Edit $p is not a test target file"
+  else
+    entry=$(git --literal-pathspecs ls-tree -z "$first^" -- "$p" | tr '\0' '\n')
+    if read -r mode type _ <<<"${entry%%$'\t'*}" && [ "${entry#*$'\t'}" = "$p" ] && [ "$type" = blob ] &&
+      { [ "$mode" = 100644 ] || [ "$mode" = 100755 ]; }; then
+      edit[$p]=1
+    else
+      no "Acceptance-Edit $p is not an existing test file before the test commit"
+    fi
+  fi
+done < <(declared "$first" Acceptance-Edit)
+# The declared tests held to fail at the test commit: every target but the approved edits.
+firsts=$(while read -r kind t n; do [ -z "$kind" ] || [ -n "${edit[$t]+x}" ] || echo "$kind $t${n:+ $n}"; done <<<"$tests")
+[ -z "$tests" ] || [ -n "$firsts" ] ||
+  no "every declared test target is an Acceptance-Edit; at least one declared test must fail at the test commit"
 
 # Each worktree builds into its own target/, whatever the environment or a cargo config file says:
 # one folder shared by the two worktrees (or by two runs) lets cargo reuse a build made from the
@@ -460,8 +494,11 @@ cannot_ask() { no "cannot ask pytest which config file $1 uses at $2: $(tail -1 
 ran() { sed -n 's/^running \([0-9][0-9]*\) tests\{0,1\}$/\1/p' "$work/out" | head -1; }
 while read -r kind t n; do
   [ -n "$kind" ] || continue
+  approved_edit="acceptance-check: $t is an approved edit of an existing test (Acceptance-Edit): not held to fail at the test commit; the merge gate checks the approval"
   if [ "$kind" = py ]; then
-    if ! cfg_t=$(py_found "$work/t" "$t"); then
+    if [ -n "${edit[$t]+x}" ]; then
+      echo "$approved_edit"
+    elif ! cfg_t=$(py_found "$work/t" "$t"); then
       cannot_ask "$t" "the test commit $first"
     else
       run_py "$work/t" "$t" "$cfg_t"
@@ -480,17 +517,21 @@ while read -r kind t n; do
     fi
     continue
   fi
-  run_rs "$work/t" "$n" "the test commit"; rc=$?
-  if grep -qF "error: could not compile \`makiba\` (test \"$n\")" "$work/out"; then
-    echo "acceptance-check: $t does not compile at the test commit (expected: counts as failing)"
-  elif [ "$(ran)" = 0 ]; then
-    no "$t runs no test at the test commit $first; it must fail before the fix"
-  elif [ "$rc" -eq 0 ]; then
-    no "$t passes at the test commit $first; it must fail before the fix"
-  elif [ -n "$(ran)" ]; then
-    echo "acceptance-check: $t fails at the test commit (expected)"
+  if [ -n "${edit[$t]+x}" ]; then
+    echo "$approved_edit"
   else
-    no "could not run $t at the test commit $first:"; sed 's/^/  /' "$work/out" | tail -20
+    run_rs "$work/t" "$n" "the test commit"; rc=$?
+    if grep -qF "error: could not compile \`makiba\` (test \"$n\")" "$work/out"; then
+      echo "acceptance-check: $t does not compile at the test commit (expected: counts as failing)"
+    elif [ "$(ran)" = 0 ]; then
+      no "$t runs no test at the test commit $first; it must fail before the fix"
+    elif [ "$rc" -eq 0 ]; then
+      no "$t passes at the test commit $first; it must fail before the fix"
+    elif [ -n "$(ran)" ]; then
+      echo "acceptance-check: $t fails at the test commit (expected)"
+    else
+      no "could not run $t at the test commit $first:"; sed 's/^/  /' "$work/out" | tail -20
+    fi
   fi
   run_rs "$work/h" "$n" head; rc=$?
   res=$(grep '^test result: ' "$work/out" | head -1)
@@ -528,7 +569,7 @@ base_helpers() { # NUL-delimited, sorted; fails when git fails
   done <"$out" | LC_ALL=C sort -z
   rm -f "$out"
 }
-fails_at_m() { # fails_at_m <tree>: every declared test fails there, read as rule 3 reads the test commit
+fails_at_m() { # fails_at_m <tree>: every declared test but the approved edits fails there, read as rule 3 reads the test commit
   local kind t n cfg rc
   while read -r kind t n; do
     [ -n "$kind" ] || continue
@@ -541,9 +582,9 @@ fails_at_m() { # fails_at_m <tree>: every declared test fails there, read as rul
     run_rs "$1" "$n" "the test commit with the base's helpers"; rc=$?
     grep -qF "error: could not compile \`makiba\` (test \"$n\")" "$work/out" && continue
     [ "$rc" -ne 0 ] && [ -n "$(ran)" ] && [ "$(ran)" != 0 ] || return 1
-  done <<<"$tests"
+  done <<<"$firsts"
 }
-if [ -n "$tests" ] && based_list=$(mktemp); then
+if [ -n "$firsts" ] && based_list=$(mktemp); then
   if base_helpers >"$based_list"; then
     mapfile -d '' -t based <"$based_list"
     if [ "${#based[@]}" -gt 0 ]; then

@@ -367,6 +367,52 @@ pub fn find_manifest(
     Ok(Some((sha, clean)))
 }
 
+/// Issue 994: the trailer key of the test commit that names a declared edit of an existing test the
+/// person approved at design (`scripts/acceptance-check.sh` does not hold it to fail at the test
+/// commit; the door checks the approval).
+pub const EDIT_TRAILER: &str = "Acceptance-Edit";
+
+/// Issue 994: the paths the test commit `msha` names under `EDIT_TRAILER`, trimmed and with empty
+/// and `.` segments dropped as `find_manifest` reads its paths. Another commit of `base..head`
+/// that names one is refused, as the checker refuses it.
+pub fn edits_named(repo: &Path, base: &str, head: &str, msha: &str) -> Result<Vec<String>, Reject> {
+    let format =
+        format!("--format=%H%x00%(trailers:key={EDIT_TRAILER},valueonly,separator=%x1f)%x1e");
+    let log = git(repo, &["log", &format, &format!("{base}..{head}")])?;
+    let mut out = Vec::new();
+    for rec in log.split('\u{1e}') {
+        let (sha, values) = rec.trim().split_once('\0').unwrap_or((rec.trim(), ""));
+        let paths: Vec<&str> = values
+            .split('\u{1f}')
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .collect();
+        if sha.is_empty() || paths.is_empty() {
+            continue;
+        }
+        if sha != msha {
+            return reject(format!(
+                "commit {} names {EDIT_TRAILER} but is not the test commit {}",
+                &sha[..sha.len().min(12)],
+                &msha[..msha.len().min(12)]
+            ));
+        }
+        for p in paths {
+            let parts: Vec<&str> = p.split('/').collect();
+            if p.starts_with('/') || parts.contains(&"..") || p.contains('\\') || p.starts_with('-')
+            {
+                return reject(format!("invalid {EDIT_TRAILER} path {p:?}"));
+            }
+            let norm: Vec<&str> = parts
+                .into_iter()
+                .filter(|s| !s.is_empty() && *s != ".")
+                .collect();
+            out.push(norm.join("/"));
+        }
+    }
+    Ok(out)
+}
+
 /// A commit of `base..head` with an `Acceptance-Test:` line that git does not read as a trailer of
 /// that key (a blank line inside the trailer block, as on pull request 308): its id. Such a
 /// branch would declare no test, and CI would print `ACCEPTANCE: none`. A valid trailer does not
