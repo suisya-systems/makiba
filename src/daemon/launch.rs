@@ -397,6 +397,12 @@ impl Launch {
             "MAKIBA_SHARE_DIR".to_string(),
             crate::cli::share_dir().display().to_string(),
         )]);
+        // The secretary's conversation-language hook (Issue 1018) reads the setting from this
+        // organization's state.db: the folder this process uses, absolute, since the terminal
+        // inherits the base's environment and its own working folder.
+        if role == Role::Secretary {
+            env.insert("MAKIBA_STATE_DIR".to_string(), self.org.clone());
+        }
         let mut unset: Vec<String> = UNSET.iter().map(|v| v.to_string()).collect();
         // Workers and the curator (spec section 6.4, Issue 297): a GitHub CLI folder of the
         // launch, never empty (the CLI reads an empty value as unset); and the person's
