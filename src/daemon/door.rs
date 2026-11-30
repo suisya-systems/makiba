@@ -7481,7 +7481,15 @@ fn unseen_path(
     let path_char = |c: char| c.is_alphanumeric() || "._/-~+@%".contains(c);
     // The path a token names, when it is in the worktree but not recorded at the head.
     let unseen = |t: &str| -> Option<String> {
-        if !(t.contains('/') || t.contains('.')) {
+        // A bare word names a path only as a file in the worktree's top (`DESIGN`), so that a
+        // word such as an untracked build folder's name stays prose.
+        if !t.contains('/')
+            && !t.contains('.')
+            && !workplace
+                .join(t)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+        {
             return None;
         }
         let p = Path::new(t);
@@ -7504,13 +7512,17 @@ fn unseen_path(
         (!rel.is_empty() && workplace.join(&rel).symlink_metadata().is_ok() && !in_head(&rel))
             .then_some(rel)
     };
-    // A token as written, else without the Markdown emphasis and strike marks around it
-    // (`_p_`, `__p__`, `~~p~~`), which are path characters too.
-    note.split(|c: char| !path_char(c))
-        .map(|t| t.trim_end_matches('.'))
-        .find_map(|t| {
-            unseen(t).or_else(|| unseen(t.trim_matches(['_', '~']).trim_end_matches('.')))
-        })
+    // A code span as a whole first (it may hold a space), then each token as written, else
+    // without the Markdown emphasis and strike marks around it (`_p_`, `__p__`, `~~p~~`),
+    // which are path characters too.
+    let spans = note.split('`').skip(1).step_by(2).map(str::trim);
+    spans.clone().find_map(unseen).or_else(|| {
+        note.split(|c: char| !path_char(c))
+            .map(|t| t.trim_end_matches('.'))
+            .find_map(|t| {
+                unseen(t).or_else(|| unseen(t.trim_matches(['_', '~']).trim_end_matches('.')))
+            })
+    })
 }
 
 impl Drop for Reviewing<'_> {
@@ -8400,6 +8412,23 @@ mod tests {
         }
         assert_eq!(
             super::unseen_path("change _kept_.md and add docs/new_file.md", top, &recorded),
+            None
+        );
+        // A code span with a space, and an extensionless file at the top, are named; an
+        // untracked folder's bare name is prose.
+        std::fs::write(top.join("docs/design plan.md"), "x").unwrap();
+        std::fs::write(top.join("DESIGN"), "x").unwrap();
+        std::fs::create_dir_all(top.join("target/debug")).unwrap();
+        assert_eq!(
+            super::unseen_path("read `docs/design plan.md` first", top, &recorded).as_deref(),
+            Some("docs/design plan.md")
+        );
+        assert_eq!(
+            super::unseen_path("Read DESIGN for the complete design", top, &recorded).as_deref(),
+            Some("DESIGN")
+        );
+        assert_eq!(
+            super::unseen_path("the build target and the docs folder", top, &recorded),
             None
         );
     }
