@@ -297,7 +297,7 @@ pub fn probe(e: &Endpoint) -> Probe {
         return Probe::Unclear(format!("write: {err}"));
     }
     let mut buf = Vec::new();
-    let mut reader = BufReader::new(&s);
+    let mut reader = BufReader::new((&s).take(ANSWER_MAX as u64 + 1));
     loop {
         if left().is_zero() {
             return Probe::Unclear(format!("no answer within {} s", DEADLINE.as_secs()));
@@ -400,9 +400,11 @@ impl Listener {
     }
 }
 
-/// Answer the token probe on `s`, or give `s` back unread.
+/// Answer the token probe on `s`, or give `s` back unread. A probe's connection ends within
+/// `DEADLINE` of the screen's start: the time left is set before each read and each write.
 fn screen(s: TcpStream, token: &str) -> Option<TcpStream> {
     let until = Instant::now() + DEADLINE;
+    let left = || Some(until.saturating_duration_since(Instant::now())).filter(|d| !d.is_zero());
     s.set_read_timeout(Some(DEADLINE)).ok()?;
     let mut first = [0u8; 1];
     let peeked = s.peek(&mut first);
@@ -410,22 +412,35 @@ fn screen(s: TcpStream, token: &str) -> Option<TcpStream> {
     if !matches!(peeked, Ok(1)) || first[0] != b'm' {
         return Some(s);
     }
-    let mut buf = Vec::new();
-    let mut r = BufReader::new(&s).take(ANSWER_MAX as u64);
-    loop {
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() || s.set_read_timeout(Some(left)).is_err() {
+    let mut buf = [0u8; ANSWER_MAX];
+    let mut n = 0;
+    let line = loop {
+        if let Some(i) = buf[..n].iter().position(|&b| b == b'\n') {
+            break &buf[..=i];
+        }
+        if n == ANSWER_MAX {
             return None;
         }
-        match r.read_until(b'\n', &mut buf) {
-            Ok(_) => break,
+        s.set_read_timeout(Some(left()?)).ok()?;
+        match (&s).read(&mut buf[n..]) {
+            Ok(0) => return None,
+            Ok(k) => n += k,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => return None,
         }
-    }
-    if buf == format!("{PROBE}\n").as_bytes() {
-        let _ = s.set_write_timeout(Some(DEADLINE));
-        let _ = writeln!(&s, "{MAGIC} {token}");
+    };
+    if line == format!("{PROBE}\n").as_bytes() {
+        let answer = format!("{MAGIC} {token}\n");
+        let mut out = answer.as_bytes();
+        while !out.is_empty() {
+            s.set_write_timeout(Some(left()?)).ok()?;
+            match (&s).write(out) {
+                Ok(0) => return None,
+                Ok(k) => out = &out[k..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        }
     }
     None
 }
