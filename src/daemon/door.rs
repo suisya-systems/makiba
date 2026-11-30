@@ -1132,7 +1132,7 @@ fn pending(w: &StateWriter, args: &Value) -> Response {
 pub const CONTEXT_PARTS: [&str; 5] = ["background", "if_yes", "if_no", "recommend", "why"];
 
 /// Issue 843: `pending add`'s `edits_tests`, an array of non-blank paths, each of which the
-/// question's first line holds word for word; `None` when it is not given.
+/// question's first line holds as a whole path; `None` when it is not given.
 fn edits_tests_arg(args: &Value, question: &str) -> Result<Option<Vec<String>>, DoorError> {
     let list = match args.get("edits_tests") {
         None | Some(Value::Null) => return Ok(None),
@@ -1150,7 +1150,7 @@ fn edits_tests_arg(args: &Value, question: &str) -> Result<Option<Vec<String>>, 
     let missing: Vec<&str> = paths
         .iter()
         .map(String::as_str)
-        .filter(|p| !first.contains(p))
+        .filter(|p| !names_whole_path(first, p))
         .collect();
     if !missing.is_empty() {
         return Err(refuse(
@@ -1163,6 +1163,28 @@ fn edits_tests_arg(args: &Value, question: &str) -> Result<Option<Vec<String>>, 
         ));
     }
     Ok(Some(paths))
+}
+
+/// Issue 868: whether `line` holds `path` as a whole path: at some occurrence, the character
+/// before it and the one after it are the line's edge or a delimiter (white space, a quote, a
+/// backtick, a bracket, `,`, `;` or `:`); every other character may be part of a longer path. A
+/// run of full stops right after it ends a sentence when the line ends or a delimiter follows.
+fn names_whole_path(line: &str, path: &str) -> bool {
+    let delimiter = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '`' | '\'' | '"' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '<' | '>'
+            )
+    };
+    line.match_indices(path).any(|(at, _)| {
+        let before = line[..at].chars().next_back();
+        let after = line[at + path.len()..]
+            .trim_start_matches('.')
+            .chars()
+            .next();
+        before.is_none_or(delimiter) && after.is_none_or(delimiter)
+    })
 }
 
 /// The context parts `add` was given, not blank, as one object.
