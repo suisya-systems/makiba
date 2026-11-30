@@ -1743,7 +1743,6 @@ fn every_other_merge_is_refused() {
         format!("$GH $P {M} 7"),
         format!("xargs -I{{}} $GH pr {M} {{}}"),
         format!("env GH=1 $GH pr ${{X:-{M}}} 7"),
-        format!("gh pr create --title \"{M} gate\" --body \"$(cat body.md)\""),
         format!("gh pr view 3 --json mergedAt && gh pr {M} 3"),
         format!("cat f <(gh pr {M} 3)"),
         format!("cat <<EOF\n$(gh pr {M} 3)\nEOF"),
@@ -1763,6 +1762,10 @@ fn every_other_merge_is_refused() {
     .filter(|cmd| parse(cmd).is_ok())
     .collect::<Vec<_>>();
     assert!(passed.is_empty(), "not refused: {passed:#?}");
+    // Issue 1099: a substitution runs only its own commands; the word merge in a quoted title
+    // beside it is text.
+    let cmd = format!("gh pr create --title \"{M} gate\" --body \"$(cat body.md)\"");
+    assert_eq!(parse(&cmd), Ok(()), "{cmd}");
 }
 
 /// Issue 47: the other ways to merge from a command line are refused; a command that only names

@@ -94,12 +94,15 @@ fn the_review_findings_stay_refused() {
         // Round 4: an operator glued to the subcommand.
         format!("gh pr {M}>/dev/null 7 --repo o/r --squash"),
         format!("gh pr {M}</dev/null 7"),
-        format!("gh pr {M}2>/dev/null 7"),
         format!("gh pr>/dev/null {M} 7"),
         format!("gh>/dev/null pr {M} 7"),
     ]);
-    // Round 1 also: a ripgrep pattern is a mention.
-    passes(&[format!("rg 'gh pr {M}' skills/")]);
+    // Round 1 also: a ripgrep pattern is a mention. Issue 1099: the shell reads `{M}2` and a
+    // redirection, as the hook's word reader does; gh has no such subcommand.
+    passes(&[
+        format!("rg 'gh pr {M}' skills/"),
+        format!("gh pr {M}2>/dev/null 7"),
+    ]);
 }
 
 /// Up to the subcommand, a word the hook cannot read with certainty is refused, merge or not.
@@ -118,10 +121,11 @@ fn an_uncertain_word_up_to_the_subcommand_is_refused() {
         "gh api repos/o/r/pulls/3 -f x=\"$V\"".into(),
         "curl \"$URL\"".into(),
         "wget $U".into(),
-        "curl https://example.com/x 2>$LOG".into(),
     ]);
-    // After a known read subcommand, an argument cannot make it a merge.
+    // After a known read subcommand, an argument cannot make it a merge. Issue 1099: a
+    // redirection is not a word of the command, and this curl names no GitHub host.
     passes(&[
+        "curl https://example.com/x 2>$LOG".into(),
         "gh pr view $PR --repo o/r --json mergedAt".into(),
         "gh pr view \"$PR\" --json state -q '.state'".into(),
         "gh run view $RUN --log-failed".into(),
@@ -243,17 +247,18 @@ fn the_secretarys_reads_pass() {
     ]);
 }
 
-/// A here-document fed to a text program is data; one fed to a shell is read as commands.
+/// A here-document fed to a text program is data; one fed to a shell is code, refused when its
+/// text holds the word merge (Issue 1099).
 #[test]
 fn a_heredoc_body_is_data_only_for_a_text_program() {
     passes(&[
         "cat > body.md <<'EOF'\nRun the read gh pr view 7 first\nEOF".into(),
         "cat > body.md <<EOF\nThen gh pr checks 7\nEOF".into(),
         "tee notes.md <<-'EOF'\n\tgh pr view 7\n\tEOF".into(),
+        "sh -s <<EOF\nflock l gh pr view 7\nEOF".into(),
     ]);
     refused(&[
         format!("bash <<'EOF'\ngh pr {M} 7\nEOF"),
-        "sh -s <<EOF\nflock l gh pr view 7\nEOF".into(),
         format!("cat > b.md <<'EOF'\nx\nEOF\ngh pr {M} 7"),
         format!("cat /dev/null # <<'EOF'\ngh pr {M} 7\nEOF"),
     ]);
