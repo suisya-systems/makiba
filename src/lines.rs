@@ -6,6 +6,7 @@
 //! An [`Id`] can be made only here, one constant per entry, so a hook that names an id this
 //! registry does not hold does not compile.
 
+use crate::base::settings_names as names;
 use std::fmt;
 
 /// The three series of ids.
@@ -964,15 +965,15 @@ pub const ENTRIES: &[Entry] = &[
         holders: &[
             Holder::Settings {
                 file: "roles/worker/settings.json",
-                entry: "Edit(~/.config/herdr-core/**)",
+                entry: names::EDIT_CORE_CONFIG,
             },
             Holder::Settings {
                 file: "roles/worker/settings.json",
-                entry: "Edit(~/.config/herdr-app/**)",
+                entry: names::EDIT_APP_CONFIG,
             },
             Holder::Settings {
                 file: "roles/worker/settings.json",
-                entry: "~/.config/herdr-core",
+                entry: names::CORE_CONFIG,
             },
             Holder::Test {
                 file: "tests/base_denied.rs",
@@ -989,7 +990,7 @@ pub const ENTRIES: &[Entry] = &[
             Holder::Hook("deny-base"),
             Holder::Settings {
                 file: "roles/worker/settings.json",
-                entry: "Bash(hc:*)",
+                entry: names::DENY_CLIENT,
             },
             Holder::Settings {
                 file: "roles/worker/settings.json",
@@ -1081,15 +1082,15 @@ pub const ENTRIES: &[Entry] = &[
         holders: &[
             Holder::Settings {
                 file: "roles/worker/settings.json",
-                entry: "Read(~/.local/state/herdr-core/**)",
+                entry: names::READ_CORE_STATE,
             },
             Holder::Settings {
                 file: "roles/worker/settings.json",
-                entry: "Read(~/.config/herdr-app/**)",
+                entry: names::READ_APP_CONFIG,
             },
             Holder::Settings {
                 file: "roles/worker/settings.json",
-                entry: "~/.local/state/herdr-core",
+                entry: names::CORE_STATE,
             },
             Holder::Test {
                 file: "tests/base_denied.rs",
@@ -1400,20 +1401,20 @@ const AGENT_SETTINGS: &str = "a path rule of the file tools, whose refusal names
 /// (Issue 306), with why it stays.
 pub const SILENT_DENY_RULES: &[(&str, &str)] = &[
     ("Bash(git push:*)", PUSH),
-    ("Bash(hc:*)", BASE),
-    ("Bash(herdr-core:*)", BASE),
-    ("Bash(herdr-app:*)", BASE),
+    (names::DENY_CLIENT, BASE),
+    (names::DENY_CORE, BASE),
+    (names::DENY_APP, BASE),
     ("Bash(gh pr:*)", GH),
     ("Bash(gh issue:*)", GH),
     ("Bash(gh release:*)", GH),
     ("Bash(gh workflow:*)", GH),
     ("Bash(gh api:*)", GH),
-    ("Read(~/.config/herdr-core/**)", PATH),
-    ("Edit(~/.config/herdr-core/**)", PATH),
-    ("Read(~/.config/herdr-app/**)", PATH),
-    ("Edit(~/.config/herdr-app/**)", PATH),
-    ("Read(~/.local/state/herdr-core/**)", PATH),
-    ("Edit(~/.local/state/herdr-core/**)", PATH),
+    (names::READ_CORE_CONFIG, PATH),
+    (names::EDIT_CORE_CONFIG, PATH),
+    (names::READ_APP_CONFIG, PATH),
+    (names::EDIT_APP_CONFIG, PATH),
+    (names::READ_CORE_STATE, PATH),
+    (names::EDIT_CORE_STATE, PATH),
     ("Read(~/.config/makiba/base/**)", PATH),
     ("Edit(~/.config/makiba/base/**)", PATH),
     ("Read(~/.config/makiba/person.key)", PATH),
