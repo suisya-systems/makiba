@@ -346,6 +346,33 @@ pub fn snapshot(
     Ok(snap)
 }
 
+/// Every path the run's commit `head` records (`git ls-tree -r`, submodules included), as paths
+/// relative to the repository's top (Issue 527).
+pub fn recorded(
+    places: &Places,
+    task: &str,
+    workplace: &Path,
+    head: &str,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let gitdir = run_repo::dir(&places.settings, task);
+    let list = run_repo::git(&gitdir, workplace)
+        .args(["ls-tree", "-r", "-z", "--name-only", "--full-tree", head])
+        .output()
+        .map_err(|e| format!("git ls-tree: {e}"))?;
+    if !list.status.success() {
+        return Err(format!(
+            "git ls-tree: {}",
+            String::from_utf8_lossy(&list.stderr).trim()
+        ));
+    }
+    Ok(list
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|n| !n.is_empty())
+        .map(|n| String::from_utf8_lossy(n).into_owned())
+        .collect())
+}
+
 /// Write the commit `head` of the run into `tree` as it is recorded: every blob byte for byte
 /// (no export or filter attribute applies, as it would in `git archive`), a link as a plain file
 /// holding its target (so nothing in the folder leads out of it), submodules left out.
