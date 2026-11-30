@@ -4983,7 +4983,7 @@ impl Door {
                 allow = false;
                 verdict = "review_missing".into();
                 reason = format!(
-                    "{line}; an unreviewed head is not merged under either merge_approval_mode: have the worker run a diff review round at this head (a worker out of rounds needs the secretary to raise its allowance with mcp__makiba__review task, allowed and reason) ({reason})"
+                    "{line}; an unreviewed head is not merged under either merge_approval_mode: have the worker run a diff review round at this head (a head no diff round has read gets one round even past the allowance) ({reason})"
                 );
             } else if allow && bad && mode == "acceptance" {
                 allow = false;
@@ -7370,6 +7370,19 @@ fn rounds_used(w: &StateWriter, task: &str, mode: &str) -> rusqlite::Result<i64>
     )
 }
 
+/// Issue 1029: whether a diff round of `task` already started on `head`. Past the allowance, a
+/// head no round has read still gets one round.
+fn head_read(w: &StateWriter, task: &str, head: &str) -> rusqlite::Result<bool> {
+    w.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'codex_round_started'
+           AND json_extract(payload_json, '$.task') = ?1
+           AND COALESCE(json_extract(payload_json, '$.mode'), 'diff') = 'diff'
+           AND json_extract(payload_json, '$.head') = ?2)",
+        params![task, head],
+        |r| r.get(0),
+    )
+}
+
 /// A task's allowance of `mode` (`diff` or `design`): the last `codex_round_cap_changed` of that
 /// mode (a row without a mode is `diff`), else the mode's default; `None` is unlimited.
 fn rounds_allowed(w: &StateWriter, task: &str, mode: &str) -> rusqlite::Result<Option<i64>> {
@@ -7821,19 +7834,21 @@ impl Door {
             if let Err(e) = begin_as(&w, "door review") {
                 return Err(internal(e));
             }
-            let counted = (|| -> rusqlite::Result<(i64, Option<i64>)> {
+            let counted = (|| -> rusqlite::Result<(i64, Option<i64>, bool)> {
                 let used = rounds_used(&w, &task, mode)?;
                 let allowed = rounds_allowed(&w, &task, mode)?;
-                Ok((used, allowed))
+                // Issue 1029: a diff round on a head no round has read is never refused.
+                let unread = !design && !head_read(&w, &task, &snap.head)?;
+                Ok((used, allowed, unread))
             })();
-            let (used, allowed) = match counted {
+            let (used, allowed, unread) = match counted {
                 Ok(c) => c,
                 Err(e) => {
                     let _ = w.rollback();
                     return Err(internal(e));
                 }
             };
-            let over = allowed.is_some_and(|a| used >= a);
+            let over = allowed.is_some_and(|a| used >= a) && !unread;
             let mut payload = json!({"task": task, "mode": mode, "allowed": allowed_json(allowed),
                                      "base": snap.base, "head": snap.head});
             if over {
@@ -7863,7 +7878,11 @@ impl Door {
                         "REVIEW_ROUND_DENIED (kind={mode} used={used} allowed={}): do not call review again; report the remaining findings and your judgment to the secretary and stop",
                         allowed_json(allowed)
                     ),
-                    "only the secretary raises the allowance",
+                    if design {
+                        "only the secretary raises the allowance"
+                    } else {
+                        "only the secretary raises the allowance; a new commit no diff round has read gets one more round"
+                    },
                 ))
             } else {
                 Ok(Value::Null)
@@ -8463,7 +8482,7 @@ fn tool(v: Verb) -> Value {
             &["action"],
         ),
         Verb::Review => (
-            "A worker: have a second reader review your task, once with kind design (the design as note) before code, and with kind diff after your last commit, before report done; a note with kind diff is put to the reader as your question (at most 32 KiB) and the answer addresses it. makibad runs the reader (another model's program when usable, else the same model in a fresh session) on your committed head and answers with verdict (passed or not-established), reader, round, allowed, findings (blocker, major, minor) and text. Rounds are capped: design 1, diff 3; over the cap it is refused with REVIEW_ROUND_DENIED. The secretary: set a task's diff or design allowance with task, kind (diff when absent), allowed (a number or unlimited) and reason.",
+            "A worker: have a second reader review your task, once with kind design (the design as note) before code, and with kind diff after your last commit, before report done; a note with kind diff is put to the reader as your question (at most 32 KiB) and the answer addresses it. makibad runs the reader (another model's program when usable, else the same model in a fresh session) on your committed head and answers with verdict (passed or not-established), reader, round, allowed, findings (blocker, major, minor) and text. Rounds are capped: design 1, diff 3; over the cap it is refused with REVIEW_ROUND_DENIED, except that a diff round on a committed head no diff round has read is always run, once. The secretary: set a task's diff or design allowance with task, kind (diff when absent), allowed (a number or unlimited) and reason.",
             Map::from_iter([
                 (
                     "kind".into(),
