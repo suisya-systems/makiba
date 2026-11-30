@@ -7,26 +7,30 @@
 //! `tool_input.command` is refused too.
 //!
 //! The hook reads only the command's own words (Issue 1095, line L-N2,
-//! docs/design/text-hook-refusals.md section 5.1), as the shared reader `words` cuts them. A
-//! command is refused when a command's program word names the base's command: bare, by a path
-//! ending in it, behind a wrapper the reader resolves (`env`, `sudo`, `xargs`, an unquoted `eval`,
-//! find's `-exec`, ...), or in a substitution the shell runs (also in an unquoted heredoc's body).
-//! After a wrapper the reader does not resolve (`UNRESOLVED`), any later word written without
-//! quotes that names it counts too. Not read: a heredoc's body, the inside of a quoted word (a grep
-//! pattern, a commit message), and so the quoted argument of `bash -c`, `sh -c` or `eval`. A
-//! command the reader cannot cut into words is refused as such; its text is not read.
+//! docs/design/text-hook-refusals.md section 5.1): each simple command as the shared reader
+//! `words::simple_commands` cuts it (its quotes removed, its redirections left out, the commands
+//! of a substitution the shell runs included, also in an unquoted heredoc's body). A command is
+//! refused when its program word, after leading assignments, names the base's command, bare or by
+//! a path ending in it. After a wrapper (`WRAPPERS`) or find's `-exec`, every later word counts,
+//! whatever the wrapper's options, so no option needs to be known; there a word written with
+//! quotes that holds a blank or an operator is text (the argument of `bash -c`, `sh -c` or a
+//! quoted `eval`) and is not read. Not read either: a heredoc's body and the arguments of any
+//! other program (a grep pattern, a commit message). A command the reader cannot cut into words is
+//! refused as such; its text is not read.
 //!
-//! Known limits: a command inside a quoted `bash -c`, `sh -c` or `eval` argument, a script file,
-//! `source`, an alias, and a name built by expansion of a variable the reader does not know are
-//! not seen; there the sandbox's refusal of the base's socket and folders holds the line.
+//! Known limits: a command inside a quoted `bash -c`, `sh -c`, `eval` or `env -S` argument, a
+//! script file, `source`, an alias, and a name built by expansion are not seen; there the
+//! sandbox's refusal of the base's socket and folders holds the line. An argument of a wrapper's
+//! option that names the base's command (`sudo -u hc ls`) is refused.
 
-use super::words;
+use super::words::{self, Word};
 use serde_json::Value;
 
-/// Wrappers the shared reader does not resolve, after which every later unquoted word may be the
-/// command that runs.
-const UNRESOLVED: &[&str] = &[
-    "doas", "ionice", "stdbuf", "setsid", "bash", "sh", "zsh", "dash", "ksh", "fish",
+/// Words after which every later word of the same command may be the command that runs.
+const WRAPPERS: &[&str] = &[
+    "env", "sudo", "doas", "exec", "command", "builtin", "nohup", "nice", "ionice", "time",
+    "timeout", "stdbuf", "setsid", "xargs", "eval", "bash", "sh", "zsh", "dash", "ksh", "fish",
+    "!",
 ];
 
 /// What the refusal names when the command cannot be cut into words.
@@ -64,18 +68,46 @@ pub fn check(payload: &Value) -> Result<(), super::Refusal> {
 /// The first of `denied` that `command` runs, as far as its own words tell; `Lost` when the
 /// command cannot be cut into words.
 pub fn named<'a>(command: &str, denied: &'a [String]) -> Result<Option<&'a str>, words::Lost> {
-    let commands = words::commands(command)?;
-    Ok(commands.iter().find_map(|c| {
-        let program = c.program();
-        let unresolved = UNRESOLVED.contains(&words::base(program).as_str());
-        denied.iter().map(String::as_str).find(|d| {
-            words::names(program, d)
-                || (unresolved
-                    && c.words[1..]
-                        .iter()
-                        .any(|w| !w.quoted() && words::names(&w.value, d)))
-        })
-    }))
+    let commands = words::simple_commands(command)?;
+    Ok(commands.iter().find_map(|c| first_run(c, denied)))
+}
+
+/// The first of `denied` that the simple command of `words` runs.
+fn first_run<'a>(words: &[Word], denied: &'a [String]) -> Option<&'a str> {
+    let mut wrapped = false;
+    let mut past_command = false;
+    for w in words {
+        let v = w.value.as_str();
+        if past_command {
+            // An argument, unless find's -exec family starts a command here.
+            wrapped = v.starts_with("-exec") || v.starts_with("-ok");
+            past_command = !wrapped;
+            continue;
+        }
+        if !wrapped && words::is_assignment(w) {
+            continue;
+        }
+        if wrapped && text(w) {
+            continue;
+        }
+        if let Some(d) = denied.iter().find(|d| words::names(v, d)) {
+            return Some(d);
+        }
+        if WRAPPERS.contains(&words::base(v).as_str()) {
+            wrapped = true;
+        } else if !wrapped {
+            past_command = true;
+        }
+    }
+    None
+}
+
+/// True when the word is written with quotes and holds a blank or an operator: a command text a
+/// wrapper would read again (`bash -c '...'`, `eval '...'`), which is not read.
+fn text(w: &Word) -> bool {
+    w.quoted()
+        && w.value
+            .contains(|c: char| c.is_whitespace() || ";&|<>()`$".contains(c))
 }
 
 #[cfg(test)]
@@ -134,6 +166,10 @@ mod tests {
             "sudo -Eu me tool",
             "sudo -uroot tool",
             "env -iu X tool",
+            "env -uSHELL tool ls",
+            "xargs -eE tool ls",
+            "xargs -iI tool ls",
+            "doas -u me tool",
         ] {
             assert!(hit(c), "{c}");
         }
