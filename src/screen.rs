@@ -22,6 +22,11 @@ use std::collections::BTreeMap;
 const EN: &str = include_str!("../roles/locale/screen/en.tsv");
 const JA: &str = include_str!("../roles/locale/screen/ja.tsv");
 
+/// The version of the JSON `makiba screen` prints (Issue 939): every output carries it as
+/// `interface`, and a frame outside the binary draws only the version it was written for. Raised
+/// whenever the shape of what `model`, `history` or `confirmed` return changes.
+pub const INTERFACE: i64 = 1;
+
 /// The places of a range's items, in the order the band and the counts show them (screen.md 3.3).
 pub const PLACE_ORDER: [&str; 7] = [
     "landed",
