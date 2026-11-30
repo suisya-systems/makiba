@@ -2612,6 +2612,82 @@ fn refs_on_lines(body: &str, prefix: &str) -> Vec<i64> {
     out
 }
 
+/// The Issues of the open design-only waits of the runs of range `id` and the ranges it replaced
+/// (their `belt_dispatched` `issue`), by number.
+fn design_waiting(c: &Connection, id: i64) -> rusqlite::Result<Vec<i64>> {
+    c.prepare(&format!(
+        "{CHAIN} SELECT DISTINCT CAST(json_extract(e.payload_json, '$.issue') AS INTEGER)
+         FROM runs r
+         JOIN events e ON e.id = (SELECT min(b.id) FROM events b WHERE b.run_id = r.id
+                                  AND b.kind = 'belt_dispatched')
+         WHERE r.range_id IN (SELECT id FROM chain)
+           AND r.status IN ('queued', 'in_use', 'suspended', 'parked')
+           AND json_extract(e.payload_json, '$.design_only') = 1
+           AND json_extract(e.payload_json, '$.issue') IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM events s WHERE s.run_id = r.id
+                           AND s.kind = 'ahead_settled')
+         ORDER BY 1"
+    ))?
+    .query_map([id], |r| r.get(0))?
+    .collect()
+}
+
+/// For each waiting Issue (`waiting`), the Issues its dependency lines name (`depends_on`), and
+/// whether all it needs was read (`complete`: its body, its dependency lines read whole, and the
+/// body of every Issue up the chains of `Follow-up of` lines above them); and those chains
+/// (`<n>`: the Issues of this repository `n`'s `Follow-up of` lines name). `body` gives an Issue's
+/// body, `None` when it was not read. Issue 542.
+fn design_waits(
+    repo: &str,
+    waiting: &[i64],
+    mut body: impl FnMut(i64) -> Option<String>,
+) -> (Value, Value) {
+    let (mut waits, mut links) = (Map::new(), Map::new());
+    for w in waiting {
+        let mut complete = true;
+        let deps: Vec<i64> = match body(*w) {
+            None => {
+                complete = false;
+                Vec::new()
+            }
+            Some(b) => {
+                let d = crate::work_discovery::refs::dependency_lines(&b);
+                complete &= d.unreadable.is_none();
+                let mut deps = d.home;
+                deps.extend(
+                    d.cross
+                        .into_iter()
+                        .filter(|(r, _)| r.eq_ignore_ascii_case(repo))
+                        .map(|(_, n)| n),
+                );
+                deps.sort_unstable();
+                deps.dedup();
+                deps
+            }
+        };
+        let (mut up, mut seen) = (deps.clone(), BTreeSet::new());
+        while let Some(n) = up.pop() {
+            if !seen.insert(n) {
+                continue;
+            }
+            let Some(b) = body(n) else {
+                complete = false;
+                continue;
+            };
+            let parents = local_refs_on_lines(&b, "follow-up of", repo);
+            if !parents.is_empty() {
+                links.insert(n.to_string(), json!(parents));
+            }
+            up.extend(parents);
+        }
+        waits.insert(
+            w.to_string(),
+            json!({"depends_on": deps, "complete": complete}),
+        );
+    }
+    (Value::Object(waits), Value::Object(links))
+}
+
 /// What one read is for.
 struct Spec {
     id: i64,
@@ -2906,6 +2982,10 @@ impl Belt {
             self.last_landing = Some(Instant::now());
         }
         let (through, activation) = due.as_ref().map_or((0, None), |(_, t, a)| (*t, *a));
+        let waiting = match due.as_ref() {
+            Some((s, _, _)) => design_waiting(w.conn(), s.id)?,
+            None => Vec::new(),
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
         let handle = {
@@ -2914,7 +2994,7 @@ impl Belt {
             let spec = due.map(|(s, _, _)| s);
             std::thread::spawn(move || {
                 let range = spec.map(|s| {
-                    let f = read(&gh, &s, &repos_dir, &cancel);
+                    let f = read(&gh, &s, &waiting, &repos_dir, &cancel);
                     (s, f)
                 });
                 // A dependency of a design-only run has landed for its worker only once its merge
@@ -2982,7 +3062,11 @@ fn due(w: &StateWriter, interval_ms: i64) -> Result<Option<(Spec, i64, Option<i6
                    (e.kind IN ('range_proposed', 'range_approved', 'range_resumed')
                     AND json_extract(e.payload_json, '$.range_id') = ?1)
                    OR (e.kind IN ('run_closed', 'pr_opened') AND e.run_id IN
-                       (SELECT r.id FROM runs r WHERE r.range_id IN (SELECT id FROM chain)))"
+                       (SELECT r.id FROM runs r WHERE r.range_id IN (SELECT id FROM chain)))
+                   OR (e.kind = 'landed_in_clone' AND e.run_id IN
+                       (SELECT l.run FROM ({landers}) l JOIN runs o ON o.task_id = l.waiting
+                        WHERE o.range_id IN (SELECT id FROM chain)))",
+                landers = super::ahead::LANDERS
             ),
             [id],
         )?;
@@ -3057,7 +3141,7 @@ fn gh_json(gh: &str, args: &[&str], cancel: &AtomicBool) -> std::result::Result<
 
 /// One read, on the job's thread. The error's flag: the project has no GitHub repository (the
 /// range cannot be read at all, `scan_error`).
-fn read(gh: &str, s: &Spec, repos_dir: &Path, cancel: &AtomicBool) -> ReadResult {
+fn read(gh: &str, s: &Spec, waiting: &[i64], repos_dir: &Path, cancel: &AtomicBool) -> ReadResult {
     let repo = super::triage::repo_of(&s.slug, s.origin.as_deref(), repos_dir)
         .ok_or_else(|| (format!("project {} has no GitHub repository", s.slug), true))?;
     let host = format!("github.com/{repo}");
@@ -3143,9 +3227,8 @@ fn read(gh: &str, s: &Spec, repos_dir: &Path, cancel: &AtomicBool) -> ReadResult
             );
         }
     }
-    let mut views = BTreeMap::new();
-    for n in need {
-        let v = gh_json(
+    let view = |n: i64| -> Option<Value> {
+        gh_json(
             gh,
             &[
                 "issue",
@@ -3154,15 +3237,37 @@ fn read(gh: &str, s: &Spec, repos_dir: &Path, cancel: &AtomicBool) -> ReadResult
                 "--repo",
                 &host,
                 "--json",
-                "number,title,state",
+                "number,title,state,body",
             ],
             cancel,
         )
-        .ok();
+        .ok()
+    };
+    let mut views = BTreeMap::new();
+    for n in need {
+        let v = view(n);
         if cancel.load(Ordering::SeqCst) {
             return Err(("cancelled".into(), false));
         }
         views.insert(n, v);
+    }
+    // The Issues of the range's open design-only waits and the `Follow-up of` chains above what
+    // they depend on (Issue 542): each such Issue not open is read by itself, once.
+    design_waits(&repo, waiting, |n| {
+        if let Some(i) = open.iter().find(|i| i["number"].as_i64() == Some(n)) {
+            return Some(i["body"].as_str().unwrap_or("").to_string());
+        }
+        if !cancel.load(Ordering::SeqCst) && !views.contains_key(&n) {
+            views.insert(n, view(n));
+        }
+        views
+            .get(&n)
+            .cloned()
+            .flatten()
+            .map(|v| v["body"].as_str().unwrap_or("").to_string())
+    });
+    if cancel.load(Ordering::SeqCst) {
+        return Err(("cancelled".into(), false));
     }
     Ok(Fetched {
         repo,
@@ -3605,6 +3710,17 @@ fn record(
                         .filter(|c| c.follow_up)
                         .map(|c| c.issue)
                         .collect();
+                    // The dependency lines of the range's open design-only waits and the chains of
+                    // `Follow-up of` above them, from what the read brought (Issue 542).
+                    let (waits, links) =
+                        design_waits(&f.repo, &design_waiting(w.conn(), s.id)?, |n| {
+                            f.open
+                                .iter()
+                                .find(|i| i["number"].as_i64() == Some(n))
+                                .cloned()
+                                .or_else(|| f.views.get(&n).cloned().flatten())
+                                .map(|v| v["body"].as_str().unwrap_or("").to_string())
+                        });
                     let read = event(
                         w,
                         "range_read",
@@ -3612,7 +3728,8 @@ fn record(
                         None,
                         json!({"range_id": s.id, "complete": true, "through": through,
                                "activation": activation, "repo": f.repo,
-                               "candidate_refs": refs.join(","), "follow_ups": follow_ups}),
+                               "candidate_refs": refs.join(","), "follow_ups": follow_ups,
+                               "design_waits": waits, "follow_up_of": links}),
                     )?;
                     w.conn()
                         .execute("DELETE FROM range_candidates WHERE range_id = ?1", [s.id])?;

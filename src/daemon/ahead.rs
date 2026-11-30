@@ -24,35 +24,44 @@ use crate::db::writer::{NewEvent, StateWriter};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 
-/// The SQL of the runs that may land what a design-only run `o` waits for, whatever the status of
-/// `o`: the part `LANDERS` and `ANY_LANDERS` share, as a literal.
-macro_rules! landers_of_any {
-    () => {
-        "SELECT o.task_id AS waiting, CAST(i.value AS INTEGER) AS issue, d.task_id AS task,
-                d.id AS run
-         FROM runs o
-         JOIN events e ON e.id = (SELECT min(b.id) FROM events b WHERE b.run_id = o.id
-                                  AND b.kind = 'belt_dispatched')
-              AND json_extract(e.payload_json, '$.design_only') = 1
-         JOIN json_each(json_extract(e.payload_json, '$.waits_for')) i
-         JOIN projects lp ON lp.id = o.project_id
-         JOIN runs d ON d.id != o.id
-              AND (d.task_id = json_extract(e.payload_json, '$.waits_tasks[' || i.key || ']')
-                   OR (d.project_id = o.project_id
-                       AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(d.issue_refs)
-                                                          THEN d.issue_refs ELSE '[]' END) k
-                                   WHERE k.value = lp.slug || '#' || i.value)))
-         WHERE NOT EXISTS (SELECT 1 FROM events s WHERE s.run_id = o.id
-                           AND s.kind = 'ahead_settled')"
-    };
-}
-
-/// The SQL of `LANDERS`, as a literal so that `AWAITED` can be one constant.
-macro_rules! landers {
-    () => {
+/// The SQL of the runs that may land what a design-only run `o` waits for, with `$status` (the
+/// condition on `o`'s status, or empty) in each part: the Issues of its dispatch (`waits_for`,
+/// with the task it was dispatched to wait for), then those its wait was extended to after a
+/// re-cut (`ahead_extended`, Issue 542), which no task was dispatched to land.
+macro_rules! landers_where {
+    ($status:expr) => {
         concat!(
-            landers_of_any!(),
-            " AND o.status IN ('queued', 'in_use', 'suspended', 'parked')"
+            "SELECT o.task_id AS waiting, CAST(i.value AS INTEGER) AS issue, d.task_id AS task,
+                    d.id AS run
+             FROM runs o
+             JOIN events e ON e.id = (SELECT min(b.id) FROM events b WHERE b.run_id = o.id
+                                      AND b.kind = 'belt_dispatched')
+                  AND json_extract(e.payload_json, '$.design_only') = 1
+             JOIN json_each(json_extract(e.payload_json, '$.waits_for')) i
+             JOIN projects lp ON lp.id = o.project_id
+             JOIN runs d ON d.id != o.id
+                  AND (d.task_id = json_extract(e.payload_json, '$.waits_tasks[' || i.key || ']')
+                       OR (d.project_id = o.project_id
+                           AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(d.issue_refs)
+                                                              THEN d.issue_refs ELSE '[]' END) k
+                                       WHERE k.value = lp.slug || '#' || i.value)))
+             WHERE NOT EXISTS (SELECT 1 FROM events s WHERE s.run_id = o.id
+                               AND s.kind = 'ahead_settled')",
+            $status,
+            " UNION ALL
+             SELECT o.task_id, CAST(json_extract(x.payload_json, '$.issue') AS INTEGER),
+                    d.task_id, d.id
+             FROM runs o
+             JOIN events x ON x.run_id = o.id AND x.kind = 'ahead_extended'
+             JOIN projects lp ON lp.id = o.project_id
+             JOIN runs d ON d.id != o.id AND d.project_id = o.project_id
+                  AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(d.issue_refs)
+                                                     THEN d.issue_refs ELSE '[]' END) k
+                              WHERE k.value = lp.slug || '#'
+                                              || json_extract(x.payload_json, '$.issue'))
+             WHERE NOT EXISTS (SELECT 1 FROM events s WHERE s.run_id = o.id
+                               AND s.kind = 'ahead_settled')",
+            $status
         )
     };
 }
@@ -60,18 +69,25 @@ macro_rules! landers {
 /// The runs that may land an Issue an open design-only run waits for (Issue 488), a row each:
 /// the `waiting` task, the `issue`, the lander's `task` and `run` id. They are the task it was
 /// dispatched to wait for, and every other run of its project whose `issue_refs` names the Issue
-/// (a one-off dispatched with `issue`, a redo, a task of another range). The landing (`settle`),
-/// the clone check (`belt::clone_checks`) and the PR watch (`AWAITED`) read this one set.
-pub(super) const LANDERS: &str = landers!();
+/// (a one-off dispatched with `issue`, a redo, a task of another range); for an Issue its wait was
+/// extended to (Issue 542), every run of its project whose `issue_refs` names it. The landing
+/// (`settle`), the clone check (`belt::clone_checks`) and the PR watch (`AWAITED`) read this one
+/// set.
+pub(super) const LANDERS: &str =
+    landers_where!(" AND o.status IN ('queued', 'in_use', 'suspended', 'parked')");
 
 /// `LANDERS` of every open wait, whatever the waiting run's status (a failed one included): what
 /// `dep` reads, so that a wait's landings are judged alike by `settle` (which takes only the runs
 /// `LANDERS` takes) and by the read surface (`still_waits_for`, which shows every open run).
-const ANY_LANDERS: &str = landers_of_any!();
+const ANY_LANDERS: &str = landers_where!("");
 
 /// The tasks open design-only runs wait for (Issue 284), or that may land what they wait for
 /// (Issue 488): their landings and closures are read whatever their status.
-pub(super) const AWAITED: &str = concat!("SELECT l.task FROM (", landers!(), ") l");
+pub(super) const AWAITED: &str = concat!(
+    "SELECT l.task FROM (",
+    landers_where!(" AND o.status IN ('queued', 'in_use', 'suspended', 'parked')"),
+    ") l"
+);
 
 /// What a design-only run waits for: the Issues and their tasks, in the dispatch's order.
 pub struct Wait {
@@ -97,22 +113,49 @@ fn wait_of(payload: &str) -> Wait {
     }
 }
 
+/// The Issues the wait of the run `run` was extended to after a re-cut (`ahead_extended`, Issue
+/// 542), oldest first.
+fn extended(c: &Connection, run: i64) -> rusqlite::Result<Vec<i64>> {
+    c.prepare(
+        "SELECT json_extract(payload_json, '$.issue') FROM events
+         WHERE run_id = ?1 AND kind = 'ahead_extended' ORDER BY id",
+    )?
+    .query_map([run], |r| r.get(0))?
+    .collect()
+}
+
+/// The wait of the run `run` from its dispatch's `payload`, with the Issues it was extended to
+/// (no task was dispatched to land these: their task is empty).
+fn wait_with_extended(c: &Connection, run: i64, payload: &str) -> rusqlite::Result<Wait> {
+    let mut wait = wait_of(payload);
+    for issue in extended(c, run)? {
+        if !wait.issues.contains(&issue) {
+            wait.issues.push(issue);
+            wait.tasks.push(String::new());
+        }
+    }
+    Ok(wait)
+}
+
 /// The wait of `task` while it is open: `None` for a run not dispatched for its design only, or
 /// whose wait was settled.
 pub fn open_wait(c: &Connection, task: &str) -> rusqlite::Result<Option<Wait>> {
-    let p: Option<String> = c
+    let p: Option<(i64, String)> = c
         .query_row(
-            "SELECT e.payload_json FROM events e JOIN runs r ON r.id = e.run_id
+            "SELECT r.id, e.payload_json FROM events e JOIN runs r ON r.id = e.run_id
              WHERE r.task_id = ?1 AND e.kind = 'belt_dispatched'
                AND json_extract(e.payload_json, '$.design_only') = 1
                AND NOT EXISTS (SELECT 1 FROM events s WHERE s.run_id = r.id
                                AND s.kind = 'ahead_settled')
              ORDER BY e.id LIMIT 1",
             [task],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    Ok(p.as_deref().map(wait_of))
+    match p {
+        Some((run, payload)) => Ok(Some(wait_with_extended(c, run, &payload)?)),
+        None => Ok(None),
+    }
 }
 
 /// The Issues the open wait of `task` still waits for (`belt[].waits_for`, belt.md 7): those of
@@ -219,6 +262,9 @@ struct Dep {
     landed_by: Option<String>,
     merged: Option<Value>,
     in_clone: Option<Value>,
+    /// The id of that clone record: a wait settles on it only after a read started after it
+    /// (`settle`, Issue 542).
+    in_clone_id: Option<i64>,
     /// The person let the waiting run go on without it.
     released: bool,
 }
@@ -228,8 +274,12 @@ impl Dep {
         self.landed_by.is_some()
     }
 
-    /// Why it will not land as things are, if so: a question to the person.
+    /// Why it will not land as things are, if so: a question to the person. An Issue the wait was
+    /// extended to (Issue 542) that no run names yet has no task: nothing to ask about.
     fn stuck(&self) -> Option<(&'static str, String)> {
+        if self.task.is_empty() {
+            return None;
+        }
         match &self.run {
             None => Some((
                 "dropped",
@@ -256,6 +306,22 @@ impl Dep {
 }
 
 fn dep(c: &Connection, waiting: &str, issue: i64, task: &str) -> rusqlite::Result<Dep> {
+    // An Issue the wait was extended to (Issue 542) has no task it was dispatched to wait for:
+    // its newest run that may land it stands for it (none yet: nothing to ask about).
+    let newest: Option<String> = if task.is_empty() {
+        c.query_row(
+            &format!(
+                "SELECT l.task FROM ({ANY_LANDERS}) l
+                 WHERE l.waiting = ?1 AND l.issue = ?2 ORDER BY l.run DESC LIMIT 1"
+            ),
+            rusqlite::params![waiting, issue],
+            |r| r.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    let task = newest.as_deref().unwrap_or(task);
     let run: Option<(i64, String)> = c
         .query_row(
             "SELECT id, status FROM runs WHERE task_id = ?1",
@@ -275,13 +341,20 @@ fn dep(c: &Connection, waiting: &str, issue: i64, task: &str) -> rusqlite::Resul
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut landed_by = None;
-    let (mut merged, mut in_clone) = (None, None);
+    let (mut merged, mut in_clone, mut in_clone_id) = (None, None, None);
     for (lander, status) in landers {
         if status != "completed" {
             continue;
         }
         let (m, l) = landing(c, &lander)?;
         if m.is_some() && l.is_some() {
+            in_clone_id = c.query_row(
+                "SELECT min(e.id) FROM events e JOIN runs r ON r.id = e.run_id
+                 WHERE r.task_id = ?1 AND e.kind = 'landed_in_clone'
+                   AND json_extract(e.payload_json, '$.merge_commit') = ?2",
+                rusqlite::params![lander, l.as_ref().and_then(|l| l["merge_commit"].as_str())],
+                |r| r.get(0),
+            )?;
             (landed_by, merged, in_clone) = (Some(lander), m, l);
             break;
         }
@@ -309,6 +382,7 @@ fn dep(c: &Connection, waiting: &str, issue: i64, task: &str) -> rusqlite::Resul
         landed_by,
         merged,
         in_clone,
+        in_clone_id,
         released,
     })
 }
@@ -393,12 +467,107 @@ fn withdraw(w: &StateWriter, task: &str, issue: Option<i64>) -> Result<()> {
     Ok(())
 }
 
+/// The newest complete range read holding the waiting Issue `issue` of a run of the project
+/// `project` (its `design_waits`, Issue 542): the read's `through`, or `None` when its range is
+/// no longer read (paused or ended: no read will follow a landing), and its payload.
+type Held = (Option<i64>, Value);
+
+fn read_of(c: &Connection, project: i64, issue: i64) -> rusqlite::Result<Option<Held>> {
+    let p: Option<(String, bool)> = c
+        .query_row(
+            "SELECT e.payload_json, g.status IN ('proposed', 'active') FROM events e
+             JOIN ranges g ON g.id = json_extract(e.payload_json, '$.range_id')
+             WHERE e.kind = 'range_read' AND g.project_id = ?1
+               AND json_extract(e.payload_json, '$.complete') = 1
+               AND EXISTS (SELECT 1 FROM json_each(e.payload_json, '$.design_waits') j
+                           WHERE j.key = CAST(?2 AS TEXT))
+             ORDER BY e.id DESC LIMIT 1",
+            rusqlite::params![project, issue],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(p.and_then(|(p, read)| {
+        serde_json::from_str::<Value>(&p)
+            .ok()
+            .map(|v| (read.then(|| v["through"].as_i64().unwrap_or(0)), v))
+    }))
+}
+
+/// Whether the range `range` is read (`proposed` or `active`) and its newest complete read
+/// carries the design-only waits (`design_waits`, Issue 542).
+fn reads_waits(c: &Connection, range: i64) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT coalesce((SELECT json_type(e.payload_json, '$.design_waits') IS NOT NULL
+                          FROM events e
+                          WHERE e.kind = 'range_read'
+                            AND json_extract(e.payload_json, '$.range_id') = g.id
+                            AND json_extract(e.payload_json, '$.complete') = 1
+                          ORDER BY e.id DESC LIMIT 1), 0)
+         FROM ranges g WHERE g.id = ?1 AND g.status IN ('proposed', 'active')",
+        [range],
+        |r| r.get(0),
+    )
+    .optional()
+    .map(|v| v.unwrap_or(false))
+}
+
+/// Extend the wait of `task` (waiting Issue `issue`) by the read `read` (Issue 542): every Issue
+/// the waiting Issue's dependency lines name that descends from an Issue it waits for by a chain
+/// of `Follow-up of` lines of any length, open or closed, is waited for too (`ahead_extended`,
+/// with `of`, the Issue it waits for that the chain reaches).
+fn extend(w: &StateWriter, task: &str, issue: i64, read: &Value, wait: &mut Wait) -> Result<()> {
+    let names: Vec<i64> = read["design_waits"][issue.to_string()]["depends_on"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_i64).collect())
+        .unwrap_or_default();
+    let parents = |n: i64| -> Vec<i64> {
+        read["follow_up_of"][n.to_string()]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_i64).collect())
+            .unwrap_or_default()
+    };
+    loop {
+        let mut added = false;
+        for n in &names {
+            if wait.issues.contains(n) {
+                continue;
+            }
+            let (mut up, mut seen, mut of) = (vec![*n], std::collections::BTreeSet::new(), None);
+            while let Some(m) = up.pop() {
+                if !seen.insert(m) {
+                    continue;
+                }
+                if let Some(p) = parents(m).into_iter().find(|p| wait.issues.contains(p)) {
+                    of = Some(p);
+                    break;
+                }
+                up.extend(parents(m));
+            }
+            if let Some(of) = of {
+                event(
+                    w,
+                    "ahead_extended",
+                    task,
+                    json!({"task_id": task, "issue": n, "of": of}),
+                )?;
+                wait.issues.push(*n);
+                wait.tasks.push(String::new());
+                added = true;
+            }
+        }
+        if !added {
+            return Ok(());
+        }
+    }
+}
+
 /// Settle every open wait the records decide, in the caller's transaction (see the module).
 pub fn settle(w: &StateWriter) -> Result<()> {
-    let runs: Vec<(String, String, i64, String)> = w
+    type Open = (String, String, i64, i64, i64, String);
+    let runs: Vec<Open> = w
         .conn()
         .prepare(
-            "SELECT r.task_id, r.status, r.range_id, e.payload_json FROM runs r
+            "SELECT r.task_id, r.status, r.range_id, r.id, r.project_id, e.payload_json FROM runs r
              JOIN events e ON e.id = (SELECT min(b.id) FROM events b WHERE b.run_id = r.id
                                       AND b.kind = 'belt_dispatched')
              WHERE r.status IN ('queued', 'in_use', 'suspended', 'parked')
@@ -408,10 +577,29 @@ pub fn settle(w: &StateWriter) -> Result<()> {
                                AND s.kind = 'ahead_settled')
              ORDER BY r.id",
         )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?
         .collect::<std::result::Result<_, _>>()?;
-    for (task, status, range, payload) in runs {
-        let wait = wait_of(&payload);
+    for (task, status, range, run, project, payload) in runs {
+        let mut wait = wait_with_extended(w.conn(), run, &payload)?;
+        // The waiting Issue's current dependency lines, as the newest read holding it has them
+        // (Issue 542): a re-cut after the pull request exists is followed before any landing.
+        let issue = serde_json::from_str::<Value>(&payload).unwrap_or_default()["issue"].as_i64();
+        let read = match issue {
+            Some(i) => read_of(w.conn(), project, i)?,
+            None => None,
+        };
+        if let (Some(i), Some((_, r))) = (issue, &read) {
+            extend(w, &task, i, r, &mut wait)?;
+        }
         let deps: Vec<Dep> = wait
             .issues
             .iter()
@@ -461,6 +649,31 @@ pub fn settle(w: &StateWriter) -> Result<()> {
         }
         if deps.is_empty() || !deps.iter().all(|d| d.released || d.landed()) {
             continue;
+        }
+        // Settling on a landing (Issue 542): not before the waiting Issue's dependency lines have
+        // been read whole by a read started after the newest landing. A landing triggers a read
+        // of the range (`belt::due`), so a re-cut made before it is seen there first. While the
+        // run's range is read and its reads carry the waits, a wait no read holds yet (dispatched
+        // since, or reads failed) waits for one. A range no longer read (paused or ended), or one
+        // read before Issue 542, settles on what it has, as before; so does a wait the person let
+        // go of entirely.
+        if deps.iter().any(|d| !d.released) {
+            let fresh = match (issue, &read) {
+                (Some(i), Some((Some(through), r))) => {
+                    let whole = r["design_waits"][i.to_string()]["complete"] == json!(true);
+                    let newest = deps
+                        .iter()
+                        .filter(|d| !d.released)
+                        .filter_map(|d| d.in_clone_id)
+                        .max();
+                    whole && newest.is_none_or(|n| *through >= n)
+                }
+                (None, _) | (_, Some((None, _))) => true,
+                (Some(_), None) => !reads_waits(w.conn(), range)?,
+            };
+            if !fresh {
+                continue;
+            }
         }
         // Settled: no question of this wait is left before the run is woken.
         withdraw(w, &task, None)?;
@@ -1209,5 +1422,162 @@ mod tests {
             Vec::<i64>::new(),
             "landed, the waiting run at work"
         );
+    }
+
+    /// A complete read of range 1 (Issue 542) started at `through`, holding `waits` and `links`.
+    fn read_of_range(w: &StateWriter, through: i64, waits: Value, links: Value) {
+        w.append_event(&NewEvent {
+            kind: "range_read",
+            actor: Some("makibad"),
+            payload: Some(&json!({"range_id": 1, "complete": true, "through": through,
+                                  "repo": "o/p", "design_waits": waits,
+                                  "follow_up_of": links})),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+
+    /// `r1-1` closed `completed`, its pull request merged and the merge in the clone.
+    fn land_first(w: &StateWriter) {
+        set(w, "r1-1", "completed");
+        ev(
+            w,
+            "pr_merged",
+            "r1-1",
+            json!({"repo": "o/p", "pr": 11, "merge_commit": "m1", "task_id": "r1-1"}),
+        );
+        ev(
+            w,
+            "landed_in_clone",
+            "r1-1",
+            json!({"task_id": "r1-1", "merge_commit": "m1", "base": "main", "base_head": "h9"}),
+        );
+    }
+
+    fn settled(w: &StateWriter) -> i64 {
+        w.transaction(settle).unwrap();
+        n(
+            w,
+            "SELECT count(*) FROM events WHERE kind = 'ahead_settled'",
+        )
+    }
+
+    /// Issue 542: while the range's reads carry the waits, a landing settles a wait only on a
+    /// read that holds its Issue, read whole, and started after the landing.
+    #[test]
+    fn a_landing_settles_only_on_a_read_holding_the_issue_after_it() {
+        let (_d, w) = org();
+        report_design(&w);
+        set(&w, "r1-2", "parked");
+        read_of_range(&w, 0, json!({}), json!({}));
+        land_first(&w);
+        assert_eq!(settled(&w), 0, "no read holds #2 yet");
+        read_of_range(
+            &w,
+            0,
+            json!({"2": {"depends_on": [1], "complete": true}}),
+            json!({}),
+        );
+        assert_eq!(settled(&w), 0, "the read started before the landing");
+        read_of_range(
+            &w,
+            1_000_000,
+            json!({"2": {"depends_on": [1], "complete": false}}),
+            json!({}),
+        );
+        assert_eq!(settled(&w), 0, "the read did not read the chains whole");
+        read_of_range(
+            &w,
+            1_000_000,
+            json!({"2": {"depends_on": [1], "complete": true}}),
+            json!({}),
+        );
+        assert_eq!(settled(&w), 1);
+    }
+
+    /// Issue 542: an Issue the wait was extended to whose run was abandoned is a question; the
+    /// person's `yes` lets it go and the wait settles on what landed.
+    #[test]
+    fn an_extended_issue_whose_run_was_abandoned_is_a_question() {
+        let (_d, w) = org();
+        report_design(&w);
+        set(&w, "r1-2", "parked");
+        land_first(&w);
+        read_of_range(
+            &w,
+            1_000_000,
+            json!({"2": {"depends_on": [3], "complete": true}}),
+            json!({"3": [1]}),
+        );
+        assert_eq!(settled(&w), 0, "#3 has not landed");
+        assert_eq!(
+            n(
+                &w,
+                "SELECT count(*) FROM events WHERE kind = 'ahead_extended'
+                   AND json_extract(payload_json, '$.issue') = 3
+                   AND json_extract(payload_json, '$.of') = 1"
+            ),
+            1
+        );
+        assert_eq!(still_waits_for(w.conn(), "r1-2").unwrap(), vec![3]);
+        let questions = |w: &StateWriter| {
+            n(
+                w,
+                "SELECT count(*) FROM pending WHERE status IN ('open', 'escalated')
+                   AND json_extract(context_json, '$.ahead_issue') = 3",
+            )
+        };
+        assert_eq!(questions(&w), 0, "no run names #3 yet");
+        w.upsert_run(&RunUpsert {
+            task_id: "r1-3",
+            project_slug: "p",
+            title: Some("T"),
+            status: Some("abandoned"),
+            issue_refs: Some(&["p#3"]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(settled(&w), 0);
+        assert_eq!(questions(&w), 1, "#3's run was abandoned");
+        let pending: i64 = n(
+            &w,
+            "SELECT id FROM pending WHERE json_extract(context_json, '$.ahead_issue') = 3",
+        );
+        w.transaction(|w| answered(w, pending, "yes")).unwrap();
+        assert_eq!(settled(&w), 1);
+        let outcome: String = w
+            .conn()
+            .query_row(
+                "SELECT json_extract(payload_json, '$.outcome') || ' '
+                        || json_extract(payload_json, '$.released')
+                 FROM events WHERE kind = 'ahead_settled'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(outcome, "landed [3]");
+    }
+
+    /// Issue 542: a wait the person let go of entirely settles even on a read that did not read
+    /// its chains whole.
+    #[test]
+    fn a_wait_let_go_entirely_settles_on_an_incomplete_read() {
+        let (_d, w) = org();
+        report_design(&w);
+        set(&w, "r1-2", "parked");
+        read_of_range(
+            &w,
+            1_000_000,
+            json!({"2": {"depends_on": [1], "complete": false}}),
+            json!({}),
+        );
+        set(&w, "r1-1", "abandoned");
+        assert_eq!(settled(&w), 0);
+        let pending: i64 = n(
+            &w,
+            "SELECT id FROM pending WHERE json_extract(context_json, '$.ahead_issue') = 1",
+        );
+        w.transaction(|w| answered(w, pending, "yes")).unwrap();
+        assert_eq!(settled(&w), 1);
     }
 }
