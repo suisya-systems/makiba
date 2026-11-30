@@ -355,21 +355,25 @@ fn word_tokens(w: &Word, pairs: &[String], count: &HashMap<String, usize>) -> Ve
     if !w.value.contains(['$', '`']) || words::is_assignment(w) {
         return vec![(Kind::Lit, w.value.clone())];
     }
-    let unquoted = !w.raw.contains(['"', '\'']);
+    // The shell splits an expansion outside quotes, read at its own place: `$C""` splits though
+    // another part of the word is quoted (Issue 1144).
+    let split = words::unquoted_param(&w.raw);
     let guessed = expanded_names(&w.value)
         .iter()
         .any(|n| count.get(*n).is_some_and(|c| *c > 1));
-    if guessed && unquoted {
+    if guessed && split {
         return vec![(Kind::Any, w.value.clone())];
     }
-    if w.raw.contains('\'') || guessed {
+    if (w.raw.contains('\'') && !split) || guessed {
         // What a single quote keeps, or which value a name has, is not known: one word, which
         // may be a widening option.
         return vec![(Kind::Guess, w.value.clone())];
     }
     let value = super::shell::expand(&w.value, pairs);
-    if unquoted && value != w.value {
-        // The shell splits an unquoted expansion into words at blanks.
+    if split && value != w.value {
+        // The shell splits an unquoted expansion into words at blanks. The whole value is split,
+        // also its quoted parts: each field is an expanded word, which never narrows the run, so
+        // reading more words can only refuse more.
         return value
             .split_whitespace()
             .map(|v| (Kind::Exp, v.to_string()))
