@@ -15,6 +15,7 @@
 use super::Refusal;
 use super::re::Re;
 use super::shell;
+use super::words;
 use serde_json::Value;
 
 /// The original's pattern, rewritten to match the same commands without its ambiguity (which
@@ -155,11 +156,126 @@ fn refuse_at(
     Err(Refusal::new(LINE, matched, reason).at(key))
 }
 
+/// git's alias definitions that run a shell or name push.
+const ALIAS_RE: &str = r"alias\.[^[:space:]=]+[=[:space:]]+(!|[^[:space:]]*push)|--config-env[=[:space:]]+alias\.|GIT_CONFIG_KEY_[0-9]+=alias\.";
+
+const GH_REASON: &str =
+    "a gh call that writes to GitHub, or that cannot be read, is the secretary's";
+
+const ALIAS_REASON: &str =
+    "a git alias that runs a shell or names push cannot be read; run the command by its own name";
+
+/// The hook reads only the command's own words (Issue 1092, docs/design/text-hook-refusals.md
+/// section 5.1): a heredoc's body, a quoted message or pattern and the argument of `bash -c` or
+/// a quoted `eval` are not read; a substitution the shell runs, the words of an unquoted `eval`
+/// and the command behind a wrapper are. A command that cannot be cut into words is read as
+/// before (`check_text`).
 pub fn check(payload: &Value) -> Result<(), Refusal> {
     let command = super::command(payload);
     if command.is_empty() {
         return Ok(());
     }
+    let Ok(commands) = words::commands(&command) else {
+        return check_text(&command);
+    };
+    if let Some((matched, why)) = shell::unreadable_at(&command) {
+        return refuse(matched, why);
+    }
+    let alias = Re::icase(ALIAS_RE);
+    for c in &commands {
+        let program = c.program();
+        let git = shell::plain_git(program) == "git";
+        let f: Vec<&str> = c.words.iter().map(|w| w.value.as_str()).collect();
+        // Where git's configuration is set: the command's assignments (`GIT_CONFIG_*`), the
+        // arguments of export and its kin, and git's `-c`, `--config-env` and `config` words.
+        let mut defs: Vec<&str> = c.assigns.iter().map(|w| w.value.as_str()).collect();
+        if matches!(
+            program,
+            "export" | "declare" | "typeset" | "local" | "readonly"
+        ) {
+            defs.extend(&f);
+        }
+        if git {
+            defs.extend(git_config_words(&f));
+        }
+        if alias.any_line(&defs.join(" ").replace(['"', '\'', '\\'], "")) {
+            return refuse_at(c.shown(), "alias", ALIAS_REASON);
+        }
+        if git && git_push(&f) {
+            return refuse_at(c.shown(), "push", PUSH_REASON);
+        }
+        let mut verdicts = Vec::new();
+        if words::names(program, "gh") {
+            classify_at(&f, 0, &f.join(" "), &mut verdicts);
+        }
+        if words::names(program, "rg") && rg_pre_gh(&f) {
+            verdicts.push("rg-pre-runs-gh".into());
+        }
+        if !verdicts.is_empty() {
+            return refuse_at(
+                c.shown(),
+                "gh",
+                format!("{GH_REASON} (seen: {})", verdicts.join(" ")),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// True when the git command of words `f` is a push: its subcommand, after git's options and
+/// their values, is `push`.
+fn git_push(f: &[&str]) -> bool {
+    let mut j = 1;
+    while j < f.len() && f[j].starts_with('-') {
+        if f.get(j + 1) == Some(&"push") {
+            return true;
+        }
+        j += if shell::git_takes_value(f[j]) { 2 } else { 1 };
+    }
+    f.get(j) == Some(&"push")
+}
+
+/// The words of the git command `f` that set its configuration: each `-c` and `--config-env`
+/// with its value, and when the subcommand is `config`, every word from it on.
+fn git_config_words<'a>(f: &[&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut j = 1;
+    while j < f.len() && f[j].starts_with('-') {
+        let valued = shell::git_takes_value(f[j]);
+        if f[j] == "-c" || f[j] == "--config-env" {
+            out.extend(f.get(j..j + 2).unwrap_or(&f[j..]));
+        } else if f[j].starts_with("-c") || f[j].starts_with("--config-env=") {
+            out.push(f[j]);
+        }
+        j += if valued { 2 } else { 1 };
+    }
+    if f.get(j) == Some(&"config") {
+        out.extend(&f[j..]);
+    }
+    out
+}
+
+/// True when the rg command of words `f` runs gh as its preprocessor (`--pre gh`).
+fn rg_pre_gh(f: &[&str]) -> bool {
+    let mut values = Vec::new();
+    for (k, w) in f.iter().enumerate() {
+        if *w == "--pre" {
+            values.extend(f.get(k + 1));
+        } else if let Some(v) = w.strip_prefix("--pre=") {
+            values.push(v);
+        }
+    }
+    values.iter().any(|v| {
+        v.split_whitespace()
+            .next()
+            .is_some_and(|p| words::names(p, "gh"))
+    })
+}
+
+/// The hook as it read the command before Issue 1092, for a command that cannot be cut into
+/// words.
+fn check_text(command: &str) -> Result<(), Refusal> {
+    let command = command.to_string();
     let push = Re::new(PUSH_RE);
     if let Some(line) = command
         .split('\n')
@@ -183,7 +299,7 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
     // Only where git is the segment's command, so a message that mentions a push is not one.
     let push_cmd = Re::new(PUSH_CMD);
     let (segments, assigns) = shell::segments_and_assignments(&command);
-    if let Some((matched, why)) = shell::unreadable_at(&segments, &assigns) {
+    if let Some((matched, why)) = shell::unreadable_text(&segments, &assigns) {
         return refuse(matched, why);
     }
     for segment in segments.iter().filter(|s| !s.is_empty()) {
@@ -223,9 +339,7 @@ fn check_gh(command: &str) -> Result<(), Refusal> {
     let unwrapped = shell::unwrap(&segments);
     segments.extend(unwrapped.into_iter().filter(|l| !l.is_empty()));
     let assigns = shell::collect_assignments(&segments);
-    let alias = Re::icase(
-        r"alias\.[^[:space:]=]+[=[:space:]]+(!|[^[:space:]]*push)|--config-env[=[:space:]]+alias\.|GIT_CONFIG_KEY_[0-9]+=alias\.",
-    );
+    let alias = Re::icase(ALIAS_RE);
     let gh_word = Re::icase(r"(^|[[:space:]])[^[:space:]]*gh(\.exe)?([[:space:]]|$)");
     for segment in segments.iter().filter(|s| !s.is_empty()) {
         let expanded = if assigns.is_empty() {
@@ -236,11 +350,7 @@ fn check_gh(command: &str) -> Result<(), Refusal> {
         let flat = shell::flatten_text(&expanded);
         let joined = shell::flatten_text(&expanded.replace(['"', '\''], ""));
         if alias.any_line(&joined.replace('\\', "")) {
-            return refuse_at(
-                segment.as_str(),
-                "alias",
-                "a git alias that runs a shell or names push cannot be read; run the command by its own name",
-            );
+            return refuse_at(segment.as_str(), "alias", ALIAS_REASON);
         }
         let mut verdicts = Vec::new();
         for variant in [&flat, &joined] {
@@ -257,7 +367,7 @@ fn check_gh(command: &str) -> Result<(), Refusal> {
                 segment.as_str(),
                 "gh ",
                 format!(
-                    "a gh call that writes to GitHub, or that cannot be read, is the secretary's (seen: {}). If no gh call was meant, the word gh in a text (a commit message, a heredoc) was read as one: put the text in a file and pass it by path",
+                    "{GH_REASON} (seen: {}). If no gh call was meant, the word gh in a text (a commit message, a heredoc) was read as one: put the text in a file and pass it by path",
                     verdicts.join(" ")
                 ),
             );
@@ -270,84 +380,93 @@ fn check_gh(command: &str) -> Result<(), Refusal> {
 fn classify_gh(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let ghpath = Re::new(r"[/\\]gh(\.exe)?$");
-    let cmd = Re::new(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$");
     for line in text.split('\n') {
         let line = line.replace(['<', '>'], " ");
         let f: Vec<&str> = line.split_whitespace().collect();
-        let bare = |t: &str| t.trim_start_matches('(').trim_end_matches(')').to_string();
-        let kind = |t: &str| {
-            if t.contains(['$', '`']) {
-                "var"
-            } else if cmd.is_match(t) {
-                "cmd"
-            } else {
-                "other"
-            }
-        };
         for i in 0..f.len() {
             let name = bare(f[i]).to_lowercase();
             if name != "gh" && name != "gh.exe" && !ghpath.is_match(&name) {
                 continue;
             }
-            let Some(gi) = next_word(&f, i + 1) else {
-                continue;
-            };
-            match kind(&bare(f[gi])) {
-                "var" => {
-                    out.push(format!("group-undecidable:{}", f[gi]));
-                    continue;
-                }
-                "other" => continue,
-                _ => {}
-            }
-            let group = bare(f[gi]).to_lowercase();
-            if !GROUPS.contains(&group.as_str()) {
-                out.push(format!("unknown-group:{group}"));
-                continue;
-            }
-            if READ_GROUPS.contains(&group.as_str()) || group == "co" {
-                continue;
-            }
-            if group == "api" {
-                out.extend(classify_api(&f, gi, &line));
-                continue;
-            }
-            let Some(si) = next_word(&f, gi + 1) else {
-                continue;
-            };
-            match kind(&bare(f[si])) {
-                "var" => {
-                    out.push(format!("subcommand-undecidable:{group}:{}", f[si]));
-                    continue;
-                }
-                "other" => continue,
-                _ => {}
-            }
-            let key = format!("{group}:{}", bare(f[si]).to_lowercase());
-            if NESTED.contains(&key.as_str()) {
-                let Some(ti) = next_word(&f, si + 1) else {
-                    continue;
-                };
-                match kind(&bare(f[ti])) {
-                    "var" => {
-                        out.push(format!("subcommand-undecidable:{key}:{}", f[ti]));
-                        continue;
-                    }
-                    "other" => continue,
-                    _ => {}
-                }
-                let key3 = format!("{key}:{}", bare(f[ti]).to_lowercase());
-                if !READ_KEYS3.contains(&key3.as_str()) {
-                    out.push(key3);
-                }
-                continue;
-            }
-            if !READ_KEYS.contains(&key.as_str()) {
-                out.push(key);
-            }
+            classify_at(&f, i, &line, &mut out);
         }
     }
     out
+}
+
+fn bare(t: &str) -> String {
+    t.trim_start_matches('(').trim_end_matches(')').to_string()
+}
+
+/// The `gh` call whose program word is `f[i]`, if it is not a known read: its `DENY` reason
+/// pushed to `out`. `line` is the text of the call, read for a GraphQL mutation.
+fn classify_at(f: &[&str], i: usize, line: &str, out: &mut Vec<String>) {
+    let cmd = Re::new(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$");
+    let kind = |t: &str| {
+        if t.contains(['$', '`']) {
+            "var"
+        } else if cmd.is_match(t) {
+            "cmd"
+        } else {
+            "other"
+        }
+    };
+    let Some(gi) = next_word(f, i + 1) else {
+        return;
+    };
+    match kind(&bare(f[gi])) {
+        "var" => {
+            out.push(format!("group-undecidable:{}", f[gi]));
+            return;
+        }
+        "other" => return,
+        _ => {}
+    }
+    let group = bare(f[gi]).to_lowercase();
+    if !GROUPS.contains(&group.as_str()) {
+        out.push(format!("unknown-group:{group}"));
+        return;
+    }
+    if READ_GROUPS.contains(&group.as_str()) || group == "co" {
+        return;
+    }
+    if group == "api" {
+        out.extend(classify_api(f, gi, line));
+        return;
+    }
+    let Some(si) = next_word(f, gi + 1) else {
+        return;
+    };
+    match kind(&bare(f[si])) {
+        "var" => {
+            out.push(format!("subcommand-undecidable:{group}:{}", f[si]));
+            return;
+        }
+        "other" => return,
+        _ => {}
+    }
+    let key = format!("{group}:{}", bare(f[si]).to_lowercase());
+    if NESTED.contains(&key.as_str()) {
+        let Some(ti) = next_word(f, si + 1) else {
+            return;
+        };
+        match kind(&bare(f[ti])) {
+            "var" => {
+                out.push(format!("subcommand-undecidable:{key}:{}", f[ti]));
+                return;
+            }
+            "other" => return,
+            _ => {}
+        }
+        let key3 = format!("{key}:{}", bare(f[ti]).to_lowercase());
+        if !READ_KEYS3.contains(&key3.as_str()) {
+            out.push(key3);
+        }
+        return;
+    }
+    if !READ_KEYS.contains(&key.as_str()) {
+        out.push(key);
+    }
 }
 
 pub(crate) fn takes_value(t: &str) -> bool {

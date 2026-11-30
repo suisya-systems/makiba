@@ -1109,26 +1109,86 @@ pub fn plain(text: &str, name: &str) -> String {
 /// - a variable is assigned more than once, so which value a later `$NAME` has depends on
 ///   where it is used, and the expansion above takes the first.
 ///
-/// Both lean to refusing.
+/// Both lean to refusing. This reads the text of `segments` (heredoc bodies and quoted text
+/// included); [`unreadable_at`] reads the command's own words.
 pub fn unreadable(segments: &[String], assigns: &[String]) -> Option<String> {
-    unreadable_at(segments, assigns).map(|(_, why)| why)
+    unreadable_text(segments, assigns).map(|(_, why)| why)
 }
 
-/// `unreadable`, with the text it could not read: `(matched, reason)`.
-pub fn unreadable_at(segments: &[String], assigns: &[String]) -> Option<(String, String)> {
-    let takes_value = |t: &str| {
-        matches!(
-            t,
-            "-C" | "-c"
-                | "--git-dir"
-                | "--work-tree"
-                | "--namespace"
-                | "--exec-path"
-                | "--super-prefix"
-                | "--config-env"
-                | "--attr-source"
-        )
+/// Why the git hooks cannot read `command` as the shell will run it, if they cannot, with the
+/// text it could not read: `(matched, reason)`. It reads only the command's own words
+/// (`words`, Issue 1092): git's subcommand quoted or escaped where git is a command's program
+/// word, and a shell name assigned more than once by the line's commands (their leading
+/// assignments, and the assignments of `export` and its kin). A heredoc's body, a quoted text
+/// and the argument of `bash -c` are not read. When the command cannot be cut into words, the
+/// text is read as before.
+pub fn unreadable_at(command: &str) -> Option<(String, String)> {
+    let Ok(simple) = super::words::simple_commands(command) else {
+        let (segments, assigns) = segments_and_assignments(command);
+        return unreadable_text(&segments, &assigns);
     };
+    let commands = super::words::commands(command).unwrap_or_default();
+    for c in &commands {
+        if plain_git(c.program()) != "git" {
+            continue;
+        }
+        let words = &c.words;
+        let mut j = 1;
+        while j < words.len() && words[j].value.starts_with('-') {
+            j += if git_takes_value(&words[j].value) {
+                2
+            } else {
+                1
+            };
+        }
+        if let Some(sub) = words.get(j)
+            && sub.quoted()
+        {
+            let sub = &sub.raw;
+            return Some((
+                format!("git {sub}"),
+                format!(
+                    "git's subcommand {sub} is quoted or escaped, so the hooks cannot read it; write it plainly"
+                ),
+            ));
+        }
+    }
+    let assigns = super::words::assignment_words(&simple);
+    let mut seen = std::collections::BTreeSet::new();
+    for name in super::words::assigned_names(&assigns) {
+        if !seen.insert(name.clone()) {
+            return Some(twice(&name));
+        }
+    }
+    None
+}
+
+fn twice(name: &str) -> (String, String) {
+    (
+        format!("{name}= twice"),
+        format!(
+            "{name} is assigned more than once, so the hooks cannot tell its value where it is used; use one name per value"
+        ),
+    )
+}
+
+/// git's global options that take the next word as their value.
+pub fn git_takes_value(t: &str) -> bool {
+    matches!(
+        t,
+        "-C" | "-c"
+            | "--git-dir"
+            | "--work-tree"
+            | "--namespace"
+            | "--exec-path"
+            | "--super-prefix"
+            | "--config-env"
+            | "--attr-source"
+    )
+}
+
+/// `unreadable` over the text of `segments`: `(matched, reason)`.
+pub fn unreadable_text(segments: &[String], assigns: &[String]) -> Option<(String, String)> {
     for segment in segments {
         let words: Vec<&str> = segment.split_whitespace().collect();
         for (i, w) in words.iter().enumerate() {
@@ -1137,7 +1197,7 @@ pub fn unreadable_at(segments: &[String], assigns: &[String]) -> Option<(String,
             }
             let mut j = i + 1;
             while j < words.len() && words[j].starts_with('-') {
-                j += if takes_value(words[j]) { 2 } else { 1 };
+                j += if git_takes_value(words[j]) { 2 } else { 1 };
             }
             if let Some(sub) = words.get(j)
                 && sub.contains(['"', '\'', '\\'])
@@ -1155,12 +1215,7 @@ pub fn unreadable_at(segments: &[String], assigns: &[String]) -> Option<(String,
     for a in assigns {
         let name = a.split('=').next().unwrap_or(a);
         if !seen.insert(name) {
-            return Some((
-                format!("{name}= twice"),
-                format!(
-                    "{name} is assigned more than once, so the hooks cannot tell its value where it is used; use one name per value"
-                ),
-            ));
+            return Some(twice(name));
         }
     }
     None
