@@ -151,12 +151,18 @@ pub const FIX_DUE: &str = "(r.status = 'review'
 /// theirs (where a run came from), and count for the range that replaced them. A range replaced
 /// is the one `replaces` names, or one its approval ended beside it (Issue 764: the approval's
 /// `range_approved` lists every range it ended as `replaced`), or one a resume of it ended (Issue
-/// 794: `range_resumed` lists it the same way).
+/// 794: `range_resumed` lists it the same way). A `replaces` the range's approval ignored
+/// (`replaces_ignored`) is not followed when the range it names had been approved (Issue 798):
+/// another range replaced that one, and its runs count in that range's chain. A draft named is
+/// one this range's own proposal ended, and stays (its skips are this range's).
 const CHAIN: &str = "WITH RECURSIVE chain(id) AS (
     SELECT ?1
     UNION SELECT g.replaces FROM ranges g JOIN chain c ON g.id = c.id
           JOIN ranges o ON o.id = g.replaces
           WHERE o.status = 'ended' AND o.ended_reason = 'replaced'
+            AND NOT (o.approved_at IS NOT NULL AND EXISTS (SELECT 1 FROM events x
+                  WHERE x.kind = 'range_approved' AND json_extract(x.payload_json, '$.range_id') = g.id
+                    AND json_extract(x.payload_json, '$.replaces_ignored') = g.replaces))
     UNION SELECT j.value FROM chain c
           JOIN events e ON e.kind IN ('range_approved', 'range_resumed')
                        AND json_extract(e.payload_json, '$.range_id') = c.id
@@ -518,6 +524,18 @@ fn newest_complete_read(w: &StateWriter, id: i64) -> Result<Option<i64>> {
         .optional()?)
 }
 
+/// The other ranges of the project that are `active` or `paused`, other than `but`: the active
+/// one first, then by id (Issue 798: an approval replaces them all).
+fn others_live(w: &StateWriter, g: &Range, but: Option<i64>) -> Result<Vec<i64>> {
+    Ok(w.conn()
+        .prepare(
+            "SELECT id FROM ranges WHERE project_id = ?1 AND status IN ('active', 'paused')
+               AND id != ?2 AND id IS NOT ?3 ORDER BY status = 'active' DESC, id",
+        )?
+        .query_map(params![g.project_id, g.id, but], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 /// Another range of the project that is `active`, other than `but`.
 fn other_active(w: &StateWriter, g: &Range, but: Option<i64>) -> Result<Option<i64>> {
     Ok(w.conn()
@@ -576,9 +594,10 @@ fn approve(w: &StateWriter, actor: &str, args: &Value) -> Response {
     }
     // Issue 764: an earlier range's state never refuses the approval. A `replaces` naming a range
     // that is `active` or `paused` replaces it; one naming a range that has ended (a draft its own
-    // proposal ended included) is ignored, and the answer says so. The project's active range, if
-    // another, is replaced too: one active range per project, and the person's newest approval is
-    // their newest word on its scope. Its runs go on to their own end.
+    // proposal ended included) is ignored, and the answer says so. The project's other active
+    // range and its paused ones (Issue 798) are replaced too: one active range per project, and the
+    // person's newest approval is its newest word on the project's scope. Their runs go on to
+    // their own end.
     let named = match g.replaces {
         Some(old) => Some((old, load(w, old)?.status)),
         None => None,
@@ -592,9 +611,7 @@ fn approve(w: &StateWriter, actor: &str, args: &Value) -> Response {
         .map(|(old, _)| old)
         .into_iter()
         .collect();
-    if let Some(other) = other_active(w, &g, replaced.first().copied()).map_err(db)? {
-        replaced.push(other);
-    }
+    replaced.extend(others_live(w, &g, replaced.first().copied()).map_err(db)?);
     let store = || -> Result<Vec<i64>> {
         for old in &replaced {
             end_range(w, *old, "replaced", actor)?;
@@ -1159,11 +1176,16 @@ fn acting(w: &StateWriter, range: i64) -> Result<Option<(i64, String)>> {
             .conn()
             .query_row(
                 // Issue 764: or the range whose approval ended it beside the one it named, or
-                // (Issue 794) whose resume ended it (CHAIN).
+                // (Issue 794) whose resume ended it; not one whose approval ignored it (Issue
+                // 798) (CHAIN).
                 "SELECT n FROM (
                    SELECT n.id AS n FROM ranges n JOIN ranges o ON o.id = n.replaces
                     WHERE n.replaces = ?1 AND o.ended_reason = 'replaced'
                       AND n.approved_at IS NOT NULL
+                      AND NOT (o.approved_at IS NOT NULL AND EXISTS (SELECT 1 FROM events x
+                            WHERE x.kind = 'range_approved'
+                              AND json_extract(x.payload_json, '$.range_id') = n.id
+                              AND json_extract(x.payload_json, '$.replaces_ignored') = ?1))
                    UNION SELECT json_extract(e.payload_json, '$.range_id') FROM events e
                      JOIN json_each(e.payload_json, '$.replaced') j
                     WHERE e.kind IN ('range_approved', 'range_resumed') AND j.value = ?1)
@@ -5439,6 +5461,38 @@ pub(in crate::daemon) mod tests {
         launch(&w, "b", true);
         assert_eq!(status_of(&w, old), "ended");
         assert_eq!(status_of(&w, new), "paused");
+    }
+
+    /// Issue 798: A replaced by B; C, naming A, approved after A ended (A `replaces_ignored`).
+    /// acting(A) goes through B, not straight to C: to C when C's approval replaced B, and to no
+    /// range when B ended otherwise, as CHAIN(C) then holds no A.
+    #[test]
+    fn acting_skips_a_replaces_the_approval_ignored() {
+        for b_end in ["replaced", "person"] {
+            let (_dir, w) = org();
+            let a = active_range(&w, None);
+            let b = active_range(&w, Some(a));
+            let c = active_range(&w, None);
+            w.conn()
+                .execute("UPDATE ranges SET replaces = ?2 WHERE id = ?1", [c, a])
+                .unwrap();
+            end_range(&w, b, b_end, "person").unwrap();
+            let replaced: Vec<i64> = if b_end == "replaced" {
+                vec![b]
+            } else {
+                Vec::new()
+            };
+            event(
+                &w,
+                "range_approved",
+                "person",
+                None,
+                json!({"range_id": c, "replaced": replaced, "replaces_ignored": a}),
+            )
+            .unwrap();
+            let want = (b_end == "replaced").then(|| (c, "active".to_string()));
+            assert_eq!(acting(&w, a).unwrap(), want, "B ended {b_end}");
+        }
     }
 
     pub(in crate::daemon) fn watch(w: &StateWriter, task: &str, pr: i64, head: &str) {

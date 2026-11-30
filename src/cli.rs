@@ -1097,8 +1097,8 @@ fn approve_preview(id: i64, yes: bool) -> Result<(i64, Result<String, &'static s
 /// What approving draft `id` does to the project's other ranges (Issue 764), from the same read
 /// as the rest of the preview; the door decides it again in the approval's transaction. A
 /// `replaces` naming a range `active` or `paused` replaces it; one naming a range that has ended
-/// (or that `status` no longer lists) is ignored. The project's active range, if another, is
-/// replaced; its older drafts end.
+/// (or that `status` no longer lists) is ignored. The project's other active and paused ranges
+/// are replaced (Issue 798); its older drafts end.
 fn on_approval(status: &Value, range: &Value, id: i64) -> String {
     let all: Vec<&Value> = status["ranges"].as_array().into_iter().flatten().collect();
     let project = &range["project"];
@@ -1120,8 +1120,9 @@ fn on_approval(status: &Value, range: &Value, id: i64) -> String {
             ));
         }
     }
+    // Issue 798: the project's other active range and its paused ones, as the door replaces them.
     for r in all.iter().filter(of_project) {
-        if r["status"] == "active"
+        if (r["status"] == "active" || r["status"] == "paused")
             && let Some(n) = r["id"].as_i64()
             && !replaced.contains(&n)
         {
@@ -1297,6 +1298,23 @@ mod tests {
         let m = Makiba::try_parse_from(std::iter::once("makiba").chain(a.iter().copied()))
             .map_err(|e| e.to_string())?;
         request(m.verb)
+    }
+
+    /// Issue 798: the preview before an approval names every active and paused range of the
+    /// project as replaced, as the door does, and no range of another project.
+    #[test]
+    fn on_approval_names_the_paused_ranges_of_the_project() {
+        let status = json!({"ranges": [
+            {"id": 1, "project": "p", "status": "active"},
+            {"id": 2, "project": "p", "status": "paused"},
+            {"id": 3, "project": "q", "status": "paused"},
+            {"id": 4, "project": "p", "status": "proposed"},
+        ]});
+        let range = json!({"id": 4, "project": "p", "replaces": null});
+        let said = on_approval(&status, &range, 4);
+        assert!(said.contains("range 1 (active) ends as replaced"), "{said}");
+        assert!(said.contains("range 2 (paused) ends as replaced"), "{said}");
+        assert!(!said.contains("range 3"), "{said}");
     }
 
     /// Issue 516: `review` sends `kind` when it is given (diff or design), and none otherwise.
