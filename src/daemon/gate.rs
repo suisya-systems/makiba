@@ -2226,7 +2226,9 @@ fn plain_token(t: &str) -> bool {
 /// each line loses exactly one leading runner timestamp (RFC 3339, ending in `Z`) and the one
 /// space after it, and a line without one is not read. Only a line that then starts with
 /// `acceptance-check: ` at column 0 is the checker's: an indented line is the output of a test.
-/// `acceptance-check: not approvable`, a malformed `approvable` record or no record refuses.
+/// `acceptance-check: not approvable`, a malformed `approvable` record or no record refuses; a
+/// line that starts with `approvable` and is not exactly `approvable changed <t>` or `approvable
+/// ignored <t> <digits>` is malformed, the bare `approvable` included (Issue 648).
 pub fn acceptance_records(log: &str) -> Result<Vec<String>, Reject> {
     let mut set = BTreeSet::new();
     for text in checker_lines(log) {
@@ -2235,8 +2237,15 @@ pub fn acceptance_records(log: &str) -> Result<Vec<String>, Reject> {
                 "the acceptance check failed for a reason that is not approvable (acceptance-check: not approvable): the owner's lift",
             );
         }
-        let Some(record) = text.strip_prefix("approvable ") else {
+        let Some(rest) = text.strip_prefix("approvable") else {
             continue;
+        };
+        // A line that starts with `approvable` is a record or malformed, the bare form included
+        // (Issue 648): the checker prints no display text of that form.
+        let Some(record) = rest.strip_prefix(' ') else {
+            return reject(format!(
+                "a malformed approvable record in the acceptance job's log: {text:?}"
+            ));
         };
         let words: Vec<&str> = record.split(' ').collect();
         let ok = match words.as_slice() {

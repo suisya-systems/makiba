@@ -6,6 +6,7 @@
 
 pub mod ahead;
 pub mod anomalies;
+pub mod approval_key_log;
 pub mod auto_merge;
 pub mod behind;
 pub mod belt;
@@ -39,6 +40,7 @@ mod recover;
 pub mod required_checks;
 mod resume;
 pub mod review;
+pub mod review_rules;
 pub mod run_repo;
 pub mod secretary;
 pub mod suite;
@@ -295,6 +297,16 @@ fn serve_until(
     // Issue 340: this start runs the file on disk, so a replacement an earlier makibad saw is over.
     if let Err(e) = exe::clear_at_start(&w) {
         eprintln!("makibad: cannot clear the earlier binary_replaced: {e}");
+    }
+    // Issue 701: the acts of `approval-key --make` kept only beside the ledger are taken in now;
+    // the file keeps its lines, and one already taken is not taken again.
+    match approval_key_log::take_in(&w, dir) {
+        Ok(0) => {}
+        Ok(n) => eprintln!("makibad: {n} line(s) of approval-key.log taken into the ledger"),
+        Err(e) => eprintln!(
+            "makibad: approval-key.log was not taken into the ledger: {e}; it stays for the next \
+             start"
+        ),
     }
     let mut exe_watch = exe::Watch::start(Arc::clone(&stop));
     // Issue 272: calling the person back; its seams are read now.

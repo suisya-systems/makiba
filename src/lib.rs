@@ -11,6 +11,7 @@ pub mod db;
 pub mod down;
 pub mod holder_cost;
 pub mod hooks;
+pub mod pending;
 pub mod screen;
 pub mod screen_verb;
 pub mod spec;

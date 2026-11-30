@@ -75,9 +75,14 @@ pub fn get(c: &Connection, project: &str, key: &str) -> rusqlite::Result<Option<
     .optional()
 }
 
+/// The variable of the secretary's launch that carries `makibad`'s `environment_language`, so
+/// that the secretary's conversation-language hook falls back to the same language as `status`
+/// (Issue 1018); unset in the launch when `makibad`'s environment names none.
+pub const FALLBACK_ENV: &str = "MAKIBA_CONVERSATION_LANGUAGE_FALLBACK";
+
 /// The language of `makibad`'s environment: the first non-empty of `LC_ALL`, `LC_MESSAGES`,
 /// `LANG`, up to `_`, `.` or `@`; `C` and `POSIX` are English.
-fn environment_language() -> Option<String> {
+pub fn environment_language() -> Option<String> {
     let v = ["LC_ALL", "LC_MESSAGES", "LANG"]
         .iter()
         .find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty()))?;

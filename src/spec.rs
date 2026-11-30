@@ -95,6 +95,7 @@ pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
     "landed_in_clone",
     "design_reported",
     "ahead_released",
+    "ahead_extended",
     "ahead_settled",
     "landing_scanned",
     "build_behind",
@@ -135,6 +136,69 @@ pub const MESSAGE_KINDS: &[&str] = &[
 /// The kinds of a pending entry (`pending.kind`, spec section 5; `merge` since migration v12).
 pub const PENDING_KINDS: &[&str] = &["question", "prompt", "merge"];
 
+// A pending entry's names (Issue 962, docs/design/record-names.md section 4 step 3).
+// `tests/sql_names_pending.rs` holds the SQL of `src/` to them.
+
+/// A pending entry asked with `pending add` or by makibad.
+pub const PENDING_QUESTION: &str = "question";
+/// A pending entry made from a permission prompt on a screen.
+pub const PENDING_PROMPT: &str = "prompt";
+/// A merge the gate allowed that waits for the person's key (migration v12).
+pub const PENDING_MERGE: &str = "merge";
+
+/// A pending entry not answered and not escalated.
+pub const PENDING_OPEN: &str = "open";
+/// A pending entry put to the person.
+pub const PENDING_ESCALATED: &str = "escalated";
+/// A pending entry answered.
+pub const PENDING_ANSWERED: &str = "answered";
+/// A pending entry withdrawn with no answer.
+pub const PENDING_WITHDRAWN: &str = "withdrawn";
+/// The states of a pending entry (`pending.status`), as the `CHECK` of `src/db/schema_v12.sql`
+/// holds them.
+pub const PENDING_STATES: &[&str] = &[
+    PENDING_OPEN,
+    PENDING_ESCALATED,
+    PENDING_ANSWERED,
+    PENDING_WITHDRAWN,
+];
+
+/// Every top-level field of a pending entry's `context_json` that SQL in `src/` names or
+/// `PendingContext` (src/pending.rs) reads.
+pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
+    "ahead_issue",
+    "ahead_task",
+    "approval",
+    "background",
+    "by",
+    "edits_tests",
+    "head",
+    "helpers",
+    "if_no",
+    "if_yes",
+    "kept",
+    "key",
+    "kind",
+    "lines",
+    "lines_at",
+    "method",
+    "pr",
+    "range_id",
+    "recommend",
+    "recommend_answer",
+    "repo",
+    "requested_by",
+    "stop_line",
+    "subject",
+    "tests",
+    "text",
+    "text_sum",
+    "to",
+    "warnings",
+    "why",
+    "withdrawn_by",
+];
+
 /// The kinds of a launch (`run_launch.kind`, spec section 5).
 pub const LAUNCH_KINDS: &[&str] = &["code", "document"];
 
@@ -158,6 +222,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.complete",
     "$.design_first",
     "$.design_only",
+    "$.design_waits",
     "$.diagnostics",
     "$.error",
     "$.event_id",
@@ -187,6 +252,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.notified",
     "$.observed",
     "$.observed_at",
+    "$.of",
     "$.ok",
     "$.outcome",
     "$.owner_lift",
@@ -199,6 +265,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.prompt",
     "$.range_id",
     "$.reason",
+    "$.released",
     "$.renew_ask",
     "$.renew_ask.spawn",
     "$.replaced",
