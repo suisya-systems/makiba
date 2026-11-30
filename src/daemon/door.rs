@@ -7735,6 +7735,12 @@ impl Door {
                 super::review::QUESTION_MAX
             )));
         }
+        // Issue 757: codex takes the prompt as one argument, which cannot hold a NUL byte.
+        if !design && note.is_some_and(|n| n.contains('\0')) {
+            return Err(usage(
+                "a diff review's note is put to the reader as a question and cannot hold a NUL byte",
+            ));
+        }
         let mode = if design { "design" } else { "diff" };
         let run = match review_run(&w, &task) {
             Ok(r) => r,
