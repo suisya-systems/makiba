@@ -6201,6 +6201,47 @@ fn merge_refusal(verdict: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// Whether `head` of `repo#pr` still waits for a merge request and has waited the set time
+/// (`args.auto.after_ms`, the pass's) since the wait's start (Issues 844 and 872): run in the
+/// final transaction of makibad's own request.
+fn auto_still_waits(
+    w: &StateWriter,
+    args: &Value,
+    repo: &str,
+    pr: i64,
+    head: &str,
+) -> Result<(), DoorError> {
+    let Some(wt) = super::auto_merge::waiting(w.conn(), repo, pr, head).map_err(internal)? else {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "{repo}#{pr} at {head} no longer waits for a merge request; nothing was recorded"
+            ),
+            "",
+        ));
+    };
+    let after_ms = args["auto"]["after_ms"].as_i64().unwrap_or(0);
+    let waited: f64 = w
+        .conn()
+        .query_row(
+            "SELECT (julianday('now') - julianday(?1)) * 86400000.0",
+            [&wt.since],
+            |q| q.get(0),
+        )
+        .map_err(internal)?;
+    if waited < after_ms as f64 {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "{repo}#{pr} at {head} waits again since {} ({} of {after_ms} ms); nothing was recorded",
+                wt.since, waited as i64
+            ),
+            "",
+        ));
+    }
+    Ok(())
+}
+
 /// A refusal of a merge entry that is no longer the one shown, or no longer open.
 fn merge_stale(id: i64, why: &str) -> DoorError {
     refuse(
@@ -6283,8 +6324,11 @@ impl Door {
             Ok(p) => p,
             Err(e) => return fail(&w, Err(e)),
         };
+        // Issue 872: a refusal of makibad's own request before the gate's verdict records
+        // nothing, so it does not count as the head's merge request; makibad asks again once the
+        // head waits again.
         if let Err(e) = merge_check(&w, &repo, pr) {
-            return fail(&w, Err(e));
+            return if auto { Err(e) } else { fail(&w, Err(e)) };
         }
         let rows = match gate_rows(&w, &repo, pr) {
             Ok(r) => r,
@@ -6306,37 +6350,24 @@ impl Door {
             Ok(j) => j,
             Err(e) => return fail(&w, Err(e)),
         };
+        // Issue 844: makibad's own request stands only while the head still waits (a hold, a
+        // request, a new head or readiness committed while the gate ran ends the wait), and
+        // Issue 872: for the set time since the wait's start (a hold made and lifted while the
+        // gate ran starts it again); else nothing of it is recorded. Checked before merge_check,
+        // whose refusal is not recorded for makibad's request either.
+        if auto && let Err(e) = auto_still_waits(&w, args, &repo, pr, &head) {
+            let _ = w.rollback();
+            return Err(e);
+        }
         // Checked again with the lock: an act or a replacement recorded while the gate ran makes
         // the whole request nothing, the gate's row too.
         let task = match merge_check(&w, &repo, pr) {
             Ok(t) => t,
             Err(e) => {
                 let _ = w.rollback();
-                return fail(&w, Err(e));
+                return if auto { Err(e) } else { fail(&w, Err(e)) };
             }
         };
-        // Issue 844: makibad's own request stands only while the head still waits (a hold, a
-        // request, a new head or readiness committed while the gate ran ends the wait); else
-        // nothing of it is recorded.
-        if auto {
-            match super::auto_merge::waiting(w.conn(), &repo, pr, &head) {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    let _ = w.rollback();
-                    return Err(refuse(
-                        ErrorKind::Conflict,
-                        format!(
-                            "{repo}#{pr} at {head} no longer waits for a merge request; nothing was recorded"
-                        ),
-                        "",
-                    ));
-                }
-                Err(e) => {
-                    let _ = w.rollback();
-                    return Err(internal(e));
-                }
-            }
-        }
         if !j.allow {
             let (status, recorded) = merge_refusal(&j.verdict);
             let mut answer = json!({"status": status, "verdict": j.verdict, "allow": false, "reason": j.reason,

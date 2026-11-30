@@ -57,7 +57,12 @@ for the head, the set time aside (`auto_merge::waiting`, the same function the p
 A head no longer waiting (a hold, a merge request, a new head or a new readiness committed while
 the gate ran): the transaction is rolled back and nothing is recorded, no command, no gate row, no
 event, no notice; the next pass finds the head not waiting. So a hold committed while the gate
-runs stops the request. Otherwise the request is the secretary's in every respect the gate
+runs stops the request. Issue 872: this check runs before `merge_check`, and it also measures the
+set time from the wait's start as it is now (`Waiting.since`, against the pass's `after_ms`), so a
+hold made and lifted while the gate ran starts the wait again and drops the request. A refusal of
+`merge_check` for makibad's request (before the gate, or in the final transaction: an update
+started, say) records nothing either, so it does not count as the head's merge request (rule 3);
+makibad asks again on a later pass once the head waits past the set time again. Otherwise the request is the secretary's in every respect the gate
 judges: under `acceptance` with no warning the attempt is committed and the merge pass lands it;
 under `human`, or with a warning, it is a pending entry for the person; a refusal of the gate (a
 stop) answers its verdict, writes `rejected` and sends nothing. No rule of the gate or the verb
