@@ -222,10 +222,15 @@ impl Prepare {
                 }
             }
         }
+        // Issue 634: on the loop too, so a launch over since the start does not keep its folder
+        // until the run's close or the next start.
+        if let Err(e) = self.sweep(w) {
+            eprintln!("makibad: the temporary folders of launches that are over: {e}");
+        }
         Ok(ready)
     }
 
-    /// At `makibad`'s start (Issue 243): the temporary folder of every launch that is over goes,
+    /// At `makibad`'s start (Issue 243) and at the end of every pass (Issue 634): the temporary folder of every launch that is over goes,
     /// decided by the rows alone (never by a terminal being absent, never by a folder's name):
     /// the launch `failed` while it was prepared (its `worker_spawn_failed` names `planned` or
     /// `worktree_ready`: no process was started), or a later launch of its run (of its role, for
