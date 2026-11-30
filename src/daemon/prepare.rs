@@ -239,7 +239,10 @@ impl Prepare {
     /// inspection, so its folder stays until the run's close, which ends the terminals first. A
     /// folder no such row names is left. Only the launches whose folder is still there are looked
     /// up (Issue 634): the pass runs every tick, and its cost follows the folders present, not the
-    /// launches' whole history.
+    /// launches' whole history. The failure of a run's launch is looked up among its run's own
+    /// events (`idx_events_run`, Issue 920; the failure path writes the event with the launch's
+    /// run), so its cost follows that run's events, not other runs' failures; a launch without a
+    /// run is looked up among all failures.
     pub fn sweep(&self, w: &StateWriter) -> Result<()> {
         let root = tmp_root(&self.places.settings);
         let present: Vec<i64> = match std::fs::read_dir(&root) {
@@ -269,6 +272,15 @@ impl Prepare {
                 "SELECT l.id FROM run_launch l
                  WHERE l.id IN (SELECT value FROM json_each(?1))
                    AND ((l.stage = 'failed'
+                        AND l.run_id IS NOT NULL
+                        AND EXISTS (SELECT 1 FROM events e
+                                    WHERE e.run_id = l.run_id
+                                      AND +e.kind = 'worker_spawn_failed'
+                                      AND json_extract(e.payload_json, '$.spawn_id') = l.spawn_id
+                                      AND json_extract(e.payload_json, '$.stage')
+                                          IN ('planned', 'worktree_ready')))
+                    OR (l.stage = 'failed'
+                        AND l.run_id IS NULL
                         AND EXISTS (SELECT 1 FROM events e
                                     WHERE e.kind = 'worker_spawn_failed'
                                       AND json_extract(e.payload_json, '$.spawn_id') = l.spawn_id
