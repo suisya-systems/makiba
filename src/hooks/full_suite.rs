@@ -377,10 +377,15 @@ fn word_tokens(w: &Word, pairs: &[String], count: &HashMap<String, usize>) -> Ve
             // The shell splits an unquoted expansion into words at blanks. The whole value is
             // split, also its quoted parts: each field keeps the word's kind, which never narrows
             // the run, so reading more words can only refuse more.
-            return value
+            let fields: Vec<(Kind, String)> = value
                 .split_whitespace()
                 .map(|v| (kind, v.to_string()))
                 .collect();
+            // A guessed word whose reading leaves no field may still be a widening option (its
+            // name may be set where this reader does not look, by `read` for one).
+            if !fields.is_empty() || kind != Kind::Guess {
+                return fields;
+            }
         }
     }
     if kind == Kind::Guess {
@@ -526,6 +531,9 @@ mod tests {
         for full in [
             "X=; cargo test --lib $X''$(printf %s --all-targets)",
             "D=x; cargo test --lib $D''$(printf %s --all-targets)",
+            // A reading that leaves no field: `read` sets the name where this reader does not look.
+            "X=; read -r X <<< --all-targets; cargo test --lib $X''",
+            "X=' '; read -r X <<< --all-targets; cargo test --lib $X''",
         ] {
             let simple = super::words::simple_commands(full).expect("cut");
             assert!(!super::own_words(&simple).is_empty(), "{full} runs it");
