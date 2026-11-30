@@ -735,12 +735,21 @@ pub fn docs_only(repo: &Path, base: &str, head: &str) -> bool {
 }
 
 /// The paths of the pull request's own change (from the merge base of `base` and `head`), as
-/// `language_change` reads them: renames as both paths, names whole.
+/// `language_change` reads them: renames as both paths, names whole, and every submodule
+/// revision change listed whatever a `.gitmodules` `ignore` setting says.
 fn own_paths(repo: &Path, base: &str, head: &str) -> Result<Vec<String>, Reject> {
     let mb = git(repo, &["merge-base", base, head])?;
     let out = git(
         repo,
-        &["diff", "--no-renames", "--name-only", "-z", mb.trim(), head],
+        &[
+            "diff",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "--name-only",
+            "-z",
+            mb.trim(),
+            head,
+        ],
     )?;
     Ok(out
         .split('\0')
@@ -2981,6 +2990,49 @@ mod tests {
         run(dir, &["add", "--all"]);
         run(dir, &["commit", "-q", "-m", msg]);
         run(dir, &["rev-parse", "HEAD"])
+    }
+
+    /// Issue 1103: a pull request that adds a test and moves a submodule whose `.gitmodules`
+    /// says `ignore = all` is no test-only change: the gitlink is a path of its own change.
+    #[test]
+    fn a_submodule_revision_change_is_not_test_only() {
+        let (_tmp, dir) = repo();
+        let a = "1111111111111111111111111111111111111111";
+        let b = "2222222222222222222222222222222222222222";
+        // An empty folder at the gitlink: an unpopulated submodule, which `git add` keeps.
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        run(
+            &dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{a},lib"),
+            ],
+        );
+        let base = commit(
+            &dir,
+            "base",
+            &[(
+                ".gitmodules",
+                "[submodule \"lib\"]\n\tpath = lib\n\turl = ../lib\n\tignore = all\n",
+            )],
+        );
+        commit(
+            &dir,
+            "test",
+            &[("tests/test_a.py", "def test_a():\n    pass\n")],
+        );
+        let only_test = run(&dir, &["rev-parse", "HEAD"]);
+        assert!(test_only(&dir, &base, &only_test));
+        run(
+            &dir,
+            &["update-index", "--cacheinfo", &format!("160000,{b},lib")],
+        );
+        run(&dir, &["commit", "-q", "-m", "move lib"]);
+        let head = run(&dir, &["rev-parse", "HEAD"]);
+        assert!(!test_only(&dir, &base, &head));
+        assert!(leaves_github(&dir, &base, &head));
     }
 
     const LINES: &str = "one\ntwo\nthree\nfour\nfive\nsix\n";
