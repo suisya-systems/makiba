@@ -28,9 +28,9 @@ lists the build Issues, one per holder.
     covered by spec section 2 and Issue 672. I read that in the spec text only. I did not
     re-run that case.
 - **Holders with no way.**
-  - A worker hook that reads the command as text (lines.md: `full-suite`, `deny-rm-expansion`
-    and the others) refuses a spelling it misreads. Nothing lets that one command
-    through. The worker reports blocked, and the work waits until the hook is fixed and lands.
+  - A worker hook that reads the command as text (lines.md) refuses a spelling it misreads.
+    Nothing lets that one command through. The worker reports blocked, and the work waits until
+    the hook is fixed and lands. Section 5.3 decides that this stays so for now.
   - The merge gate's refusal of a range task's pull request under `acceptance` (a `gate` stop:
     `review_missing`, `merge_order`, a `tests_edited` that no yes carries, `language_check`) has
     one way out today. The person merges in the GitHub web UI. That way is outside makiba and
@@ -76,9 +76,16 @@ A holder that gives a way writes the stop as a pending entry, as it does today. 
 
 - `holder`: one of `hook`, `gate` or `up`.
 - `case`: the fields of section 4, as an object.
-- `case_text`: those fields as the lines the person is shown, one `name: value` per line, in the
-  table's order.
+- `texts`: the whole texts that the sums of `case` are taken over, so the person reads the texts
+  and not only their hashes. For the gate this is `reason`, the verdict's reason. For `up` it is
+  `scan`, the snapshot's lines. A field named `<x>_sum` is the SHA-256 of `texts.<x>`.
+- `case_text`: the lines the person is shown, in the table's order. Each field is one
+  `name: value` line, followed by each text of `texts` in full.
 - `case_sum`: the SHA-256 of `case_text`, in hex.
+
+`makiba pass` recomputes every `<x>_sum` from `texts` and `case_sum` from `case_text` before it
+prints anything. When one differs, it shows nothing and sends nothing. So what the person approves
+is the text, and the text is bound by the sums the holder compares.
 
 ### 3.2 `stop_passed`
 
@@ -138,7 +145,7 @@ has two effects:
 | --- | --- | --- |
 | `gate` (the merge gate on a range task's pull request) | `repo` (lower case), `pr`, `head` (40 hex), `verdict`, `reason_sum` (the SHA-256 of the verdict's whole reason text) | The transaction of the `merge` verb (or of makibad's own auto-merge) that writes `merge_attempted`. |
 | `up` (the approval key step) | `subject` `approval_key`, `key` (the resolved path), `scan_sum` (the SHA-256 of the scan snapshot, section 5.2) | `up`'s ledger transaction, committed before `ssh-keygen` runs. |
-| `hook` (a worker hook line, from a supported list only) | `task`, `line` (the lines.md id), `hook` (its name), `cwd` (the resolved working folder), `command_sum` (the SHA-256 of the command text exactly as the hook receives it) | The door's `pass_claim` request (section 5.3). |
+| `hook` (a worker hook line; none now, section 5.3) | `task`, `line` (the lines.md id), `hook` (its name), `cwd` (the resolved working folder), `command_sum`, and whatever the line's own build Issue shows binds the effect | The door's `pass_claim` request (section 5.3). |
 
 A pass is never a class:
 
@@ -155,7 +162,7 @@ The gate reads the passes in `gate_rows` and compares them again in the recordin
 range task's pull request may have an unclaimed `stop_passed` with this head, this verdict and
 this reason sum.
 
-- **A `gate` query** (the verb `gate`, the merge gate hook) never claims. It answers `allow` false
+- **A `gate` query** (the verb `gate`) never claims. It answers `allow` false
   as before, and `pass` with the event id, so that a merge request knows a pass waits.
 - **A `merge` request, or makibad's own auto-merge,** judges again. In the transaction that writes
   `merge_attempted`, it writes `stop_pass_used` and treats the verdict as allowed. Both
@@ -165,7 +172,12 @@ GitHub's required checks and branch protection still bind: a pass does not lift 
 verdicts are never passed:
 
 - `unavailable`, because nothing was judged.
-- A head whose newest `ci_completed` did not pass, because the door refuses before the gate runs.
+- A head whose newest `ci_completed` is not `passed` at this head: failed, missing, or at another
+  head. The door does not refuse every such head before the gate runs. `gate_outside` goes on to
+  judge a head whose CI failed there (Issue 592, `src/daemon/door.rs`). So the claiming
+  transaction checks this itself, reading the newest `ci_completed` again. A head whose acceptance
+  check failed by construction keeps its own way, the signed acceptance approval of Issue 592
+  (acceptance-approval.md). This verb does not replace it.
 
 ### 5.2 `makiba up`
 
@@ -201,39 +213,36 @@ writes a new entry.
 
 ### 5.3 A worker hook
 
-A worker hook cannot read `state.db`, because the worker's sandbox denies it. A marker file cannot
-give "once": the hook could not consume it, and a marker cannot share the ledger's transaction.
-The hook therefore claims through the door, as the secretary's merge gate hook asks `gate` with a
-key of its own (spec section 4).
+**Decision: no worker hook line gets a pass now.** The way for a hook that misreads a command is
+the hook's fix. A hook line gets a pass only when its own build Issue shows a case that the
+command text binds. These are the reasons:
 
-1. The worker's `report blocked` takes an optional `refused` object: `hook`, `line`, `cwd` and
-   `command` (the exact text).
-2. makibad writes a stop entry of the task with `pass`. The person is shown the command and the
-   folder, so the person decides on exactly what is shown.
-3. When a supported hook would refuse, it sends `pass_claim` with its case fields.
-4. The door claims an unclaimed matching pass in one transaction and answers yes. The hook then
-   lets that one call through and says so on stderr. Any other answer, including no answer,
-   keeps the refusal.
+- **`deny-rm-expansion`.** It refuses exactly the deletions whose targets the text does not fix:
+  a variable, a substitution, a glob. `rm -rf "$TARGET"` with the same text and folder can delete
+  other paths. A pass would approve paths that the person was never shown.
+- **`full-suite`.** It does not judge the text alone. It also reads the grant marker and the
+  cargo processes running in the worktree (`src/hooks/full_suite.rs`). The grant and its queue
+  (lines S-1, S-2, S-20) are already this holder's way.
+- **Hooks whose input is not a command.** `worker-boundary` judges file-tool paths, and the git
+  hooks judge staged blobs and messages.
+- **Lines whose holder is not the hook.** These are held by the sandbox or by a missing
+  credential: L-K1 keys, L-K2 push, L-K5 settings, the network list.
+- **Hooks whose passed command could reach what the person was not shown.** These are
+  `deny-base`, `deny-dangerous-git` and `deny-no-verify`.
 
-**Only listed hooks.** The text a hook reads must be the whole of what its line judges. The first
-list is `deny-rm-expansion` and `full-suite`. For these, the command's effect is the paths it
-names and the suite of the worktree.
+**A hook that gets a pass later claims it through the door.** A worker hook cannot read
+`state.db`, because the worker's sandbox denies it. A marker file cannot give "once" either: the
+hook could not consume it, and a marker cannot share the ledger's transaction. The order is:
 
-**No pass.** These get no pass, and an unlisted hook is refused at `pass_claim`:
+1. The worker's `report blocked` names the refusal, with the hook, the line, the folder and the
+   exact command.
+2. makibad writes the stop with `pass`.
+3. The hook sends `pass_claim`.
+4. The door claims the pass in one transaction. Any answer but yes keeps the refusal.
 
-- hooks whose input is not a command: `worker-boundary` judges file-tool paths, and the git hooks
-  judge staged blobs and messages;
-- lines whose holder is not the hook: the sandbox or a missing credential (L-K1 keys, L-K2 push,
-  L-K5 settings, the network list);
-- hooks whose passed command could reach what the person was not shown (`deny-base`,
-  `deny-dangerous-git`, `deny-no-verify`).
-
-Known limit: the command text and the folder do not bind files that the command reads (a script
-the worker can still change). That is why the list keeps only hooks whose line judges the text
-itself.
-
-The hook's key is a new key that is not a door key of any agent. Its design goes to the owner, as
-a change to the worker hooks and the keys.
+No hook asks the door today. The secretary's merge gate hook reads no key and asks nothing
+(`src/hooks/merge_gate.rs`). So a hook's request needs a new key of its own, and that design goes
+to the owner.
 
 ### 5.4 Read back by the person
 
@@ -249,14 +258,14 @@ a change to the worker hooks and the keys.
    (`merge_attempted`). This Issue also builds the verb and the record.
 2. **`makiba up`'s key step.** It has a way already (`--make`). Its Issue puts the record onto
    this format and adds the complete scan snapshot.
-3. **The listed worker hooks.** They have no way today. They come last because they need a new
-   key for a hook and the `pass_claim` request.
+3. **The worker hook lines.** None gets a pass now (section 5.3). Their way stays the hook's
+   fix.
 
 Not first: the per-holder ways of section 1 that already record the person's key
 (`merge approve`, the `tests` carry, `edits_tests`, the language check question, `close --limit`).
 Moving them onto this record is a later Issue each. It is not needed for G2.
 
-## 7. Build Issues (one per holder; not filed by this note)
+## 7. Build Issues (one per holder that gets a way; not filed by this note)
 
 1. **The verb `pass`, its records, and the merge gate as its first holder** (sections 2, 3, 4 and
    5.1). This changes the gate's verdicts and the stop key, so its design goes to the owner.
@@ -266,14 +275,15 @@ Moving them onto this record is a later Issue each. It is not needed for G2.
    - a different reason at the same head makes a new entry, and the pass is not claimed for it;
    - a new head is stopped again;
    - a second merge at the same head finds the pass spent;
-   - the secretary's `answer yes` passes nothing.
+   - the secretary's `answer yes` passes nothing;
+   - a passed stop whose head's newest `ci_completed` is failed, missing or at another head is
+     not claimed;
+   - an entry whose `texts` do not give its sums is shown nothing and sent nothing by
+     `makiba pass`.
 2. **`makiba up` reads a pass of its `approval_key` entry** (section 5.2). Tests:
    - a pass whose scan sum matches makes the key once;
    - a changed scan snapshot makes nothing;
    - a failure after the claim leaves the pass spent and writes a new entry at the next `up`.
-3. **The listed worker hooks claim a pass through the door** (section 5.3). This changes the
-   worker hooks and adds a key, so its design goes to the owner. Tests:
-   - a refused command, once passed, runs once;
-   - the same command again, a command one byte different, or another folder is refused;
-   - an unlisted hook is refused at `pass_claim`;
-   - with the door down, the refusal stands.
+No build Issue is proposed for the worker hook lines (section 5.3). A later Issue may propose a
+pass for one line when it shows a case that the text binds. That Issue also designs the hook's key
+and `pass_claim`, and that design goes to the owner.
