@@ -423,7 +423,9 @@ while IFS= read -r p; do
   p=${p%/}
   if [ -z "${decl[$p]+x}" ]; then
     no "Acceptance-Edit $p is not declared by Acceptance-Test"
-  elif [ -z "${target[$p]+x}" ]; then
+  elif [ -z "${target[$p]+x}" ] || [ -L "$work/t/$p" ] || [ ! -f "$work/t/$p" ]; then
+    # A file itself: a declared folder classify reads as a Cargo target (tests/<name>/ holding
+    # main.rs) is a target too, but no existing test file it could edit.
     no "Acceptance-Edit $p is not a test target file"
   else
     entry=$(git --literal-pathspecs ls-tree -z "$first^" -- "$p" | tr '\0' '\n')
