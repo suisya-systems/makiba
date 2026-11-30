@@ -5,7 +5,8 @@
 //!
 //! A head is ready when its CI passed, it does not conflict with its base, and no landing since
 //! the base it holds (`git merge-base`, a conservative stand-in for the base its CI ran on) changed
-//! a file under one of `CHECKED_PATHS`. Every change under `.github/` counts: the person chose it
+//! a check (`landing::is_check_path`: a file under `tools/`, `.github/` or `tests/common/`, or the
+//! acceptance checker `scripts/acceptance-check.sh`, Issue 585). Every change under `.github/` counts: the person chose it
 //! on 2026-11-25 over a line reader of the workflows (the design's Q2), which kept letting YAML
 //! edges through review after review; telling scheduling changes apart waits for a YAML parser.
 //!
@@ -25,10 +26,6 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// The paths whose change by a landing makes a head not ready (docs/design/queue-ready.md
-/// section 1); every change under `.github/` counts. For a head that itself changes a check, a
-/// test added or changed under `TESTS` counts too (Issue 567).
-pub const CHECKED_PATHS: &[&str] = &["tests/common/", "tools/", ".github/"];
 /// Where a test lies (Issue 567): any file under it, of any language, fixtures included.
 pub const TESTS: &str = "tests/";
 
@@ -422,7 +419,7 @@ fn conflict_files(code: i32, out: &str) -> Option<Option<Vec<String>>> {
     }
 }
 
-/// The paths of the landing `sha` (against its first parent) that count: under `CHECKED_PATHS`,
+/// The paths of the landing `sha` (against its first parent) that count: a check (`checked`),
 /// and, with `tests_count` (the head changes a check, Issue 567), a test added or changed under
 /// `TESTS` (a deletion cannot fail, so it does not count).
 fn landing_paths(g: &Git, sha: &str, tests_count: bool) -> Result<Vec<String>, String> {
@@ -467,9 +464,12 @@ fn landing_paths(g: &Git, sha: &str, tests_count: bool) -> Result<Vec<String>, S
         .collect())
 }
 
-/// Whether a change of `path` counts for every head: it lies under one of `CHECKED_PATHS`.
+/// Whether a change of `path` by a landing counts for every head (docs/design/queue-ready.md
+/// section 1): it is a check of `landing::CHECKS`, the acceptance checker included (Issue 585);
+/// every change under `.github/` counts. For a head that itself changes a check, a test added or
+/// changed under `TESTS` counts too (Issue 567).
 pub(super) fn checked(path: &str) -> bool {
-    CHECKED_PATHS.iter().any(|p| path.starts_with(p))
+    super::landing::is_check_path(path)
 }
 
 #[cfg(test)]

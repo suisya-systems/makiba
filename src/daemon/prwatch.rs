@@ -3372,16 +3372,12 @@ pub(super) fn newest_head(c: &Connection, task: &str) -> Result<Option<String>> 
     .flatten())
 }
 
-/// A `queue_readiness` as recorded: its event id, verdict, reason and base tip, whether it
-/// carries `own_checks` (written by the rule of Issue 567; a record without it was judged with
-/// no regard for a head's own checks), and, for reason `unmergeable` (Issue 575), whether it is
-/// the wait for the entries ahead.
+/// A `queue_readiness` as recorded: its event id, verdict and reason, and, for reason
+/// `unmergeable` (Issue 575), whether it is the wait for the entries ahead.
 pub(super) struct Recorded {
     pub id: i64,
     pub verdict: String,
     pub reason: Option<String>,
-    pub base_tip: Option<String>,
-    pub own_checks_read: bool,
     pub waiting: bool,
 }
 
@@ -3394,8 +3390,6 @@ pub(super) fn newest_readiness(
 ) -> Result<Option<Recorded>> {
     Ok(c.query_row(
         "SELECT id, json_extract(payload_json, '$.verdict'), json_extract(payload_json, '$.reason'),
-                json_extract(payload_json, '$.base_tip'),
-                json_type(payload_json, '$.own_checks') IS NOT NULL,
                 coalesce(json_extract(payload_json, '$.waiting'), 0)
          FROM events WHERE kind = 'queue_readiness'
            AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
@@ -3408,9 +3402,7 @@ pub(super) fn newest_readiness(
                 id: q.get(0)?,
                 verdict: q.get(1)?,
                 reason: q.get(2)?,
-                base_tip: q.get(3)?,
-                own_checks_read: q.get(4)?,
-                waiting: q.get::<_, i64>(5)? != 0,
+                waiting: q.get::<_, i64>(3)? != 0,
             })
         },
     )
@@ -3653,17 +3645,13 @@ fn ready_candidates(c: &Connection, repos: &Path, task: Option<&str>) -> Result<
         }
         let (ready, ready_id, held) = match newest_readiness(c, &f.repo, f.pr, &head)? {
             None => (None, None, None),
-            // A `ready` of the rule before Issue 567 covers no base tip: its watching reader reads
-            // the landings since the base the head holds whole, by the rule of today.
-            Some(r) if r.verdict == "ready" => (
-                Some(r.base_tip.filter(|_| r.own_checks_read)),
-                Some(r.id),
-                None,
-            ),
-            Some(r) if r.verdict == "hold" => {
-                let tip = r.base_tip.filter(|_| r.own_checks_read);
-                (None, None, Some(held_of(c, r.id, tip)?))
-            }
+            // A record covers no base tip: it may have been judged by a rule before today's (Issue
+            // 567: the head's own checks; Issue 585: a landing of the acceptance checker), so the
+            // first reading of this process reads the landings since the base the head holds
+            // whole, by the rule of today. What a reading of this process covers is kept in
+            // memory (`covered`).
+            Some(r) if r.verdict == "ready" => (Some(None), Some(r.id), None),
+            Some(r) if r.verdict == "hold" => (None, None, Some(held_of(c, r.id, None)?)),
             // Issue 575: the end of a wait for the entries ahead, released by the secretary's
             // update that merged nothing, or by the same head recorded again: judged again, as a
             // first judgement.
