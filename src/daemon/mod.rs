@@ -514,6 +514,15 @@ fn serve_until(
                 eprintln!("makibad: the executable's watch: {e}");
             }
         });
+        // Needs only state.db as well (Issue 629): an answer's entry left answered with no key
+        // pressed is reopened on the first tick that gets the write lock.
+        if let Some(d) = &_door {
+            clock.time("reopen", || {
+                if let Err(e) = d.reopens.pass(&w) {
+                    eprintln!("makibad: cannot reopen an answered prompt entry yet: {e}");
+                }
+            });
+        }
         // Needs only state.db as well: the person is called without waiting for the base's records.
         clock.time("person_call", || {
             if let Err(e) = person_call.pass(&w) {
