@@ -2247,7 +2247,8 @@ pub(super) fn named(issues: &[i64]) -> String {
 }
 
 /// The brief of a range task: the range's head, then the Issue's title, body and comments, then,
-/// for a task dispatched for its design only, what it waits for and what to do (belt.md 4.3).
+/// for a task dispatched for its design only, what it waits for and what to do (belt.md 4.3), then
+/// the line naming the curated index (`index_line`).
 fn brief(head: &str, n: &Next) -> String {
     let comments: Vec<Value> = serde_json::from_str(&n.comments).unwrap_or_default();
     let mut b = format!(
@@ -2265,7 +2266,17 @@ fn brief(head: &str, n: &Next) -> String {
             "\nDesign only: {what} {verb} not landed. Write the design and have it read as the brief head says, then report blocked with the design, and stop: no code and no commit. When {what} {verb} landed you are woken on this conversation, told what landed, and you bring your branch up to the base and build.\n"
         ));
     }
+    b.push_str(&index_line());
     b
+}
+
+/// The line that ends a range's brief and a one-off dispatch's brief that names an Issue: the
+/// curated index's absolute path (docs/design/lessons.md 5.2). The index may not exist yet.
+pub(super) fn index_line() -> String {
+    format!(
+        "\nLessons index: {}. Select lessons from it as your rules say; a missing index means no lesson is curated yet.\n",
+        super::curator::index_path().display()
+    )
 }
 
 /// An Issue as a brief carries it after its head, a range's or a dispatch's own (Issue 317): its

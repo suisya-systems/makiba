@@ -1838,7 +1838,9 @@ fn read_issue(args: &Value, origin: Option<&str>, n: i64) -> IssueRead {
 
 /// `dispatch` (spec section 12): a `queued` run, its first `run_launch` row and `delegate_sent`.
 /// The caller's transaction holds them together with the command's record. `issue` is the read of
-/// the Issue it names, made before the transaction (Issue 317): its text follows the brief.
+/// the Issue it names, made before the transaction (Issue 317): its text follows the brief, and the
+/// line naming the curated index follows that (`belt::index_line`); a dispatch without an Issue
+/// keeps its brief as given.
 fn dispatch(
     w: &StateWriter,
     agent: &str,
@@ -1892,7 +1894,10 @@ fn dispatch(
     };
     // The brief the worker starts from, and what the answer says of the Issue's text.
     let (brief, issue_text) = match (issue, issue_read) {
-        (Some(_), Some(Ok(text))) => (format!("{}{text}", brief.trim_end()), Some("read".into())),
+        (Some(_), Some(Ok(text))) => (
+            format!("{}{text}{}", brief.trim_end(), super::belt::index_line()),
+            Some("read".into()),
+        ),
         (Some(n), read) => {
             let why = match read {
                 Some(Err(why)) => why.as_str(),
@@ -1900,8 +1905,9 @@ fn dispatch(
             };
             (
                 format!(
-                    "{}\n\nIssue #{n}: makibad could not read its text at dispatch ({why}). Ask the secretary for it.\n",
-                    brief.trim_end()
+                    "{}\n\nIssue #{n}: makibad could not read its text at dispatch ({why}). Ask the secretary for it.\n{}",
+                    brief.trim_end(),
+                    super::belt::index_line()
                 ),
                 Some(format!("unreadable: {why}")),
             )
