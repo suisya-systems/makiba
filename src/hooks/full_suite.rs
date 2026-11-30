@@ -364,22 +364,29 @@ fn word_tokens(w: &Word, pairs: &[String], count: &HashMap<String, usize>) -> Ve
     if guessed && split {
         return vec![(Kind::Any, w.value.clone())];
     }
-    if (w.raw.contains('\'') && !split) || guessed {
-        // What a single quote keeps, or which value a name has, is not known: one word, which
-        // may be a widening option.
+    // What a single quote keeps, or which value a name has, is not known: the word, or each of
+    // its fields, may be a widening option.
+    let kind = if w.raw.contains('\'') || guessed {
+        Kind::Guess
+    } else {
+        Kind::Exp
+    };
+    if split {
+        let value = super::shell::expand(&w.value, pairs);
+        if value != w.value {
+            // The shell splits an unquoted expansion into words at blanks. The whole value is
+            // split, also its quoted parts: each field keeps the word's kind, which never narrows
+            // the run, so reading more words can only refuse more.
+            return value
+                .split_whitespace()
+                .map(|v| (kind, v.to_string()))
+                .collect();
+        }
+    }
+    if kind == Kind::Guess {
         return vec![(Kind::Guess, w.value.clone())];
     }
-    let value = super::shell::expand(&w.value, pairs);
-    if split && value != w.value {
-        // The shell splits an unquoted expansion into words at blanks. The whole value is split,
-        // also its quoted parts: each field is an expanded word, which never narrows the run, so
-        // reading more words can only refuse more.
-        return value
-            .split_whitespace()
-            .map(|v| (Kind::Exp, v.to_string()))
-            .collect();
-    }
-    vec![(Kind::Exp, value)]
+    vec![(Kind::Exp, super::shell::expand(&w.value, pairs))]
 }
 
 /// The segments of `command` that run the full suite, read as text (heredoc bodies and quoted
@@ -509,6 +516,19 @@ mod tests {
             "timeout",
         ] {
             assert!(!full_suite(not), "{not} is not the full suite");
+        }
+    }
+
+    #[test]
+    fn a_split_word_with_a_single_quote_may_still_widen_the_run() {
+        // The fields of a word that holds a single quote may be a widening option, split or not
+        // (Issue 1144): bash runs `cargo test --lib --all-targets` here.
+        for full in [
+            "X=; cargo test --lib $X''$(printf %s --all-targets)",
+            "D=x; cargo test --lib $D''$(printf %s --all-targets)",
+        ] {
+            let simple = super::words::simple_commands(full).expect("cut");
+            assert!(!super::own_words(&simple).is_empty(), "{full} runs it");
         }
     }
 }
