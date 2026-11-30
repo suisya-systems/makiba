@@ -250,23 +250,69 @@ fn a_spaced_key_is_checked_too() {
     assert_eq!(repo.head(), before, "a commit was made");
 }
 
-/// What git cuts at the scissors line is not in the message, so it declares nothing.
+/// Issue 532: git keeps a scissors line written by hand, and what is below it, in a commit made
+/// with `-F`, under each cleanup; the push counts a key line there (`gate::stray_trailer`), so the
+/// hook counts it too and refuses the commit.
 #[test]
-fn a_line_below_the_scissors_is_not_counted() {
+fn a_key_line_below_a_hand_written_scissors_line_is_refused() {
+    for cleanup in [
+        &[][..],
+        &["--cleanup=scissors"][..],
+        &["--cleanup=verbatim"][..],
+    ] {
+        let repo = Repo::new();
+        let before = repo.head();
+        let out = repo.commit(
+            "tests/t.rs",
+            &plain_test(),
+            &format!(
+                "test: declare\n\nAcceptance-Test: tests/t.rs\n{CO}\n\
+                 # ------------------------ >8 ------------------------\n\
+                 Acceptance-Test: tests/other.rs\n"
+            ),
+            cleanup,
+        );
+        refused(&out, &["Acceptance-Test: tests/other.rs"]);
+        assert_eq!(repo.head(), before, "a commit was made with {cleanup:?}");
+    }
+}
+
+/// Issue 532: when git opens the editor itself (`-v`), it writes its own scissors line followed by
+/// "Do not modify or remove the line above." and drops all below; the hook cuts there too, so a
+/// key line below git's block declares nothing.
+#[test]
+fn gits_own_scissors_block_from_the_editor_is_cut() {
     let repo = Repo::new();
     let before = repo.head();
-    let out = repo.commit(
-        "tests/t.rs",
-        &plain_test(),
-        &format!(
-            "test: declare\n\nAcceptance-Test: tests/t.rs\n{CO}\n\
-             # ------------------------ >8 ------------------------\n\
-             Acceptance-Test: tests/other.rs\n"
+    let editor = repo.root.join("editor");
+    common::exe::write(
+        &editor,
+        format!(
+            "#!/bin/sh\nset -e\n{{ printf 'test: declare\\n\\nAcceptance-Test: tests/t.rs\\n{CO}\\n'; \
+             cat \"$1\"; printf 'Acceptance-Test: tests/other.rs\\n'; }} > \"$1.new\"\n\
+             mv \"$1.new\" \"$1\"\n"
         ),
-        &["--cleanup=scissors"],
     );
+    std::fs::write(repo.wt.join("tests/t.rs"), plain_test()).unwrap();
+    repo.git(&["add", "--", "tests/t.rs"]);
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&repo.wt)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["commit", "-q", "-v"])
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env("GIT_EDITOR", &editor)
+        .env("LC_ALL", "C")
+        .env("LANGUAGE", "C")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
     passed(&repo, &before, &out);
     assert_eq!(repo.declared(), "tests/t.rs");
+    let body = repo.git(&["log", "-1", "--format=%B"]);
+    assert!(!body.contains(">8"), "git kept its scissors block: {body}");
 }
 
 /// A project's prepare-commit-msg runs after git wrote the commit's tree; what it stages is in

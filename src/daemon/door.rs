@@ -206,7 +206,7 @@ fn status_of(r: &Response) -> Option<&'static str> {
 }
 
 /// A verb that has a tool for agents (spec section 12: all but `up`, `down`, `base`, `config`,
-/// `gate`, `events`, `approval-key`, `holder-cost`).
+/// `gate`, `events`, `approval-key`, `holder-cost`, `screen`).
 pub fn has_tool(v: Verb) -> bool {
     !matches!(
         v,
@@ -218,6 +218,7 @@ pub fn has_tool(v: Verb) -> bool {
             | Verb::Events
             | Verb::ApprovalKey
             | Verb::HolderCost
+            | Verb::Screen
     )
 }
 
