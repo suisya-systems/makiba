@@ -28,9 +28,11 @@
 //! differs at head is reported (`edited_tests`); under `acceptance` such a pull request is refused,
 //! under `human` the person is asked. Issue 694: a Rust source file outside a folder `tests` is
 //! an edited test, named by its path, when the pull request's own diff removes or rewrites a line
-//! at or after the first `#[cfg(test)]` line of the file at the merge base; added lines alone are
-//! not. Not seen: a `#[test]` outside `#[cfg(test)]`, a test module in a file of its own, and a
-//! test of another language kept outside a folder `tests`.
+//! inside a test item of the file at the merge base (Issue 928: a `#[cfg(test)]` module or item,
+//! or an item under `#[test]`); production lines alone, and added lines alone, are not. Not seen:
+//! a test module in a file of its own, an item under another test attribute (`#[tokio::test]`),
+//! and a test of another language kept outside a folder
+//! `tests`.
 //!
 //! Test helpers (Issue 513, docs/design/helper-fix.md option D): no rule tells a helper repaired
 //! from a helper weakened, so three lists ask the person's key under either mode, each path with
@@ -1306,13 +1308,12 @@ fn is_test(path: &str) -> bool {
     path.starts_with("tests/") || path.contains("/tests/")
 }
 
-/// Issue 694: the pull request's own diff of the Rust source file `path` (from `mb`, the merge
-/// base of the base and the head, to `head`) removes or rewrites a line (a `-` line) at or after
-/// the first `#[cfg(test)]` line of the file at `mb`. Lines only added (a new unit test) are not,
-/// nor is a file with no such line at `mb`. The text is read as lines, not as Rust: a `#[test]`
-/// outside a `#[cfg(test)]` module, and a test module kept in a file of its own
-/// (`#[cfg(test)] mod tests;` names it, its file is not read), are not seen. A git that fails
-/// is an error.
+/// Issue 694, Issue 928: the pull request's own diff of the Rust source file `path` (from `mb`,
+/// the merge base of the base and the head, to `head`) removes or rewrites a line (a `-` line)
+/// inside a test item of the file at `mb` (`test_items`). Lines only added (a new unit test) are
+/// not, nor is a change to production lines alone, nor a file with no test item at `mb`. A test
+/// module kept in a file of its own (`#[cfg(test)] mod tests;` names it, its file is not read) is
+/// not seen. A git that fails is an error.
 fn unit_tests_edited(
     repo: &Path,
     mb: &str,
@@ -1321,13 +1322,10 @@ fn unit_tests_edited(
     path: &str,
 ) -> Result<bool, Reject> {
     let text = git(repo, &["cat-file", "blob", &old.1])?;
-    let Some(first) = text
-        .lines()
-        .position(|l| l.trim_start().starts_with("#[cfg(test)]"))
-        .map(|i| i + 1)
-    else {
+    let items = test_items(&text);
+    if items.is_empty() {
         return Ok(false);
-    };
+    }
     let spec = format!(":(literal){path}");
     let diff = git(
         repo,
@@ -1363,7 +1361,7 @@ fn unit_tests_edited(
             continue;
         };
         if l.starts_with('-') {
-            if *n >= first {
+            if items.iter().any(|(s, e)| (*s..=*e).contains(n)) {
                 return Ok(true);
             }
             *n += 1;
@@ -1372,6 +1370,199 @@ fn unit_tests_edited(
         }
     }
     Ok(false)
+}
+
+/// The start of a test item's line: the attributes Issue 928 names.
+fn test_attribute(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("#[cfg(test)]") || t.starts_with("#[test]")
+}
+
+/// Issue 928: the test items of the Rust source `text`, each as its first and last line (1-based,
+/// inclusive): an item whose outer attribute `#[cfg(test)]` or `#[test]` begins a line of code,
+/// from that line to the line that ends the item (its `;`, or the `}` that closes its first
+/// brace, at the attribute's nesting depth; or the line that closes the block holding it; or the
+/// end of the file), widened upward over the attribute and comment lines (`#[`, `//`) right
+/// above it (a `#[should_panic]` over a `#[test]`). Comments, string literals (raw and byte ones
+/// too) and character literals are skipped, so a bracket inside them moves nothing. The text is
+/// lexed, not parsed: when the lexing ends inside a comment or a string, or its brackets do not
+/// balance, the file is read as before Issue 928, every line from its first such attribute on.
+fn test_items(text: &str) -> Vec<(usize, usize)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(items) = lex_test_items(text) else {
+        return lines
+            .iter()
+            .position(|l| test_attribute(l))
+            .map(|i| vec![(i + 1, usize::MAX)])
+            .unwrap_or_default();
+    };
+    items
+        .into_iter()
+        .map(|(mut s, e)| {
+            while s > 1 {
+                let above = lines.get(s - 2).map_or("", |l| l.trim_start());
+                if !(above.starts_with("#[") || above.starts_with("//")) {
+                    break;
+                }
+                s -= 1;
+            }
+            (s, e)
+        })
+        .collect()
+}
+
+/// The lexing of `test_items`: `None` when it ends inside a comment or a string, or a closing
+/// bracket has no opening one, or an opening one is not closed.
+fn lex_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
+    let b = text.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut out = Vec::new();
+    // The item being read: its first line, the depth of its attribute and whether its body opened.
+    let mut open: Option<(usize, usize, bool)> = None;
+    let (mut i, mut line, mut depth, mut code_on_line) = (0usize, 1usize, 0usize, false);
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\n' {
+            line += 1;
+            code_on_line = false;
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if !code_on_line && open.is_none() && test_attribute(&text[i..]) {
+            open = Some((line, depth, false));
+        }
+        code_on_line = true;
+        match c {
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                let mut nest = 0usize;
+                while i < b.len() {
+                    if b[i..].starts_with(b"/*") {
+                        nest += 1;
+                        i += 2;
+                    } else if b[i..].starts_with(b"*/") {
+                        nest -= 1;
+                        i += 2;
+                        if nest == 0 {
+                            break;
+                        }
+                    } else {
+                        line += usize::from(b[i] == b'\n');
+                        i += 1;
+                    }
+                }
+                if nest != 0 {
+                    return None;
+                }
+                continue;
+            }
+            b'r' | b'b' if i == 0 || !ident(b[i - 1]) => {
+                // A raw string: `r`, `br`, then `#`s, then `"`; else an identifier.
+                let mut j = i + 1;
+                if c == b'b' && b.get(j) == Some(&b'r') {
+                    j += 1;
+                }
+                let hashes = b[j..].iter().take_while(|&&h| h == b'#').count();
+                if (c == b'r' || j > i + 1) && b.get(j + hashes) == Some(&b'"') {
+                    let mut k = j + hashes + 1;
+                    while k < b.len() {
+                        let closing = b[k + 1..].iter().take_while(|&&h| h == b'#').count();
+                        if b[k] == b'"' && closing >= hashes {
+                            break;
+                        }
+                        line += usize::from(b[k] == b'\n');
+                        k += 1;
+                    }
+                    if k >= b.len() {
+                        return None;
+                    }
+                    i = k + 1 + hashes;
+                    continue;
+                }
+                while i < b.len() && ident(b[i]) {
+                    i += 1;
+                }
+                continue;
+            }
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    if b[i] == b'\\' {
+                        i += 1;
+                    }
+                    line += usize::from(b.get(i) == Some(&b'\n'));
+                    i += 1;
+                }
+                if i >= b.len() {
+                    return None;
+                }
+                i += 1;
+                continue;
+            }
+            b'\'' => {
+                // A character literal (`'x'`, `'\n'`, `'\u{..}'`) or a lifetime (`'a`).
+                if b.get(i + 1) == Some(&b'\\') {
+                    i += 3;
+                    while i < b.len() && b[i] != b'\'' && b[i] != b'\n' {
+                        i += 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                let width = text[i + 1..].chars().next().map_or(1, char::len_utf8);
+                if b.get(i + 1 + width) == Some(&b'\'') {
+                    i += 2 + width;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            b'{' | b'(' | b'[' => {
+                if let Some((s, d, false)) = open
+                    && c == b'{'
+                    && depth == d
+                {
+                    open = Some((s, d, true));
+                }
+                depth += 1;
+            }
+            b'}' | b')' | b']' => {
+                depth = depth.checked_sub(1)?;
+                if let Some((s, d, body)) = open
+                    && (depth < d || (body && c == b'}' && depth == d))
+                {
+                    out.push((s, line));
+                    open = None;
+                }
+            }
+            b';' => {
+                if let Some((s, d, _)) = open
+                    && depth == d
+                {
+                    out.push((s, line));
+                    open = None;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if depth != 0 {
+        return None;
+    }
+    if let Some((s, _, _)) = open {
+        out.push((s, line));
+    }
+    Some(out)
 }
 
 /// The tests a pull request edited after its test commit (Issue 282, belt.md section 5 line 5):
@@ -1383,9 +1574,10 @@ fn unit_tests_edited(
 /// test is not an edited one. A moved test is reported at the path it left. With a test commit, a
 /// test helper that is not infrastructure is left out too (Issue 513: `helper_changes`).
 /// Issue 694: a Rust source file outside `tests/` that those filters keep is an edited test, named
-/// by its path, when the pull request's own diff of it removes or rewrites a line at or after the
-/// first `#[cfg(test)]` line of the file at the merge base (`unit_tests_edited`). Known limits: a
-/// `#[test]` outside `#[cfg(test)]`, and a test module in a file of its own, are not seen.
+/// by its path, when the pull request's own diff of it removes or rewrites a line inside a test
+/// item of the file at the merge base (`unit_tests_edited`, Issue 928: `test_items`). Known
+/// limits: a test module in a file of its own, and an item under another test attribute (such as
+/// `#[cfg(all(test, ...))]` or `#[tokio::test]`), are not seen.
 pub fn edited_tests(
     repo: &Path,
     base: &str,
