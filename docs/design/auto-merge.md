@@ -32,9 +32,20 @@ made (section 3).
 So the wait of a head ends with: a new head (rule 1, the newest head changes), a merge request
 (rule 3), a landing or a close (rule 1, no longer followed or followed closed), the pull request
 leaving makibad's watch (rule 1), a readiness other than `ready` (an `update` or `hold` of
-queue-ready.md, rule 1), an act or a stay in the queue (rule 2), or a hold (rule 4). Nothing is
-kept in memory but the requests in flight; a restart lists the waiting heads again from the
-ledger.
+queue-ready.md, rule 1), an act or a stay in the queue (rule 2), or a hold (rule 4). A restart
+lists the waiting heads again from the ledger.
+
+**Counted by this process (Issue 919).** The pass asks for a waiting head only once its `ready`
+record is counted by this makibad process: the PR watch of this process wrote it, or a watched
+reading of this process covered it (found the base where it was covered, or no landing since that
+counts). The set of counted records (`prwatch::ReadyCounted`, given to the pass by
+`AutoMerge::counting`) is kept in memory with the requests in flight, and a restart starts it
+empty: a `ready` record of the process before may be stale for a landing made while makibad was
+down, and the PR watch re-judges the head only at its first reading in the new process. The
+door's final check (section 3) reads the ledger only; it does not check that the readiness record
+is the one the pass counted (a newer `ready` written while the gate runs passes it once its set
+time has run). A pass built with `AutoMerge::new` alone (the tests that write `ready` records by
+hand) counts every record.
 
 ## 3. The request
 

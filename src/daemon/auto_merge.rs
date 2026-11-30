@@ -8,6 +8,7 @@
 //! `hold`) keeps a head from being asked while it stands.
 
 use super::door::{self, Door};
+use super::prwatch::ReadyCounted;
 use crate::db::Result;
 use crate::db::writer::{NewEvent, StateWriter};
 use crate::spec::AGENT_SECRETARY;
@@ -135,6 +136,9 @@ pub struct AutoMerge {
     after: Duration,
     /// The requests in flight, by (repository, pull request, head).
     running: HashMap<(String, i64, String), JoinHandle<()>>,
+    /// The `ready` records this process counts (Issue 919), when given: a head whose record is not
+    /// among them is not asked for yet.
+    counted: Option<ReadyCounted>,
 }
 
 impl AutoMerge {
@@ -143,7 +147,15 @@ impl AutoMerge {
             door,
             after,
             running: HashMap::new(),
+            counted: None,
         }
+    }
+
+    /// Ask only for a head whose `ready` record `counted` holds (Issue 919): one the PR watch of
+    /// this process wrote or covered, never a record of a process before that it has not read.
+    pub fn counting(mut self, counted: ReadyCounted) -> AutoMerge {
+        self.counted = Some(counted);
+        self
     }
 
     /// The requests still in flight.
@@ -181,6 +193,13 @@ impl AutoMerge {
             let Some(wt) = waiting(w.conn(), &f.repo, f.pr, &head)? else {
                 continue;
             };
+            if self
+                .counted
+                .as_ref()
+                .is_some_and(|c| !c.holds(wt.readiness))
+            {
+                continue;
+            }
             let waited: f64 = w.conn().query_row(
                 "SELECT (julianday('now') - julianday(?1)) * 86400000.0",
                 [&wt.since],

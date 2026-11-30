@@ -89,11 +89,11 @@ use crate::db::writer::{NewEvent, StateWriter};
 use crate::spec::AGENT_SECRETARY;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -1031,6 +1031,8 @@ pub struct PrWatch {
     ready_queued: Vec<ReadDone>,
     /// The base tip a watching reader last found nothing in, by `told_key`.
     covered: HashMap<(String, i64, String), String>,
+    /// The `queue_readiness` `ready` records this process counts (Issue 919).
+    counted: ReadyCounted,
     /// When the first failed reading of a head came back, by `told_key`.
     read_failing: HashMap<(String, i64, String), Instant>,
     /// The membership reads (Issue 476), by repository lowercased: the newest one's start and
@@ -1094,7 +1096,45 @@ struct MemberRead {
 /// the queue counts as gone only when an earlier read answered it gone too. Memory only.
 type GoneSeen = HashMap<i64, HashMap<i64, u64>>;
 
+/// The `queue_readiness` `ready` records this process counts (Issue 919): one it wrote, or one a
+/// reading of this process covered (its watched reading found no landing that counts). A record
+/// of a process before is not counted until then: a landing made while makibad was down may have
+/// revoked it. Memory only, shared with makibad's own merge request (`AutoMerge::counting`).
+#[derive(Debug, Clone, Default)]
+pub struct ReadyCounted(Arc<Mutex<HashSet<i64>>>);
+
+impl ReadyCounted {
+    /// Whether the `queue_readiness` event `id` is counted.
+    pub fn holds(&self, id: i64) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&id)
+    }
+
+    fn mark(&self, id: i64) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id);
+    }
+}
+
 impl PrWatch {
+    /// The `ready` records this process counts, as they are marked from now on.
+    pub fn counted(&self) -> ReadyCounted {
+        self.counted.clone()
+    }
+
+    /// Count the newest `queue_readiness` of `repo#pr` at `head` when it is `ready` (Issue 919).
+    fn count_ready(&self, w: &StateWriter, repo: &str, pr: i64, head: &str) -> Result<()> {
+        if let Some(r) = newest_readiness(w.conn(), repo, pr, head)?
+            && r.verdict == "ready"
+        {
+            self.counted.mark(r.id);
+        }
+        Ok(())
+    }
     /// `$MAKIBA_GH` (default `gh`), `$MAKIBA_PRWATCH_INTERVAL_MS`, `$MAKIBA_PRWATCH_BUDGET_MS`
     /// and the repositories folder as `Places` reads it.
     pub fn from_env() -> PrWatch {
@@ -1111,6 +1151,7 @@ impl PrWatch {
             ready_rx,
             ready_queued: Vec::new(),
             covered: HashMap::new(),
+            counted: ReadyCounted::default(),
             read_failing: HashMap::new(),
             gh: super::gh::program(),
             interval: millis_env("MAKIBA_PRWATCH_INTERVAL_MS", DEFAULT_INTERVAL),
@@ -3806,6 +3847,9 @@ fn read_ready(
     // The last reading sent was a failure: the next reading that succeeds is sent too, so the
     // loop's failure budget starts again.
     let mut failing = false;
+    // Issue 919: the first reading that finds the base where it was covered is sent too, so the
+    // loop counts the head's `ready` record as covered by this process.
+    let mut sent_unchanged = false;
     loop {
         if cancel.load(Ordering::SeqCst) {
             return;
@@ -3828,6 +3872,10 @@ fn read_ready(
             return;
         }
         let stop = match &result {
+            Ok(Reading::Unchanged) if !sent_unchanged => {
+                sent_unchanged = true;
+                Some(false)
+            }
             Ok(Reading::Unchanged | Reading::Stale) => failing.then_some(false),
             Ok(Reading::Read {
                 base_tip, landings, ..
@@ -4064,7 +4112,7 @@ impl PrWatch {
                     }
                 } else if d.watch {
                     self.covered.insert(key, base_tip.clone());
-                    return Ok(());
+                    return self.count_ready(w, &d.repo, d.pr, &d.head);
                 } else {
                     Decision::Ready {
                         base_tip: base_tip.clone(),
@@ -4113,7 +4161,7 @@ impl PrWatch {
                     }
                 } else if d.key.watch {
                     self.covered.insert(key, base_tip.clone());
-                    return Ok(());
+                    return self.count_ready(w, &d.repo, d.pr, &d.head);
                 } else {
                     Decision::Ready {
                         base_tip: base_tip.clone(),
@@ -4121,6 +4169,12 @@ impl PrWatch {
                         own_checks: own_checks.clone(),
                     }
                 }
+            }
+            // Issue 919: a watched reading that finds the base where it was covered covers the
+            // head's `ready` record too.
+            Ok(Reading::Unchanged) if d.watch => {
+                self.read_failing.remove(&key);
+                return self.count_ready(w, &d.repo, d.pr, &d.head);
             }
             Ok(_) => {
                 self.read_failing.remove(&key);
@@ -4147,6 +4201,14 @@ impl PrWatch {
         let decision = on_merge_state(decision, &class, self.covered.get(&key).cloned());
         if decide_with(w, &self.repos, &d.key, read, &class, &decision)? {
             self.read_failing.remove(&key);
+            // Issue 919: a `ready` this process wrote counts, once committed. A failed read leaves
+            // it uncounted (makibad does not ask for it) rather than deciding the reading again.
+            if let Err(e) = self.count_ready(w, &d.repo, d.pr, &d.head) {
+                eprintln!(
+                    "makibad: pr watch {}#{}: cannot count its ready record: {e}",
+                    d.repo, d.pr
+                );
+            }
         }
         Ok(())
     }
