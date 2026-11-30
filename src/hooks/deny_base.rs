@@ -84,7 +84,7 @@ fn first_run<'a>(words: &[Word], denied: &'a [String]) -> Option<&'a str> {
             past_command = !wrapped;
             continue;
         }
-        if !wrapped && words::is_assignment(w) {
+        if !wrapped && (words::is_assignment(w) || descriptor_name(w)) {
             continue;
         }
         if wrapped && text(w) {
@@ -100,6 +100,20 @@ fn first_run<'a>(words: &[Word], denied: &'a [String]) -> Option<&'a str> {
         }
     }
     None
+}
+
+/// True when the word is the `{name}` of a redirection that sets a descriptor variable
+/// (`{fd}>/dev/null cmd`), which the reader keeps as a word: it is not the program word.
+fn descriptor_name(w: &Word) -> bool {
+    w.raw
+        .strip_prefix('{')
+        .and_then(|r| r.strip_suffix('}'))
+        .is_some_and(|n| {
+            n.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
 }
 
 /// True when the word is written with quotes and holds an operator, or a blank while it does not
@@ -177,6 +191,7 @@ mod tests {
             "env '/opt/my tools/bin/tool' ls",
             "find . -exec './my dir/tool' {} ;",
             "sudo \"../a b/tool\"",
+            "{fd}>/dev/null tool ls",
         ] {
             assert!(hit(c), "{c}");
         }
