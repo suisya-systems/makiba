@@ -230,19 +230,45 @@ impl Prepare {
         Ok(ready)
     }
 
-    /// At `makibad`'s start (Issue 243) and at the end of every pass (Issue 634): the temporary folder of every launch that is over goes,
-    /// decided by the rows alone (never by a terminal being absent, never by a folder's name):
+    /// At `makibad`'s start (Issue 243) and at the end of every pass (Issue 634): the temporary
+    /// folder of every launch that is over goes, decided by the rows alone (never by a terminal
+    /// being absent, never by a folder's name):
     /// the launch `failed` while it was prepared (its `worker_spawn_failed` names `planned` or
     /// `worktree_ready`: no process was started), or a later launch of its run (of its role, for
     /// a launch without a run) `verified`. A launch that failed later may keep its terminal for
     /// inspection, so its folder stays until the run's close, which ends the terminals first. A
-    /// folder no such row names is left.
+    /// folder no such row names is left. Only the launches whose folder is still there are looked
+    /// up (Issue 634): the pass runs every tick, and its cost follows the folders present, not the
+    /// launches' whole history.
     pub fn sweep(&self, w: &StateWriter) -> Result<()> {
+        let root = tmp_root(&self.places.settings);
+        let present: Vec<i64> = match std::fs::read_dir(&root) {
+            Ok(entries) => entries
+                .filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let name = e.file_name().into_string().ok()?;
+                    let id: i64 = name.parse().ok()?;
+                    (id.to_string() == name).then_some(id)
+                })
+                .collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                eprintln!(
+                    "makibad: the temporary folders under {}: {e}",
+                    root.display()
+                );
+                Vec::new()
+            }
+        };
+        if present.is_empty() {
+            return Ok(());
+        }
         let ids: Vec<i64> = w
             .conn()
             .prepare(
                 "SELECT l.id FROM run_launch l
-                 WHERE (l.stage = 'failed'
+                 WHERE l.id IN (SELECT value FROM json_each(?1))
+                   AND ((l.stage = 'failed'
                         AND EXISTS (SELECT 1 FROM events e
                                     WHERE e.kind = 'worker_spawn_failed'
                                       AND json_extract(e.payload_json, '$.spawn_id') = l.spawn_id
@@ -252,11 +278,10 @@ impl Prepare {
                                WHERE n.id > l.id AND n.stage = 'verified'
                                  AND (n.run_id = l.run_id
                                       OR (n.run_id IS NULL AND l.run_id IS NULL
-                                          AND n.role = l.role)))",
+                                          AND n.role = l.role))))",
             )?
-            .query_map([], |r| r.get(0))?
+            .query_map([serde_json::Value::from(present).to_string()], |r| r.get(0))?
             .collect::<std::result::Result<_, _>>()?;
-        let root = tmp_root(&self.places.settings);
         for id in ids {
             if let Err(e) = run_repo::take_out(&root, &tmp_dir(&self.places.settings, id)) {
                 eprintln!("makibad: the temporary folder of launch {id}: {e}");
