@@ -4259,8 +4259,9 @@ fn items(
 }
 
 /// Why an admitted candidate of an active range with budget left is not in yet (Issue 613, belt.md
-/// 7.1): the first of these that holds. No read since the approval or resume
-/// (`not read since approval`); an open run that names the Issue, opened since the read admitted
+/// 7.1): the first of these that holds. No complete read since the approval or resume
+/// (`not read since approval`, or `read failed: <error>` when the newest read was made since and
+/// failed, Issue 756); an open run that names the Issue, opened since the read admitted
 /// it (`run <task>`, the words the read writes when it leaves such a candidate out; Issue 755); a
 /// ready candidate held for a dependency's landing (`waits_landing #<n>`); one admitted for its
 /// design whose waited task may not be waited for (`waits_for #<n>`); the range's count at its
@@ -4280,7 +4281,28 @@ fn kept_out(
         other => rusqlite::Error::InvalidParameterName(other.to_string()),
     };
     if fresh_read_in(c, id)?.is_none() {
-        return Ok("not read since approval".into());
+        // The newest read, when it was made since the approval or resume and failed (Issue 756).
+        let failed: Option<Option<String>> = c
+            .query_row(
+                "SELECT json_extract(e.payload_json, '$.error') FROM events e
+                 WHERE e.kind = 'range_read'
+                   AND json_extract(e.payload_json, '$.range_id') = ?1
+                   AND coalesce(json_extract(e.payload_json, '$.complete'), 0) != 1
+                   AND json_extract(e.payload_json, '$.activation') IS (
+                       SELECT max(a.id) FROM events a
+                       WHERE a.kind IN ('range_approved','range_resumed')
+                         AND json_extract(a.payload_json, '$.range_id') = ?1)
+                   AND e.id = (SELECT max(n.id) FROM events n WHERE n.kind = 'range_read'
+                                 AND json_extract(n.payload_json, '$.range_id') = ?1)",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        return Ok(match failed {
+            Some(Some(error)) => format!("read failed: {error}"),
+            Some(None) => "read failed".into(),
+            None => "not read since approval".into(),
+        });
     }
     let slug = range["project"].as_str().unwrap_or("");
     let other: Option<String> = c
