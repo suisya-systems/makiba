@@ -230,21 +230,25 @@ fn a_proposal_naming_an_ended_range_is_not_refused() {
     assert_eq!(v["status"], json!("active"), "{v}");
 }
 
-/// A proposal naming a range that ended as replaced (B replaced A; B is paused) ignores A: the
-/// new range's approval does not take A's runs into its count, and B stays paused.
+/// A proposal naming a range that ended as replaced (B replaced A; the person has ended B) ignores
+/// A: the new range's approval does not take A's runs into its count, and B stays as it ended.
+/// (A paused B would be replaced by the approval since Issue 798, and A's runs count through it.)
 #[test]
 fn an_ignored_range_ended_as_replaced_does_not_count_for_the_new_range() {
     let org = Org::new();
     let a = org.range("ended", Some("replaced"), None);
     org.run("t-a", a);
-    let b = org.range("paused", None, Some(a));
+    let b = org.range("ended", Some("person"), Some(a));
     let v = org
         .propose(Some(a))
         .unwrap_or_else(|e| panic!("propose naming replaced range {a}: {e:?}"));
     assert_eq!(v["replaces_ignored"], json!(a), "{v}");
     let c = v["id"].as_i64().unwrap();
     org.approve(c);
-    assert_eq!(org.state(b).0, "paused");
+    assert_eq!(
+        org.state(b),
+        ("ended".to_string(), Some("person".to_string()), Some(a))
+    );
     assert_eq!(org.in_range(c), 0, "A's run is not C's");
     assert_eq!(org.in_range(b), 1, "A's run is still B's");
 }

@@ -270,6 +270,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.renew_ask",
     "$.renew_ask.spawn",
     "$.replaced",
+    "$.replaces_ignored",
     "$.repo",
     "$.request",
     "$.restart",
