@@ -40,6 +40,7 @@ mod recover;
 pub mod required_checks;
 mod resume;
 pub mod review;
+pub mod review_rules;
 pub mod run_repo;
 pub mod secretary;
 pub mod suite;
