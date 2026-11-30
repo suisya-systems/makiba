@@ -70,8 +70,27 @@ pub fn check(payload: &Value) -> Result<(), super::Refusal> {
 /// The first of `denied` that `command` runs, as far as its own words tell; `Lost` when the
 /// command cannot be cut into words.
 pub fn named<'a>(command: &str, denied: &'a [String]) -> Result<Option<&'a str>, words::Lost> {
-    let commands = words::simple_commands(command)?;
+    let commands = words::simple_commands(&joined(command))?;
     Ok(commands.iter().find_map(|c| first_run(c, denied)))
+}
+
+/// `command` with each backslash-newline the shell joins removed: one whose backslash is not
+/// itself escaped. The shell joins it also on a heredoc's delimiter line (`EO\` then `F` ends a
+/// heredoc of `EOF`); joining it in a quoted text or a quoted heredoc too, where the shell keeps
+/// it, can only end a heredoc earlier or change a quoted word, which leans to refusing.
+fn joined(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut backslashes = 0;
+    for c in command.chars() {
+        if c == '\n' && backslashes % 2 == 1 {
+            out.pop();
+            backslashes = 0;
+            continue;
+        }
+        backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+        out.push(c);
+    }
+    out
 }
 
 /// The first of `denied` that the simple command of `words` runs.
@@ -185,6 +204,8 @@ mod tests {
             "env bash -c tool",
             "env -u bash 'my dir/tool' ls",
             "find . -exec sh -c 'true' \\; -exec 'my dir/tool' {} \\;",
+            ": <<EOF\nEO\\\nF\ntool\nexit\nEOF\n",
+            "echo a\\\\\ntool",
         ] {
             assert!(hit(c), "{c}");
         }
