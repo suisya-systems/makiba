@@ -1,6 +1,6 @@
 # Text-hook refusals in the raw notes
 
-Issue #697 (a decide Issue, goal clause G5). The owner decided on 2026-11-29 that no hook changes now: first the refusals in the raw notes are counted by hook and by line, and each is marked as a sound call or not. Options A to D of the Issue (keep every hook, remove it, make it record-only, narrow what it reads) are decided after this count. This note is that count. It changes no hook, setting, test or line; `docs/design/lines.md` is not changed, since the per-line choice is not made yet.
+Issue #697 (a decide Issue, goal clause G5). The owner decided on 2026-11-29 that no hook changes now: first the refusals in the raw notes are counted by hook and by line, and each is marked as a sound call or not. Options A to D of the Issue (keep every hook, remove it, make it record-only, narrow what it reads) are decided after this count. Sections 1 to 5 are that count. On 2026-11-30 the owner chose option D for every line (section 5), and `docs/design/lines.md` and the line files name it. This note changes no hook, setting or test: each hook that changes has a build Issue.
 
 ## 1. Source and method
 
@@ -85,7 +85,43 @@ Tasks with a text refusal per day of the note: 2026-11-22: 2, 11-23: 6, 11-24: 1
 
 The Issue's comments name the tasks of #855, #828, #772, #868 and #867. The first four have notes and are counted (r46-855, r46-828, r46-772, r48-868); no note names #867's task, so it is not.
 
-## 5. Per task
+## 5. The owner's choice: option D for every line
+
+The owner answered on 2026-11-30 (relayed by the secretary): option D for every line. The text-reading Bash hooks stay, and each reads only the command's own words: not the body of a heredoc, not the inside of quotes, not the content of files; the same when the command is not in a plain form. Options A, B and C are not taken for any line.
+
+### 5.1 What "the command's own words" are
+
+- Read: each simple command as the shell cuts it into words (at `;`, `&`, `|`, newlines, parentheses and braces), each word with its quotes removed, as the program receives it: the program word, after leading assignments, redirections and the wrappers a hook already reads through (`env`, `command`, `sudo`, `xargs`, find's `-exec`); its arguments; and the commands of a `$(...)` or backtick substitution written outside quotes, which the shell runs as commands of the same line. A leading assignment (`X=1 cmd`, `X=1`) is a word of the command, so a shell name assigned twice is still read as such.
+- Not read: the body of a heredoc, whatever program it is fed to; the inside of a quoted word (single or double quotes), so a commit message, a grep or sed pattern, a `python -c` script, and the argument of `bash -c`, `sh -c` or `eval` are one word each, never searched for commands, names or assignments; the content of a file the command reads or runs (a script, `source`, `-F <file>`). A word is not searched for other words: `git commit -m "fix -n"` has the word `fix -n` as the message, not the flag `-n`.
+- Not in a plain form: an alias, a `PATH=` or a function definition, a parse that gets lost. None of these brings the heredoc bodies, the quoted text or the files back into what is read. What a hook does with a command it cannot cut into words is its build Issue's design.
+
+### 5.2 Per line
+
+| Line | Hook (roles) | What it reads after D | What it no longer reads | Holder that does not read the command |
+| --- | --- | --- | --- | --- |
+| L-K2 | deny-push (worker, curator) | `git push` and `gh` as a program word with their arguments; a git alias definition that runs a shell or names push | the word gh or push in a heredoc, a quoted message, a grep pattern, a stand-in script; a Python name assigned twice in a heredoc or a `python -c` script | no credential to push or write with, and the strict network list without GitHub's hosts |
+| L-K3 | deny-dangerous-git (worker, secretary); deny-no-verify (secretary, curator); deny-no-verify-code-run (worker) | git's subcommand and options as words (`checkout --`, `reset --hard`, `stash`, `add -A`, a force push, the hook-skipping flag, `HUSKY=` and the other switches as leading assignments, `-c core.hooksPath=`) | a word inside a quoted literal that reads like a dangerous git command; a quoted git word in a message or a Rust string; a name assigned twice in a heredoc or quoted script; the commit flag's letters inside a quoted message | origin's history (no credential; makibad pushes only the run's branch), the clone (a repository of its own), git's prepare-commit-msg for the flag in a code run; none for a worker's own uncommitted work |
+| L-K12 | deny-no-verify, deny-no-verify-code-run (as L-K3) | the same words as for L-K3 | the same text as for L-K3 | git's own prepare-commit-msg in a code run, and the push verb's secret scan |
+| L-K6 | deny-workers-delete (worker, secretary, curator) | a recursive `rm` whose operand words name the workers' or documents' folder | the folder's name elsewhere in the call (a `cd`, a heredoc, a quoted string, another command's argument) | the sandbox's write surface, except the worker's own worktree |
+| L-N2 | deny-base (worker) | the base's command as a program word, a path ending in it, or a word after a wrapper | the name in a grep pattern, a heredoc body, a quoted message or a quoted substitution | the sandbox denies the base's socket and folders |
+| L-K9 | merge-gate (secretary) | `gh` and its group, subcommand and options, `gh api` with its method, path and fields, `curl` and `wget` with their URL, as words | the body of a heredoc fed to any program, the inside of quotes, a script that runs code naming gh | makibad lands only through the door's verb merge; against the secretary's own GitHub login only the branch protection the person sets (required checks, not the acceptance gate), see 5.3 |
+| S-1, S-2 | full-suite (worker) | `cargo test` or `cargo nextest run` as program words with their arguments | the words in a heredoc body or a quoted text | none: makibad grants, the hook alone refuses |
+| S-21 | deny-rm-expansion (worker) | unchanged: it already cuts the command as a shell does, reads a heredoc body as text and a quoted path's expansion as the word it is | nothing more | the sandbox's write surface |
+
+deny-rm-expansion already meets D: it reads a recursive `rm`'s path words as the shell would expand them and a heredoc body as text (its head comment and `heredocs_parameter_bodies_wrapper_values_and_find_clauses`), so it has no build Issue. Every other hook above changes.
+
+### 5.3 What D lets through where the hook is the only layer
+
+Under 5.1, a command written inside quotes or a heredoc and run by another program (`bash -c '...'`, `eval '...'`, `sh <<EOF`, `python -c "subprocess..."`, a script file) is not read. Where another holder exists (L-K2, L-N2, L-K6 outside the worker's own worktree) that holder stops it. Four places have no other holder, and there such a command passes after D:
+
+- L-K3 for a worker's own uncommitted work: `bash -c 'git checkout -- src'` drops uncommitted changes.
+- L-K6 inside the worker's own worktree: a recursive delete there run through `bash -c`.
+- L-K9 for the secretary: `bash -c 'gh pr merge ...'` with the secretary's own login, where only the branch protection the person sets (its required checks, not the acceptance gate) stands behind it.
+- S-1 and S-2: `bash -c 'cargo test'` runs the full suite without the grant, at the cost of the machine's time, not of a line.
+
+This is the owner's choice as relayed; these four are named so that each build Issue's design, which stops for the person's approval, shows them.
+
+## 6. Per task
 
 Kind, hook as the note names it, line and verdict for each task; the note files are under the knowledge folder's `raw/`.
 
