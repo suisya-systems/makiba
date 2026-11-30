@@ -310,6 +310,16 @@ fn the_line_in_lines_md_names_the_scanner_and_the_binary_knows_it() {
     let held = lines::entry(lines::L_K12).holders;
     assert!(held.contains(&Holder::Hook("pre-commit")), "{held:?}");
     assert!(!held.contains(&Holder::Open(Some(136))), "{held:?}");
+    // The row's prose stays in its document: it names Issues 140 and 231.
+    let doc = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/lines/L-K12.md"),
+    )
+    .unwrap();
+    let row = doc
+        .lines()
+        .find(|l| l.starts_with("| L-K12 "))
+        .expect("lines.md has no row L-K12");
+    assert!(row.contains("#140") && row.contains("#231"), "{row}");
 
     // The binary knows the hook: it does not answer with its usage line.
     let dir = tempfile::tempdir().unwrap();
