@@ -4,15 +4,22 @@
 //! `.hooks/block-workers-delete.sh` with the cases of its test.
 //!
 //! The folders are `$MAKIBA_WORKERS_DIR` (default `~/makiba-workers`) and `$MAKIBA_DOCS_DIR`
-//! (default `~/makiba-docs`). The command is refused when it has a recursive `rm` (`-r`, `-R`, in
-//! a bundle, or `--recursive`) and names either folder anywhere: resolved, as written in the
-//! variable, with `~/` or `$HOME/`, or with backslashes. Like the original it reads text, so a
-//! path built by a variable or reached by a relative `cd` is not seen.
+//! (default `~/makiba-docs`). The hook reads only the command's own words (Issue 1096, option D of
+//! Issue 697, docs/design/text-hook-refusals.md section 5.1): a command whose program word is `rm`
+//! with a recursive option (`-r`, `-R`, in a bundle, or `--recursive`, before any `--`) is refused
+//! when one of its operands names either folder: resolved, as written in the variable, with `~/`
+//! or `$HOME/`, or with backslashes. The folder named elsewhere (a `cd`, a heredoc body, a quoted
+//! string, the argument of `bash -c`) is not read. A path built by a variable the reader cannot
+//! expand, or reached by a relative path after a `cd`, is not seen. A command the reader cannot
+//! cut into words is refused unread when its text holds a recursive `rm`.
 
 use super::re::Re;
+use super::words;
 use super::worker_boundary::resolve;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+
+const LINE: &str = "L-K6";
 
 fn folder(var: &str, default: &str) -> (String, PathBuf) {
     let home = std::env::var("HOME").unwrap_or_default();
@@ -27,22 +34,10 @@ fn folder(var: &str, default: &str) -> (String, PathBuf) {
     (raw, resolve(&expanded))
 }
 
-pub fn check(payload: &Value) -> Result<(), super::Refusal> {
-    if super::field(payload, "/tool_name") != "Bash" {
-        return Ok(());
-    }
-    let command = super::command(payload);
-    if command.is_empty() {
-        return Ok(());
-    }
-    let recursive = Re::new(
-        r"(^|[|&;()`$[:space:]])rm[[:space:]]+-[a-zA-Z]*[rR]|(^|[|&;()`$[:space:]])rm[[:space:]].*[[:space:]]-[a-zA-Z]*[rR]|(^|[|&;()`$[:space:]])rm[[:space:]].*--recursive",
-    );
-    // makiba's addition: `/bin/rm` is `rm` too.
-    if !recursive.any_line(&super::shell::plain(&command, "rm")) {
-        return Ok(());
-    }
+/// The spellings of the workers' and documents' folders, each with the folder it resolves to.
+fn forms() -> Vec<(String, String)> {
     let home = std::env::var("HOME").unwrap_or_default();
+    let mut out = Vec::new();
     for (raw, real) in [
         folder("MAKIBA_WORKERS_DIR", "makiba-workers"),
         folder("MAKIBA_DOCS_DIR", "makiba-docs"),
@@ -56,17 +51,85 @@ pub fn check(payload: &Value) -> Result<(), super::Refusal> {
             forms.push(format!("$HOME/{rest}"));
             forms.push(format!("${{HOME}}/{rest}"));
         }
-        if let Some(form) = forms
-            .iter()
-            .find(|f| !f.is_empty() && command.split('\n').any(|l| l.contains(f.as_str())))
-        {
+        out.extend(
+            forms
+                .into_iter()
+                .filter(|f| !f.is_empty())
+                .map(|f| (f, real.clone())),
+        );
+    }
+    out
+}
+
+fn refusal(form: &str, real: &str) -> super::Refusal {
+    super::Refusal::new(
+        LINE,
+        format!("rm recursive, naming {form}"),
+        format!(
+            "a recursive rm naming {real} could delete other tasks' work; a person deletes there by hand if it must go"
+        ),
+    )
+}
+
+/// The text holds a recursive `rm`, as the hook read it before Issue 1096.
+fn recursive_text(command: &str) -> bool {
+    let recursive = Re::new(
+        r"(^|[|&;()`$[:space:]])rm[[:space:]]+-[a-zA-Z]*[rR]|(^|[|&;()`$[:space:]])rm[[:space:]].*[[:space:]]-[a-zA-Z]*[rR]|(^|[|&;()`$[:space:]])rm[[:space:]].*--recursive",
+    );
+    // makiba's addition: `/bin/rm` is `rm` too.
+    recursive.any_line(&super::shell::plain(command, "rm"))
+}
+
+pub fn check(payload: &Value) -> Result<(), super::Refusal> {
+    if super::field(payload, "/tool_name") != "Bash" {
+        return Ok(());
+    }
+    let command = super::command(payload);
+    if command.is_empty() {
+        return Ok(());
+    }
+    let Ok(commands) = words::commands(&command) else {
+        // The folder is not searched for in a command that cannot be cut into words: its
+        // heredoc bodies and quoted text would be read with it.
+        if recursive_text(&command) {
             return Err(super::Refusal::new(
-                "L-K6",
-                format!("rm recursive, naming {form}"),
-                format!(
-                    "a recursive rm naming {real} could delete other tasks' work; a person deletes there by hand if it must go"
-                ),
+                LINE,
+                command.clone(),
+                "a recursive rm in a command that cannot be cut into words (an unclosed quote, substitution or heredoc) cannot be checked; write the command so that it closes",
             ));
+        }
+        return Ok(());
+    };
+    let forms = forms();
+    for c in &commands {
+        if !words::names(c.program(), "rm") {
+            continue;
+        }
+        let mut recursive = false;
+        let mut options = true;
+        let mut operands = Vec::new();
+        for w in &c.words[1..] {
+            let v = w.value.as_str();
+            if options && v == "--" {
+                options = false;
+            } else if options && v.starts_with("--") {
+                recursive |= v == "--recursive";
+            } else if options && v.starts_with('-') && v.len() > 1 {
+                recursive |= v[1..].contains(['r', 'R']);
+            } else {
+                operands.push(w);
+            }
+        }
+        if !recursive {
+            continue;
+        }
+        for w in operands {
+            if let Some((form, real)) = forms
+                .iter()
+                .find(|(f, _)| w.value.contains(f.as_str()) || w.raw.contains(f.as_str()))
+            {
+                return Err(refusal(form, real));
+            }
         }
     }
     Ok(())
