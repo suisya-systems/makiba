@@ -15,7 +15,7 @@
 //! Paths are compared after resolving symbolic links and `..`, as `worker-boundary` does.
 
 use super::Refusal;
-use super::worker_boundary::{LOCKED, resolve};
+use super::worker_boundary::{LOCKED, resolve, tool_path};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -34,20 +34,7 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
 /// `check` with the secretary's folder `root` and its other folders `others` (empty ones are
 /// none).
 fn judge(payload: &Value, root: &str, others: &[String]) -> Result<(), Refusal> {
-    // The path as the tool will open it, byte for byte: a trimmed name could be another file.
-    let given = |key: &str| match payload.pointer(&format!("/tool_input/{key}")) {
-        None | Some(Value::Null) => Ok(String::new()),
-        Some(Value::String(s)) => Ok(s.clone()),
-        Some(_) => Err(Refusal::new(
-            super::FAIL_CLOSED,
-            "the hook payload",
-            format!("the file tool's {key} is not a string"),
-        )),
-    };
-    let mut path = given("file_path")?;
-    if path.is_empty() {
-        path = given("notebook_path")?;
-    }
+    let path = tool_path(payload)?;
     if root.is_empty() {
         return Err(Refusal::new(
             "L-K5",
