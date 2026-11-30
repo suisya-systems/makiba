@@ -102,12 +102,16 @@ fn first_run<'a>(words: &[Word], denied: &'a [String]) -> Option<&'a str> {
     None
 }
 
-/// True when the word is written with quotes and holds a blank or an operator: a command text a
-/// wrapper would read again (`bash -c '...'`, `eval '...'`), which is not read.
+/// True when the word is written with quotes and holds an operator, or a blank while it does not
+/// start as a path (`/`, `./`, `../`, `~/`): a command text a wrapper would read again
+/// (`bash -c '...'`, `eval '...'`), which is not read. A quoted path with a blank
+/// (`'/opt/my tools/hc'`) is a program word.
 fn text(w: &Word) -> bool {
+    let v = w.value.as_str();
+    let path = ["/", "./", "../", "~/"].iter().any(|p| v.starts_with(p));
     w.quoted()
-        && w.value
-            .contains(|c: char| c.is_whitespace() || ";&|<>()`$".contains(c))
+        && (v.contains(|c: char| ";&|<>()`$".contains(c))
+            || (!path && v.contains(char::is_whitespace)))
 }
 
 #[cfg(test)]
@@ -170,6 +174,9 @@ mod tests {
             "xargs -eE tool ls",
             "xargs -iI tool ls",
             "doas -u me tool",
+            "env '/opt/my tools/bin/tool' ls",
+            "find . -exec './my dir/tool' {} ;",
+            "sudo \"../a b/tool\"",
         ] {
             assert!(hit(c), "{c}");
         }
