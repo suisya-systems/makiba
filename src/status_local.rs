@@ -151,6 +151,41 @@ pub fn merge_entry_here(id: i64) -> Result<(String, String), String> {
     Ok((text, sum))
 }
 
+/// The `pass` object of the open or escalated pending entry `id` in the `state.db` at `path`,
+/// read-only (Issue 948). The error says whether `state.db` could not be read (`true`) or the
+/// entry is not one to pass (`false`).
+pub fn pass_entry(path: &Path, id: i64) -> Result<Value, (bool, String)> {
+    let conn = open(path).map_err(|e| (true, e))?;
+    let row: Option<(String, PendingContext)> = conn
+        .query_row(
+            "SELECT status, context_json FROM pending WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get::<_, PendingContext>(1)?)),
+        )
+        .optional()
+        .map_err(|e| (true, format!("cannot read pending entry {id}: {e}")))?;
+    let Some((status, context)) = row else {
+        return Err((false, format!("no pending entry {id} in state.db")));
+    };
+    if status != "open" && status != "escalated" {
+        return Err((
+            false,
+            format!("pending entry {id} is {status}; nothing passed"),
+        ));
+    }
+    context.pass().cloned().ok_or_else(|| {
+        (
+            false,
+            format!("pending entry {id} names no case a pass lets past; nothing passed"),
+        )
+    })
+}
+
+/// `pass_entry` of this organization's `state.db`.
+pub fn pass_entry_here(id: i64) -> Result<Value, (bool, String)> {
+    pass_entry(&crate::daemon::state_dir().join("state.db"), id)
+}
+
 /// `merge_entry_approval` of this organization's `state.db` (Issue 592).
 pub fn merge_approval_here(id: i64) -> Result<Option<String>, String> {
     merge_entry_approval(&crate::daemon::state_dir().join("state.db"), id)

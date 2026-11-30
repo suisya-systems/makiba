@@ -210,7 +210,7 @@ fn status_of(r: &Response) -> Option<&'static str> {
 }
 
 /// A verb that has a tool for agents (spec section 12: all but `up`, `down`, `base`, `config`,
-/// `gate`, `events`, `approval-key`, `holder-cost`, `screen`).
+/// `gate`, `events`, `approval-key`, `holder-cost`, `screen`, `pass`).
 pub fn has_tool(v: Verb) -> bool {
     !matches!(
         v,
@@ -223,6 +223,7 @@ pub fn has_tool(v: Verb) -> bool {
             | Verb::ApprovalKey
             | Verb::HolderCost
             | Verb::Screen
+            | Verb::Pass
     )
 }
 
@@ -347,6 +348,9 @@ impl Door {
         }
         if v == Verb::Gate {
             return self.gate(w, &actor, &args, idem);
+        }
+        if v == Verb::Pass {
+            return stop_pass(&w, &actor, &args, idem);
         }
         if v == Verb::Merge {
             return self.merge(w, &actor, role, &args, idem, false);
@@ -5331,6 +5335,38 @@ impl Door {
                 return Err(internal(e));
             }
         };
+        // Issue 948 (docs/design/stop-pass.md section 5.1): the person's pass of this very case (the
+        // pull request, head, verdict and reason a `gate:` stop of a range task shows), on a head
+        // whose newest CI passed there. A query names it and claims nothing; a merge request is
+        // allowed by it, and its attempt claims it (`merge_attempt`). A read of GitHub that
+        // failed, edited tests and the language question keep their own ways.
+        let mut pass: Option<(i64, i64, String)> = None;
+        let mut pass_waits: Option<i64> = None;
+        if !allow
+            && range.is_some()
+            && verdict != "unavailable"
+            && verdict != "tests_edited"
+            && !(verdict == "language_check" && language_q.is_some())
+            && now.latest_ci.as_ref() == Some(&("passed".to_string(), head.clone()))
+        {
+            let case = crate::stop_pass::gate_case(&repo, pr, &head, &verdict, &reason);
+            let sum = case["case_sum"].as_str().unwrap_or_default().to_string();
+            let found = match gate_pass(w.conn(), &sum) {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = w.rollback();
+                    return Err(internal(e));
+                }
+            };
+            if let Some((event, pending)) = found {
+                if via == "merge" {
+                    allow = true;
+                    pass = Some((event, pending, sum));
+                } else {
+                    pass_waits = Some(event);
+                }
+            }
+        }
         if let Some((id, range_mode)) = &range {
             let approved = range_mode.as_deref().unwrap_or("human");
             if allow && !(approved == "acceptance" && mode == "acceptance") {
@@ -5436,6 +5472,11 @@ impl Door {
             payload["review"] = rv.clone();
         }
         payload["via"] = json!(via);
+        if let Some((event, pending, _)) = &pass {
+            payload["pass"] = json!({"event": event, "pending_id": pending});
+        } else if let Some(event) = pass_waits {
+            payload["pass"] = json!(event);
+        }
         let written = w.append_event(&NewEvent {
             kind: "acceptance_gate",
             actor: Some(actor),
@@ -5484,7 +5525,7 @@ impl Door {
                     Some((id, _)) if !stop.refused && !stop.unavailable => {
                         super::belt::tests_carried(w, &stop, *id)
                     }
-                    _ => super::belt::gate_stop(w, &stop),
+                    _ => super::belt::refused_stop(w, &stop, &verdict),
                 },
             };
             let stopped = asked.and_then(|id| super::belt::fill(w, &self.agent).map(|_| id));
@@ -5525,6 +5566,9 @@ impl Door {
         if let Some(id) = pending_id {
             answer["pending_id"] = json!(id);
         }
+        if let Some(event) = pass_waits {
+            answer["pass"] = json!(event);
+        }
         Ok(Judged {
             answer,
             allow,
@@ -5542,6 +5586,7 @@ impl Door {
             approved_line,
             github_repo: event.as_ref().and_then(|v| v.github_repo.clone()),
             tests_approved: carried,
+            pass,
         })
     }
 }
@@ -5615,6 +5660,9 @@ struct Judged {
     /// Issue 686: the person's answered `tests` stop the verdict rests on and the head it was
     /// given at (`acceptance_gate`'s `tests_approved`), which an attempt names too.
     tests_approved: Option<(i64, String)>,
+    /// Issue 948: the person's pass (`stop_passed` event, its entry, the case's sum) that allowed
+    /// this merge request; its attempt claims it.
+    pass: Option<(i64, i64, String)>,
 }
 
 // ---- merge (Issue 431, docs/design/merge-act.md) ------------------------------------------------
@@ -6135,6 +6183,160 @@ pub(super) fn withdraw_merge_entries(
     Ok(())
 }
 
+// ---- pass (Issue 948, docs/design/stop-pass.md section 2) ---------------------------------------
+
+/// `pass`: the person lets one stopped case past its holder, once. The entry `id` must carry a
+/// `pass` object whose `case_sum` is `shown`, the sum `makiba pass` printed, and be open or
+/// escalated; in one transaction it becomes `answered` (`passed`, by the person), `stop_passed`
+/// is written and the secretary is told. The pass itself lets nothing through: the holder claims
+/// it when it acts (`stop_pass_used`).
+fn stop_pass(w: &StateWriter, actor: &str, args: &Value, idem: Option<&str>) -> Response {
+    let fail = |r: Response| {
+        let _ = record(w, actor, "pass", args, idem, &r);
+        r
+    };
+    let Some(id) = args.get("id").and_then(Value::as_i64) else {
+        return fail(Err(usage("the argument id (a pending id) is missing")));
+    };
+    let shown = match str_arg(args, "shown") {
+        Ok(s) => s.to_string(),
+        Err(e) => return fail(Err(e)),
+    };
+    if let Err(e) = begin_as(w, "door pass") {
+        return Err(internal(e));
+    }
+    let r = stop_pass_in(w, id, &shown);
+    if r.is_err() {
+        let _ = w.rollback();
+        return fail(r);
+    }
+    if !record(w, actor, "pass", args, idem, &r) || w.conn().is_autocommit() {
+        let _ = w.rollback();
+        return Err(internal(
+            "the request could not be recorded; nothing was done",
+        ));
+    }
+    if let Err(e) = w.commit() {
+        let _ = w.rollback();
+        return Err(internal(e));
+    }
+    r
+}
+
+fn stop_pass_in(w: &StateWriter, id: i64, shown: &str) -> Response {
+    let row: Option<(String, String, PendingContext, Option<String>)> = w
+        .conn()
+        .query_row(
+            "SELECT p.kind, p.status, p.context_json, r.task_id FROM pending p
+               LEFT JOIN runs r ON r.id = p.run_id WHERE p.id = ?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get::<_, PendingContext>(2)?,
+                    r.get(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((kind, status, context, task)) = row else {
+        return Err(refuse(
+            ErrorKind::NotFound,
+            format!("no pending entry {id}"),
+            "",
+        ));
+    };
+    let Some(pass) = context.pass().cloned() else {
+        let holder = context
+            .shown("stop_line")
+            .and_then(Value::as_str)
+            .map_or(format!("a {kind} entry"), |l| format!("a stop of line {l}"));
+        return Err(refuse(
+            ErrorKind::Denied,
+            format!("pending entry {id} is {holder}, whose holder gives no pass; nothing passed"),
+            "",
+        ));
+    };
+    let stale = |why: String| {
+        refuse(
+            ErrorKind::Stale,
+            format!("pending entry {id} {why}; nothing passed"),
+            "run makiba pass <id> again: it prints the entry as it is now",
+        )
+    };
+    if status != "open" && status != "escalated" {
+        return Err(stale(format!("is {status}")));
+    }
+    let sum = pass["case_sum"].as_str().unwrap_or_default().to_string();
+    if sum != shown {
+        return Err(stale("shows another case than the one printed".into()));
+    }
+    let changed = w
+        .conn()
+        .execute(
+            "UPDATE pending SET status = 'answered', answer = 'passed', answered_by = 'person',
+               answered_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+             WHERE id = ?1 AND status IN ('open', 'escalated')
+               AND json_extract(context_json, '$.pass.case_sum') = ?2",
+            params![id, sum],
+        )
+        .map_err(internal)?;
+    if changed == 0 {
+        return Err(stale("changed while it was passed".into()));
+    }
+    let holder = pass["holder"].as_str().unwrap_or_default().to_string();
+    let event = w
+        .append_event(&NewEvent {
+            kind: "stop_passed",
+            actor: Some(crate::spec::AGENT_PERSON),
+            payload: Some(&json!({
+                "pending_id": id, "holder": holder, "case": pass["case"], "case_sum": sum,
+                "note": null,
+            })),
+            run_task_id: task.as_deref(),
+            ..Default::default()
+        })
+        .map_err(internal)?;
+    let case = &pass["case"];
+    let head = case["head"].as_str().unwrap_or_default();
+    person_act(
+        w,
+        task.as_deref(),
+        &format!(
+            "The person passed the merge gate's stop, pending entry {id}, {}#{} at {} ({}): ask merge again at this head; the gate lets that one merge through, once. A new head is judged anew.",
+            case["repo"].as_str().unwrap_or_default(),
+            case["pr"],
+            &head[..head.len().min(12)],
+            case["verdict"].as_str().unwrap_or_default()
+        ),
+    )
+    .map_err(internal)?;
+    Ok(
+        json!({"status": "passed", "pending_id": id, "event": event, "holder": holder,
+              "case_sum": sum}),
+    )
+}
+
+/// Issue 948 (stop-pass.md section 5.1): the person's unclaimed pass of the merge gate's case
+/// `case_sum`, in the caller's transaction: the newest `stop_passed` of the person, holder `gate`,
+/// with that sum, that no `stop_pass_used` names; with the entry it passed.
+fn gate_pass(c: &Connection, case_sum: &str) -> rusqlite::Result<Option<(i64, i64)>> {
+    c.query_row(
+        "SELECT p.id, json_extract(p.payload_json, '$.pending_id') FROM events p
+         WHERE p.kind = 'stop_passed' AND p.actor = 'person'
+           AND json_extract(p.payload_json, '$.holder') = 'gate'
+           AND json_extract(p.payload_json, '$.case_sum') = ?1
+           AND NOT EXISTS (SELECT 1 FROM events u WHERE u.kind = 'stop_pass_used'
+                             AND json_extract(u.payload_json, '$.pass_event') = p.id)
+         ORDER BY p.id DESC LIMIT 1",
+        [case_sum],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+}
+
 /// Commit the open transaction with the `merge` command of `status` and its answer `r`.
 #[allow(clippy::too_many_arguments)]
 fn merge_finish(
@@ -6188,6 +6390,22 @@ fn merge_attempt(
     if let Some((id, at)) = &j.tests_approved {
         payload["tests_approved"] = json!({"pending_id": id, "head": at});
     }
+    // Issue 948: a pass is claimed once, in the attempt's transaction, before anything is sent.
+    if let Some((event, _, _)) = &j.pass {
+        let claimed: bool = w
+            .conn()
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'stop_pass_used'
+                   AND json_extract(payload_json, '$.pass_event') = ?1)",
+                [event],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if claimed {
+            return Err(format!("the pass {event} was claimed already"));
+        }
+        payload["pass"] = json!(event);
+    }
     let attempt = w
         .append_event(&NewEvent {
             kind: "merge_attempted",
@@ -6197,6 +6415,19 @@ fn merge_attempt(
             ..Default::default()
         })
         .map_err(|e| e.to_string())?;
+    if let Some((event, _, sum)) = &j.pass {
+        w.append_event(&NewEvent {
+            kind: "stop_pass_used",
+            actor: Some("makibad"),
+            payload: Some(&json!({
+                "pass_event": event, "holder": crate::stop_pass::HOLDER_GATE, "case_sum": sum,
+                "where": {"merge_attempted": attempt},
+            })),
+            run_task_id: Some(task),
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+    }
     let mut answer = json!({"status": "accepted", "attempt": attempt, "repo": repo, "pr": pr,
                             "head": head, "method": method, "mode": j.mode});
     if let Some(id) = pending_id {
