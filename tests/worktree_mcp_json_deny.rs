@@ -104,23 +104,19 @@ fn the_settings_written_for_a_run_deny_a_write_of_mcp_json_in_its_worktree() {
         "the worktree is not the write surface, so the deny proves nothing: {v}"
     );
 
-    // 2. Line L-K5 names a holder, not `Open: #137`, and that holder is this test.
-    let lines = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/lines/L-K5.md"),
-    )
-    .unwrap();
-    let row = lines
-        .lines()
-        .find(|l| l.starts_with("| L-K5 "))
-        .expect("lines.md has no L-K5 row");
+    // 2. Line L-K5 names a holder, not `Open: #137`, and that holder is this test (the holders
+    //    are kept in src/lines.rs, Issue 1127).
+    use makiba::lines::{self, Holder};
+    let held = lines::entry(lines::L_K5).holders;
     assert!(
-        !row.contains("Open: #137"),
-        "L-K5 still says Open: #137: {row}"
+        !held.contains(&Holder::Open(Some(137))),
+        "L-K5 still says Open: #137: {held:?}"
     );
     assert!(
-        row.contains(
-            "`tests/worktree_mcp_json_deny.rs::the_settings_written_for_a_run_deny_a_write_of_mcp_json_in_its_worktree`"
-        ),
-        "L-K5 does not name the per-task deny's holder: {row}"
+        held.contains(&Holder::Test {
+            file: "tests/worktree_mcp_json_deny.rs",
+            func: Some("the_settings_written_for_a_run_deny_a_write_of_mcp_json_in_its_worktree"),
+        }),
+        "L-K5 does not name the per-task deny's holder: {held:?}"
     );
 }

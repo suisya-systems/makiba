@@ -40,7 +40,7 @@ pub mod worker_boundary;
 /// matched, and the reason with what to do instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
-    pub line: &'static str,
+    pub line: crate::lines::Id,
     pub matched: String,
     pub reason: String,
     /// The words inside `matched` that the hook refused on, kept in view when `matched` is cut.
@@ -48,7 +48,11 @@ pub struct Refusal {
 }
 
 impl Refusal {
-    pub fn new(line: &'static str, matched: impl Into<String>, reason: impl Into<String>) -> Self {
+    pub fn new(
+        line: crate::lines::Id,
+        matched: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
         Refusal {
             line,
             matched: matched.into(),
@@ -115,7 +119,7 @@ fn shown(text: &str, key: Option<&str>) -> String {
 }
 
 /// The line a hook that cannot read its input holds.
-const FAIL_CLOSED: &str = "L-K11";
+const FAIL_CLOSED: crate::lines::Id = crate::lines::L_K11;
 
 /// A hook: the payload in, `Err` to refuse.
 type Hook = fn(&Value) -> Result<(), Refusal>;

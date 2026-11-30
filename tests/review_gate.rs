@@ -596,24 +596,25 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"[
 ///     names exists here.
 #[test]
 fn the_line_in_lines_md_names_an_existing_holder() {
-    let doc = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/lines/L-K10.md"),
-    )
-    .unwrap();
-    let row = doc
-        .lines()
-        .find(|l| l.starts_with("| L-K10 "))
-        .expect("lines.md has no row L-K10");
-    let held = row.trim_matches('|').split(" | ").last().unwrap();
-    assert!(!held.contains("Open: #"), "{held}");
+    use makiba::lines::{self, Holder};
+    // The holders are kept in src/lines.rs (Issue 1127).
+    let held = lines::entry(lines::L_K10).holders;
+    assert!(
+        !held.iter().any(|h| matches!(h, Holder::Open(_))),
+        "{held:?}"
+    );
     let this = include_str!("review_gate.rs");
     let named: Vec<&str> = held
-        .split('`')
-        .skip(1)
-        .step_by(2)
-        .filter_map(|r| r.strip_prefix("tests/review_gate.rs::"))
+        .iter()
+        .filter_map(|h| match h {
+            Holder::Test {
+                file: "tests/review_gate.rs",
+                func: Some(f),
+            } => Some(*f),
+            _ => None,
+        })
         .collect();
-    assert!(named.len() >= 3, "{held}");
+    assert!(named.len() >= 3, "{held:?}");
     for f in named {
         assert!(
             this.contains(&format!("fn {f}(")),

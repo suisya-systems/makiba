@@ -8,7 +8,7 @@
 //! - B2 (line L-K3, the hooks path of L-K12): a code launch's settings deny writing the project
 //!   clone's `.git/config`, which holds `core.hooksPath`, by makiba's own entry.
 //!
-//! Each case also checks that `docs/design/lines.md` names the holder, and the Issue of each
+//! Each case also checks that `src/lines.rs` names the holder, and the Issue of each
 //! holder that is decided here but not built. The daemon runs in this process on the stand-in
 //! base, as in `tests/worktree_mcp_json_deny.rs`.
 
@@ -161,17 +161,19 @@ fn written() -> &'static Written {
     })
 }
 
-/// The row of the line whose id is `id`: its own file, `docs/design/lines/<id>.md` (Issue 586).
-fn row(id: &str) -> String {
-    let lines = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("docs/design/lines/{id}.md")),
-    )
-    .unwrap_or_default();
-    lines
-        .lines()
-        .find(|l| l.starts_with(&format!("| {id} ")))
-        .unwrap_or_else(|| panic!("lines.md has no {id} row"))
-        .to_string()
+/// The holders of the line `id`, as src/lines.rs keeps them (Issue 1127), in their reference
+/// form (`tests/<file>::<fn>`, `Open: #<n>`).
+fn row(id: makiba::lines::Id) -> Vec<String> {
+    makiba::lines::entry(id)
+        .holders
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// True when one of `holders` starts with `text`.
+fn names(holders: &[String], text: &str) -> bool {
+    holders.iter().any(|h| h.starts_with(text))
 }
 
 /// B1. A worker's and the curator's settings deny the person's git and gh credential files, so
@@ -218,20 +220,21 @@ fn a_workers_settings_deny_reading_the_persons_git_credentials() {
         );
     }
 
-    // lines.md: L-K2 names this holder; the network, held since Issue 244, names its test and
-    // no longer the Issue, as does L-K7, which says the same of every host.
-    let k2 = row("L-K2");
+    // src/lines.rs: L-K2 names this holder; the network, held since Issue 244, names its test
+    // and no longer the Issue, as does L-K7, which says the same of every host.
+    let k2 = row(makiba::lines::L_K2);
     assert!(
-        k2.contains(
-            "`tests/git_lines_held.rs::a_workers_settings_deny_reading_the_persons_git_credentials`"
+        names(
+            &k2,
+            "tests/git_lines_held.rs::a_workers_settings_deny_reading_the_persons_git_credentials"
         ),
-        "L-K2 does not name the credential deny: {k2}"
+        "L-K2 does not name the credential deny: {k2:?}"
     );
-    assert!(!k2.contains("`Open: #244`"), "L-K2 still names #244: {k2}");
-    assert!(k2.contains("`tests/network_allowlist.rs::"), "{k2}");
-    let k7 = row("L-K7");
-    assert!(!k7.contains("`Open: #244`"), "L-K7 still names #244: {k7}");
-    assert!(k7.contains("`tests/network_allowlist.rs::"), "{k7}");
+    assert!(!names(&k2, "Open: #244"), "L-K2 still names #244: {k2:?}");
+    assert!(names(&k2, "tests/network_allowlist.rs::"), "{k2:?}");
+    let k7 = row(makiba::lines::L_K7);
+    assert!(!names(&k7, "Open: #244"), "L-K7 still names #244: {k7:?}");
+    assert!(names(&k7, "tests/network_allowlist.rs::"), "{k7:?}");
 }
 
 /// B2. A code launch's settings deny writing the project clone's `.git/config` (where
@@ -253,21 +256,26 @@ fn a_code_launchs_settings_deny_writing_the_clones_git_config() {
         w.worker
     );
 
-    // lines.md: L-K3 names this holder, a run that shares no writable `.git` with the clone, and
-    // the Issue of the holder decided but not built: a ruleset on each default
+    // src/lines.rs: L-K3 names this holder, a run that shares no writable `.git` with the clone,
+    // and the Issue of the holder decided but not built: a ruleset on each default
     // branch (#242). L-K6 names the whole temporary folder in the write surface (#243).
-    let k3 = row("L-K3");
+    let k3 = row(makiba::lines::L_K3);
     assert!(
-        k3.contains(
-            "`tests/git_lines_held.rs::a_code_launchs_settings_deny_writing_the_clones_git_config`"
-        ),
-        "L-K3 does not name the config deny: {k3}"
+        k3.iter().any(|h| h
+            == "tests/git_lines_held.rs::a_code_launchs_settings_deny_writing_the_clones_git_config"),
+        "L-K3 does not name the config deny: {k3:?}"
     );
-    assert!(k3.contains("`Open: #242`"), "L-K3 does not name #242: {k3}");
     assert!(
-        k3.contains("`tests/workplace_own_git.rs::a_code_run_has_a_repository_of_its_own_and_its_commit_still_reaches_the_remote`"),
-        "L-K3 does not name the run's own repository (#241): {k3}"
+        k3.iter().any(|h| h == "Open: #242"),
+        "L-K3 does not name #242: {k3:?}"
     );
-    let k6 = row("L-K6");
-    assert!(k6.contains("`Open: #243`"), "L-K6 does not name #243: {k6}");
+    assert!(
+        k3.iter().any(|h| h == "tests/workplace_own_git.rs::a_code_run_has_a_repository_of_its_own_and_its_commit_still_reaches_the_remote"),
+        "L-K3 does not name the run's own repository (#241): {k3:?}"
+    );
+    let k6 = row(makiba::lines::L_K6);
+    assert!(
+        k6.iter().any(|h| h == "Open: #243"),
+        "L-K6 does not name #243: {k6:?}"
+    );
 }

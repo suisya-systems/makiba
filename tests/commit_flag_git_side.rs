@@ -9,7 +9,7 @@
 //! - In a worktree prepared by a real `makibad`, such a message commits, and so does `-uno`.
 //! - There the flag is refused in each spelling, by the hook `prepare-commit-msg` and line L-K3,
 //!   naming the element of git's argv that matched; HEAD does not move.
-//! - No role's settings deny `Bash(git commit ...)` text, and lines.md names the holder.
+//! - No role's settings deny `Bash(git commit ...)` text, and src/lines.rs names the holder.
 //!
 //! Linux only: the git-side reader reads `/proc/<pid>/cmdline`; elsewhere the Bash hook keeps the
 //! text check.
@@ -427,18 +427,20 @@ fn the_roles_settings_deny_no_git_commit_text() {
 
 #[test]
 fn lines_md_names_the_git_side_holder_of_the_flag() {
-    let doc = read("docs/design/lines/L-K3.md");
-    let row = doc
-        .lines()
-        .find(|l| l.starts_with("| L-K3 "))
-        .expect("lines.md has an L-K3 row");
+    use makiba::lines::{self, Holder};
+    // The holders are kept in src/lines.rs (Issue 1127); the prose stays in the line's document.
+    let held = lines::entry(lines::L_K3).holders;
     for needle in [
-        "`hook prepare-commit-msg`",
-        "`hook deny-no-verify-code-run`",
-        "`tests/commit_flag_git_side.rs::in_a_prepared_worktree_the_flag_is_refused_in_each_spelling`",
+        Holder::Hook("prepare-commit-msg"),
+        Holder::Hook("deny-no-verify-code-run"),
+        Holder::Test {
+            file: "tests/commit_flag_git_side.rs",
+            func: Some("in_a_prepared_worktree_the_flag_is_refused_in_each_spelling"),
+        },
     ] {
-        assert!(row.contains(needle), "the L-K3 row does not name {needle}");
+        assert!(held.contains(&needle), "L-K3 does not name {needle}");
     }
+    let doc = read("docs/design/lines/L-K3.md");
     assert!(
         !doc.contains("Bash(git commit -n*)"),
         "lines.md still names the removed deny rule"

@@ -604,95 +604,45 @@ fn a_failed_runs_grant_ends_unless_its_suite_still_runs() {
     assert_eq!(grants[1]["task_id"], json!(org.b.task));
 }
 
-// ---- lines.md -----------------------------------------------------------------------------------
+// ---- src/lines.rs -------------------------------------------------------------------------------
 
-fn repo_root() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-}
-
-/// True when `v` holds a string equal to `text` or ending with it.
-fn holds_string(v: &Value, text: &str) -> bool {
-    match v {
-        Value::String(s) => s == text || s.ends_with(text),
-        Value::Array(a) => a.iter().any(|x| holds_string(x, text)),
-        Value::Object(o) => o.values().any(|x| holds_string(x, text)),
-        _ => false,
-    }
-}
-
-/// Why `reference` names nothing that exists, or `None`.
-fn missing(reference: &str) -> Option<String> {
-    if reference == "Open" {
-        return None;
-    }
-    if let Some(name) = reference.strip_prefix("hook ") {
-        let out = Command::new(env!("CARGO_BIN_EXE_makiba"))
-            .args(["hook", name])
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        return String::from_utf8_lossy(&out.stderr)
-            .contains("usage:")
-            .then(|| format!("no hook named {name}"));
-    }
-    if let Some((file, text)) = reference.split_once(".json: ") {
-        let file = format!("{file}.json");
-        let Ok(raw) = std::fs::read_to_string(repo_root().join(&file)) else {
-            return Some(format!("no file {file}"));
-        };
-        let settings: Value = serde_json::from_str(&raw).unwrap();
-        return (!holds_string(&settings, text)).then(|| format!("{file} holds no {text:?}"));
-    }
-    if reference.starts_with("tests/") {
-        let (file, func) = reference
-            .split_once("::")
-            .map_or((reference, None), |(f, n)| (f, Some(n)));
-        let Ok(text) = std::fs::read_to_string(repo_root().join(file)) else {
-            return Some(format!("no test file {file}"));
-        };
-        return func
-            .filter(|f| !text.contains(&format!("fn {f}(")))
-            .map(|f| format!("{file} has no fn {f}"));
-    }
-    Some("not a hook, a settings entry, a test or Open".into())
-}
-
-/// 9. lines.md lists the steps decided, each with a holder that exists or marked Open, and S-1 and
-///    S-2 name this test and the hook.
+/// 9. src/lines.rs lists the steps decided (Issue 1127), each with a holder (that each exists is
+///    checked by tests/role_settings.rs and tests/lines_registry.rs), and S-1 and S-2 name this
+///    test and the hook.
 #[test]
 fn lines_md_lists_the_steps_with_a_holder_or_open() {
-    let doc = std::fs::read_to_string(repo_root().join("docs/design/lines.md")).unwrap();
-    assert!(
-        doc.contains("\n## Steps decided for a task or a range\n"),
-        "lines.md has no section of the steps decided"
-    );
-    let mut failed = Vec::new();
-    let mut rows = std::collections::BTreeMap::new();
-    for row in doc.lines().filter(|l| l.starts_with("| S-")) {
-        let cells: Vec<&str> = row.trim_matches('|').split(" | ").collect();
-        let id = cells[0].split_whitespace().next().unwrap().to_string();
-        let held = cells.last().unwrap().to_string();
-        let refs: Vec<&str> = held.split('`').skip(1).step_by(2).collect();
-        if refs.is_empty() {
-            failed.push(format!("{id} names nothing"));
-        }
-        for r in &refs {
-            if let Some(why) = missing(r) {
-                failed.push(format!("{id}: `{r}`: {why}"));
-            }
-        }
-        rows.insert(id, held);
+    use makiba::lines::{self, Holder, Kind};
+    let steps: Vec<&lines::Entry> = lines::ENTRIES
+        .iter()
+        .filter(|e| e.kind() == Kind::Step)
+        .collect();
+    assert!(!steps.is_empty(), "src/lines.rs lists no step");
+    for e in &steps {
+        assert!(!e.holders.is_empty(), "{} names nothing", e.id);
     }
-    assert!(failed.is_empty(), "{}", failed.join("\n"));
-    for (id, wants) in [
-        ("S-1", ["`hook full-suite`", "`tests/suite_grant.rs::"]),
-        ("S-2", ["`hook full-suite`", "`tests/suite_grant.rs::"]),
-    ] {
-        let held = rows
-            .get(id)
-            .unwrap_or_else(|| panic!("lines.md has no row {id}"));
-        for want in wants {
-            assert!(held.contains(want), "{id} does not name {want}: {held}");
+    let this = include_str!("suite_grant.rs");
+    for id in [lines::S_1, lines::S_2] {
+        let held = lines::entry(id).holders;
+        assert!(
+            held.contains(&Holder::Hook("full-suite")),
+            "{id} does not name hook full-suite: {held:?}"
+        );
+        let here: Vec<&str> = held
+            .iter()
+            .filter_map(|h| match h {
+                Holder::Test {
+                    file: "tests/suite_grant.rs",
+                    func: Some(f),
+                } => Some(*f),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !here.is_empty(),
+            "{id} names no test of this file: {held:?}"
+        );
+        for f in here {
+            assert!(this.contains(&format!("fn {f}(")), "{id}: no fn {f} here");
         }
     }
 }

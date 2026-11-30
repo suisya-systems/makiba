@@ -24,7 +24,7 @@ use super::words;
 use serde_json::Value;
 
 /// The line this hook holds.
-const LINE: &str = "S-21";
+const LINE: crate::lines::Id = crate::lines::S_21;
 
 /// What the refusal tells the worker to do instead.
 const INSTEAD: &str =

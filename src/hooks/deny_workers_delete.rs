@@ -20,7 +20,7 @@ use super::worker_boundary::resolve;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-const LINE: &str = "L-K6";
+const LINE: crate::lines::Id = crate::lines::L_K6;
 
 fn folder(var: &str, default: &str) -> (String, PathBuf) {
     let home = std::env::var("HOME").unwrap_or_default();
