@@ -35,7 +35,7 @@ use super::run_repo;
 use crate::base::Base;
 use crate::db::Result;
 use crate::db::writer::StateWriter;
-use crate::spec::{AGENT_SECRETARY, TAG_ORG, TAG_SPAWN, TAG_TASK_ID};
+use crate::spec::{AGENT_SECRETARY, TAG_ORG, TAG_SPAWN, TAG_TASK_ID, close_command};
 use rusqlite::params;
 use std::path::Path;
 use std::process::Command;
@@ -184,13 +184,16 @@ impl Close {
     /// One pass over the `accepted` closes, oldest first.
     pub fn pass(&self, w: &StateWriter, base: &dyn Base) -> Result<()> {
         let jobs: Vec<Job> = {
-            let mut st = w.conn().prepare(
+            let mut st = w.conn().prepare(&format!(
                 "SELECT c.id, r.task_id, COALESCE(r.branch, 'makiba/' || r.task_id), r.id, p.slug,
-                        COALESCE(json_type(c.args_json, '$.abandon') = 'true', 0)
-                 FROM commands c JOIN runs r ON r.task_id = json_extract(c.args_json, '$.task_id')
+                        COALESCE({} = 'true', 0)
+                 FROM commands c JOIN runs r ON r.task_id = {}
                  JOIN projects p ON p.id = r.project_id
-                 WHERE c.verb = 'close' AND c.status = 'accepted' ORDER BY c.id",
-            )?;
+                 WHERE c.verb = '{}' AND c.status = 'accepted' ORDER BY c.id",
+                close_command::abandon("c"),
+                close_command::task_id("c"),
+                close_command::VERB,
+            ))?;
             st.query_map([], |r| {
                 Ok(Job {
                     command: r.get(0)?,

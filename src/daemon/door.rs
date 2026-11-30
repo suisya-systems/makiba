@@ -17,7 +17,10 @@ use crate::channel::Hub;
 use crate::cli::LINE_MAX;
 use crate::db::writer::{NewEvent, RunUpsert, StateWriter};
 use crate::pending::PendingContext;
-use crate::spec::{DoorError, ErrorKind, Role, Verb, worker_agent_id};
+use crate::spec::{
+    DoorError, ErrorKind, KIND_REPORT_DONE, KIND_RUN_CLOSED, Role, Verb, close_command,
+    worker_agent_id,
+};
 use crate::transport::{self, Published, Stream};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Map, Value, json};
@@ -2791,15 +2794,20 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
     let row: Option<(i64, bool, bool, Option<String>)> = w
         .conn()
         .query_row(
-            "SELECT r.id,
-                    EXISTS (SELECT 1 FROM events WHERE run_id = r.id AND kind = 'run_closed'),
-                    EXISTS (SELECT 1 FROM messages WHERE run_id = r.id AND kind = 'report_done'),
-                    (SELECT c.status FROM commands c WHERE c.verb = 'close'
-                       AND json_extract(c.args_json, '$.task_id') = r.task_id
+            &format!(
+                "SELECT r.id,
+                    EXISTS (SELECT 1 FROM events WHERE run_id = r.id AND kind = '{KIND_RUN_CLOSED}'),
+                    EXISTS (SELECT 1 FROM messages WHERE run_id = r.id AND kind = '{KIND_REPORT_DONE}'),
+                    (SELECT c.status FROM commands c WHERE c.verb = '{}'
+                       AND {} = r.task_id
                        AND c.status IN ('accepted', 'done', 'failed')
-                       AND json_extract(c.result_json, '$.result.closed') IS NULL
+                       AND {} IS NULL
                      ORDER BY c.id DESC LIMIT 1)
              FROM runs r WHERE r.task_id = ?1",
+                close_command::VERB,
+                close_command::task_id("c"),
+                close_command::closed("c"),
+            ),
             [task],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
@@ -2820,8 +2828,11 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
             let had: bool = w
                 .conn()
                 .query_row(
-                    "SELECT EXISTS (SELECT 1 FROM events WHERE run_id = ?1 AND kind = 'run_closed'
-                       AND json_type(payload_json, '$.limit') = 'object')",
+                    &format!(
+                        "SELECT EXISTS (SELECT 1 FROM events WHERE run_id = ?1
+                           AND kind = '{KIND_RUN_CLOSED}'
+                           AND json_type(payload_json, '$.limit') = 'object')"
+                    ),
                     [run],
                     |r| r.get(0),
                 )
@@ -2887,7 +2898,7 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
             )),
         )?;
         w.append_event(&NewEvent {
-            kind: "run_closed",
+            kind: KIND_RUN_CLOSED,
             actor: Some(actor),
             payload: Some(&json!({
                 "task_id": task, "status": outcome, "reason": abandon_reason, "limit": record,
