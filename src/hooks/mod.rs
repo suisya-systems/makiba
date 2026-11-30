@@ -33,6 +33,7 @@ pub mod re;
 pub mod secretary_boundary;
 pub mod shell;
 pub mod test_commit;
+pub mod words;
 pub mod worker_boundary;
 
 /// Why a hook refuses: the line of docs/design/lines.md it holds, the part of the input that

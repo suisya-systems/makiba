@@ -163,10 +163,10 @@ pub fn check(payload: &Value) -> Result<(), super::Refusal> {
     if command.is_empty() {
         return Ok(());
     }
-    let (segments, assigns) = shell::segments_and_assignments(&command);
-    if let Some((matched, why)) = shell::unreadable_at(&segments, &assigns) {
+    if let Some((matched, why)) = shell::unreadable_at(&command) {
         return Err(super::Refusal::new(LINE, matched, why));
     }
+    let (segments, assigns) = shell::segments_and_assignments(&command);
     for segment in segments.iter().filter(|s| !s.is_empty()) {
         let flat = shell::flat_segment(segment, &assigns);
         check_flat(&flat).map_err(|why| super::Refusal::new(LINE, flat.trim(), why))?;
