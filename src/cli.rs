@@ -1157,11 +1157,14 @@ fn on_approval(status: &Value, range: &Value, id: i64) -> String {
 /// Before `merge approve` (Issue 432): print the pending merge entry's text as `makibad` wrote it,
 /// read from `state.db`, and `makibad`'s mode beside it, and ask on the terminal unless `yes`. The
 /// SHA-256 of the text printed goes with the approval, so an entry changed since is refused
-/// (`stale`) instead of approved unseen.
-fn merge_preview(id: i64, yes: bool) -> Result<(String, String), String> {
-    let (text, shown) = crate::status_local::merge_entry_here(id)?;
+/// (`stale`) instead of approved unseen. A `state.db` that cannot be opened or read is
+/// `unavailable` (Issue 658, as Issue 638 for `range approve`); the entry's own state (no such
+/// entry, not a merge, not open, the person's no) is `conflict`.
+fn merge_preview(id: i64, yes: bool) -> Result<(String, String), Refusal> {
+    let status = crate::status_local::read_here().map_err(|e| (ErrorKind::Unavailable, e))?;
+    let conflict = |e: String| (ErrorKind::Conflict, e);
+    let (text, shown) = crate::status_local::merge_entry_here(id).map_err(conflict)?;
     print!("{text}");
-    let status = crate::status_local::read_here()?;
     let mode = status["merge_approval_mode"].as_str().unwrap_or("unknown");
     println!("Merge approval mode: {mode} (makibad's)");
     if yes {
@@ -1172,11 +1175,11 @@ fn merge_preview(id: i64, yes: bool) -> Result<(String, String), String> {
     let mut answer = String::new();
     std::io::stdin()
         .read_line(&mut answer)
-        .map_err(|e| format!("cannot read the answer: {e}"))?;
+        .map_err(|e| conflict(format!("cannot read the answer: {e}")))?;
     if answer.trim().eq_ignore_ascii_case("y") {
         Ok((text, shown))
     } else {
-        Err("not approved".into())
+        Err(conflict("not approved".into()))
     }
 }
 
@@ -1209,7 +1212,9 @@ pub fn main(c: Command) -> ExitCode {
     };
     if let Some((id, yes)) = merge_preview_of {
         match merge_preview(id, yes).and_then(|(text, shown)| {
-            merge_signature(id, &text).map(|signature| (shown, signature))
+            merge_signature(id, &text)
+                .map(|signature| (shown, signature))
+                .map_err(|e| (ErrorKind::Conflict, e))
         }) {
             Ok((shown, signature)) => {
                 request["shown"] = shown.into();
@@ -1217,9 +1222,9 @@ pub fn main(c: Command) -> ExitCode {
                     request["signature"] = s.into();
                 }
             }
-            Err(e) => {
+            Err((kind, e)) => {
                 eprintln!("makiba: {e}");
-                return exit(ErrorKind::Conflict.exit_code());
+                return exit(kind.exit_code());
             }
         }
     }
