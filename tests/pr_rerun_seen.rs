@@ -259,13 +259,16 @@ impl Org {
         .unwrap();
     }
 
-    /// Start `makibad` and wait until it is subscribed: it migrates the database as it opens it,
-    /// which the door must not race.
+    /// Start `makibad` and wait until it is subscribed and its first `Resync` is rebuilt: it
+    /// migrates the database as it opens it, and the rebuild's transaction comes after
+    /// `dispatcher_started` (Issue 607), neither of which the door must race.
     fn start(&self) -> Daemon {
         let before = self.events("dispatcher_started").len();
+        let resynced = self.events("base_resynced").len();
         let d = Daemon::start(&self.dir);
         wait("makibad to start", || {
             self.events("dispatcher_started").len() > before
+                && self.events("base_resynced").len() > resynced
         });
         d
     }
