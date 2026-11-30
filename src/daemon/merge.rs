@@ -759,6 +759,9 @@ const DEQUEUE_READ: &str = "query($owner:String!,$name:String!,$number:Int!){rep
 const QUEUE_READ: &str = "query($owner:String!,$name:String!,$branch:String!,$cursor:String){repository(owner:$owner,name:$name){mergeQueue(branch:$branch){entries(first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{position pullRequest{number}}}}}}";
 /// The most pages of a queue read: a longer queue is never taken as read whole.
 const QUEUE_PAGES: usize = 10;
+/// The most listings of a queue before a dequeue, for a position the read again also shows
+/// (Issue 633).
+const QUEUE_LISTINGS: usize = 3;
 /// The dequeue of a pull request ([unverified]: the input `id` is the pull request's node id).
 const DEQUEUE_MUTATION: &str =
     "mutation($id:ID!){dequeuePullRequest(input:{id:$id}){mergeQueueEntry{id}}}";
@@ -787,6 +790,8 @@ struct DqRead {
     queued: bool,
     entry_id: Option<String>,
     entry_state: Option<String>,
+    /// The queue entry's position (Issue 633: matched against the queue listing's).
+    position: Option<i64>,
 }
 
 /// What a dequeue thread found.
@@ -982,6 +987,7 @@ fn dq_read(program: &str, r: &Request) -> std::result::Result<DqRead, String> {
         queued: p["isInMergeQueue"].as_bool() == Some(true),
         entry_id: entry["id"].as_str().map(String::from),
         entry_state: entry["state"].as_str().map(String::from),
+        position: entry["position"].as_i64(),
     })
 }
 
@@ -1109,51 +1115,66 @@ fn dequeue(program: &str, r: &Request) -> DqOutcome {
     if let Some(why) = not_to_send(&read, r, r.entry_id.as_deref()) {
         return not_sent(&read, why);
     }
-    let entries = match queue_entries(program, r, &read.base) {
-        Ok(e) => e,
-        Err(QueueErr::Read(e)) => return unread(e),
-        Err(QueueErr::Incomplete(why)) => {
-            return DqOutcome::Ended {
-                outcome: "failed",
-                ahead: Vec::new(),
-                state: read.raw.clone(),
-                why: format!("{why}; nothing was sent"),
-            };
+    // Issue 633: the listing and the read just before sending are two reads, and an entry may
+    // move ahead between them. The read again must show the position the listing shows (both
+    // known), else the queue is listed again, at most `QUEUE_LISTINGS` times; still differing
+    // then, every entry of the last listing counts as ahead.
+    let mut listings = 0;
+    let (ahead, read) = loop {
+        listings += 1;
+        let entries = match queue_entries(program, r, &read.base) {
+            Ok(e) => e,
+            Err(QueueErr::Read(e)) => return unread(e),
+            Err(QueueErr::Incomplete(why)) => {
+                return DqOutcome::Ended {
+                    outcome: "failed",
+                    ahead: Vec::new(),
+                    state: read.raw.clone(),
+                    why: format!("{why}; nothing was sent"),
+                };
+            }
+        };
+        // Its own position from the same snapshot as the others (the read before is older: an
+        // entry may have moved ahead since); missing from the snapshot, every entry counts as
+        // ahead.
+        let own = entries.iter().find(|(_, n)| *n == r.pr).map(|(p, _)| *p);
+        let ahead = match own {
+            Some(p) => {
+                let mut v: Vec<(i64, i64)> = entries
+                    .iter()
+                    .filter(|(q, n)| *q < p && *n != r.pr)
+                    .copied()
+                    .collect();
+                v.sort();
+                v.into_iter().map(|(_, n)| n).collect()
+            }
+            None => all_ahead(&entries, r.pr),
+        };
+        // Diff review round 2: the queue pages take time, and the pull request may have been
+        // updated and queued again meanwhile. Read it again just before sending: the same node,
+        // base and entry (its id as the first read showed it), still `UNMERGEABLE` at the
+        // request's head.
+        let again = match dq_read(program, r) {
+            Ok(again) => again,
+            Err(e) => return unread(e),
+        };
+        let entry = read.entry_id.as_deref().or(r.entry_id.as_deref());
+        if let Some(why) = not_to_send(&again, r, entry) {
+            return not_sent(&again, format!("{why} (read again before sending)"));
+        }
+        if again.node != read.node || again.base != read.base || again.entry_id.is_none() {
+            return not_sent(
+                &again,
+                "the pull request read again before sending is not the one read before".into(),
+            );
+        }
+        if own.is_some() && again.position == own {
+            break (ahead, again);
+        }
+        if listings >= QUEUE_LISTINGS {
+            break (all_ahead(&entries, r.pr), again);
         }
     };
-    // Its own position from the same snapshot as the others (the read before is older: an entry
-    // may have moved ahead since); missing from the snapshot, every entry counts as ahead.
-    let own = entries.iter().find(|(_, n)| *n == r.pr).map(|(p, _)| *p);
-    let ahead = match own {
-        Some(p) => {
-            let mut v: Vec<(i64, i64)> = entries
-                .iter()
-                .filter(|(q, n)| *q < p && *n != r.pr)
-                .copied()
-                .collect();
-            v.sort();
-            v.into_iter().map(|(_, n)| n).collect()
-        }
-        None => all_ahead(&entries, r.pr),
-    };
-    // Diff review round 2: the queue pages take time, and the pull request may have been updated
-    // and queued again meanwhile. Read it again just before sending: the same node, base and
-    // entry (its id as the first read showed it), still `UNMERGEABLE` at the request's head.
-    let again = match dq_read(program, r) {
-        Ok(again) => again,
-        Err(e) => return unread(e),
-    };
-    let entry = read.entry_id.as_deref().or(r.entry_id.as_deref());
-    if let Some(why) = not_to_send(&again, r, entry) {
-        return not_sent(&again, format!("{why} (read again before sending)"));
-    }
-    if again.node != read.node || again.base != read.base || again.entry_id.is_none() {
-        return not_sent(
-            &again,
-            "the pull request read again before sending is not the one read before".into(),
-        );
-    }
-    let read = again;
     let answer = call(
         program,
         &[

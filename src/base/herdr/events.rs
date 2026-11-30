@@ -15,9 +15,10 @@ use super::{Herdr, LABEL_ARGV, TAG_ORG, terminal_of};
 use crate::base::{
     BaseError, BaseEvent, Detail, EventStream, Terminal, TerminalEvent, TerminalRef,
 };
+use crate::transport::Stream;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
@@ -48,8 +49,33 @@ impl Timing {
     }
 }
 
-struct Conn {
-    reader: BufReader<UnixStream>,
+/// A stream the event connection reads with a deadline: the transport's (Issue 944), or a Unix
+/// stream of its own.
+trait TimedRead: Read {
+    fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()>;
+    fn set_write_timeout(&self, d: Option<Duration>) -> std::io::Result<()>;
+}
+
+impl TimedRead for UnixStream {
+    fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
+        UnixStream::set_read_timeout(self, d)
+    }
+    fn set_write_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
+        UnixStream::set_write_timeout(self, d)
+    }
+}
+
+impl TimedRead for Stream {
+    fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
+        Stream::set_read_timeout(self, d)
+    }
+    fn set_write_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
+        Stream::set_write_timeout(self, d)
+    }
+}
+
+struct Conn<S = Stream> {
+    reader: BufReader<S>,
     /// A line read so far; kept across read timeouts so a slow line is not cut.
     buf: Vec<u8>,
     /// The `seq` of the latest snapshot on this connection.
@@ -128,17 +154,17 @@ impl Iterator for Events {
 }
 
 fn subscribe(base: &Herdr, gap: Duration) -> Result<(Conn, Vec<Terminal>), BaseError> {
-    let stream = UnixStream::connect(&base.socket)
+    let stream = crate::transport::connect(&base.socket)
         .map_err(|e| base.unavailable("connect", "cannot connect to", &e))?;
     exchange(base, stream, gap)
 }
 
 /// The subscribe request and its reply, on a connection that is open.
-fn exchange(
+fn exchange<S: TimedRead + Write>(
     base: &Herdr,
-    stream: UnixStream,
+    stream: S,
     gap: Duration,
-) -> Result<(Conn, Vec<Terminal>), BaseError> {
+) -> Result<(Conn<S>, Vec<Terminal>), BaseError> {
     for set in [
         stream.set_read_timeout(Some(base.timeout)),
         stream.set_write_timeout(Some(base.timeout)),
@@ -146,8 +172,8 @@ fn exchange(
         set.map_err(|e| base.unavailable("socket", "cannot set a timeout on", &e))?;
     }
     let request = json!({"jsonrpc": "2.0", "id": 1, "method": "events.subscribe", "params": {}});
-    let mut writer = &stream;
-    writeln!(writer, "{request}").map_err(|e| base.unavailable("write", "cannot write to", &e))?;
+    let mut stream = stream;
+    writeln!(stream, "{request}").map_err(|e| base.unavailable("write", "cannot write to", &e))?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     let n = reader
@@ -188,7 +214,7 @@ fn other(message: &str) -> BaseError {
 }
 
 /// One message, or `None` when the connection is over: closed, bad data, or no heartbeat in time.
-fn read_message(conn: &mut Conn) -> Option<Value> {
+fn read_message<S: TimedRead>(conn: &mut Conn<S>) -> Option<Value> {
     loop {
         let left = conn.deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -223,8 +249,8 @@ fn read_message(conn: &mut Conn) -> Option<Value> {
     }
 }
 
-fn handle(
-    conn: &mut Conn,
+fn handle<S>(
+    conn: &mut Conn<S>,
     message: &Value,
     gap: Duration,
     org: Option<&str>,

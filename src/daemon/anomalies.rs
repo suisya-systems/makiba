@@ -23,6 +23,7 @@
 //! Not here: the `pending` entry of `blocked_permission` (spec 7, the permission relay), delivery
 //! of the notices (M2-4) and the relaunch of the secretary (secretary.rs, M6-5).
 
+use super::run_repo::Failing;
 use crate::db::{Result, StateWriter};
 use crate::spec::AGENT_SECRETARY;
 use rusqlite::{OptionalExtension, params};
@@ -35,6 +36,11 @@ const DONE_NO_REPORT_MS: i64 = 120_000;
 const NO_STATUS_MS: i64 = 180_000;
 const SECRETARY_NO_STATUS_MS: i64 = 180_000;
 const SECRETARY_STILL_MS: i64 = 600_000;
+/// How long a holding folder fails to be read or listed before `holding_unreadable` (Issue 726):
+/// 10 minutes, unless `HOLDING_UNREADABLE_ENV` says otherwise.
+const HOLDING_UNREADABLE_MS: i64 = 600_000;
+/// The setting of that wait in milliseconds, read once at start.
+pub const HOLDING_UNREADABLE_ENV: &str = "MAKIBA_HOLDING_UNREADABLE_MS";
 /// How often a pass runs at most.
 const EVERY: Duration = Duration::from_secs(1);
 
@@ -49,10 +55,13 @@ pub enum Rule {
     NoStatus,
     SecretaryGone,
     SecretaryStill,
+    /// A holding folder the emptier has not read or listed through for `HOLDING_UNREADABLE_MS`
+    /// (Issue 726).
+    HoldingUnreadable,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 9] = [
+    pub const ALL: [Rule; 10] = [
         Rule::BlockedQuestion,
         Rule::BlockedPermission,
         Rule::BlockedAuth,
@@ -62,6 +71,7 @@ impl Rule {
         Rule::NoStatus,
         Rule::SecretaryGone,
         Rule::SecretaryStill,
+        Rule::HoldingUnreadable,
     ];
 
     /// The name written in events (spec section 11).
@@ -76,6 +86,7 @@ impl Rule {
             Rule::NoStatus => "no_status",
             Rule::SecretaryGone => "secretary_gone",
             Rule::SecretaryStill => "secretary_still",
+            Rule::HoldingUnreadable => "holding_unreadable",
         }
     }
 
@@ -101,7 +112,7 @@ impl Rule {
                 "the worker has been done for over 120 s with no report_done or report_blocked during or after its latest turn."
             }
             Rule::NoStatus => "no status was recorded within 180 s of the launch.",
-            Rule::SecretaryGone | Rule::SecretaryStill => "",
+            Rule::SecretaryGone | Rule::SecretaryStill | Rule::HoldingUnreadable => "",
         }
     }
 }
@@ -192,12 +203,14 @@ pub fn secretary_rules(
     out
 }
 
-/// What an anomaly is about: a run (by task id), or a secretary terminal generation.
+/// What an anomaly is about: a run (by task id), a secretary terminal generation, or a holding
+/// folder (by its path).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Subject {
     task: Option<String>,
     rule: Rule,
     generation: Option<i64>,
+    folder: Option<String>,
 }
 
 impl Subject {
@@ -206,14 +219,24 @@ impl Subject {
         if let Some(g) = self.generation {
             p["generation"] = g.into();
         }
+        if let Some(f) = &self.folder {
+            p["folder"] = f.as_str().into();
+        }
         p
     }
+}
+
+/// The emptier's failing holding folders and the wait before they raise (Issue 726).
+struct Holding {
+    failing: Failing,
+    after_ms: i64,
 }
 
 pub struct Anomalies {
     /// The open anomalies, once read from the events.
     open: Option<HashSet<Subject>>,
     next: Instant,
+    holding: Option<Holding>,
 }
 
 impl Default for Anomalies {
@@ -259,7 +282,21 @@ impl Anomalies {
         Anomalies {
             open: None,
             next: Instant::now(),
+            holding: None,
         }
+    }
+
+    /// Read the emptier's failing holding folders (Issue 726) from `failing`, and raise
+    /// `holding_unreadable` for one once it has failed for `HOLDING_UNREADABLE_ENV` milliseconds
+    /// (10 minutes when unset or unreadable).
+    pub fn with_holding(mut self, failing: Failing) -> Anomalies {
+        let after_ms = std::env::var(HOLDING_UNREADABLE_ENV)
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|v| *v >= 0)
+            .unwrap_or(HOLDING_UNREADABLE_MS);
+        self.holding = Some(Holding { failing, after_ms });
+        self
     }
 
     /// One pass, at most once a second, at the database's clock sampled once.
@@ -287,7 +324,10 @@ impl Anomalies {
         let now_ms: i64 = w
             .conn()
             .query_row(&format!("SELECT {}", ms("?1")), [now], |r| r.get(0))?;
-        let desired = evaluate(w, &open, now_ms)?;
+        let mut desired = evaluate(w, &open, now_ms)?;
+        if let Some(h) = &self.holding {
+            desired.extend(holding_subjects(h, now_ms));
+        }
         let mut open = open;
         let mut first_err = None;
         let wanted: HashSet<&Subject> = desired.iter().collect();
@@ -316,7 +356,7 @@ impl Anomalies {
         }
         let to_raise: Vec<&Subject> = desired.iter().filter(|s| !open.contains(*s)).collect();
         for s in to_raise {
-            match w.transaction(|w| raise(w, s, now)) {
+            match w.transaction(|w| raise(w, s, now, self.holding.as_ref().map(|h| h.after_ms))) {
                 Ok(()) => {
                     if s.rule.about_secretary() {
                         eprintln!("makibad: anomaly {}", s.rule.name());
@@ -354,6 +394,7 @@ fn load_open(w: &StateWriter) -> Result<HashSet<Subject>> {
             task: p["task_id"].as_str().map(String::from),
             rule,
             generation: p["generation"].as_i64(),
+            folder: p["folder"].as_str().map(String::from),
         };
         if kind == "anomaly_raised" {
             open.insert(s);
@@ -362,6 +403,25 @@ fn load_open(w: &StateWriter) -> Result<HashSet<Subject>> {
         }
     }
     Ok(open)
+}
+
+/// The holding folders that have failed for the wait at `now`; the lock is held only to copy.
+fn holding_subjects(h: &Holding, now: i64) -> Vec<Subject> {
+    let failing = h
+        .failing
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    failing
+        .into_iter()
+        .filter(|(_, since)| now - since >= h.after_ms)
+        .map(|(folder, _)| Subject {
+            task: None,
+            rule: Rule::HoldingUnreadable,
+            generation: None,
+            folder: Some(folder.to_string_lossy().into_owned()),
+        })
+        .collect()
 }
 
 /// The subjects whose rule holds at `now`, workers first (`secretary_still` needs them).
@@ -386,6 +446,7 @@ fn evaluate(w: &StateWriter, open: &HashSet<Subject>, now: i64) -> Result<Vec<Su
             task: Some(task.clone()),
             rule: Rule::Gone,
             generation: None,
+            folder: None,
         };
         // A run that ended keeps only the anomaly it already had: `gone` makes it `failed`.
         if !active && !open.contains(&held_gone) {
@@ -397,6 +458,7 @@ fn evaluate(w: &StateWriter, open: &HashSet<Subject>, now: i64) -> Result<Vec<Su
                     task: Some(task.clone()),
                     rule,
                     generation: None,
+                    folder: None,
                 });
             }
         }
@@ -421,6 +483,7 @@ fn evaluate(w: &StateWriter, open: &HashSet<Subject>, now: i64) -> Result<Vec<Su
                 task: None,
                 rule,
                 generation: Some(generation),
+                folder: None,
             });
         }
     }
@@ -609,7 +672,7 @@ fn secretary_scene(w: &StateWriter, launched: i64, spawn: Option<&str>) -> Resul
 
 /// Record a raise: the event, the notice if the gate sends it, the run's failure for
 /// `gone`. The caller wraps it in a transaction.
-fn raise(w: &StateWriter, s: &Subject, now: &str) -> Result<()> {
+fn raise(w: &StateWriter, s: &Subject, now: &str, holding_after_ms: Option<i64>) -> Result<()> {
     use crate::db::writer::NewEvent;
     // The gate decides whether the secretary is told; a suppressed raise is still an event.
     let gate = super::notify_gate::decide(s.rule.name());
@@ -625,6 +688,36 @@ fn raise(w: &StateWriter, s: &Subject, now: &str) -> Result<()> {
         run_task_id: s.task.as_deref(),
         ..Default::default()
     })?;
+    if let (Some(folder), true) = (&s.folder, gate.send) {
+        // No run: a notice of makibad's own, as behind.rs and exe.rs write theirs.
+        let body = format!(
+            "Anomaly {}: the holding folder {folder} has not been read or listed for over {} s; \
+             what a close takes out there is not removed until it can be read again.",
+            s.rule.name(),
+            holding_after_ms.unwrap_or(HOLDING_UNREADABLE_MS) / 1000
+        );
+        let event = w.append_event(&NewEvent {
+            kind: "message_sent",
+            actor: Some("makibad"),
+            occurred_at: Some(now),
+            ..Default::default()
+        })?;
+        w.conn().execute(
+            "INSERT INTO messages (event_id, sender, recipient, kind, body)
+             VALUES (?1, 'makibad', ?2, 'notice', ?3)",
+            params![event, AGENT_SECRETARY, body],
+        )?;
+        let message = w.conn().last_insert_rowid();
+        w.conn().execute(
+            "UPDATE events SET payload_json = ?1 WHERE id = ?2",
+            params![json!({"message_id": message}).to_string(), event],
+        )?;
+        w.conn().execute(
+            "INSERT INTO event_deliveries (source_event_id, recipient) VALUES (?1, ?2)",
+            params![event, AGENT_SECRETARY],
+        )?;
+        return Ok(());
+    }
     let Some(task) = s.task.as_deref().filter(|_| gate.send) else {
         return Ok(());
     };

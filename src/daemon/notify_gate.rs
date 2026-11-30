@@ -39,6 +39,8 @@ pub fn decide(kind: &str) -> Decision {
         "build_behind" => d(true, "actionable"),
         // Issue 621: the secretary has the person restore the branch's required checks.
         "required_checks" => d(true, "actionable"),
+        // Issue 726: the secretary has the person give the holding folder back its mode or owner.
+        "holding_unreadable" => d(true, "actionable"),
         _ => d(true, "unknown_kind"),
     }
 }

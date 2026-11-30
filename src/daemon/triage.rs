@@ -219,6 +219,23 @@ impl GhFetch {
 
 pub(crate) const RECENT: &[&str] = &["--search", "sort:updated-desc"];
 
+impl GhFetch {
+    /// The merged pull requests whose title or body holds the number `n`, most recently updated
+    /// first (Issue 783): a search by the Issue's number, so a merge older than the window of
+    /// `recent_merges` is seen too. Its rows are what `built_by` reads.
+    fn merges_naming(&mut self, repo: &str, n: i64) -> std::result::Result<Vec<Value>, String> {
+        let query = format!("{n} in:title,body sort:updated-desc");
+        self.list(
+            "pr",
+            repo,
+            "merged",
+            &["--search", &query],
+            BUILT_MERGES,
+            "number,title,body,mergedAt",
+        )
+    }
+}
+
 impl Fetch for GhFetch {
     fn open_issues(&mut self, repo: &str, limit: usize) -> std::result::Result<Vec<Value>, String> {
         self.list(
@@ -487,22 +504,79 @@ fn scan(
             trigger: "close".into(),
             ..ScanConfig::default()
         };
-        // Ranked once with no cut, for the record (Issue 256); the notice's cut is taken from
-        // that same ranking, so the two agree even if a goal ledger changes meanwhile.
-        let every = wd::scan_repos(
-            &bundles,
-            &ScanConfig {
-                top_n: -1,
-                ..cfg.clone()
-            },
-            Some(&t),
-            None,
-            model.as_ref(),
-            Some(goals),
-        );
+        // Ranked with no cut, for the record (Issue 256); the notice's cut is taken from that
+        // same ranking, so the two agree even if a goal ledger changes meanwhile. Each Issue of
+        // the cut is first searched for by its number among all merged pull requests (Issue
+        // 783: the window above holds only the last BUILT_MERGES); one found built is taken
+        // out, and the ranking is made again until the whole cut has been searched.
+        let mut searched = BTreeSet::<(String, i64)>::new();
+        let (every, keep) = loop {
+            let every = wd::scan_repos(
+                &bundles,
+                &ScanConfig {
+                    top_n: -1,
+                    ..cfg.clone()
+                },
+                Some(&t),
+                None,
+                model.as_ref(),
+                Some(goals),
+            );
+            let all = every["candidates"].as_array().map_or(0, Vec::len);
+            let keep = all.min(usize::try_from(cfg.top_n).unwrap_or(all));
+            let mut found = false;
+            for c in every["candidates"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(keep)
+            {
+                let Some(n) = c["issue"].as_i64() else {
+                    continue;
+                };
+                let r = match c["repo"].as_str() {
+                    Some(r) => r.to_string(),
+                    None if repos.len() == 1 => repos[0].clone(),
+                    None => continue,
+                };
+                if !searched.insert((r.clone(), n)) {
+                    continue;
+                }
+                let merges = f.merges_naming(&r, n)?;
+                if f.cancel.load(Ordering::SeqCst) {
+                    return Err("cancelled".into());
+                }
+                let Some(b) = bundles.iter_mut().find(|b| {
+                    b.repo
+                        .as_deref()
+                        .is_some_and(|x| x.eq_ignore_ascii_case(&r))
+                }) else {
+                    continue;
+                };
+                let home = b.repo.clone().unwrap_or_default();
+                if let Some(p) = b
+                    .issues
+                    .iter()
+                    .position(|i| i["number"].as_i64() == Some(n))
+                    && let Some((pr, how)) = built_by(&b.issues[p], &home, &merges)
+                {
+                    let issue = b.issues.remove(p);
+                    built.push(Built {
+                        repo: home,
+                        issue: n,
+                        title: issue.get("title").cloned().unwrap_or(Value::Null),
+                        pr,
+                        how,
+                    });
+                    found = true;
+                }
+            }
+            if !found {
+                break (every, keep);
+            }
+        };
         let mut cut = every.clone();
         let all = every["candidates"].as_array().map_or(0, Vec::len);
-        let keep = all.min(usize::try_from(cfg.top_n).unwrap_or(all));
         if let Some(c) = cut["candidates"].as_array_mut() {
             c.truncate(keep);
         }
@@ -530,7 +604,8 @@ fn scan(
 // ---- the loop's side: the event and the notice ---------------------------------------------------
 
 /// The keys of the scan: its candidates and its diagnostics (the scan's `unset:` / `error:` lines
-/// and a `norepo:<slug>` line per project with no repository), sorted, comma-joined.
+/// and a `norepo:<slug>` line per project with no repository, and a key per Issue left out that
+/// asks the secretary to act, `left_out_keys`), sorted, comma-joined.
 fn keys(o: &Outcome) -> (String, Vec<String>) {
     let Ok(scan) = &o.scan else {
         return (String::new(), Vec::new());
@@ -542,8 +617,58 @@ fn keys(o: &Outcome) -> (String, Vec<String>) {
         .filter(|l| !l.is_empty())
         .map(str::to_string)
         .chain(o.norepo.iter().map(|s| format!("norepo:{s}")))
+        .chain(left_out_keys(scan, &o.built).into_iter().map(|(k, _)| k))
         .collect();
     (k.candidate_refs, diag.into_iter().collect())
+}
+
+/// The Issues left out that ask the secretary to act on them (Issue 784), each as its key of the
+/// scan's diagnostics and its line of the notice: built by a merged pull request (close it), and a
+/// dependency line or a goal clause not in its form (rewrite it).
+fn left_out_keys(scan: &Value, built: &[Built]) -> Vec<(String, String)> {
+    let arr = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let s = |v: &Value| v.as_str().unwrap_or("").to_string();
+    let mut out: Vec<(String, String)> = built
+        .iter()
+        .map(|b| {
+            (
+                format!("built:{}#{}", b.repo, b.issue),
+                format!(
+                    "Built by a merged pull request: {}#{} {}: #{} ({}); close the Issue instead of dispatching it.",
+                    b.repo,
+                    b.issue,
+                    s(&b.title),
+                    b.pr,
+                    b.how
+                ),
+            )
+        })
+        .collect();
+    for d in arr(&scan["excluded_dependency_unreadable"]) {
+        out.push((
+            format!("dependency_unreadable:{}#{}", s(&d["repo"]), d["issue"]),
+            format!(
+                "Dependency line not in the one form: {}#{} {}: \"{}\"; write it as Depends on #<n> (one keyword, Issue numbers, nothing else on the line), or remove it.",
+                s(&d["repo"]),
+                d["issue"],
+                s(&d["title"]),
+                s(&d["line"])
+            ),
+        ));
+    }
+    for d in arr(&scan["excluded_goal_clause_unreadable"]) {
+        out.push((
+            format!("goal_clause_unreadable:{}#{}", s(&d["repo"]), d["issue"]),
+            format!(
+                "Goal clause not in the form `- G<number> ...`: {}#{} {}: \"{}\"; write it as one list line - G<number> <heading>, from the project's goal ledger.",
+                s(&d["repo"]),
+                d["issue"],
+                s(&d["title"]),
+                s(&d["line"])
+            ),
+        ));
+    }
+    out
 }
 
 fn record(
@@ -604,7 +729,7 @@ fn record(
                 .split(',')
                 .filter(|l| !l.is_empty())
                 .collect();
-            let body = notice(scan, free, &o.norepo, &seen, goals, repos_dir);
+            let body = notice(scan, free, o, &seen, goals, repos_dir);
             super::door::notice_untasked(w, AGENT_SECRETARY, &body)?;
         }
         Ok(())
@@ -777,7 +902,7 @@ const RECORD_MAX: usize = 100;
 fn notice(
     scan: &Value,
     free: usize,
-    norepo: &[String],
+    o: &Outcome,
     seen: &BTreeSet<&str>,
     goals: &Path,
     repos_dir: &Path,
@@ -913,12 +1038,17 @@ fn notice(
             ));
         }
     }
-    for slug in norepo {
+    for slug in &o.norepo {
         if new(format!("norepo:{slug}")) {
             out.push(format!(
                 "No GitHub repository: project {slug} (no origin URL, and no github.com remote origin in {}).",
                 repos_dir.join(slug).display()
             ));
+        }
+    }
+    for (key, line) in left_out_keys(scan, &o.built) {
+        if new(key) {
+            out.push(line);
         }
     }
     out.join("\n")

@@ -1025,16 +1025,18 @@ pub struct PrWatch {
     repos: PathBuf,
     /// The readiness readers, by task (Issue 475).
     readers: HashMap<String, Reader>,
-    ready_tx: Sender<ReadDone>,
-    ready_rx: Receiver<ReadDone>,
+    /// Each reading with the peers its reader was started for (Issue 631).
+    ready_tx: Sender<(ReadDone, Vec<super::ready::Peer>)>,
+    ready_rx: Receiver<(ReadDone, Vec<super::ready::Peer>)>,
     /// Readings not written yet: kept until their transaction commits.
-    ready_queued: Vec<ReadDone>,
+    ready_queued: Vec<(ReadDone, Vec<super::ready::Peer>)>,
     /// The base tip a watching reader last found nothing in, by `told_key`.
     covered: HashMap<(String, i64, String), String>,
     /// The `queue_readiness` `ready` records this process counts (Issue 919).
     counted: ReadyCounted,
-    /// When the first failed reading of a head came back, by `told_key`.
-    read_failing: HashMap<(String, i64, String), Instant>,
+    /// When the first failed reading of a head came back, by `told_key`, with the peers it was
+    /// read against (Issue 631: other peers start the budget again).
+    read_failing: HashMap<(String, i64, String), Failing>,
     /// The membership reads (Issue 476), by repository lowercased: the newest one's start and
     /// thread. Memory only: a restart starts them again on its first pass.
     members: HashMap<String, Member>,
@@ -1937,9 +1939,12 @@ pub(super) fn followed(c: &Connection, task: Option<&str>) -> Result<Vec<Followe
 
 /// Whether `repo#pr` has a `merge_dequeued` with `why` `unmergeable` (Issue 575: a queue act, or a
 /// stay queued outside makibad with `MAKIBA_UNMERGEABLE_HAND=dequeue`) that nothing has followed
-/// yet: no `pr_merged`, `pr_closed` or `merge_attempted` of it after it, and no `queue_readiness` of it with verdict `ready` or `unknown` made
-/// more than a day ago (so that the secretary can still ask for the merge its ready notice
-/// invites: the `merge` verb requires the pull request to be followed).
+/// yet: no `pr_merged`, `pr_closed` or `merge_attempted` of it after it, and the newest
+/// `queue_readiness` after it of the pull request's current head (Issue 633: a later `hold` or
+/// `update` keeps it followed) is not one with verdict `ready` or `unknown` made more than a day
+/// ago (so that the secretary can still ask for the merge its ready notice invites: the `merge`
+/// verb requires the pull request to be followed). The current head: that of the newest
+/// registration of `repo#pr`, else of its newest watch.
 fn recovering(c: &Connection, repo: &str, pr: i64) -> Result<bool> {
     let of = |t: &str| {
         format!(
@@ -1952,13 +1957,22 @@ fn recovering(c: &Connection, repo: &str, pr: i64) -> Result<bool> {
             "SELECT EXISTS (SELECT 1 FROM events d WHERE d.kind = 'merge_dequeued' AND {d}
                AND json_extract(d.payload_json, '$.why') = 'unmergeable'
                AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id > d.id AND {e}
-                     AND (e.kind IN ('pr_merged', 'pr_closed', 'merge_attempted')
-                          OR (e.kind = 'queue_readiness'
-                              AND json_extract(e.payload_json, '$.verdict')
-                                  IN ('ready', 'unknown')
-                              AND julianday('now') - julianday(e.occurred_at) > 1.0))))",
+                     AND e.kind IN ('pr_merged', 'pr_closed', 'merge_attempted'))
+               AND NOT EXISTS (
+                     SELECT 1 FROM (SELECT q.payload_json, q.occurred_at FROM events q
+                                    WHERE q.id > d.id AND q.kind = 'queue_readiness' AND {q}
+                                      AND lower(json_extract(q.payload_json, '$.head_oid'))
+                                          = lower(coalesce({head},
+                                              (SELECT w.head_oid FROM pr_watches w
+                                               WHERE lower(w.repo) = lower(?1) AND w.pr = ?2
+                                               ORDER BY w.id DESC LIMIT 1)))
+                                    ORDER BY q.id DESC LIMIT 1) n
+                     WHERE json_extract(n.payload_json, '$.verdict') IN ('ready', 'unknown')
+                       AND julianday('now') - julianday(n.occurred_at) > 1.0))",
             d = of("d"),
             e = of("e"),
+            q = of("q"),
+            head = super::belt::pr_head_sql("?1", "?2"),
         ),
         params![repo, pr],
         |q| q.get(0),
@@ -3703,6 +3717,14 @@ fn ready_candidates(c: &Connection, repos: &Path, task: Option<&str>) -> Result<
             {
                 (None, None, None)
             }
+            // Issue 631: an `unknown` read against peers that are no longer the head's: judged
+            // again, as a first judgement.
+            Some(r)
+                if r.verdict == "unknown"
+                    && unknown_released(c, r.id, &peers_of(c, &all, &f, None)?)? =>
+            {
+                (None, None, None)
+            }
             Some(_) => continue,
         };
         let peers = peers_of(c, &all, &f, ready_id)?;
@@ -3719,6 +3741,35 @@ fn ready_candidates(c: &Connection, repos: &Path, task: Option<&str>) -> Result<
         });
     }
     Ok(out)
+}
+
+/// Whether the `unknown` event `id` was read against peers (its `peers`) other than `now`, by
+/// number and head (Issue 631). An `unknown` that names no peers is never released.
+fn unknown_released(c: &Connection, id: i64, now: &[super::ready::Peer]) -> Result<bool> {
+    let raw: Option<String> = c
+        .query_row(
+            "SELECT json_extract(payload_json, '$.peers') FROM events WHERE id = ?1",
+            [id],
+            |q| q.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(Value::Array(read)) = raw.and_then(|r| serde_json::from_str::<Value>(&r).ok()) else {
+        return Ok(false);
+    };
+    let mut then: Vec<(i64, String)> = read
+        .iter()
+        .map(|p| {
+            (
+                p["pr"].as_i64().unwrap_or(0),
+                p["head"].as_str().unwrap_or_default().to_lowercase(),
+            )
+        })
+        .collect();
+    let mut set: Vec<(i64, String)> = now.iter().map(|p| (p.pr, p.head.to_lowercase())).collect();
+    then.sort();
+    set.sort();
+    Ok(then != set)
 }
 
 /// What a reader and its readings are for: the pull request as followed (its generation
@@ -3758,6 +3809,10 @@ impl ReadyCand {
         !self.f.act && (!self.peers.is_empty() || self.held.is_some())
     }
 }
+
+/// When a head's first failed reading came back, and the peers it was read against (none: not
+/// known), Issue 631.
+type Failing = (Instant, Option<Vec<super::ready::Peer>>);
 
 /// A readiness reader: one per task, of one key, peers and mode.
 struct Reader {
@@ -3827,7 +3882,7 @@ fn read_ready(
     mut covered: Option<String>,
     interval: Duration,
     cancel: &AtomicBool,
-    tx: &Sender<ReadDone>,
+    tx: &Sender<(ReadDone, Vec<super::ready::Peer>)>,
 ) {
     use super::ready::Reading;
     let watch = c.watches();
@@ -3890,7 +3945,7 @@ fn read_ready(
         };
         if let Some(stop) = stop {
             failing = result.is_err();
-            let _ = tx.send(ReadDone {
+            let done = ReadDone {
                 key: c.key(),
                 task: c.f.task.clone(),
                 repo: c.f.repo.clone(),
@@ -3898,7 +3953,8 @@ fn read_ready(
                 head: c.head.clone(),
                 watch,
                 result,
-            });
+            };
+            let _ = tx.send((done, c.peers.clone()));
             if stop {
                 return;
             }
@@ -3914,13 +3970,13 @@ impl PrWatch {
         while let Ok(d) = self.ready_rx.try_recv() {
             self.ready_queued.push(d);
         }
-        for d in std::mem::take(&mut self.ready_queued) {
-            if let Err(e) = self.ready_done(w, &d) {
+        for (d, peers) in std::mem::take(&mut self.ready_queued) {
+            if let Err(e) = self.ready_done_against(w, &d, Some(&peers)) {
                 eprintln!(
                     "makibad: pr watch {}#{}: cannot record its queue readiness: {e}",
                     d.repo, d.pr
                 );
-                self.ready_queued.push(d);
+                self.ready_queued.push((d, peers));
             }
         }
         let candidates = ready_candidates(w.conn(), &self.repos, None)?;
@@ -4043,9 +4099,22 @@ impl PrWatch {
         Ok(())
     }
 
-    /// One reading, decided: a failure counts against the budget, a watched reading that finds
-    /// nothing moves `covered`, anything else is decided.
+    /// One reading, decided, its reader's peers not known: as `ready_done_against`.
+    #[cfg(test)]
     fn ready_done(&mut self, w: &StateWriter, d: &ReadDone) -> Result<()> {
+        self.ready_done_against(w, d, None)
+    }
+
+    /// One reading, decided: a failure counts against the budget, a watched reading that finds
+    /// nothing moves `covered`, anything else is decided. `peers`: those its reader was started
+    /// for (Issue 631): a failure whose peers are no longer the head's is dropped before it
+    /// counts, and other peers start the budget again.
+    fn ready_done_against(
+        &mut self,
+        w: &StateWriter,
+        d: &ReadDone,
+        peers: Option<&[super::ready::Peer]>,
+    ) -> Result<()> {
         use super::ready::Reading;
         let key = told_key(&d.repo, d.pr, &d.head);
         let decision = match &d.result {
@@ -4059,11 +4128,29 @@ impl PrWatch {
                 return Ok(());
             }
             Err(why) => {
-                let first = *self
+                if let Some(p) = peers {
+                    let now = ready_candidates(w.conn(), &self.repos, Some(&d.task))?
+                        .into_iter()
+                        .find(|c| c.key() == d.key);
+                    // Dropped without touching the budget: one the head's peers started stays,
+                    // and a failure against other peers starts it again below.
+                    if now.is_none_or(|c| c.peers != p) {
+                        eprintln!(
+                            "makibad: pr watch {}#{}: queue readiness not read against the peers it has now: {why}",
+                            d.repo, d.pr
+                        );
+                        return Ok(());
+                    }
+                }
+                let against = peers.map(<[super::ready::Peer]>::to_vec);
+                let failing = self
                     .read_failing
                     .entry(key.clone())
-                    .or_insert_with(Instant::now);
-                if first.elapsed() < self.budget {
+                    .or_insert_with(|| (Instant::now(), against.clone()));
+                if failing.1 != against {
+                    *failing = (Instant::now(), against);
+                }
+                if failing.0.elapsed() < self.budget {
                     eprintln!(
                         "makibad: pr watch {}#{}: queue readiness not read: {why}",
                         d.repo, d.pr
@@ -4171,6 +4258,8 @@ impl PrWatch {
         };
         let read = match &d.result {
             Ok(Reading::Overlaps { peers, .. }) => Some(peers.as_slice()),
+            // Issue 631: a failure was read against its reader's peers.
+            Err(_) => peers.filter(|p| !p.is_empty()),
             _ => None,
         };
         // A reading decides only on the head's merge state now, read after its CI result: a draft
@@ -4248,8 +4337,9 @@ fn decide(w: &StateWriter, repos: &Path, key: &ReadKey, class: &str, d: &Decisio
 }
 
 /// As `decide`, for a reading that was read against `read` (Issue 573; none: against no peers).
-/// A `ready` or `hold` is written only while the candidate's peers are those it was read against
-/// (with none read, only while it has no peers and is not held); a `hold` naming the same pull
+/// A `ready`, `hold` or (Issue 631) `unknown` is written only while the candidate's peers are
+/// those it was read against (with none read, only while it has no peers and is not held), and an
+/// `unknown` read against peers records them (`peers`); a `hold` naming the same pull
 /// requests and heads as the candidate's hold writes nothing; and a lifted hold only while that
 /// hold is still the head's newest.
 fn decide_with(
@@ -4297,7 +4387,7 @@ fn decide_with(
             Decision::Lifted { hold, .. } if c.held.as_ref().map(|h| h.id) != Some(*hold) => {
                 return Ok(false);
             }
-            Decision::Unknown { .. } if c.held.is_some() => return Ok(false),
+            Decision::Unknown { .. } if c.held.is_some() || !same_peers => return Ok(false),
             _ => {}
         }
         let (repo, pr, base) = (c.f.repo.as_str(), c.f.pr, c.base.as_str());
@@ -4393,6 +4483,14 @@ fn decide_with(
                     json!({"pr": p.pr, "task": p.task, "head": p.head, "queued": p.queued,
                            "files": files})
                 })
+                .collect();
+        }
+        // Issue 631: an `unknown` read against peers names them, so a change of them judges the
+        // head again (`unknown_released`).
+        if let (Decision::Unknown { .. }, Some(read)) = (d, read) {
+            payload["peers"] = read
+                .iter()
+                .map(|p| json!({"pr": p.pr, "head": p.head}))
                 .collect();
         }
         if let Decision::Lifted {
@@ -5773,6 +5871,150 @@ esac"#,
         assert_eq!(written(&w), 0);
         assert!(decide(&w, &repos, &key, "ready", &ready).unwrap());
         assert_eq!(written(&w), 1);
+    }
+
+    /// Issue 631: the head of `t` (pull request 5, CI passed) with one peer, `u` (pull request 4,
+    /// told ready, CI passed). The state, the repositories folder, the head and the candidate.
+    fn with_a_peer(dir: &Path) -> (StateWriter, PathBuf, String, ReadyCand) {
+        let w = StateWriter::open(&dir.join("state.db")).unwrap();
+        let repos = dir.join("repos");
+        std::fs::create_dir_all(repos.join("p/.git")).unwrap();
+        let (head, peer) = ("a".repeat(40), "c".repeat(40));
+        for (task, pr, at) in [("u", 4, &peer), ("t", 5, &head)] {
+            w.upsert_run(&crate::db::writer::RunUpsert {
+                task_id: task,
+                project_slug: "p",
+                status: Some("review"),
+                ..Default::default()
+            })
+            .unwrap();
+            register(&w, "pr_opened", task, "o/r", pr, at).unwrap();
+            w.append_event(&NewEvent {
+                kind: "ci_completed",
+                actor: Some("makibad"),
+                payload: Some(&json!({"repo": "o/r", "pr": pr, "head_oid": at,
+                                      "status": "passed"})),
+                run_task_id: Some(task),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        w.append_event(&NewEvent {
+            kind: "queue_readiness",
+            actor: Some("makibad"),
+            payload: Some(&json!({"repo": "o/r", "pr": 4, "head_oid": peer, "verdict": "ready"})),
+            run_task_id: Some("u"),
+            ..Default::default()
+        })
+        .unwrap();
+        let c = ready_candidates(w.conn(), &repos, Some("t"))
+            .unwrap()
+            .remove(0);
+        assert_eq!(c.peers.len(), 1, "{c:?}");
+        (w, repos, head, c)
+    }
+
+    /// The verdicts of the `queue_readiness` events of pull request 5, oldest first.
+    fn verdicts_of_5(w: &StateWriter) -> Vec<String> {
+        let mut q = w
+            .conn()
+            .prepare(
+                "SELECT json_extract(payload_json, '$.verdict') FROM events
+                 WHERE kind = 'queue_readiness' AND json_extract(payload_json, '$.pr') = 5
+                 ORDER BY id",
+            )
+            .unwrap();
+        q.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|v| v.unwrap())
+            .collect()
+    }
+
+    /// Issue 631: a failure read against peers that are no longer the head's is dropped before
+    /// it counts against the budget; one read against the head's peers makes it `unknown`, naming
+    /// them, and the head is a candidate again once its peers change.
+    #[test]
+    fn a_failure_against_stale_peers_is_dropped_and_an_unknown_is_judged_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (w, repos, head, c) = with_a_peer(dir.path());
+        let mut p = PrWatch::from_env();
+        p.repos = repos.clone();
+        p.budget = Duration::from_secs(3600);
+        p.merges
+            .insert("t".into(), merge_read(&c.f, &head, "CLEAN"));
+        let failed = ReadDone {
+            key: c.key(),
+            task: "t".into(),
+            repo: "o/r".into(),
+            pr: 5,
+            head: head.clone(),
+            watch: false,
+            result: Err("fetch failed".into()),
+        };
+        p.ready_done_against(&w, &failed, Some(&[])).unwrap();
+        assert!(verdicts_of_5(&w).is_empty(), "{:?}", verdicts_of_5(&w));
+        assert!(p.read_failing.is_empty());
+
+        // A failure against the head's peers starts the budget; a late one of an earlier reader,
+        // against other peers, leaves it as it was.
+        p.ready_done_against(&w, &failed, Some(&c.peers)).unwrap();
+        let started = p.read_failing.values().next().cloned().unwrap();
+        assert_eq!(started.1.as_deref(), Some(c.peers.as_slice()));
+        p.ready_done_against(&w, &failed, Some(&[])).unwrap();
+        assert_eq!(p.read_failing.values().next(), Some(&started));
+        assert!(verdicts_of_5(&w).is_empty(), "{:?}", verdicts_of_5(&w));
+
+        p.budget = Duration::ZERO;
+        p.ready_done_against(&w, &failed, Some(&c.peers)).unwrap();
+        assert_eq!(verdicts_of_5(&w), vec!["unknown".to_string()]);
+        let named: String = w
+            .conn()
+            .query_row(
+                "SELECT json_extract(payload_json, '$.peers') FROM events
+                 WHERE kind = 'queue_readiness' AND json_extract(payload_json, '$.pr') = 5",
+                [],
+                |q| q.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&named).unwrap(),
+            json!([{"pr": 4, "head": "c".repeat(40)}])
+        );
+        assert!(
+            ready_candidates(w.conn(), &repos, Some("t"))
+                .unwrap()
+                .is_empty()
+        );
+
+        // The peer is judged `update`: it is nobody's peer, and the head is judged again.
+        w.append_event(&NewEvent {
+            kind: "queue_readiness",
+            actor: Some("makibad"),
+            payload: Some(&json!({"repo": "o/r", "pr": 4, "head_oid": "c".repeat(40),
+                                  "verdict": "update"})),
+            run_task_id: Some("u"),
+            ..Default::default()
+        })
+        .unwrap();
+        let again = ready_candidates(w.conn(), &repos, Some("t")).unwrap();
+        assert_eq!(again.len(), 1);
+        assert!(again[0].peers.is_empty() && again[0].held.is_none() && again[0].ready.is_none());
+    }
+
+    /// Issue 631: inside its transaction, `decide_with` writes an `unknown` only while the
+    /// candidate's peers are those the failure was read against.
+    #[test]
+    fn an_unknown_read_against_stale_peers_is_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (w, repos, _, c) = with_a_peer(dir.path());
+        let unknown = Decision::Unknown {
+            reason: "fetch failed".into(),
+        };
+        assert!(!decide_with(&w, &repos, &c.key(), Some(&[]), "clean", &unknown).unwrap());
+        assert!(!decide_with(&w, &repos, &c.key(), None, "clean", &unknown).unwrap());
+        assert!(verdicts_of_5(&w).is_empty());
+        assert!(decide_with(&w, &repos, &c.key(), Some(&c.peers), "clean", &unknown).unwrap());
+        assert_eq!(verdicts_of_5(&w), vec!["unknown".to_string()]);
     }
 
     /// Issue 573: a held head is never made `unknown`, neither by a failing reading past the

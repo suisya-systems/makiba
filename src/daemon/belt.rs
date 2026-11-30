@@ -151,12 +151,18 @@ pub const FIX_DUE: &str = "(r.status = 'review'
 /// theirs (where a run came from), and count for the range that replaced them. A range replaced
 /// is the one `replaces` names, or one its approval ended beside it (Issue 764: the approval's
 /// `range_approved` lists every range it ended as `replaced`), or one a resume of it ended (Issue
-/// 794: `range_resumed` lists it the same way).
+/// 794: `range_resumed` lists it the same way). A `replaces` the range's approval ignored
+/// (`replaces_ignored`) is not followed when the range it names had been approved (Issue 798):
+/// another range replaced that one, and its runs count in that range's chain. A draft named is
+/// one this range's own proposal ended, and stays (its skips are this range's).
 const CHAIN: &str = "WITH RECURSIVE chain(id) AS (
     SELECT ?1
     UNION SELECT g.replaces FROM ranges g JOIN chain c ON g.id = c.id
           JOIN ranges o ON o.id = g.replaces
           WHERE o.status = 'ended' AND o.ended_reason = 'replaced'
+            AND NOT (o.approved_at IS NOT NULL AND EXISTS (SELECT 1 FROM events x
+                  WHERE x.kind = 'range_approved' AND json_extract(x.payload_json, '$.range_id') = g.id
+                    AND json_extract(x.payload_json, '$.replaces_ignored') = g.replaces))
     UNION SELECT j.value FROM chain c
           JOIN events e ON e.kind IN ('range_approved', 'range_resumed')
                        AND json_extract(e.payload_json, '$.range_id') = c.id
@@ -518,6 +524,18 @@ fn newest_complete_read(w: &StateWriter, id: i64) -> Result<Option<i64>> {
         .optional()?)
 }
 
+/// The other ranges of the project that are `active` or `paused`, other than `but`: the active
+/// one first, then by id (Issue 798: an approval replaces them all).
+fn others_live(w: &StateWriter, g: &Range, but: Option<i64>) -> Result<Vec<i64>> {
+    Ok(w.conn()
+        .prepare(
+            "SELECT id FROM ranges WHERE project_id = ?1 AND status IN ('active', 'paused')
+               AND id != ?2 AND id IS NOT ?3 ORDER BY status = 'active' DESC, id",
+        )?
+        .query_map(params![g.project_id, g.id, but], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 /// Another range of the project that is `active`, other than `but`.
 fn other_active(w: &StateWriter, g: &Range, but: Option<i64>) -> Result<Option<i64>> {
     Ok(w.conn()
@@ -576,9 +594,10 @@ fn approve(w: &StateWriter, actor: &str, args: &Value) -> Response {
     }
     // Issue 764: an earlier range's state never refuses the approval. A `replaces` naming a range
     // that is `active` or `paused` replaces it; one naming a range that has ended (a draft its own
-    // proposal ended included) is ignored, and the answer says so. The project's active range, if
-    // another, is replaced too: one active range per project, and the person's newest approval is
-    // their newest word on its scope. Its runs go on to their own end.
+    // proposal ended included) is ignored, and the answer says so. The project's other active
+    // range and its paused ones (Issue 798) are replaced too: one active range per project, and the
+    // person's newest approval is its newest word on the project's scope. Their runs go on to
+    // their own end.
     let named = match g.replaces {
         Some(old) => Some((old, load(w, old)?.status)),
         None => None,
@@ -592,9 +611,7 @@ fn approve(w: &StateWriter, actor: &str, args: &Value) -> Response {
         .map(|(old, _)| old)
         .into_iter()
         .collect();
-    if let Some(other) = other_active(w, &g, replaced.first().copied()).map_err(db)? {
-        replaced.push(other);
-    }
+    replaced.extend(others_live(w, &g, replaced.first().copied()).map_err(db)?);
     let store = || -> Result<Vec<i64>> {
         for old in &replaced {
             end_range(w, *old, "replaced", actor)?;
@@ -1159,11 +1176,16 @@ fn acting(w: &StateWriter, range: i64) -> Result<Option<(i64, String)>> {
             .conn()
             .query_row(
                 // Issue 764: or the range whose approval ended it beside the one it named, or
-                // (Issue 794) whose resume ended it (CHAIN).
+                // (Issue 794) whose resume ended it; not one whose approval ignored it (Issue
+                // 798) (CHAIN).
                 "SELECT n FROM (
                    SELECT n.id AS n FROM ranges n JOIN ranges o ON o.id = n.replaces
                     WHERE n.replaces = ?1 AND o.ended_reason = 'replaced'
                       AND n.approved_at IS NOT NULL
+                      AND NOT (o.approved_at IS NOT NULL AND EXISTS (SELECT 1 FROM events x
+                            WHERE x.kind = 'range_approved'
+                              AND json_extract(x.payload_json, '$.range_id') = n.id
+                              AND json_extract(x.payload_json, '$.replaces_ignored') = ?1))
                    UNION SELECT json_extract(e.payload_json, '$.range_id') FROM events e
                      JOIN json_each(e.payload_json, '$.replaced') j
                     WHERE e.kind IN ('range_approved', 'range_resumed') AND j.value = ?1)
@@ -2247,7 +2269,8 @@ pub(super) fn named(issues: &[i64]) -> String {
 }
 
 /// The brief of a range task: the range's head, then the Issue's title, body and comments, then,
-/// for a task dispatched for its design only, what it waits for and what to do (belt.md 4.3).
+/// for a task dispatched for its design only, what it waits for and what to do (belt.md 4.3), then
+/// the line naming the curated index (`index_line`).
 fn brief(head: &str, n: &Next) -> String {
     let comments: Vec<Value> = serde_json::from_str(&n.comments).unwrap_or_default();
     let mut b = format!(
@@ -2265,7 +2288,17 @@ fn brief(head: &str, n: &Next) -> String {
             "\nDesign only: {what} {verb} not landed. Write the design and have it read as the brief head says, then report blocked with the design, and stop: no code and no commit. When {what} {verb} landed you are woken on this conversation, told what landed, and you bring your branch up to the base and build.\n"
         ));
     }
+    b.push_str(&index_line());
     b
+}
+
+/// The line that ends a range's brief and a one-off dispatch's brief that names an Issue: the
+/// curated index's absolute path (docs/design/lessons.md 5.2). The index may not exist yet.
+pub(super) fn index_line() -> String {
+    format!(
+        "\nLessons index: {}. Select lessons from it as your rules say; a missing index means no lesson is curated yet.\n",
+        super::curator::index_path().display()
+    )
 }
 
 /// An Issue as a brief carries it after its head, a range's or a dispatch's own (Issue 317): its
@@ -2612,6 +2645,82 @@ fn refs_on_lines(body: &str, prefix: &str) -> Vec<i64> {
     out
 }
 
+/// The Issues of the open design-only waits of the runs of range `id` and the ranges it replaced
+/// (their `belt_dispatched` `issue`), by number.
+fn design_waiting(c: &Connection, id: i64) -> rusqlite::Result<Vec<i64>> {
+    c.prepare(&format!(
+        "{CHAIN} SELECT DISTINCT CAST(json_extract(e.payload_json, '$.issue') AS INTEGER)
+         FROM runs r
+         JOIN events e ON e.id = (SELECT min(b.id) FROM events b WHERE b.run_id = r.id
+                                  AND b.kind = 'belt_dispatched')
+         WHERE r.range_id IN (SELECT id FROM chain)
+           AND r.status IN ('queued', 'in_use', 'suspended', 'parked')
+           AND json_extract(e.payload_json, '$.design_only') = 1
+           AND json_extract(e.payload_json, '$.issue') IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM events s WHERE s.run_id = r.id
+                           AND s.kind = 'ahead_settled')
+         ORDER BY 1"
+    ))?
+    .query_map([id], |r| r.get(0))?
+    .collect()
+}
+
+/// For each waiting Issue (`waiting`), the Issues its dependency lines name (`depends_on`), and
+/// whether all it needs was read (`complete`: its body, its dependency lines read whole, and the
+/// body of every Issue up the chains of `Follow-up of` lines above them); and those chains
+/// (`<n>`: the Issues of this repository `n`'s `Follow-up of` lines name). `body` gives an Issue's
+/// body, `None` when it was not read. Issue 542.
+fn design_waits(
+    repo: &str,
+    waiting: &[i64],
+    mut body: impl FnMut(i64) -> Option<String>,
+) -> (Value, Value) {
+    let (mut waits, mut links) = (Map::new(), Map::new());
+    for w in waiting {
+        let mut complete = true;
+        let deps: Vec<i64> = match body(*w) {
+            None => {
+                complete = false;
+                Vec::new()
+            }
+            Some(b) => {
+                let d = crate::work_discovery::refs::dependency_lines(&b);
+                complete &= d.unreadable.is_none();
+                let mut deps = d.home;
+                deps.extend(
+                    d.cross
+                        .into_iter()
+                        .filter(|(r, _)| r.eq_ignore_ascii_case(repo))
+                        .map(|(_, n)| n),
+                );
+                deps.sort_unstable();
+                deps.dedup();
+                deps
+            }
+        };
+        let (mut up, mut seen) = (deps.clone(), BTreeSet::new());
+        while let Some(n) = up.pop() {
+            if !seen.insert(n) {
+                continue;
+            }
+            let Some(b) = body(n) else {
+                complete = false;
+                continue;
+            };
+            let parents = local_refs_on_lines(&b, "follow-up of", repo);
+            if !parents.is_empty() {
+                links.insert(n.to_string(), json!(parents));
+            }
+            up.extend(parents);
+        }
+        waits.insert(
+            w.to_string(),
+            json!({"depends_on": deps, "complete": complete}),
+        );
+    }
+    (Value::Object(waits), Value::Object(links))
+}
+
 /// What one read is for.
 struct Spec {
     id: i64,
@@ -2906,6 +3015,10 @@ impl Belt {
             self.last_landing = Some(Instant::now());
         }
         let (through, activation) = due.as_ref().map_or((0, None), |(_, t, a)| (*t, *a));
+        let waiting = match due.as_ref() {
+            Some((s, _, _)) => design_waiting(w.conn(), s.id)?,
+            None => Vec::new(),
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
         let handle = {
@@ -2914,7 +3027,7 @@ impl Belt {
             let spec = due.map(|(s, _, _)| s);
             std::thread::spawn(move || {
                 let range = spec.map(|s| {
-                    let f = read(&gh, &s, &repos_dir, &cancel);
+                    let f = read(&gh, &s, &waiting, &repos_dir, &cancel);
                     (s, f)
                 });
                 // A dependency of a design-only run has landed for its worker only once its merge
@@ -2982,7 +3095,11 @@ fn due(w: &StateWriter, interval_ms: i64) -> Result<Option<(Spec, i64, Option<i6
                    (e.kind IN ('range_proposed', 'range_approved', 'range_resumed')
                     AND json_extract(e.payload_json, '$.range_id') = ?1)
                    OR (e.kind IN ('run_closed', 'pr_opened') AND e.run_id IN
-                       (SELECT r.id FROM runs r WHERE r.range_id IN (SELECT id FROM chain)))"
+                       (SELECT r.id FROM runs r WHERE r.range_id IN (SELECT id FROM chain)))
+                   OR (e.kind = 'landed_in_clone' AND e.run_id IN
+                       (SELECT l.run FROM ({landers}) l JOIN runs o ON o.task_id = l.waiting
+                        WHERE o.range_id IN (SELECT id FROM chain)))",
+                landers = super::ahead::LANDERS
             ),
             [id],
         )?;
@@ -3057,7 +3174,7 @@ fn gh_json(gh: &str, args: &[&str], cancel: &AtomicBool) -> std::result::Result<
 
 /// One read, on the job's thread. The error's flag: the project has no GitHub repository (the
 /// range cannot be read at all, `scan_error`).
-fn read(gh: &str, s: &Spec, repos_dir: &Path, cancel: &AtomicBool) -> ReadResult {
+fn read(gh: &str, s: &Spec, waiting: &[i64], repos_dir: &Path, cancel: &AtomicBool) -> ReadResult {
     let repo = super::triage::repo_of(&s.slug, s.origin.as_deref(), repos_dir)
         .ok_or_else(|| (format!("project {} has no GitHub repository", s.slug), true))?;
     let host = format!("github.com/{repo}");
@@ -3143,9 +3260,8 @@ fn read(gh: &str, s: &Spec, repos_dir: &Path, cancel: &AtomicBool) -> ReadResult
             );
         }
     }
-    let mut views = BTreeMap::new();
-    for n in need {
-        let v = gh_json(
+    let view = |n: i64| -> Option<Value> {
+        gh_json(
             gh,
             &[
                 "issue",
@@ -3154,15 +3270,37 @@ fn read(gh: &str, s: &Spec, repos_dir: &Path, cancel: &AtomicBool) -> ReadResult
                 "--repo",
                 &host,
                 "--json",
-                "number,title,state",
+                "number,title,state,body",
             ],
             cancel,
         )
-        .ok();
+        .ok()
+    };
+    let mut views = BTreeMap::new();
+    for n in need {
+        let v = view(n);
         if cancel.load(Ordering::SeqCst) {
             return Err(("cancelled".into(), false));
         }
         views.insert(n, v);
+    }
+    // The Issues of the range's open design-only waits and the `Follow-up of` chains above what
+    // they depend on (Issue 542): each such Issue not open is read by itself, once.
+    design_waits(&repo, waiting, |n| {
+        if let Some(i) = open.iter().find(|i| i["number"].as_i64() == Some(n)) {
+            return Some(i["body"].as_str().unwrap_or("").to_string());
+        }
+        if !cancel.load(Ordering::SeqCst) && !views.contains_key(&n) {
+            views.insert(n, view(n));
+        }
+        views
+            .get(&n)
+            .cloned()
+            .flatten()
+            .map(|v| v["body"].as_str().unwrap_or("").to_string())
+    });
+    if cancel.load(Ordering::SeqCst) {
+        return Err(("cancelled".into(), false));
     }
     Ok(Fetched {
         repo,
@@ -3607,6 +3745,17 @@ fn record(
                         .filter(|c| c.follow_up)
                         .map(|c| c.issue)
                         .collect();
+                    // The dependency lines of the range's open design-only waits and the chains of
+                    // `Follow-up of` above them, from what the read brought (Issue 542).
+                    let (waits, links) =
+                        design_waits(&f.repo, &design_waiting(w.conn(), s.id)?, |n| {
+                            f.open
+                                .iter()
+                                .find(|i| i["number"].as_i64() == Some(n))
+                                .cloned()
+                                .or_else(|| f.views.get(&n).cloned().flatten())
+                                .map(|v| v["body"].as_str().unwrap_or("").to_string())
+                        });
                     let read = event(
                         w,
                         "range_read",
@@ -3614,7 +3763,8 @@ fn record(
                         None,
                         json!({"range_id": s.id, "complete": true, "through": through,
                                "activation": activation, "repo": f.repo,
-                               "candidate_refs": refs.join(","), "follow_ups": follow_ups}),
+                               "candidate_refs": refs.join(","), "follow_ups": follow_ups,
+                               "design_waits": waits, "follow_up_of": links}),
                     )?;
                     w.conn()
                         .execute("DELETE FROM range_candidates WHERE range_id = ?1", [s.id])?;
@@ -4125,7 +4275,7 @@ fn items(
             (true, _) if range["status"] != json!("active") =>
                 format!("range {}", range["status"].as_str().unwrap_or("")),
             (true, _) if budget_spent => "budget".into(),
-            (true, _) => kept_out(c, id, range, &body, waits.as_deref())?,
+            (true, _) => kept_out(c, id, range, issue, &body, waits.as_deref())?,
         });
         out.push(it);
     }
@@ -4133,16 +4283,19 @@ fn items(
 }
 
 /// Why an admitted candidate of an active range with budget left is not in yet (Issue 613, belt.md
-/// 7.1): the first of these that holds. No read since the approval or resume
-/// (`not read since approval`); a ready candidate held for a dependency's landing
-/// (`waits_landing #<n>`); one admitted for its design whose waited task may not be waited for
-/// (`waits_for #<n>`); the range's count at its `at_once`; `makibad`'s count at
-/// `max_concurrent_workers` (`ranges[].slots`). `no_slot` when both counts have room by this read
-/// (the next fill takes it) or `makibad`'s capacity is not recorded.
+/// 7.1): the first of these that holds. No complete read since the approval or resume
+/// (`not read since approval`, or `read failed: <error>` when the newest read was made since and
+/// failed, Issue 756); an open run that names the Issue, opened since the read admitted
+/// it (`run <task>`, the words the read writes when it leaves such a candidate out; Issue 755); a
+/// ready candidate held for a dependency's landing (`waits_landing #<n>`); one admitted for its
+/// design whose waited task may not be waited for (`waits_for #<n>`); the range's count at its
+/// `at_once`; `makibad`'s count at `max_concurrent_workers` (`ranges[].slots`). `no_slot` when both
+/// counts have room by this read (the next fill takes it) or `makibad`'s capacity is not recorded.
 fn kept_out(
     c: &Connection,
     id: i64,
     range: &Value,
+    issue: i64,
     body: &str,
     waits: Option<&str>,
 ) -> rusqlite::Result<String> {
@@ -4152,9 +4305,43 @@ fn kept_out(
         other => rusqlite::Error::InvalidParameterName(other.to_string()),
     };
     if fresh_read_in(c, id)?.is_none() {
-        return Ok("not read since approval".into());
+        // The newest read, when it was made since the approval or resume and failed (Issue 756).
+        let failed: Option<Option<String>> = c
+            .query_row(
+                "SELECT json_extract(e.payload_json, '$.error') FROM events e
+                 WHERE e.kind = 'range_read'
+                   AND json_extract(e.payload_json, '$.range_id') = ?1
+                   AND coalesce(json_extract(e.payload_json, '$.complete'), 0) != 1
+                   AND json_extract(e.payload_json, '$.activation') IS (
+                       SELECT max(a.id) FROM events a
+                       WHERE a.kind IN ('range_approved','range_resumed')
+                         AND json_extract(a.payload_json, '$.range_id') = ?1)
+                   AND e.id = (SELECT max(n.id) FROM events n WHERE n.kind = 'range_read'
+                                 AND json_extract(n.payload_json, '$.range_id') = ?1)",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        return Ok(match failed {
+            Some(Some(error)) => format!("read failed: {error}"),
+            Some(None) => "read failed".into(),
+            None => "not read since approval".into(),
+        });
     }
     let slug = range["project"].as_str().unwrap_or("");
+    let other: Option<String> = c
+        .query_row(
+            "SELECT o.task_id FROM runs o
+             JOIN json_each(CASE WHEN json_valid(o.issue_refs) THEN o.issue_refs ELSE '[]' END) j
+             WHERE o.status NOT IN ('completed', 'abandoned') AND j.value = ?1
+             ORDER BY o.id LIMIT 1",
+            [issue_ref(slug, issue)],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(t) = other {
+        return Ok(format!("run {t}"));
+    }
     match waits {
         None => {
             if let Err(d) = landings_or_held(c, slug, body).map_err(sqlite)? {
@@ -5276,6 +5463,38 @@ pub(in crate::daemon) mod tests {
         launch(&w, "b", true);
         assert_eq!(status_of(&w, old), "ended");
         assert_eq!(status_of(&w, new), "paused");
+    }
+
+    /// Issue 798: A replaced by B; C, naming A, approved after A ended (A `replaces_ignored`).
+    /// acting(A) goes through B, not straight to C: to C when C's approval replaced B, and to no
+    /// range when B ended otherwise, as CHAIN(C) then holds no A.
+    #[test]
+    fn acting_skips_a_replaces_the_approval_ignored() {
+        for b_end in ["replaced", "person"] {
+            let (_dir, w) = org();
+            let a = active_range(&w, None);
+            let b = active_range(&w, Some(a));
+            let c = active_range(&w, None);
+            w.conn()
+                .execute("UPDATE ranges SET replaces = ?2 WHERE id = ?1", [c, a])
+                .unwrap();
+            end_range(&w, b, b_end, "person").unwrap();
+            let replaced: Vec<i64> = if b_end == "replaced" {
+                vec![b]
+            } else {
+                Vec::new()
+            };
+            event(
+                &w,
+                "range_approved",
+                "person",
+                None,
+                json!({"range_id": c, "replaced": replaced, "replaces_ignored": a}),
+            )
+            .unwrap();
+            let want = (b_end == "replaced").then(|| (c, "active".to_string()));
+            assert_eq!(acting(&w, a).unwrap(), want, "B ended {b_end}");
+        }
     }
 
     pub(in crate::daemon) fn watch(w: &StateWriter, task: &str, pr: i64, head: &str) {

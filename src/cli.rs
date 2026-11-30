@@ -1,5 +1,5 @@
 //! The person's command (spec section 12), defined with clap. The verbs other than `up`, `down`,
-//! `status`, `events` and `approval-key` (run locally by `main.rs`; `approval-key --make` in
+//! `status`, `events`, `holder-cost`, `screen` and `approval-key` (run locally by `main.rs`; `approval-key --make` in
 //! `up.rs`, which writes the ledger) talk to
 //! `makibad` over the person's socket only, with the content of the person key file as its key;
 //! with no file it sends no key. It never opens `state.db` (only `src/status_local.rs` does, for
@@ -12,7 +12,6 @@ use crate::spec::{EXIT_OK, ErrorKind};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -304,6 +303,24 @@ pub enum Command {
         to: i64,
         #[arg(long)]
         json: bool,
+    },
+    /// The screen's model, one task's history, or the line of a typed confirmation, as JSON
+    /// with an interface version (Issue 939). Read from state.db without makibad; acts on nothing.
+    Screen {
+        #[arg(value_parser = ["model", "history", "confirm"])]
+        part: String,
+        /// The task whose history is read (`history`).
+        #[arg(long)]
+        task: Option<String>,
+        /// The control the frame showed, as JSON (`confirm`).
+        #[arg(long, allow_hyphen_values = true)]
+        control: Option<String>,
+        /// The text the person typed (`confirm`).
+        #[arg(long, allow_hyphen_values = true)]
+        typed: Option<String>,
+        /// The display language (`model`, `history`); else the conversation language.
+        #[arg(long)]
+        lang: Option<String>,
     },
     /// Create a queued run and its first launch. --project is required for code.
     Dispatch {
@@ -615,6 +632,7 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
         | Command::Status { .. }
         | Command::Events { .. }
         | Command::HolderCost { .. }
+        | Command::Screen { .. }
         | Command::ApprovalKey { .. } => {
             return Err("this verb runs locally, not over the door".into());
         }
@@ -930,7 +948,7 @@ fn ask(verb: &str, args: Value) -> Result<Value, (ErrorKind, String)> {
     if let Some(key) = person_key() {
         req["key"] = Value::String(key);
     }
-    let mut s = UnixStream::connect(&path)
+    let mut s = crate::transport::connect(&path)
         .map_err(|e| unavailable(format!("makibad is not running ({}: {e})", path.display())))?;
     let io = |e: std::io::Error| unavailable(format!("the door: {e}"));
     s.set_read_timeout(Some(wait_for(verb))).map_err(io)?;
@@ -1079,8 +1097,8 @@ fn approve_preview(id: i64, yes: bool) -> Result<(i64, Result<String, &'static s
 /// What approving draft `id` does to the project's other ranges (Issue 764), from the same read
 /// as the rest of the preview; the door decides it again in the approval's transaction. A
 /// `replaces` naming a range `active` or `paused` replaces it; one naming a range that has ended
-/// (or that `status` no longer lists) is ignored. The project's active range, if another, is
-/// replaced; its older drafts end.
+/// (or that `status` no longer lists) is ignored. The project's other active and paused ranges
+/// are replaced (Issue 798); its older drafts end.
 fn on_approval(status: &Value, range: &Value, id: i64) -> String {
     let all: Vec<&Value> = status["ranges"].as_array().into_iter().flatten().collect();
     let project = &range["project"];
@@ -1102,8 +1120,9 @@ fn on_approval(status: &Value, range: &Value, id: i64) -> String {
             ));
         }
     }
+    // Issue 798: the project's other active range and its paused ones, as the door replaces them.
     for r in all.iter().filter(of_project) {
-        if r["status"] == "active"
+        if (r["status"] == "active" || r["status"] == "paused")
             && let Some(n) = r["id"].as_i64()
             && !replaced.contains(&n)
         {
@@ -1138,11 +1157,14 @@ fn on_approval(status: &Value, range: &Value, id: i64) -> String {
 /// Before `merge approve` (Issue 432): print the pending merge entry's text as `makibad` wrote it,
 /// read from `state.db`, and `makibad`'s mode beside it, and ask on the terminal unless `yes`. The
 /// SHA-256 of the text printed goes with the approval, so an entry changed since is refused
-/// (`stale`) instead of approved unseen.
-fn merge_preview(id: i64, yes: bool) -> Result<(String, String), String> {
-    let (text, shown) = crate::status_local::merge_entry_here(id)?;
+/// (`stale`) instead of approved unseen. A `state.db` that cannot be opened or read is
+/// `unavailable` (Issue 658, as Issue 638 for `range approve`); the entry's own state (no such
+/// entry, not a merge, not open, the person's no) is `conflict`.
+fn merge_preview(id: i64, yes: bool) -> Result<(String, String), Refusal> {
+    let status = crate::status_local::read_here().map_err(|e| (ErrorKind::Unavailable, e))?;
+    let conflict = |e: String| (ErrorKind::Conflict, e);
+    let (text, shown) = crate::status_local::merge_entry_here(id).map_err(conflict)?;
     print!("{text}");
-    let status = crate::status_local::read_here()?;
     let mode = status["merge_approval_mode"].as_str().unwrap_or("unknown");
     println!("Merge approval mode: {mode} (makibad's)");
     if yes {
@@ -1153,11 +1175,11 @@ fn merge_preview(id: i64, yes: bool) -> Result<(String, String), String> {
     let mut answer = String::new();
     std::io::stdin()
         .read_line(&mut answer)
-        .map_err(|e| format!("cannot read the answer: {e}"))?;
+        .map_err(|e| conflict(format!("cannot read the answer: {e}")))?;
     if answer.trim().eq_ignore_ascii_case("y") {
         Ok((text, shown))
     } else {
-        Err("not approved".into())
+        Err(conflict("not approved".into()))
     }
 }
 
@@ -1190,7 +1212,9 @@ pub fn main(c: Command) -> ExitCode {
     };
     if let Some((id, yes)) = merge_preview_of {
         match merge_preview(id, yes).and_then(|(text, shown)| {
-            merge_signature(id, &text).map(|signature| (shown, signature))
+            merge_signature(id, &text)
+                .map(|signature| (shown, signature))
+                .map_err(|e| (ErrorKind::Conflict, e))
         }) {
             Ok((shown, signature)) => {
                 request["shown"] = shown.into();
@@ -1198,9 +1222,9 @@ pub fn main(c: Command) -> ExitCode {
                     request["signature"] = s.into();
                 }
             }
-            Err(e) => {
+            Err((kind, e)) => {
                 eprintln!("makiba: {e}");
-                return exit(ErrorKind::Conflict.exit_code());
+                return exit(kind.exit_code());
             }
         }
     }
@@ -1274,6 +1298,23 @@ mod tests {
         let m = Makiba::try_parse_from(std::iter::once("makiba").chain(a.iter().copied()))
             .map_err(|e| e.to_string())?;
         request(m.verb)
+    }
+
+    /// Issue 798: the preview before an approval names every active and paused range of the
+    /// project as replaced, as the door does, and no range of another project.
+    #[test]
+    fn on_approval_names_the_paused_ranges_of_the_project() {
+        let status = json!({"ranges": [
+            {"id": 1, "project": "p", "status": "active"},
+            {"id": 2, "project": "p", "status": "paused"},
+            {"id": 3, "project": "q", "status": "paused"},
+            {"id": 4, "project": "p", "status": "proposed"},
+        ]});
+        let range = json!({"id": 4, "project": "p", "replaces": null});
+        let said = on_approval(&status, &range, 4);
+        assert!(said.contains("range 1 (active) ends as replaced"), "{said}");
+        assert!(said.contains("range 2 (paused) ends as replaced"), "{said}");
+        assert!(!said.contains("range 3"), "{said}");
     }
 
     /// Issue 516: `review` sends `kind` when it is given (diff or design), and none otherwise.

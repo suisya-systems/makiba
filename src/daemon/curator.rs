@@ -46,6 +46,16 @@ pub fn knowledge_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("makiba-knowledge"))
 }
 
+/// The curated index inside the knowledge folder (docs/design/lessons.md 5.2), kept by the curator.
+pub const INDEX_FILE: &str = "curated/INDEX.md";
+
+/// The absolute path of the curated index, whether or not it exists yet: a fresh knowledge folder
+/// has none until the curator's first cycle, and the path a brief names is the same either way.
+pub fn index_path() -> PathBuf {
+    let joined = knowledge_dir().join(INDEX_FILE);
+    std::path::absolute(&joined).unwrap_or(joined)
+}
+
 /// The time limit: the seam when it holds a number, otherwise `TIMEOUT`.
 pub fn timeout_from_env() -> Duration {
     std::env::var(TIMEOUT_ENV)

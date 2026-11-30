@@ -17,6 +17,7 @@ use serde_json::Value;
 use std::io::Read;
 use std::process::ExitCode;
 
+pub mod conversation_language;
 pub mod deny_base;
 pub mod deny_dangerous_git;
 pub mod deny_foreground_subagent;
@@ -29,6 +30,7 @@ pub mod git_hook;
 pub mod merge_gate;
 pub mod premise_check;
 pub mod re;
+pub mod secretary_boundary;
 pub mod shell;
 pub mod test_commit;
 pub mod worker_boundary;
@@ -127,6 +129,7 @@ const HOOKS: &[(&str, Hook)] = &[
     ("deny-rm-expansion", deny_rm_expansion::check),
     ("full-suite", full_suite::check),
     ("worker-boundary", worker_boundary::check),
+    ("secretary-boundary", secretary_boundary::check),
     ("deny-foreground-subagent", deny_foreground_subagent::check),
     ("merge-gate", merge_gate::check),
 ];
@@ -158,13 +161,17 @@ pub fn main(args: &[String]) -> ExitCode {
     if name == Some("premise-check") {
         return premise_check::main();
     }
+    // The conversation-language line (Issue 1018) only prints a line and never refuses.
+    if name == Some("conversation-language") {
+        return conversation_language::main();
+    }
     let Some(&(_, hook)) = HOOKS.iter().find(|(n, _)| Some(*n) == name) else {
         let names: Vec<&str> = HOOKS
             .iter()
             .map(|(n, _)| *n)
             .chain(git_hook::NAMES)
             .chain([git_hook::FLAG_HOOK])
-            .chain(["premise-check"])
+            .chain(["premise-check", "conversation-language"])
             .collect();
         eprintln!("usage: makiba hook <{}>", names.join("|"));
         return ExitCode::from(2);

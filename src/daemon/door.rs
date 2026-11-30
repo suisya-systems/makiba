@@ -16,13 +16,17 @@ use crate::base::Base;
 use crate::channel::Hub;
 use crate::cli::LINE_MAX;
 use crate::db::writer::{NewEvent, RunUpsert, StateWriter};
-use crate::spec::{DoorError, ErrorKind, Role, Verb, worker_agent_id};
+use crate::pending::PendingContext;
+use crate::spec::{
+    DoorError, ErrorKind, KIND_REPORT_DONE, KIND_RUN_CLOSED, Role, Verb, close_command,
+    worker_agent_id,
+};
+use crate::transport::{self, Published, Stream};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -206,7 +210,7 @@ fn status_of(r: &Response) -> Option<&'static str> {
 }
 
 /// A verb that has a tool for agents (spec section 12: all but `up`, `down`, `base`, `config`,
-/// `gate`, `events`, `approval-key`, `holder-cost`).
+/// `gate`, `events`, `approval-key`, `holder-cost`, `screen`).
 pub fn has_tool(v: Verb) -> bool {
     !matches!(
         v,
@@ -218,6 +222,7 @@ pub fn has_tool(v: Verb) -> bool {
             | Verb::Events
             | Verb::ApprovalKey
             | Verb::HolderCost
+            | Verb::Screen
     )
 }
 
@@ -249,6 +254,8 @@ pub struct Door {
     review: super::review::Programs,
     /// The tasks whose review runs now: one at a time per task.
     reviewing: Mutex<std::collections::HashSet<String>>,
+    /// The entries an answer could not reopen, for the tick to reopen (Issue 629).
+    reopens: Reopens,
 }
 
 impl Door {
@@ -265,7 +272,13 @@ impl Door {
             state,
             review: super::review::Programs::from_env(),
             reviewing: Mutex::new(Default::default()),
+            reopens: Reopens::default(),
         }
+    }
+
+    /// The entries this door's answers could not reopen (Issue 629): the tick's to reopen.
+    pub fn reopens(&self) -> Reopens {
+        self.reopens.clone()
     }
 
     /// The readers of `review` (Issue 135): the other model's program and the same model's.
@@ -474,7 +487,7 @@ impl Door {
         // door's lock stays held: no other request of the door comes between.
         let peeked = (v == Verb::Peek).then(|| peek(&w, &*self.base, &args));
         if v == Verb::Answer && matches!(question(&w, &args), Ok(None)) {
-            return answer_prompt(&w, &*self.base, &actor, role, &args, idem);
+            return answer_prompt(&w, &*self.base, &self.reopens, &actor, role, &args, idem);
         }
         // The verb's writes and its record are one transaction (a verb's own transaction joins it).
         // IMMEDIATE takes the write lock first: a deferred one that reads, then writes after
@@ -1207,21 +1220,20 @@ fn context_arg(args: &Value) -> Result<Value, DoorError> {
 /// Refuses to escalate an entry made by `add` whose context lacks a part, naming those parts.
 /// An entry made from a screen (`prompt_text`) is not checked: its screen is its context.
 fn missing_context(c: &Connection, id: i64) -> Result<(), DoorError> {
-    let row: Option<(bool, String)> = c
+    let row: Option<(bool, PendingContext)> = c
         .query_row(
             "SELECT prompt_text IS NOT NULL, context_json FROM pending WHERE id = ?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get::<_, PendingContext>(1)?)),
         )
         .optional()
         .map_err(internal)?;
     let Some((false, context)) = row else {
         return Ok(());
     };
-    let context: Value = serde_json::from_str(&context).unwrap_or_default();
     let missing: Vec<&str> = CONTEXT_PARTS
         .into_iter()
-        .filter(|p| context[*p].as_str().is_none_or(|t| t.trim().is_empty()))
+        .filter(|p| context.part(p).is_none_or(|t| t.trim().is_empty()))
         .collect();
     if missing.is_empty() {
         return Ok(());
@@ -1436,6 +1448,80 @@ pub(super) fn key_may_have_gone(e: &crate::base::BaseError) -> bool {
 /// How many times the reopening of an entry whose key the base refused is tried (Issue 578).
 const UNDO_TRIES: usize = 3;
 
+/// A prompt entry reserved as answered whose key the base refused, with no key pressed, and
+/// what the reservation wrote: put back by `reopen`.
+#[derive(Debug, Clone)]
+struct Reopen {
+    pending: i64,
+    /// The entry's status before the reservation: `open` or `escalated`.
+    was: String,
+    /// The reservation's `prompt_answered`.
+    event: i64,
+    /// The `commands` row of the answer, finished with `refusal`.
+    command: i64,
+    refusal: Response,
+}
+
+/// The reservation undone, in one transaction: the entry back to what it was, its event gone, and
+/// the command finished with the refusal.
+fn reopen(w: &StateWriter, r: &Reopen) -> crate::db::Result<()> {
+    w.transaction(|w| {
+        w.conn().execute(
+            "UPDATE pending SET status = ?1, answer = NULL, answered_by = NULL,
+               answered_at = NULL WHERE id = ?2 AND status = 'answered'",
+            params![r.was, r.pending],
+        )?;
+        w.conn()
+            .execute("DELETE FROM events WHERE id = ?1", [r.event])?;
+        finish_command(w, r.command, &r.refusal)?;
+        Ok(())
+    })
+}
+
+/// The entries whose key the base refused and whose reopening did not land in the answer's tries
+/// (Issue 629): the write lock was held each time. The tick's `pass` reopens them once it gets
+/// the lock.
+///
+/// They are kept in makibad's memory, since the ledger cannot be written while the lock is held.
+/// Restart rule: an entry whose reopening had not landed when makibad stopped stays answered,
+/// its command accepted with the outcome not known, as a request ended inside the key press
+/// leaves it; no key is pressed again for it.
+#[derive(Clone, Default)]
+pub struct Reopens(Arc<Mutex<Vec<Reopen>>>);
+
+impl Reopens {
+    fn push(&self, r: Reopen) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).push(r);
+    }
+
+    /// Reopen every entry kept, each in its own transaction; one that fails stays for the next
+    /// pass. With none kept, nothing is written. Returns how many were reopened.
+    pub fn pass(&self, w: &StateWriter) -> crate::db::Result<usize> {
+        let kept = std::mem::take(&mut *self.0.lock().unwrap_or_else(|p| p.into_inner()));
+        let mut done = 0;
+        let mut first = None;
+        let mut left = Vec::new();
+        for r in kept {
+            match reopen(w, &r) {
+                Ok(()) => done += 1,
+                Err(e) => {
+                    first.get_or_insert(e);
+                    left.push(r);
+                }
+            }
+        }
+        if !left.is_empty() {
+            let mut q = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            left.append(&mut q);
+            *q = left;
+        }
+        match first {
+            Some(e) => Err(e),
+            None => Ok(done),
+        }
+    }
+}
+
 fn prompt_stale(id: i64, why: String) -> DoorError {
     refuse(
         ErrorKind::Stale,
@@ -1565,11 +1651,13 @@ fn finish_command(w: &StateWriter, id: i64, r: &Response) -> rusqlite::Result<us
 ///    prompts pass withdraws only open or escalated entries, so it leaves a reserved one alone;
 /// 3. the key;
 /// 4. the command finished: `done`; or, when the base refused and nothing was pressed, the entry
-///    back to what it was and its event gone, in one transaction; or, when the outcome of the
-///    press is not known, the entry answered and the command `failed`.
+///    back to what it was and its event gone, in one transaction (tried `UNDO_TRIES` times, then
+///    left to the tick's `Reopens::pass`, Issue 629); or, when the outcome of the press is not
+///    known, the entry answered and the command `failed`.
 fn answer_prompt(
     w: &StateWriter,
     base: &dyn Base,
+    reopens: &Reopens,
     actor: &str,
     role: Role,
     args: &Value,
@@ -1656,32 +1744,29 @@ fn answer_prompt(
                 format!("the base: {e}; no key was pressed"),
                 "",
             ));
-            // Tried again while the lock is held elsewhere (each try waits the busy timeout): an
-            // entry left answered with no key pressed would never be recorded again.
-            let undo = |w: &StateWriter| -> crate::db::Result<()> {
-                w.conn().execute(
-                    "UPDATE pending SET status = ?1, answer = NULL, answered_by = NULL,
-                       answered_at = NULL WHERE id = ?2 AND status = 'answered'",
-                    params![was, p.id],
-                )?;
-                w.conn()
-                    .execute("DELETE FROM events WHERE id = ?1", [event])?;
-                finish_command(w, command, &r)?;
-                Ok(())
+            // Tried again while the lock is held elsewhere (each try waits the busy timeout); an
+            // entry left answered with no key pressed is the tick's to reopen (Issue 629).
+            let undo = Reopen {
+                pending: p.id,
+                was,
+                event,
+                command,
+                refusal: r.clone(),
             };
-            let mut undone = w.transaction(undo);
+            let mut undone = reopen(w, &undo);
             for _ in 1..UNDO_TRIES {
                 if undone.is_ok() {
                     break;
                 }
-                undone = w.transaction(undo);
+                undone = reopen(w, &undo);
             }
             if let Err(e) = undone {
-                eprintln!("makibad: cannot reopen pending entry {}: {e}", p.id);
+                eprintln!("makibad: cannot reopen pending entry {} yet: {e}", p.id);
+                reopens.push(undo);
                 return Err(internal(format!(
                     "pending entry {}: no key was pressed (the base: {}), but the entry could not be \
-                     reopened ({e}); it stays answered, and the prompt is still on the worker's \
-                     screen",
+                     reopened yet ({e}); it stays answered until makibad's next pass reopens it, \
+                     and the prompt is still on the worker's screen",
                     p.id,
                     r.as_ref().err().map_or("", |e| e.message.as_str())
                 )));
@@ -1838,7 +1923,9 @@ fn read_issue(args: &Value, origin: Option<&str>, n: i64) -> IssueRead {
 
 /// `dispatch` (spec section 12): a `queued` run, its first `run_launch` row and `delegate_sent`.
 /// The caller's transaction holds them together with the command's record. `issue` is the read of
-/// the Issue it names, made before the transaction (Issue 317): its text follows the brief.
+/// the Issue it names, made before the transaction (Issue 317): its text follows the brief, and the
+/// line naming the curated index follows that (`belt::index_line`); a dispatch without an Issue
+/// keeps its brief as given.
 fn dispatch(
     w: &StateWriter,
     agent: &str,
@@ -1892,7 +1979,10 @@ fn dispatch(
     };
     // The brief the worker starts from, and what the answer says of the Issue's text.
     let (brief, issue_text) = match (issue, issue_read) {
-        (Some(_), Some(Ok(text))) => (format!("{}{text}", brief.trim_end()), Some("read".into())),
+        (Some(_), Some(Ok(text))) => (
+            format!("{}{text}{}", brief.trim_end(), super::belt::index_line()),
+            Some("read".into()),
+        ),
         (Some(n), read) => {
             let why = match read {
                 Some(Err(why)) => why.as_str(),
@@ -1900,8 +1990,9 @@ fn dispatch(
             };
             (
                 format!(
-                    "{}\n\nIssue #{n}: makibad could not read its text at dispatch ({why}). Ask the secretary for it.\n",
-                    brief.trim_end()
+                    "{}\n\nIssue #{n}: makibad could not read its text at dispatch ({why}). Ask the secretary for it.\n{}",
+                    brief.trim_end(),
+                    super::belt::index_line()
                 ),
                 Some(format!("unreadable: {why}")),
             )
@@ -2035,7 +2126,7 @@ pub(super) fn notice_untasked(
 /// the person deals with the secretary only, so the secretary hears of it in the act's own
 /// transaction. Tied to `task` when the act has one. The callers write it only for the role
 /// `person`; the secretary's own acts are not told back to it.
-pub(super) fn person_act(
+pub(crate) fn person_act(
     w: &StateWriter,
     task: Option<&str>,
     body: &str,
@@ -2098,18 +2189,22 @@ pub(crate) fn up_needs_person(
     let what = subject.replace('_', " ");
     let known: Option<(i64, String)> = w
         .conn()
-        .query_row(
-            "SELECT id, status FROM pending
-             WHERE run_id IS NULL AND kind = 'question' AND status IN ('open', 'escalated')
-               AND json_extract(context_json, '$.by') = ?1
-               AND json_extract(context_json, '$.subject') = ?2
-             ORDER BY id DESC LIMIT 1",
-            params![UP_BY, subject],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        .query_row(UP_ENTRY, params![UP_BY, subject], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .optional()?;
-    let tail = "Put it to the person with its id; their answer closes it and comes back to you. \
-                If they act without answering, withdraw it with pending withdraw.";
+    // A clean `up` withdraws the entry of the key step by itself (Issue 696, `up_clean`); the
+    // entry of a failure that stopped `up` it does not.
+    let tail = match subject {
+        "up" => {
+            "Put it to the person with its id; their answer closes it and comes back to you. \
+             If they act without answering, withdraw it with pending withdraw."
+        }
+        _ => {
+            "Put it to the person with its id; their answer closes it and comes back to you. \
+             If they act without answering, a clean makiba up withdraws it by itself."
+        }
+    };
     let (entry, body) = match known {
         Some((id, status)) => {
             w.conn().execute(
@@ -2197,8 +2292,8 @@ fn up_texts(subject: &str) -> UpTexts {
 }
 
 /// The entry `up_needs_person` keeps open for a subject: the newest one with no run, open or
-/// escalated.
-const UP_ENTRY: &str = "SELECT id FROM pending
+/// escalated (its id, then its status).
+const UP_ENTRY: &str = "SELECT id, status FROM pending
      WHERE run_id IS NULL AND kind = 'question' AND status IN ('open', 'escalated')
        AND json_extract(context_json, '$.by') = ?1
        AND json_extract(context_json, '$.subject') = ?2
@@ -2703,15 +2798,20 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
     let row: Option<(i64, bool, bool, Option<String>)> = w
         .conn()
         .query_row(
-            "SELECT r.id,
-                    EXISTS (SELECT 1 FROM events WHERE run_id = r.id AND kind = 'run_closed'),
-                    EXISTS (SELECT 1 FROM messages WHERE run_id = r.id AND kind = 'report_done'),
-                    (SELECT c.status FROM commands c WHERE c.verb = 'close'
-                       AND json_extract(c.args_json, '$.task_id') = r.task_id
+            &format!(
+                "SELECT r.id,
+                    EXISTS (SELECT 1 FROM events WHERE run_id = r.id AND kind = '{KIND_RUN_CLOSED}'),
+                    EXISTS (SELECT 1 FROM messages WHERE run_id = r.id AND kind = '{KIND_REPORT_DONE}'),
+                    (SELECT c.status FROM commands c WHERE c.verb = '{}'
+                       AND {} = r.task_id
                        AND c.status IN ('accepted', 'done', 'failed')
-                       AND json_extract(c.result_json, '$.result.closed') IS NULL
+                       AND {} IS NULL
                      ORDER BY c.id DESC LIMIT 1)
              FROM runs r WHERE r.task_id = ?1",
+                close_command::VERB,
+                close_command::task_id("c"),
+                close_command::closed("c"),
+            ),
             [task],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
@@ -2732,8 +2832,11 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
             let had: bool = w
                 .conn()
                 .query_row(
-                    "SELECT EXISTS (SELECT 1 FROM events WHERE run_id = ?1 AND kind = 'run_closed'
-                       AND json_type(payload_json, '$.limit') = 'object')",
+                    &format!(
+                        "SELECT EXISTS (SELECT 1 FROM events WHERE run_id = ?1
+                           AND kind = '{KIND_RUN_CLOSED}'
+                           AND json_type(payload_json, '$.limit') = 'object')"
+                    ),
                     [run],
                     |r| r.get(0),
                 )
@@ -2799,7 +2902,7 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
             )),
         )?;
         w.append_event(&NewEvent {
-            kind: "run_closed",
+            kind: KIND_RUN_CLOSED,
             actor: Some(actor),
             payload: Some(&json!({
                 "task_id": task, "status": outcome, "reason": abandon_reason, "limit": record,
@@ -3148,7 +3251,34 @@ fn note(w: &StateWriter, actor: &str, args: &Value) -> Response {
         .conn()
         .query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))
         .map_err(internal)?;
-    let mut body = format!("Task: {task}\n\n{text}");
+    // Issue 546: the run's Issue, `<owner/name>#<n>`, from its `<slug>#<n>` and the project's
+    // GitHub URL; none when it has no Issue or its project no such URL.
+    let issues: Vec<String> = {
+        let c = w.conn();
+        let mut q = c
+            .prepare(
+                "SELECT j.value, p.origin_url FROM runs r
+                   JOIN json_each(CASE WHEN json_valid(r.issue_refs) THEN r.issue_refs ELSE '[]' END) j
+                   LEFT JOIN projects p ON p.slug = substr(j.value, 1, instr(j.value, '#') - 1)
+                  WHERE r.task_id = ?1 ORDER BY j.key",
+            )
+            .map_err(internal)?;
+        let rows = q
+            .query_map([task], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .map_err(internal)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(internal)?;
+        rows.into_iter()
+            .filter_map(|(r, url)| {
+                let (_, n) = r.rsplit_once('#')?;
+                let repo = super::triage::owner_repo_from_url(url.as_deref()?)?;
+                Some(format!("Issue: {repo}#{n}\n"))
+            })
+            .collect()
+    };
+    let mut body = format!("Task: {task}\n{}\n{text}", issues.concat());
     if !body.ends_with('\n') {
         body.push('\n');
     }
@@ -4012,17 +4142,12 @@ impl GateRows {
         if answer != "yes" || by != crate::spec::AGENT_PERSON {
             return None;
         }
-        let list = |k: &str| -> Option<Vec<String>> {
-            c[k].as_array()?
-                .iter()
-                .map(|v| v.as_str().map(String::from))
-                .collect()
-        };
+        let c = PendingContext::of(c.clone());
         Some(TestsApproval {
             id: *id,
-            head: c["head"].as_str()?.to_string(),
-            tests: list("tests")?,
-            helpers: list("helpers")?,
+            head: c.head()?.to_string(),
+            tests: c.tests()?,
+            helpers: c.helpers()?,
         })
     }
 }
@@ -4170,12 +4295,12 @@ fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<GateRows>
                         r.get::<_, i64>(0)?,
                         r.get::<_, Option<String>>(1)?.unwrap_or_default(),
                         r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                        r.get::<_, String>(3)?,
+                        r.get::<_, PendingContext>(3)?,
                     ))
                 },
             )
             .optional()?
-            .map(|(id, a, by, ctx)| (id, a, by, serde_json::from_str(&ctx).unwrap_or_default())),
+            .map(|(id, a, by, ctx)| (id, a, by, ctx.value().clone())),
     };
     // Issue 843: the person's yes to an entry of the task that names the existing tests it edits.
     let design_tests = match &task {
@@ -4949,7 +5074,7 @@ impl Door {
                 allow = false;
                 verdict = "review_missing".into();
                 reason = format!(
-                    "{line}; an unreviewed head is not merged under either merge_approval_mode: have the worker run a diff review round at this head (a worker out of rounds needs the secretary to raise its allowance with mcp__makiba__review task, allowed and reason) ({reason})"
+                    "{line}; an unreviewed head is not merged under either merge_approval_mode: have the worker run a diff review round at this head (a head no diff round has read gets one round even past the allowance) ({reason})"
                 );
             } else if allow && bad && mode == "acceptance" {
                 allow = false;
@@ -5895,7 +6020,7 @@ fn merge_entry_context(
 struct MergeEntry {
     id: i64,
     run_task: Option<String>,
-    context: Value,
+    context: PendingContext,
 }
 
 /// The pending entry `id` when it is of kind `merge`, whatever its status, and its status.
@@ -5906,12 +6031,11 @@ fn merge_entry(w: &StateWriter, id: i64) -> rusqlite::Result<Option<(MergeEntry,
              LEFT JOIN runs r ON r.id = p.run_id WHERE p.id = ?1 AND p.kind = 'merge'",
             [id],
             |r| {
-                let context: String = r.get(2)?;
                 Ok((
                     MergeEntry {
                         id: r.get(0)?,
                         run_task: r.get(1)?,
-                        context: serde_json::from_str(&context).unwrap_or_default(),
+                        context: r.get::<_, PendingContext>(2)?,
                     },
                     r.get(3)?,
                 ))
@@ -5930,11 +6054,10 @@ fn open_merge_entries(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<
          ORDER BY p.id",
     )?;
     st.query_map(params![repo, pr], |r| {
-        let context: String = r.get(2)?;
         Ok(MergeEntry {
             id: r.get(0)?,
             run_task: r.get(1)?,
-            context: serde_json::from_str(&context).unwrap_or_default(),
+            context: r.get::<_, PendingContext>(2)?,
         })
     })?
     .collect()
@@ -5950,12 +6073,12 @@ fn withdraw_merge_entry(w: &StateWriter, e: &MergeEntry, why: &str) -> crate::db
     )?;
     if changed == 1 {
         let c = &e.context;
-        let head = c["head"].as_str().unwrap_or_default();
+        let head = c.head().unwrap_or_default();
         let body = format!(
             "makibad withdrew pending merge entry {} ({}#{} at {}): {why}. Nothing was merged; when the pull request is ready again, ask again with merge.",
             e.id,
-            c["repo"].as_str().unwrap_or_default(),
-            c["pr"],
+            c.repo().unwrap_or_default(),
+            c.pr_text(),
             &head[..head.len().min(12)]
         );
         match &e.run_task {
@@ -5980,7 +6103,7 @@ pub(super) fn withdraw_merge_entries(
     why: &str,
 ) -> crate::db::Result<()> {
     for e in open_merge_entries(w, repo, pr)? {
-        if keep_head.is_none_or(|h| e.context["head"].as_str() != Some(h)) {
+        if keep_head.is_none_or(|h| e.context.head() != Some(h)) {
             withdraw_merge_entry(w, &e, why)?;
         }
     }
@@ -5994,11 +6117,10 @@ pub(super) fn withdraw_merge_entries(
         )?;
         let entries: Vec<MergeEntry> = st
             .query_map(params![task, repo, pr], |r| {
-                let context: String = r.get(2)?;
                 Ok(MergeEntry {
                     id: r.get(0)?,
                     run_task: r.get(1)?,
-                    context: serde_json::from_str(&context).unwrap_or_default(),
+                    context: r.get::<_, PendingContext>(2)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -6452,12 +6574,10 @@ impl Door {
             let written = (|| -> crate::db::Result<i64> {
                 for e in open_merge_entries(&w, &repo, pr)? {
                     let c = &e.context;
-                    if c["head"].as_str() == Some(head.as_str())
-                        && c["method"].as_str() == Some(method.as_str())
-                    {
+                    if c.head() == Some(head.as_str()) && c.method() == Some(method.as_str()) {
                         // Issue 592: an entry whose approval text is not the reading's (none
                         // before and one now, or another set) takes the new reading in place.
-                        let by = c["requested_by"].as_str().unwrap_or(actor).to_string();
+                        let by = c.requested_by().unwrap_or(actor).to_string();
                         let fresh = merge_entry_context(
                             &w,
                             &j,
@@ -6469,12 +6589,12 @@ impl Door {
                             &by,
                             Some(e.id),
                         )?;
-                        if fresh["approval"] != c["approval"] {
+                        if fresh["approval"] != *c.approval_raw() {
                             w.conn().execute(
                                 "UPDATE pending SET context_json = ?1
                                  WHERE id = ?2 AND kind = 'merge' AND status = 'open'
                                    AND json_extract(context_json, '$.text_sum') = ?3",
-                                params![fresh.to_string(), e.id, c["text_sum"].as_str()],
+                                params![fresh.to_string(), e.id, c.text_sum()],
                             )?;
                         }
                         return Ok(e.id);
@@ -6653,18 +6773,18 @@ impl Door {
         if status != "open" {
             return fail(&w, Err(merge_stale(id, &format!("is {status}"))));
         }
-        if entry.context["text_sum"].as_str() != Some(shown.as_str()) {
+        if entry.context.text_sum() != Some(shown.as_str()) {
             return fail(&w, Err(merge_stale(id, "is not the text that was printed")));
         }
-        if entry.context["approval"].is_string() && signature.is_none() {
+        if entry.context.approval().is_some() && signature.is_none() {
             return fail(&w, Err(no_signature(id)));
         }
         let c = &entry.context;
         let (Some(repo), Some(pr), Some(head), Some(method)) = (
-            c["repo"].as_str().map(String::from),
-            c["pr"].as_i64(),
-            c["head"].as_str().map(String::from),
-            c["method"].as_str().map(String::from),
+            c.repo().map(String::from),
+            c.pr(),
+            c.head().map(String::from),
+            c.method().map(String::from),
         ) else {
             return fail(
                 &w,
@@ -6673,13 +6793,8 @@ impl Door {
                 ))),
             );
         };
-        let shown_warnings: Vec<String> = c["warnings"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect();
-        let requested_by = c["requested_by"].as_str().unwrap_or(actor).to_string();
+        let shown_warnings: Vec<String> = c.warnings();
+        let requested_by = c.requested_by().unwrap_or(actor).to_string();
         if let Err(e) = merge_check(&w, &repo, pr) {
             return fail(&w, Err(e));
         }
@@ -6791,7 +6906,7 @@ impl Door {
         // An entry that showed no approval or another one is refreshed first, so that the next
         // `makiba merge approve` sees the text to sign; only then is a missing signature refused.
         let approval = merge_entry_approval(&j, pr, &head, id);
-        let other_text = j.ask && approval.as_deref() != c["approval"].as_str();
+        let other_text = j.ask && approval.as_deref() != c.approval();
         if other_text || j.warnings.iter().any(|x| !shown_warnings.contains(x)) {
             // A warning the person was not shown: the entry takes the new reading, and the person
             // approves what they are shown next, nothing else.
@@ -7279,11 +7394,11 @@ fn merge_end(
             return Ok(Err(merge_stale(id, "is no longer open")));
         }
         let c = &entry.context;
-        let head = c["head"].as_str().unwrap_or_default();
+        let head = c.head().unwrap_or_default();
         let what = format!(
             "{}#{} at {}",
-            c["repo"].as_str().unwrap_or_default(),
-            c["pr"],
+            c.repo().unwrap_or_default(),
+            c.pr_text(),
             &head[..head.len().min(12)]
         );
         let because = reason.map(|r| format!(": {r}")).unwrap_or_default();
@@ -7332,6 +7447,19 @@ fn rounds_used(w: &StateWriter, task: &str, mode: &str) -> rusqlite::Result<i64>
            AND json_extract(payload_json, '$.task') = ?1
            AND COALESCE(json_extract(payload_json, '$.mode'), 'diff') = ?2",
         params![task, mode],
+        |r| r.get(0),
+    )
+}
+
+/// Issue 1029: whether a diff round of `task` already started on `head`. Past the allowance, a
+/// head no round has read still gets one round.
+fn head_read(w: &StateWriter, task: &str, head: &str) -> rusqlite::Result<bool> {
+    w.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'codex_round_started'
+           AND json_extract(payload_json, '$.task') = ?1
+           AND COALESCE(json_extract(payload_json, '$.mode'), 'diff') = 'diff'
+           AND json_extract(payload_json, '$.head') = ?2)",
+        params![task, head],
         |r| r.get(0),
     )
 }
@@ -7701,6 +7829,12 @@ impl Door {
                 super::review::QUESTION_MAX
             )));
         }
+        // Issue 757: codex takes the prompt as one argument, which cannot hold a NUL byte.
+        if !design && note.is_some_and(|n| n.contains('\0')) {
+            return Err(usage(
+                "a diff review's note is put to the reader as a question and cannot hold a NUL byte",
+            ));
+        }
         let mode = if design { "design" } else { "diff" };
         let run = match review_run(&w, &task) {
             Ok(r) => r,
@@ -7787,19 +7921,21 @@ impl Door {
             if let Err(e) = begin_as(&w, "door review") {
                 return Err(internal(e));
             }
-            let counted = (|| -> rusqlite::Result<(i64, Option<i64>)> {
+            let counted = (|| -> rusqlite::Result<(i64, Option<i64>, bool)> {
                 let used = rounds_used(&w, &task, mode)?;
                 let allowed = rounds_allowed(&w, &task, mode)?;
-                Ok((used, allowed))
+                // Issue 1029: a diff round on a head no round has read is never refused.
+                let unread = !design && !head_read(&w, &task, &snap.head)?;
+                Ok((used, allowed, unread))
             })();
-            let (used, allowed) = match counted {
+            let (used, allowed, unread) = match counted {
                 Ok(c) => c,
                 Err(e) => {
                     let _ = w.rollback();
                     return Err(internal(e));
                 }
             };
-            let over = allowed.is_some_and(|a| used >= a);
+            let over = allowed.is_some_and(|a| used >= a) && !unread;
             let mut payload = json!({"task": task, "mode": mode, "allowed": allowed_json(allowed),
                                      "base": snap.base, "head": snap.head});
             if over {
@@ -7829,7 +7965,11 @@ impl Door {
                         "REVIEW_ROUND_DENIED (kind={mode} used={used} allowed={}): do not call review again; report the remaining findings and your judgment to the secretary and stop",
                         allowed_json(allowed)
                     ),
-                    "only the secretary raises the allowance",
+                    if design {
+                        "only the secretary raises the allowance"
+                    } else {
+                        "only the secretary raises the allowance; a new commit no diff round has read gets one more round"
+                    },
                 ))
             } else {
                 Ok(Value::Null)
@@ -7916,12 +8056,19 @@ impl Config {
 pub struct Running {
     pub socket: Option<PathBuf>,
     pub addr: SocketAddr,
+    /// The endpoint file published at the socket's path with the test transport on (Issue 944).
+    pub endpoint: Option<Published>,
+    /// The started door's entries to reopen (Issue 629), for the tick.
+    pub reopens: Reopens,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         if let Some(socket) = &self.socket {
             let _ = std::fs::remove_file(socket);
+        }
+        if let Some(endpoint) = &self.endpoint {
+            endpoint.remove();
         }
     }
 }
@@ -7972,26 +8119,31 @@ pub fn start(cfg: &Config, db: &Path, base: Arc<dyn Base>, hub: Hub) -> Result<R
     let tcp = TcpListener::bind(("127.0.0.1", cfg.port))
         .map_err(|e| format!("cannot listen on 127.0.0.1:{}: {e}", cfg.port))?;
     let addr = tcp.local_addr().map_err(|e| e.to_string())?;
-    let unix = match &cfg.socket {
-        Some(path) => Some(bind_socket(path)?),
-        None => {
-            eprintln!("makibad: MAKIBA_DOOR=none: the door's socket is off");
-            None
-        }
-    };
-    let running = Running {
-        socket: cfg.socket.clone(),
-        addr,
-    };
+    let (mut unix, mut test) = (None, None);
+    match &cfg.socket {
+        Some(path) if transport::test_endpoints_on() => test = Some(transport::listen(path)?),
+        Some(path) => unix = Some(bind_socket(path)?),
+        None => eprintln!("makibad: MAKIBA_DOOR=none: the door's socket is off"),
+    }
     let door = Arc::new(Door::new(w, base, cfg.agent.clone()));
+    let running = Running {
+        socket: cfg.socket.clone().filter(|_| test.is_none()),
+        addr,
+        endpoint: test.as_ref().map(transport::Listener::published),
+        reopens: door.reopens(),
+    };
     let d = Arc::clone(&door);
     if let Some(unix) = unix {
         std::thread::spawn(move || {
             for s in unix.incoming().flatten() {
                 let d = Arc::clone(&d);
-                std::thread::spawn(move || serve_socket(&d, s));
+                std::thread::spawn(move || serve_socket(&d, s.into()));
             }
         });
+    }
+    if let Some(test) = test {
+        let d = Arc::clone(&door);
+        std::thread::spawn(move || test.serve(move |s| serve_socket(&d, s)));
     }
     std::thread::spawn(move || {
         for s in tcp.incoming().flatten() {
@@ -8002,38 +8154,10 @@ pub fn start(cfg: &Config, db: &Path, base: Arc<dyn Base>, hub: Hub) -> Result<R
     Ok(running)
 }
 
-#[cfg(target_os = "linux")]
-fn peer_uid(s: &UnixStream) -> Option<u32> {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: the buffer is a ucred of the length given, owned by this frame.
-    let rc = unsafe {
-        libc::getsockopt(
-            s.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    };
-    (rc == 0).then_some(cred.uid)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn peer_uid(s: &UnixStream) -> Option<u32> {
-    let (mut uid, mut gid) = (0, 0);
-    // SAFETY: both out-parameters are owned by this frame.
-    let rc = unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) };
-    (rc == 0).then_some(uid)
-}
-
-/// The person's socket: refuse another user id before reading, then one line in, one out.
-fn serve_socket(door: &Door, mut s: UnixStream) {
-    if peer_uid(&s) != Some(euid()) {
+/// The person's socket: refuse another user id before reading, then one line in, one out. A test
+/// endpoint's connection (Issue 944) has no user id to check; the key check of `handle` remains.
+fn serve_socket(door: &Door, mut s: Stream) {
+    if matches!(s, Stream::Unix(_)) && s.peer_uid() != Some(euid()) {
         return;
     }
     let _ = s.set_read_timeout(Some(IO_LIMIT));
@@ -8358,7 +8482,7 @@ fn tool(v: Verb) -> Value {
             &["handover"],
         ),
         Verb::Note => (
-            "Save a raw note for the curator: makibad writes it to <knowledge>/raw/<date>-<topic>[-n].md with the line Task: <task> first. topic is English kebab-case; text must have the four headings ## Facts, ## Judgment, ## Grounds, ## Where it applies. Returns the file.",
+            "Save a raw note for the curator: makibad writes it to <knowledge>/raw/<date>-<topic>[-n].md with the line Task: <task> first, then the line Issue: <owner/name>#<n> when the run has an Issue on a GitHub project. topic is English kebab-case; text must have the four headings ## Facts, ## Judgment, ## Grounds, ## Where it applies. Returns the file.",
             Map::from_iter([
                 ("task".into(), text.clone()),
                 ("topic".into(), text.clone()),
@@ -8429,7 +8553,7 @@ fn tool(v: Verb) -> Value {
             &["action"],
         ),
         Verb::Review => (
-            "A worker: have a second reader review your task, once with kind design (the design as note) before code, and with kind diff after your last commit, before report done; a note with kind diff is put to the reader as your question (at most 32 KiB) and the answer addresses it. makibad runs the reader (another model's program when usable, else the same model in a fresh session) on your committed head and answers with verdict (passed or not-established), reader, round, allowed, findings (blocker, major, minor) and text. Rounds are capped: design 1, diff 3; over the cap it is refused with REVIEW_ROUND_DENIED. The secretary: set a task's diff or design allowance with task, kind (diff when absent), allowed (a number or unlimited) and reason.",
+            "A worker: have a second reader review your task, once with kind design (the design as note) before code, and with kind diff after your last commit, before report done; a note with kind diff is put to the reader as your question (at most 32 KiB) and the answer addresses it. makibad runs the reader (another model's program when usable, else the same model in a fresh session) on your committed head and answers with verdict (passed or not-established), reader, round, allowed, findings (blocker, major, minor) and text. Rounds are capped: design 1, diff 3; over the cap it is refused with REVIEW_ROUND_DENIED, except that a diff round on a committed head no diff round has read is always run, once. A worker may name its task in task; when given, task must be the worker's own task, and another task is refused. The secretary: set a task's diff or design allowance with task, kind (diff when absent), allowed (a number or unlimited) and reason.",
             Map::from_iter([
                 (
                     "kind".into(),
@@ -8443,7 +8567,7 @@ fn tool(v: Verb) -> Value {
             &[],
         ),
         Verb::Suite => (
-            "A worker: ask makibad for the full-suite grant before you run the project's full suite (state ask, your task). One run holds it at a time: granted true, run the suite; granted false names the holder, so do not run it. It ends at your next done or blocked report, at a release (state release), or at the run's close; a suite still running in your worktree holds it until it ends. The hook full-suite refuses a full suite without it. The secretary or the person: release a stuck holder's grant with state release, task and reason.",
+            "A worker: ask makibad for the full-suite grant before you run the project's full suite (state ask, your task). One run holds it at a time: granted true, run the suite; granted false names the holder and queues you, with your place, so do not run the suite and do not ask again: makibad gives you the grant when it is your turn and sends you a notice \"the full-suite grant is yours\"; meanwhile go on with other work or end the turn with a report, and your place is kept until a release (state release) or the run's close. The grant ends at your next done or blocked report, at a release, or at the run's close; a suite still running in your worktree holds it until it ends. The hook full-suite refuses a full suite without it. The secretary or the person: release a stuck holder's grant with state release, task and reason.",
             Map::from_iter([
                 (
                     "state".into(),

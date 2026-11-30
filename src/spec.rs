@@ -87,6 +87,298 @@ pub const EVENT_KINDS_NEW: &[&str] = &[
     "approval_key_made",
 ];
 
+/// Event kinds spec section 10 names in its prose and keeps out of the folder `spec/events/`
+/// (Issue 698). `tests/sql_names_spec.rs` checks that section 10 names each.
+pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
+    "pr_closed",
+    "pr_reopened",
+    "landed_in_clone",
+    "design_reported",
+    "ahead_released",
+    "ahead_extended",
+    "ahead_settled",
+    "landing_scanned",
+    "build_behind",
+    "required_checks_read",
+    "range_hours_past",
+    "pr_read",
+    "queue_readiness",
+    "merge_attempted",
+    "merge_done",
+    "merge_enqueued",
+    "merge_failed",
+    "merge_unknown",
+    "merge_dequeued",
+    "queue_dequeue_requested",
+    "queue_dequeue_ended",
+    "merge_queue_entered",
+    "merge_auto_requested",
+    "merge_held",
+    "merge_hold_lifted",
+    "acceptance_approved",
+    "run_parked",
+    "run_unparked",
+    "run_in_review",
+    "suite_granted",
+    "suite_refused",
+    "suite_released",
+];
+
+/// The kinds of a message (`messages.kind`, spec section 5).
+pub const MESSAGE_KINDS: &[&str] = &[
+    "message",
+    "report_start",
+    "report_done",
+    "report_blocked",
+    "notice",
+];
+
+/// The kinds of a pending entry (`pending.kind`, spec section 5; `merge` since migration v12).
+pub const PENDING_KINDS: &[&str] = &["question", "prompt", "merge"];
+
+// A pending entry's names (Issue 962, docs/design/record-names.md section 4 step 3).
+// `tests/sql_names_pending.rs` holds the SQL of `src/` to them.
+
+/// A pending entry asked with `pending add` or by makibad.
+pub const PENDING_QUESTION: &str = "question";
+/// A pending entry made from a permission prompt on a screen.
+pub const PENDING_PROMPT: &str = "prompt";
+/// A merge the gate allowed that waits for the person's key (migration v12).
+pub const PENDING_MERGE: &str = "merge";
+
+/// A pending entry not answered and not escalated.
+pub const PENDING_OPEN: &str = "open";
+/// A pending entry put to the person.
+pub const PENDING_ESCALATED: &str = "escalated";
+/// A pending entry answered.
+pub const PENDING_ANSWERED: &str = "answered";
+/// A pending entry withdrawn with no answer.
+pub const PENDING_WITHDRAWN: &str = "withdrawn";
+/// The states of a pending entry (`pending.status`), as the `CHECK` of `src/db/schema_v12.sql`
+/// holds them.
+pub const PENDING_STATES: &[&str] = &[
+    PENDING_OPEN,
+    PENDING_ESCALATED,
+    PENDING_ANSWERED,
+    PENDING_WITHDRAWN,
+];
+
+/// Every top-level field of a pending entry's `context_json` that SQL in `src/` names or
+/// `PendingContext` (src/pending.rs) reads.
+pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
+    "ahead_issue",
+    "ahead_task",
+    "approval",
+    "background",
+    "by",
+    "edits_tests",
+    "head",
+    "helpers",
+    "if_no",
+    "if_yes",
+    "kept",
+    "key",
+    "kind",
+    "lines",
+    "lines_at",
+    "method",
+    "pr",
+    "range_id",
+    "recommend",
+    "recommend_answer",
+    "repo",
+    "requested_by",
+    "stop_line",
+    "subject",
+    "tests",
+    "text",
+    "text_sum",
+    "to",
+    "warnings",
+    "why",
+    "withdrawn_by",
+];
+
+/// The kinds of a launch (`run_launch.kind`, spec section 5).
+pub const LAUNCH_KINDS: &[&str] = &["code", "document"];
+
+/// Every path of an event's payload (`events.payload_json`) that SQL in `src/` reads or writes,
+/// as the query writes it (Issue 698). `tests/sql_names_spec.rs` fails on a path SQL names that
+/// this list does not hold.
+pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
+    "$.acceptance_failures",
+    "$.activation",
+    "$.allow",
+    "$.allowed",
+    "$.approved_in",
+    "$.attempt",
+    "$.base_head",
+    "$.base_merge",
+    "$.base_session",
+    "$.branch",
+    "$.build_commit",
+    "$.candidate_refs",
+    "$.command",
+    "$.complete",
+    "$.design_first",
+    "$.design_only",
+    "$.design_waits",
+    "$.diagnostics",
+    "$.error",
+    "$.event_id",
+    "$.follow_up",
+    "$.follow_ups",
+    "$.generation",
+    "$.head",
+    "$.head_oid",
+    "$.holds",
+    "$.issue",
+    "$.key",
+    "$.kind",
+    "$.knowledge",
+    "$.landed",
+    "$.landed_event",
+    "$.language_check",
+    "$.language_check.approved",
+    "$.limit",
+    "$.line",
+    "$.max_concurrent_workers",
+    "$.merge_approval_mode",
+    "$.merge_commit",
+    "$.merged_at",
+    "$.merge_order",
+    "$.merge_state",
+    "$.mode",
+    "$.notified",
+    "$.observed",
+    "$.observed_at",
+    "$.of",
+    "$.ok",
+    "$.outcome",
+    "$.owner_lift",
+    "$.peers",
+    "$.pending_id",
+    "$.pending_max",
+    "$.pid",
+    "$.pr",
+    "$.pr_base",
+    "$.project",
+    "$.prompt",
+    "$.range_id",
+    "$.reason",
+    "$.released",
+    "$.renew_ask",
+    "$.renew_ask.spawn",
+    "$.replaced",
+    "$.replaces_ignored",
+    "$.repo",
+    "$.request",
+    "$.restart",
+    "$.result",
+    "$.review.state",
+    "$.role",
+    "$.rule",
+    "$.run_attempt",
+    "$.run_attempts",
+    "$.run_id",
+    "$.spawn_id",
+    "$.stage",
+    "$.started_at",
+    "$.state",
+    "$.status",
+    "$.stay",
+    "$.suppressed",
+    "$.task",
+    "$.task_id",
+    "$.terminal",
+    "$.test_commit",
+    "$.through",
+    "$.title",
+    "$.through_close_id",
+    "$.to",
+    "$.turn",
+    "$.typed",
+    "$.value",
+    "$.verdict",
+    "$.waiting",
+    "$.waits_for",
+    "$.waits_tasks",
+    "$.watch_id",
+    "$.why",
+];
+
+/// Every path of a command's arguments (`commands.args_json`) that a `json_*` call of SQL in
+/// `src/` reads with the column as its first argument (Issue 961). Listed per column, not per
+/// verb: a text check cannot tell which verb a query reads. `tests/sql_names_close.rs` fails on a
+/// path SQL names that this list does not hold.
+pub const COMMAND_ARGS_PATHS: &[&str] = &[
+    "$.abandon",
+    "$.action",
+    "$.base",
+    "$.from",
+    "$.handover",
+    "$.head",
+    "$.id",
+    "$.pr",
+    "$.readiness",
+    "$.repo",
+    "$.slug",
+    "$.task",
+    "$.task_id",
+    "$.to",
+];
+
+/// Every path of a command's result (`commands.result_json`) that a `json_*` call of SQL in
+/// `src/` reads or writes with the column as its first argument (Issue 961), per column as
+/// `COMMAND_ARGS_PATHS`. `tests/sql_names_close.rs` fails on a path SQL names that this list does
+/// not hold.
+pub const COMMAND_RESULT_PATHS: &[&str] = &[
+    "$.error.message",
+    "$.result",
+    "$.result.closed",
+    "$.result.findings.blocker",
+    "$.result.head",
+    "$.result.kind",
+    "$.result.launch",
+    "$.result.new",
+    "$.result.old",
+    "$.result.verdict",
+];
+
+/// The event kind a run's close writes and reads (Issue 961).
+pub const KIND_RUN_CLOSED: &str = "run_closed";
+
+/// The message kind a run's close looks for before it closes a run as done (Issue 961).
+pub const KIND_REPORT_DONE: &str = "report_done";
+
+/// The `close` command as SQL reads it (Issue 961): its verb, and accessors that give the SQL
+/// expression of each of its fields read from `commands.args_json` and `commands.result_json`,
+/// for the alias of the `commands` row.
+pub mod close_command {
+    /// The verb of a close command (`spec::Verb::Close`).
+    pub const VERB: &str = "close";
+
+    const CLOSE_TASK_ID: &str = "$.task_id";
+    const CLOSE_ABANDON: &str = "$.abandon";
+    const CLOSE_CLOSED: &str = "$.result.closed";
+
+    /// The task the close names (`args_json`), as text.
+    pub fn task_id(alias: &str) -> String {
+        format!("json_extract({alias}.args_json, '{CLOSE_TASK_ID}')")
+    }
+
+    /// The JSON type of the close's `abandon` (`args_json`): `'true'` when it abandons the run.
+    pub fn abandon(alias: &str) -> String {
+        format!("json_type({alias}.args_json, '{CLOSE_ABANDON}')")
+    }
+
+    /// The `closed` of the close's answer (`result_json`): `already` when the run was closed
+    /// before, NULL for a close that was accepted.
+    pub fn closed(alias: &str) -> String {
+        format!("json_extract({alias}.result_json, '{CLOSE_CLOSED}')")
+    }
+}
+
 /// The exit code of a request that was done or accepted.
 pub const EXIT_OK: i32 = 0;
 
@@ -195,6 +487,7 @@ pub enum Verb {
     Merge,
     ApprovalKey,
     HolderCost,
+    Screen,
 }
 
 impl Verb {
@@ -230,6 +523,7 @@ impl Verb {
         Verb::Merge,
         Verb::ApprovalKey,
         Verb::HolderCost,
+        Verb::Screen,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -265,6 +559,7 @@ impl Verb {
             Verb::Merge => "merge",
             Verb::ApprovalKey => "approval-key",
             Verb::HolderCost => "holder-cost",
+            Verb::Screen => "screen",
         }
     }
 }
