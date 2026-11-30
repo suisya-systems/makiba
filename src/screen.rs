@@ -25,7 +25,8 @@ const JA: &str = include_str!("../roles/locale/screen/ja.tsv");
 /// The version of the JSON `makiba screen` prints (Issue 939): every output carries it as
 /// `interface`, and a frame outside the binary draws only the version it was written for. Raised
 /// whenever the shape of what `model`, `history` or `confirmed` return changes.
-pub const INTERFACE: i64 = 1;
+/// 2 (Issue 721): `band` and `conv`, and `failures` holds the task failures only.
+pub const INTERFACE: i64 = 2;
 
 /// The places of a range's items, in the order the band and the counts show them (screen.md 3.3).
 pub const PLACE_ORDER: [&str; 7] = [
@@ -308,18 +309,26 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
         w: words,
         projects,
     };
-    let failures = failures(&c);
+    let (band, failures) = failures(&c);
     let (ranges, others, others_more) = ranges(&c);
     let ready = ready(&c);
     let one_off = one_off(&c);
     let pull_requests = pull_requests(&c);
     let answers = answers(&c);
-    let views = views(&c, &failures, &ready, &one_off, &pull_requests);
-    let top = top(&c, &failures);
+    let conv = conv(&c, &answers);
+    let all: Vec<Value> = arr(&band["rows"])
+        .iter()
+        .chain(arr(&failures["rows"]))
+        .cloned()
+        .collect();
+    let views = views(&c, &all, &ready, &one_off, &pull_requests);
+    let top = top(&c, &all);
     json!({
         "top": top,
         "answers": answers,
+        "band": band,
         "failures": failures,
+        "conv": conv,
         "ranges": ranges,
         "others": others,
         "others_more": others_more,
@@ -359,7 +368,45 @@ fn project_rows(c: &Ctx) -> Value {
     json!(rows)
 }
 
-fn top(c: &Ctx, failures: &Value) -> Value {
+/// The secretary's line, folded (screen.md 3.4): its terminal's state and age from the row of
+/// `terminals[]` whose role is `secretary`, and how many questions are with it. Blocked is
+/// `waiting_input`; no row is `no_secretary`. "Sent" is the frame's memory of its send, not here.
+fn conv(c: &Ctx, answers: &Value) -> Value {
+    let open = answers["with_secretary"].as_u64().unwrap_or(0);
+    let with = if open > 0 {
+        json!(c.w.fill("conv.with_secretary", &[n(open)]))
+    } else {
+        Value::Null
+    };
+    let Some(t) = arr(&c.st["terminals"])
+        .iter()
+        .find(|t| t["role"] == "secretary")
+    else {
+        return json!({
+            "state": "no_secretary", "key": "conv.no_secretary", "name": null,
+            "term_state": null, "since": null, "age_s": null, "with_secretary": open,
+            "words": {"secretary": c.w.get("conv.secretary"),
+                      "state": c.w.get("conv.no_secretary"),
+                      "with_secretary": with, "where": null},
+        });
+    };
+    let term_state = str_of(&t["state"]);
+    let (state, key) = match term_state {
+        Some("blocked") => ("waiting_input", Some("conv.waiting_input".to_string())),
+        Some(s) => ("ordinary", Some(format!("term.{s}"))),
+        None => ("ordinary", None),
+    };
+    let where_words = str_of(&t["name"]).map(|nm| c.w.fill("conv.where", &[("x", nm.to_string())]));
+    json!({
+        "state": state, "key": key, "name": t["name"], "term_state": t["state"],
+        "since": t["since"], "age_s": c.age_s(&t["since"]), "with_secretary": open,
+        "words": {"secretary": c.w.get("conv.secretary"),
+                  "state": key.as_deref().map(|k| c.w.get(k)),
+                  "with_secretary": with, "where": where_words},
+    })
+}
+
+fn top(c: &Ctx, rows: &[Value]) -> Value {
     let needs: Vec<&Value> = arr(&c.st["pending"])
         .iter()
         .filter(|p| p["status"] == "escalated")
@@ -370,7 +417,6 @@ fn top(c: &Ctx, failures: &Value) -> Value {
         .collect();
     needs_in.sort();
     needs_in.dedup();
-    let rows = arr(&failures["rows"]);
     let mut failed_in = Map::new();
     for r in rows {
         let key = str_of(&r["project"]).unwrap_or("organization").to_string();
@@ -519,7 +565,10 @@ pub fn confirmed(control: &Value, typed: &str) -> Value {
     }
 }
 
-fn failures(c: &Ctx) -> Value {
+/// The rows gone wrong, as (the band of the whole organization, the task failures): a row with
+/// no project goes in the band (screen.md section 2, round 5), never filtered, at most two shown;
+/// the others are "Failures", at most three shown. Each list keeps the order below.
+fn failures(c: &Ctx) -> (Value, Value) {
     let st = c.st;
     let secretary_down = arr(&st["anomalies"])
         .iter()
@@ -670,15 +719,23 @@ fn failures(c: &Ctx) -> Value {
         })
         .collect();
     rows.sort_by_key(|(g, s, _)| (*g, *s));
-    let rows: Vec<Value> = rows.into_iter().map(|(_, _, r)| r).collect();
-    let shown: Vec<Value> = rows.iter().take(3).cloned().collect();
-    let rest = &rows[shown.len()..];
-    json!({
-        "rows": rows,
-        "shown": shown,
-        "more": rest.len(),
-        "more_unattended": rest.iter().filter(|r| r["unattended"] == true).count(),
-    })
+    let (band, tasks): (Vec<Value>, Vec<Value>) = rows
+        .into_iter()
+        .map(|(_, _, r)| r)
+        .partition(|r| r["project"].is_null());
+    let list = |rows: Vec<Value>, cap: usize| {
+        let shown: Vec<Value> = rows.iter().take(cap).cloned().collect();
+        let rest = &rows[shown.len()..];
+        json!({
+            "rows": rows,
+            "shown": shown,
+            "more": rest.len(),
+            "more_unattended": rest.iter().filter(|r| r["unattended"] == true).count(),
+        })
+    };
+    let mut band = list(band, 2);
+    band["heading_words"] = json!(c.w.get("band.whole"));
+    (band, list(tasks, 3))
 }
 
 fn place_words(c: &Ctx, place: &str) -> String {
@@ -1300,12 +1357,12 @@ fn mark(c: &Ctx, failed: usize, waiting: usize) -> (Value, Value) {
     }
 }
 
-fn views(c: &Ctx, failures: &Value, ready: &Value, one_off: &Value, prs: &Value) -> Value {
+fn views(c: &Ctx, failures: &[Value], ready: &Value, one_off: &Value, prs: &Value) -> Value {
     let view = |count: usize, failed: usize, waiting: usize| {
         let (m, w) = mark(c, failed, waiting);
         json!({"count": count, "mark": m, "mark_words": w})
     };
-    let f = arr(&failures["rows"]).len();
+    let f = failures.len();
     let needs = c.w.get("place.needs_you");
     let did = c.w.get("fail.did_not_start");
     let oo = arr(one_off);
