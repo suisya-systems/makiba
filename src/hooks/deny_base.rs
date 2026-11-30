@@ -11,18 +11,19 @@
 //! `words::simple_commands` cuts it (its quotes removed, its redirections left out, the commands
 //! of a substitution the shell runs included, also in an unquoted heredoc's body). A command is
 //! refused when its program word, after leading assignments, names the base's command, bare or by
-//! a path ending in it. After a wrapper (`WRAPPERS`) or find's `-exec`, every later word counts,
-//! whatever the wrapper's options, so no option needs to be known. Right after a shell or `eval`
-//! (`READERS`), a word written with quotes that holds a blank or an operator is a command text
-//! (the argument of `bash -c`, `sh -c` or a quoted `eval`) and is not read; after any other
-//! wrapper a quoted word counts like any other. Not read either: a heredoc's body and the arguments of any
-//! other program (a grep pattern, a commit message). A command the reader cannot cut into words is
-//! refused as such; its text is not read.
+//! a path ending in it. After a wrapper (`WRAPPERS`) or find's `-exec`, every later word counts
+//! by its last path component, quoted or not, whatever the wrapper's options, so no option needs
+//! to be known. A word is never searched inside: the argument of `bash -c`, `sh -c` or a quoted
+//! `eval` is one word, and `bash -c 'hc ls'` passes since that word is not the name. Not read
+//! either: a heredoc's body and the arguments of any other program (a grep pattern, a commit
+//! message). A command the reader cannot cut into words is refused as such; its text is not read.
 //!
 //! Known limits: a command inside a quoted `bash -c`, `sh -c`, `eval` or `env -S` argument, a
 //! script file, `source`, an alias, and a name built by expansion are not seen; there the
-//! sandbox's refusal of the base's socket and folders holds the line. An argument of a wrapper's
-//! option that names the base's command (`sudo -u hc ls`) is refused.
+//! sandbox's refusal of the base's socket and folders holds the line. It leans to refusing: an
+//! argument of a wrapper's option that names the base's command (`sudo -u hc ls`), and a quoted
+//! shell or eval body whose last path component is the name (`eval 'echo /usr/bin/hc'`), are
+//! refused.
 
 use super::words::{self, Word};
 use serde_json::Value;
@@ -73,37 +74,26 @@ pub fn named<'a>(command: &str, denied: &'a [String]) -> Result<Option<&'a str>,
     Ok(commands.iter().find_map(|c| first_run(c, denied)))
 }
 
-/// The wrappers that read a quoted argument again as a command text: the shells and `eval`.
-const READERS: &[&str] = &["eval", "bash", "sh", "zsh", "dash", "ksh", "fish"];
-
 /// The first of `denied` that the simple command of `words` runs.
 fn first_run<'a>(words: &[Word], denied: &'a [String]) -> Option<&'a str> {
     let mut wrapped = false;
-    // The last wrapper seen is a shell or eval.
-    let mut reader = false;
     let mut past_command = false;
     for w in words {
         let v = w.value.as_str();
         if past_command {
             // An argument, unless find's -exec family starts a command here.
             wrapped = v.starts_with("-exec") || v.starts_with("-ok");
-            reader = false;
             past_command = !wrapped;
             continue;
         }
         if !wrapped && (words::is_assignment(w) || descriptor_name(w)) {
             continue;
         }
-        if reader && text(w) {
-            continue;
-        }
         if let Some(d) = denied.iter().find(|d| words::names(v, d)) {
             return Some(d);
         }
-        let base = words::base(v);
-        if WRAPPERS.contains(&base.as_str()) {
+        if WRAPPERS.contains(&words::base(v).as_str()) {
             wrapped = true;
-            reader = READERS.contains(&base.as_str());
         } else if !wrapped {
             past_command = true;
         }
@@ -123,16 +113,6 @@ fn descriptor_name(w: &Word) -> bool {
                 .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
                 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         })
-}
-
-/// True when the word, after a shell or eval, is written with quotes and holds a blank or an
-/// operator: a command text the shell or eval reads again (`bash -c '...'`, `eval '...'`), which
-/// is not read. After any other wrapper a quoted word is a word like any other
-/// (`env '/opt/my tools/hc'`).
-fn text(w: &Word) -> bool {
-    w.quoted()
-        && w.value
-            .contains(|c: char| c.is_whitespace() || ";&|<>()`$".contains(c))
 }
 
 #[cfg(test)]
@@ -203,6 +183,8 @@ mod tests {
             "env '/opt/a;b/tool' ls",
             "find . -exec 'my dir/tool' {} ;",
             "env bash -c tool",
+            "env -u bash 'my dir/tool' ls",
+            "find . -exec sh -c 'true' \\; -exec 'my dir/tool' {} \\;",
         ] {
             assert!(hit(c), "{c}");
         }
@@ -220,17 +202,27 @@ mod tests {
             "bash -c 'tool>/dev/null'",
             "sh -c \"/opt/bin/tool<in\"",
             "eval 'tool ls'",
-            "eval 'echo /usr/bin/tool'",
-            "eval \"echo; /opt/bin/tool\"",
-            "env bash -c 'echo x /opt/tool'",
-            "sudo sh -c '/opt/x; /usr/bin/tool'",
-            "xargs sh -c 'echo /usr/bin/tool'",
             "grep -n 'a; tool ls' f",
             "cat <<'EOF'\ntool ls\nEOF",
             "git commit -m \"x\n\ntool ls\"",
         ] {
             assert!(!hit(c), "{c}");
             assert!(!lost(c), "{c}");
+        }
+    }
+
+    /// The known limit of the lean to refusing: after a wrapper a word counts by its last path
+    /// component, quoted or not, so a quoted shell or eval body ending in a path to the name is
+    /// refused.
+    #[test]
+    fn a_quoted_body_ending_in_a_path_to_the_name_is_refused() {
+        for c in [
+            "eval 'echo /usr/bin/tool'",
+            "eval \"echo; /opt/bin/tool\"",
+            "env bash -c 'echo x /opt/tool'",
+            "sudo sh -c '/opt/x; /usr/bin/tool'",
+        ] {
+            assert!(hit(c), "{c}");
         }
     }
 
