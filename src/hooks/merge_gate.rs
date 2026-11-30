@@ -42,7 +42,7 @@ use serde_json::Value;
 const VERB: &str = "a merge or an enqueue goes through makibad: call mcp__makiba__merge with repo, pr and head (the full head of the CI notice); a merge it cannot run (under merge_approval_mode human, or with the gate's warning) the person does in the GitHub web UI";
 
 /// The line this hook holds.
-const LINE: &str = "L-K9";
+const LINE: crate::lines::Id = crate::lines::L_K9;
 
 pub fn check(payload: &Value) -> Result<(), super::Refusal> {
     if super::field(payload, "/tool_name") != "Bash" {

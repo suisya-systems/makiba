@@ -161,7 +161,7 @@ pub fn subcommand_args(flat: &str, target: &str) -> Vec<String> {
 }
 
 /// The line this hook holds.
-const LINE: &str = "L-K3";
+const LINE: crate::lines::Id = crate::lines::L_K3;
 
 pub fn check(payload: &Value) -> Result<(), super::Refusal> {
     let command = super::command(payload);

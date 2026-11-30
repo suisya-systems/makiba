@@ -345,19 +345,15 @@ fn a_project_prepare_commit_msg_hook_refuses_a_test_commit() {
 
 #[test]
 fn lines_md_names_the_hook_as_a_holder_of_l_k9() {
-    let doc = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/lines/L-K9.md"),
-    )
-    .unwrap();
-    let row = doc
-        .lines()
-        .find(|l| l.starts_with("| L-K9 "))
-        .expect("lines.md has the row L-K9");
-    assert!(row.contains("hook commit-msg"), "{row}");
+    use makiba::lines::{self, Holder};
+    // The holders are kept in src/lines.rs (Issue 1127).
+    let held = lines::entry(lines::L_K9).holders;
+    assert!(held.contains(&Holder::Hook("commit-msg")), "{held:?}");
     assert!(
-        row.contains(
-            "tests/test_commit_hook.rs::a_test_commit_with_a_blank_line_before_co_authored_by_is_refused"
-        ),
-        "{row}"
+        held.contains(&Holder::Test {
+            file: "tests/test_commit_hook.rs",
+            func: Some("a_test_commit_with_a_blank_line_before_co_authored_by_is_refused"),
+        }),
+        "{held:?}"
     );
 }

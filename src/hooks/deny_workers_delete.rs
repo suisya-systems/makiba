@@ -61,7 +61,7 @@ pub fn check(payload: &Value) -> Result<(), super::Refusal> {
             .find(|f| !f.is_empty() && command.split('\n').any(|l| l.contains(f.as_str())))
         {
             return Err(super::Refusal::new(
-                "L-K6",
+                crate::lines::L_K6,
                 format!("rm recursive, naming {form}"),
                 format!(
                     "a recursive rm naming {real} could delete other tasks' work; a person deletes there by hand if it must go"

@@ -39,7 +39,7 @@ use super::git_hook::{PROJECT_KEY, git, staged};
 use std::path::Path;
 
 /// The line this check holds: the test-first proof of the acceptance gate.
-const LINE: &str = "L-K9";
+const LINE: crate::lines::Id = crate::lines::L_K9;
 
 /// The trailer key, as the merge gate reads it.
 const KEY: &str = crate::daemon::gate::TRAILER;
@@ -194,7 +194,7 @@ fn read_values(file: &str) -> Result<Vec<String>, String> {
 }
 
 /// The line the design check holds (Issue 337).
-const DESIGN_LINE: &str = "L-K13";
+const DESIGN_LINE: crate::lines::Id = crate::lines::L_K13;
 
 /// Issue 337 (line L-K13): a commit whose message declares a test (a line starting with the key,
 /// spaces or a tab allowed before the colon, case aside; or a trailer git reads under it) is

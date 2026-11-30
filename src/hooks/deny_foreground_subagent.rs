@@ -11,7 +11,7 @@ use super::Refusal;
 use serde_json::Value;
 
 /// The line this hook holds.
-const LINE: &str = "L-K8";
+const LINE: crate::lines::Id = crate::lines::L_K8;
 
 pub fn check(payload: &Value) -> Result<(), Refusal> {
     let tool = super::field(payload, "/tool_name");

@@ -52,7 +52,7 @@ pub fn check(payload: &Value) -> Result<(), super::Refusal> {
         })?;
     match named(command, &crate::base::worker_denies().commands) {
         Ok(Some(name)) => Err(super::Refusal::new(
-            "L-N2",
+            crate::lines::L_N2,
             format!("the command word {name}"),
             format!(
                 "`{name}` is the base's command; no agent role may run it (spec section 1). Ask through the door's tools instead"
@@ -60,7 +60,7 @@ pub fn check(payload: &Value) -> Result<(), super::Refusal> {
         )),
         Ok(None) => Ok(()),
         Err(words::Lost) => Err(super::Refusal::new(
-            "L-N2",
+            crate::lines::L_N2,
             LOST,
             "the command cannot be cut into words, so whether it runs the base's command cannot be read; close its quotes, substitutions and heredocs, or put it in a script file",
         )),

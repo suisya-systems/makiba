@@ -3,10 +3,10 @@
 //! - Every refusal by a makiba hook names the hook, the line it holds (its id in
 //!   docs/design/lines.md) and the part of the command or input that matched, in the form
 //!   `makiba: refused by hook <name> (line <id> in docs/design/lines.md): <reason>. Matched: "<text>"`.
-//!   One refusal per hook verb is checked, and each line id named is a row of lines.md.
+//!   One refusal per hook verb is checked, and each line id named is an entry of src/lines.rs.
 //! - The secret scanner's refusal names the file, line and shape, never the token itself.
-//! - docs/design/lines.md lists every `permissions.deny` rule of the roles' settings, which
-//!   Claude Code refuses with no reason, and says why it stays; no role keeps a rule on
+//! - src/lines.rs (`SILENT_DENY_RULES`) lists every `permissions.deny` rule of the roles' settings,
+//!   which Claude Code refuses with no reason, and says why it stays; no role keeps a rule on
 //!   `git commit` text (Issue 300: git's own prepare-commit-msg and the no-verify hooks hold
 //!   the flag, and name their rule).
 
@@ -16,9 +16,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const ROLES: [&str; 3] = ["worker", "secretary", "curator"];
-
-/// The heading of the section of lines.md that lists the silent deny rules.
-const SILENT_RULES: &str = "## Deny rules that refuse without a reason";
 
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -81,24 +78,11 @@ fn bash(command: &str) -> Vec<u8> {
         .into_bytes()
 }
 
-/// The line ids that are rows of lines.md: one file per line in `docs/design/lines/` (Issue 586).
+/// The ids of the lines and steps, kept in src/lines.rs (Issue 1127).
 fn line_ids() -> Vec<String> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/lines");
-    let mut names: Vec<String> = std::fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n.ends_with(".md"))
-        .collect();
-    names.sort();
-    names
+    makiba::lines::ENTRIES
         .iter()
-        .map(|n| read(&format!("docs/design/lines/{n}")))
-        .collect::<Vec<_>>()
-        .join("\n")
-        .lines()
-        .filter(|l| l.starts_with("| L-"))
-        .filter_map(|l| l.trim_start_matches("| ").split_whitespace().next())
-        .map(String::from)
+        .map(|e| e.id.to_string())
         .collect()
 }
 
@@ -132,7 +116,7 @@ fn check(
         wrong.push(format!("{what}: does not name the line {line}: {err}"));
     }
     if !line_ids().iter().any(|id| id == line) {
-        wrong.push(format!("{what}: {line} is not a row of lines.md"));
+        wrong.push(format!("{what}: {line} is not an entry of src/lines.rs"));
     }
     match matched(&err) {
         Some(m) if m.contains(expect_matched) => {}
@@ -282,16 +266,12 @@ fn deny_rules() -> Vec<String> {
 
 #[test]
 fn lines_md_says_why_each_silent_deny_rule_stays() {
-    let doc = read("docs/design/lines.md");
-    let at = doc
-        .find(SILENT_RULES)
-        .unwrap_or_else(|| panic!("lines.md has no section {SILENT_RULES:?}"));
-    let section = &doc[at..];
-    let section = match section[SILENT_RULES.len()..].find("\n## ") {
-        Some(end) => &section[..SILENT_RULES.len() + end],
-        None => section,
-    };
-    let named: Vec<&str> = section.split('`').skip(1).step_by(2).collect();
+    // The reasons are kept in src/lines.rs (Issue 1127).
+    let named: Vec<&str> = makiba::lines::SILENT_DENY_RULES
+        .iter()
+        .filter(|(_, why)| !why.trim().is_empty())
+        .map(|(rule, _)| *rule)
+        .collect();
     let rules = deny_rules();
     let missing: Vec<&String> = rules
         .iter()
@@ -299,9 +279,9 @@ fn lines_md_says_why_each_silent_deny_rule_stays() {
         .collect();
     assert!(
         missing.is_empty(),
-        "lines.md does not say why these deny rules stay: {missing:?}"
+        "src/lines.rs does not say why these deny rules stay: {missing:?}"
     );
-    // Each rule the section names that looks like a rule is one of the roles' rules.
+    // Each rule it names that looks like a rule is one of the roles' rules.
     let stale: Vec<&&str> = named
         .iter()
         .filter(|n| ["Bash(", "Read(", "Edit("].iter().any(|p| n.starts_with(p)))
@@ -309,7 +289,7 @@ fn lines_md_says_why_each_silent_deny_rule_stays() {
         .collect();
     assert!(
         stale.is_empty(),
-        "lines.md names deny rules no role holds: {stale:?}"
+        "src/lines.rs names deny rules no role holds: {stale:?}"
     );
     // No role keeps a rule on git commit text (Issue 300): such a rule matches a message too.
     let on_commit: Vec<&String> = rules

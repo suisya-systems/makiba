@@ -141,7 +141,7 @@ const PUSH_REASON: &str =
     "git push is the secretary's: report your commits and the secretary pushes them";
 
 /// The line this hook holds.
-const LINE: &str = "L-K2";
+const LINE: crate::lines::Id = crate::lines::L_K2;
 
 fn refuse(matched: impl Into<String>, reason: impl Into<String>) -> Result<(), Refusal> {
     Err(Refusal::new(LINE, matched, reason))

@@ -50,7 +50,7 @@ fn judge(payload: &Value, root: &str, others: &[String]) -> Result<(), Refusal> 
     }
     if root.is_empty() {
         return Err(Refusal::new(
-            "L-K5",
+            crate::lines::L_K5,
             "CLAUDE_PROJECT_DIR unset",
             "CLAUDE_PROJECT_DIR is not set, so the secretary's folder is not known",
         ));
@@ -69,7 +69,7 @@ fn judge(payload: &Value, root: &str, others: &[String]) -> Result<(), Refusal> 
         .any(|l| file == root.join(l) || file == resolve(&root.join(l)))
     {
         return Err(Refusal::new(
-            "L-K5",
+            crate::lines::L_K5,
             path.clone(),
             format!("{path} configures this agent (its settings carry the guard hooks)"),
         ));
@@ -86,7 +86,7 @@ fn judge(payload: &Value, root: &str, others: &[String]) -> Result<(), Refusal> 
     }
     let shown: Vec<String> = folders.iter().map(|d| d.display().to_string()).collect();
     Err(Refusal::new(
-        "L-K5",
+        crate::lines::L_K5,
         path.clone(),
         format!(
             "{path} is outside the secretary's own folders ({}); write only inside them",
