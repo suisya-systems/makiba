@@ -89,7 +89,25 @@ fn check_with(payload: &Value, commit_flag: bool) -> Result<(), Refusal> {
         })
         .collect();
     let mut gits = Vec::new();
+    // The words that set the environment git runs in, by their value with quotes removed: the
+    // leading assignments of each command (also those `env` passes), the arguments of export and
+    // its kin, and the words before git in its own command (`env "HUSKY=0" git ...`, a wrapper
+    // that passes `NAME=value` on). An option's value or a pathspec after git is not one.
+    let mut env: Vec<&str> = Vec::new();
+    for w in &simple {
+        let k = w.iter().take_while(|w| words::is_assignment(w)).count();
+        env.extend(w[..k].iter().map(|w| w.value.as_str()));
+        if w.get(k).is_some_and(|p| {
+            matches!(
+                p.value.as_str(),
+                "export" | "declare" | "typeset" | "local" | "readonly"
+            )
+        }) {
+            env.extend(w[k + 1..].iter().map(|w| w.value.as_str()));
+        }
+    }
     for c in expanded.iter().chain(&written) {
+        env.extend(c.assigns.iter().map(|w| w.value.as_str()));
         let f: Vec<&str> = c.words.iter().map(|w| w.value.as_str()).collect();
         for i in c.calls("git") {
             let git = &f[i..];
@@ -98,6 +116,7 @@ fn check_with(payload: &Value, commit_flag: bool) -> Result<(), Refusal> {
                 continue;
             };
             gits.push(c);
+            env.extend(&f[..i]);
             if let Some(o) = options.iter().find(|o| hooks_config(o).is_some()) {
                 let (key, why) = hooks_config(o).unwrap_or_default();
                 return Err(Refusal::new(LINE, c.shown(), why).at(key));
@@ -134,15 +153,9 @@ fn check_with(payload: &Value, commit_flag: bool) -> Result<(), Refusal> {
     if gits.is_empty() {
         return Ok(());
     }
-    // A switch set by the line's own words: a leading assignment of any of its commands (also
-    // after `env`), an argument of export and its kin, or a `NAME=value` word a wrapper passes on.
-    let mut assigns = words::assignment_words(&simple);
-    for c in expanded.iter().chain(&written) {
-        assigns.extend(c.assigns.iter().cloned());
-        assigns.extend(c.words.iter().filter(|w| words::is_assignment(w)).cloned());
-    }
-    for name in words::assigned_names(&assigns) {
-        if let Some(var) = SWITCHES.iter().find(|v| **v == name) {
+    for value in env {
+        let name = value.split_once(['=', '[', '+']).map(|(n, _)| n);
+        if let Some(var) = SWITCHES.iter().find(|v| Some(**v) == name) {
             let c = gits[0];
             return Err(Refusal::new(
                 LINE,
@@ -194,8 +207,8 @@ fn hooks_config(o: &str) -> Option<(&'static str, &'static str)> {
 /// subcommand: the long options as written, and the first short bundle in which `n` is an option
 /// letter. The value of an option that takes one is skipped, attached (`-mn`, `--message=-n`) or
 /// as the next word (`-m -n`, `--message -n`), and `--` ends the options, so a message or a
-/// pathspec is never read as a flag. A long option git would take by an abbreviation is read as
-/// one without a value.
+/// pathspec is never read as a flag. A long option written as an abbreviation of one that takes a
+/// value takes it too.
 fn options_of<'a>(sub: &str, args: &[&'a str]) -> (Vec<&'a str>, Option<&'a str>) {
     // Per subcommand: short letters whose value is the rest of the word or the next word, short
     // letters whose optional value can only be attached, and long options that take a value.
@@ -267,7 +280,9 @@ fn options_of<'a>(sub: &str, args: &[&'a str]) -> (Vec<&'a str>, Option<&'a str>
         }
         if let Some(name) = w.strip_prefix("--") {
             longs.push(w);
-            if !name.contains('=') && long.contains(&name) {
+            // git takes an abbreviation for the option it names (`--mes` is `--message`); one
+            // that would be ambiguous makes git stop before it runs anything.
+            if !name.is_empty() && !name.contains('=') && long.iter().any(|l| l.starts_with(name)) {
                 k += 1;
             }
             continue;
@@ -434,11 +449,39 @@ mod tests {
             );
         }
         for c in [
+            "git commit --mes '-n'",
+            "git commit --mes -n",
+            "git commit --mess --no-verify",
             "git commit --no-verbose -m x",
             "git merge --no-verify-signatures x",
             "git commit -m x",
         ] {
             assert!(check(&bash(c)).is_ok(), "{c}");
+        }
+    }
+
+    #[test]
+    fn a_switch_is_read_where_it_sets_gits_environment_by_its_unquoted_value() {
+        for c in [
+            "env \"HUSKY=0\" git commit -m x",
+            "env 'SKIP_SECRET_SCAN=1' git push origin x",
+            "export 'HUSKY=0'; git commit -m x",
+            "declare -x \"NO_VERIFY=1\"; git push origin x",
+            "HUSKY=0 git commit -m x",
+            "stdbuf -o0 env HUSKY=0 git commit -m x",
+        ] {
+            assert!(check(&bash(c)).is_err(), "{c}");
+            assert!(check_code_run(&bash(c)).is_err(), "{c}");
+        }
+        for c in [
+            "git commit -m HUSKY=0",
+            "git commit -m 'HUSKY=0 is refused'",
+            "git commit -m x -- HUSKY=0",
+            "git push origin HUSKY=0",
+            "echo HUSKY=0; git commit -m x",
+        ] {
+            assert!(check(&bash(c)).is_ok(), "{c}");
+            assert!(check_code_run(&bash(c)).is_ok(), "{c}");
         }
     }
 }
