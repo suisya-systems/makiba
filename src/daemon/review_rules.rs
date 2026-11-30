@@ -50,7 +50,12 @@ pub fn for_change(
                 if hit.is_empty() {
                     continue;
                 }
-                hit.join(", ")
+                // The names are the worker's: each is written as a JSON string, so no newline or
+                // markup of a name can read as part of a rule.
+                hit.iter()
+                    .map(|h| serde_json::Value::from(*h).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             }
         };
         body.push_str(&format!(
@@ -170,7 +175,7 @@ pub fn rule_paths(text: &str) -> Option<Vec<String>> {
         if block {
             let t = l.trim_start();
             if let Some(item) = t.strip_prefix('-') {
-                globs.extend(split(unquote(item.trim())));
+                globs.extend(split(unquote(uncomment(item))));
                 continue;
             }
             if t.is_empty() || t.starts_with('#') {
@@ -180,7 +185,7 @@ pub fn rule_paths(text: &str) -> Option<Vec<String>> {
         }
         if let Some(v) = l.strip_prefix("paths:") {
             found = true;
-            let v = v.trim();
+            let v = uncomment(v);
             if v.is_empty() {
                 block = true;
             } else if let Some(inner) = v.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
@@ -193,6 +198,21 @@ pub fn rule_paths(text: &str) -> Option<Vec<String>> {
         }
     }
     found.then_some(globs)
+}
+
+/// `s` without a YAML comment (a `#` at the start or after a space, outside quotes), trimmed.
+fn uncomment(s: &str) -> &str {
+    let (mut quote, mut prev) = (None, ' ');
+    for (i, c) in s.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '#') if prev.is_whitespace() => return s[..i].trim(),
+            _ => {}
+        }
+        prev = c;
+    }
+    s.trim()
 }
 
 fn unquote(s: &str) -> &str {
