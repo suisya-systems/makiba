@@ -626,13 +626,22 @@ enum RequestTask {
     Shared(Vec<String>),
 }
 
-/// The run a request names: the string argument `task_id` or `task`; else, for `pending`,
-/// `answer` and `merge`, the task of the pending entry its integer `id` names; else the run whose
+/// The run a request names: the string argument `task_id` or `task`; else, for `send`, the task
+/// of a worker recipient `w-<task>` (Issue 854); else, for `pending`, `answer` and `merge`, the task of the pending entry its integer `id` names; else the run whose
 /// current pull request is its `repo` and `pr`, or the runs when several share it.
 fn request_task(w: &StateWriter, verb: &str, args: &Value) -> rusqlite::Result<RequestTask> {
     if let Some(t) = ["task_id", "task"]
         .iter()
         .find_map(|k| args.get(*k).and_then(Value::as_str))
+    {
+        return Ok(RequestTask::One(t.to_string()));
+    }
+    if verb == "send"
+        && let Some(t) = args
+            .get("to")
+            .and_then(Value::as_str)
+            .and_then(|to| to.strip_prefix(crate::spec::WORKER_AGENT_PREFIX))
+            .filter(|t| !t.is_empty())
     {
         return Ok(RequestTask::One(t.to_string()));
     }

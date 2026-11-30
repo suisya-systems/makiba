@@ -510,6 +510,38 @@ fn a_request_on_a_shared_pull_request_leaves_the_count_unknown() {
     );
 }
 
+/// Issue 854: a send to a worker names its task only through `to` (`w-<task>`); a plain and a
+/// typed send both count for that task, not as unattributed.
+#[test]
+fn a_send_to_a_worker_counts_for_its_task() {
+    let (org, w) = Org::new();
+    run(&w, "t7");
+    let person = issue_key(&w, Role::Person, "person", None, None).unwrap();
+    std::fs::write(org.root.join("config/person.key"), format!("{person}\n")).unwrap();
+    let first = dispatched(&w, "t7", 401);
+    let door = Door::new(w, Arc::new(Stub::new()), "claude_code".into());
+    let w = StateWriter::open(&org.db()).unwrap();
+    let to = makiba::spec::worker_agent_id("t7");
+    ask(&door, &person, "send", json!({"to": to, "text": "plain"}));
+    ask(
+        &door,
+        &person,
+        "send",
+        json!({"to": to, "text": "typed", "typed": true}),
+    );
+    let last = merged(&w, "t7", 30, Some(&"7".repeat(40)));
+    drop(door);
+    drop(w);
+    let r = org.report(first, last);
+    assert_eq!(
+        landed(&r, "t7")["person_requests"],
+        json!({"total": 2, "by_verb": {"send": 2}}),
+        "a plain and a typed send to {to} count for t7: {r}"
+    );
+    assert_eq!(r["unattributed"], 0, "{r}");
+    assert_eq!(unknowns(&r), Vec::<String>::new(), "{r}");
+}
+
 /// Issue 828: runs that share a pull request each get a `pr_merged`; the pull request landed
 /// once, so it is listed once, with every task that shared it, and weighs once in the median.
 #[test]
