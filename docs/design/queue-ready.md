@@ -11,6 +11,9 @@ while a test landed since its base; approved by the person on 2026-11-27 and bui
 Extended by Issue 587 (section 13): a pull request the person queued by hand is no candidate while
 it is in the merge queue, as one with a merge act of makibad is not.
 
+Extended by Issue 585 (section 14): a landing of `scripts/acceptance-check.sh` alone changes what
+the checks check, and a record covers no base tip after a restart.
+
 ## 1. The rule
 
 The person's rule (Issue 475, narrowed on 2026-11-25), which this note states once; the code holds
@@ -20,7 +23,8 @@ repeating the list.
 - A pull request's head is **ready** to ask for the merge queue when its CI passed, it does not
   conflict with its base, and no **landing** since the base of that CI changed **what the checks
   check**.
-- What the checks check: a file under `tests/common/`, `tools/` or `.github/`. Other files under
+- What the checks check: a file under `tests/common/`, `tools/` or `.github/`, or the acceptance
+  checker `scripts/acceptance-check.sh` (Issue 585; the list `landing::CHECKS`). Other files under
   `tests/` do not count. The person narrowed `.github/` to changes that alter which checks run or
   what a check runs (not triggers, concurrency or caching, as PR 473); makibad cannot tell those
   apart reliably without a YAML parser, and the line reader first built for it kept letting YAML
@@ -100,8 +104,8 @@ is:
 4. The result: `B`, `C`, the landings that count (sha and the paths that count), or git's message.
 
 A **first-judgement** reader reads once and sends its result. A **watching** reader (a `ready`
-head) holds `covered`, the base tip its verdict covers (the record's `base_tip`, then each tip it
-found nothing in), and each interval of the PR watch fetches the base again: an unchanged `B`
+head) holds `covered`, the base tip its verdict covers (none at first in a process, Issue 585;
+then each tip it found nothing in), and each interval of the PR watch fetches the base again: an unchanged `B`
 sends nothing; a moved `B` is read whole (`C..B`, step 3) and sent, counting or not. So every move
 of the base is seen, whoever landed it (a pull request makiba never followed, a push by hand), and
 a landing that comes after a fetch is seen by the next one: nothing depends on the order of the
@@ -116,7 +120,7 @@ the reader stopped by the pass):
 | Result | Verdict | Written |
 | --- | --- | --- |
 | merge class `conflict` (no git reading needed) | `update`, reason `conflict` | the event, the `update` command, one notice |
-| a landing counts | `update`, reason `checks_changed` (a path under `CHECKED_PATHS`), else `tests_landed` (only tests, for a head that changes a check; section 12) | the event, the `update` command, one notice |
+| a landing counts | `update`, reason `checks_changed` (a path of `landing::CHECKS`), else `tests_landed` (only tests, for a head that changes a check; section 12) | the event, the `update` command, one notice |
 | nothing counts, first judgement | `ready` | the event, one notice |
 | nothing counts, watching | none | nothing; `covered` is set to `B` in memory |
 | `stale` | none | nothing (a newer head is coming) |
@@ -206,11 +210,13 @@ change is in the test commit and the gate does not read it as an edited test.
 
 ### 4.1 The list
 
-One constant, `CHECKED_PATHS`, `["tests/common/", "tools/", ".github/"]`; a landing's path counts
-when it lies under one of them. Nothing else in code or docs lists the paths: the skill and spec.md
-name the module and this note. The other direction (section 12) uses no list of its own: a head's
-own checks are judged by `landing::is_check_path` (the list `landing::CHECKS`, which the merge
-order of Issue 331 uses too), and a landed test is a path under `ready::TESTS` (`tests/`).
+One list, `landing::CHECKS` (`tools/`, `.github/`, `tests/common/`, `scripts/acceptance-check.sh`),
+which the merge order of Issue 331 uses too; a landing's path counts when `landing::is_check_path`
+accepts it (under a folder of the list, or the checker by its exact path; `ready::checked`, Issue
+585). Until Issue 585 `ready.rs` held a list of its own, `CHECKED_PATHS`, without the checker.
+Nothing else in code or docs lists the paths: the skill and spec.md name the module and this note.
+The other direction (section 12) judges a head's own checks by the same `landing::is_check_path`,
+and a landed test is a path under `ready::TESTS` (`tests/`).
 
 ### 4.2 `.github/`: every change counts
 
@@ -240,8 +246,8 @@ again in that transaction.
 
 Restart: all three are emptied. The candidates are listed again from the ledger: a head with no
 `queue_readiness` is judged once its merge state is read again; a `ready` head gets a watching
-reader whose `covered` starts at the record's `base_tip`, so a landing made while makibad was down
-is read on its first fetch; the failure budget starts again. An `accepted` `update` is run again by
+reader that covers no tip (Issue 585), so its first fetch reads every landing since `C`, a landing
+made while makibad was down included; the failure budget starts again. An `accepted` `update` is run again by
 `Push` after a restart, as today, and `finish` records the head it ends with (3.4).
 
 ## 6. How it meets the merge act (merge-act.md)
@@ -416,7 +422,7 @@ under `CHECKED_PATHS`, else `tests_landed`. The merge gate's sources are not che
 asks for it, the list is for every project, and a gate change that breaks a newly landed test is
 the ordinary combination the queue tests. Section 1's direction is unchanged: `CHECKED_PATHS`
 still does not hold `scripts/acceptance-check.sh` (the Issue's text said it did; the code never
-had it), and that gap is the follow-up of Q3.
+had it), and that gap is the follow-up of Q3 (closed by Issue 585, section 14).
 
 **The owner.** The readiness of sections 2 and 3: the reader computes the own checks in the reading
 it already makes (one more bounded git call), `ready.rs` holds the rule, `prwatch.rs` decides and
@@ -463,8 +469,8 @@ with an act is not. The reasons:
 
 Nothing is lost when the stay ends without a landing (`merge_dequeued`: `left the queue`, `head
 moved`, `closed`): the pull request is a candidate again with its newest record. A `ready` head's
-watching reader starts from the record's `base_tip`, so a landing made during the stay is read then
-and counts as it would have; a `hold` is watched again; a head with no record is a first judgement.
+watching reader covers no tip (section 14), so a landing made during the stay is read then and
+counts as it would have; a `hold` is watched again; a head with no record is a first judgement.
 A stay that ends in `pr_merged` needs nothing.
 
 **The code.** `ready_candidates` skips a followed pull request with `Followed.act` (a queue act of
@@ -479,3 +485,37 @@ by hand or by makibad, is still a peer of the others (queue-overlap.md 3.2 rule 
 landing under `tools/` and a `DIRTY` read while it is in the queue write no decision and no update,
 and leave origin's branch where it is; once the entry leaves the queue without landing, the head is
 `update` (`checks_changed`, watched, naming the landing) with makibad's update command.
+
+## 14. Issue 585: a landing of the acceptance checker alone
+
+Follow-up of section 12's Q3. Design review round 1, reader codex: passed, 1 blocker, 1 minor, each
+answered below. Code is cited at bf7a188.
+
+**What the code did.** `ready::checked` judged a landing's paths against `CHECKED_PATHS`
+(`tests/common/`, `tools/`, `.github/`), which never held `scripts/acceptance-check.sh` although
+`landing::CHECKS` does and CI takes the checker from the base. A landing that changed only the
+checker counted for no head: a head that changes no check had no counted path, and for a head
+that changes a check the checker is not under `tests/`. Such a head was told ready, or stayed
+ready.
+
+**The rule.** `ready::checked` is `landing::is_check_path`: the one list `landing::CHECKS`, the
+checker by its exact path, the folders by prefix. A landing of the checker makes every open
+followed head on an older base `update`, reason `checks_changed`. `CHECKED_PATHS` is gone; every
+path it held is still in `landing::CHECKS`, so nothing that counted stops counting.
+
+**A record of the rule before.** (The design review's blocker.) A `ready` or `hold` record restored
+its `base_tip` as the tip a watching reader covers, and a reading of an unchanged tip reads
+nothing; so a head judged ready before this change, on a tip already past a landing of the checker,
+would stay ready until the base moved again. The record carries nothing that tells which rule
+wrote it, so no record covers a tip now: the first reading of each watched or held head in a
+process reads every landing since `C` (`ready_candidates`); what a reading of this process covers
+is kept in `covered` as before. The cost is one whole reading per watched head per start of
+makibad, or after the head was out of the candidates (a stay in the queue); nothing counting
+writes nothing for a watched head (section 3.3), so no notice repeats. Section 12's
+`own_checks` test of a record is subsumed and removed.
+
+**The declared test.** `tests/queue_ready_checker_landing.rs`: a head that changes no check, on a
+base older than a landing of the checker alone, is updated (`checks_changed`, naming the checker)
+and its new head is told ready; a ready head is revoked when the checker lands; a `ready` record
+with `own_checks` whose base tip lies past such a landing is judged again after a start, the base
+unmoved.
