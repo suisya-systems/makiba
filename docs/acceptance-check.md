@@ -144,6 +144,23 @@ A pull request's head that is its test commit alone runs only its declared tests
 
 `acceptance` fails at T, and is not skipped, so a head that ran only its declared tests never reads as passed: a skipped job reads as passing to branch protection and as `skipping` to makiba's PR watch. At M the checker could only fail anyway (head is the test commit). The declared tests are judged by `acceptance` when the fix is pushed, and that head, like every head past the test commit, runs in full. Tests: [`tests/test_ci_test_commit_scope.py`](../tests/test_ci_test_commit_scope.py) (the `scope` step and the shortened `tests` step run in temporary repositories) and [`tests/test_ci_merge_group.py`](../tests/test_ci_merge_group.py).
 
+## Without a test commit: test-only and refactor-only changes
+
+A pull request that only adds or changes tests, or only restructures code, has no test that fails before it. The owner and the person decided on 2026-12-01 (Issue 1103) that such changes land without one. This checker is unchanged: a pull request with no `Acceptance-Test` trailer prints `ACCEPTANCE: none` and passes. makibad's merge gate (`src/daemon/gate.rs`, `src/daemon/door.rs`) records it as `no_manifest`. Under `merge_approval_mode` `acceptance` it lets such a pull request through, as it does a docs-only one, when one of these holds:
+
+- **Test-only** (`gate::test_only`, git alone). The pull request's own change (from its merge base, renames read as both paths) touches at least one path under `tests/`. Every path it touches is either under `tests/` and not test infrastructure (`INFRA_NAMES`, `INFRA_PREFIXES`), or Markdown or under `docs/`. A change to code, a manifest, `scripts/`, `tools/`, `.github/` or a root config makes it not test-only.
+- **Refactor-only**, declared by the worker and checked by the review. Three conditions:
+  - A commit of the pull request's own (its first-parent line the base cannot reach, merges left out, each commit read alone) carries the trailer `Refactor-Only: <what is restructured and why behaviour is unchanged>`.
+  - The pull request touches nothing under `.github/`.
+  - The passed diff review the gate judges from (of this head, or carried to it over clean merges of the base) was asked to check the claim. A diff round on a head whose own commits carry the trailer tells the reader that every change of behaviour is a Blocker, and records `refactor_claimed: true` on its result. A round run before the trailer was added does not count.
+
+Every other rule of the gate stays. CI must pass at the final head. A code pull request needs a passed, blocker-free diff review of its head. An edit or deletion of an existing test (`edited_tests`) still needs the person (`tests_edited`, or the person's yes at design). Merge order and the language check still apply. The `acceptance_gate` row names the route as `without_test` (`test_only` or `refactor_only`). Under `human` nothing changes. Test: [`tests/gate_without_test.rs`](../tests/gate_without_test.rs).
+
+Limits:
+
+- A change of only `#[cfg(test)]` items in a Rust source file outside `tests/` is a code change, not test-only. It can land as refactor-only, or by the person.
+- Whether a refactor changes behaviour is the reader's judgment, bounded by CI's suite at the head; no test shows it.
+
 ## Merge order
 
 A declared test cannot change after its test commit (rules 2 and 4). So a pull request that adds or tightens a check that test targets must pass would leave every other open pull request with a test commit unable to pass it, as PR 314 (a scan over `tests/` and its helper `tests/common/makibad.rs`) did to PR 315 and PR 316, which were rebuilt. The rule (Issue 331, [`docs/design/merge-order.md`](design/merge-order.md)): such a pull request is not merged while another open pull request has a test commit; it waits until those land, or the person decides otherwise. No check gets an exception.

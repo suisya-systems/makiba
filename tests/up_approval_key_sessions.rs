@@ -3,8 +3,10 @@
 //! organization, so `up` makes the key when no agent may read it. It still does not make it when
 //! a live agent of another organization runs in any session, or when a session cannot be listed.
 //!
-//! The cores are stand-ins on Unix sockets in the base's socket folder under a temporary
-//! `XDG_RUNTIME_DIR`: each answers `hello` with the pinned version and `terminal.list` with a fixed
+//! The cores are stand-ins on the test transport (Issue 945): each publishes its endpoint file at
+//! its session's socket path in the base's socket folder under a temporary `XDG_RUNTIME_DIR`, and
+//! `makiba up` runs with `MAKIBA_TEST_TRANSPORT=tcp`. Every session answers `hello`, so `up` never
+//! needs a socket's peer pid. Each answers `hello` with the pinned version and `terminal.list` with a fixed
 //! list or a fixed error. `claude` and the base's client are stand-in scripts. Only the key step's
 //! lines and the key file are asserted: the steps of `up` after it (a `makibad` subscribing to a
 //! stand-in core) are not under test.
@@ -17,7 +19,6 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::{Arc, Mutex};
@@ -72,7 +73,7 @@ impl Setup {
         fs::create_dir_all(&sockets).unwrap();
         let lists = Arc::new(Mutex::new(0));
         for (session, listing) in sessions {
-            let listener = UnixListener::bind(sockets.join(format!("{session}.sock"))).unwrap();
+            let listener = common::stand_in::listen(&sockets.join(format!("{session}.sock")));
             let listing = Arc::new(listing);
             let lists = lists.clone();
             std::thread::spawn(move || {
@@ -138,7 +139,8 @@ impl Setup {
             .env("XDG_RUNTIME_DIR", self.path("run"))
             .env("HC_BIN", self.path("bin/hc"))
             .env("MAKIBA_DOOR", "none")
-            .env("MAKIBA_PORT", "0");
+            .env("MAKIBA_PORT", "0")
+            .env(common::stand_in::ENV.0, common::stand_in::ENV.1);
         c.output().unwrap()
     }
 }

@@ -10,17 +10,19 @@
 //!   to the secretary, and no second one later; the next start of `makibad` clears it.
 //! - No change, or a file of the same content: nothing.
 //! - A client of the door built from another build than the running `makibad` says so when a call
-//!   fails (the door's socket: these two tests need a Unix socket).
+//!   fails (the door's entrance, reached on the test transport: `MAKIBA_TEST_TRANSPORT=tcp` puts
+//!   an endpoint file where the door's socket would be).
 
 mod common;
 
 use common::makibad;
+use common::stand_in;
+use makiba::transport;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -71,6 +73,7 @@ struct Org {
 
 impl Org {
     fn new(door: bool) -> Org {
+        transport::allow_test_endpoints();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
         for d in ["home", "state", "config", "data", "run", "xdg-state", "bin"] {
@@ -123,7 +126,8 @@ impl Org {
             .env("MAKIBA_PERSON_KEY", self.key_file())
             .env("MAKIBA_PORT", "0")
             .env("MAKIBA_BASE", "stub")
-            .env("MAKIBA_STUB_SUBSCRIBE_DELAY_MS", "0");
+            .env("MAKIBA_STUB_SUBSCRIBE_DELAY_MS", "0")
+            .env(stand_in::ENV.0, stand_in::ENV.1);
         for v in ["MAKIBA_SHARE_DIR", "MAKIBA_WORKERS_DIR", "MAKIBA_DOCS_DIR"] {
             c.env_remove(v);
         }
@@ -246,7 +250,7 @@ impl Org {
         let key = std::fs::read_to_string(self.key_file()).ok()?;
         let mut req = req.clone();
         req["key"] = json!(key.trim());
-        let mut s = UnixStream::connect(self.door_path()).ok()?;
+        let mut s = transport::connect(&self.door_path()).ok()?;
         s.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
         writeln!(s, "{req}").ok()?;
         let mut line = String::new();

@@ -56,10 +56,10 @@ fn check_with(payload: &Value, commit_flag: bool) -> Result<(), Refusal> {
     if command.is_empty() {
         return Ok(());
     }
-    let (segments, assigns) = shell::segments_and_assignments(&command);
-    if let Some((matched, why)) = shell::unreadable_at(&segments, &assigns) {
+    if let Some((matched, why)) = shell::unreadable_at(&command) {
         return refuse(matched, why);
     }
+    let (segments, assigns) = shell::segments_and_assignments(&command);
     for segment in segments.iter().filter(|s| !s.is_empty()) {
         let flat = shell::flat_segment(segment, &assigns);
         let mut subs = ["commit", "push", "merge", "pull", "am"].map(|s| has_git_subcmd(&flat, s));
