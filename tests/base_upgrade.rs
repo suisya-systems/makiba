@@ -6,7 +6,8 @@
 //! the releases are `file://` folders whose archives hold a `herdr-core` script (`--version`
 //! prints its version, `server start` appends `<its path> <version>` to `<root>/start.rec`); the
 //! installed base is `<root>/inst/bin/herdr-core` with `hc` a link to it; the core of a session is
-//! a thread on `<root>/run/herdr-core/<session>.sock` that answers `hello`, `terminal.list`,
+//! a thread on the test transport (Issue 945), its endpoint file at
+//! `<root>/run/herdr-core/<session>.sock`, that answers `hello`, `terminal.list`,
 //! `terminal.kill`, `terminal.rm`, `server.stop` and `events.subscribe`, records every method, and
 //! when it is down starts again with the version a new line of `start.rec` names. The verb runs
 //! with a pseudo-terminal as its standard input; the test reads the question and types the answer.
@@ -21,11 +22,10 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, ErrorKind as IoKind, Read, Write};
-use std::net::Shutdown;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpStream};
 use std::os::fd::FromRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -85,7 +85,7 @@ struct CoreState {
     terminals: Vec<Value>,
     /// Every method called, and `BIND <version>` / `STOPPED` at each start and stop.
     log: Vec<String>,
-    subscribers: Vec<UnixStream>,
+    subscribers: Vec<TcpStream>,
 }
 
 #[derive(Clone)]
@@ -129,8 +129,7 @@ impl Core {
 
     fn bind(&self, version: &str) {
         let _ = fs::remove_file(&self.socket);
-        let listener = UnixListener::bind(&self.socket).unwrap();
-        listener.set_nonblocking(true).unwrap();
+        let listener = common::stand_in::listen(&self.socket);
         let life = {
             let mut s = self.state.lock().unwrap();
             s.version = Some(version.to_string());
@@ -144,22 +143,18 @@ impl Core {
                 if core.state.lock().unwrap().life != life {
                     return;
                 }
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        stream.set_nonblocking(false).unwrap();
+                match listener.try_accept() {
+                    Some(stream) => {
                         let core = core.clone();
                         std::thread::spawn(move || core.serve(stream));
                     }
-                    Err(e) if e.kind() == IoKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => return,
+                    None => std::thread::sleep(Duration::from_millis(5)),
                 }
             }
         });
     }
 
-    fn serve(&self, stream: UnixStream) {
+    fn serve(&self, stream: TcpStream) {
         let mut writer = stream.try_clone().unwrap();
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
@@ -361,7 +356,7 @@ fn core_script(rec: &Path, version: &str, started: &str) -> String {
          \x20   if [ \"$2\" = start ]; then\n\
          \x20     echo \"$(readlink -f \"$0\") {started}\" >> {rec}\n\
          \x20     n=0\n\
-         \x20     while [ ! -S {sockets}/\"${{HC_SESSION:-makiba}}\".sock ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done\n\
+         \x20     while [ ! -e {sockets}/\"${{HC_SESSION:-makiba}}\".sock ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done\n\
          \x20   fi ;;\n\
          esac\n",
         rec = rec.display(),
@@ -485,6 +480,10 @@ impl Setup {
             ),
             ("MAKIBA_DOOR".into(), Some("none".into())),
             ("MAKIBA_PORT".into(), Some("0".into())),
+            (
+                common::stand_in::ENV.0.into(),
+                Some(common::stand_in::ENV.1.into()),
+            ),
         ];
         v.extend(self.extra.lock().unwrap().clone());
         v

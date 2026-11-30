@@ -1,15 +1,16 @@
 //! M1-4: the base's errors arrive as `BaseError` variants, each with the base's own kind, message
 //! and hint. Two things are held. The real base's answer, as hc 0.1.21 gives it
-//! (`{"error": {"code", "message", "data": {"kind", "hint"}}}`, from a stand-in core on a Unix
-//! socket), is read into the variants. And the in-process stand-in `Stub` refuses in the same
-//! variants with the same kinds, so what is tested against it holds on the real base.
+//! (`{"error": {"code", "message", "data": {"kind", "hint"}}}`, from a stand-in core on the test
+//! transport, Issue 945), is read into the variants. And the in-process stand-in `Stub` refuses in
+//! the same variants with the same kinds, so what is tested against it holds on the real base.
+
+mod common;
 
 use makiba::base::stub::Stub;
 use makiba::base::{Base, BaseError, Detail, LaunchSpec, State, TerminalRef, connect_as};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixListener;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -57,7 +58,7 @@ fn handle(w: &World, method: &str, p: &Value) -> Result<Value, Value> {
 fn core() -> Core {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("test.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
+    let listener = common::stand_in::listen(&socket);
     let world = Arc::new(Mutex::new(World {
         states: [
             ("t-blocked", "blocked"),

@@ -1,14 +1,16 @@
 //! Issue 420: `Base::list_session` lists every live terminal of the base's session, whatever its
 //! `makiba.org` tag (docs/design/base-upgrade.md S2), while `list` still lists only this
-//! organization's. On the stand-in, and on the real base against a stand-in core on a Unix socket
-//! that answers `terminal.list` with a fixed list, whatever the params, and records the params.
+//! organization's. On the stand-in, and on the real base against a stand-in core on the test
+//! transport (Issue 945) that answers `terminal.list` with a fixed list, whatever the params, and
+//! records the params.
+
+mod common;
 
 use makiba::base::stub::Stub;
 use makiba::base::{Base, BaseError, LaunchSpec, TerminalRef, connect, connect_as};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -85,7 +87,7 @@ struct Core {
 fn core(items: Value) -> Core {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("test.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
+    let listener = common::stand_in::listen(&socket);
     let params = Arc::new(Mutex::new(Vec::new()));
     let seen = params.clone();
     thread::spawn(move || {

@@ -192,7 +192,7 @@ The table is the English column of the wording table of 2.2: one key per thing s
 | `range.paused` | on hold | `ranges[].status` `paused` | Range card | |
 | `range.ended` | ended | `ranges[].status` `ended`, with `ended_reason` | Range card | |
 | `range.at_a_time` | N at a time | `ranges[].at_once` | Range card | |
-| `range.budget` | N of M tasks started | `ranges[].used.tasks`, `.budget.tasks` | Range card | |
+| `range.budget` | N of M tasks started | `ranges[].used.counted`, `.budget.tasks` | Range card | |
 | `range.hold` | Hold new tasks | `range pause`: nothing new starts, running tasks go on | Range card | |
 | `range.resume` | Start new tasks again | `range resume` | Range card | |
 | `range.end` | End after running tasks | `range end`: nothing new starts, running tasks finish | Range card | |
@@ -407,7 +407,7 @@ The tables below are by role; where a part is drawn is section 2. "Ready to star
 | Part | Read field | State |
 | --- | --- | --- |
 | The range: id, project, status, terms | `ranges[].id`, `.project`, `.status`, `.issues`, `.takes`, `.at_once`, `.approval_mode` | Today |
-| Budget used | `ranges[].budget.tasks`, `.used.tasks` | Today (hours and fixes are belt step 2) |
+| Budget used | `ranges[].budget.tasks`, `.used.counted` | Today (hours and fixes are belt step 2) |
 | Approved when | `ranges[].approved_at` | Today |
 | A proposed range and its read | `ranges[].candidates[]` (`issue`, `title`, `admitted`, `left_out_why`), `.read_id`, `.read_at`, `.read_complete` | Today |
 | What the approval lets in | `ranges[].issues` (every number, never "and N more") and `ranges[].takes` (the condition as written), both whole, over the read and before the button: the read says what the range admits now, the list and the condition say what it may admit later. With `at_once`, `budget.tasks` and `approval_mode` | Today |
@@ -528,7 +528,7 @@ The fixture: `status.json` is one object of `makiba status --json` and `events.j
 | Part | Field | State |
 | --- | --- | --- |
 | The selected range: id, project, status, terms | `ranges[].id`, `.project`, `.status`, `.issues`, `.takes`, `.at_once`, `.budget.fixes` | Given |
-| Tasks and hours used | `ranges[].used.tasks` of `.budget.tasks`; `.used.hours` of `.budget.hours` (null: no hour budget, the meter is not drawn) | Given |
+| Tasks and hours used | `ranges[].used.counted` of `.budget.tasks`; `.used.hours` of `.budget.hours` (null: no hour budget, the meter is not drawn) | Given |
 | Approved when, by whom, merges approved by whom, new Issues let in or asked | `ranges[].approved_at`, `.approved_by`, `.approval_mode`, `.follow_ups` | Given |
 | Which range is selected | `ranges[].status`, `.places`, the runs of its items | Derivable (2.1) |
 | The other ranges' lines | `ranges[]` other than the selected one: id, project, status, `ended_reason`; "1 task left" is its items with a `task_id` whose run is in `runs[]` | Derivable |
@@ -772,7 +772,7 @@ One condition holds for every button: **today the screen can only show the line 
 
 | Feature | Today: source | Missing | Build | Keep or remove |
 | --- | --- | --- | --- | --- |
-| One entry per repository, its range, tasks of budget | `projects[]`, `ranges[]` (`id`, `status`, `used.tasks`, `budget.tasks`) | - | - | Keep |
+| One entry per repository, its range, tasks of budget | `projects[]`, `ranges[]` (`id`, `status`, `used.counted`, `budget.tasks`) | - | - | Keep |
 | The state line ("1 needs you · 3 failed") | derived per project from the rows of the top line | - | - | Keep |
 | Filter by repository | the screen's own, over rows that all carry a project or are the whole organization's (3.5) | - | - | Keep |
 | A proposed replacement beside an active range | `ranges[]` prints both; `range_proposed.replaces` in the events | - | - (layout only) | Keep: the entry lists its ranges when it has two |

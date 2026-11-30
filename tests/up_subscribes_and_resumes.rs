@@ -5,7 +5,8 @@
 //! refuses `events.subscribe` (#661's stand-ins answered only `hello` and `terminal.list`) ends
 //! makibad on its first subscription, and `up` says so; makibad.log names the refusal.
 //!
-//! The core is a stand-in on the base's socket of session `makiba` under a temporary
+//! The core is a stand-in on the test transport (Issue 945), its endpoint file at the place of
+//! the base's socket of session `makiba` under a temporary
 //! `XDG_RUNTIME_DIR` (as tests/up_approval_key_sessions.rs places it), with the shapes of
 //! tests/core_restart_resumes.rs: a launched terminal reports `working` 200 ms later, which
 //! verifies its launch. It runs no program. `claude` and the base's client are stand-in scripts.
@@ -22,7 +23,7 @@ use serde_json::{Value, json};
 use std::cell::Cell;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::{Arc, Mutex};
@@ -67,7 +68,7 @@ struct World {
     next: u64,
     seq: u64,
     /// The subscribers' connections.
-    conns: Vec<UnixStream>,
+    conns: Vec<TcpStream>,
     /// `events.subscribe` is answered with #661's error.
     refuse_subscribe: bool,
     /// How many `events.subscribe` were asked.
@@ -171,7 +172,7 @@ fn handle(shared: &Arc<Mutex<World>>, method: &str, p: &Value) -> Result<Value, 
 }
 
 /// One connection: requests answered one per line; a subscription is kept for notices.
-fn serve(shared: &Arc<Mutex<World>>, stream: UnixStream) {
+fn serve(shared: &Arc<Mutex<World>>, stream: TcpStream) {
     let mut writer = stream.try_clone().unwrap();
     for line in BufReader::new(stream).lines() {
         let Ok(line) = line else { return };
@@ -215,7 +216,7 @@ fn serve(shared: &Arc<Mutex<World>>, stream: UnixStream) {
 
 /// Listen on `socket`; a heartbeat every second to every subscriber.
 fn start_core(socket: &Path, refuse_subscribe: bool) -> Arc<Mutex<World>> {
-    let listener = UnixListener::bind(socket).unwrap();
+    let listener = common::stand_in::listen(socket);
     let world = Arc::new(Mutex::new(World {
         refuse_subscribe,
         ..Default::default()
@@ -339,7 +340,8 @@ impl Setup {
             .env("MAKIBA_PERSON_KEY", self.path("config/person.key"))
             .env("MAKIBA_DOCS_DIR", self.path("docs"))
             .env("MAKIBA_WORKERS_DIR", self.path("workers"))
-            .env("MAKIBA_REPOS_DIR", self.path("repos"));
+            .env("MAKIBA_REPOS_DIR", self.path("repos"))
+            .env(common::stand_in::ENV.0, common::stand_in::ENV.1);
         let out = c.output().unwrap();
         if said(&out).contains("makibad exited at once") {
             self.exited.set(true);

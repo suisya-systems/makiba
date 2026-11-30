@@ -1,6 +1,6 @@
-//! M1-3: `events()` and resync (spec section 6.5). A stand-in core listens on a Unix socket, answers
-//! `events.subscribe` with a snapshot, then pushes `event`, `heartbeat` and `missed` notices, one
-//! JSON message per line. The test can drop every connection, or restart the core with other
+//! M1-3: `events()` and resync (spec section 6.5). A stand-in core listens on the test transport
+//! (Issue 945), answers `events.subscribe` with a snapshot, then pushes `event`, `heartbeat` and
+//! `missed` notices, one JSON message per line. The test can drop every connection, or restart the core with other
 //! terminals and a `seq` that begins again.
 //!
 //! The wire shape here is what the base's own strings describe (a snapshot, then `event`
@@ -8,14 +8,15 @@
 //! field names are makiba's reading of them and are checked on the real base by
 //! scripts/check-events-wire.sh. Positions (`seq`) are compared only within one connection.
 
+mod common;
+
 use makiba::base::{
     Base, BaseError, BaseEvent, State, Status, Terminal, TerminalEvent, TerminalRef, connect,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::net::Shutdown;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
@@ -31,7 +32,7 @@ const NOTHING: Duration = Duration::from_millis(700);
 struct Shared {
     terminals: Vec<Value>,
     seq: u64,
-    conns: Vec<UnixStream>,
+    conns: Vec<TcpStream>,
     down: bool,
 }
 
@@ -42,7 +43,7 @@ struct Core {
     subscribes: Arc<AtomicUsize>,
 }
 
-fn line(stream: &mut UnixStream, v: &Value) {
+fn line(stream: &mut TcpStream, v: &Value) {
     let _ = writeln!(stream, "{v}");
 }
 
@@ -50,7 +51,7 @@ impl Core {
     fn start(terminals: Vec<Value>) -> Core {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("test.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener = common::stand_in::listen(&socket);
         let shared = Arc::new(Mutex::new(Shared {
             terminals,
             ..Shared::default()

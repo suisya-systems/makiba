@@ -7,7 +7,7 @@
 //! of the organization still runs fails its run as #560 makes it; so does a lone worker's restart
 //! (it cannot be told from that worker's loss, a known limit asserted here so a change is seen).
 //!
-//! A stand-in core listens on a Unix socket in a temporary folder and answers makiba's real base
+//! A stand-in core listens on the test transport (Issue 945) in a temporary folder and answers makiba's real base
 //! (`makiba::base::connect_as`), with the shapes of #560's test (tests/kept_terminal_replaced.rs):
 //! a replaced terminal stays `live` with its labels and the shell's argv. Its restart drops every
 //! connection, turns every live terminal into the shell, starts `seq` again and sends no notice.
@@ -24,8 +24,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::net::Shutdown;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -54,7 +53,7 @@ struct World {
     pid: i64,
     seq: u64,
     /// The subscribers' connections.
-    conns: Vec<UnixStream>,
+    conns: Vec<TcpStream>,
     /// Down: a subscription is closed at once.
     down: bool,
     /// A terminal launched now reports `idle`, not `working`: its launch passes the startup
@@ -206,7 +205,7 @@ impl Core {
     fn start() -> Core {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("core.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener = common::stand_in::listen(&socket);
         let world = Arc::new(Mutex::new(World::default()));
         let shared = Arc::clone(&world);
         std::thread::spawn(move || {
@@ -303,7 +302,7 @@ impl Core {
 }
 
 /// One connection: requests answered one per line; a subscription is kept for notices.
-fn serve(shared: &Arc<Mutex<World>>, stream: UnixStream) {
+fn serve(shared: &Arc<Mutex<World>>, stream: TcpStream) {
     let mut writer = stream.try_clone().unwrap();
     let reader = BufReader::new(stream);
     for line in reader.lines() {

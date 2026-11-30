@@ -240,6 +240,7 @@ Additions to the table `Status field` (spec section 12). The `ranges` rows ship 
 | `ranges[].at_once`, `.follow_ups`, `.design_ahead`, `.approval_mode` | `ranges` |
 | `ranges[].budget.tasks`, `.hours`, `.fixes` | `ranges.budget_*` |
 | `ranges[].used.tasks`, `.hours` | runs with the range's `range_id`; hours since `approved_at` |
+| `ranges[].used.counted` | the runs that count toward `budget_tasks` (section 2.1, Issue 927), as the fill counts them (Issue 941) |
 | `ranges[].skipped[]` | `belt_skipped` of the range: `issue`, `reason` |
 | `ranges[].read_at` | the newest `range_read` |
 | `ranges[].approved_by`, `.approved_at`, `.approved_read_at` | `ranges` |

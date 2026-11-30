@@ -330,6 +330,11 @@ jobs:
       - name: Install the toolchain of rust-toolchain.toml
         if: github.event_name == 'pull_request' && needs.scope.outputs.test_commit != 'true'
         run: rustup toolchain install
+      - name: Install the pinned cargo-nextest
+        # A declared test may run `cargo nextest list` (tests/test_transport_profile.rs, Issue 945).
+        # Version and SHA-256 are pinned in the script; nothing is installed unless the digest matches.
+        if: github.event_name == 'pull_request' && needs.scope.outputs.test_commit != 'true'
+        run: bash scripts/install-nextest.sh "$HOME/.cargo"
       - uses: actions/setup-python@v5
         if: github.event_name == 'pull_request' && needs.scope.outputs.test_commit != 'true'
         with:
