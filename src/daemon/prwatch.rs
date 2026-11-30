@@ -1937,9 +1937,12 @@ pub(super) fn followed(c: &Connection, task: Option<&str>) -> Result<Vec<Followe
 
 /// Whether `repo#pr` has a `merge_dequeued` with `why` `unmergeable` (Issue 575: a queue act, or a
 /// stay queued outside makibad with `MAKIBA_UNMERGEABLE_HAND=dequeue`) that nothing has followed
-/// yet: no `pr_merged`, `pr_closed` or `merge_attempted` of it after it, and no `queue_readiness` of it with verdict `ready` or `unknown` made
-/// more than a day ago (so that the secretary can still ask for the merge its ready notice
-/// invites: the `merge` verb requires the pull request to be followed).
+/// yet: no `pr_merged`, `pr_closed` or `merge_attempted` of it after it, and the newest
+/// `queue_readiness` after it of the pull request's current head (Issue 633: a later `hold` or
+/// `update` keeps it followed) is not one with verdict `ready` or `unknown` made more than a day
+/// ago (so that the secretary can still ask for the merge its ready notice invites: the `merge`
+/// verb requires the pull request to be followed). The current head: that of the newest
+/// registration of `repo#pr`, else of its newest watch.
 fn recovering(c: &Connection, repo: &str, pr: i64) -> Result<bool> {
     let of = |t: &str| {
         format!(
@@ -1952,13 +1955,22 @@ fn recovering(c: &Connection, repo: &str, pr: i64) -> Result<bool> {
             "SELECT EXISTS (SELECT 1 FROM events d WHERE d.kind = 'merge_dequeued' AND {d}
                AND json_extract(d.payload_json, '$.why') = 'unmergeable'
                AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id > d.id AND {e}
-                     AND (e.kind IN ('pr_merged', 'pr_closed', 'merge_attempted')
-                          OR (e.kind = 'queue_readiness'
-                              AND json_extract(e.payload_json, '$.verdict')
-                                  IN ('ready', 'unknown')
-                              AND julianday('now') - julianday(e.occurred_at) > 1.0))))",
+                     AND e.kind IN ('pr_merged', 'pr_closed', 'merge_attempted'))
+               AND NOT EXISTS (
+                     SELECT 1 FROM (SELECT q.payload_json, q.occurred_at FROM events q
+                                    WHERE q.id > d.id AND q.kind = 'queue_readiness' AND {q}
+                                      AND lower(json_extract(q.payload_json, '$.head_oid'))
+                                          = lower(coalesce({head},
+                                              (SELECT w.head_oid FROM pr_watches w
+                                               WHERE lower(w.repo) = lower(?1) AND w.pr = ?2
+                                               ORDER BY w.id DESC LIMIT 1)))
+                                    ORDER BY q.id DESC LIMIT 1) n
+                     WHERE json_extract(n.payload_json, '$.verdict') IN ('ready', 'unknown')
+                       AND julianday('now') - julianday(n.occurred_at) > 1.0))",
             d = of("d"),
             e = of("e"),
+            q = of("q"),
+            head = super::belt::pr_head_sql("?1", "?2"),
         ),
         params![repo, pr],
         |q| q.get(0),
