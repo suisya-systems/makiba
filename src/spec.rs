@@ -161,6 +161,8 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.diagnostics",
     "$.error",
     "$.event_id",
+    "$.follow_up",
+    "$.follow_ups",
     "$.generation",
     "$.head",
     "$.head_oid",
