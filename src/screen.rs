@@ -1004,6 +1004,7 @@ fn notready_words(c: &Ctx, kind: &str) -> String {
         "goal_ledger_error" => "notready.goals_error",
         "no_repository" => "notready.no_repo",
         "dependency_unreadable" => "notready.unreadable",
+        "goal_clause_unreadable" => "notready.goal_unreadable",
         other => return other.to_string(),
     };
     c.w.get(key)
