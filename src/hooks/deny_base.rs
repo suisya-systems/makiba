@@ -12,9 +12,10 @@
 //! of a substitution the shell runs included, also in an unquoted heredoc's body). A command is
 //! refused when its program word, after leading assignments, names the base's command, bare or by
 //! a path ending in it. After a wrapper (`WRAPPERS`) or find's `-exec`, every later word counts,
-//! whatever the wrapper's options, so no option needs to be known; there a word written with
-//! quotes that holds a blank or an operator is text (the argument of `bash -c`, `sh -c` or a
-//! quoted `eval`) and is not read. Not read either: a heredoc's body and the arguments of any
+//! whatever the wrapper's options, so no option needs to be known. Right after a shell or `eval`
+//! (`READERS`), a word written with quotes that holds a blank or an operator is a command text
+//! (the argument of `bash -c`, `sh -c` or a quoted `eval`) and is not read; after any other
+//! wrapper a quoted word counts like any other. Not read either: a heredoc's body and the arguments of any
 //! other program (a grep pattern, a commit message). A command the reader cannot cut into words is
 //! refused as such; its text is not read.
 //!
@@ -72,29 +73,37 @@ pub fn named<'a>(command: &str, denied: &'a [String]) -> Result<Option<&'a str>,
     Ok(commands.iter().find_map(|c| first_run(c, denied)))
 }
 
+/// The wrappers that read a quoted argument again as a command text: the shells and `eval`.
+const READERS: &[&str] = &["eval", "bash", "sh", "zsh", "dash", "ksh", "fish"];
+
 /// The first of `denied` that the simple command of `words` runs.
 fn first_run<'a>(words: &[Word], denied: &'a [String]) -> Option<&'a str> {
     let mut wrapped = false;
+    // The last wrapper seen is a shell or eval.
+    let mut reader = false;
     let mut past_command = false;
     for w in words {
         let v = w.value.as_str();
         if past_command {
             // An argument, unless find's -exec family starts a command here.
             wrapped = v.starts_with("-exec") || v.starts_with("-ok");
+            reader = false;
             past_command = !wrapped;
             continue;
         }
         if !wrapped && (words::is_assignment(w) || descriptor_name(w)) {
             continue;
         }
-        if wrapped && text(w) {
+        if reader && text(w) {
             continue;
         }
         if let Some(d) = denied.iter().find(|d| words::names(v, d)) {
             return Some(d);
         }
-        if WRAPPERS.contains(&words::base(v).as_str()) {
+        let base = words::base(v);
+        if WRAPPERS.contains(&base.as_str()) {
             wrapped = true;
+            reader = READERS.contains(&base.as_str());
         } else if !wrapped {
             past_command = true;
         }
@@ -116,16 +125,14 @@ fn descriptor_name(w: &Word) -> bool {
         })
 }
 
-/// True when the word is written with quotes and holds an operator, or a blank while it does not
-/// start as a path (`/`, `./`, `../`, `~/`): a command text a wrapper would read again
-/// (`bash -c '...'`, `eval '...'`), which is not read. A quoted path with a blank
-/// (`'/opt/my tools/hc'`) is a program word.
+/// True when the word, after a shell or eval, is written with quotes and holds a blank or an
+/// operator: a command text the shell or eval reads again (`bash -c '...'`, `eval '...'`), which
+/// is not read. After any other wrapper a quoted word is a word like any other
+/// (`env '/opt/my tools/hc'`).
 fn text(w: &Word) -> bool {
-    let v = w.value.as_str();
-    let path = ["/", "./", "../", "~/"].iter().any(|p| v.starts_with(p));
     w.quoted()
-        && (v.contains(|c: char| ";&|<>()`$".contains(c))
-            || (!path && v.contains(char::is_whitespace)))
+        && w.value
+            .contains(|c: char| c.is_whitespace() || ";&|<>()`$".contains(c))
 }
 
 #[cfg(test)]
@@ -192,6 +199,10 @@ mod tests {
             "find . -exec './my dir/tool' {} ;",
             "sudo \"../a b/tool\"",
             "{fd}>/dev/null tool ls",
+            "env 'my dir/tool' ls",
+            "env '/opt/a;b/tool' ls",
+            "find . -exec 'my dir/tool' {} ;",
+            "env bash -c tool",
         ] {
             assert!(hit(c), "{c}");
         }
@@ -211,6 +222,9 @@ mod tests {
             "eval 'tool ls'",
             "eval 'echo /usr/bin/tool'",
             "eval \"echo; /opt/bin/tool\"",
+            "env bash -c 'echo x /opt/tool'",
+            "sudo sh -c '/opt/x; /usr/bin/tool'",
+            "xargs sh -c 'echo /usr/bin/tool'",
             "grep -n 'a; tool ls' f",
             "cat <<'EOF'\ntool ls\nEOF",
             "git commit -m \"x\n\ntool ls\"",
