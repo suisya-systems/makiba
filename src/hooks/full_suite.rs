@@ -381,9 +381,9 @@ fn word_tokens(w: &Word, pairs: &[String], count: &HashMap<String, usize>) -> Ve
                 .split_whitespace()
                 .map(|v| (kind, v.to_string()))
                 .collect();
-            // A guessed word whose reading leaves no field may still be a widening option (its
-            // name may be set where this reader does not look, by `read` for one).
-            if !fields.is_empty() || kind != Kind::Guess {
+            // A reading that leaves no field may be wrong (the name may be set where this reader
+            // does not look, by `read` for one): the word stays one word, read as if not split.
+            if !fields.is_empty() {
                 return fields;
             }
         }
@@ -534,6 +534,11 @@ mod tests {
             // A reading that leaves no field: `read` sets the name where this reader does not look.
             "X=; read -r X <<< --all-targets; cargo test --lib $X''",
             "X=' '; read -r X <<< --all-targets; cargo test --lib $X''",
+            // The same with an expanded word as the program or the subcommand.
+            "X=; read -r X <<< cargo; $X\"\" test",
+            "X=' '; read -r X <<< cargo; $X\"\" test",
+            "X=; read -r X <<< test; cargo $X\"\"",
+            "X=' '; read -r X <<< test; cargo $X\"\"",
         ] {
             let simple = super::words::simple_commands(full).expect("cut");
             assert!(!super::own_words(&simple).is_empty(), "{full} runs it");
