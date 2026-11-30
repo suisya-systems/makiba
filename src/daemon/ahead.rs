@@ -479,7 +479,8 @@ fn read_of(c: &Connection, project: i64, issue: i64) -> rusqlite::Result<Option<
              JOIN ranges g ON g.id = json_extract(e.payload_json, '$.range_id')
              WHERE e.kind = 'range_read' AND g.project_id = ?1
                AND json_extract(e.payload_json, '$.complete') = 1
-               AND json_type(e.payload_json, '$.design_waits.\"' || ?2 || '\"') IS NOT NULL
+               AND EXISTS (SELECT 1 FROM json_each(e.payload_json, '$.design_waits') j
+                           WHERE j.key = CAST(?2 AS TEXT))
              ORDER BY e.id DESC LIMIT 1",
             rusqlite::params![project, issue],
             |r| Ok((r.get(0)?, r.get(1)?)),
