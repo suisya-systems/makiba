@@ -182,14 +182,16 @@ fn take_lock(dir: &Path) -> Result<File, String> {
     }
 }
 
+/// The heartbeat, a timed autocommit write (Issue 625): one of 1 s or more is logged with this site.
 fn beat(w: &StateWriter) -> Result<(), String> {
-    w.conn()
-        .execute(
+    w.write(|| {
+        w.conn().execute(
             "UPDATE dispatcher SET heartbeat_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = 1",
             [],
-        )
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        )?;
+        Ok(())
+    })
+    .map_err(|e| e.to_string())
 }
 
 fn event(w: &StateWriter, kind: &str, base: &str, version: &str) -> crate::db::Result<()> {
