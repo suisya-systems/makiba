@@ -42,6 +42,18 @@ impl Command {
         self.words.first().map(|w| w.value.as_str()).unwrap_or("")
     }
 
+    /// Where the command's words name the program `name`: the program word, and any later
+    /// word written without quotes (`stdbuf -o0 git push`, a wrapper this reader does not know).
+    /// A quoted word is text, not a program.
+    pub fn calls(&self, name: &str) -> Vec<usize> {
+        self.words
+            .iter()
+            .enumerate()
+            .filter(|(i, w)| (*i == 0 || !w.quoted()) && names(&w.value, name))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
     /// The command as written, its words joined by a blank.
     pub fn shown(&self) -> String {
         self.assigns
@@ -83,8 +95,9 @@ pub fn commands(text: &str) -> Result<Vec<Command>, Lost> {
         let mut expanded = Vec::new();
         for w in words {
             let value = super::shell::expand(&w.value, &pairs);
-            // An unquoted expansion is split into words at blanks, as the shell splits it.
-            if w.raw.contains('$') && !w.quoted() && !is_assignment(&w) && value != w.value {
+            // An unquoted expansion is split into words at blanks, as the shell splits it (the
+            // whole word is split, also its quoted parts: that leans to reading more words).
+            if unquoted_param(&w.raw) && !is_assignment(&w) && value != w.value {
                 expanded.extend(value.split_whitespace().map(|v| Word {
                     raw: w.raw.clone(),
                     value: v.to_string(),
@@ -96,6 +109,30 @@ pub fn commands(text: &str) -> Result<Vec<Command>, Lost> {
         resolve(&expanded, Vec::new(), &mut out, 0)?;
     }
     Ok(out)
+}
+
+/// True when the word as written holds a `$NAME` or `${...}` outside quotes.
+fn unquoted_param(raw: &str) -> bool {
+    let c: Vec<char> = raw.chars().collect();
+    let (mut single, mut double) = (false, false);
+    let mut i = 0;
+    while i < c.len() {
+        match c[i] {
+            '\\' if !single => i += 1,
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            '$' if !single
+                && !double
+                && c.get(i + 1)
+                    .is_some_and(|n| *n == '{' || *n == '_' || n.is_ascii_alphanumeric()) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Every assignment of the simple commands: their leading `NAME=value` words, and the
@@ -280,11 +317,79 @@ fn env_split_string(words: &[Word]) -> Option<Vec<Word>> {
         } else {
             return None;
         };
-        let mut out: Vec<Word> = string.split_whitespace().map(piece).collect();
+        let mut out: Vec<Word> = split_string(&string).iter().map(|s| piece(s)).collect();
         out.extend(words.get(next..).unwrap_or(&[]).iter().cloned());
         return Some(out);
     }
     None
+}
+
+/// The words of an `env -S` string, as GNU env splits it: blanks separate; `'...'` is literal;
+/// `"..."` keeps blanks and takes backslash escapes; outside quotes `\_` separates, `\c` ends
+/// the string, `#` at a word's start begins a comment, and `\n`, `\t` and the like are their
+/// characters.
+fn split_string(s: &str) -> Vec<String> {
+    let c: Vec<char> = s.chars().collect();
+    let mut out = Vec::new();
+    let mut cur: Option<String> = None;
+    let mut i = 0;
+    let escape = |e: char, in_double: bool| match e {
+        'n' => Some('\n'),
+        't' => Some('\t'),
+        'f' => Some('\u{c}'),
+        'v' => Some('\u{b}'),
+        'r' => Some('\r'),
+        '_' if in_double => Some(' '),
+        _ => Some(e),
+    };
+    while i < c.len() {
+        let ch = c[i];
+        match ch {
+            ' ' | '\t' | '\n' => {
+                out.extend(cur.take());
+                i += 1;
+            }
+            '#' if cur.is_none() => break,
+            '\'' => {
+                let w = cur.get_or_insert_with(String::new);
+                i += 1;
+                while i < c.len() && c[i] != '\'' {
+                    w.push(c[i]);
+                    i += 1;
+                }
+                i += 1;
+            }
+            '"' => {
+                let w = cur.get_or_insert_with(String::new);
+                i += 1;
+                while i < c.len() && c[i] != '"' {
+                    if c[i] == '\\' && i + 1 < c.len() {
+                        w.extend(escape(c[i + 1], true));
+                        i += 2;
+                        continue;
+                    }
+                    w.push(c[i]);
+                    i += 1;
+                }
+                i += 1;
+            }
+            '\\' if i + 1 < c.len() => {
+                let e = c[i + 1];
+                i += 2;
+                match e {
+                    '_' => out.extend(cur.take()),
+                    'c' => break,
+                    _ => cur.get_or_insert_with(String::new).extend(escape(e, false)),
+                }
+            }
+            _ => {
+                cur.get_or_insert_with(String::new).push(ch);
+                i += 1;
+            }
+        }
+    }
+    out.extend(cur);
+    out
 }
 
 /// When `words[0]` is a wrapper, how many words to skip to its program word (all of them when it
@@ -294,7 +399,8 @@ fn wrapper(words: &[Word]) -> Option<usize> {
     // The options that take the next word as their value.
     let valued: &[&str] = match base(w).as_str() {
         "env" => &["-u", "--unset", "-C", "--chdir", "-S", "--split-string"],
-        "command" | "builtin" | "nohup" | "eval" | "time" => &[],
+        // `!` after `time` negates the pipeline; the command follows it.
+        "command" | "builtin" | "nohup" | "eval" | "time" | "!" => &[],
         "exec" => &["-a"],
         "sudo" => &[
             "-u",
@@ -1013,9 +1119,17 @@ fn ansi_c(body: &str) -> Result<String, Lost> {
                 continue;
             }
         };
-        let code = code.ok_or(Lost)?;
+        let mut code = code.ok_or(Lost)?;
+        if matches!(e, '0'..='7' | 'x') {
+            // An octal or hex escape is one byte: bash wraps a larger octal value.
+            code &= 0xff;
+        }
         out.push(char::from_u32(code).ok_or(Lost)?);
         i += n;
+    }
+    // Bash ends the quoted text at a NUL.
+    if let Some(end) = out.find('\0') {
+        out.truncate(end);
     }
     Ok(out)
 }

@@ -201,12 +201,12 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
         if alias.any_line(&defs.join(" ").replace(['"', '\'', '\\'], "")) {
             return refuse_at(c.shown(), "alias", ALIAS_REASON);
         }
-        if git && git_push(&f) {
+        if c.calls("git").into_iter().any(|i| git_push(&f[i..])) {
             return refuse_at(c.shown(), "push", PUSH_REASON);
         }
         let mut verdicts = Vec::new();
-        if words::names(program, "gh") {
-            classify_at(&f, 0, &f.join(" "), &mut verdicts);
+        for i in c.calls("gh") {
+            classify_at(&f, i, &f[i..].join(" "), &mut verdicts);
         }
         if words::names(program, "rg") && rg_pre_gh(&f) {
             verdicts.push("rg-pre-runs-gh".into());
@@ -789,6 +789,19 @@ mod tests {
             "$'\\147h' pr merge 1",
             "$'g\\u0068' pr merge 1",
             "$'\\x67\\x68' pr merge 1",
+            // Round 2 of the diff review.
+            "env -S \"'git' push\"",
+            "env -S '\"gh\" pr merge 1'",
+            "env -S 'git\\_push'",
+            "$'git\\0ignored' push",
+            "$'\\547it' push",
+            "time ! git push",
+            "time -p ! gh pr merge 1",
+            "P='gh pr merge'; $P\"\" 1",
+            "P='git push'; \"\"$P",
+            // A program this reader does not know as a wrapper, before git or gh as a word.
+            "stdbuf -o0 git push",
+            "setsid gh pr merge 1",
         ] {
             assert_eq!(code(command), 2, "{command}");
         }

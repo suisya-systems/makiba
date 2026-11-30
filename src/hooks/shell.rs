@@ -1128,11 +1128,11 @@ pub fn unreadable_at(command: &str) -> Option<(String, String)> {
         return unreadable_text(&segments, &assigns);
     };
     let commands = super::words::commands(command).unwrap_or_default();
-    for c in &commands {
-        if plain_git(c.program()) != "git" {
-            continue;
-        }
-        let words = &c.words;
+    for (c, at) in commands
+        .iter()
+        .flat_map(|c| c.calls("git").into_iter().map(move |i| (c, i)))
+    {
+        let words = &c.words[at..];
         let mut j = 1;
         while j < words.len() && words[j].value.starts_with('-') {
             j += if git_takes_value(&words[j].value) {
