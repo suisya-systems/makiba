@@ -98,6 +98,9 @@ enum Kind {
     /// One word the shell expands (a `$NAME`, a substitution): it may be any word, but it never
     /// narrows the run.
     Exp,
+    /// A quoted expansion of a name the command assigns more than once: one word whose value is
+    /// a guess, so it may be any word, a widening option too, but it never narrows the run.
+    Guess,
     /// An unquoted expansion of a name the command assigns more than once: which value it has is
     /// a guess, so it may be any run of words, but it never narrows the run.
     Any,
@@ -178,7 +181,7 @@ fn suite(w: &[Tok]) -> bool {
     i += 1;
     match program.k {
         Kind::Any => targets(&w[i..]),
-        Kind::Exp => cargo(w, i) || nextest(w, i),
+        Kind::Exp | Kind::Guess => cargo(w, i) || nextest(w, i),
         Kind::Lit => match base(program.v) {
             "cargo" => cargo(w, i),
             "cargo-nextest" => nextest(w, i),
@@ -211,7 +214,7 @@ fn cargo(w: &[Tok], i: usize) -> bool {
     match sub.k {
         Kind::Any => targets(&w[i + 1..]),
         // `cargo $X` may be `cargo test`; the words after it are then its arguments.
-        Kind::Exp => targets(&w[i + 1..]),
+        Kind::Exp | Kind::Guess => targets(&w[i + 1..]),
         Kind::Lit => match sub.v {
             "test" | "t" => targets(&w[i + 1..]),
             "nextest" => run(w, i + 1),
@@ -252,9 +255,9 @@ fn targets(w: &[Tok]) -> bool {
     // Cargo selects the union of the targets named: `--all-targets` or `--tests` beside a narrowing
     // option still runs every test target. An expanded word widens by its value, a guessed one
     // may be either.
-    let wide = w[..end]
-        .iter()
-        .any(|x| x.k == Kind::Any || matches!(x.v, "--all-targets" | "--tests"));
+    let wide = w[..end].iter().any(|x| {
+        matches!(x.k, Kind::Any | Kind::Guess) || matches!(x.v, "--all-targets" | "--tests")
+    });
     let narrowed = w[..written].iter().any(|x| {
         NARROW
             .iter()
@@ -347,7 +350,9 @@ fn expanded_names(value: &str) -> Vec<&str> {
 
 /// The words of one written word `w` as this hook reads them.
 fn word_tokens(w: &Word, pairs: &[String], count: &HashMap<String, usize>) -> Vec<(Kind, String)> {
-    if !w.value.contains(['$', '`']) {
+    // An assignment stays one: whatever its value, the shell does not split it, and it is not
+    // the program.
+    if !w.value.contains(['$', '`']) || words::is_assignment(w) {
         return vec![(Kind::Lit, w.value.clone())];
     }
     let unquoted = !w.raw.contains(['"', '\'']);
@@ -358,8 +363,9 @@ fn word_tokens(w: &Word, pairs: &[String], count: &HashMap<String, usize>) -> Ve
         return vec![(Kind::Any, w.value.clone())];
     }
     if w.raw.contains('\'') || guessed {
-        // What a single quote keeps, or which value a name has, is not known: one word.
-        return vec![(Kind::Exp, w.value.clone())];
+        // What a single quote keeps, or which value a name has, is not known: one word, which
+        // may be a widening option.
+        return vec![(Kind::Guess, w.value.clone())];
     }
     let value = super::shell::expand(&w.value, pairs);
     if unquoted && value != w.value {
