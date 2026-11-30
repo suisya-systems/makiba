@@ -14,15 +14,15 @@
 //! a path ending in it. After a wrapper (`WRAPPERS`) or find's `-exec`, every later word counts
 //! by its last path component, quoted or not, whatever the wrapper's options, so no option needs
 //! to be known. A word is never searched inside: the argument of `bash -c`, `sh -c` or a quoted
-//! `eval` is one word, and `bash -c 'hc ls'` passes since that word is not the name. Not read
+//! `eval` is one word, and `bash -c '<name> ls'` passes since that word is not the name. Not read
 //! either: a heredoc's body and the arguments of any other program (a grep pattern, a commit
 //! message). A command the reader cannot cut into words is refused as such; its text is not read.
 //!
 //! Known limits: a command inside a quoted `bash -c`, `sh -c`, `eval` or `env -S` argument, a
 //! script file, `source`, an alias, and a name built by expansion are not seen; there the
 //! sandbox's refusal of the base's socket and folders holds the line. It leans to refusing: an
-//! argument of a wrapper's option that names the base's command (`sudo -u hc ls`), and a quoted
-//! shell or eval body whose last path component is the name (`eval 'echo /usr/bin/hc'`), are
+//! argument of a wrapper's option that names the base's command (`sudo -u <name> ls`), and a
+//! quoted shell or eval body whose last path component is the name (`eval 'echo /usr/bin/<name>'`), are
 //! refused.
 
 use super::words::{self, Word};
