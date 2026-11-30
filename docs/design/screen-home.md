@@ -1,0 +1,175 @@
+# Where the screen's code lives (Issue 52)
+
+Status: a study for Issue 52, 2026-11-30. A proposal for the owner. Nothing is decided here, and nothing is built or moved.
+
+Readers: the person and the owner. Every fact carries its source next to it, as a path with its line, or a document and its section. A sentence marked *(judgment)* is the writer's reading, with no source behind it. A point marked **not established** needs something this repository does not hold, mostly herdr-app's own code, which is not a repository registered with makiba and could not be read.
+
+## 1. The question
+
+Issue 52 moves the projects the Japanese organization serves. Its title in the repository's Issue table is "Move the projects claude-org-ja serves" (`issues/M7-3.md`, line 1; `issues/index.md`, line 98). That `M7-3` is GitHub's Issue 52 is taken from the request; this repository does not record GitHub numbers for the `M*` files (**not established** here). The owner named the screen as its first subject (Issues 712, 721, 722 and the design of 713) and sees the screen as, in a sense, a project outside makiba: the mod side of herdr-app (the owner's decision of 2026-11-30, as relayed).
+
+Three things are asked:
+
+1. Does the screen's code belong in the makiba repository or in a repository of its own?
+2. For each answer, the steps: which Issues move or stay, what is registered, where the goal ledger goes, and which steps need the owner's key, the owner's GitHub settings or the person's screen.
+3. What about the screen's words or layout the owner must decide.
+
+## 2. The facts
+
+### 2.1 The screen has two parts today, and only one is built
+
+- **The model is built, in makiba's binary.** `src/screen.rs` holds `screen::model(status, now_ms, words)` and `screen::history(events, words)`. It is a pure function of what `makiba status --json` prints, with no table, no file and no clock (screen.md section 11, line 860). It is a module of the makiba crate (`src/lib.rs`, line 14). Its declared test is `tests/screen_model.rs` (screen.md line 860).
+- **The words are carried in the binary.** The wording tables are `roles/locale/screen/en.tsv` and `ja.tsv`, "carried in the binary" (screen.md line 860). A key missing from the chosen language falls back to English, and a key missing from both is shown by its own name (`src/screen.rs`, lines 80 to 86).
+- **Nothing calls the model yet.** "Nothing calls it yet: the frame (step 2) waits for probe P17" (screen.md line 860). No verb prints the model: `src/cli.rs` has no `screen` verb (grep for `screen` in `src/cli.rs` finds only a comment at line 348 about a worker's terminal).
+- **The model leaves the layout to the frame.** "Not in the model: the layout, the top line's widths, the filter by project, the selected view and 'asked by you N min ago'. These belong to the frame" (screen.md line 876).
+- **The frame is step 2 of the build order**: "The frame chosen in step 0 (the page behind `makiba screen`, or the app's), read-only" (screen.md section 7, line 719).
+
+### 2.2 What the decision of Issue 713 says about the frame
+
+- The conversation region is a panel at the foot of the centre column; it shows the secretary's terminal and nothing else (screen.md section 3.4, line 463).
+- "What the screen holds: only the line. [...] The panel itself, the terminal at half or whole, can be left to the frame: in herdr-app, a pane of the app that shows the secretary's terminal under the screen's region. The screen asks the frame to open, resize or close it, and is told when the frame closed it. The note is written so that either the screen or the frame may draw the panel" (screen.md line 504).
+- The way back from the terminal by keyboard is the frame's: "In herdr-app it is the pane's own keys for moving the focus between panes [...] A frame that has no such key cannot hold the panel" (screen.md line 506).
+- Opening the panel moves nothing outside the centre column: "'Failures' in the right column does not move, and neither does anything else outside the centre column (the sidebar, the top line, the band of the whole organization)" (screen.md section 3.4, "Open", line 478 and the list under it).
+
+### 2.3 What makiba's record says about herdr-app's mods
+
+- **Where the screen runs is still written as not decided** (screen.md section 5, line 660), and "What makiba ships" in herdr-app is "Whatever the app loads; not known" (screen.md line 667).
+- **Probe P17 measured it on 2026-11-26** (probes.md P17, line 434; result `docs/design/probes/p17-issue-404.md`): M1 yes (an addition of herdr-app ran `makiba status --json` on the base and showed it refreshed), M2 yes by `extension` (the addition ran a person's verb, recorded as actor `person`), M3 no ("an addition of herdr-app has no web view").
+- **By the rule of screen.md section 5**, "M1 passes and M3 does not: the screen is built for the app; the page is not built" (screen.md line 682). screen-acts.md names this outcome B and records the person's decision of 2026-11-27 that the screen stays read-only (screen-acts.md section 3, "The measured outcome: B", lines 47 to 53).
+- **What a mod is** (probes.md line 434, M4): "an addition is a folder of `mod.json` and `main.js` in the app's `mods/` folder, checked with `herdr-app check`". It is started by a click, the command palette or `keys.json`, and also by another local program through `herdr-app do` (`docs/design/probes/p17-issue-404.md`, line 3).
+- **The one mod makiba holds is P17's trial**, kept as a probe tool: `scripts/probes/p17-addition/makiba-p17/` with `mod.json` and `main.js`, "a probe tool, not part of makiba" (`scripts/probes/p17-addition/README.md`, line 3). It is installed by copying the folder into `<app home>/mods/` and checking it with `herdr-app check` (README lines 12 and 13). Its `main.js` is JavaScript that imports `gpui-kit`, `gpui-base` and `herdr` (`main.js`, lines 7 to 9) and runs `makiba` through `exec` (README line 20). Its `mod.json` declares a dock place, a size and a palette command that opens it with `pane.split` (`mod.json`, lines 1 to 7). It was checked in this repository "for syntax only (`node --check`)" (README line 40).
+- **A mod cannot read makiba's records directly**: "a herdr mod cannot read the records, so a screen over them [...] is built on `makiba status` or its own reader" (plan.md section 7 table, line 264).
+- **makiba pins herdr-core, not herdr-app**: the base's version is "pinned to one patch release" (plan.md line 244). P17 ran on herdr-app 0.1.18 (probes.md line 434). makiba's record states no pin or supported range for herdr-app (grep over `docs/`; **not established** whether one is needed).
+- **No agent may run herdr-app or touch its folder.** The worker's settings deny `Bash(herdr-app:*)` and `Read`/`Edit` of `~/.config/herdr-app/**`, and the sandbox denies reading that folder (`roles/worker/settings.json`, lines 6, 9, 10 and 96). This is line L-N1, "No agent writes the base's trusted code" (`docs/design/lines/L-N1.md`, line 3), and L-N9 (`docs/design/lines/L-N9.md`, line 3). So a worker can write a mod's files in a repository, but cannot run `herdr-app check`, install it or see it run; only the person can.
+- **The earlier herdr-app mod notes were not carried** from claude-org-ja: "drop as features (they were notes, with no code); keep as history" (not-carried.md N29, lines 244 to 249).
+- **Not established from makiba's record**: whether a mod can split a pane *inside* its own region (under a chosen column of its own layout) or only beside or under the whole mod; which `pane.split` directions exist (P17's mod uses `"direction": "right"`, `mod.json` line 5); whether a mod can be told that the person closed a pane; and how herdr-app versions its mod API. Each needs herdr-app's own code or documentation.
+
+### 2.4 The three Issues as makiba's record shows them
+
+The Issue bodies of 712, 721 and 722 are on GitHub and could not be read here. What the repository shows:
+
+- **712, a screen word for `goal_clause_unreadable`.** The model maps six `left_out` kinds to words and returns the record name for any other kind (`src/screen.rs`, `notready_words`, lines 999 to 1009). `goal_clause_unreadable` is a `left_out` kind (spec.md line 862), so today the screen would show the bare record name, against the rule that none of makiba's own terms reach a view (screen.md section 7, step 1, line 718). The work is a key in `roles/locale/screen/*.tsv` and one arm in `notready_words`: makiba code.
+- **721, the screen model's band.** The band of the whole organization is decided (screen.md section 2, round 5, line 74 and the bullet after it; the region table, line 89). Its word `band.whole` is in the wording table of 2.4 (screen.md line 262) but in neither `.tsv` file (grep for `^band` in `roles/locale/screen/`). The band is the model's work (which rows it holds, at most two lines, "and N more"): makiba code.
+- **722, the conversation panel frame.** By screen.md line 504, the line and its states are the screen's, and the panel can be the frame's pane. The words `conv.*` of the line are in the table of 2.4 (screen.md lines 250 to 261) and in neither `.tsv` file (grep for `^conv` in `roles/locale/screen/`). Whether Issue 722's body asks for the model's line, the frame's pane or both is **not established**: it needs the Issue's body.
+- **Cross-repository dependencies are not read.** A dependency line naming an Issue of another repository leaves the candidate out as `dependency_unreadable` (spec.md section 5.8, line 509). So an Issue in a screen repository cannot write `Depends on suisya-systems/makiba#N` and still be taken by a range.
+
+### 2.5 What registering a repository takes (makiba's docs)
+
+- `makiba project <slug> <OWNER/NAME> [--hosts <hosts>]` registers a project and has `makibad` clone it. The secretary may name only a repository whose owner is in `allowed_repo_owners`; the person may name any. Only the person may give `--hosts` (`docs/design/spec/verbs/project.md`, line 3).
+- `allowed_repo_owners` is the organization's comma list, set by the person with `makiba config set` (`docs/design/spec/verbs/config.md`, line 3). The self-hosting run allowed the owner `suisya-systems` at its `register` stage (`docs/runbooks/self-hosting.md`, line 45). A `set` stores the list as given, so adding an owner means typing the whole list (config.md line 3: "a comma list [...] stored as a `config_set` event") *(judgment: read as a replacement, not an append)*.
+- A project's `network_hosts`, `required_checks` and `artifact_language` are set by the person with `makiba config set <key> --project <slug> ...` (config.md line 3; `artifact_language` defaults to `en`, spec.md line 960).
+- The goal ledger is the operator's file at `<goals>/<owner>/<repo>.md`, placed with the verb `goal` (`docs/design/spec/verbs/goal.md`, line 3); "no repository holds a copy (Issue 706)" (`docs/runbooks/self-hosting.md`, line 33). The secretary drafts it with the skill `goal-setup` and places it "only when the person, in their own terminal line, says to place this draft" (`skills/goal-setup/SKILL.md`, lines 50 and 52).
+- An Issue names its clause in a `## Goal clause` section as one list line `- G<number> <heading>` from its project's ledger; without it the Issue is left out as `goal_clause_unreadable` (`skills/issue/SKILL.md`, line 22).
+- A range is proposed with `makiba range propose --project <slug> --issues <n,n> ...` and approved by the person's key only, with `--read` and `--mode` (`docs/design/spec/verbs/range.md`, line 3).
+- No verb unregisters a project (`docs/runbooks/self-hosting.md`, line 11).
+- One repository can be registered by several projects (Issue 415; screen.md line 3, "After Issue 415"); the goal ledger is per repository, not per project (goal.md line 3, `<goals>/<owner>/<repo>.md`).
+
+## 3. The options
+
+### A. Everything in the makiba repository
+
+The model and words stay where they are; the frame, a herdr-app mod, is a folder in the makiba repository (for example `herdr-app/makiba-screen/`, as P17's trial sits under `scripts/probes/`).
+
+- For: one pull request can change the model and the frame together; makiba's ledger and gate already serve it; there is a precedent (P17's mod).
+- Against: the mod is not part of the one binary that goal G10 names ("It installs as one binary", `tools/build_issues.py`, line 21), so makiba would ship two things from one repository, and it is installed by the person by hand either way (2.3). makiba's checks are a Rust test suite; the mod would have no test of its own there beyond a syntax check (README line 40) *(judgment)*. It ties a herdr-app version, which makiba does not pin, to makiba's release *(judgment)*. It is the opposite of the owner's reading of the screen as the mod side of herdr-app.
+
+### B. Everything in a repository of its own
+
+The model, the words and the frame all leave makiba.
+
+- Against, and decisive *(judgment)*: the model is a Rust module of the makiba crate with its test there (2.1), and the mod is JavaScript that can reach makiba only by running `makiba` (2.3). Moving the model out would mean rewriting it in the mod's language or shipping a second binary, and the screen's read rules ("the screen states nothing `makibad` could state", screen.md section 6, line 709) would then be held in two languages. Issues 712 and 721 are model and word work (2.4), so they would move with nothing to build on.
+
+### C. Split: the model and words stay in makiba; the frame is a repository of its own (recommended)
+
+- makiba keeps `src/screen.rs`, `roles/locale/screen/*.tsv`, the read surface and their tests. Issues 712 and 721 stay in makiba.
+- A new repository holds the herdr-app mod: `mod.json`, `main.js`, its install notes, and the pane of the conversation panel (the frame's half of Issue 722).
+- The contract between them is one new makiba verb that prints the model as JSON (for example `makiba screen --json`), and the fixed argument vectors of screen-acts.md section 2. That verb does not exist (2.1) and is a new makiba Issue *(judgment: without it the mod would have to re-implement the model or fold `status --json` itself, which screen.md section 6 calls a stopgap, line 709)*.
+
+### D. A second project on the makiba repository
+
+Register a project `screen` on `suisya-systems/makiba` beside `makiba` (Issue 415 allows it, 2.5). It gives the screen its own filter, network hosts and ranges, but shares the repository's Issues and its one goal ledger (2.5), so it separates nothing the owner asked to separate *(judgment)*. Not recommended; listed because it is the one form makiba already supports with no new repository.
+
+## 4. The recommendation
+
+**Option C.** Reasons:
+
+1. The decision of Issue 713 already draws the line at the same place: the screen holds the line, and the panel can be the frame's pane (screen.md line 504). The frame side is the part that is specific to herdr-app.
+2. The two halves differ in language, runtime, install and check: the model is Rust in the one binary with a declared test (2.1); a mod is a folder of `mod.json` and `main.js` installed into the app's `mods/` and checked with `herdr-app check` on the person's machine (2.3).
+3. Workers cannot run or install a mod (`roles/worker/settings.json`, lines 6, 9, 10 and 96), so the mod's repository needs the person's hand for every real check in any option; keeping it apart keeps makiba's own gate free of a check only the person can run *(judgment)*.
+4. It matches the owner's reading that the screen's frame is the mod side of herdr-app.
+
+What C costs: one more repository to register, a ledger to place, and an order between two repositories that the range reader does not follow (2.4: a cross-repository dependency is `dependency_unreadable`), so the order is held by the order of ranges, not by `Depends on` lines *(judgment)*.
+
+## 5. The steps
+
+Legend for who does each step: **person** (typed in the person's login shell with the person key), **owner-GitHub** (the owner's GitHub account or settings), **owner-key** (the owner's approval key), **secretary** (through the door's tools), **person-screen** (on the machine where herdr-app runs).
+
+### 5.1 Under option C (recommended)
+
+1. **owner**: decide the repository's name and owner (question W4 below). If its owner is not `suisya-systems`, step 4 adds it.
+2. **owner-GitHub**: create the repository with a default branch and the branch protection and required checks the owner wants. makiba's docs hold no procedure for a new repository's GitHub settings; makiba's own `main` requires `tests`, `lint`, `real-base` and `acceptance` (acceptance-approval.md section 1.1). Whether the new repository uses the acceptance job and the owner's signed approvals (owner-key) depends on `merge_approval_mode`, which is the organization's, not a project's (status.md line 3: `makibad`'s mode). **Not established**: how an `acceptance` check would be set up for a repository with no Rust suite.
+3. **person**: `makiba config get allowed_repo_owners` and check that the owner of step 1 is listed (config.md line 3).
+4. **person**, only if it is not: `makiba config set allowed_repo_owners <every owner already listed>,<the new owner>` (config.md line 3).
+5. **person** (or **secretary** with the `project` tool once the owner is allowed, without `--hosts`): `makiba project <slug> <OWNER/NAME> [--hosts <hosts>]` (project.md line 3). `makiba status` then lists the project (`docs/design/spec/verbs/status.md`, line 3). A mod imports what the app provides (`main.js`, lines 7 to 9), so no network host may be needed *(judgment; not established until the first task)*.
+6. **person**, optional: `makiba config set required_checks --project <slug> <checks>` to match step 2, and `makiba config set artifact_language --project <slug> en` if the default is not wanted (config.md line 3; spec.md line 960).
+7. **secretary with the person**: run the `goal-setup` skill for `<OWNER/NAME>`; the secretary proposes three to five clauses as states and asks one at a time (SKILL.md sections 4 to 6). **person**: say in their own terminal line to place the checked draft (SKILL.md line 50). The file lands at `<goals>/<owner>/<repo>.md` (goal.md line 3). A clause such as "the person reads the organization's state and answers from herdr-app without a terminal command" is a candidate *(judgment; the clauses are the person's)*.
+8. **makiba, first**: open the makiba Issue for the verb that prints the model (section 3, C). Issues 712 and 721 stay in makiba; each must name a clause of makiba's ledger under `## Goal clause` (SKILL.md line 22).
+9. **Issue 722**: read its body. If it holds model work (the line's states from `terminals[]` and `pending[]`, screen.md line 465 onward) and frame work (the pane), split it: the model half stays in makiba as an Issue, the frame half goes to the new repository. **owner-GitHub**: move the frame half either by GitHub's Issue transfer (keeps its comments; a GitHub feature, not in makiba's docs) or by closing it in makiba with a link and opening it anew. Either way, rewrite each `#N` that names a makiba Issue as `suisya-systems/makiba#N`, add the new ledger's `## Goal clause`, and write no `Depends on` line naming a makiba Issue (spec.md line 509).
+10. **secretary**: propose ranges in order: first makiba's (`makiba range propose --project makiba --issues <712>,<721>,<the verb's Issue>[,<722's model half>] ...`), then, after it lands, the screen repository's (`--project <slug> --issues <its Issues>`) (range.md line 3). **person**: approve each with `makiba range approve <id> --read <read id> --mode <mode>` (range.md line 3).
+11. **person-screen**: for each mod pull request, copy the folder into `<app home>/mods/`, run `herdr-app check`, and try it, as P17's README says for its trial (README lines 12 to 14 and 40). No worker can do this step (2.3).
+12. **makiba docs**: once the owner decides, record in screen.md section 5 that the frame is herdr-app (P17 outcome B), and add a line to `docs/runbooks/herdr-app.md` naming the mod's repository and how it is installed.
+
+### 5.2 Under option A
+
+1. Issues 712, 721 and 722 stay in makiba, each with a `## Goal clause` naming a clause of makiba's ledger (SKILL.md line 22). Nothing is registered and no ledger is placed.
+2. **makiba**: the same verb Issue as in C, step 8 (the mod still reaches the model only through `makiba`).
+3. **secretary**: `makiba range propose --project makiba --issues 712,721,<the verb's Issue>,722 ...`; **person**: `makiba range approve <id> --read <read id> --mode <mode>` (range.md line 3).
+4. **person-screen**: the same check of each mod change as C, step 11.
+5. **makiba docs**: as C, step 12, naming the mod's folder in this repository.
+
+### 5.3 Under option D
+
+As 5.2, but first **person**: `makiba project screen suisya-systems/makiba` (project.md line 3), and the ranges of the screen's Issues use `--project screen`. No ledger is placed: the repository's one ledger serves both projects (goal.md line 3).
+
+## 6. Questions for the owner on words and layout
+
+Each with options and a recommendation. Words W1 to W3 go into `roles/locale/screen/en.tsv` and `ja.tsv`; the owner gives the Japanese, as for the earlier words (screen.md line 872: "in English only until the owner gives their Japanese").
+
+**W1. The word for `goal_clause_unreadable` (Issue 712).** It sits in "Not ready yet" beside "A line naming what it waits for names no Issue" (`notready.unreadable`, `en.tsv` line 52). None of makiba's own terms (range, run, place, stage, scan, belt, anomaly, dispatch, launch, brief) may appear (screen.md line 718).
+
+| Option | English |
+| --- | --- |
+| a | Its goal line names no goal of this project |
+| b | It names no goal it serves |
+| c | The goal it serves cannot be read |
+
+The Japanese is the owner's to give, as for the earlier words. This note cannot propose it: `tools/check_language.py` refuses Japanese text under `docs/`, and of the screen's files only `roles/locale/` is allowed (`tools/language-allowlist.txt`).
+
+Recommendation: **a**. It says what is wrong with the Issue and where (its goal line), as `notready.unreadable` does for its dependency line, and it is not confused with `notready.goals_error` ("The project's goals cannot be read", `en.tsv` line 49), which is about the ledger; c would be. Key: `notready.goal_unreadable`.
+
+**W2. The Japanese of `notready.unreadable`.** It is in `en.tsv` (line 52) and not in `ja.tsv` (lines 43 to 48 hold the other `notready.*` keys), so a Japanese screen shows it in English (`src/screen.rs`, lines 80 to 86). Options: (a) the owner gives a Japanese that renders the English literally (the line naming what it waits for names no Issue); (b) a shorter Japanese saying only that the dependency is not written in a form that can be read; (c) leave it in English. Recommendation: **a**, which keeps W1 and this word parallel.
+
+**W3. The Japanese of the band and the conversation line (Issues 721, 722).** `band.whole` and the `conv.*` keys (screen.md lines 250 to 262) are in neither `.tsv`. Options: (a) the owner gives them in one pass before Issues 721 and 722 are dispatched; (b) they ship in English and the owner gives the Japanese afterwards, as for section 11's list. Recommendation: **a**: the band and the line are always seen (screen.md section 2, "Always seen", line 80), so English words there would be seen at once on a Japanese screen.
+
+**W4. The name of the frame's repository and of the mod.** The name shows in herdr-app's command palette (P17's mod titles its palette entry "makiba P17: open beside the focused terminal", `mod.json` line 5). Options: (a) `makiba-screen` for both; (b) `makiba-herdr-app`, naming the frame; (c) another name. Recommendation: **a**: the person sees "the screen", and the herdr-app part is where it runs, which may change (screen.md section 5 kept the page as an alternative) *(judgment)*.
+
+**L1. Where the conversation pane goes if herdr-app cannot put it inside the centre column.** The decision puts the panel at the foot of the centre column and moves nothing outside it (screen.md line 478). Whether a mod can split a pane under one column of its own layout is **not established** (2.3). Options:
+
+| Option | What the person sees | What it gives up |
+| --- | --- | --- |
+| a | The pane under the whole screen, full width, at the two sizes of 3.4 | The sidebar and the right column shrink with the centre, against "nothing outside the centre column moves" |
+| b | The screen as three mod panels (left, centre, right) with the pane under the centre one | Depends on herdr-app placing panels side by side and keeping them aligned; **not established** |
+| c | The screen draws the panel itself, holding the terminal in its own region | Needs a terminal view inside a mod; **not established**, and screen.md line 504 allows it |
+
+Recommendation: measure first, with a short probe on the person's machine in the form of P17 (which pane directions exist, whether a pane can sit under a mod's column, whether the mod is told the pane was closed, and the keys back out of the pane, screen.md line 506). If only a works, take a and record it as a change of section 3.4, since a and the decided layout differ only in the side columns' height *(judgment)*. b and c are taken only if the probe shows them.
+
+**L2. Where the screen runs, written down.** screen.md section 5 still says "Not decided" (line 660), though P17's outcome B gives "the screen is built for the app" by section 5's own rule (line 682). Options: (a) the owner records herdr-app as the frame now, and section 5 is updated; (b) keep the page of 127.0.0.1 open as a second frame. Recommendation: **a**. Every step of option C rests on it, and the page would need its own listener, which screen-acts.md section 3 says is not built under any outcome.
+
+## 7. What is not established
+
+- That `M7-3` in `issues/` is GitHub's Issue 52 (section 1).
+- The bodies of Issues 712, 721 and 722, in particular whether 722 is model work, frame work or both (2.4).
+- herdr-app's mod API beyond what P17 used: pane directions, a pane inside a mod's layout, a close notice from the app to the mod, a terminal view inside a mod, versioning of the API (2.3).
+- Whether makiba needs a supported range for herdr-app's version, as it has a pin for herdr-core (2.3).
+- How a repository with no Rust suite would carry the `acceptance` check under `merge_approval_mode` `acceptance` (5.1, step 2).
+- Whether the new repository's workers need any network host (5.1, step 5).
