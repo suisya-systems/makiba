@@ -340,7 +340,7 @@ fn person_told(w: &StateWriter, action: &str, args: &Value, r: &Value) -> Result
         }
         "resume" => format!(
             "The person resumed range {id} of project {slug}{reason}{}. makibad reads its candidates again and then dispatches.",
-            // Issue 794: the active range the resume replaced.
+            // Issues 794, 1081: the active and paused ranges the resume replaced.
             r["replaced"]
                 .as_array()
                 .into_iter()
@@ -525,7 +525,7 @@ fn newest_complete_read(w: &StateWriter, id: i64) -> Result<Option<i64>> {
 }
 
 /// The other ranges of the project that are `active` or `paused`, other than `but`: the active
-/// one first, then by id (Issue 798: an approval replaces them all).
+/// one first, then by id (Issue 798: an approval replaces them all; Issue 1081: so does a resume).
 fn others_live(w: &StateWriter, g: &Range, but: Option<i64>) -> Result<Vec<i64>> {
     Ok(w.conn()
         .prepare(
@@ -534,18 +534,6 @@ fn others_live(w: &StateWriter, g: &Range, but: Option<i64>) -> Result<Vec<i64>>
         )?
         .query_map(params![g.project_id, g.id, but], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
-}
-
-/// Another range of the project that is `active`, other than `but`.
-fn other_active(w: &StateWriter, g: &Range, but: Option<i64>) -> Result<Option<i64>> {
-    Ok(w.conn()
-        .query_row(
-            "SELECT id FROM ranges WHERE project_id = ?1 AND status = 'active' AND id != ?2
-               AND id IS NOT ?3 LIMIT 1",
-            params![g.project_id, g.id, but],
-            |r| r.get(0),
-        )
-        .optional()?)
 }
 
 fn approve(w: &StateWriter, actor: &str, args: &Value) -> Response {
@@ -681,9 +669,10 @@ fn move_status(
     }
     // Issue 794: a resume beside the project's active range replaces it, as an approval does
     // (Issue 764): one active range per project, and the person's resume is their newest word.
-    // Its runs go on to their own end and count against the resumed range (CHAIN).
+    // Its runs go on to their own end and count against the resumed range (CHAIN). The project's
+    // other paused ranges are replaced too, as the approval replaces them (Issues 798, 1081).
     let replaced: Vec<i64> = if to == "active" {
-        other_active(w, &g, None).map_err(db)?.into_iter().collect()
+        others_live(w, &g, None).map_err(db)?
     } else {
         Vec::new()
     };
