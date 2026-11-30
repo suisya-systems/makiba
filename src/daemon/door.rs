@@ -2105,18 +2105,22 @@ pub(crate) fn up_needs_person(
     let what = subject.replace('_', " ");
     let known: Option<(i64, String)> = w
         .conn()
-        .query_row(
-            "SELECT id, status FROM pending
-             WHERE run_id IS NULL AND kind = 'question' AND status IN ('open', 'escalated')
-               AND json_extract(context_json, '$.by') = ?1
-               AND json_extract(context_json, '$.subject') = ?2
-             ORDER BY id DESC LIMIT 1",
-            params![UP_BY, subject],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        .query_row(UP_ENTRY, params![UP_BY, subject], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .optional()?;
-    let tail = "Put it to the person with its id; their answer closes it and comes back to you. \
-                If they act without answering, withdraw it with pending withdraw.";
+    // A clean `up` withdraws the entry of the key step by itself (Issue 696, `up_clean`); the
+    // entry of a failure that stopped `up` it does not.
+    let tail = match subject {
+        "up" => {
+            "Put it to the person with its id; their answer closes it and comes back to you. \
+             If they act without answering, withdraw it with pending withdraw."
+        }
+        _ => {
+            "Put it to the person with its id; their answer closes it and comes back to you. \
+             If they act without answering, a clean makiba up withdraws it by itself."
+        }
+    };
     let (entry, body) = match known {
         Some((id, status)) => {
             w.conn().execute(
@@ -2204,8 +2208,8 @@ fn up_texts(subject: &str) -> UpTexts {
 }
 
 /// The entry `up_needs_person` keeps open for a subject: the newest one with no run, open or
-/// escalated.
-const UP_ENTRY: &str = "SELECT id FROM pending
+/// escalated (its id, then its status).
+const UP_ENTRY: &str = "SELECT id, status FROM pending
      WHERE run_id IS NULL AND kind = 'question' AND status IN ('open', 'escalated')
        AND json_extract(context_json, '$.by') = ?1
        AND json_extract(context_json, '$.subject') = ?2
