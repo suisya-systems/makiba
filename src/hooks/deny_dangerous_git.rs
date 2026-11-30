@@ -11,13 +11,18 @@
 //! - every `stash` that changes something (only `list` and `show` pass);
 //! - `add` of everything (`-A`, `--all`, `.`).
 //!
-//! Each segment of the command (see `shell`) is checked with its known variables expanded and its
-//! substitutions flattened, so a git command inside `eval`, `bash -c` or `$(...)` is seen too.
-//! A word inside a quoted literal that reads like one of these is refused as well; that leans to
-//! refusing, as the original does.
+//! The hook reads only the command's own words (Issue 1093, docs/design/text-hook-refusals.md
+//! section 5.1): each git call of the line's commands (`words`), behind a wrapper, as the words of
+//! an unquoted `eval` and in a substitution the shell runs. A heredoc's body, a quoted message,
+//! printf text or pattern, and the argument of `bash -c`, `sh -c` or a quoted `eval` are not
+//! read, and a word is not searched for other words. Each git call is read twice, with the known
+//! variables expanded and as written, and refused when either reading refuses, so an expanded
+//! value never clears a command. A command that cannot be cut into words is read as before: each
+//! segment (see `shell`) with its variables expanded and its substitutions flattened.
 
 use super::re::Re;
 use super::shell;
+use super::words;
 use serde_json::Value;
 
 const PROTECTED: &[&str] = &["main", "master", "develop", "production"];
@@ -166,7 +171,87 @@ pub fn check(payload: &Value) -> Result<(), super::Refusal> {
     if let Some((matched, why)) = shell::unreadable_at(&command) {
         return Err(super::Refusal::new(LINE, matched, why));
     }
-    let (segments, assigns) = shell::segments_and_assignments(&command);
+    // Expanded, and as written, since the expansion can read a value the shell would not give
+    // (Issue 1126): a command either reading refuses is refused.
+    let (Ok(expanded), Ok(written)) = (
+        words::commands(&command),
+        words::commands_as_written(&command),
+    ) else {
+        return check_text(&command);
+    };
+    for c in expanded.iter().chain(&written) {
+        for at in c.calls("git") {
+            let f: Vec<&str> = c.words[at..].iter().map(|w| w.value.as_str()).collect();
+            check_call(&f).map_err(|why| super::Refusal::new(LINE, c.shown(), why))?;
+        }
+    }
+    Ok(())
+}
+
+/// One git call of the command's own words, `f[0]` naming git (maybe by a path). Its subcommand
+/// is the first word after git's options and their values, and only that subcommand's checks
+/// apply, so a word of a message is never read as a subcommand. Each word stays one word: a blank
+/// inside it is read as `_`, so a message is never searched for flags. An alias the call defines
+/// (`-c alias.x=...`, `config alias.x ...`) is read as the git call it stands for. A subcommand
+/// the reader cannot know (`$X`, `$(…)`) is looked for among all the call's words, as the text
+/// reading did.
+fn check_call(f: &[&str]) -> Result<(), String> {
+    let flat = std::iter::once("git".to_string())
+        .chain(f[1..].iter().map(|w| w.replace(char::is_whitespace, "_")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut j = 1;
+    let mut aliases = Vec::new();
+    while j < f.len() && f[j].starts_with('-') {
+        let value = match f[j] {
+            "-c" => f.get(j + 1).copied(),
+            w => w.strip_prefix("-c"),
+        };
+        if let Some(text) = value.and_then(|v| v.strip_prefix("alias.")) {
+            aliases.extend(text.split_once('=').map(|(_, t)| t.to_string()));
+        }
+        j += if shell::git_takes_value(f[j]) { 2 } else { 1 };
+    }
+    let Some(&sub) = f.get(j) else {
+        return Ok(());
+    };
+    if sub == "config"
+        && let Some(k) = f[j + 1..].iter().position(|w| w.starts_with("alias."))
+    {
+        aliases.push(f[j + 2 + k..].join(" "));
+    }
+    for text in &aliases {
+        // git splits an alias's text into words itself; a `!` alias runs it in a shell.
+        match text.strip_prefix('!') {
+            Some(shell_text) => check_flat(&shell::plain_git(shell_text))?,
+            None => check_flat(&format!("git {text}"))?,
+        }
+    }
+    if sub.contains(['$', '`']) {
+        return check_flat(&flat);
+    }
+    let args = f[j + 1..]
+        .iter()
+        .map(|w| w.replace(char::is_whitespace, "_"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    check_with(&flat, &|s| s == sub, &|s| {
+        let mut out: Vec<String> = aliases
+            .iter()
+            .filter(|t| t.contains(s))
+            .map(|_| "__alias__".to_string())
+            .collect();
+        if s == sub {
+            out.push(args.clone());
+        }
+        out
+    })
+}
+
+/// The hook as it read the command before Issue 1093, for a command that cannot be cut into
+/// words.
+fn check_text(command: &str) -> Result<(), super::Refusal> {
+    let (segments, assigns) = shell::segments_and_assignments(command);
     for segment in segments.iter().filter(|s| !s.is_empty()) {
         let flat = shell::flat_segment(segment, &assigns);
         check_flat(&flat).map_err(|why| super::Refusal::new(LINE, flat.trim(), why))?;
@@ -174,9 +259,23 @@ pub fn check(payload: &Value) -> Result<(), super::Refusal> {
     Ok(())
 }
 
+/// The checks over the text `flat`, its git subcommands found by the text matchers.
 fn check_flat(flat: &str) -> Result<(), String> {
+    check_with(flat, &|s| has_git_subcmd(flat, s), &|s| {
+        subcommand_args(flat, s)
+    })
+}
+
+/// The checks over the words of `flat`: `is(sub)` tells whether it runs git's `sub`, and
+/// `args_of(sub)` gives the words after each such subcommand (`__alias__` for an alias naming
+/// it).
+fn check_with(
+    flat: &str,
+    is: &dyn Fn(&str) -> bool,
+    args_of: &dyn Fn(&str) -> Vec<String>,
+) -> Result<(), String> {
     let refuse = |why: &str| Err(why.to_string());
-    if has_git_subcmd(flat, "push") {
+    if is("push") {
         let lease = has(flat, r"(^|[[:space:]])--force-with-lease([[:space:]=]|$)");
         let plain = has(flat, r"(^|[[:space:]])--force([[:space:]=]|$)")
             || has(flat, r"(^|[[:space:]])-f([[:space:]]|$)")
@@ -194,12 +293,12 @@ fn check_flat(flat: &str) -> Result<(), String> {
             );
         }
     }
-    if has_git_subcmd(flat, "reset") && has(flat, r"(^|[[:space:]])--hard([[:space:]=]|$)") {
+    if is("reset") && has(flat, r"(^|[[:space:]])--hard([[:space:]=]|$)") {
         return refuse(
             "git reset --hard loses uncommitted work; to set work aside, commit it to your branch (git add -u) and undo with git reset --soft HEAD~1",
         );
     }
-    if has_git_subcmd(flat, "branch") {
+    if is("branch") {
         if has(flat, r"(^|[[:space:]])-D([[:space:]]|$)") {
             return refuse("git branch -D deletes an unmerged branch; try -d, or ask");
         }
@@ -209,7 +308,7 @@ fn check_flat(flat: &str) -> Result<(), String> {
             return refuse("git branch --delete --force is -D; try -d, or ask");
         }
     }
-    if has_git_subcmd(flat, "clean")
+    if is("clean")
         && (has(flat, r"(^|[[:space:]])--force([[:space:]=]|$)")
             || has(flat, r"(^|[[:space:]])-f([[:space:]]|$)")
             || has(flat, r"(^|[[:space:]])-[a-zA-Z]*f[a-zA-Z]*([[:space:]]|$)"))
@@ -218,7 +317,7 @@ fn check_flat(flat: &str) -> Result<(), String> {
             "git clean with a force flag loses untracked files; look at them and delete each by name",
         );
     }
-    if has_git_subcmd(flat, "checkout") && has(flat, r"(^|[[:space:]])--([[:space:]]|$)") {
+    if is("checkout") && has(flat, r"(^|[[:space:]])--([[:space:]]|$)") {
         return refuse(
             "git checkout -- <path> loses uncommitted work; commit it to your branch first, and read the old content with git show HEAD:<path>",
         );
@@ -227,7 +326,7 @@ fn check_flat(flat: &str) -> Result<(), String> {
         let staged = has(flat, r"(^|[[:space:]])(--staged|-S)([[:space:]]|$)");
         staged && !has(flat, r"(^|[[:space:]])(--worktree|-W)([[:space:]]|$)")
     };
-    if has_git_subcmd(flat, "restore")
+    if is("restore")
         && has(
             flat,
             r"(^|[[:space:]])(--source([[:space:]=])|-s([[:space:]=]|$|[^[:space:]]))",
@@ -238,13 +337,13 @@ fn check_flat(flat: &str) -> Result<(), String> {
             "git restore --source=<ref> overwrites uncommitted work; restore the index only with --staged alone",
         );
     }
-    if has_git_subcmd(flat, "tag")
+    if is("tag")
         && (has(flat, r"(^|[[:space:]])-d([[:space:]]|$)")
             || has(flat, r"(^|[[:space:]])--delete([[:space:]]|$)"))
     {
         return refuse("deleting a tag changes the shared tags; ask the secretary");
     }
-    if has_git_subcmd(flat, "update-ref")
+    if is("update-ref")
         && (has(flat, r"(^|[[:space:]])-d([[:space:]]|$)")
             || has(flat, r"(^|[[:space:]])--stdin([[:space:]]|$)"))
     {
@@ -252,7 +351,7 @@ fn check_flat(flat: &str) -> Result<(), String> {
             "git update-ref -d or --stdin rewrites refs directly; it is outside a worker's work",
         );
     }
-    if has_git_subcmd(flat, "reflog")
+    if is("reflog")
         && has(flat, r"(^|[[:space:]])(expire|delete)([[:space:]]|$)")
         && (has(flat, r"(^|[[:space:]])--all([[:space:]]|$)")
             || has(flat, r"(^|[[:space:]])--expire(=|[[:space:]])(now|0)")
@@ -263,7 +362,7 @@ fn check_flat(flat: &str) -> Result<(), String> {
     {
         return refuse("expiring the whole reflog loses its record");
     }
-    for args in subcommand_args(flat, "stash") {
+    for args in args_of("stash") {
         let first = args.split(' ').next().unwrap_or("");
         if first != "list" && first != "show" {
             return refuse(
@@ -271,7 +370,7 @@ fn check_flat(flat: &str) -> Result<(), String> {
             );
         }
     }
-    for args in subcommand_args(flat, "add") {
+    for args in args_of("add") {
         for tok in args.split_whitespace() {
             let mut c = tok.chars();
             let bundle_a = c.next() == Some('-')
