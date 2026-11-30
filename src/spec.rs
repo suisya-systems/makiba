@@ -217,6 +217,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.started_at",
     "$.state",
     "$.status",
+    "$.stay",
     "$.suppressed",
     "$.task",
     "$.task_id",
@@ -236,6 +237,78 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.watch_id",
     "$.why",
 ];
+
+/// Every path of a command's arguments (`commands.args_json`) that a `json_*` call of SQL in
+/// `src/` reads with the column as its first argument (Issue 961). Listed per column, not per
+/// verb: a text check cannot tell which verb a query reads. `tests/sql_names_close.rs` fails on a
+/// path SQL names that this list does not hold.
+pub const COMMAND_ARGS_PATHS: &[&str] = &[
+    "$.abandon",
+    "$.action",
+    "$.base",
+    "$.from",
+    "$.handover",
+    "$.head",
+    "$.id",
+    "$.pr",
+    "$.readiness",
+    "$.repo",
+    "$.slug",
+    "$.task",
+    "$.task_id",
+    "$.to",
+];
+
+/// Every path of a command's result (`commands.result_json`) that a `json_*` call of SQL in
+/// `src/` reads or writes with the column as its first argument (Issue 961), per column as
+/// `COMMAND_ARGS_PATHS`. `tests/sql_names_close.rs` fails on a path SQL names that this list does
+/// not hold.
+pub const COMMAND_RESULT_PATHS: &[&str] = &[
+    "$.error.message",
+    "$.result",
+    "$.result.closed",
+    "$.result.findings.blocker",
+    "$.result.head",
+    "$.result.kind",
+    "$.result.launch",
+    "$.result.new",
+    "$.result.old",
+    "$.result.verdict",
+];
+
+/// The event kind a run's close writes and reads (Issue 961).
+pub const KIND_RUN_CLOSED: &str = "run_closed";
+
+/// The message kind a run's close looks for before it closes a run as done (Issue 961).
+pub const KIND_REPORT_DONE: &str = "report_done";
+
+/// The `close` command as SQL reads it (Issue 961): its verb, and accessors that give the SQL
+/// expression of each of its fields read from `commands.args_json` and `commands.result_json`,
+/// for the alias of the `commands` row.
+pub mod close_command {
+    /// The verb of a close command (`spec::Verb::Close`).
+    pub const VERB: &str = "close";
+
+    const CLOSE_TASK_ID: &str = "$.task_id";
+    const CLOSE_ABANDON: &str = "$.abandon";
+    const CLOSE_CLOSED: &str = "$.result.closed";
+
+    /// The task the close names (`args_json`), as text.
+    pub fn task_id(alias: &str) -> String {
+        format!("json_extract({alias}.args_json, '{CLOSE_TASK_ID}')")
+    }
+
+    /// The JSON type of the close's `abandon` (`args_json`): `'true'` when it abandons the run.
+    pub fn abandon(alias: &str) -> String {
+        format!("json_type({alias}.args_json, '{CLOSE_ABANDON}')")
+    }
+
+    /// The `closed` of the close's answer (`result_json`): `already` when the run was closed
+    /// before, NULL for a close that was accepted.
+    pub fn closed(alias: &str) -> String {
+        format!("json_extract({alias}.result_json, '{CLOSE_CLOSED}')")
+    }
+}
 
 /// The exit code of a request that was done or accepted.
 pub const EXIT_OK: i32 = 0;
