@@ -3210,34 +3210,57 @@ fn read(gh: &str, s: &Spec, waiting: &[i64], repos_dir: &Path, cancel: &AtomicBo
         "number,title,body,labels,milestone,comments,createdAt",
     )?;
     let prs = list("pr", PR_LIMIT, "number,closingIssuesReferences")?;
-    // The last merged pull requests, most recently updated first, as the triage scan reads them
-    // for its built check (Issue 782): a window, not a read known to be whole.
+    // Merged pull requests, most recently updated first, with the search `search` (Issue 782).
     let limit = super::triage::BUILT_MERGES.to_string();
-    let merges = gh_json(
-        gh,
-        &[
-            "pr",
-            "list",
-            "--repo",
-            &host,
-            "--state",
-            "merged",
-            super::triage::RECENT[0],
-            super::triage::RECENT[1],
-            "--limit",
-            &limit,
-            "--json",
-            "number,title,body,mergedAt",
-        ],
-        cancel,
-    )
-    .map_err(|e| (e, false))?
-    .as_array()
-    .cloned()
-    .ok_or_else(|| ("gh pr list returned no array".to_string(), false))?;
+    let merged = |search: &str| -> std::result::Result<Vec<Value>, (String, bool)> {
+        gh_json(
+            gh,
+            &[
+                "pr",
+                "list",
+                "--repo",
+                &host,
+                "--state",
+                "merged",
+                "--search",
+                search,
+                "--limit",
+                &limit,
+                "--json",
+                "number,title,body,mergedAt",
+            ],
+            cancel,
+        )
+        .map_err(|e| (e, false))?
+        .as_array()
+        .cloned()
+        .ok_or_else(|| ("gh pr list returned no array".to_string(), false))
+    };
+    // An open Issue the range could admit: listed, taken by `takes`, or a follow-up with `inside`.
+    let admissible = |i: &Value| -> bool {
+        let n = i["number"].as_i64().unwrap_or(0);
+        let follow_up = s.follow_inside
+            && !refs_on_lines(i["body"].as_str().unwrap_or(""), "follow-up of").is_empty();
+        s.listed.contains(&n) || s.takes.matches(i) || follow_up
+    };
+    // The last merged pull requests, as the triage scan reads them for its built check (Issue
+    // 782): a window, not a read known to be whole. Each Issue the range could admit that the
+    // window does not name as built is then searched for by its number among all merged pull
+    // requests (Issue 1071, as the triage scan after Issue 783).
+    let merges = merged(super::triage::RECENT[1])?;
     for i in &mut open {
         if let Some((pr, _)) = super::triage::built_by(i, &repo, &merges) {
             i[BUILT_KEY] = json!(pr);
+        } else if admissible(i)
+            && let Some(n) = i["number"].as_i64()
+        {
+            let naming = merged(&super::triage::naming_search(n))?;
+            if cancel.load(Ordering::SeqCst) {
+                return Err(("cancelled".into(), false));
+            }
+            if let Some((pr, _)) = super::triage::built_by(i, &repo, &naming) {
+                i[BUILT_KEY] = json!(pr);
+            }
         }
     }
     let open_numbers: BTreeSet<i64> = open.iter().filter_map(|i| i["number"].as_i64()).collect();
@@ -3248,10 +3271,7 @@ fn read(gh: &str, s: &Spec, waiting: &[i64], repos_dir: &Path, cancel: &AtomicBo
         .filter(|n| !open_numbers.contains(n))
         .collect();
     for i in &open {
-        let n = i["number"].as_i64().unwrap_or(0);
-        let follow_up = s.follow_inside
-            && !refs_on_lines(i["body"].as_str().unwrap_or(""), "follow-up of").is_empty();
-        if s.listed.contains(&n) || s.takes.matches(i) || follow_up {
+        if admissible(i) {
             need.extend(
                 dependencies(i["body"].as_str().unwrap_or(""), &repo)
                     .unwrap_or_default()

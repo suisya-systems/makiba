@@ -219,12 +219,18 @@ impl GhFetch {
 
 pub(crate) const RECENT: &[&str] = &["--search", "sort:updated-desc"];
 
+/// The search of the merged pull requests whose title or body holds the number `n`, most recently
+/// updated first (Issue 783): the triage scan and the range's read (Issue 1071) both send it.
+pub(crate) fn naming_search(n: i64) -> String {
+    format!("{n} in:title,body sort:updated-desc")
+}
+
 impl GhFetch {
     /// The merged pull requests whose title or body holds the number `n`, most recently updated
     /// first (Issue 783): a search by the Issue's number, so a merge older than the window of
     /// `recent_merges` is seen too. Its rows are what `built_by` reads.
     fn merges_naming(&mut self, repo: &str, n: i64) -> std::result::Result<Vec<Value>, String> {
-        let query = format!("{n} in:title,body sort:updated-desc");
+        let query = naming_search(n);
         self.list(
             "pr",
             repo,
