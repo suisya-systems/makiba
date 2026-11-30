@@ -110,17 +110,23 @@ pub fn check(payload: &Value) -> Result<(), super::Refusal> {
     refused_rm(expanded.iter().chain(&written), &forms())
 }
 
-/// Where a command calls `rm`: its program word, and any later word `rm` written without quotes,
-/// which is the program of a wrapper this reader does not know (`stdbuf -o0 rm`) or follows a
-/// word the reader keeps but the shell does not run (`{fd}</dev/null rm`). A command that only
-/// prints its words (`echo`, `printf`) calls no later `rm`.
+/// Where a command calls `rm`: its program word, and any later word naming `rm`, quoted or not
+/// (`stdbuf -o0 'rm'`), which is the program of a wrapper this reader does not know or follows a
+/// word the reader keeps but the shell does not run (`{fd}</dev/null rm`). A later word holding
+/// a blank is text (`git commit -m "see /bin/rm"`), and a command that only prints its words
+/// (`echo`, `printf`) calls no later `rm`.
 fn rm_calls(c: &words::Command) -> Vec<usize> {
     let prints = ["echo", "printf"]
         .iter()
         .any(|p| words::names(c.program(), p));
-    c.calls("rm")
-        .into_iter()
-        .filter(|&i| i == 0 || !prints)
+    c.words
+        .iter()
+        .enumerate()
+        .filter(|(i, w)| {
+            words::names(&w.value, "rm")
+                && (*i == 0 || (!prints && !w.value.contains(char::is_whitespace)))
+        })
+        .map(|(i, _)| i)
         .collect()
 }
 
@@ -148,7 +154,8 @@ fn rm_call(args: &[words::Word], forms: &[(String, String)]) -> Result<(), super
         if options && v == "--" {
             options = false;
         } else if options && v.starts_with("--") {
-            recursive |= v == "--recursive";
+            // GNU rm takes any unambiguous prefix of a long option; no other starts with `--r`.
+            recursive |= v.len() >= 3 && "--recursive".starts_with(v);
         } else if options && v.starts_with('-') && v.len() > 1 {
             recursive |= v[1..].contains(['r', 'R']);
         }
@@ -199,6 +206,11 @@ mod tests {
             "{fd}</dev/null rm -rf ~/makiba-workers",
             "{fd}</dev/null rm -rf /h/makiba-docs/x",
             "chrt -i 0 rm -r /h/makiba-workers/x",
+            // Round 2: a quoted rm after a wrapper, and an abbreviated --recursive.
+            "stdbuf -o0 'rm' -rf ~/makiba-workers",
+            "stdbuf -o0 \"rm\" -rf /h/makiba-docs",
+            "rm --rec ~/makiba-workers",
+            "rm --r /h/makiba-docs/x",
         ] {
             assert!(refused(c), "{c:?} passed");
         }
@@ -212,6 +224,10 @@ mod tests {
             "stdbuf -o0 rm -rf target",
             "{fd}</dev/null rm -rf target",
             "git commit -m \"rm -rf /h/makiba-workers\"",
+            "git commit -m \"see /bin/rm\" -r /h/makiba-workers",
+            "echo 'rm' -rf /h/makiba-workers",
+            "rm --force /h/makiba-workers",
+            "rm -f -- --recursive /h/makiba-workers",
         ] {
             assert!(!refused(c), "{c:?} refused");
         }
