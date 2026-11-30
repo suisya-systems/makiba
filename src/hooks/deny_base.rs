@@ -1,34 +1,44 @@
-//! `makiba hook deny-base` (M4-1): a `PreToolUse` hook on Bash that refuses a command naming one of
-//! the base's commands (`base::worker_denies().commands`) as a command word, or as a path whose
-//! last component is one of them. It is the second layer: the role settings deny the command by
-//! permission rule first, and the sandbox refuses the Unix socket the command would need.
+//! `makiba hook deny-base` (M4-1): a `PreToolUse` hook on Bash that refuses a command running one
+//! of the base's commands (`base::worker_denies().commands`). It is the second layer: the role
+//! settings deny the command by permission rule first, and the sandbox refuses the Unix socket the
+//! command would need.
 //!
 //! The payload is read by `hooks::read_payload`, which fails closed; a payload with no string
 //! `tool_input.command` is refused too.
 //!
-//! The command check is not a shell parser; each simplification leans to refusing. The command is
-//! read twice, and refused if either reading finds the name. The first keeps quoted text as one
-//! word and redirections (`2>&1`, `>out`) as words of their own. The second drops quotes and
-//! backslashes, so a name inside a quoted command substitution still reads as the name. In both, a
-//! new command starts after `;`, `&`, `|`, a newline, a parenthesis, a brace or a backtick, which
-//! covers pipes, lists, subshells, groups and command substitution. Leading assignments and
-//! redirections are skipped. After a wrapper (`env`, `sudo`, a shell, `eval`, `xargs`, ...) or
-//! find's `-exec`, every later word of that command counts, so an argument equal to the name is
-//! refused there.
+//! The hook reads only the command's own words (Issue 1095, line L-N2,
+//! docs/design/text-hook-refusals.md section 5.1): each simple command as the shared reader
+//! `words::simple_commands` cuts it (its quotes removed, its redirections left out, the commands
+//! of a substitution the shell runs included, also in an unquoted heredoc's body). A command is
+//! refused when its program word, after leading assignments, names the base's command, bare or by
+//! a path ending in it. After a wrapper (`WRAPPERS`) or find's `-exec`, every later word counts
+//! by its last path component, quoted or not, whatever the wrapper's options, so no option needs
+//! to be known. A word is never searched inside: the argument of `bash -c`, `sh -c` or a quoted
+//! `eval` is one word, and `bash -c '<name> ls'` passes since that word is not the name. Not read
+//! either: a heredoc's body and the arguments of any other program (a grep pattern, a commit
+//! message). A command the reader cannot cut into words is refused as such; its text is not read.
 //!
-//! Known limits: a name built by expansion (a variable, `$'...'`, a glob), a script file or
-//! `source` that runs the command, and an alias are not seen.
+//! Known limits: a command inside a quoted `bash -c`, `sh -c`, `eval` or `env -S` argument, a
+//! script file, `source`, an alias, and a name built by expansion are not seen; there the
+//! sandbox's refusal of the base's socket and folders holds the line. It leans to refusing: an
+//! argument of a wrapper's option that names the base's command (`sudo -u <name> ls`), and a
+//! quoted shell or eval body whose last path component is the name (`eval 'echo /usr/bin/<name>'`), are
+//! refused.
 
+use super::words::{self, Word};
 use serde_json::Value;
 
 /// Words after which every later word of the same command may be the command that runs.
 const WRAPPERS: &[&str] = &[
     "env", "sudo", "doas", "exec", "command", "builtin", "nohup", "nice", "ionice", "time",
     "timeout", "stdbuf", "setsid", "xargs", "eval", "bash", "sh", "zsh", "dash", "ksh", "fish",
-    "if", "then", "else", "elif", "do", "while", "until", "!",
+    "!", "coproc",
 ];
 
-/// `Ok` when the payload's command names none of the base's commands; else the reason.
+/// What the refusal names when the command cannot be cut into words.
+const LOST: &str = "a command that cannot be cut into words";
+
+/// `Ok` when the payload's command runs none of the base's commands; else the reason.
 pub fn check(payload: &Value) -> Result<(), super::Refusal> {
     let command = payload
         .pointer("/tool_input/command")
@@ -41,142 +51,48 @@ pub fn check(payload: &Value) -> Result<(), super::Refusal> {
             )
         })?;
     match named(command, &crate::base::worker_denies().commands) {
-        Some(name) => Err(super::Refusal::new(
+        Ok(Some(name)) => Err(super::Refusal::new(
             "L-N2",
             format!("the command word {name}"),
             format!(
                 "`{name}` is the base's command; no agent role may run it (spec section 1). Ask through the door's tools instead"
             ),
         )),
-        None => Ok(()),
+        Ok(None) => Ok(()),
+        Err(words::Lost) => Err(super::Refusal::new(
+            "L-N2",
+            LOST,
+            "the command cannot be cut into words, so whether it runs the base's command cannot be read; close its quotes, substitutions and heredocs, or put it in a script file",
+        )),
     }
 }
 
-/// The first of `denied` that `command` runs, as far as the check above can tell.
-pub fn named<'a>(command: &str, denied: &'a [String]) -> Option<&'a str> {
-    // A backslash-newline continues the line, so the shell joins the words around it.
-    let command = &command.replace("\\\n", "");
-    [quoted(command), flattened(command)]
-        .iter()
-        .flatten()
-        .find_map(|words| first_run(words, denied))
+/// The first of `denied` that `command` runs, as far as its own words tell; `Lost` when the
+/// command cannot be cut into words.
+pub fn named<'a>(command: &str, denied: &'a [String]) -> Result<Option<&'a str>, words::Lost> {
+    let commands = words::simple_commands(command)?;
+    Ok(commands.iter().find_map(|c| first_run(c, denied)))
 }
 
-/// The commands of `command`, each as its words, with quoting kept.
-fn quoted(command: &str) -> Vec<Vec<String>> {
-    let mut segments = vec![Vec::new()];
-    let mut word = String::new();
-    let mut started = false;
-    let mut chars = command.chars();
-    fn end(segments: &mut [Vec<String>], word: &mut String, started: &mut bool) {
-        if *started {
-            segments.last_mut().unwrap().push(std::mem::take(word));
-            *started = false;
-        }
-    }
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' => {
-                word.extend(chars.by_ref().take_while(|&c| c != '\''));
-                started = true;
-            }
-            '"' => {
-                while let Some(c) = chars.next() {
-                    match c {
-                        '"' => break,
-                        '\\' => word.extend(chars.next()),
-                        c => word.push(c),
-                    }
-                }
-                started = true;
-            }
-            '\\' => {
-                word.extend(chars.next());
-                started = true;
-            }
-            c if c.is_whitespace() && c != '\n' => end(&mut segments, &mut word, &mut started),
-            '&' if word.ends_with(['<', '>']) => word.push(c),
-            '<' | '>' => {
-                if !word.chars().all(|c| c.is_ascii_digit() || c == '&') {
-                    end(&mut segments, &mut word, &mut started);
-                }
-                word.push(c);
-                started = true;
-            }
-            ';' | '&' | '|' | '\n' | '(' | ')' | '{' | '}' | '`' => {
-                end(&mut segments, &mut word, &mut started);
-                segments.push(Vec::new());
-            }
-            c => {
-                word.push(c);
-                started = true;
-            }
-        }
-    }
-    end(&mut segments, &mut word, &mut started);
-    segments
-}
-
-/// The commands of `command`, each as its words, with quotes and backslashes dropped.
-fn flattened(command: &str) -> Vec<Vec<String>> {
-    let flat: String = command
-        .chars()
-        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
-        .map(|c| match c {
-            ';' | '&' | '|' | '\n' | '(' | ')' | '{' | '}' | '`' => '\n',
-            c => c,
-        })
-        .collect();
-    flat.lines()
-        .map(|segment| {
-            segment
-                .split_whitespace()
-                .flat_map(split_redirection)
-                .collect()
-        })
-        .collect()
-}
-
-/// A word split at its first `<` or `>`, unless what comes before is only a descriptor (`2>&1`).
-fn split_redirection(word: &str) -> Vec<String> {
-    match word.find(['<', '>']) {
-        Some(i) if !word[..i].chars().all(|c| c.is_ascii_digit() || c == '&') => {
-            vec![word[..i].to_string(), word[i..].to_string()]
-        }
-        _ => vec![word.to_string()],
-    }
-}
-
-/// The first of `denied` that the command of `words` runs.
-fn first_run<'a>(words: &[String], denied: &'a [String]) -> Option<&'a str> {
-    let mut words = words.iter().map(String::as_str);
+/// The first of `denied` that the simple command of `words` runs.
+fn first_run<'a>(words: &[Word], denied: &'a [String]) -> Option<&'a str> {
     let mut wrapped = false;
     let mut past_command = false;
-    while let Some(w) = words.next() {
+    for w in words {
+        let v = w.value.as_str();
         if past_command {
             // An argument, unless find's -exec family starts a command here.
-            wrapped = w.starts_with("-exec") || w.starts_with("-ok");
+            wrapped = v.starts_with("-exec") || v.starts_with("-ok");
             past_command = !wrapped;
             continue;
         }
-        if !wrapped && is_assignment(w) {
+        if !wrapped && (words::is_assignment(w) || descriptor_name(w)) {
             continue;
         }
-        if is_redirection(w) {
-            // A bare operator (`>`, `2>`, `&>`) takes the next word as its target.
-            if w.trim_matches(|c: char| c.is_ascii_digit() || matches!(c, '<' | '>' | '&'))
-                .is_empty()
-                && !w.ends_with(|c: char| c.is_ascii_digit())
-            {
-                words.next();
-            }
-            continue;
-        }
-        let base = w.rsplit('/').next().unwrap_or(w);
-        if let Some(d) = denied.iter().find(|d| d.as_str() == base) {
+        if let Some(d) = denied.iter().find(|d| words::names(v, d)) {
             return Some(d);
         }
-        if WRAPPERS.contains(&base) {
+        if WRAPPERS.contains(&words::base(v).as_str()) {
             wrapped = true;
         } else if !wrapped {
             past_command = true;
@@ -185,19 +101,18 @@ fn first_run<'a>(words: &[String], denied: &'a [String]) -> Option<&'a str> {
     None
 }
 
-fn is_assignment(w: &str) -> bool {
-    w.split_once('=').is_some_and(|(name, _)| {
-        name.chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    })
-}
-
-fn is_redirection(w: &str) -> bool {
-    w.trim_start_matches(|c: char| c.is_ascii_digit())
-        .starts_with(['<', '>', '&'])
-        && w.contains(['<', '>'])
+/// True when the word is the `{name}` of a redirection that sets a descriptor variable
+/// (`{fd}>/dev/null cmd`), which the reader keeps as a word: it is not the program word.
+fn descriptor_name(w: &Word) -> bool {
+    w.raw
+        .strip_prefix('{')
+        .and_then(|r| r.strip_suffix('}'))
+        .is_some_and(|n| {
+            n.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
 }
 
 #[cfg(test)]
@@ -205,7 +120,11 @@ mod tests {
     use super::named;
 
     fn hit(command: &str) -> bool {
-        named(command, &["tool".to_string()]).is_some()
+        named(command, &["tool".to_string()]).is_ok_and(|n| n.is_some())
+    }
+
+    fn lost(command: &str) -> bool {
+        named(command, &["tool".to_string()]).is_err()
     }
 
     #[test]
@@ -235,26 +154,90 @@ mod tests {
             "(tool)",
             "env -u X tool",
             "sudo -u me tool",
-            "bash -c 'tool ls'",
             "find . -exec tool {} ;",
             "if true; then tool; fi",
-            "bash -c 'tool>/dev/null'",
-            "sh -c \"/opt/bin/tool<in\"",
+            "stdbuf -o0 tool",
+            "bash -c tool",
+            "eval tool ls",
+            "eval 'tool' ls",
+            "cat <<EOF\n$(tool ls)\nEOF",
+            "/usr/bin/time -f %E tool ls",
+            "time --format=%E tool ls",
+            "/usr/bin/time -o out tool ls",
+            "time -p tool ls",
+            "eval tool 'ls '",
+            "/usr/bin/time -pf %E tool ls",
+            "time -fo tool ls",
+            "sudo -Eu me tool",
+            "sudo -uroot tool",
+            "env -iu X tool",
+            "env -uSHELL tool ls",
+            "xargs -eE tool ls",
+            "xargs -iI tool ls",
+            "doas -u me tool",
+            "env '/opt/my tools/bin/tool' ls",
+            "find . -exec './my dir/tool' {} ;",
+            "sudo \"../a b/tool\"",
+            "{fd}>/dev/null tool ls",
+            "env 'my dir/tool' ls",
+            "env '/opt/a;b/tool' ls",
+            "find . -exec 'my dir/tool' {} ;",
+            "env bash -c tool",
+            "env -u bash 'my dir/tool' ls",
+            "find . -exec sh -c 'true' \\; -exec 'my dir/tool' {} \\;",
+            ": <<EOF\nEO\\\nF\ntool\nexit\nEOF\n",
+            "echo a\\\\\ntool",
+            "# comment \\\ntool\n",
+            ": <<'EOF'\nx\\\nEOF\ntool\nexit\nEOF\n",
+            ": <<-EOF\n\tE\\\nOF\ntool\n",
+            "coproc { tool; }; wait",
+            "coproc NAME { tool ls; }",
+            "coproc tool ls",
         ] {
             assert!(hit(c), "{c}");
         }
     }
 
     #[test]
-    fn arguments_and_longer_names_pass() {
+    fn arguments_longer_names_and_quoted_text_pass() {
         for c in [
             "echo tool",
             "grep -rn tool docs",
             "tools ls",
             "/opt/tool/bin/other",
             "cat tool.md",
+            "bash -c 'tool ls'",
+            "bash -c 'tool>/dev/null'",
+            "sh -c \"/opt/bin/tool<in\"",
+            "eval 'tool ls'",
+            "grep -n 'a; tool ls' f",
+            "cat <<'EOF'\ntool ls\nEOF",
+            "git commit -m \"x\n\ntool ls\"",
         ] {
             assert!(!hit(c), "{c}");
+            assert!(!lost(c), "{c}");
+        }
+    }
+
+    /// The known limit of the lean to refusing: after a wrapper a word counts by its last path
+    /// component, quoted or not, so a quoted shell or eval body ending in a path to the name is
+    /// refused.
+    #[test]
+    fn a_quoted_body_ending_in_a_path_to_the_name_is_refused() {
+        for c in [
+            "eval 'echo /usr/bin/tool'",
+            "eval \"echo; /opt/bin/tool\"",
+            "env bash -c 'echo x /opt/tool'",
+            "sudo sh -c '/opt/x; /usr/bin/tool'",
+        ] {
+            assert!(hit(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn a_command_that_cannot_be_cut_is_lost() {
+        for c in ["grep 'a; tool ls' f; echo \"", "echo $(tool", "tool )"] {
+            assert!(lost(c), "{c}");
         }
     }
 }

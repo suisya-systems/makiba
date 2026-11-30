@@ -848,12 +848,25 @@ impl Parser {
                 if self.i >= self.c.len() {
                     return Err(Lost);
                 }
-                let mut e = self.i;
-                while e < self.c.len() && self.c[e] != '\n' {
-                    e += 1;
+                // In an unquoted heredoc the shell joins a backslash-newline before it compares
+                // the line with the delimiter: `EO\` then `F` ends a heredoc of `EOF` (Issue
+                // 1095). A quoted heredoc's lines are taken as written.
+                let mut line = String::new();
+                let mut e;
+                loop {
+                    e = self.i;
+                    while e < self.c.len() && self.c[e] != '\n' {
+                        e += 1;
+                    }
+                    line.extend(&self.c[self.i..e]);
+                    self.i = (e + 1).min(self.c.len());
+                    let escapes = line.chars().rev().take_while(|&c| c == '\\').count();
+                    if expand && e < self.c.len() && escapes % 2 == 1 {
+                        line.pop();
+                        continue;
+                    }
+                    break;
                 }
-                let line: String = self.c[self.i..e].iter().collect();
-                self.i = (e + 1).min(self.c.len());
                 let cmp = if strip {
                     line.trim_start_matches('\t')
                 } else {
