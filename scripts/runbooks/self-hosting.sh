@@ -5,13 +5,13 @@
 #   bash scripts/runbooks/self-hosting.sh check       read-only: the preconditions, nothing is changed
 #   bash scripts/runbooks/self-hosting.sh rehearse    the whole run in a scratch place; no real place is written
 #   bash scripts/runbooks/self-hosting.sh first-day   the four checks before the first range, in a scratch place
-#   bash scripts/runbooks/self-hosting.sh register    REAL: makiba registered in the organization, ledger placed
+#   bash scripts/runbooks/self-hosting.sh register    REAL: makiba registered in the organization, placed ledger checked
 #   bash scripts/runbooks/self-hosting.sh triage      REAL: one small task dispatched and closed, the scan read
 #   bash scripts/runbooks/self-hosting.sh switch      REAL: restart the organization on origin/main, with the secretary; starts the count
 #   bash scripts/runbooks/self-hosting.sh cleanup     removes the scratch places this script made; safe to run twice
 #
 # Each stage takes --dry-run (prints the commands, runs none, writes no file) and --yes (the real
-# stages ask once before they change anything). `register` also takes --replace-ledger;
+# stages ask once before they change anything).
 # `switch` also takes --handover <file> (the owner's private handover for the secretary) and
 # --issues 1,2,3 (the Issues of the first range; without it the secretary reads them from the handover).
 # Each stage writes a results file for the secretary, <repo>/.runbook-results/self-hosting-<stage>-<UTC>.txt
@@ -31,15 +31,18 @@ HOSTS=${MAKIBA_RUNBOOK_HOSTS:-index.crates.io,static.crates.io}
 MK_GIVEN=${MK:+1}   # a makiba binary the person named (MK=...) is used as it is; the default is built from this commit
 MK=${MK:-$REPO/target/debug/makiba}
 ASSUME_YES=0
-REPLACE_LEDGER=0
 STAGE=""
 SCRATCH_PREFIX=makiba-rehearsal-
 ORIG_TMP=${TMPDIR:-/tmp}   # scratch_env moves TMPDIR; the scratch folders are named from this one
 BRIEF=""                   # the temporary brief of the triage task, removed at exit
 SCRATCH_DRY=0           # 1 in a dry run of a scratch stage: paths are printed in their scratch form
 SCRATCH_RUN=""             # the scratch folder of this rehearsal, stopped and (when clean) removed at exit
+# The goal ledger the operator placed with the goal verb (docs/goals.md), read before scratch_env moves
+# MAKIBA_GOALS_DIR and XDG_CONFIG_HOME. No repository holds a copy (Issue 706); this script never writes it.
+REAL_LEDGER=${MAKIBA_GOALS_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/makiba/goals}/suisya-systems/makiba.md
+LEDGER_FIX="place it with the skill makiba:goal-setup (makiba goal place; it needs makibad running), then run the line again"
 
-usage() { sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 SWITCH_HANDOVER=""
 SWITCH_ISSUES=""
@@ -48,7 +51,6 @@ while [ $# -gt 0 ]; do
   case "$a" in
     --dry-run) DRY=1 ;;
     --yes) ASSUME_YES=1 ;;
-    --replace-ledger) REPLACE_LEDGER=1 ;;
     --handover) [ $# -gt 0 ] || { echo "--handover needs a file" >&2; exit 2; }; SWITCH_HANDOVER=$1; shift ;;
     --handover=*) SWITCH_HANDOVER=${a#--handover=} ;;
     --issues) [ $# -gt 0 ] || { echo "--issues needs a list like 169,270" >&2; exit 2; }; SWITCH_ISSUES=$1; shift ;;
@@ -107,7 +109,7 @@ ledger_clauses() {
   else
     check "ledger-$label" FAIL "$n clauses; Issue 50 names $want and the ledger has no such clause"
     refuse "the $label ledger has no clause $want, which Issue 50 names (the scan would show no candidate for it)" \
-      "land the ledger change (pull request 260), pull main, then place it again: self-hosting.sh register --replace-ledger"
+      "place a ledger that has clause $want with the skill makiba:goal-setup (makiba goal place), then run the line again"
   fi
 }
 
@@ -148,11 +150,13 @@ preflight() { # preflight <real|scratch>
   must "pending list empty, check_incidents.py passes" "the pending list is not empty, or tools/check_incidents.py fails (Issue 50 definition of done 3)" "fix the incident table first: python3 tools/check_incidents.py" incidents_ok
   if [ "$DRY" = 1 ]; then
     plan "print the versions of hc, claude, gh and git, and the commit"
-    plan "count the clauses of goals/suisya-systems/makiba.md and check it has the clause issues/M7-1.md names"
+    plan "count the clauses of the placed ledger $REAL_LEDGER and check it has the clause issues/M7-1.md names"
   else
     check versions INFO "hc $("${HC_BIN:-hc}" --version 2>&1 | head -n 1); claude $(claude --version 2>&1 | head -n 1); $(gh --version | head -n 1); $(git --version)"
     check commit INFO "$COMMIT"
-    ledger_clauses "$REPO/goals/suisya-systems/makiba.md" repository
+    if [ -e "$REAL_LEDGER" ]; then ledger_clauses "$REAL_LEDGER" placed
+    elif [ "$mode" = real ]; then check ledger-placed INFO "no goal ledger is placed at $REAL_LEDGER yet; register refuses until one is: $LEDGER_FIX"
+    else check ledger-placed FAIL "no goal ledger is placed at $REAL_LEDGER"; refuse "no goal ledger is placed at $REAL_LEDGER (the scratch place copies it)" "$LEDGER_FIX"; fi
   fi
   if [ -z "$MK_GIVEN" ]; then
     say "  building this commit (an older target/debug/makiba would be run otherwise)"
@@ -179,34 +183,34 @@ lines_changed() { # lines_changed <what this stage is about to change>: shown be
   say "Runbook section 1 lists what cannot be undone afterwards; read it first."
 }
 
-place_ledger() {
+place_ledger() { # place_ledger <scratch 0|1>: the real ledger is only read; a scratch place gets a copy of it
+  local scratch=${1:-0}
   local goals=${MAKIBA_GOALS_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/makiba/goals}
   # A dry run does not create the scratch place, so its paths would be the real ones: print the scratch form.
   if [ "$DRY" = 1 ] && [ "$SCRATCH_DRY" = 1 ]; then goals='<scratch>/config/makiba/goals'; fi
-  local src=$REPO/goals/suisya-systems/makiba.md dst=$goals/suisya-systems/makiba.md
-  say "== place the goal ledger: $dst"
-  if [ "$DRY" = 1 ]; then
-    plan "create $goals/suisya-systems if missing and copy the repository's ledger there when none is placed"
-    plan "when one is placed and differs: keep it, unless --replace-ledger (then the old one is kept as makiba.md.before-<UTC>)"
-    plan "count the placed ledger's clauses and check it has the clause Issue 50 names"
+  local dst=$goals/suisya-systems/makiba.md
+  if [ "$scratch" != 1 ]; then
+    say "== the placed goal ledger: $REAL_LEDGER"
+    if [ "$DRY" = 1 ]; then
+      plan "refuse when no ledger is placed there; count its clauses and check it has the clause Issue 50 names (it is not written)"
+      return 0
+    fi
+    [ -e "$REAL_LEDGER" ] || { check ledger-placed FAIL "no goal ledger is placed at $REAL_LEDGER"; refuse "no goal ledger is placed at $REAL_LEDGER" "$LEDGER_FIX"; }
+    check ledger-placed INFO "$REAL_LEDGER is placed (read only)"
+    ledger_clauses "$REAL_LEDGER" placed
     return 0
   fi
-  if [ ! -e "$dst" ]; then
-    mkdir -p "$goals/suisya-systems"
-    cp "$src" "$dst"
-    check ledger-placed PASS "copied the repository's ledger to $dst"
-  elif cmp -s "$src" "$dst"; then
-    check ledger-placed INFO "$dst matches the repository's ledger"
-  elif [ "$REPLACE_LEDGER" = 1 ]; then
-    local keep
-    keep="$dst.before-$(date -u +%Y%m%dT%H%M%SZ)"
-    cp "$dst" "$keep"
-    cp "$src" "$dst"
-    check ledger-placed PASS "replaced; the old copy is $keep"
-  else
-    check ledger-placed INFO "$dst differs from the repository's ledger and is kept (diff $src $dst; --replace-ledger replaces it)"
+  say "== copy the placed goal ledger into the scratch place: $dst"
+  if [ "$DRY" = 1 ]; then
+    plan "create $goals/suisya-systems and copy $REAL_LEDGER there (the placed ledger is only read)"
+    plan "count the copy's clauses and check it has the clause Issue 50 names"
+    return 0
   fi
-  ledger_clauses "$dst" placed
+  [ -e "$REAL_LEDGER" ] || refuse "no goal ledger is placed at $REAL_LEDGER" "$LEDGER_FIX"
+  mkdir -p "$goals/suisya-systems"
+  cp "$REAL_LEDGER" "$dst"
+  check ledger-placed PASS "copied $REAL_LEDGER to $dst"
+  ledger_clauses "$dst" scratch
 }
 
 stage_register() {
@@ -266,7 +270,7 @@ stage_register() {
     if "$MK" status 2>/dev/null | grep -q "^  $SLUG: $GH_REPO "; then check status-lists-project PASS "makiba status shows $SLUG"
     else check status-lists-project FAIL "makiba status does not list $SLUG"; fi
   fi
-  place_ledger
+  place_ledger "$scratch"
 }
 
 # Verbs of pull requests that may not have landed (257: range, 261: review): read when the build has
@@ -1016,7 +1020,7 @@ case "$STAGE" in
   register)
     preflight real
     lines_changed "$SLUG's project row and events in the organization's state.db (no verb removes them)
-the notices to the secretary, a clone at ${MAKIBA_REPOS_DIR:-$HOME/makiba-repos}/$SLUG, the ledger under ${MAKIBA_GOALS_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/makiba/goals}
+the notices to the secretary, a clone at ${MAKIBA_REPOS_DIR:-$HOME/makiba-repos}/$SLUG (the placed ledger $REAL_LEDGER is read, not written)
 the organization is started with makiba up if it does not run (person key and gate key are created if absent)"
     confirm
     stage_register 0
