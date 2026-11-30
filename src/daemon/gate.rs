@@ -19,7 +19,9 @@
 //!
 //! Before it, the PR's head must be the head asked for and the latest `ci_completed` of the PR must
 //! be `passed` at that head. A PR without a manifest is `no_manifest`; the merge approval mode
-//! decides it (`human` lets it through, `acceptance` only when the change is docs-only).
+//! decides it (`human` lets it through, `acceptance` only when the change is docs-only, or, Issue
+//! 1103, test-only (`test_only`) or refactor-only: a `Refactor-Only` trailer (`refactor_values`)
+//! that the passed diff review of the head was asked to check, and no change under `.github/`).
 //!
 //! What it does not prove: that the declared test itself ran in CI. A change outside the protected
 //! paths can drop it from discovery. And it is not the bound: GitHub's branch protection is.
@@ -712,11 +714,14 @@ fn manifest_digest(repo: &Path, msha: &str, manifest: &[String]) -> Result<Strin
 pub fn docs_only(repo: &Path, base: &str, head: &str) -> bool {
     // --no-renames: a rename lists its source, so code moved into docs/ is not docs-only.
     // ponytail: git quotes unusual names ("docs/\346..."), which fail the check -> refused.
+    // --ignore-submodules=none (Issue 1103): a submodule moved beside a doc is listed even when
+    // `.gitmodules` says `ignore = all`, so it is not docs-only.
     match git(
         repo,
         &[
             "diff",
             "--no-renames",
+            "--ignore-submodules=none",
             "--name-only",
             &format!("{base}...{head}"),
         ],
@@ -730,6 +735,87 @@ pub fn docs_only(repo: &Path, base: &str, head: &str) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// The paths of the pull request's own change (from the merge base of `base` and `head`), as
+/// `language_change` reads them: renames as both paths, names whole, and every submodule
+/// revision change listed whatever a `.gitmodules` `ignore` setting says.
+fn own_paths(repo: &Path, base: &str, head: &str) -> Result<Vec<String>, Reject> {
+    let mb = git(repo, &["merge-base", base, head])?;
+    let out = git(
+        repo,
+        &[
+            "diff",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "--name-only",
+            "-z",
+            mb.trim(),
+            head,
+        ],
+    )?;
+    Ok(out
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// Issue 1103: the pull request changes only tests. Its own change is not empty, touches at least
+/// one path under `tests/`, and every path is under `tests/` and not test infrastructure, or is
+/// Markdown or under `docs/` (the `docs_only` set). Any other path (code, a manifest, `scripts/`,
+/// `tools/`, `.github/`, a root `pytest.ini`) is a change that is not test-only. A failed git is
+/// not test-only. An existing test it changes or deletes is still an edited test.
+pub fn test_only(repo: &Path, base: &str, head: &str) -> bool {
+    let Ok(paths) = own_paths(repo, base, head) else {
+        return false;
+    };
+    let test = |p: &str| p.starts_with("tests/") && !is_infra(p);
+    let doc = |p: &str| p.ends_with(".md") || p.starts_with("docs/");
+    paths.iter().any(|p| test(p)) && paths.iter().all(|p| test(p) || doc(p))
+}
+
+/// The trailer a worker puts on a commit of a change that alters no behaviour (Issue 1103).
+pub const REFACTOR: &str = "Refactor-Only";
+
+/// Issue 1103: the `Refactor-Only` values of the own commits of `base..head`: the head's
+/// first-parent line the base cannot reach, merges left out, each commit read alone (no walk to
+/// its ancestors). `read` runs git with the given arguments where the caller reads (the gate's
+/// clone, or the review's run repository), so both select the same commits. `None` when no
+/// such commit carries the trailer.
+pub fn refactor_values(
+    read: &dyn Fn(&[&str]) -> Result<String, String>,
+    base: &str,
+    head: &str,
+) -> Result<Option<String>, String> {
+    let not_base = format!("^{base}");
+    let list = read(&["rev-list", "--first-parent", "--no-merges", head, &not_base])?;
+    let format = format!("--format=%(trailers:key={REFACTOR},valueonly,separator=%x0a)");
+    let mut values = Vec::new();
+    for sha in list.split_whitespace() {
+        let text = read(&["log", "-1", "--no-walk", &format, sha])?;
+        values.extend(
+            text.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string),
+        );
+    }
+    Ok((!values.is_empty()).then(|| values.join("; ")))
+}
+
+/// `refactor_values` in the gate's clone; a failed git is not declared.
+pub fn refactor_declared(repo: &Path, base: &str, head: &str) -> Option<String> {
+    refactor_values(&|a| git(repo, a).map_err(|r| r.0), base, head)
+        .ok()
+        .flatten()
+}
+
+/// Issue 1103: the pull request's own change touches nothing under `.github/` (CI runs the pull
+/// request's own workflow, so CI cannot show a change there to alter nothing). A failed git is
+/// a touch.
+pub fn leaves_github(repo: &Path, base: &str, head: &str) -> bool {
+    own_paths(repo, base, head).is_ok_and(|ps| ps.iter().all(|p| !under(p, ".github")))
 }
 
 /// The own changes of `a` and of `b` against `base` are byte-equal (Issue 263): what each adds to
@@ -1198,6 +1284,10 @@ pub struct Verdict {
     /// only the person merges it, in the GitHub web UI. The door records it on the
     /// `acceptance_gate` row, and the belt reads it there instead of the reason text.
     pub owner_lift: bool,
+    /// Issue 1103: a `no_manifest` pull request that lands under `acceptance` without a failing
+    /// test: `test_only`, or `refactor_only` (declared and checked by the passed diff review of
+    /// the head). Set by the door; `None` on every other path.
+    pub without_test: Option<&'static str>,
 }
 
 /// A path the gate names for the person's key, with the object ids it was judged from, in the
@@ -2905,6 +2995,86 @@ mod tests {
         run(dir, &["add", "--all"]);
         run(dir, &["commit", "-q", "-m", msg]);
         run(dir, &["rev-parse", "HEAD"])
+    }
+
+    /// Issue 1103: a pull request that adds a test and moves a submodule whose `.gitmodules`
+    /// says `ignore = all` is no test-only change: the gitlink is a path of its own change.
+    #[test]
+    fn a_submodule_revision_change_is_not_test_only() {
+        let (_tmp, dir) = repo();
+        let a = "1111111111111111111111111111111111111111";
+        let b = "2222222222222222222222222222222222222222";
+        // An empty folder at the gitlink: an unpopulated submodule, which `git add` keeps.
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        run(
+            &dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{a},lib"),
+            ],
+        );
+        let base = commit(
+            &dir,
+            "base",
+            &[(
+                ".gitmodules",
+                "[submodule \"lib\"]\n\tpath = lib\n\turl = ../lib\n\tignore = all\n",
+            )],
+        );
+        commit(
+            &dir,
+            "test",
+            &[("tests/test_a.py", "def test_a():\n    pass\n")],
+        );
+        let only_test = run(&dir, &["rev-parse", "HEAD"]);
+        assert!(test_only(&dir, &base, &only_test));
+        run(
+            &dir,
+            &["update-index", "--cacheinfo", &format!("160000,{b},lib")],
+        );
+        run(&dir, &["commit", "-q", "-m", "move lib"]);
+        let head = run(&dir, &["rev-parse", "HEAD"]);
+        assert!(!test_only(&dir, &base, &head));
+        assert!(leaves_github(&dir, &base, &head));
+    }
+
+    /// Issue 1103: README.md plus a moved submodule that `.gitmodules` marks `ignore = all` is
+    /// not docs-only (it would need no review); README.md alone is.
+    #[test]
+    fn a_doc_with_a_moved_ignored_submodule_is_not_docs_only() {
+        let (_tmp, dir) = repo();
+        let a = "1111111111111111111111111111111111111111";
+        let b = "2222222222222222222222222222222222222222";
+        // An empty folder at the gitlink: an unpopulated submodule, which `git add` keeps.
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        run(
+            &dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{a},lib"),
+            ],
+        );
+        let base = commit(
+            &dir,
+            "base",
+            &[(
+                ".gitmodules",
+                "[submodule \"lib\"]\n\tpath = lib\n\turl = ../lib\n\tignore = all\n",
+            )],
+        );
+        let doc = commit(&dir, "doc", &[("README.md", "x\n")]);
+        assert!(docs_only(&dir, &base, &doc));
+        run(
+            &dir,
+            &["update-index", "--cacheinfo", &format!("160000,{b},lib")],
+        );
+        run(&dir, &["commit", "-q", "-m", "move lib"]);
+        let head = run(&dir, &["rev-parse", "HEAD"]);
+        assert!(!docs_only(&dir, &base, &head));
     }
 
     const LINES: &str = "one\ntwo\nthree\nfour\nfive\nsix\n";

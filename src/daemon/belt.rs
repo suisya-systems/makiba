@@ -1304,8 +1304,9 @@ fn recorded_head(w: &StateWriter, repo: &str, pr: i64) -> Result<Option<String>>
 /// Issue 707: an `acceptance_gate` refusal `e` whose only cause is that the person merges in the
 /// GitHub web UI, which does not count for the pause of two refusals in a row: a passed diff
 /// review of the head, no merge order, no unapproved change to the language check, no acceptance
-/// failure without the person's approval, and a verdict that is `tests_edited` on passed CI,
-/// `no_manifest` (judged only on passed CI), or the owner's lift of a head whose CI passed, which
+/// failure without the person's approval, and a verdict that is `tests_edited` on passed CI (or,
+/// Issue 1103, on a test-only or refactor-only pull request the gate let through as
+/// `no_manifest`), `no_manifest` (judged only on passed CI), or the owner's lift of a head whose CI passed, which
 /// the gate records as `owner_lift` (Issue 730: the reason text is not read). A field the row
 /// lacks makes it NULL, which the caller reads as not web-UI-only.
 const WEB_UI_ONLY: &str = "json_extract(e.payload_json, '$.review.state') = 'passed'
@@ -1315,7 +1316,7 @@ const WEB_UI_ONLY: &str = "json_extract(e.payload_json, '$.review.state') = 'pas
     AND (json_type(e.payload_json, '$.acceptance_failures') IS NULL
          OR json_type(e.payload_json, '$.approved_in') IS NOT NULL)
     AND ((json_extract(e.payload_json, '$.verdict') = 'tests_edited'
-          AND json_extract(e.payload_json, '$.result') = 'passed')
+          AND json_extract(e.payload_json, '$.result') IN ('passed', 'no_manifest'))
          OR (json_extract(e.payload_json, '$.verdict') = 'no_manifest'
              AND json_extract(e.payload_json, '$.result') = 'no_manifest')
          OR (json_extract(e.payload_json, '$.verdict') = 'rejected'
