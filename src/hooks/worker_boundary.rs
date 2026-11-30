@@ -24,9 +24,19 @@ const LOCKED: &[&str] = &[
 ];
 
 pub fn check(payload: &Value) -> Result<(), Refusal> {
-    let mut path = super::field(payload, "/tool_input/file_path");
+    // The path as the tool will open it, byte for byte: a trimmed name could be another file.
+    let given = |key: &str| match payload.pointer(&format!("/tool_input/{key}")) {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(_) => Err(Refusal::new(
+            super::FAIL_CLOSED,
+            "the hook payload",
+            format!("the file tool's {key} is not a string"),
+        )),
+    };
+    let mut path = given("file_path")?;
     if path.is_empty() {
-        path = super::field(payload, "/tool_input/notebook_path");
+        path = given("notebook_path")?;
     }
     let root = std::env::var("CLAUDE_PROJECT_DIR").unwrap_or_default();
     if root.is_empty() {
