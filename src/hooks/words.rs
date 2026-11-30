@@ -80,6 +80,17 @@ pub fn simple_commands(text: &str) -> Result<Vec<Vec<Word>>, Lost> {
     Ok(p.out)
 }
 
+/// The commands of `text` as [`commands`] gives them, but with no variable expanded: each word's
+/// `value` keeps `$X` as written. For a reader that must not trust a guessed expansion (a name
+/// assigned twice, or a `$X` in single quotes, which [`commands`] expands too).
+pub fn commands_as_written(text: &str) -> Result<Vec<Command>, Lost> {
+    let mut out = Vec::new();
+    for words in simple_commands(text)? {
+        resolve(&words, Vec::new(), &mut out, 0)?;
+    }
+    Ok(out)
+}
+
 /// The commands of `text` as the shell runs them, with the known variables expanded in their
 /// words (see [`assignments`]), or `Lost`.
 pub fn commands(text: &str) -> Result<Vec<Command>, Lost> {
