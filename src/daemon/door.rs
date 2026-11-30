@@ -7555,6 +7555,80 @@ fn review_run(w: &StateWriter, task: &str) -> Result<ReviewRun, DoorError> {
 /// Removes the task from the door's set of running reviews when the round ends, however.
 struct Reviewing<'a>(&'a Mutex<std::collections::HashSet<String>>, String);
 
+/// The fewest bytes a design note holds, trimmed (Issue 527): a placeholder such as `SEE_BELOW`
+/// is below it.
+const DESIGN_NOTE_MIN: usize = 16;
+
+/// What a refused design note is told (Issue 527).
+const SEES_ONLY: &str = "the reader sees only the committed head plus the note, so the whole design text must be the note; no round was spent";
+
+/// The first path the design `note` names that exists in the worktree `workplace` but is not
+/// among the paths the committed head `recorded` (Issue 527), as a path relative to the
+/// worktree. A path is a run of path characters holding a `/` or a `.`, as Markdown links, code
+/// spans, emphasis and line references (`a.rs:12`) leave it; a path the design will create does
+/// not exist yet and is not named here.
+fn unseen_path(
+    note: &str,
+    workplace: &Path,
+    recorded: &std::collections::BTreeSet<String>,
+) -> Option<String> {
+    // A file the head records, or a folder holding one.
+    let in_head = |rel: &str| {
+        let folder = format!("{rel}/");
+        recorded.contains(rel)
+            || recorded
+                .range(folder.clone()..)
+                .next()
+                .is_some_and(|f| f.starts_with(&folder))
+    };
+    let top = std::fs::canonicalize(workplace).unwrap_or_else(|_| workplace.to_path_buf());
+    let path_char = |c: char| c.is_alphanumeric() || "._/-~+@%".contains(c);
+    // The path a token names, when it is in the worktree but not recorded at the head.
+    let unseen = |t: &str| -> Option<String> {
+        // A bare word names a path only as a file in the worktree's top (`DESIGN`), so that a
+        // word such as an untracked build folder's name stays prose.
+        if !t.contains('/')
+            && !t.contains('.')
+            && !workplace
+                .join(t)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+        {
+            return None;
+        }
+        let p = Path::new(t);
+        let rel = if p.is_absolute() {
+            p.strip_prefix(workplace)
+                .or_else(|_| p.strip_prefix(&top))
+                .ok()?
+        } else {
+            p
+        };
+        let mut parts = vec![];
+        for c in rel.components() {
+            match c {
+                std::path::Component::Normal(s) => parts.push(s.to_str()?),
+                std::path::Component::CurDir => {}
+                _ => return None,
+            }
+        }
+        let rel = parts.join("/");
+        (!rel.is_empty() && workplace.join(&rel).symlink_metadata().is_ok() && !in_head(&rel))
+            .then_some(rel)
+    };
+    // A code span as a whole first (it may hold a space), then each token as written, else
+    // without the Markdown emphasis and strike marks around it (`_p_`, `__p__`, `~~p~~`),
+    // which are path characters too.
+    let spans = note.split('`').skip(1).step_by(2).map(str::trim);
+    spans.clone().find_map(unseen).or_else(|| {
+        note.split(|c: char| !path_char(c))
+            .map(|t| t.trim_end_matches('.'))
+            .find_map(|t| {
+                unseen(t).or_else(|| unseen(t.trim_matches(['_', '~']).trim_end_matches('.')))
+            })
+    })
+}
+
 impl Drop for Reviewing<'_> {
     fn drop(&mut self) {
         self.0
@@ -7615,6 +7689,11 @@ impl Door {
         let note = args["note"].as_str().filter(|n| !n.trim().is_empty());
         if design && note.is_none() {
             return Err(usage("a design review needs the design as note"));
+        }
+        if design && note.is_some_and(|n| n.trim().len() < DESIGN_NOTE_MIN) {
+            return Err(usage(format!(
+                "a design note of fewer than {DESIGN_NOTE_MIN} bytes is not a design: {SEES_ONLY}"
+            )));
         }
         if !design && note.is_some_and(|n| n.len() > super::review::QUESTION_MAX) {
             return Err(usage(format!(
@@ -7679,6 +7758,29 @@ impl Door {
                 );
             }
         };
+        // Issue 527: a design note pointing at a file the reader will not see spends no round.
+        if let Some(n) = note.filter(|_| design) {
+            let recorded = match super::review::recorded(&places, &task, &run.workplace, &snap.head)
+            {
+                Ok(r) => r,
+                Err(why) => {
+                    let w = self.writer();
+                    return fail(
+                        &w,
+                        Err(refuse(
+                            ErrorKind::Conflict,
+                            format!("the review could not be prepared: {why}"),
+                            "no round was spent",
+                        )),
+                    );
+                }
+            };
+            if let Some(p) = unseen_path(n, &run.workplace, &recorded) {
+                return Err(usage(format!(
+                    "the design note names {p}, which is in the worktree but not in the committed head: {SEES_ONLY}"
+                )));
+            }
+        }
         // Admission: count and record the round, or refuse it, in one short transaction.
         let (round, allowed) = {
             let w = self.writer();
@@ -8391,6 +8493,50 @@ fn tool(v: Verb) -> Value {
 #[cfg(test)]
 mod tests {
     use super::{CONTEXT_PARTS, Verb, curator_at_work, dispatch_issue, json, save_note, tool};
+
+    /// Issue 527: a path wrapped in underscore emphasis or strike marks is still found; a
+    /// committed file with underscores in its name, and a file still to be made, are not named.
+    #[test]
+    fn a_design_note_path_is_found_through_markdown_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path();
+        std::fs::create_dir_all(top.join("docs/design")).unwrap();
+        std::fs::write(top.join("docs/design/plan.md"), "x").unwrap();
+        std::fs::write(top.join("_kept_.md"), "x").unwrap();
+        let recorded: std::collections::BTreeSet<String> = ["_kept_.md".to_string()].into();
+        for note in [
+            "see _docs/design/plan.md_ for the rest",
+            "see __docs/design/plan.md__.",
+            "see ~~docs/design/plan.md~~ now",
+        ] {
+            assert_eq!(
+                super::unseen_path(note, top, &recorded).as_deref(),
+                Some("docs/design/plan.md"),
+                "{note}"
+            );
+        }
+        assert_eq!(
+            super::unseen_path("change _kept_.md and add docs/new_file.md", top, &recorded),
+            None
+        );
+        // A code span with a space, and an extensionless file at the top, are named; an
+        // untracked folder's bare name is prose.
+        std::fs::write(top.join("docs/design plan.md"), "x").unwrap();
+        std::fs::write(top.join("DESIGN"), "x").unwrap();
+        std::fs::create_dir_all(top.join("target/debug")).unwrap();
+        assert_eq!(
+            super::unseen_path("read `docs/design plan.md` first", top, &recorded).as_deref(),
+            Some("docs/design plan.md")
+        );
+        assert_eq!(
+            super::unseen_path("Read DESIGN for the complete design", top, &recorded).as_deref(),
+            Some("DESIGN")
+        );
+        assert_eq!(
+            super::unseen_path("the build target and the docs folder", top, &recorded),
+            None
+        );
+    }
 
     /// Issue 317: the project becomes a path in the read, so a dispatch that `dispatch` would
     /// refuse for its project or kind reads nothing, neither git nor GitHub.
