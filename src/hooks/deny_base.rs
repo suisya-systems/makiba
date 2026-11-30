@@ -32,7 +32,7 @@ use serde_json::Value;
 const WRAPPERS: &[&str] = &[
     "env", "sudo", "doas", "exec", "command", "builtin", "nohup", "nice", "ionice", "time",
     "timeout", "stdbuf", "setsid", "xargs", "eval", "bash", "sh", "zsh", "dash", "ksh", "fish",
-    "!",
+    "!", "coproc",
 ];
 
 /// What the refusal names when the command cannot be cut into words.
@@ -190,6 +190,9 @@ mod tests {
             "# comment \\\ntool\n",
             ": <<'EOF'\nx\\\nEOF\ntool\nexit\nEOF\n",
             ": <<-EOF\n\tE\\\nOF\ntool\n",
+            "coproc { tool; }; wait",
+            "coproc NAME { tool ls; }",
+            "coproc tool ls",
         ] {
             assert!(hit(c), "{c}");
         }
