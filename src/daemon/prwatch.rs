@@ -4120,8 +4120,9 @@ impl PrWatch {
                     let now = ready_candidates(w.conn(), &self.repos, Some(&d.task))?
                         .into_iter()
                         .find(|c| c.key() == d.key);
+                    // Dropped without touching the budget: one the head's peers started stays,
+                    // and a failure against other peers starts it again below.
                     if now.is_none_or(|c| c.peers != p) {
-                        self.read_failing.remove(&key);
                         eprintln!(
                             "makibad: pr watch {}#{}: queue readiness not read against the peers it has now: {why}",
                             d.repo, d.pr
@@ -5926,7 +5927,7 @@ esac"#,
         let (w, repos, head, c) = with_a_peer(dir.path());
         let mut p = PrWatch::from_env();
         p.repos = repos.clone();
-        p.budget = Duration::ZERO;
+        p.budget = Duration::from_secs(3600);
         p.merges
             .insert("t".into(), merge_read(&c.f, &head, "CLEAN"));
         let failed = ReadDone {
@@ -5942,6 +5943,16 @@ esac"#,
         assert!(verdicts_of_5(&w).is_empty(), "{:?}", verdicts_of_5(&w));
         assert!(p.read_failing.is_empty());
 
+        // A failure against the head's peers starts the budget; a late one of an earlier reader,
+        // against other peers, leaves it as it was.
+        p.ready_done_against(&w, &failed, Some(&c.peers)).unwrap();
+        let started = p.read_failing.values().next().cloned().unwrap();
+        assert_eq!(started.1.as_deref(), Some(c.peers.as_slice()));
+        p.ready_done_against(&w, &failed, Some(&[])).unwrap();
+        assert_eq!(p.read_failing.values().next(), Some(&started));
+        assert!(verdicts_of_5(&w).is_empty(), "{:?}", verdicts_of_5(&w));
+
+        p.budget = Duration::ZERO;
         p.ready_done_against(&w, &failed, Some(&c.peers)).unwrap();
         assert_eq!(verdicts_of_5(&w), vec!["unknown".to_string()]);
         let named: String = w
