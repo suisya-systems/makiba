@@ -123,13 +123,28 @@ pub fn commands(text: &str) -> Result<Vec<Command>, Lost> {
     Ok(out)
 }
 
-/// True when the word as written holds a `$NAME` or `${...}` outside quotes.
-fn unquoted_param(raw: &str) -> bool {
+/// True when the word as written holds a `$NAME` or `${...}` outside quotes: at its own place in
+/// the word, so another part of the word may be quoted (Issue 1144). In an ANSI-C quote `$'...'` a
+/// backslash escapes the next character, so `\'` does not close it.
+pub(crate) fn unquoted_param(raw: &str) -> bool {
     let c: Vec<char> = raw.chars().collect();
-    let (mut single, mut double) = (false, false);
+    let (mut single, mut double, mut ansi) = (false, false, false);
     let mut i = 0;
     while i < c.len() {
+        if ansi {
+            match c[i] {
+                '\\' => i += 1,
+                '\'' => ansi = false,
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
         match c[i] {
+            '$' if !single && !double && c.get(i + 1) == Some(&'\'') => {
+                ansi = true;
+                i += 1;
+            }
             '\\' if !single => i += 1,
             '\'' if !double => single = !single,
             '"' if !single => double = !double,

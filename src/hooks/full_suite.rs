@@ -299,7 +299,9 @@ fn folder(payload: &Value) -> PathBuf {
 }
 
 /// The simple commands of `simple` (the command's own words) that run the full suite, each as
-/// written.
+/// written. A command is read twice, with a word holding a quote taken as one word (Issue 1098)
+/// and split at each expansion's own place (Issue 1144); it runs the full suite when either
+/// reading finds it, so a guess in one reading does not clear what the other finds.
 fn own_words(simple: &[Vec<Word>]) -> Vec<String> {
     let assigns = words::assignment_words(simple);
     let mut count: HashMap<String, usize> = HashMap::new();
@@ -312,13 +314,18 @@ fn own_words(simple: &[Vec<Word>]) -> Vec<String> {
         .filter(|v| !v.is_empty())
         .collect();
     let mut out = Vec::new();
+    type Reading = fn(&Word, &[String], &HashMap<String, usize>) -> Vec<(Kind, String)>;
+    let readings: [Reading; 2] = [word_tokens, tokens_at_place];
     for command in simple {
-        let expanded: Vec<(Kind, String)> = command
-            .iter()
-            .flat_map(|w| word_tokens(w, &pairs, &count))
-            .collect();
-        let toks: Vec<Tok> = expanded.iter().map(|(k, v)| Tok { v, k: *k }).collect();
-        if suite(&toks) {
+        let runs = readings.iter().any(|read| {
+            let expanded: Vec<(Kind, String)> = command
+                .iter()
+                .flat_map(|w| read(w, &pairs, &count))
+                .collect();
+            let toks: Vec<Tok> = expanded.iter().map(|(k, v)| Tok { v, k: *k }).collect();
+            suite(&toks)
+        });
+        if runs {
             out.push(
                 command
                     .iter()
@@ -348,7 +355,8 @@ fn expanded_names(value: &str) -> Vec<&str> {
     out
 }
 
-/// The words of one written word `w` as this hook reads them.
+/// The words of one written word `w` as this hook reads them, a word with a quote anywhere
+/// taken as one word (the first reading, Issue 1098).
 fn word_tokens(w: &Word, pairs: &[String], count: &HashMap<String, usize>) -> Vec<(Kind, String)> {
     // An assignment stays one: whatever its value, the shell does not split it, and it is not
     // the program.
@@ -374,6 +382,45 @@ fn word_tokens(w: &Word, pairs: &[String], count: &HashMap<String, usize>) -> Ve
             .split_whitespace()
             .map(|v| (Kind::Exp, v.to_string()))
             .collect();
+    }
+    vec![(Kind::Exp, value)]
+}
+
+/// The words of one written word `w` split at each expansion's own place (the second reading,
+/// Issue 1144): `$C""` splits though another part of the word is quoted, as the shell splits it.
+fn tokens_at_place(
+    w: &Word,
+    pairs: &[String],
+    count: &HashMap<String, usize>,
+) -> Vec<(Kind, String)> {
+    if !w.value.contains(['$', '`']) || words::is_assignment(w) {
+        return vec![(Kind::Lit, w.value.clone())];
+    }
+    let split = words::unquoted_param(&w.raw);
+    let guessed = expanded_names(&w.value)
+        .iter()
+        .any(|n| count.get(*n).is_some_and(|c| *c > 1));
+    if guessed && split {
+        return vec![(Kind::Any, w.value.clone())];
+    }
+    // What a single quote keeps, or which value a name has, is not known: the word, or each of
+    // its fields, may be a widening option.
+    let kind = if w.raw.contains('\'') || guessed {
+        Kind::Guess
+    } else {
+        Kind::Exp
+    };
+    let value = super::shell::expand(&w.value, pairs);
+    if split && value != w.value {
+        // The whole value is split at blanks, also its quoted parts; each field keeps the word's
+        // kind, which never narrows the run.
+        return value
+            .split_whitespace()
+            .map(|v| (kind, v.to_string()))
+            .collect();
+    }
+    if kind == Kind::Guess {
+        return vec![(Kind::Guess, w.value.clone())];
     }
     vec![(Kind::Exp, value)]
 }
@@ -505,6 +552,31 @@ mod tests {
             "timeout",
         ] {
             assert!(!full_suite(not), "{not} is not the full suite");
+        }
+    }
+
+    #[test]
+    fn a_split_word_with_a_single_quote_may_still_widen_the_run() {
+        // The fields of a word that holds a single quote may be a widening option, split or not
+        // (Issue 1144): bash runs `cargo test --lib --all-targets` here.
+        for full in [
+            "X=; cargo test --lib $X''$(printf %s --all-targets)",
+            "D=x; cargo test --lib $D''$(printf %s --all-targets)",
+            // A reading that leaves no field: `read` sets the name where this reader does not look.
+            "X=; read -r X <<< --all-targets; cargo test --lib $X''",
+            "X=' '; read -r X <<< --all-targets; cargo test --lib $X''",
+            // The same with an expanded word as the program or the subcommand.
+            "X=; read -r X <<< cargo; $X\"\" test",
+            "X=' '; read -r X <<< cargo; $X\"\" test",
+            "X=; read -r X <<< test; cargo $X\"\"",
+            "X=' '; read -r X <<< test; cargo $X\"\"",
+            // A substitution beside an escaped `$C` of a name assigned twice.
+            "C=x; C=y; $(printf cargo\\ test\\ --target-dir=target/)\\$C",
+            // An empty expansion before a wrapper's option.
+            "X=; env $X -u MAKIBA_UNUSED cargo test",
+        ] {
+            let simple = super::words::simple_commands(full).expect("cut");
+            assert!(!super::own_words(&simple).is_empty(), "{full} runs it");
         }
     }
 }
