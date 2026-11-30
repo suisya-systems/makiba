@@ -46,6 +46,8 @@ notready.set_aside	ラベルで保留
 notready.no_goals	このプロジェクトにゴールが未記入
 notready.goals_error	ゴールを読み取れない
 notready.no_repo	リポジトリが未登録
+notready.unreadable	待ち先の書き方が間違っている
+notready.goal_unreadable	ゴールの書き方が間違っている
 issues.unchecked	未確認のプロジェクト {n} 件
 tab.failures	失敗
 tab.approved_items	承認済みの全件

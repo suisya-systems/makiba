@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod herdr;
+pub mod socket_len;
 pub mod stub;
 pub mod upgrade;
 pub mod uses;

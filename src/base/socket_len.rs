@@ -1,0 +1,120 @@
+//! The length of a Unix socket path, for the tests that stay on Unix sockets
+//! (docs/design/test-transports.md, section 4 and B3; Issue 946). A path over `sun_path` fails to
+//! bind or connect with an opaque error; this names the path and its length instead. A worker's
+//! launch TMPDIR is about 56 bytes, so such a test keeps its root short: `<tmp>/m/<n>`, the
+//! runtime folder itself, with `n` at most 9999 and a session name of at most 24 bytes, which
+//! makes the longest stand-in core socket path 56 + 7 + 12 + 24 + 5 = 104 bytes.
+
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+/// The bytes a socket path may have on Linux: `sun_path` is 108 bytes with the closing NUL.
+/// (Other systems allow fewer: 103 on macOS.)
+pub const SUN_PATH_MAX: usize = 107;
+/// The longest session name `core_socket` accepts.
+pub const SESSION_MAX: usize = 24;
+/// The largest `n` of a short root `<tmp>/m/<n>`.
+pub const ROOT_MAX: u32 = 9999;
+
+/// Ok when `path` fits `sun_path`; otherwise a message naming the path and its length.
+pub fn check(path: &Path) -> Result<(), String> {
+    let len = path.as_os_str().as_bytes().len();
+    if len > SUN_PATH_MAX {
+        return Err(format!(
+            "socket path {} is {len} bytes, over the {SUN_PATH_MAX} bytes a Unix socket path may have (sun_path)",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// The short root `<tmp>/m/<n>`; nothing is made. Refuses `n` over 9999.
+pub fn short_root(tmp: &Path, n: u32) -> Result<PathBuf, String> {
+    if n > ROOT_MAX {
+        return Err(format!(
+            "short root number {n} is over {ROOT_MAX}: the socket path budget counts at most 4 digits"
+        ));
+    }
+    Ok(tmp.join("m").join(n.to_string()))
+}
+
+/// Makes and returns a fresh short root under `tmp`: `<tmp>/m` is made 0700 when absent and must
+/// be a folder of this user (not a symbolic link) that group and others cannot write; then the first `<n>` that does not exist yet is
+/// made, so two processes never share one. The caller removes the root when done.
+pub fn make_short_root(tmp: &Path) -> Result<PathBuf, String> {
+    let parent = tmp.join("m");
+    match fs::DirBuilder::new().mode(0o700).create(&parent) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("cannot make {}: {e}", parent.display())),
+    }
+    let meta = fs::symlink_metadata(&parent)
+        .map_err(|e| format!("cannot read {}: {e}", parent.display()))?;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if !meta.is_dir() || meta.uid() != uid {
+        return Err(format!(
+            "{} is not a folder of this user; a short root is not made under it",
+            parent.display()
+        ));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(format!(
+            "{} is writable by group or others (mode {:o}); a short root is not made under it",
+            parent.display(),
+            meta.mode() & 0o777
+        ));
+    }
+    for n in 0..=ROOT_MAX {
+        let root = short_root(tmp, n)?;
+        match fs::DirBuilder::new().mode(0o700).create(&root) {
+            Ok(()) => return Ok(root),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot make {}: {e}", root.display())),
+        }
+    }
+    Err(format!(
+        "every short root {}/0 to {ROOT_MAX} exists already",
+        parent.display()
+    ))
+}
+
+/// The socket path of a stand-in core's session `session` under `root`, the runtime folder itself
+/// (`<root>/herdr-core/<session>.sock`, as the base finds it). Refuses a session name that is
+/// empty, `.` or `..`, holds a `/`, or is over 24 bytes, and a path over `sun_path`.
+pub fn core_socket(root: &Path, session: &str) -> Result<PathBuf, String> {
+    if session.is_empty() || session == "." || session == ".." || session.contains('/') {
+        return Err(format!("session name {session:?} is not a plain file name"));
+    }
+    if session.len() > SESSION_MAX {
+        return Err(format!(
+            "session name {session} is {} bytes, over the {SESSION_MAX} the socket path budget allows",
+            session.len()
+        ));
+    }
+    let path = super::herdr::socket_path(Some(root), session);
+    check(&path)?;
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_parent_writable_by_others_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("m");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+        let err = make_short_root(tmp.path()).expect_err("a 0777 <tmp>/m");
+        assert!(err.contains("writable by group or others"), "{err}");
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(make_short_root(tmp.path()).unwrap(), parent.join("0"));
+    }
+}
