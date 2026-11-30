@@ -98,6 +98,14 @@ landing would be lost): a failing reading of a held head is read again without t
 reading that comes back after a pull request its hold names has landed writes neither `ready` nor
 `hold`; the pass's `overlap_landed` update comes first (diff review rounds 1 and 2).
 
+A head read against peers is not left `unknown` for good by them (Issue 631). Each reading comes
+back with the peers its reader was started for. A failure whose peers are no longer the head's is
+dropped before it counts against the budget, and failures against other peers start the budget
+again; `decide` refuses an `unknown` whose peers are no longer the head's, as it refuses a `ready`.
+An `unknown` read against peers names them (`peers`: each `pr` and `head`), and once the head's
+peers are no longer those, the head is a candidate again and is judged as a first judgement. An
+`unknown` that names no peers stays final.
+
 **A candidate in the queue gets no peers.** `ready_candidates` excludes a makibad act
 (`door::act_awaiting`) but not an open hand stay, so a pull request the person queued is still a
 candidate today. This change gives a candidate with `Followed.act` true (an open hand stay) no
