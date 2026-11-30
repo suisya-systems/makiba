@@ -42,7 +42,7 @@ SCRATCH_RUN=""             # the scratch folder of this rehearsal, stopped and (
 REAL_LEDGER=${MAKIBA_GOALS_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/makiba/goals}/suisya-systems/makiba.md
 LEDGER_FIX="place it with the skill makiba:goal-setup (makiba goal place; it needs makibad running), then run the line again"
 
-usage() { sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 SWITCH_HANDOVER=""
 SWITCH_ISSUES=""
@@ -155,8 +155,10 @@ preflight() { # preflight <real|scratch>
     check versions INFO "hc $("${HC_BIN:-hc}" --version 2>&1 | head -n 1); claude $(claude --version 2>&1 | head -n 1); $(gh --version | head -n 1); $(git --version)"
     check commit INFO "$COMMIT"
     if [ -e "$REAL_LEDGER" ]; then ledger_clauses "$REAL_LEDGER" placed
-    elif [ "$mode" = real ]; then check ledger-placed INFO "no goal ledger is placed at $REAL_LEDGER yet; register refuses until one is: $LEDGER_FIX"
-    else check ledger-placed FAIL "no goal ledger is placed at $REAL_LEDGER"; refuse "no goal ledger is placed at $REAL_LEDGER (the scratch place copies it)" "$LEDGER_FIX"; fi
+    # The goal verb needs makibad, which register starts: only check and register go on without a ledger.
+    elif [ "$mode" = real ] && { [ "$STAGE" = check ] || [ "$STAGE" = register ]; }; then
+      check ledger-placed INFO "no goal ledger is placed at $REAL_LEDGER yet; register refuses until one is: $LEDGER_FIX"
+    else check ledger-placed FAIL "no goal ledger is placed at $REAL_LEDGER"; refuse "no goal ledger is placed at $REAL_LEDGER (the scan finds no candidate of $SLUG without it)" "$LEDGER_FIX"; fi
   fi
   if [ -z "$MK_GIVEN" ]; then
     say "  building this commit (an older target/debug/makiba would be run otherwise)"
