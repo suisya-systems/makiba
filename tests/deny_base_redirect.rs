@@ -1,5 +1,6 @@
-//! Issue 129: `makiba hook deny-base` refuses a redirection written against the name inside a
-//! quoted nested command, and still passes a command that only mentions the name next to a
+//! Issue 129, as Issue 1095 changed it (#697 option D): `makiba hook deny-base` passes a
+//! redirection written against the name inside the quoted argument of `bash -c` or `sh -c`, one
+//! word the hook does not read, and passes a command that only mentions the name next to a
 //! redirection as an argument of an unrelated program.
 
 use std::io::Write;
@@ -25,14 +26,14 @@ fn hook(command: &str) -> i32 {
 }
 
 #[test]
-fn a_redirection_against_the_name_in_a_quoted_nested_command_is_refused() {
+fn a_redirection_against_the_name_in_a_quoted_nested_command_passes() {
     let name = &makiba::base::worker_denies().commands[0];
     for c in [
         format!("bash -c '{name}>/dev/null'"),
         format!("sh -c \"{name}</dev/null\""),
         format!("bash -c '/opt/bin/{name}>out 2>&1'"),
     ] {
-        assert_eq!(hook(&c), 2, "{c}");
+        assert_eq!(hook(&c), 0, "{c}");
     }
 }
 
