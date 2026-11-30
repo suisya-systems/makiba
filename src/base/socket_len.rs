@@ -42,7 +42,7 @@ pub fn short_root(tmp: &Path, n: u32) -> Result<PathBuf, String> {
 }
 
 /// Makes and returns a fresh short root under `tmp`: `<tmp>/m` is made 0700 when absent and must
-/// be a folder of this user (not a symbolic link); then the first `<n>` that does not exist yet is
+/// be a folder of this user (not a symbolic link) that group and others cannot write; then the first `<n>` that does not exist yet is
 /// made, so two processes never share one. The caller removes the root when done.
 pub fn make_short_root(tmp: &Path) -> Result<PathBuf, String> {
     let parent = tmp.join("m");
@@ -59,6 +59,13 @@ pub fn make_short_root(tmp: &Path) -> Result<PathBuf, String> {
         return Err(format!(
             "{} is not a folder of this user; a short root is not made under it",
             parent.display()
+        ));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(format!(
+            "{} is writable by group or others (mode {:o}); a short root is not made under it",
+            parent.display(),
+            meta.mode() & 0o777
         ));
     }
     for n in 0..=ROOT_MAX {
@@ -91,4 +98,23 @@ pub fn core_socket(root: &Path, session: &str) -> Result<PathBuf, String> {
     let path = super::herdr::socket_path(Some(root), session);
     check(&path)?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_parent_writable_by_others_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("m");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+        let err = make_short_root(tmp.path()).expect_err("a 0777 <tmp>/m");
+        assert!(err.contains("writable by group or others"), "{err}");
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(make_short_root(tmp.path()).unwrap(), parent.join("0"));
+    }
 }
