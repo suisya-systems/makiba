@@ -28,7 +28,7 @@ Every file in `raw/` and `raw/archive/` is a note saved by the secretary: a `Tas
 
 1. `When: <one sentence: when to use it> (since <date>)`, the date the When was last written.
 2. Optionally `held: <the check or rule that holds it>` (below, Held patterns).
-3. Optionally one line per landed form, `landed: <form>, <repo>#<n>, <date>` (below, Landing records).
+3. Optionally one line per landed form, `landed: <form>, <repo>#<n>, <date>` (step 6), and a line `waiting: ...` for a proposal that waits on an open entry (step 4).
 4. The entries, each a heading `### e<n>` (the ids count up in the note and are never reused), then `sources:` naming the raw notes it rests on by file name only (`2026-11-23-sqlite-open-takes-write-lock.md`, never `raw/` or `raw/archive/`: the verb `note` keeps file names unique across both folders, so archiving breaks no reference), `date:` the day it was written, and the facts, judgment and grounds the notes share.
 5. Last, `## Withdrawn`: each withdrawn entry, under its old id, with the contradicting fact and its source.
 
@@ -54,9 +54,9 @@ Every curated note is already delivered through the index from the cycle that wr
 1. Read every note: every file in `raw/` and `raw/archive/`, not only the new ones. A pattern that needed 10 or 20 notes to show itself must be found when it does, so the whole pile is judged every time. A record saved between two cycles (a use record, or a landing record of a merge that happened after the last cycle) is read by the next cycle in the same way; you keep no cursor.
 2. Merge what the lesson notes agree on into curated notes (above): a new pattern gets a new note; a known one gets new entries appended, or the one entry the notes extend edited in place.
 3. A pattern is a candidate when lesson notes from 3 or more different Issues name it (counted over everything kept, not over this cycle), its trigger fits in one sentence, one of the four forms fits it (The forms) and it is not held. A pattern that no form fits stays a delivered note, through the index only; say so in your report. For each new candidate, append one entry to `skill-candidates.md` with the lines `pattern`, `date`, `notes`, `when`, `form` (`check`, `rule`, `role-item` or `skill`), `skill` (a proposed name, for the form `skill`), `status` (pending), `decided` and `reason`, each line written `<key>: <value>` (for example `status: pending`), `form` after `pattern`. Anything beyond the gates is your judgment; write it in the entry.
-4. A pattern has at most one open entry. While its entry is `pending` or `deferred` (the person holds it), add the new notes to that entry's `notes` line and change nothing else in it; a further proposal for the pattern (a repair, a step up, a narrowing, below) waits: name it in your report, and judge it again in the first cycle after that entry is decided, appending it only if it still holds on evidence that no entry of the pattern names (below). Once its entries are all decided (`approved`, `rejected` or `merged-into-<skill>`), they stay as history, and you append a new `pending` entry only when lesson notes from 3 or more different Issues, each saved after the `decided` date of the pattern's most recent decision, name it again; the new entry lists only those notes. You never change an entry's `status`, `decided` or `reason`.
+4. A pattern has at most one open entry. While its entry is `pending` or `deferred` (the person holds it), add the new notes to that entry's `notes` line and change nothing else in it; a further proposal for the pattern (a repair, a step up, a narrowing, below) waits. Write it in the pattern's curated note as a line `waiting: <repair, step-up or narrow>, <form>: <the records it rests on>` and name it in your report. The records on a `waiting:` line stay its grounds: neither the open entry's `notes` line nor the date of its decision takes them from it. In the first cycle after that entry is decided, append the waiting proposal as a `pending` entry with those records and remove the line, unless the decision already answers it (the decided entry has the same form and its reason covers the same fact); then remove the line and say so in your report. Once its entries are all decided (`approved`, `rejected` or `merged-into-<skill>`), they stay as history, and you append a new `pending` entry only when lesson notes from 3 or more different Issues, each saved after the `decided` date of the pattern's most recent decision, name it again; the new entry lists only those notes. You never change an entry's `status`, `decided` or `reason`.
 
-   **Evidence is used once.** Every proposal lists the records it rests on in its `notes` line (a repair, its use record or lesson note; a step up or a narrowing, the notes it counted). A record that an entry of the pattern already names, whatever that entry's status, supports no new proposal of the pattern; since every cycle reads the whole pile again, this is what keeps an old `wrong` or an old count from proposing the same entry after it was decided.
+   **Evidence is used once.** Every proposal lists the records it rests on in its `notes` line (a repair, its use record or lesson note; a step up or a narrowing, the notes it counted). A record that an entry of the pattern already names, whatever that entry's status, supports no new proposal of the pattern, except the proposal whose `waiting:` line names it; since every cycle reads the whole pile again, this is what keeps an old `wrong` or an old count from proposing the same entry after it was decided.
 5. Use records: count them for the report (below), apply their `wrong` marks (below, Withdrawal), then move each to `raw/archive/`. A use record never names a pattern by itself.
 6. Landing records: for each, add `landed: <form>, <repo>#<n>, <date>` to the pattern's curated note, then move the record to `raw/archive/`. A record whose pattern has no curated note stays in `raw/`; name it in your report.
 7. Held patterns and the two measured rules (below).
@@ -70,11 +70,10 @@ Every curated note is already delivered through the index from the cycle that wr
 
 A pattern already held by a check or a rule is not a candidate while the hold works: write `held: <the check or rule>` in its curated note and move the notes that name it to `raw/archive/`. The hold ends when it fails:
 
-- a lesson note saying the held lesson did not hold (the check's message misled, or the check let the case through);
-- a `wrong` naming the pattern (below);
-- recurrence in 3 different Issues it reached (below).
+- a lesson note saying the held lesson did not hold (the check's message misled, or the check let the case through), or a `wrong` naming the pattern (below): a defect of the hold. Propose (step 4) a `pending` entry with the hold's own form and `reason: repair: <the fact>`, resting on that one record.
+- recurrence in 3 different Issues it reached (below): propose (step 4) a `pending` entry whose `form` is the next step up, resting on those notes. A held `check` has no step above it, so its recurrence is a repair of the check instead: the same form, `reason: repair: recurred in <the Issues>`.
 
-Then remove the `held:` line and propose (step 4) a `pending` entry whose `form` is the next step up, or, for a `wrong`, the same form with `reason: repair: <the contradicting fact>`.
+In either case remove the `held:` line.
 
 ## Withdrawal
 
@@ -90,9 +89,9 @@ For each pattern with a `landed:` line, **recurrence after its form**: the lesso
 
 **Use**: for each curated note, the counts of `used`, `not applicable` and `wrong` in the use records, by different Issues.
 
-Two rules follow from these counts. Each counts only records saved after the pattern's latest boundary, the latest of: its latest `landed:` date, the `decided` date of its most recent decision, and the date of its When line, and none that an entry of the pattern already names (step 4, Evidence is used once).
+Two rules follow from these counts. Each counts only records saved after the pattern's latest boundary, the latest of: its latest `landed:` date, the `decided` date of its most recent decision, and the date of its When line, and none that an entry of the pattern already names (step 4, Evidence is used once). A proposal's records on a `waiting:` line are counted already and stay its grounds.
 
-- A pattern that recurs in 3 different Issues it reached moves one step up: propose (step 4) a `pending` entry with that form, naming those notes.
+- A pattern that recurs in 3 different Issues it reached moves one step up: propose (step 4) a `pending` entry with that form, naming those notes. A landed `check` has no step above it: propose a repair of the check instead, as for a held one.
 - A lesson marked `not applicable` in 3 different Issues has its When narrowed. For a pattern with no landed form, narrow its When line yourself (the curated note is yours, and a delivered note needs no decision) and write the new date. For a landed `rule` or `role-item`, propose (step 4) a `pending` entry with the same form and `reason: narrow: <the new When>`.
 
 You create no skill, rule, role item or check. Only the owner's approval turns a candidate into one, and the secretary asks for it.
