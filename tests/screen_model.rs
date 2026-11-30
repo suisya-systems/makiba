@@ -547,9 +547,13 @@ fn t6_who_is_on_each_failure() {
         anomaly(None, "secretary_still", at(5)),
     );
     let m2 = model(&s2);
-    let rows2 = m2["failures"]["rows"].as_array().unwrap();
-    assert_eq!(rows2.len(), 7);
-    for r in rows2 {
+    // The secretary still has no project: it is in the band (Issue 721), the six in "Failures".
+    let tasks2 = m2["failures"]["rows"].as_array().unwrap();
+    let band2 = m2["band"]["rows"].as_array().unwrap();
+    assert_eq!(tasks2.len(), 6);
+    assert_eq!(band2.len(), 1);
+    assert_eq!(band2[0]["kind"], "secretary_still");
+    for r in tasks2.iter().chain(band2) {
         assert_eq!(r["who"], "nobody", "{r}");
         assert_eq!(r["unattended"], true);
     }
@@ -577,11 +581,19 @@ fn six() -> Value {
 fn t7_failures_are_capped_at_three_and_the_rest_is_counted() {
     let m = model(&six());
     let f = &m["failures"];
-    assert_eq!(f["rows"].as_array().unwrap().len(), 6);
+    // The failed check of GitHub has no project: it is in the band (Issue 721), not here.
+    assert_eq!(f["rows"].as_array().unwrap().len(), 5);
     assert_eq!(f["shown"].as_array().unwrap().len(), 3);
-    assert_eq!(f["more"], 3);
-    assert_eq!(f["more_unattended"], 3);
-    let scan = find(&f["shown"], "kind", &json!("scan_failed"));
+    assert_eq!(f["more"], 2);
+    assert_eq!(f["more_unattended"], 2);
+    assert!(
+        f["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["kind"] != "scan_failed")
+    );
+    let scan = find(&m["band"]["shown"], "kind", &json!("scan_failed"));
     assert_eq!(scan["project"], Value::Null);
     assert_eq!(m["top"]["failed"], 6);
     assert_eq!(m["top"]["failed_in"]["organization"], 1);
@@ -1398,7 +1410,7 @@ fn t13_lines_to_type_carry_no_record_text() {
             "{t}"
         );
     }
-    let silent = find(rows, "kind", &json!("makibad_silent"));
+    let silent = find(&m["band"]["rows"], "kind", &json!("makibad_silent"));
     let ups: Vec<&Value> = silent["controls"]
         .as_array()
         .unwrap()
@@ -1416,6 +1428,7 @@ fn t14_views_are_counted_and_marked_from_their_rows() {
     assert_eq!(
         v["failures"]["count"],
         m["failures"]["rows"].as_array().unwrap().len()
+            + m["band"]["rows"].as_array().unwrap().len()
     );
     assert_eq!(v["issues"]["mark"], Value::Null);
     assert_eq!(
@@ -1690,4 +1703,135 @@ fn t16_confirmed_lines_wait_for_the_typed_id() {
         sh.run(l);
         assert!(!sh.pwned().exists(), "{l} made a file");
     }
+}
+
+/// Issue 721 (screen.md section 2, round 5, and 3.4): the faults of the whole organization are a
+/// band of their own, never among the task failures, with the top counts unchanged; and the
+/// secretary's line comes from its row of `terminals[]` and the open questions.
+#[test]
+fn t17_the_band_of_the_whole_organization_and_the_secretarys_line() {
+    let rows = |v: &Value| -> Vec<Value> { v.as_array().unwrap().clone() };
+    let mut s = status();
+    push(
+        &mut s,
+        "projects",
+        project("loom", Some("example-org/loom")),
+    );
+    push(&mut s, "runs", run("r-1", "loom", "failed", "failed", None));
+    push(
+        &mut s,
+        "anomalies",
+        anomaly(None, "binary_replaced", at(30)),
+    );
+    let m = model(&s);
+    let band = rows(&m["band"]["rows"]);
+    assert_eq!(band.len(), 1, "{band:?}");
+    assert_eq!(band[0]["kind"], "binary_replaced");
+    assert_eq!(band[0]["words"], en().get("fail.replaced"));
+    assert_eq!(m["band"]["heading_words"], "Whole organization");
+    let tasks = rows(&m["failures"]["rows"]);
+    assert!(
+        tasks.iter().all(|r| r["kind"] != "binary_replaced"),
+        "{tasks:?}"
+    );
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["task_id"], "r-1");
+    assert_eq!(m["failures"]["more"], 0);
+    // The top counts and the view "Failures" count both lists, as before.
+    assert_eq!(m["top"]["failed"], 2);
+    assert_eq!(m["top"]["failed_in"]["organization"], 1);
+    assert_eq!(m["top"]["failed_in"]["loom"], 1);
+    assert_eq!(m["views"]["failures"]["count"], 2);
+
+    // Three faults of the organization: a silent makibad first, then the newest; two shown.
+    let mut s3 = s.clone();
+    s3["makibad"]["running"] = json!(false);
+    push(
+        &mut s3,
+        "anomalies",
+        anomaly(None, "secretary_still", at(5)),
+    );
+    let m3 = model(&s3);
+    let kinds: Vec<Value> = rows(&m3["band"]["rows"])
+        .iter()
+        .map(|r| r["kind"].clone())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            json!("makibad_silent"),
+            json!("secretary_still"),
+            json!("binary_replaced")
+        ]
+    );
+    assert_eq!(rows(&m3["band"]["shown"]).len(), 2);
+    assert_eq!(m3["band"]["more"], 1);
+    assert_eq!(m3["band"]["more_unattended"], 1);
+    assert_eq!(rows(&m3["failures"]["rows"]).len(), 1);
+    assert_eq!(rows(&m3["failures"]["shown"]).len(), 1);
+    assert_eq!(m3["top"]["failed"], 4);
+    assert_eq!(m3["top"]["failed_in"]["organization"], 3);
+    assert_eq!(m3["top"]["unattended"], 4);
+    assert_eq!(m3["views"]["failures"]["count"], 4);
+
+    // The secretary idle: its state in the words of term.*, and where its terminal is.
+    let c = &m["conv"];
+    assert_eq!(c["state"], "ordinary");
+    assert_eq!(c["key"], "term.idle");
+    assert_eq!(c["words"]["secretary"], "Secretary");
+    assert_eq!(c["words"]["state"], en().get("term.idle"));
+    assert_eq!(c["words"]["where"], "terminal secretary");
+    assert_eq!(c["with_secretary"], 0);
+    assert_eq!(c["words"]["with_secretary"], Value::Null);
+    assert_eq!(c["age_s"], 120);
+
+    // Blocked: waiting for the person's input, with the questions with the secretary counted.
+    let mut sb = s.clone();
+    sb["terminals"][0]["state"] = json!("blocked");
+    sb["terminals"][0]["since"] = json!(at(7));
+    push(
+        &mut sb,
+        "pending",
+        pending(40, None, "open", "question", "Which one?"),
+    );
+    push(
+        &mut sb,
+        "pending",
+        pending(41, None, "escalated", "question", "Go on?"),
+    );
+    let mb = model(&sb);
+    let c = &mb["conv"];
+    assert_eq!(c["state"], "waiting_input");
+    assert_eq!(c["key"], "conv.waiting_input");
+    assert_eq!(
+        c["words"]["state"],
+        "The secretary is waiting for your input"
+    );
+    assert_eq!(c["term_state"], "blocked");
+    assert_eq!(c["age_s"], 420);
+    assert_eq!(c["with_secretary"], 1);
+    assert_eq!(
+        c["words"]["with_secretary"],
+        en().fill("conv.with_secretary", &[n(1)])
+    );
+    let ja = screen::model(&sb, NOW_MS, &Words::new("ja"));
+    assert_eq!(
+        ja["conv"]["words"]["state"],
+        "\u{5165}\u{529b}\u{5f85}\u{3061}"
+    );
+
+    // No row of the secretary: said so; the fault itself is the band's.
+    let mut sn = s.clone();
+    sn["terminals"] = json!([{"role": "worker", "name": "w-r-1", "state": "idle",
+                              "since": at(3)}]);
+    let mn = model(&sn);
+    let c = &mn["conv"];
+    assert_eq!(c["state"], "no_secretary");
+    assert_eq!(c["key"], "conv.no_secretary");
+    assert_eq!(
+        c["words"]["state"],
+        "No terminal of the secretary is recorded"
+    );
+    assert_eq!(c["name"], Value::Null);
+    assert_eq!(c["words"]["where"], Value::Null);
 }
