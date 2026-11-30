@@ -293,9 +293,11 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
 }
 
 /// Whether `text` holds a token whose name is `rm`: the text cut at blanks and the shell's
-/// operators, each piece read with its quotes and backslashes taken out (`r\m`, `"r"m`).
+/// operators once line continuations are gone, each piece read with its quotes and backslashes
+/// taken out (`r\m`, `"r"m`, `r\<newline>m`).
 fn names_rm(text: &str) -> bool {
-    text.split(|c: char| c.is_whitespace() || "`;|&()<>".contains(c))
+    text.replace("\\\n", "")
+        .split(|c: char| c.is_whitespace() || "`;|&()<>".contains(c))
         .map(|t| t.replace(['\\', '\'', '"'], ""))
         .any(|t| basename(&t) == "rm")
 }
@@ -568,6 +570,7 @@ mod tests {
             "\"/tmp/my tools/rm\" -rf \"$X\"",
             "r\\m -rf \"$X\"; cat <<$EOF\ntext\n$EOF",
             "\"r\"m -rf \"$X\"; cat <<$EOF\ntext\n$EOF",
+            "r\\\nm -rf \"$X\"; cat <<$EOF\ntext\n$EOF",
         ] {
             assert!(refused(c), "{c:?} passed");
         }
