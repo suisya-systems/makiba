@@ -249,10 +249,19 @@ fn split(s: &str) -> Vec<String> {
 
 /// A glob as an anchored regex over a path relative to the top: `**/` any folders (or none),
 /// `**` anything, `*` and `?` within one name, `[...]` a class (`[!...]` or `[^...]` negated),
-/// `{a,b}` alternatives, `\` escapes the next character. `None` for a glob that cannot be read.
+/// `{a,b}` alternatives, `\` escapes the next character. As Claude Code reads a rule's pattern: a
+/// pattern without `/` matches a name at any depth (`*.md` is a `.md` file anywhere), a leading
+/// `/` anchors it at the top (`/*.md` only there), any other pattern is from the top. `None` for
+/// a glob that cannot be read.
 pub fn glob_regex(glob: &str) -> Option<Regex> {
-    let g: Vec<char> = glob.strip_prefix("./").unwrap_or(glob).chars().collect();
-    let mut r = String::from("^");
+    let glob = glob.strip_prefix("./").unwrap_or(glob);
+    let (glob, anywhere) = match glob.strip_prefix('/') {
+        Some(rest) => (rest, false),
+        None => (glob, !glob.contains('/')),
+    };
+    let g: Vec<char> = glob.chars().collect();
+    // `(?s)`: a name may hold a newline, and `**` crosses it.
+    let mut r = String::from(if anywhere { "(?s)^(?:.*/)?" } else { "(?s)^" });
     let (mut i, mut depth) = (0, 0);
     while i < g.len() {
         match g[i] {
