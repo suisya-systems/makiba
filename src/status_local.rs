@@ -3,6 +3,7 @@
 //! command that opens the database. `--json` prints `read`'s object, which the secretary's `status`
 //! tool returns through the door.
 
+use crate::pending::PendingContext;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -106,8 +107,8 @@ pub fn read_here() -> Result<Value, String> {
 /// The text of the open pending merge entry `id` in the `state.db` at `path`, read-only (Issue
 /// 432): what `makiba merge approve` prints, and whose SHA-256 its approval carries.
 pub fn merge_entry_text(path: &Path, id: i64) -> Result<String, String> {
-    merge_entry_context(path, id)?["text"]
-        .as_str()
+    merge_entry_context(path, id)?
+        .text()
         .map(String::from)
         .ok_or_else(|| format!("pending merge entry {id} holds no text"))
 }
@@ -115,13 +116,11 @@ pub fn merge_entry_text(path: &Path, id: i64) -> Result<String, String> {
 /// The acceptance approval text the open pending merge entry `id` asks the person to sign (Issue
 /// 592, docs/design/acceptance-approval.md 4.2), read-only; `None` for an entry that asks none.
 pub fn merge_entry_approval(path: &Path, id: i64) -> Result<Option<String>, String> {
-    Ok(merge_entry_context(path, id)?["approval"]
-        .as_str()
-        .map(String::from))
+    Ok(merge_entry_context(path, id)?.approval().map(String::from))
 }
 
 /// The context of the open pending merge entry `id` in the `state.db` at `path`, read-only.
-fn merge_entry_context(path: &Path, id: i64) -> Result<Value, String> {
+fn merge_entry_context(path: &Path, id: i64) -> Result<PendingContext, String> {
     let conn = open(path)?;
     let row: Option<(String, String, String)> = conn
         .query_row(
@@ -140,7 +139,7 @@ fn merge_entry_context(path: &Path, id: i64) -> Result<Value, String> {
     if status != "open" {
         return Err(format!("pending merge entry {id} is {status}, not open"));
     }
-    serde_json::from_str(&context)
+    PendingContext::parse(&context)
         .map_err(|e| format!("pending merge entry {id} holds no readable context: {e}"))
 }
 
@@ -653,17 +652,15 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
             m["question"] = json!(first.lines().next().unwrap_or_default());
         }
         let stored = m.remove("context_json").unwrap_or_default();
-        m.insert("context".into(), context(&stored, screen));
+        let parsed = PendingContext::lossy(stored.as_str().unwrap_or("{}"));
+        m.insert("context".into(), context(&parsed, screen));
         // The stop it is (belt.md 7): words `makibad` writes, never a screen's, so also printed
         // for an entry made from a screen.
-        let parsed: Value =
-            serde_json::from_str(stored.as_str().unwrap_or("{}")).unwrap_or_default();
         for key in ["stop_line", "range_id", "to"] {
-            let v = match &parsed[key] {
-                Value::String(_) | Value::Number(_) => parsed[key].clone(),
-                _ => Value::Null,
-            };
-            m.insert(key.into(), v);
+            m.insert(
+                key.into(),
+                parsed.shown(key).cloned().unwrap_or(Value::Null),
+            );
         }
     }
     Ok(out)
@@ -671,11 +668,10 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
 
 /// The context of a pending entry (Issue 255): each of its five parts, null when not set, and
 /// all null for an entry made from a screen, which shows its first line only.
-fn context(stored: &Value, screen: bool) -> Value {
-    let stored: Value = serde_json::from_str(stored.as_str().unwrap_or("{}")).unwrap_or_default();
+fn context(stored: &PendingContext, screen: bool) -> Value {
     let parts = crate::daemon::door::CONTEXT_PARTS.map(|part| {
-        let v = match &stored[part] {
-            Value::String(t) if !screen => json!(t),
+        let v = match stored.part(part) {
+            Some(t) if !screen => json!(t),
             _ => Value::Null,
         };
         (part.to_string(), v)

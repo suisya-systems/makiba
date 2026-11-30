@@ -16,6 +16,7 @@ use crate::base::Base;
 use crate::channel::Hub;
 use crate::cli::LINE_MAX;
 use crate::db::writer::{NewEvent, RunUpsert, StateWriter};
+use crate::pending::PendingContext;
 use crate::spec::{DoorError, ErrorKind, Role, Verb, worker_agent_id};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Map, Value, json};
@@ -1208,21 +1209,20 @@ fn context_arg(args: &Value) -> Result<Value, DoorError> {
 /// Refuses to escalate an entry made by `add` whose context lacks a part, naming those parts.
 /// An entry made from a screen (`prompt_text`) is not checked: its screen is its context.
 fn missing_context(c: &Connection, id: i64) -> Result<(), DoorError> {
-    let row: Option<(bool, String)> = c
+    let row: Option<(bool, PendingContext)> = c
         .query_row(
             "SELECT prompt_text IS NOT NULL, context_json FROM pending WHERE id = ?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get::<_, PendingContext>(1)?)),
         )
         .optional()
         .map_err(internal)?;
     let Some((false, context)) = row else {
         return Ok(());
     };
-    let context: Value = serde_json::from_str(&context).unwrap_or_default();
     let missing: Vec<&str> = CONTEXT_PARTS
         .into_iter()
-        .filter(|p| context[*p].as_str().is_none_or(|t| t.trim().is_empty()))
+        .filter(|p| context.part(p).is_none_or(|t| t.trim().is_empty()))
         .collect();
     if missing.is_empty() {
         return Ok(());
@@ -4013,17 +4013,12 @@ impl GateRows {
         if answer != "yes" || by != crate::spec::AGENT_PERSON {
             return None;
         }
-        let list = |k: &str| -> Option<Vec<String>> {
-            c[k].as_array()?
-                .iter()
-                .map(|v| v.as_str().map(String::from))
-                .collect()
-        };
+        let c = PendingContext::of(c.clone());
         Some(TestsApproval {
             id: *id,
-            head: c["head"].as_str()?.to_string(),
-            tests: list("tests")?,
-            helpers: list("helpers")?,
+            head: c.head()?.to_string(),
+            tests: c.tests()?,
+            helpers: c.helpers()?,
         })
     }
 }
@@ -4171,12 +4166,12 @@ fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<GateRows>
                         r.get::<_, i64>(0)?,
                         r.get::<_, Option<String>>(1)?.unwrap_or_default(),
                         r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                        r.get::<_, String>(3)?,
+                        r.get::<_, PendingContext>(3)?,
                     ))
                 },
             )
             .optional()?
-            .map(|(id, a, by, ctx)| (id, a, by, serde_json::from_str(&ctx).unwrap_or_default())),
+            .map(|(id, a, by, ctx)| (id, a, by, ctx.value().clone())),
     };
     // Issue 843: the person's yes to an entry of the task that names the existing tests it edits.
     let design_tests = match &task {
@@ -5896,7 +5891,7 @@ fn merge_entry_context(
 struct MergeEntry {
     id: i64,
     run_task: Option<String>,
-    context: Value,
+    context: PendingContext,
 }
 
 /// The pending entry `id` when it is of kind `merge`, whatever its status, and its status.
@@ -5907,12 +5902,11 @@ fn merge_entry(w: &StateWriter, id: i64) -> rusqlite::Result<Option<(MergeEntry,
              LEFT JOIN runs r ON r.id = p.run_id WHERE p.id = ?1 AND p.kind = 'merge'",
             [id],
             |r| {
-                let context: String = r.get(2)?;
                 Ok((
                     MergeEntry {
                         id: r.get(0)?,
                         run_task: r.get(1)?,
-                        context: serde_json::from_str(&context).unwrap_or_default(),
+                        context: r.get::<_, PendingContext>(2)?,
                     },
                     r.get(3)?,
                 ))
@@ -5931,11 +5925,10 @@ fn open_merge_entries(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<
          ORDER BY p.id",
     )?;
     st.query_map(params![repo, pr], |r| {
-        let context: String = r.get(2)?;
         Ok(MergeEntry {
             id: r.get(0)?,
             run_task: r.get(1)?,
-            context: serde_json::from_str(&context).unwrap_or_default(),
+            context: r.get::<_, PendingContext>(2)?,
         })
     })?
     .collect()
@@ -5951,12 +5944,12 @@ fn withdraw_merge_entry(w: &StateWriter, e: &MergeEntry, why: &str) -> crate::db
     )?;
     if changed == 1 {
         let c = &e.context;
-        let head = c["head"].as_str().unwrap_or_default();
+        let head = c.head().unwrap_or_default();
         let body = format!(
             "makibad withdrew pending merge entry {} ({}#{} at {}): {why}. Nothing was merged; when the pull request is ready again, ask again with merge.",
             e.id,
-            c["repo"].as_str().unwrap_or_default(),
-            c["pr"],
+            c.repo().unwrap_or_default(),
+            c.pr_text(),
             &head[..head.len().min(12)]
         );
         match &e.run_task {
@@ -5981,7 +5974,7 @@ pub(super) fn withdraw_merge_entries(
     why: &str,
 ) -> crate::db::Result<()> {
     for e in open_merge_entries(w, repo, pr)? {
-        if keep_head.is_none_or(|h| e.context["head"].as_str() != Some(h)) {
+        if keep_head.is_none_or(|h| e.context.head() != Some(h)) {
             withdraw_merge_entry(w, &e, why)?;
         }
     }
@@ -5995,11 +5988,10 @@ pub(super) fn withdraw_merge_entries(
         )?;
         let entries: Vec<MergeEntry> = st
             .query_map(params![task, repo, pr], |r| {
-                let context: String = r.get(2)?;
                 Ok(MergeEntry {
                     id: r.get(0)?,
                     run_task: r.get(1)?,
-                    context: serde_json::from_str(&context).unwrap_or_default(),
+                    context: r.get::<_, PendingContext>(2)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -6453,12 +6445,10 @@ impl Door {
             let written = (|| -> crate::db::Result<i64> {
                 for e in open_merge_entries(&w, &repo, pr)? {
                     let c = &e.context;
-                    if c["head"].as_str() == Some(head.as_str())
-                        && c["method"].as_str() == Some(method.as_str())
-                    {
+                    if c.head() == Some(head.as_str()) && c.method() == Some(method.as_str()) {
                         // Issue 592: an entry whose approval text is not the reading's (none
                         // before and one now, or another set) takes the new reading in place.
-                        let by = c["requested_by"].as_str().unwrap_or(actor).to_string();
+                        let by = c.requested_by().unwrap_or(actor).to_string();
                         let fresh = merge_entry_context(
                             &w,
                             &j,
@@ -6470,12 +6460,12 @@ impl Door {
                             &by,
                             Some(e.id),
                         )?;
-                        if fresh["approval"] != c["approval"] {
+                        if fresh["approval"] != *c.approval_raw() {
                             w.conn().execute(
                                 "UPDATE pending SET context_json = ?1
                                  WHERE id = ?2 AND kind = 'merge' AND status = 'open'
                                    AND json_extract(context_json, '$.text_sum') = ?3",
-                                params![fresh.to_string(), e.id, c["text_sum"].as_str()],
+                                params![fresh.to_string(), e.id, c.text_sum()],
                             )?;
                         }
                         return Ok(e.id);
@@ -6654,18 +6644,18 @@ impl Door {
         if status != "open" {
             return fail(&w, Err(merge_stale(id, &format!("is {status}"))));
         }
-        if entry.context["text_sum"].as_str() != Some(shown.as_str()) {
+        if entry.context.text_sum() != Some(shown.as_str()) {
             return fail(&w, Err(merge_stale(id, "is not the text that was printed")));
         }
-        if entry.context["approval"].is_string() && signature.is_none() {
+        if entry.context.approval().is_some() && signature.is_none() {
             return fail(&w, Err(no_signature(id)));
         }
         let c = &entry.context;
         let (Some(repo), Some(pr), Some(head), Some(method)) = (
-            c["repo"].as_str().map(String::from),
-            c["pr"].as_i64(),
-            c["head"].as_str().map(String::from),
-            c["method"].as_str().map(String::from),
+            c.repo().map(String::from),
+            c.pr(),
+            c.head().map(String::from),
+            c.method().map(String::from),
         ) else {
             return fail(
                 &w,
@@ -6674,13 +6664,8 @@ impl Door {
                 ))),
             );
         };
-        let shown_warnings: Vec<String> = c["warnings"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect();
-        let requested_by = c["requested_by"].as_str().unwrap_or(actor).to_string();
+        let shown_warnings: Vec<String> = c.warnings();
+        let requested_by = c.requested_by().unwrap_or(actor).to_string();
         if let Err(e) = merge_check(&w, &repo, pr) {
             return fail(&w, Err(e));
         }
@@ -6792,7 +6777,7 @@ impl Door {
         // An entry that showed no approval or another one is refreshed first, so that the next
         // `makiba merge approve` sees the text to sign; only then is a missing signature refused.
         let approval = merge_entry_approval(&j, pr, &head, id);
-        let other_text = j.ask && approval.as_deref() != c["approval"].as_str();
+        let other_text = j.ask && approval.as_deref() != c.approval();
         if other_text || j.warnings.iter().any(|x| !shown_warnings.contains(x)) {
             // A warning the person was not shown: the entry takes the new reading, and the person
             // approves what they are shown next, nothing else.
@@ -7280,11 +7265,11 @@ fn merge_end(
             return Ok(Err(merge_stale(id, "is no longer open")));
         }
         let c = &entry.context;
-        let head = c["head"].as_str().unwrap_or_default();
+        let head = c.head().unwrap_or_default();
         let what = format!(
             "{}#{} at {}",
-            c["repo"].as_str().unwrap_or_default(),
-            c["pr"],
+            c.repo().unwrap_or_default(),
+            c.pr_text(),
             &head[..head.len().min(12)]
         );
         let because = reason.map(|r| format!(": {r}")).unwrap_or_default();
