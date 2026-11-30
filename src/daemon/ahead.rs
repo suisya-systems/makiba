@@ -275,7 +275,7 @@ impl Dep {
     }
 
     /// Why it will not land as things are, if so: a question to the person. An Issue the wait was
-    /// extended to (Issue 542) has no task waited for: it is waited for until a run lands it.
+    /// extended to (Issue 542) that no run names yet has no task: nothing to ask about.
     fn stuck(&self) -> Option<(&'static str, String)> {
         if self.task.is_empty() {
             return None;
@@ -306,6 +306,22 @@ impl Dep {
 }
 
 fn dep(c: &Connection, waiting: &str, issue: i64, task: &str) -> rusqlite::Result<Dep> {
+    // An Issue the wait was extended to (Issue 542) has no task it was dispatched to wait for:
+    // its newest run that may land it stands for it (none yet: nothing to ask about).
+    let newest: Option<String> = if task.is_empty() {
+        c.query_row(
+            &format!(
+                "SELECT l.task FROM ({ANY_LANDERS}) l
+                 WHERE l.waiting = ?1 AND l.issue = ?2 ORDER BY l.run DESC LIMIT 1"
+            ),
+            rusqlite::params![waiting, issue],
+            |r| r.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    let task = newest.as_deref().unwrap_or(task);
     let run: Option<(i64, String)> = c
         .query_row(
             "SELECT id, status FROM runs WHERE task_id = ?1",
@@ -476,6 +492,24 @@ fn read_of(c: &Connection, project: i64, issue: i64) -> rusqlite::Result<Option<
     }))
 }
 
+/// Whether the range `range` is read (`proposed` or `active`) and its newest complete read
+/// carries the design-only waits (`design_waits`, Issue 542).
+fn reads_waits(c: &Connection, range: i64) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT coalesce((SELECT json_type(e.payload_json, '$.design_waits') IS NOT NULL
+                          FROM events e
+                          WHERE e.kind = 'range_read'
+                            AND json_extract(e.payload_json, '$.range_id') = g.id
+                            AND json_extract(e.payload_json, '$.complete') = 1
+                          ORDER BY e.id DESC LIMIT 1), 0)
+         FROM ranges g WHERE g.id = ?1 AND g.status IN ('proposed', 'active')",
+        [range],
+        |r| r.get(0),
+    )
+    .optional()
+    .map(|v| v.unwrap_or(false))
+}
+
 /// Extend the wait of `task` (waiting Issue `issue`) by the read `read` (Issue 542): every Issue
 /// the waiting Issue's dependency lines name that descends from an Issue it waits for by a chain
 /// of `Follow-up of` lines of any length, open or closed, is waited for too (`ahead_extended`,
@@ -615,14 +649,28 @@ pub fn settle(w: &StateWriter) -> Result<()> {
         if deps.is_empty() || !deps.iter().all(|d| d.released || d.landed()) {
             continue;
         }
-        // Not before the waiting Issue's dependency lines have been read whole after the newest
-        // landing (Issue 542): a landing triggers a read of the range (`belt::due`), and a re-cut
-        // made before it is seen there first.
-        // A range no longer read (paused or ended) settles on the read it has, as before.
-        if let (Some(i), Some((Some(through), r))) = (issue, &read) {
-            let whole = r["design_waits"][i.to_string()]["complete"] == json!(true);
-            let newest = deps.iter().filter_map(|d| d.in_clone_id).max();
-            if !whole || newest.is_some_and(|n| *through < n) {
+        // Settling on a landing (Issue 542): not before the waiting Issue's dependency lines have
+        // been read whole by a read started after the newest landing. A landing triggers a read
+        // of the range (`belt::due`), so a re-cut made before it is seen there first. While the
+        // run's range is read and its reads carry the waits, a wait no read holds yet (dispatched
+        // since, or reads failed) waits for one. A range no longer read (paused or ended), or one
+        // read before Issue 542, settles on what it has, as before; so does a wait the person let
+        // go of entirely.
+        if deps.iter().any(|d| !d.released) {
+            let fresh = match (issue, &read) {
+                (Some(i), Some((Some(through), r))) => {
+                    let whole = r["design_waits"][i.to_string()]["complete"] == json!(true);
+                    let newest = deps
+                        .iter()
+                        .filter(|d| !d.released)
+                        .filter_map(|d| d.in_clone_id)
+                        .max();
+                    whole && newest.is_none_or(|n| *through >= n)
+                }
+                (None, _) | (_, Some((None, _))) => true,
+                (Some(_), None) => !reads_waits(w.conn(), range)?,
+            };
+            if !fresh {
                 continue;
             }
         }
@@ -1373,5 +1421,162 @@ mod tests {
             Vec::<i64>::new(),
             "landed, the waiting run at work"
         );
+    }
+
+    /// A complete read of range 1 (Issue 542) started at `through`, holding `waits` and `links`.
+    fn read_of_range(w: &StateWriter, through: i64, waits: Value, links: Value) {
+        w.append_event(&NewEvent {
+            kind: "range_read",
+            actor: Some("makibad"),
+            payload: Some(&json!({"range_id": 1, "complete": true, "through": through,
+                                  "repo": "o/p", "design_waits": waits,
+                                  "follow_up_of": links})),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+
+    /// `r1-1` closed `completed`, its pull request merged and the merge in the clone.
+    fn land_first(w: &StateWriter) {
+        set(w, "r1-1", "completed");
+        ev(
+            w,
+            "pr_merged",
+            "r1-1",
+            json!({"repo": "o/p", "pr": 11, "merge_commit": "m1", "task_id": "r1-1"}),
+        );
+        ev(
+            w,
+            "landed_in_clone",
+            "r1-1",
+            json!({"task_id": "r1-1", "merge_commit": "m1", "base": "main", "base_head": "h9"}),
+        );
+    }
+
+    fn settled(w: &StateWriter) -> i64 {
+        w.transaction(settle).unwrap();
+        n(
+            w,
+            "SELECT count(*) FROM events WHERE kind = 'ahead_settled'",
+        )
+    }
+
+    /// Issue 542: while the range's reads carry the waits, a landing settles a wait only on a
+    /// read that holds its Issue, read whole, and started after the landing.
+    #[test]
+    fn a_landing_settles_only_on_a_read_holding_the_issue_after_it() {
+        let (_d, w) = org();
+        report_design(&w);
+        set(&w, "r1-2", "parked");
+        read_of_range(&w, 0, json!({}), json!({}));
+        land_first(&w);
+        assert_eq!(settled(&w), 0, "no read holds #2 yet");
+        read_of_range(
+            &w,
+            0,
+            json!({"2": {"depends_on": [1], "complete": true}}),
+            json!({}),
+        );
+        assert_eq!(settled(&w), 0, "the read started before the landing");
+        read_of_range(
+            &w,
+            1_000_000,
+            json!({"2": {"depends_on": [1], "complete": false}}),
+            json!({}),
+        );
+        assert_eq!(settled(&w), 0, "the read did not read the chains whole");
+        read_of_range(
+            &w,
+            1_000_000,
+            json!({"2": {"depends_on": [1], "complete": true}}),
+            json!({}),
+        );
+        assert_eq!(settled(&w), 1);
+    }
+
+    /// Issue 542: an Issue the wait was extended to whose run was abandoned is a question; the
+    /// person's `yes` lets it go and the wait settles on what landed.
+    #[test]
+    fn an_extended_issue_whose_run_was_abandoned_is_a_question() {
+        let (_d, w) = org();
+        report_design(&w);
+        set(&w, "r1-2", "parked");
+        land_first(&w);
+        read_of_range(
+            &w,
+            1_000_000,
+            json!({"2": {"depends_on": [3], "complete": true}}),
+            json!({"3": [1]}),
+        );
+        assert_eq!(settled(&w), 0, "#3 has not landed");
+        assert_eq!(
+            n(
+                &w,
+                "SELECT count(*) FROM events WHERE kind = 'ahead_extended'
+                   AND json_extract(payload_json, '$.issue') = 3
+                   AND json_extract(payload_json, '$.of') = 1"
+            ),
+            1
+        );
+        assert_eq!(still_waits_for(w.conn(), "r1-2").unwrap(), vec![3]);
+        let questions = |w: &StateWriter| {
+            n(
+                w,
+                "SELECT count(*) FROM pending WHERE status IN ('open', 'escalated')
+                   AND json_extract(context_json, '$.ahead_issue') = 3",
+            )
+        };
+        assert_eq!(questions(&w), 0, "no run names #3 yet");
+        w.upsert_run(&RunUpsert {
+            task_id: "r1-3",
+            project_slug: "p",
+            title: Some("T"),
+            status: Some("abandoned"),
+            issue_refs: Some(&["p#3"]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(settled(&w), 0);
+        assert_eq!(questions(&w), 1, "#3's run was abandoned");
+        let pending: i64 = n(
+            &w,
+            "SELECT id FROM pending WHERE json_extract(context_json, '$.ahead_issue') = 3",
+        );
+        w.transaction(|w| answered(w, pending, "yes")).unwrap();
+        assert_eq!(settled(&w), 1);
+        let outcome: String = w
+            .conn()
+            .query_row(
+                "SELECT json_extract(payload_json, '$.outcome') || ' '
+                        || json_extract(payload_json, '$.released')
+                 FROM events WHERE kind = 'ahead_settled'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(outcome, "landed [3]");
+    }
+
+    /// Issue 542: a wait the person let go of entirely settles even on a read that did not read
+    /// its chains whole.
+    #[test]
+    fn a_wait_let_go_entirely_settles_on_an_incomplete_read() {
+        let (_d, w) = org();
+        report_design(&w);
+        set(&w, "r1-2", "parked");
+        read_of_range(
+            &w,
+            1_000_000,
+            json!({"2": {"depends_on": [1], "complete": false}}),
+            json!({}),
+        );
+        set(&w, "r1-1", "abandoned");
+        assert_eq!(settled(&w), 0);
+        let pending: i64 = n(
+            &w,
+            "SELECT id FROM pending WHERE json_extract(context_json, '$.ahead_issue') = 1",
+        );
+        w.transaction(|w| answered(w, pending, "yes")).unwrap();
+        assert_eq!(settled(&w), 1);
     }
 }
