@@ -116,7 +116,7 @@ The triage pass cannot serve the clock as it is (review): it scans only after a 
 "Next candidate" is the first row of `range_candidates` that the records still allow (no run of its own, a slot, budget) and that does not depend on a task waiting for the person (4.2). The order a free slot follows (`pick`, Issue 613):
 
 1. Ready candidates before those admitted for their design only (4.3).
-2. Within each, the read's order: the goal clause the Issue names, none last. Then, inside a clause, the order the range's `issues` names them (the person sets it: the first Issue named goes in first), then the Issues taken by `takes` or as follow-ups, by number. Step 1 does not carry the triage scan's other keys.
+2. Within each, the read's order: first the Issues the range's `issues` names, in the order named, whatever their goal clause (the person sets it: the first Issue named goes in first; Issue 754). Then the Issues taken by `takes` or as follow-ups, by the goal clause the Issue names (none last), then by number. Step 1 does not carry the triage scan's other keys.
 3. A ready candidate is passed over while a dependency's landing is not in the project's clone (11.4). A design-only one is passed over while an Issue it waits for has no task it may wait for. The next row is taken instead.
 
 The approval's `candidates` and the range's `items` list the candidates not yet in in that order. An admitted candidate not in reads why (7.1): `not read since approval` (no complete read since the approval or resume), `waits_landing #<n>`, `waits_for #<n>`, `at_once`, `max_concurrent_workers` (the first that holds, in that order), and `no_slot` when both counts have room by the read (the next fill takes it). `ranges[].slots` shows the counts it compared: the range's against `at_once`, and `makibad`'s against the `max_concurrent_workers` it recorded at its start.
@@ -334,7 +334,7 @@ What must be true in step 1, so that several ranges are an extension and not a r
 
 Built: the records (migration v8: `ranges`, `range_candidates`, `runs.range_id`), the verb `range` (`propose`, `approve`, `pause`, `resume`, `end`, `skip`), the read (spec section 5.8), the dispatch by `makibad` in the transaction of the done report, the close, the escalation or the read that freed or found a slot, the counts, the stop record and `ranges[]` on the read surface (spec section 12, table `Range field`). Not built: `budget_hours`, `budget_fixes`, `follow_ups: inside` (a follow-up is left out as `follow_up (ask)`), `design_ahead`, parking, the stops code writes itself, `dispatch` naming a range (a range's tasks are dispatched by `makibad`; a one-off dispatch names its Issue with `--issue`), and the `belt[]` and `pending[].stop_line` read fields.
 
-Departures from this note, decided with the owner's standing answer of 2026-11-22: runs are not moved on a replacement (2.3); the place `closed` (7.1); the read order is the goal clause then the number (3.4).
+Departures from this note, decided with the owner's standing answer of 2026-11-22: runs are not moved on a replacement (2.3); the place `closed` (7.1); the read order is the goal clause then the number (3.4; since Issues 613 and 754, the order the range's `issues` names comes first).
 
 The nine findings of the design review (Issue 248, 2026-11-22):
 
