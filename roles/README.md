@@ -16,6 +16,7 @@ Each role also has a rules file, `rules.md`, carried from paddock's templates wi
 | `deny-workers-delete` | Bash | all | a recursive `rm` naming the folder of worktrees or of document folders |
 | `deny-rm-expansion` | Bash | worker | a recursive `rm` whose path holds a variable, a command substitution, a glob, a brace expansion or a `~`, refused before Claude Code's own prompt for it (Issues 750, 788) |
 | `worker-boundary` | Edit, Write | worker, curator | a write outside the agent's folder, or to its own settings or `.mcp.json` |
+| `secretary-boundary` | Edit, Write | secretary | a write outside the secretary's folder, its memory folder (the one makibad chose, named in the hook's command) and its launch's temporary folder, or to its own settings or `.mcp.json` (Issue 1057) |
 | `deny-foreground-subagent` | Agent, Task | all | a subagent in the foreground |
 | `premise-check` | UserPromptSubmit | secretary | nothing: it prints one reminder line when the person's message states a number, a setting or a behaviour (Issue 269) |
 | `conversation-language` | UserPromptSubmit, PostToolUse | secretary | nothing: on every turn and after every tool call it adds one line naming `conversation_language`, read from `state.db` in the `MAKIBA_STATE_DIR` the secretary's launch names; none when it is null (Issue 1018) |

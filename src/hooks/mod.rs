@@ -30,6 +30,7 @@ pub mod git_hook;
 pub mod merge_gate;
 pub mod premise_check;
 pub mod re;
+pub mod secretary_boundary;
 pub mod shell;
 pub mod test_commit;
 pub mod worker_boundary;
@@ -128,6 +129,7 @@ const HOOKS: &[(&str, Hook)] = &[
     ("deny-rm-expansion", deny_rm_expansion::check),
     ("full-suite", full_suite::check),
     ("worker-boundary", worker_boundary::check),
+    ("secretary-boundary", secretary_boundary::check),
     ("deny-foreground-subagent", deny_foreground_subagent::check),
     ("merge-gate", merge_gate::check),
 ];

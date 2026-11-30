@@ -397,11 +397,30 @@ pub fn set_tmp_dir(path: &Path, tmp: &Path) -> io::Result<()> {
 }
 
 /// Set `autoMemoryDirectory` in the settings file at `path` to `dir` (Issue 930): the secretary's
-/// memory is the folder its sandbox lets it write, whatever Claude Code would derive.
+/// memory is the folder its sandbox lets it write, whatever Claude Code would derive. The
+/// command of the hook `secretary-boundary` is given the same folder (Issue 1057), in its own
+/// text, so the hook lets the file tools write the folder makibad chose whatever environment the
+/// base gives the secretary.
 pub fn set_memory_dir(path: &Path, dir: &Path) -> io::Result<()> {
     let text = std::fs::read_to_string(path)?;
     let mut settings: serde_json::Value = serde_json::from_str(&text).map_err(io::Error::other)?;
     settings["autoMemoryDirectory"] = dir.display().to_string().into();
+    let quoted = format!("'{}'", dir.display().to_string().replace('\'', r"'\''"));
+    let var = crate::hooks::secretary_boundary::MEMORY_VAR;
+    for group in settings["hooks"]["PreToolUse"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+    {
+        for hook in group["hooks"].as_array_mut().into_iter().flatten() {
+            let Some(command) = hook["command"].as_str() else {
+                continue;
+            };
+            if command.ends_with(" hook secretary-boundary") && !command.starts_with(var) {
+                hook["command"] = format!("{var}={quoted} {command}").into();
+            }
+        }
+    }
     std::fs::write(path, format!("{settings}\n"))
 }
 
