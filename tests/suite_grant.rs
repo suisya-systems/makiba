@@ -522,7 +522,6 @@ fn the_hook_refuses_the_full_suite_without_the_grant() {
         "cargo test --locked",
         "cargo nextest run -E 'test(x)'",
         "cd . && cargo nextest run",
-        "bash -c \"cargo test\"",
     ] {
         assert_eq!(code(&hook(dir, full)), 2, "{full} went without the grant");
     }
@@ -532,6 +531,9 @@ fn the_hook_refuses_the_full_suite_without_the_grant() {
         "cargo test --locked --doc",
         "cargo build",
         "echo cargo test",
+        // The argument of bash -c is not the command's own words (Issue 1098; section 5.3 of
+        // docs/design/text-hook-refusals.md names this pass).
+        "bash -c \"cargo test\"",
     ] {
         let out = hook(dir, narrowed);
         assert_eq!(

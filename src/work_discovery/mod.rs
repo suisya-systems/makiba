@@ -475,13 +475,48 @@ pub fn sort_key(c: &Map<String, Value>, free_slots: Option<i64>) -> SortKey {
     )
 }
 
-/// Sort by `sort_key`, number them from 1 and keep `top_n` (all when negative): `(top, cut)`.
+/// The first trimmed line of `body` that starts with `prefix` (ASCII case ignored), and the text
+/// after the prefix, trimmed.
+fn line_of<'a>(body: &'a str, prefix: &str) -> Option<(&'a str, &'a str)> {
+    body.lines().map(str::trim).find_map(|l| {
+        let head = l.get(..prefix.len())?;
+        head.eq_ignore_ascii_case(prefix)
+            .then(|| (l, l[prefix.len()..].trim()))
+    })
+}
+
+/// Where an Issue's own `Triage:` line puts it in the order (Issue 1087), before any other key:
+/// `Triage: now` 0, `Triage: backlog` 2, and 1 for an Issue with no such line or another word.
+pub fn triage_tier(body: &str) -> u8 {
+    let word = line_of(body, "triage:")
+        .and_then(|(_, rest)| rest.split(|c: char| c == ',' || c.is_whitespace()).next())
+        .map(str::to_ascii_lowercase);
+    match word.as_deref() {
+        Some("now") => 0,
+        Some("backlog") => 2,
+        _ => 1,
+    }
+}
+
+/// The candidate's `triage_tier`, read from the body the scan keeps for it.
+pub(crate) fn candidate_tier(c: &Map<String, Value>) -> u8 {
+    triage_tier(c.get("_body").and_then(Value::as_str).unwrap_or(""))
+}
+
+/// The `Test only:` line of an Issue body, trimmed: while it stands, the Issue waits for the
+/// owner's decision on how test-only changes are taken up, and is no candidate (Issue 1087).
+pub fn test_only_line(body: &str) -> Option<&str> {
+    line_of(body, "test only:").map(|(l, _)| l)
+}
+
+/// Sort by the triage tier, then `sort_key`, number them from 1 and keep `top_n` (all when
+/// negative): `(top, cut)`.
 pub fn rank_candidates(
     mut candidates: Vec<Map<String, Value>>,
     top_n: i64,
     free_slots: Option<i64>,
 ) -> (Vec<Map<String, Value>>, usize) {
-    candidates.sort_by_cached_key(|c| sort_key(c, free_slots));
+    candidates.sort_by_cached_key(|c| (candidate_tier(c), sort_key(c, free_slots)));
     for (i, c) in candidates.iter_mut().enumerate() {
         c.insert("rank".into(), json!(i + 1));
     }
@@ -787,6 +822,7 @@ pub fn scan_repos(
     let mut excluded_blocked = Vec::new();
     let mut excluded_merged = Vec::new();
     let mut excluded_unreadable = Vec::new();
+    let mut excluded_test_only = Vec::new();
     let mut warnings = Vec::new();
     let mut seen: HashSet<QualRef> = HashSet::new();
     for b in bundles {
@@ -836,6 +872,16 @@ pub fn scan_repos(
                 }));
                 continue;
             }
+            // An Issue waiting for the owner's decision on test-only changes (Issue 1087).
+            if let Some(line) =
+                test_only_line(issue.get("body").and_then(Value::as_str).unwrap_or(""))
+            {
+                excluded_test_only.push(json!({
+                    "repo": disp_repo(repo, collapse_repo), "issue": number, "line": line,
+                    "title": issue.get("title").cloned().unwrap_or(Value::Null),
+                }));
+                continue;
+            }
             if let Some(c) = build_candidate(issue, repo, &x) {
                 candidates.push(c);
             }
@@ -876,6 +922,7 @@ pub fn scan_repos(
     excluded_blocked.sort_by_cached_key(excl_key);
     excluded_merged.sort_by_cached_key(excl_key);
     excluded_unreadable.sort_by_cached_key(excl_key);
+    excluded_test_only.sort_by_cached_key(excl_key);
     excluded_clause.sort_by_cached_key(excl_key);
     let t = truncated.copied().unwrap_or_default();
     json!({
@@ -890,6 +937,7 @@ pub fn scan_repos(
         "excluded_blocked": excluded_blocked,
         "excluded_dependency_unreadable": excluded_unreadable,
         "excluded_goal_clause_unreadable": excluded_clause,
+        "excluded_test_only": excluded_test_only,
         "dependency_warnings": warnings,
         "excluded_merged": excluded_merged,
         "base_branch_scan": base_branch_scan,

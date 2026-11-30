@@ -9,7 +9,7 @@
 //! clause` section with no list line `- G<number> ...` the scan can read is not read as naming
 //! none: the candidate is left out with the line it read (Issue 684).
 
-use super::{make_recommendation, sort_key};
+use super::{candidate_tier, make_recommendation, sort_key};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -388,7 +388,8 @@ pub fn goal_rank(
         );
         hits.push((clause.map_or(u32::MAX, |k| k.index), c));
     }
-    hits.sort_by_cached_key(|a| (a.0, sort_key(&a.1, free_slots)));
+    // The Issue's own `Triage:` line first (Issue 1087), then its clause, then the carried key.
+    hits.sort_by_cached_key(|a| (candidate_tier(&a.1), a.0, sort_key(&a.1, free_slots)));
     let total = hits.len();
     let mut emitted: Vec<Map<String, Value>> = hits.into_iter().map(|(_, c)| c).collect();
     if top_n >= 0 {
