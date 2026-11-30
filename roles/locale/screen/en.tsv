@@ -50,6 +50,7 @@ notready.goals_error	The project's goals cannot be read
 notready.no_repo	No repository recorded for this project
 issues.unchecked	projects not checked: {n}
 notready.unreadable	A line naming what it waits for names no Issue
+notready.goal_unreadable	Its goal line is not written in a form that can be read
 tab.failures	Failures
 tab.approved_items	All approved items
 tab.issues	Issues to start
