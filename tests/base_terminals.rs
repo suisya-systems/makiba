@@ -1,13 +1,14 @@
-//! M1-2: terminal operations over the base's socket. A stand-in core listens on a Unix socket in a
-//! temporary folder and speaks the `terminal.*` methods one JSON-RPC message per line. Its test
-//! agent prints one line, records the keys and text it is given, and starts with the environment
-//! of a person's shell, so what `launch` unset can be read back from it.
+//! M1-2: terminal operations over the base's socket. A stand-in core listens on the test transport
+//! (Issue 945) in a temporary folder and speaks the `terminal.*` methods one JSON-RPC message per
+//! line. Its test agent prints one line, records the keys and text it is given, and starts with the
+//! environment of a person's shell, so what `launch` unset can be read back from it.
+
+mod common;
 
 use makiba::base::{Base, BaseError, LaunchSpec, State, TerminalRef, connect_as};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -161,7 +162,7 @@ fn handle(world: &mut World, method: &str, p: &Value) -> Result<Value, Value> {
 fn core() -> Core {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("test.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
+    let listener = common::stand_in::listen(&socket);
     let world = Arc::new(Mutex::new(World::default()));
     let shared = world.clone();
     thread::spawn(move || {

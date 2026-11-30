@@ -1,23 +1,25 @@
 //! M3-3: the door (spec sections 2 to 4 and 12). The tests run the real binary, `makiba daemon` on
 //! the stand-in base, in a scratch folder that is also its `HOME` and its XDG folders, so the
 //! default places of the person's socket and the person key are the ones used. Requests reach it
-//! by the socket (the person's entrance), by the MCP server on the port (the agents' entrance),
-//! and by `makiba` itself. Before the start the test writes the runs and the agents' rows, with
+//! by the person's entrance at the socket's place (on the test transport, `MAKIBA_TEST_TRANSPORT`,
+//! the endpoint file there), by the MCP server on the port (the agents' entrance), and by `makiba`
+//! itself. Before the start the test writes the runs and the agents' rows, with
 //! keys it made and their SHA-256 (from `sha256sum`), as a launch would.
 
 mod common;
 
 use common::local::Local;
 use common::makibad;
+use common::stand_in;
 use makiba::base::{Base, LaunchSpec};
 use makiba::db::writer::{RunUpsert, StateWriter};
+use makiba::transport;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -129,7 +131,8 @@ impl Org {
             .env("XDG_RUNTIME_DIR", self.runtime())
             .env("MAKIBA_PORT", self.port.to_string())
             .env("MAKIBA_BASE", "stub")
-            .env("MAKIBA_STUB_SUBSCRIBE_DELAY_MS", "0");
+            .env("MAKIBA_STUB_SUBSCRIBE_DELAY_MS", "0")
+            .env(stand_in::ENV.0, stand_in::ENV.1);
         for v in [
             "MAKIBA_DOOR",
             "MAKIBA_PERSON_KEY",
@@ -142,6 +145,7 @@ impl Org {
     }
 
     fn start() -> Org {
+        transport::allow_test_endpoints();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
         for d in ["home", "state", "config", "data", "run", "xdg-state"] {
@@ -192,7 +196,7 @@ impl Org {
         let until = Instant::now() + Duration::from_secs(15);
         let mut open = false;
         while Instant::now() < until {
-            if UnixStream::connect(org.door()).is_ok() && TcpStream::connect(org.addr()).is_ok() {
+            if transport::connect(&org.door()).is_ok() && TcpStream::connect(org.addr()).is_ok() {
                 open = true;
                 break;
             }
@@ -200,7 +204,7 @@ impl Org {
         }
         assert!(
             open,
-            "the door did not open: no socket at {} or no server on {}",
+            "the door did not open: no endpoint at {} or no server on {}",
             org.door().display(),
             org.addr()
         );
@@ -209,7 +213,7 @@ impl Org {
 
     /// One request on the person's socket: one JSON line in, one out.
     fn sock(&self, req: &Value) -> Value {
-        let mut s = UnixStream::connect(self.door()).unwrap();
+        let mut s = transport::connect(&self.door()).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         writeln!(s, "{req}").unwrap();
         let mut line = String::new();

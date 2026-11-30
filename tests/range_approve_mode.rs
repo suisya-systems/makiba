@@ -22,15 +22,16 @@
 mod common;
 
 use common::makibad;
+use common::stand_in;
 use makiba::base::stub::Stub;
 use makiba::daemon::door::{Door, issue_key};
 use makiba::db::writer::{NewEvent, StateWriter};
 use makiba::spec::{ErrorKind, Role};
+use makiba::transport;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -219,6 +220,7 @@ struct Daemon(Child);
 
 impl Org {
     fn new() -> Org {
+        transport::allow_test_endpoints();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
         for d in ["home", "state", "config", "data", "run", "xdg-state"] {
@@ -259,7 +261,8 @@ impl Org {
             .env("MAKIBA_STUB_SUBSCRIBE_DELAY_MS", "0")
             .env("MAKIBA_MAX_CONCURRENT_WORKERS", "0")
             .env("MAKIBA_GH", root.join("gh"))
-            .env(MODE_ENV, mode);
+            .env(MODE_ENV, mode)
+            .env(stand_in::ENV.0, stand_in::ENV.1);
         for v in [
             "MAKIBA_DOOR",
             "MAKIBA_PERSON_KEY",
@@ -291,7 +294,7 @@ impl Org {
         let door = self.root.join("run/makiba/door.sock");
         let until = Instant::now() + Duration::from_secs(20);
         while Instant::now() < until {
-            if UnixStream::connect(&door).is_ok()
+            if transport::connect(&door).is_ok()
                 && TcpStream::connect(("127.0.0.1", self.port)).is_ok()
                 && self.status()["merge_approval_mode"] == json!(mode)
             {

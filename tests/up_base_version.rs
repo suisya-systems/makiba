@@ -1,6 +1,7 @@
 //! Issue 418 (docs/design/base-upgrade.md section 4): `makiba up` that finds a core of another
 //! version than the pinned one refuses at once, before `hc server start` and before the ledger is
-//! opened, and says what to run. The core is a stand-in on a Unix socket that answers `hello` with
+//! opened, and says what to run. The core is a stand-in on the test transport (Issue 945; `up`
+//! carries `MAKIBA_TEST_TRANSPORT=tcp`) that answers `hello` with
 //! a chosen version; `hc` and `claude` are stand-in scripts; every folder is a temporary one.
 
 mod common;
@@ -11,7 +12,6 @@ use makiba::spec::ErrorKind;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{Duration, Instant};
@@ -64,7 +64,7 @@ impl Setup {
         );
         let sockets = root.path().join("run/herdr-core");
         fs::create_dir_all(&sockets).unwrap();
-        let listener = UnixListener::bind(sockets.join("makiba.sock")).unwrap();
+        let listener = common::stand_in::listen(&sockets.join("makiba.sock"));
         let version = version.to_string();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -112,7 +112,8 @@ impl Setup {
             .env("XDG_RUNTIME_DIR", self.path("run"))
             .env("HC_BIN", self.path("bin/hc"))
             .env("MAKIBA_DOOR", "none")
-            .env("MAKIBA_PORT", "0");
+            .env("MAKIBA_PORT", "0")
+            .env(common::stand_in::ENV.0, common::stand_in::ENV.1);
         let start = Instant::now();
         let out = c.output().unwrap();
         (out, start.elapsed())

@@ -1,9 +1,11 @@
-//! M1-1: `hello()` over the base's socket. A stand-in core listens on a Unix socket in a temporary
-//! folder, speaks one JSON-RPC message per line, and counts the requests it receives.
+//! M1-1: `hello()` over the base's socket. A stand-in core listens on the test transport (Issue 945)
+//! in a temporary folder, speaks one JSON-RPC message per line, and counts the requests it
+//! receives. The stale socket file's case is a Unix socket's own and lives in `unix_socket`.
+
+mod common;
 
 use makiba::base::{BaseError, connect};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,7 +32,7 @@ struct Core {
 fn core(mode: Mode) -> Core {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("test.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
+    let listener = common::stand_in::listen(&socket);
     let requests = Arc::new(AtomicUsize::new(0));
     let seen = requests.clone();
     thread::spawn(move || {
@@ -92,24 +94,6 @@ fn a_version_outside_the_range_is_refused_and_nothing_else_is_sent() {
 }
 
 #[test]
-fn a_base_that_is_not_running_is_unavailable() {
-    let dir = tempfile::tempdir().unwrap();
-    // No socket file at all.
-    let missing = dir.path().join("none.sock");
-    assert!(matches!(
-        connect(&missing, TIMEOUT).hello(),
-        Err(BaseError::Unavailable(_))
-    ));
-    // A stale socket file: bound once, nobody listening now.
-    let stale = dir.path().join("stale.sock");
-    drop(UnixListener::bind(&stale).unwrap());
-    assert!(matches!(
-        connect(&stale, TIMEOUT).hello(),
-        Err(BaseError::Unavailable(_))
-    ));
-}
-
-#[test]
 fn a_base_that_does_not_answer_times_out_as_unavailable() {
     let c = core(Mode::Silent);
     let started = std::time::Instant::now();
@@ -121,4 +105,34 @@ fn a_base_that_does_not_answer_times_out_as_unavailable() {
     assert!(started.elapsed() < Duration::from_secs(5));
     // No retry: the one request is all the core saw.
     assert_eq!(c.requests.load(Ordering::SeqCst), 1);
+}
+
+/// The tests whose subject is the Unix socket: CI only (the nextest profile `worker` leaves them out).
+mod unix_socket {
+    use super::*;
+    use makiba::base::socket_len;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn a_base_that_is_not_running_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        // No socket file at all.
+        let missing = dir.path().join("none.sock");
+        assert!(matches!(
+            connect(&missing, TIMEOUT).hello(),
+            Err(BaseError::Unavailable(_))
+        ));
+        // A stale socket file: bound once, nobody listening now. Its path is kept short
+        // (`<tmp>/m/<n>`, Issue 946) so that it fits `sun_path` under a long TMPDIR.
+        let root = socket_len::make_short_root(&std::env::temp_dir()).unwrap();
+        let stale = socket_len::core_socket(&root, "stale").unwrap();
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        drop(UnixListener::bind(&stale).unwrap());
+        let result = connect(&stale, TIMEOUT).hello();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            matches!(result, Err(BaseError::Unavailable(_))),
+            "{result:?}"
+        );
+    }
 }
