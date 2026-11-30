@@ -7632,7 +7632,8 @@ impl Door {
             } else {
                 payload["round"] = json!(used + 1);
             }
-            if let Some(n) = note.filter(|_| design) {
+            // A diff round's note (its question) is recorded as a design's is (Issue 743).
+            if let Some(n) = note {
                 payload["note_sha256"] = json!(sha256_hex(n));
             }
             let written = w.append_event(&NewEvent {
