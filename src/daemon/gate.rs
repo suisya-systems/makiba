@@ -1381,8 +1381,9 @@ fn test_attribute(line: &str) -> bool {
 /// Issue 928: the test items of the Rust source `text`, each as its first and last line (1-based,
 /// inclusive): an item whose outer attribute `#[cfg(test)]` or `#[test]` begins a line of code,
 /// from that line to its last token before what ends it: its `;` at the attribute's nesting
-/// depth, a line at that depth that begins another item (an attribute, or `pub`, `fn`, `mod`,
-/// `impl` and the like), the bracket that closes the block holding it, or the end of the file. A
+/// depth, a line at that depth that begins another item once the item has closed a `{ }` block
+/// there (an attribute, or `pub`, `fn`, `mod`, `impl` and the like), the bracket that closes the
+/// block holding it, or the end of the file. A
 /// `}` alone ends nothing (`const X: i32 = { 1 }` may go on with `+ 1;`), so an item can only
 /// reach too far down, never stop short. It is widened upward over the attribute and comment
 /// lines (`#[`, `//`) right above it (a `#[should_panic]` over a `#[test]`). Comments, string
@@ -1414,8 +1415,8 @@ fn test_items(text: &str) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// The words that begin an item at the start of a line: when a test item has begun, such a line
-/// at its depth is the next item.
+/// The words that begin an item at the start of a line: once a test item has closed a block, such
+/// a line at its depth is the next item.
 fn item_start(rest: &str) -> bool {
     const WORDS: [&str; 16] = [
         "pub",
@@ -1450,8 +1451,9 @@ struct TestItem {
     start: usize,
     /// The nesting depth of its attribute.
     depth: usize,
-    /// It has a token outside its attributes.
-    begun: bool,
+    /// A `{ }` block at its depth has closed: before that, a line that begins with an item's word
+    /// is a line of its own header (`pub(crate)` over `fn t() {`), not the next item.
+    closed: bool,
     /// The line of its last token.
     last: usize,
 }
@@ -1512,7 +1514,7 @@ fn lex_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
         let depth = stack.len();
         if !code_on_line {
             if let Some(item) = &open
-                && item.begun
+                && item.closed
                 && depth == item.depth
                 && item_start(&text[i..])
             {
@@ -1523,7 +1525,7 @@ fn lex_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
                 open = Some(TestItem {
                     start: line,
                     depth,
-                    begun: false,
+                    closed: false,
                     last: line,
                 });
             }
@@ -1622,8 +1624,8 @@ fn lex_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
         hash = c == b'#' || (hash && c == b'!');
         if let Some(item) = open.as_mut() {
             item.last = line.max(first);
-            if attr.is_none() && depth == item.depth && !matches!(c, b'#' | b'!' | b']') {
-                item.begun = true;
+            if c == b'}' && stack.len() == item.depth {
+                item.closed = true;
             }
             if c == b';' && depth == item.depth && attr.is_none() {
                 out.push((item.start, item.last));
@@ -3102,5 +3104,11 @@ mod tests {
     fn a_test_statement_ends_at_its_semicolon_or_its_block() {
         let text = "fn p() {\n    #[cfg(test)]\n    let x = 1;\n    #[cfg(test)]\n    x.y()\n}\n";
         assert_eq!(test_items(text), vec![(2, 3), (4, 5)]);
+    }
+
+    #[test]
+    fn a_header_over_two_lines_is_one_item() {
+        let text = "#[test]\npub(crate)\nfn t() {\n    assert!(true);\n}\n\npub fn p() {}\n";
+        assert_eq!(test_items(text), vec![(1, 5)]);
     }
 }
