@@ -619,8 +619,13 @@ fn approval_key(dir: &Path, on_base: Result<Vec<String>, String>) -> Vec<String>
         Ok(false) => match approval_refusal(dir, &on_base, &lacking) {
             Some(why) => say(format!("approval key: not made: {why}; {way}"), false, true),
             None => match person_key::make_approval(&key, &staging) {
-                Ok(_) => {
-                    let (line, failed) = signer("created");
+                // False: another call's link put its key in place first (Issue 700).
+                Ok(made) => {
+                    let (line, failed) = signer(if made {
+                        "created"
+                    } else {
+                        "made by another call"
+                    });
                     say(line, failed, failed);
                 }
                 Err(e) => say(
