@@ -50,6 +50,7 @@ An entry of `skill-candidates.md` has the lines `pattern`, `date`, `notes`, `whe
 | rule | a task adding `.claude/rules/<pattern>.md` to the repository | merged; its `paths` cover the files the When names |
 | role-item | a task editing `roles/worker/rules.md` | merged; the item's sentence states the When |
 | skill | a task adding `skills/<skill>/SKILL.md`, written as a `SKILL.md` like the others | merged; the skill's trigger matches the entry's `when` |
+| repair (an entry whose reason starts `repair:`, any form) | a task fixing or removing the check, rule, role item or skill the repair names | merged; the file says what the repair's reason asks, or is removed |
 
 ## A landing record
 
