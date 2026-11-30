@@ -122,7 +122,12 @@ mod tests {
             "stdbuf -o0 tool",
             "bash -c tool",
             "eval tool ls",
+            "eval 'tool' ls",
             "cat <<EOF\n$(tool ls)\nEOF",
+            "/usr/bin/time -f %E tool ls",
+            "time --format=%E tool ls",
+            "/usr/bin/time -o out tool ls",
+            "time -p tool ls",
         ] {
             assert!(hit(c), "{c}");
         }
@@ -140,6 +145,8 @@ mod tests {
             "bash -c 'tool>/dev/null'",
             "sh -c \"/opt/bin/tool<in\"",
             "eval 'tool ls'",
+            "eval 'echo /usr/bin/tool'",
+            "eval \"echo; /opt/bin/tool\"",
             "grep -n 'a; tool ls' f",
             "cat <<'EOF'\ntool ls\nEOF",
             "git commit -m \"x\n\ntool ls\"",

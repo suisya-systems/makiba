@@ -398,11 +398,25 @@ fn split_string(s: &str) -> Vec<String> {
 /// names none).
 fn wrapper(words: &[Word]) -> Option<usize> {
     let w = words[0].value.as_str();
+    // A quoted eval: an argument written with quotes that holds a blank or an operator is a
+    // command text eval would read again, which is not read (Issue 1095). An eval whose quoted
+    // words hold neither runs them as words of their own, as here.
+    if base(w) == "eval"
+        && words[1..].iter().any(|a| {
+            a.quoted()
+                && a.value
+                    .contains(|c: char| c.is_whitespace() || ";&|<>()`".contains(c))
+        })
+    {
+        return None;
+    }
     // The options that take the next word as their value.
     let valued: &[&str] = match base(w).as_str() {
         "env" => &["-u", "--unset", "-C", "--chdir", "-S", "--split-string"],
         // `!` after `time` negates the pipeline; the command follows it.
-        "command" | "builtin" | "nohup" | "eval" | "time" | "!" => &[],
+        "command" | "builtin" | "nohup" | "eval" | "!" => &[],
+        // GNU time's format and output file (Issue 1095).
+        "time" => &["-f", "--format", "-o", "--output"],
         "exec" => &["-a"],
         "sudo" => &[
             "-u",
