@@ -318,41 +318,70 @@ fn check_alias(text: &str, args: &[String], depth: usize, known: &[Alias]) -> Re
     check_call(&f, depth + 1, known)
 }
 
-/// The shell line `line` with its positional parameters replaced by the words `args` as they
-/// are: `"$@"` and `"$*"` (quotes included), `$@`, `$*`, `${@}`, `${*}` by all of them, `$N` and
-/// `${N}` by the Nth (empty when there is none).
+/// The shell line `line` with its positional parameters replaced by the words `args`, each word
+/// single-quoted so that it stays one word: `$@`, `$*`, `${@}`, `${*}` by all of them, `$N` and
+/// `${N}` by the Nth (empty when there is none). Inside double quotes the quote is closed around
+/// the words and opened again; inside single quotes nothing is replaced. An unquoted `$@` the
+/// shell would split is kept as one word per argument, which leans to reading a flag less.
 fn positional(line: &str, args: &[String]) -> String {
-    let all = args.join(" ");
-    let mut line = line.to_string();
-    for p in ["\"$@\"", "\"$*\"", "${@}", "${*}", "$@", "$*"] {
-        line = line.replace(p, &all);
-    }
+    let quote = |a: &str| format!("'{}'", a.replace('\'', r"'\''"));
+    let all = args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ");
     let c: Vec<char> = line.chars().collect();
+    let (mut single, mut double) = (false, false);
     let mut out = String::new();
     let mut i = 0;
     while i < c.len() {
-        if c[i] == '$' {
-            let braced = c.get(i + 1) == Some(&'{');
-            let start = i + 1 + usize::from(braced);
-            let end = (start..c.len())
-                .find(|&k| !c[k].is_ascii_digit())
-                .unwrap_or(c.len());
-            let closed = !braced || c.get(end) == Some(&'}');
-            // `$0` is the alias line itself, `$1` and up the words; `$12` reads `$1` then `2`
-            // unbraced, as the shell does.
-            let end = if braced { end } else { end.min(start + 1) };
-            if end > start && closed {
-                let n: usize = c[start..end]
-                    .iter()
-                    .collect::<String>()
-                    .parse()
-                    .unwrap_or(0);
-                if n > 0 {
-                    out.push_str(args.get(n - 1).map(String::as_str).unwrap_or(""));
-                    i = end + usize::from(braced);
-                    continue;
+        match c[i] {
+            '\\' if !single => {
+                out.push(c[i]);
+                i += 1;
+                if let Some(&n) = c.get(i) {
+                    out.push(n);
+                    i += 1;
+                }
+                continue;
+            }
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            '$' if !single => {
+                let braced = c.get(i + 1) == Some(&'{');
+                let start = i + 1 + usize::from(braced);
+                let end = if matches!(c.get(start), Some('@' | '*')) {
+                    start + 1
+                } else if braced {
+                    (start..c.len())
+                        .find(|&k| !c[k].is_ascii_digit())
+                        .unwrap_or(c.len())
+                } else {
+                    // `$12` unbraced is `$1` then `2`, as the shell reads it.
+                    (start..c.len().min(start + 1))
+                        .find(|&k| !c[k].is_ascii_digit())
+                        .unwrap_or(c.len().min(start + 1))
+                };
+                let closed = !braced || c.get(end) == Some(&'}');
+                if end > start && closed {
+                    let name: String = c[start..end].iter().collect();
+                    // `$0` is the alias line itself, not a word of the call.
+                    let words = match name.as_str() {
+                        "@" | "*" => Some(all.clone()),
+                        n => n
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|&n| n > 0)
+                            .map(|n| quote(args.get(n - 1).map(String::as_str).unwrap_or(""))),
+                    };
+                    if let Some(words) = words {
+                        if double {
+                            out.push_str(&format!("\"{words}\""));
+                        } else {
+                            out.push_str(&words);
+                        }
+                        i = end + usize::from(braced);
+                        continue;
+                    }
                 }
             }
+            _ => {}
         }
         out.push(c[i]);
         i += 1;
@@ -611,6 +640,9 @@ mod tests {
             "git -c alias.r='!f() { git reset $*; }; f' r --hard",
             "git -c alias.r='!git reset ${1}' r --hard",
             "git -c alias.r='!git reset \"$2\"' r x --hard",
+            // Round 4: a word handed on keeps its bounds, so a path is not read as a flag.
+            "git -c alias.r='!f() { git restore \"$@\"; }; f' r --source=HEAD 'x --staged'",
+            "git -c alias.r='!f() { git restore --source=HEAD \"${1}\"; }; f' r 'x --staged'",
         ] {
             assert_eq!(code(command), 2, "{command}");
         }
