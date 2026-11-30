@@ -129,6 +129,12 @@ fn issue(number: i64, body: &str, created: &str) -> Value {
            "comments": []})
 }
 
+/// `issue` with the one label `label`.
+fn labelled(mut issue: Value, label: &str) -> Value {
+    issue["labels"] = json!([{"name": label}]);
+    issue
+}
+
 fn wait(what: &str, mut ok: impl FnMut() -> bool) {
     let until = Instant::now() + WAIT;
     while !ok() {
@@ -305,10 +311,12 @@ impl Org {
             .any(|p| p["range_id"] == json!(id) && p["complete"] == json!(true))
     }
 
-    /// Propose a range of `issues` with `at_once` 1 as the secretary; returns its id.
-    fn propose(&self, issues: &[i64], budget: i64) -> i64 {
+    /// Propose a range of `issues` and the condition `takes` with `at_once` 1 as the secretary;
+    /// returns its id.
+    fn propose(&self, issues: &[i64], takes: &str, budget: i64) -> i64 {
         let args = json!({"action": "propose", "project": self.slug, "issues": issues,
-                          "at_once": 1, "budget_tasks": budget, "brief_head": HEAD});
+                          "takes": takes, "at_once": 1, "budget_tasks": budget,
+                          "brief_head": HEAD});
         let r = self.call(&self.secretary, "range", args);
         r["id"]
             .as_i64()
@@ -370,16 +378,20 @@ impl Drop for Org {
 /// closed abandoned with no pull request, its second gets a follow-up that the range takes inside
 /// and dispatches, and still the range dispatches its third Issue, its second own task that
 /// counts. Then the budget is spent: nothing else goes in.
+///
+/// The range names the first two in `issues` and takes the third by a label (`takes`): an Issue
+/// named in `issues` goes in before any other (Issue 754), and a taken one keeps the clause
+/// order, so the follow-up, which names a clause, goes in before the third.
 #[test]
 fn a_follow_up_taken_inside_and_an_abandoned_run_do_not_spend_the_budget() {
     let early = "2026-01-01T00:00:00Z";
     let own = [
         issue(1, "One.", early),
         issue(2, "Two.", early),
-        issue(3, "Three.", early),
+        labelled(issue(3, "Three.", early), "third"),
     ];
     let org = Org::new("counted", &own);
-    let id = org.propose(&[1, 2, 3], 2);
+    let id = org.propose(&[1, 2], "label:third", 2);
     org.approve(id);
     assert_eq!(org.range(id)["follow_ups"], json!("inside"));
     let task = |n: i64| format!("r{id}-{n}");
@@ -389,7 +401,7 @@ fn a_follow_up_taken_inside_and_an_abandoned_run_do_not_spend_the_budget() {
     org.abandon(&task(1));
 
     // The second, while it runs, gets a follow-up created after the approval; it names a goal
-    // clause, so the read puts it before the third Issue.
+    // clause, so the read puts it before the third Issue, taken by its label.
     wait("the second task dispatched", || org.run_exists(&task(2)));
     let follow = issue(
         9,
