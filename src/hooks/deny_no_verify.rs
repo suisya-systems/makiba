@@ -8,8 +8,14 @@
 //! - `HUSKY=`, `SKIP_SECRET_SCAN=` or `NO_VERIFY=` beside one of those commands;
 //! - `git -c core.hooksPath=...` or `git -c hook.*` beside one of them.
 //!
-//! The command is read as `deny-dangerous-git` reads it (see `shell`), so quoted text counts too:
-//! a commit whose message holds the flag's letters is refused, naming the remedy `-F <file>`.
+//! The hook reads only the command's own words (Issue 1094, docs/design/text-hook-refusals.md
+//! section 5.1, `words`): a heredoc's body, the inside of a quoted word and the argument of
+//! `bash -c` or a quoted `eval` are not read, and a word is not searched for other words, so
+//! `git commit -m "fix -n"` passes. A substitution the shell runs, the words of an unquoted `eval`
+//! and the command behind a wrapper are read. Each command is read twice, with the known
+//! variables expanded and as written, and refused when either reading shows the act, so an
+//! expanded value never clears a command. A command that cannot be cut into words is read as
+//! before (`check_text`), where quoted text counts too.
 //!
 //! `makiba hook deny-no-verify-code-run` (Issue 300) is the worker's: on Linux it leaves out the
 //! two checks of `git commit`'s flag, which git's own `prepare-commit-msg` holds in a code run
@@ -20,6 +26,7 @@ use super::Refusal;
 use super::deny_dangerous_git::has_git_subcmd;
 use super::re::Re;
 use super::shell;
+use super::words::{self, Command};
 use serde_json::Value;
 
 /// The line this hook holds.
@@ -50,12 +57,252 @@ pub fn check_code_run(payload: &Value) -> Result<(), Refusal> {
     check_with(payload, !cfg!(target_os = "linux"))
 }
 
+/// git's subcommands whose hooks the flag and the switches skip.
+const SUBS: [&str; 5] = ["commit", "push", "merge", "pull", "am"];
+
+/// The environment names that switch the repository's hooks off.
+const SWITCHES: [&str; 3] = ["HUSKY", "SKIP_SECRET_SCAN", "NO_VERIFY"];
+
 /// The hook; `commit_flag` false leaves `git commit`'s flag to git's own hook.
 fn check_with(payload: &Value, commit_flag: bool) -> Result<(), Refusal> {
     let command = super::command(payload);
     if command.is_empty() {
         return Ok(());
     }
+    let (Ok(simple), Ok(expanded)) = (words::simple_commands(&command), words::commands(&command))
+    else {
+        return check_text(&command, commit_flag);
+    };
+    if let Some((matched, why)) = shell::unreadable_at(&command) {
+        return refuse(matched, why);
+    }
+    // The commands as written: no variable expanded, so a value the reader gets wrong cannot
+    // clear a command (Issue 1126).
+    let written: Vec<Command> = simple
+        .iter()
+        .map(|w| {
+            let k = w.iter().take_while(|w| words::is_assignment(w)).count();
+            Command {
+                assigns: w[..k].to_vec(),
+                words: w[k..].to_vec(),
+            }
+        })
+        .collect();
+    let mut gits = Vec::new();
+    for c in expanded.iter().chain(&written) {
+        let f: Vec<&str> = c.words.iter().map(|w| w.value.as_str()).collect();
+        for i in c.calls("git") {
+            let git = &f[i..];
+            let (options, sub) = git_subcommand(git);
+            let Some(sub) = sub.filter(|s| SUBS.contains(&git[*s])) else {
+                continue;
+            };
+            gits.push(c);
+            if let Some(o) = options.iter().find(|o| hooks_config(o).is_some()) {
+                let (key, why) = hooks_config(o).unwrap_or_default();
+                return Err(Refusal::new(LINE, c.shown(), why).at(key));
+            }
+            let (longs, n) = options_of(git[sub], &git[sub + 1..]);
+            let flag = git[sub] != "commit" || commit_flag;
+            if flag && let Some(w) = longs.iter().find(|w| long_flag(w)) {
+                return Err(Refusal::new(
+                    LINE,
+                    c.shown(),
+                    format!(
+                        "git {} --no-verify skips the repository's hooks (the secret scanner among them); run it without the flag{}",
+                        git[sub],
+                        if git[sub] == "commit" { REMEDY } else { "" }
+                    ),
+                )
+                .at(*w));
+            }
+            if git[sub] == "commit"
+                && commit_flag
+                && let Some(w) = n
+            {
+                return Err(Refusal::new(
+                    LINE,
+                    c.shown(),
+                    format!(
+                        "git commit -n is --no-verify; it skips the repository's hooks. Run it without the flag{REMEDY}"
+                    ),
+                )
+                .at(w));
+            }
+        }
+    }
+    if gits.is_empty() {
+        return Ok(());
+    }
+    // A switch set by the line's own words: a leading assignment of any of its commands (also
+    // after `env`), an argument of export and its kin, or a `NAME=value` word a wrapper passes on.
+    let mut assigns = words::assignment_words(&simple);
+    for c in expanded.iter().chain(&written) {
+        assigns.extend(c.assigns.iter().cloned());
+        assigns.extend(c.words.iter().filter(|w| words::is_assignment(w)).cloned());
+    }
+    for name in words::assigned_names(&assigns) {
+        if let Some(var) = SWITCHES.iter().find(|v| **v == name) {
+            let c = gits[0];
+            return Err(Refusal::new(
+                LINE,
+                c.shown(),
+                format!(
+                    "{var}=... switches the repository's hooks off; run the command without it"
+                ),
+            )
+            .at(format!("{var}=")));
+        }
+    }
+    Ok(())
+}
+
+/// git's options before the subcommand (each with its value) and where the subcommand stands,
+/// for the git command of words `git`.
+fn git_subcommand(git: &[&str]) -> (Vec<String>, Option<usize>) {
+    let mut options = Vec::new();
+    let mut j = 1;
+    while j < git.len() && git[j].starts_with('-') {
+        if shell::git_takes_value(git[j]) {
+            options.push(git[j..(j + 2).min(git.len())].join(" "));
+            j += 2;
+        } else {
+            options.push(git[j].to_string());
+            j += 1;
+        }
+    }
+    (options, (j < git.len()).then_some(j))
+}
+
+/// The key and the reason when git option `o` (with its value) sets the hooks' configuration:
+/// `-c core.hooksPath=...` or `-c hook.*`, spaced or joined.
+fn hooks_config(o: &str) -> Option<(&'static str, &'static str)> {
+    let value = o.strip_prefix("-c")?.trim_start().to_ascii_lowercase();
+    if value.starts_with("core.hookspath=") {
+        return Some((
+            "-c core.hooksPath=",
+            "git -c core.hooksPath=... switches the repository's hooks off",
+        ));
+    }
+    if value.starts_with("hook.") {
+        return Some(("-c hook.", "git -c hook.* overrides the repository's hooks"));
+    }
+    None
+}
+
+/// What git's option parser for `sub` reads as options in `args`, the words after the
+/// subcommand: the long options as written, and the first short bundle in which `n` is an option
+/// letter. The value of an option that takes one is skipped, attached (`-mn`, `--message=-n`) or
+/// as the next word (`-m -n`, `--message -n`), and `--` ends the options, so a message or a
+/// pathspec is never read as a flag. A long option git would take by an abbreviation is read as
+/// one without a value.
+fn options_of<'a>(sub: &str, args: &[&'a str]) -> (Vec<&'a str>, Option<&'a str>) {
+    // Per subcommand: short letters whose value is the rest of the word or the next word, short
+    // letters whose optional value can only be attached, and long options that take a value.
+    let (valued, attached, long): (&str, &str, &[&str]) = match sub {
+        "commit" => (
+            "mFCct",
+            "Su",
+            &[
+                "message",
+                "file",
+                "reuse-message",
+                "reedit-message",
+                "template",
+                "author",
+                "date",
+                "cleanup",
+                "trailer",
+                "fixup",
+                "squash",
+                "pathspec-from-file",
+            ],
+        ),
+        "push" => ("o", "", &["push-option", "repo", "receive-pack", "exec"]),
+        "merge" => (
+            "mFsX",
+            "S",
+            &[
+                "message",
+                "file",
+                "strategy",
+                "strategy-option",
+                "cleanup",
+                "into-name",
+            ],
+        ),
+        "pull" => (
+            "sX",
+            "S",
+            &[
+                "strategy",
+                "strategy-option",
+                "upload-pack",
+                "depth",
+                "shallow-since",
+                "shallow-exclude",
+                "deepen",
+                "negotiation-tip",
+            ],
+        ),
+        _ => (
+            "",
+            "CpS",
+            &[
+                "directory",
+                "exclude",
+                "include",
+                "patch-format",
+                "resolvemsg",
+            ],
+        ),
+    };
+    let (mut longs, mut n) = (Vec::new(), None);
+    let mut k = 0;
+    while k < args.len() {
+        let w = args[k];
+        k += 1;
+        if w == "--" {
+            break;
+        }
+        if let Some(name) = w.strip_prefix("--") {
+            longs.push(w);
+            if !name.contains('=') && long.contains(&name) {
+                k += 1;
+            }
+            continue;
+        }
+        let Some(letters) = w.strip_prefix('-') else {
+            continue;
+        };
+        for (p, ch) in letters.char_indices() {
+            if valued.contains(ch) {
+                if p + ch.len_utf8() == letters.len() {
+                    k += 1;
+                }
+                break;
+            }
+            if attached.contains(ch) {
+                break;
+            }
+            if ch == 'n' && n.is_none() {
+                n = Some(w);
+            }
+        }
+    }
+    (longs, n)
+}
+
+/// `--no-verify`, or an abbreviation of it git accepts (from `--no-ver`), with or without a value.
+fn long_flag(w: &str) -> bool {
+    let name = w.split('=').next().unwrap_or(w);
+    name.len() >= "--no-ver".len() && "--no-verify".starts_with(name)
+}
+
+/// The hook as it read the command before Issue 1094, for a command that cannot be cut into
+/// words.
+fn check_text(command: &str, commit_flag: bool) -> Result<(), Refusal> {
+    let command = command.to_string();
     if let Some((matched, why)) = shell::unreadable_at(&command) {
         return refuse(matched, why);
     }
