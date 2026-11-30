@@ -18,11 +18,12 @@
 //! unsandboxed with the person's credentials. The worker's own git runs them, after the secret
 //! scanner, from the folder `create` records.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// The lowest git that has `git merge-tree --write-tree`, which `update` merges with.
 pub const GIT_LOWEST: (u64, u64) = (2, 38);
@@ -505,15 +506,75 @@ impl Drop for Emptier {
     }
 }
 
+/// The holding folders the emptier cannot read or list now (Issue 726), each with when its
+/// failure began (milliseconds since the epoch, kept while the failure lasts). The emptier writes
+/// it; the anomaly pass reads it.
+pub type Failing = Arc<Mutex<BTreeMap<PathBuf, i64>>>;
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+/// One round's look at the holding folder `hold`: what it lists, and whether it could be read and
+/// listed through. Gone is no failure and lists nothing; a link is said and lists nothing.
+fn look(
+    said: &mut std::collections::HashSet<(PathBuf, String)>,
+    hold: &Path,
+) -> (Vec<PathBuf>, bool) {
+    match hold.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), true),
+        Err(e) => {
+            say_folder(said, hold, "read", &e);
+            return (Vec::new(), false);
+        }
+        Ok(m) if !m.file_type().is_dir() => {
+            let why = "not a folder".to_string();
+            if said.insert((hold.to_path_buf(), why)) {
+                eprintln!(
+                    "makibad: {} is not a folder: it is not emptied",
+                    hold.display()
+                );
+            }
+            return (Vec::new(), true);
+        }
+        Ok(_) => {}
+    }
+    let entries = match std::fs::read_dir(hold) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), true),
+        Err(e) => {
+            say_folder(said, hold, "list", &e);
+            return (Vec::new(), false);
+        }
+    };
+    let mut listed = Vec::new();
+    for e in entries {
+        match e {
+            Ok(e) => listed.push(e.path()),
+            // What was listed before the error is removed; the rest waits a round.
+            Err(e) => {
+                say_folder(said, hold, "list", &e);
+                return (listed, false);
+            }
+        }
+    }
+    (listed, true)
+}
+
 /// Start the emptier (Issue 644): a thread that, until the returned guard is dropped, empties each
 /// of `folders` (holding folders) every second, off the tick. A holding folder that is not a real
 /// folder (a link) is said and never listed. Each entry removed is said with its time; a failure
 /// is said once per entry and error and tried again on the next round. A holding folder that
 /// cannot be read or listed (an error other than gone, Issue 675) is said the same way, once per
-/// folder and error, and tried again; one that is gone is not said. The thread is not joined:
-/// a removal under way is not cut short, and the next start goes on with what is left. `state`
-/// arms a test's hold (`crash::arm`).
-pub fn empty_holding(state: &Path, folders: Vec<PathBuf>) -> Emptier {
+/// folder and error, and tried again; one that is gone is not said. Each round first looks at
+/// every folder, and only then removes what they list (Issue 726): `failing` holds the folders
+/// that could not be read or listed through, with when that began, and loses one once it lists
+/// through again or is gone. The thread is not joined: a removal under way is not cut short, and
+/// the next start goes on with what is left. `state` arms a test's hold (`crash::arm`).
+pub fn empty_holding(state: &Path, folders: Vec<PathBuf>, failing: Failing) -> Emptier {
     let stop = Arc::new(AtomicBool::new(false));
     let (flag, state) = (stop.clone(), state.to_path_buf());
     let spawned = std::thread::Builder::new()
@@ -522,58 +583,33 @@ pub fn empty_holding(state: &Path, folders: Vec<PathBuf>) -> Emptier {
             super::crash::arm(&state);
             let mut said: std::collections::HashSet<(PathBuf, String)> = Default::default();
             while !flag.load(Ordering::SeqCst) {
+                let mut listed = Vec::new();
                 for hold in &folders {
-                    match hold.symlink_metadata() {
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(e) => {
-                            say_folder(&mut said, hold, "read", &e);
-                            continue;
+                    let (entries, through) = look(&mut said, hold);
+                    {
+                        let mut f = failing.lock().unwrap_or_else(PoisonError::into_inner);
+                        if through {
+                            f.remove(hold);
+                        } else {
+                            f.entry(hold.clone()).or_insert_with(now_ms);
                         }
-                        Ok(m) if !m.file_type().is_dir() => {
-                            let why = "not a folder".to_string();
-                            if said.insert((hold.clone(), why)) {
-                                eprintln!(
-                                    "makibad: {} is not a folder: it is not emptied",
-                                    hold.display()
-                                );
-                            }
-                            continue;
-                        }
-                        Ok(_) => {}
                     }
-                    let entries = match std::fs::read_dir(hold) {
-                        Ok(entries) => entries,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(e) => {
-                            say_folder(&mut said, hold, "list", &e);
-                            continue;
-                        }
-                    };
-                    for e in entries {
-                        if flag.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        // What was listed before the error is removed; the rest waits a round.
-                        let e = match e {
-                            Ok(e) => e,
-                            Err(e) => {
-                                say_folder(&mut said, hold, "list", &e);
-                                break;
-                            }
-                        };
-                        let (entry, at) = (e.path(), std::time::Instant::now());
-                        match remove_entry(&entry) {
-                            Ok(()) => eprintln!(
-                                "makibad: removed {} off the tick in {:.1} s",
-                                entry.display(),
-                                at.elapsed().as_secs_f64()
-                            ),
-                            Err(why) => {
-                                if said.insert((entry.clone(), why.clone())) {
-                                    eprintln!(
-                                        "makibad: cannot remove {why} off the tick; tried again"
-                                    );
-                                }
+                    listed.extend(entries);
+                }
+                for entry in listed {
+                    if flag.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let at = std::time::Instant::now();
+                    match remove_entry(&entry) {
+                        Ok(()) => eprintln!(
+                            "makibad: removed {} off the tick in {:.1} s",
+                            entry.display(),
+                            at.elapsed().as_secs_f64()
+                        ),
+                        Err(why) => {
+                            if said.insert((entry.clone(), why.clone())) {
+                                eprintln!("makibad: cannot remove {why} off the tick; tried again");
                             }
                         }
                     }

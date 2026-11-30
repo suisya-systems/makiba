@@ -404,7 +404,9 @@ fn serve_until(
 
     let org = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let mut monitor = Monitor::new(&org.to_string_lossy());
-    let mut anomalies = Anomalies::new();
+    // Issue 726: the emptier publishes the holding folders it cannot read or list; the pass raises.
+    let failing: run_repo::Failing = Default::default();
+    let mut anomalies = Anomalies::new().with_holding(Arc::clone(&failing));
     let dispatch = Dispatch::new(dispatch::capacity_from_env());
     let prepare = Prepare::new(Places::from_env(dir), events_base.worker_denies());
     if let Err(e) = prepare.sweep(&w) {
@@ -422,6 +424,7 @@ fn serve_until(
                 run_repo::holding(&run_repo::root(&places.settings)),
                 run_repo::holding(&prepare::tmp_root(&places.settings)),
             ],
+            failing,
         )
     };
     let launch =

@@ -801,7 +801,7 @@ Dropped, because the thing they recorded no longer exists: `pr_watch_pane_starte
 
 ## 11. Anomaly rules
 
-Pure functions of (the run, its latest status record, recorded events, now). Each raises at most once per run until it clears. The secretary has no run: `secretary_gone` is a function of its terminal record, and raises once per secretary terminal. A secretary terminal is one `agents` row of `secretary` (the newest is the current one), and when that row has a `spawn_id` only the records with that `spawn_id` count for it, so a late record of the previous terminal is not the new one's; a row without `spawn_id` is told by role and time alone. The launch time stays the row's `created_at`.
+Pure functions of (the run, its latest status record, recorded events, now). Each raises at most once per run until it clears. `holding_unreadable` is the exception: it is a function of what the emptier of the holding folders saw in this process (no record in `state.db`), and raises once per holding folder until it clears. The secretary has no run: `secretary_gone` is a function of its terminal record, and raises once per secretary terminal. A secretary terminal is one `agents` row of `secretary` (the newest is the current one), and when that row has a `spawn_id` only the records with that `spawn_id` count for it, so a late record of the previous terminal is not the new one's; a row without `spawn_id` is told by role and time alone. The launch time stays the row's `created_at`.
 
 | Rule | Raised when | Told to |
 | --- | --- | --- |
@@ -814,6 +814,7 @@ Pure functions of (the run, its latest status record, recorded events, now). Eac
 | `no_status` | no status record 180 s after launch | secretary |
 | `secretary_gone` | `terminal_gone` (or an `observation_lost` of kind `terminal_gone`, timed by its `observed_at`) for the terminal named `secretary` while no `makiba renew` is under way, or no status record 180 s after the secretary was launched | the person: the log and `makiba status` until stage 2 adds a way to notify the person. `makibad` relaunches the secretary itself (below) |
 | `secretary_still` | any worker anomaly open, and the secretary's status unchanged for 600 s; or a `pending` entry `open` (not `escalated`, and not of kind `merge`, which waits for the person) for 600 s since its `created_at`, whatever the secretary's status | the person (stage 2 adds a way to notify; until then, the log and `makiba status`) |
+| `holding_unreadable` | a holding folder (Issue 644) that the emptier, looking every second, has not read or listed through for 600 s without a break (`MAKIBA_HOLDING_UNREADABLE_MS`, read at start, sets the wait); cleared once it lists through again or is gone. `task_id` null, `folder` its path. The emptier's memory is the process's own: a restart clears an open one at its first pass, and raises it again after the wait if the folder still fails (Issue 726) | secretary, a notice with no run |
 
 The three time values are first proposals taken from paddock (Q3, org-watch).
 
