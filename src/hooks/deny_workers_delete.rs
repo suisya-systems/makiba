@@ -5,13 +5,14 @@
 //!
 //! The folders are `$MAKIBA_WORKERS_DIR` (default `~/makiba-workers`) and `$MAKIBA_DOCS_DIR`
 //! (default `~/makiba-docs`). The hook reads only the command's own words (Issue 1096, option D of
-//! Issue 697, docs/design/text-hook-refusals.md section 5.1): a command whose program word is `rm`
-//! with a recursive option (`-r`, `-R`, in a bundle, or `--recursive`, before any `--`) is refused
-//! when one of its operands names either folder: resolved, as written in the variable, with `~/`
-//! or `$HOME/`, or with backslashes. The folder named elsewhere (a `cd`, a heredoc body, a quoted
-//! string, the argument of `bash -c`) is not read. A path built by a variable the reader cannot
-//! expand, or reached by a relative path after a `cd`, is not seen. A command the reader cannot
-//! cut into words is refused unread when its text holds a recursive `rm`.
+//! Issue 697, docs/design/text-hook-refusals.md section 5.1): an `rm` (the program word, or a later
+//! unquoted word `rm` behind a wrapper the reader does not know, unless the program is `echo` or
+//! `printf`) with a recursive option (`-r`, `-R`, in a bundle, or `--recursive`, before any `--`)
+//! is refused when one of its operands names either folder: resolved, as written in the variable,
+//! with `~/` or `$HOME/`, or with backslashes. The folder named elsewhere (a `cd`, a heredoc body,
+//! a quoted string, the argument of `bash -c`) is not read. A path built by a variable the reader
+//! cannot expand, or reached by a relative path after a `cd`, is not seen. A command the reader
+//! cannot cut into words is refused unread when its text holds a recursive `rm`.
 
 use super::re::Re;
 use super::words;
@@ -106,36 +107,113 @@ pub fn check(payload: &Value) -> Result<(), super::Refusal> {
         }
         return Ok(());
     };
-    let forms = forms();
-    for c in expanded.iter().chain(&written) {
-        if !words::names(c.program(), "rm") {
-            continue;
-        }
-        let mut recursive = false;
-        let mut options = true;
-        for w in &c.words[1..] {
-            let v = w.value.as_str();
-            if options && v == "--" {
-                options = false;
-            } else if options && v.starts_with("--") {
-                recursive |= v == "--recursive";
-            } else if options && v.starts_with('-') && v.len() > 1 {
-                recursive |= v[1..].contains(['r', 'R']);
-            }
-        }
-        if !recursive {
-            continue;
-        }
-        // Every word after rm is searched, options too, so that a word the reader takes for an
-        // option cannot hide the folder.
-        for w in &c.words[1..] {
-            if let Some((form, real)) = forms
-                .iter()
-                .find(|(f, _)| w.value.contains(f.as_str()) || w.raw.contains(f.as_str()))
-            {
-                return Err(refusal(form, real));
-            }
+    refused_rm(expanded.iter().chain(&written), &forms())
+}
+
+/// Where a command calls `rm`: its program word, and any later word `rm` written without quotes,
+/// which is the program of a wrapper this reader does not know (`stdbuf -o0 rm`) or follows a
+/// word the reader keeps but the shell does not run (`{fd}</dev/null rm`). A command that only
+/// prints its words (`echo`, `printf`) calls no later `rm`.
+fn rm_calls(c: &words::Command) -> Vec<usize> {
+    let prints = ["echo", "printf"]
+        .iter()
+        .any(|p| words::names(c.program(), p));
+    c.calls("rm")
+        .into_iter()
+        .filter(|&i| i == 0 || !prints)
+        .collect()
+}
+
+/// The refusal for the first recursive `rm` among `commands` with an operand naming one of
+/// `forms` (spelling, folder it resolves to).
+fn refused_rm<'a>(
+    commands: impl Iterator<Item = &'a words::Command>,
+    forms: &[(String, String)],
+) -> Result<(), super::Refusal> {
+    for c in commands {
+        for i in rm_calls(c) {
+            rm_call(&c.words[i + 1..], forms)?;
         }
     }
     Ok(())
+}
+
+/// The refusal for one `rm` whose words after the program are `args`, when it is recursive and
+/// one of them names one of `forms`.
+fn rm_call(args: &[words::Word], forms: &[(String, String)]) -> Result<(), super::Refusal> {
+    let mut recursive = false;
+    let mut options = true;
+    for w in args {
+        let v = w.value.as_str();
+        if options && v == "--" {
+            options = false;
+        } else if options && v.starts_with("--") {
+            recursive |= v == "--recursive";
+        } else if options && v.starts_with('-') && v.len() > 1 {
+            recursive |= v[1..].contains(['r', 'R']);
+        }
+    }
+    if !recursive {
+        return Ok(());
+    }
+    // Every word after rm is searched, options too, so that a word the reader takes for an
+    // option cannot hide the folder.
+    for w in args {
+        if let Some((form, real)) = forms
+            .iter()
+            .find(|(f, _)| w.value.contains(f.as_str()) || w.raw.contains(f.as_str()))
+        {
+            return Err(refusal(form, real));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{refused_rm, words};
+
+    /// Whether `command` is refused with the workers' and documents' folders at fixed places, read
+    /// both ways as `check` reads it (no HOME or MAKIBA_*_DIR is read).
+    fn refused(command: &str) -> bool {
+        let forms: Vec<(String, String)> = [
+            ("/h/makiba-workers", "/h/makiba-workers"),
+            ("~/makiba-workers", "/h/makiba-workers"),
+            ("/h/makiba-docs", "/h/makiba-docs"),
+            ("~/makiba-docs", "/h/makiba-docs"),
+        ]
+        .iter()
+        .map(|(f, r)| (f.to_string(), r.to_string()))
+        .collect();
+        let expanded = words::commands(command).expect("cut into words");
+        let written = words::commands_as_written(command).expect("cut into words");
+        refused_rm(expanded.iter().chain(&written), &forms).is_err()
+    }
+
+    #[test]
+    fn a_recursive_rm_behind_a_word_the_reader_does_not_run_is_refused() {
+        // Diff review round 1 of the rebuild of Issue 1096: these passed while main refused them.
+        for c in [
+            "stdbuf -o0 rm -rf ~/makiba-workers",
+            "stdbuf -o0 rm -rf ~/makiba-docs",
+            "{fd}</dev/null rm -rf ~/makiba-workers",
+            "{fd}</dev/null rm -rf /h/makiba-docs/x",
+            "chrt -i 0 rm -r /h/makiba-workers/x",
+        ] {
+            assert!(refused(c), "{c:?} passed");
+        }
+    }
+
+    #[test]
+    fn rm_as_a_word_that_is_not_run_passes() {
+        for c in [
+            "echo rm -rf /h/makiba-workers",
+            "printf '%s\\n' rm -rf ~/makiba-docs",
+            "stdbuf -o0 rm -rf target",
+            "{fd}</dev/null rm -rf target",
+            "git commit -m \"rm -rf /h/makiba-workers\"",
+        ] {
+            assert!(!refused(c), "{c:?} refused");
+        }
+    }
 }
