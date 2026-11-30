@@ -8567,7 +8567,7 @@ fn tool(v: Verb) -> Value {
             &[],
         ),
         Verb::Suite => (
-            "A worker: ask makibad for the full-suite grant before you run the project's full suite (state ask, your task). One run holds it at a time: granted true, run the suite; granted false names the holder, so do not run it. It ends at your next done or blocked report, at a release (state release), or at the run's close; a suite still running in your worktree holds it until it ends. The hook full-suite refuses a full suite without it. The secretary or the person: release a stuck holder's grant with state release, task and reason.",
+            "A worker: ask makibad for the full-suite grant before you run the project's full suite (state ask, your task). One run holds it at a time: granted true, run the suite; granted false names the holder and queues you, with your place, so do not run the suite and do not ask again: makibad gives you the grant when it is your turn and sends you a notice \"the full-suite grant is yours\"; meanwhile go on with other work or end the turn with a report, and your place is kept until a release (state release) or the run's close. The grant ends at your next done or blocked report, at a release, or at the run's close; a suite still running in your worktree holds it until it ends. The hook full-suite refuses a full suite without it. The secretary or the person: release a stuck holder's grant with state release, task and reason.",
             Map::from_iter([
                 (
                     "state".into(),
