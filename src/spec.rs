@@ -190,6 +190,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.ok",
     "$.outcome",
     "$.owner_lift",
+    "$.peers",
     "$.pending_id",
     "$.pending_max",
     "$.pid",
