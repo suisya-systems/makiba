@@ -396,6 +396,15 @@ pub fn set_tmp_dir(path: &Path, tmp: &Path) -> io::Result<()> {
     std::fs::write(path, format!("{settings}\n"))
 }
 
+/// Set `autoMemoryDirectory` in the settings file at `path` to `dir` (Issue 930): the secretary's
+/// memory is the folder its sandbox lets it write, whatever Claude Code would derive.
+pub fn set_memory_dir(path: &Path, dir: &Path) -> io::Result<()> {
+    let text = std::fs::read_to_string(path)?;
+    let mut settings: serde_json::Value = serde_json::from_str(&text).map_err(io::Error::other)?;
+    settings["autoMemoryDirectory"] = dir.display().to_string().into();
+    std::fs::write(path, format!("{settings}\n"))
+}
+
 pub trait Agent: Send + Sync {
     /// `"claude_code"` or `"fake"`.
     fn name(&self) -> &'static str;

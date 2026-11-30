@@ -168,16 +168,33 @@ impl Agent for ClaudeCode {
 
     /// From the conversation's transcript: the usage of its newest model call.
     fn context_tokens(&self, folder: &Path, session: &str) -> Option<u64> {
-        let config = std::env::var_os("CLAUDE_CONFIG_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")))?;
-        let path = config
+        let path = config_dir()?
             .join("projects")
             .join(project_slug(folder))
             .join(format!("{session}.jsonl"));
         last_usage(&tail(&path, TRANSCRIPT_TAIL).ok()?)
     }
+}
+
+/// Claude Code's configuration folder: `CLAUDE_CONFIG_DIR` when set and not empty, else
+/// `$HOME/.claude`, made absolute.
+pub fn config_dir() -> Option<PathBuf> {
+    let config = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")))?;
+    std::path::absolute(config).ok()
+}
+
+/// The secretary's own memory folder (Issue 930): `<config>/projects/<slug of its working
+/// folder>/memory`, the folder Claude Code keeps a project's memory in by default.
+pub fn memory_dir(folder: &Path) -> Option<PathBuf> {
+    Some(
+        config_dir()?
+            .join("projects")
+            .join(project_slug(folder))
+            .join("memory"),
+    )
 }
 
 /// How much of the end of a transcript is read for its newest usage.

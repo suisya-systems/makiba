@@ -6,6 +6,7 @@
 
 pub mod ahead;
 pub mod anomalies;
+pub mod approval_key_log;
 pub mod auto_merge;
 pub mod behind;
 pub mod belt;
@@ -39,6 +40,7 @@ mod recover;
 pub mod required_checks;
 mod resume;
 pub mod review;
+pub mod review_rules;
 pub mod run_repo;
 pub mod secretary;
 pub mod suite;
@@ -296,6 +298,16 @@ fn serve_until(
     if let Err(e) = exe::clear_at_start(&w) {
         eprintln!("makibad: cannot clear the earlier binary_replaced: {e}");
     }
+    // Issue 701: the acts of `approval-key --make` kept only beside the ledger are taken in now;
+    // the file keeps its lines, and one already taken is not taken again.
+    match approval_key_log::take_in(&w, dir) {
+        Ok(0) => {}
+        Ok(n) => eprintln!("makibad: {n} line(s) of approval-key.log taken into the ledger"),
+        Err(e) => eprintln!(
+            "makibad: approval-key.log was not taken into the ledger: {e}; it stays for the next \
+             start"
+        ),
+    }
     let mut exe_watch = exe::Watch::start(Arc::clone(&stop));
     // Issue 272: calling the person back; its seams are read now.
     let mut person_call = call::Call::new(dir);
@@ -393,7 +405,9 @@ fn serve_until(
 
     let org = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let mut monitor = Monitor::new(&org.to_string_lossy());
-    let mut anomalies = Anomalies::new();
+    // Issue 726: the emptier publishes the holding folders it cannot read or list; the pass raises.
+    let failing: run_repo::Failing = Default::default();
+    let mut anomalies = Anomalies::new().with_holding(Arc::clone(&failing));
     let dispatch = Dispatch::new(dispatch::capacity_from_env());
     let prepare = Prepare::new(Places::from_env(dir), events_base.worker_denies());
     if let Err(e) = prepare.sweep(&w) {
@@ -411,6 +425,7 @@ fn serve_until(
                 run_repo::holding(&run_repo::root(&places.settings)),
                 run_repo::holding(&prepare::tmp_root(&places.settings)),
             ],
+            failing,
         )
     };
     let launch =

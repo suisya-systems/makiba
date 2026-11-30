@@ -120,7 +120,7 @@ For a pull request `makibad` follows, do nothing: it updates the branch itself w
 
 In this order, because `makibad` counts the raw notes when a close is recorded:
 
-1. Save the worker's raw note, if its report had one (the curate skill).
+1. Save the worker's raw note, if its report had one, and its `Lessons:` line as a use record, if its report had one (the curate skill).
 2. Run the retro skill; it may save a note of its own.
 3. `close` the worker with mcp__makiba__close. It refuses while the worktree holds uncommitted changes or unpushed commits.
 

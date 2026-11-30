@@ -52,6 +52,8 @@ pub const FRESH: &str = "fresh-session";
 /// The files the reader finds beside the tree, in its folder.
 pub const DIFF_FILE: &str = "MAKIBA_REVIEW.diff";
 pub const NOTE_FILE: &str = "MAKIBA_DESIGN.md";
+/// The path rules of the base that apply to the change (Issue 1010, `review_rules`).
+pub const RULES_FILE: &str = "MAKIBA_RULES.md";
 /// The longest note a diff round takes, in bytes: the note goes into the reader's prompt, which
 /// codex takes as one argument, and Linux refuses an argument over 128 KiB (`MAX_ARG_STRLEN`).
 pub const QUESTION_MAX: usize = 32 * 1024;
@@ -206,6 +208,14 @@ pub struct Snapshot {
     top: PathBuf,
 }
 
+impl Snapshot {
+    /// Whether makibad gave the reader path rules (Issue 1010): `snapshot` leaves a file of
+    /// `RULES_FILE`'s name in the tree only when it wrote one.
+    fn has_rules(&self) -> bool {
+        self.tree.join(RULES_FILE).is_file()
+    }
+}
+
 impl Drop for Snapshot {
     fn drop(&mut self) {
         let _ = run_repo::take_out(&self.top, &self.dir);
@@ -334,6 +344,7 @@ pub fn snapshot(
         .filter(|n| !n.is_empty())
         .map(|n| String::from_utf8_lossy(n).into_owned())
         .collect();
+    let rules = super::review_rules::for_change(&gitdir, workplace, &snap.base, &snap.changed)?;
     // The tree is the worker's: a path of these names there (a link out of the folder, say) is
     // removed, and the file is made new, never written through what was there.
     let write = |name: &str, bytes: &[u8]| -> Result<(), String> {
@@ -347,6 +358,12 @@ pub fn snapshot(
             .map_err(|e| format!("{name}: {e}"))
     };
     write(DIFF_FILE, &d.stdout)?;
+    // A file of the rules file's name is makibad's alone: with no rule to give, the worker's
+    // file of that name is taken out, so the prompt names the file only when makibad wrote it.
+    match &rules {
+        Some(r) => write(RULES_FILE, r.as_bytes())?,
+        None => remove_in(&snap.tree, &snap.tree.join(RULES_FILE))?,
+    }
     if let Some(n) = note {
         write(NOTE_FILE, n.as_bytes())?;
     }
@@ -583,8 +600,15 @@ impl Targets {
         let names: Vec<&str> = if design {
             vec![NOTE_FILE]
         } else {
+            // The rules file is makibad's, never the change, even where the change has one of its
+            // name: reading it proves no read of the change.
             std::iter::once(DIFF_FILE)
-                .chain(snap.changed.iter().map(String::as_str))
+                .chain(
+                    snap.changed
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|n| *n != RULES_FILE),
+                )
                 .collect()
         };
         let files = names
@@ -848,8 +872,8 @@ pub fn findings(text: &str) -> Option<[i64; 3]> {
 
 /// The reader's prompt. A diff round's `question` (the review call's note, Issue 551) is shown to
 /// the reader as the question of the worker or the secretary who asked for the round, and the
-/// answer is asked to address it.
-fn prompt(design: bool, question: Option<&str>) -> String {
+/// answer is asked to address it. A diff round with `rules` names the rules file (Issue 1010).
+fn prompt(design: bool, question: Option<&str>, rules: bool) -> String {
     if design {
         format!(
             "The file {NOTE_FILE} in this folder is a design for a change to the repository whose tree is this folder. Verify it against the repository: check that every file, function, flag, path and behaviour it relies on exists and works as the design assumes, and that the design reaches its stated goal without gaps. {CUT} {FORM}"
@@ -861,8 +885,15 @@ fn prompt(design: bool, question: Option<&str>) -> String {
             ),
             None => " ".into(),
         };
+        let rules = if rules {
+            format!(
+                " The repository's path rules that apply to the files this change touches (the rules an agent reading or editing those files is given) are in {RULES_FILE} here: read it, and list as a finding any part of the change that breaks one."
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "This folder is a repository's tree at the head of a change; the file {DIFF_FILE} here is the change (git diff from its base to its head). Read {DIFF_FILE} and the files it touches, and review the change for bugs, missing cases, broken contracts and missing tests.{asked}{FORM}"
+            "This folder is a repository's tree at the head of a change; the file {DIFF_FILE} here is the change (git diff from its base to its head). Read {DIFF_FILE} and the files it touches, and review the change for bugs, missing cases, broken contracts and missing tests.{rules}{asked}{FORM}"
         )
     }
 }
@@ -1381,7 +1412,7 @@ fn run_other(
         "approval_policy=\"never\"",
         "-c",
         "mcp_servers={}",
-        &prompt(design, question),
+        &prompt(design, question, snap.has_rules()),
     ]);
     let ran = bounded(c, None, until.saturating_duration_since(Instant::now()))?;
     let read = read_other(&ran.out, &Targets::of(snap, design));
@@ -1419,7 +1450,7 @@ fn run_same(
         .args(["--tools", "Read,Grep,Glob"]);
     let ran = bounded(
         c,
-        Some(&prompt(design, question)),
+        Some(&prompt(design, question, snap.has_rules())),
         until.saturating_duration_since(Instant::now()),
     )?;
     let read = read_same(&ran.out, &Targets::of(snap, design));

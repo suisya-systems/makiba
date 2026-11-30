@@ -111,11 +111,11 @@ fn only_the_secretary_runs_it() {
             .collect()
     };
     let secretary = command("secretary");
-    assert_eq!(secretary.len(), 1, "{secretary:?}");
-    assert!(
-        secretary[0].ends_with("hook premise-check"),
-        "{secretary:?}"
-    );
+    let premise: Vec<&String> = secretary
+        .iter()
+        .filter(|c| c.ends_with("hook premise-check"))
+        .collect();
+    assert_eq!(premise.len(), 1, "{secretary:?}");
     assert!(command("worker").is_empty());
     assert!(command("curator").is_empty());
 }
