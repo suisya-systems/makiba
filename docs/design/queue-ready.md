@@ -124,7 +124,7 @@ the reader stopped by the pass):
 | nothing counts, first judgement | `ready` | the event, one notice |
 | nothing counts, watching | none | nothing; `covered` is set to `B` in memory |
 | `stale` | none | nothing (a newer head is coming) |
-| git failed | none, or `unknown` | nothing, read again next interval; after 300 s from the head's first failure in this process (the PR watch's budget) the event with verdict `unknown` and one notice |
+| git failed | none, or `unknown` | nothing, read again next interval; after 300 s from the head's first failure in this process (the PR watch's budget) the event with verdict `unknown` and one notice; a failure read against peers that are no longer the head's is dropped, and an `unknown` read against peers names them (`peers`) and is judged again once they change (Issue 631, queue-overlap.md) |
 
 Issue 573 adds the rows of a reading against the head's peers (`hold`, and `ready` for a held head
 whose peers no longer conflict) and the update of a held head when a pull request it names lands:
