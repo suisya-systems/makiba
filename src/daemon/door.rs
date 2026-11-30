@@ -7479,29 +7479,37 @@ fn unseen_path(
     };
     let top = std::fs::canonicalize(workplace).unwrap_or_else(|_| workplace.to_path_buf());
     let path_char = |c: char| c.is_alphanumeric() || "._/-~+@%".contains(c);
+    // The path a token names, when it is in the worktree but not recorded at the head.
+    let unseen = |t: &str| -> Option<String> {
+        if !(t.contains('/') || t.contains('.')) {
+            return None;
+        }
+        let p = Path::new(t);
+        let rel = if p.is_absolute() {
+            p.strip_prefix(workplace)
+                .or_else(|_| p.strip_prefix(&top))
+                .ok()?
+        } else {
+            p
+        };
+        let mut parts = vec![];
+        for c in rel.components() {
+            match c {
+                std::path::Component::Normal(s) => parts.push(s.to_str()?),
+                std::path::Component::CurDir => {}
+                _ => return None,
+            }
+        }
+        let rel = parts.join("/");
+        (!rel.is_empty() && workplace.join(&rel).symlink_metadata().is_ok() && !in_head(&rel))
+            .then_some(rel)
+    };
+    // A token as written, else without the Markdown emphasis and strike marks around it
+    // (`_p_`, `__p__`, `~~p~~`), which are path characters too.
     note.split(|c: char| !path_char(c))
         .map(|t| t.trim_end_matches('.'))
-        .filter(|t| t.contains('/') || t.contains('.'))
         .find_map(|t| {
-            let p = Path::new(t);
-            let rel = if p.is_absolute() {
-                p.strip_prefix(workplace)
-                    .or_else(|_| p.strip_prefix(&top))
-                    .ok()?
-            } else {
-                p
-            };
-            let mut parts = vec![];
-            for c in rel.components() {
-                match c {
-                    std::path::Component::Normal(s) => parts.push(s.to_str()?),
-                    std::path::Component::CurDir => {}
-                    _ => return None,
-                }
-            }
-            let rel = parts.join("/");
-            (!rel.is_empty() && workplace.join(&rel).symlink_metadata().is_ok() && !in_head(&rel))
-                .then_some(rel)
+            unseen(t).or_else(|| unseen(t.trim_matches(['_', '~']).trim_end_matches('.')))
         })
 }
 
@@ -8368,6 +8376,33 @@ fn tool(v: Verb) -> Value {
 #[cfg(test)]
 mod tests {
     use super::{CONTEXT_PARTS, Verb, curator_at_work, dispatch_issue, json, save_note, tool};
+
+    /// Issue 527: a path wrapped in underscore emphasis or strike marks is still found; a
+    /// committed file with underscores in its name, and a file still to be made, are not named.
+    #[test]
+    fn a_design_note_path_is_found_through_markdown_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path();
+        std::fs::create_dir_all(top.join("docs/design")).unwrap();
+        std::fs::write(top.join("docs/design/plan.md"), "x").unwrap();
+        std::fs::write(top.join("_kept_.md"), "x").unwrap();
+        let recorded: std::collections::BTreeSet<String> = ["_kept_.md".to_string()].into();
+        for note in [
+            "see _docs/design/plan.md_ for the rest",
+            "see __docs/design/plan.md__.",
+            "see ~~docs/design/plan.md~~ now",
+        ] {
+            assert_eq!(
+                super::unseen_path(note, top, &recorded).as_deref(),
+                Some("docs/design/plan.md"),
+                "{note}"
+            );
+        }
+        assert_eq!(
+            super::unseen_path("change _kept_.md and add docs/new_file.md", top, &recorded),
+            None
+        );
+    }
 
     /// Issue 317: the project becomes a path in the read, so a dispatch that `dispatch` would
     /// refuse for its project or kind reads nothing, neither git nor GitHub.
