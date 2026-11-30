@@ -169,6 +169,15 @@ const HOURS_PAST_NOW: &str = "(g.budget_hours IS NOT NULL AND g.approved_at IS N
 
 /// Whether the range `g` has its `budget_hours` expiry recorded (Issue 772): a step back of the
 /// wall clock does not bring it inside its hours again.
+/// The runs of the range `g.id` that count toward its `budget_tasks` (Issue 927): every run with
+/// its `range_id` but one dispatched as a follow-up taken inside (`belt_dispatched` marks it
+/// `follow_up`) and one closed `abandoned` with no pull request landed (no `pr_merged`).
+const COUNTED: &str = "(SELECT count(*) FROM runs r WHERE r.range_id = g.id
+    AND NOT EXISTS (SELECT 1 FROM events d WHERE d.run_id = r.id AND d.kind = 'belt_dispatched'
+                    AND json_extract(d.payload_json, '$.follow_up') = 1)
+    AND NOT (r.status = 'abandoned'
+             AND NOT EXISTS (SELECT 1 FROM events m WHERE m.run_id = r.id AND m.kind = 'pr_merged')))";
+
 const HOURS_RECORDED: &str = "EXISTS (SELECT 1 FROM events e WHERE e.kind = 'range_hours_past'
     AND json_extract(e.payload_json, '$.range_id') = g.id)";
 
@@ -932,6 +941,19 @@ fn withdraw_pause(w: &StateWriter, id: i64) -> Result<()> {
            context_json = json_set(context_json, '$.withdrawn_by', 'makibad')
          WHERE status = 'escalated' AND json_extract(context_json, '$.range_id') = ?1
            AND json_extract(context_json, '$.key') LIKE 'pause:%'",
+        [id],
+    )?;
+    Ok(())
+}
+
+/// Withdraw the escalated `budget_tasks` stop of range `id` (Issue 927): its budget is no longer
+/// spent.
+fn withdraw_budget(w: &StateWriter, id: i64) -> Result<()> {
+    w.conn().execute(
+        "UPDATE pending SET status = 'withdrawn',
+           context_json = json_set(context_json, '$.withdrawn_by', 'makibad')
+         WHERE status = 'escalated' AND json_extract(context_json, '$.range_id') = ?1
+           AND json_extract(context_json, '$.key') = 'budget_tasks:' || ?1",
         [id],
     )?;
     Ok(())
@@ -1974,6 +1996,8 @@ struct Next {
     waits: Option<(Vec<i64>, Vec<String>)>,
     /// A ready candidate: the landings of its dependencies its base must hold (Issue 490).
     landed: Vec<Landed>,
+    /// Taken only as a follow-up inside the range: its run does not count toward `budget_tasks`.
+    follow_up: bool,
 }
 
 /// A dependency's merge seen in the project's clone, which a ready candidate's worktree starts
@@ -2138,7 +2162,10 @@ fn next_candidate(w: &StateWriter, id: i64, slug: &str) -> Result<Option<Next>> 
 fn pick(w: &StateWriter, id: i64, slug: &str) -> Result<(Option<Next>, bool)> {
     let mut held = false;
     let sql = format!(
-        "{CHAIN} SELECT c.issue, c.title, c.body, c.comments_json, c.waits_json
+        "{CHAIN} SELECT c.issue, c.title, c.body, c.comments_json, c.waits_json,
+                coalesce((SELECT 1 FROM events rd JOIN json_each(rd.payload_json, '$.follow_ups') f
+                          WHERE rd.id = c.read_id AND rd.kind = 'range_read'
+                            AND f.value = c.issue), 0) = 1
          FROM range_candidates c
          WHERE c.range_id = ?1 AND c.admitted = 1
            AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind IN ('belt_dispatched', 'belt_skipped')
@@ -2150,14 +2177,22 @@ fn pick(w: &StateWriter, id: i64, slug: &str) -> Result<(Option<Next>, bool)> {
                  WHERE o.status NOT IN ('completed', 'abandoned') AND j.value = ?2 || '#' || c.issue)
          ORDER BY c.waits_json IS NOT NULL, c.position"
     );
-    let rows: Vec<(i64, String, String, String, Option<String>)> = w
+    type Row = (i64, String, String, String, Option<String>, bool);
+    let rows: Vec<Row> = w
         .conn()
         .prepare(&sql)?
         .query_map(params![id, slug], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
         })?
         .collect::<std::result::Result<_, _>>()?;
-    for (issue, title, body, comments, waits) in rows {
+    for (issue, title, body, comments, waits, follow_up) in rows {
         let mut landed = Vec::new();
         let waits = match waits {
             None => {
@@ -2193,6 +2228,7 @@ fn pick(w: &StateWriter, id: i64, slug: &str) -> Result<(Option<Next>, bool)> {
                 comments,
                 waits,
                 landed,
+                follow_up,
             }),
             held,
         ));
@@ -2294,27 +2330,25 @@ fn dispatch(
         sent["design_first"] = json!(true);
     }
     event(w, "delegate_sent", "makibad", Some(&task), sent)?;
-    event(
-        w,
-        "belt_dispatched",
-        "makibad",
-        Some(&task),
-        match &n.waits {
-            None if !n.landed.is_empty() => {
-                json!({"range_id": id, "issue": n.issue, "task_id": task,
+    let mut payload = match &n.waits {
+        None if !n.landed.is_empty() => {
+            json!({"range_id": id, "issue": n.issue, "task_id": task,
                        "design_only": false,
                        "landed": n.landed.iter()
                            .map(|l| json!({"issue": l.issue, "task_id": l.task,
                                            "merge_commit": l.merge}))
                            .collect::<Vec<_>>()})
-            }
-            None => json!({"range_id": id, "issue": n.issue, "task_id": task,
+        }
+        None => json!({"range_id": id, "issue": n.issue, "task_id": task,
                            "design_only": false}),
-            Some((issues, tasks)) => json!({"range_id": id, "issue": n.issue, "task_id": task,
+        Some((issues, tasks)) => json!({"range_id": id, "issue": n.issue, "task_id": task,
                                             "design_only": true, "waits_for": issues,
                                             "waits_tasks": tasks}),
-        },
-    )?;
+    };
+    if n.follow_up {
+        payload["follow_up"] = json!(true);
+    }
+    event(w, "belt_dispatched", "makibad", Some(&task), payload)?;
     Ok(task)
 }
 
@@ -2381,8 +2415,13 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
             )?;
         }
         let hours_past = recorded || past_now;
-        let taken =
-            |w: &StateWriter| count(w, "SELECT count(*) FROM runs WHERE range_id = ?1", [id]);
+        let taken = |w: &StateWriter| {
+            count(
+                w,
+                &format!("SELECT {COUNTED} FROM ranges g WHERE g.id = ?1"),
+                [id],
+            )
+        };
         if fresh_read(w, id)?.is_some() {
             while !hours_past
                 && taken(w)? < budget
@@ -2403,6 +2442,12 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
             } else {
                 None
             };
+            // A run closed abandoned with no pull request landed gives its place back (Issue
+            // 927): a `budget_tasks` stop still escalated then asks about a budget no longer
+            // spent, and is withdrawn as makibad's own, so that a later spend asks again.
+            if taken(w)? < budget {
+                withdraw_budget(w, id)?;
+            }
             // A range with no open run ends below in this fill: its end writes the stop, so that
             // the end is one notice (Issue 665).
             if let Some(which) = spent
@@ -3137,6 +3182,8 @@ struct Candidate {
     clause: u32,
     /// Admitted for its design only: the Issues it waits for (belt.md 4.3).
     waits: Option<Vec<i64>>,
+    /// In the range only as a follow-up taken inside (Issue 927).
+    follow_up: bool,
 }
 
 /// The Issues of the repository `repo` (`owner/name`) named on the body's lines that start with
@@ -3330,6 +3377,7 @@ fn admit(
                 why: Some(why.into()),
                 clause: u32::MAX,
                 waits: None,
+                follow_up: followed.contains(&n),
             });
             continue;
         };
@@ -3439,6 +3487,7 @@ fn admit(
                 })
                 .collect(),
             waits: waits.filter(|_| why.is_none()),
+            follow_up: followed.contains(&n),
             why,
             clause: crate::work_discovery::goals::named_clause(i["body"].as_str().unwrap_or(""))
                 .unwrap_or(u32::MAX),
@@ -3551,6 +3600,11 @@ fn record(
                         .filter(|c| c.why.is_none())
                         .map(|c| format!("{}#{}", f.repo, c.issue))
                         .collect();
+                    let follow_ups: Vec<i64> = cands
+                        .iter()
+                        .filter(|c| c.follow_up)
+                        .map(|c| c.issue)
+                        .collect();
                     let read = event(
                         w,
                         "range_read",
@@ -3558,7 +3612,7 @@ fn record(
                         None,
                         json!({"range_id": s.id, "complete": true, "through": through,
                                "activation": activation, "repo": f.repo,
-                               "candidate_refs": refs.join(",")}),
+                               "candidate_refs": refs.join(","), "follow_ups": follow_ups}),
                     )?;
                     w.conn()
                         .execute("DELETE FROM range_candidates WHERE range_id = ?1", [s.id])?;
@@ -4025,7 +4079,13 @@ fn items(
     }
     placed.sort_by_key(|(e, _)| *e);
     let mut out: Vec<Value> = placed.into_iter().map(|(_, i)| i).collect();
-    let budget_spent = range["used"]["tasks"].as_i64() >= range["budget"]["tasks"].as_i64()
+    // The runs that count toward `budget_tasks`, as the fill counts them (Issue 927).
+    let counted: i64 = c.query_row(
+        &format!("SELECT {COUNTED} FROM ranges g WHERE g.id = ?1"),
+        [id],
+        |r| r.get(0),
+    )?;
+    let budget_spent = Some(counted) >= range["budget"]["tasks"].as_i64()
         || matches!(
             (range["used"]["hours"].as_f64(), range["budget"]["hours"].as_f64()),
             (Some(used), Some(budget)) if used >= budget
@@ -4467,6 +4527,7 @@ pub(in crate::daemon) mod tests {
             comments: String::new(),
             waits: None,
             landed: Vec::new(),
+            follow_up: false,
         };
         let first = dispatch(&w, "fake", marked, "p", "h", &next(1)).unwrap();
         let second = dispatch(&w, "fake", plain, "p", "h", &next(2)).unwrap();
