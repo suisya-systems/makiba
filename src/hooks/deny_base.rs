@@ -128,6 +128,12 @@ mod tests {
             "time --format=%E tool ls",
             "/usr/bin/time -o out tool ls",
             "time -p tool ls",
+            "eval tool 'ls '",
+            "/usr/bin/time -pf %E tool ls",
+            "time -fo tool ls",
+            "sudo -Eu me tool",
+            "sudo -uroot tool",
+            "env -iu X tool",
         ] {
             assert!(hit(c), "{c}");
         }

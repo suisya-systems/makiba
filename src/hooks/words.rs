@@ -398,11 +398,11 @@ fn split_string(s: &str) -> Vec<String> {
 /// names none).
 fn wrapper(words: &[Word]) -> Option<usize> {
     let w = words[0].value.as_str();
-    // A quoted eval: an argument written with quotes that holds a blank or an operator is a
-    // command text eval would read again, which is not read (Issue 1095). An eval whose quoted
-    // words hold neither runs them as words of their own, as here.
+    // A quoted eval: when the word after eval is written with quotes and holds a blank or an
+    // operator, it is a command text eval would read again, which is not read (Issue 1095).
+    // Otherwise that word is the program word eval runs, whatever its later words hold.
     if base(w) == "eval"
-        && words[1..].iter().any(|a| {
+        && words.get(1).is_some_and(|a| {
             a.quoted()
                 && a.value
                     .contains(|c: char| c.is_whitespace() || ";&|<>()`".contains(c))
@@ -468,7 +468,11 @@ fn wrapper(words: &[Word]) -> Option<usize> {
             break;
         }
         if v.starts_with('-') && v.len() > 1 {
-            j += if valued.contains(&v) { 2 } else { 1 };
+            j += if valued.contains(&v) || cluster_takes_next(v, valued) {
+                2
+            } else {
+                1
+            };
             continue;
         }
         if base(w) == "env" && is_assignment(&words[j]) {
@@ -482,6 +486,24 @@ fn wrapper(words: &[Word]) -> Option<usize> {
         j += 1;
     }
     Some(j)
+}
+
+/// True when the short option cluster `v` (`-pf`, `-Eu`) takes the next word as a value, as
+/// getopt reads it: its first letter that is a short option of `valued` is its last letter
+/// (`-pf%E` and `-uroot` hold their value; Issue 1095).
+fn cluster_takes_next(v: &str, valued: &[&str]) -> bool {
+    if v.starts_with("--") {
+        return false;
+    }
+    for (i, c) in v.char_indices().skip(1) {
+        if valued
+            .iter()
+            .any(|o| o.len() == 2 && o.ends_with(c) && o.starts_with('-'))
+        {
+            return i + c.len_utf8() == v.len();
+        }
+    }
+    false
 }
 
 struct Parser {
