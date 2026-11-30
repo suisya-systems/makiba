@@ -107,23 +107,24 @@ pub fn check(payload: &Value) -> Result<(), super::Refusal> {
         }
         let mut recursive = false;
         let mut options = true;
-        let mut operands = Vec::new();
         for w in &c.words[1..] {
             let v = w.value.as_str();
-            if options && v == "--" {
+            // Only a `--` written as such ends the options: the reader expands a variable in
+            // single quotes too (`'$X'`), which the shell keeps as it is.
+            if options && v == "--" && w.raw.replace(['"', '\''], "") == "--" {
                 options = false;
             } else if options && v.starts_with("--") {
                 recursive |= v == "--recursive";
             } else if options && v.starts_with('-') && v.len() > 1 {
                 recursive |= v[1..].contains(['r', 'R']);
-            } else {
-                operands.push(w);
             }
         }
         if !recursive {
             continue;
         }
-        for w in operands {
+        // Every word after rm is searched, options too, so that a word the reader takes for an
+        // option cannot hide the folder.
+        for w in &c.words[1..] {
             if let Some((form, real)) = forms
                 .iter()
                 .find(|(f, _)| w.value.contains(f.as_str()) || w.raw.contains(f.as_str()))
