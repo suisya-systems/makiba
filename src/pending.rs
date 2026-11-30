@@ -25,6 +25,7 @@ impl PendingContext {
         "if_no",
         "if_yes",
         "method",
+        "pass",
         "pr",
         "range_id",
         "recommend",
@@ -150,6 +151,12 @@ impl PendingContext {
     /// The helper files a `tests` stop names; `None` unless every one is a string.
     pub fn helpers(&self) -> Option<Vec<String>> {
         self.list("helpers")
+    }
+
+    /// The case a stop lets `makiba pass` past (Issue 948, `crate::stop_pass`); `None` when the
+    /// entry holds no object there.
+    pub fn pass(&self) -> Option<&Value> {
+        self.0.get("pass").filter(|v| v.is_object())
     }
 
     /// `stop_line`, `range_id` or `to` as `makiba status` prints them: a string or a number, else

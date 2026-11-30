@@ -1336,8 +1336,41 @@ pub(super) struct GateStop<'a> {
 /// last for that pull request (a refusal of an older head is no stop: its subject is gone). Then
 /// the pause rule: two refusals in a row of different pull requests pause the range. The caller
 /// fills after this, so the refusal that pauses puts nothing in. Returns the entry's id.
+/// The door writes the gate's own answer with `refused_stop` since Issue 948; this form, with no
+/// verdict and so no case, stays for the unit tests below.
+#[cfg(test)]
 pub(super) fn gate_stop(w: &StateWriter, s: &GateStop) -> Result<Option<i64>> {
-    gate_stop_asking(w, s, None, None)
+    gate_stop_asking(w, s, None, None, None)
+}
+
+/// Issue 948 (docs/design/stop-pass.md sections 3 and 4): `gate_stop` for the gate's own answer.
+/// With `verdict` (a refusal the person may pass: `door::judge` decides), a refusal of line `gate`
+/// under the key `gate:` carries the case the person's `makiba pass` lets past once (`pass`), and
+/// its key holds the case's sum; without, it is the stop of before, which no pass lets past.
+pub(super) fn refused_stop(
+    w: &StateWriter,
+    s: &GateStop,
+    verdict: Option<&str>,
+) -> Result<Option<i64>> {
+    gate_stop_asking(w, s, None, None, verdict)
+}
+
+/// The newest person's `stop_passed` of the gate with `case_sum` that a `stop_pass_used` claimed,
+/// in the caller's transaction (Issue 948).
+fn claimed_pass(w: &StateWriter, case_sum: &str) -> Result<Option<i64>> {
+    Ok(w.conn()
+        .query_row(
+            "SELECT max(p.id) FROM events p
+             WHERE p.kind = 'stop_passed' AND p.actor = 'person'
+               AND json_extract(p.payload_json, '$.holder') = 'gate'
+               AND json_extract(p.payload_json, '$.case_sum') = ?1
+               AND EXISTS (SELECT 1 FROM events u WHERE u.kind = 'stop_pass_used'
+                             AND json_extract(u.payload_json, '$.pass_event') = p.id)",
+            [case_sum],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten())
 }
 
 /// Issue 663: the gate found that the person's yes to the `tests` stop `approved`, given at an
@@ -1346,7 +1379,7 @@ pub(super) fn gate_stop(w: &StateWriter, s: &GateStop) -> Result<Option<i64>> {
 /// withdrawn as `makibad`'s own; then the pause rule, as at the approved head. Returns `approved`
 /// when the head is the one recorded last.
 pub(super) fn tests_carried(w: &StateWriter, s: &GateStop, approved: i64) -> Result<Option<i64>> {
-    gate_stop_asking(w, s, None, Some(approved))
+    gate_stop_asking(w, s, None, Some(approved), None)
 }
 
 /// A refusal for a change to the language check (Issue 339) as a stop of line `gate` that asks
@@ -1354,7 +1387,7 @@ pub(super) fn tests_carried(w: &StateWriter, s: &GateStop, approved: i64) -> Res
 /// the person's yes to it, with their own key, is the approval the gate reads; then the pause
 /// rule as for any refusal.
 pub(super) fn language_stop(w: &StateWriter, s: &GateStop, question: &str) -> Result<Option<i64>> {
-    gate_stop_asking(w, s, Some(question), None)
+    gate_stop_asking(w, s, Some(question), None, None)
 }
 
 fn gate_stop_asking(
@@ -1362,6 +1395,7 @@ fn gate_stop_asking(
     s: &GateStop,
     language: Option<&str>,
     carried: Option<i64>,
+    verdict: Option<&str>,
 ) -> Result<Option<i64>> {
     let Some(range) = range_of(w, s.task)? else {
         return Ok(None);
@@ -1389,7 +1423,8 @@ fn gate_stop_asking(
                 "SELECT id FROM pending WHERE status = 'escalated'
                    AND json_extract(context_json, '$.range_id') = ?1
                    AND (json_extract(context_json, '$.key') IN (?2, ?3, ?4)
-                        OR substr(json_extract(context_json, '$.key'), 1, length(?5)) = ?5)
+                        OR substr(json_extract(context_json, '$.key'), 1, length(?5)) = ?5
+                        OR substr(json_extract(context_json, '$.key'), 1, length(?6)) = ?6)
                  ORDER BY id DESC LIMIT 1",
                 params![
                     range,
@@ -1397,7 +1432,9 @@ fn gate_stop_asking(
                     format!("tests:{subject}@{}", s.head),
                     format!("language:{subject}@{}", s.head),
                     // A stop of Issue 513's warnings: its key carries their sum.
-                    format!("tests:{subject}@{}#", s.head)
+                    format!("tests:{subject}@{}#", s.head),
+                    // A `gate` stop that carries a case (Issue 948): its key carries its sum.
+                    format!("gate:{subject}@{}#", s.head)
                 ],
                 |r| r.get(0),
             )
@@ -1454,6 +1491,43 @@ fn gate_stop_asking(
             if_no: "The secretary sends the worker back to take the change to the language check out.".into(),
             recommend: "No: the language check gets no new exception.",
             why: "On 2026-11-22 the person said the language check gets no new exception; only the person makes one.",
+            recommend_answer: "no",
+            more,
+        }
+    } else if s.refused
+        && let Some(verdict) = verdict
+    {
+        // Issue 948: the case the person's `makiba pass` lets past once. Its sum is in the key, so
+        // another reason at this head is another entry; after a pass of this case was claimed,
+        // the case stopping again is a new entry too, which the spent pass never stands for.
+        let pass = crate::stop_pass::gate_case(s.repo, s.pr, s.head, verdict, s.reason);
+        let sum = pass["case_sum"].as_str().unwrap_or_default().to_string();
+        let key = match claimed_pass(w, &sum)? {
+            Some(spent) => format!("gate:{subject}@{}#{sum}#after-{spent}", s.head),
+            None => format!("gate:{subject}@{}#{sum}", s.head),
+        };
+        let mut more = more;
+        more["pass"] = pass;
+        more["verdict"] = json!(verdict);
+        Stop {
+            range,
+            task: Some(s.task),
+            line: "gate",
+            key,
+            question: format!(
+                "The merge gate refused {}#{} at {short}: {} Should it land as it is?",
+                s.repo,
+                s.pr,
+                sentence(s.reason)
+            ),
+            background: format!(
+                "makibad's merge gate refused the pull request of task {}: {}",
+                s.task, s.reason
+            ),
+            if_yes: "Pass it once with your own makiba pass <id> in your shell; the secretary then asks merge again at this head and the gate lets that one merge through. An answer yes, relayed or your own, passes nothing.".into(),
+            if_no: "The secretary sends the worker back to fix what the gate named; the new head is judged again.".into(),
+            recommend: "No: fix what the gate named.",
+            why: "A refusal stands until its reason is gone.",
             recommend_answer: "no",
             more,
         }
@@ -1551,6 +1625,24 @@ fn gate_stop_asking(
     } else {
         made.key.clone()
     };
+    // Issue 948: a `gate` stop that carries a case is the one refusal of its head; one still
+    // escalated for the same pull request and head under another `gate:` key asks about a reason
+    // the gate no longer gives, and is withdrawn.
+    if made.line == "gate" && made.key.starts_with("gate:") && made.key.contains('#') {
+        w.conn().execute(
+            "UPDATE pending SET status = 'withdrawn',
+               context_json = json_set(context_json, '$.withdrawn_by', 'makibad')
+             WHERE status = 'escalated'
+               AND json_extract(context_json, '$.by') = 'makibad'
+               AND json_extract(context_json, '$.stop_line') = 'gate'
+               AND json_extract(context_json, '$.range_id') = ?1
+               AND json_extract(context_json, '$.pr') = ?2
+               AND json_extract(context_json, '$.head') = ?3
+               AND substr(json_extract(context_json, '$.key'), 1, 5) = 'gate:'
+               AND json_extract(context_json, '$.key') != ?4",
+            params![range, subject, s.head, made.key],
+        )?;
+    }
     if made.line == "tests" {
         w.conn().execute(
             "UPDATE pending SET status = 'withdrawn',

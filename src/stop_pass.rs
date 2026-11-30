@@ -1,0 +1,107 @@
+//! The case a stop shows the person and a pass binds to (Issue 948, docs/design/stop-pass.md
+//! sections 3 and 4): its fields, the whole texts their sums are taken over, the lines shown and
+//! their sum. Shared by `makibad`, which writes the stop and compares the case when it claims a
+//! pass, and by `makiba pass`, which checks the sums before it shows anything.
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+/// The merge gate's holder (stop-pass.md section 4).
+pub const HOLDER_GATE: &str = "gate";
+
+/// The fields of the gate's case, in the order they are shown.
+const GATE_FIELDS: &[&str] = &["repo", "pr", "head", "verdict", "reason_sum"];
+/// The texts of the gate's case, in the order they are shown.
+const GATE_TEXTS: &[&str] = &["reason"];
+
+/// The SHA-256 of `text`, in hex.
+pub fn sha256_hex(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn order(holder: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
+    (holder == HOLDER_GATE).then_some((GATE_FIELDS, GATE_TEXTS))
+}
+
+/// The lines shown for `case` and `texts` of `holder`: one `name: value` line per field in the
+/// holder's order (a string as it is, a number as its digits), then each text as a line `name:`
+/// followed by the text and a line end. `None` for another holder, or a field or text missing.
+pub fn case_text(holder: &str, case: &Value, texts: &Value) -> Option<String> {
+    let (fields, names) = order(holder)?;
+    let mut out = String::new();
+    for f in fields {
+        let v = match &case[*f] {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            _ => return None,
+        };
+        out.push_str(&format!("{f}: {v}\n"));
+    }
+    for t in names {
+        out.push_str(&format!("{t}:\n{}\n", texts[*t].as_str()?));
+    }
+    Some(out)
+}
+
+/// The `pass` object of the merge gate's stop on `repo`#`pr` at `head`, refused with `verdict`
+/// for `reason`.
+pub fn gate_case(repo: &str, pr: i64, head: &str, verdict: &str, reason: &str) -> Value {
+    let case = json!({
+        "repo": repo.to_lowercase(), "pr": pr, "head": head, "verdict": verdict,
+        "reason_sum": sha256_hex(reason),
+    });
+    let texts = json!({"reason": reason});
+    let text = case_text(HOLDER_GATE, &case, &texts).unwrap_or_default();
+    json!({"holder": HOLDER_GATE, "case": case, "texts": texts, "case_sum": sha256_hex(&text),
+           "case_text": text})
+}
+
+/// Whether a `pass` object's texts give its sums (section 3.1): each `<x>_sum` of the case is the
+/// SHA-256 of `texts.<x>`, each text has its sum, `case_text` is the one the case and texts give,
+/// and `case_sum` is its SHA-256.
+pub fn check(pass: &Value) -> Result<(), String> {
+    let holder = pass["holder"].as_str().ok_or("it names no holder")?;
+    let (fields, names) = order(holder).ok_or_else(|| format!("holder {holder} is not known"))?;
+    let case = &pass["case"];
+    let texts = &pass["texts"];
+    for f in fields {
+        if let Some(x) = f.strip_suffix("_sum") {
+            let text = texts[x]
+                .as_str()
+                .ok_or_else(|| format!("{f} has no text {x}"))?;
+            if case[*f].as_str() != Some(sha256_hex(text).as_str()) {
+                return Err(format!("{f} is not the SHA-256 of its text {x}"));
+            }
+        }
+    }
+    for t in names {
+        if !fields.contains(&format!("{t}_sum").as_str()) {
+            return Err(format!("the text {t} has no sum"));
+        }
+    }
+    let text = case_text(holder, case, texts).ok_or("its case lacks a field")?;
+    if pass["case_text"].as_str() != Some(text.as_str()) {
+        return Err("case_text is not the one its case and texts give".into());
+    }
+    if pass["case_sum"].as_str() != Some(sha256_hex(&text).as_str()) {
+        return Err("case_sum is not the SHA-256 of case_text".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_gate_case_checks_and_an_altered_text_does_not() {
+        let mut p = gate_case("O/R", 5, "abc", "review_missing", "no review");
+        assert_eq!(check(&p), Ok(()));
+        assert_eq!(p["case"]["repo"], json!("o/r"));
+        p["texts"]["reason"] = json!("other");
+        assert!(check(&p).is_err());
+    }
+}

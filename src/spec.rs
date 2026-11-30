@@ -116,6 +116,8 @@ pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
     "merge_held",
     "merge_hold_lifted",
     "acceptance_approved",
+    "stop_passed",
+    "stop_pass_used",
     "run_parked",
     "run_unparked",
     "run_in_review",
@@ -182,6 +184,7 @@ pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
     "lines",
     "lines_at",
     "method",
+    "pass",
     "pr",
     "range_id",
     "recommend",
@@ -218,6 +221,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.branch",
     "$.build_commit",
     "$.candidate_refs",
+    "$.case_sum",
     "$.command",
     "$.complete",
     "$.design_first",
@@ -231,6 +235,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.generation",
     "$.head",
     "$.head_oid",
+    "$.holder",
     "$.holds",
     "$.issue",
     "$.key",
@@ -256,6 +261,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.ok",
     "$.outcome",
     "$.owner_lift",
+    "$.pass_event",
     "$.peers",
     "$.pending_id",
     "$.pending_max",
@@ -488,6 +494,7 @@ pub enum Verb {
     ApprovalKey,
     HolderCost,
     Screen,
+    Pass,
 }
 
 impl Verb {
@@ -524,6 +531,7 @@ impl Verb {
         Verb::ApprovalKey,
         Verb::HolderCost,
         Verb::Screen,
+        Verb::Pass,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -560,6 +568,7 @@ impl Verb {
             Verb::ApprovalKey => "approval-key",
             Verb::HolderCost => "holder-cost",
             Verb::Screen => "screen",
+            Verb::Pass => "pass",
         }
     }
 }
