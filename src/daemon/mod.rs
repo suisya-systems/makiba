@@ -445,7 +445,9 @@ fn serve_until(
                 .unwrap_or_else(|| "claude_code".into()),
         )),
         auto_merge::after_from_env(),
-    );
+    )
+    // Issue 919: a `ready` record counts only once this process's PR watch wrote or covered it.
+    .counting(prwatch.counted());
     let mut next_beat = Instant::now() + HEARTBEAT;
     let mut subscribed = false;
     // The subscription is recorded once; a refused write is tried again on the next tick.
