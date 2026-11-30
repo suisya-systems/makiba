@@ -5,7 +5,9 @@ the goal clauses of the project's ledger. Carried from claude-org-ja `registry/g
 without its judging step (Issue 173).
 
 - **Each operator writes the goals.** A ledger is a file on the operator's machine, not in any
-  repository.
+  repository; no repository keeps a copy, which would fall out of step with the placed file (Issue
+  706). A worker cannot read the operator's ledger: the clause it needs is given in its brief or in
+  the Issue (`## Goal clause`).
 - **The secretary writes it in a dialogue.** The skill `makiba:goal-setup` asks the person what they
   aim at and what would show it unmet, checks the draft with this format's validator and places it
   with the verb `goal` (`makiba goal show|check|place`, spec section 12), only on the person's word;
