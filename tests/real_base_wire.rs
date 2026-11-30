@@ -9,8 +9,7 @@ mod common;
 use common::{Place, base, real_wanted};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -119,14 +118,26 @@ impl Core {
     }
 }
 
-fn rpc(sock: &PathBuf, method: &str, params: Value) -> Value {
-    let mut s = UnixStream::connect(sock).expect("connect to the base");
+fn rpc(sock: &Path, method: &str, params: Value) -> Value {
+    let mut s = unix_socket::connect(sock);
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
     writeln!(s, "{request}").unwrap();
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line).expect("a reply");
     serde_json::from_str(&line).unwrap_or_else(|e| panic!("{method}: {e}: {line}"))
+}
+
+/// The connection to the real base's Unix socket (Issue 945). The tests stay at the top level,
+/// under their own names (CI looks one up by its bare name); they return at once unless
+/// `MAKIBA_TEST_REAL_BASE=1`, which only CI sets.
+mod unix_socket {
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+
+    pub fn connect(sock: &Path) -> UnixStream {
+        UnixStream::connect(sock).expect("connect to the base")
+    }
 }
 
 /// The state word of a `status` that is a string or an object with `state`.
@@ -249,7 +260,7 @@ fn a_send_to_a_terminal_in_the_wrong_status_is_refused_with_its_kind() {
 fn events_subscribe_sends_a_snapshot_then_notices_and_heartbeats() {
     let Some(c) = core() else { return };
     let sock = socket(&c.place);
-    let mut s = UnixStream::connect(&sock).unwrap();
+    let mut s = unix_socket::connect(&sock);
     s.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
     let request = json!({"jsonrpc": "2.0", "id": 1, "method": "events.subscribe", "params": {}});
     writeln!(s, "{request}").unwrap();

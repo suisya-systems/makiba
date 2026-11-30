@@ -6,6 +6,7 @@
 pub mod exe;
 pub mod local;
 pub mod makibad;
+pub mod stand_in;
 
 use makiba::base::stub::Stub;
 use makiba::base::version::checked_hello;

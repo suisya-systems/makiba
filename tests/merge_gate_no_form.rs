@@ -8,6 +8,8 @@
 
 use serde_json::json;
 use std::io::Write;
+use std::net::TcpListener;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -17,6 +19,8 @@ const M: &str = "mer\x67e";
 /// The verb every refusal names.
 const V: &str = "mcp__makiba__merge";
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+/// The token of the door's endpoint file in `the_hook_asks_no_door`.
+const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
 fn payload(cmd: &str) -> String {
     json!({"tool_name": "Bash", "tool_input": {"command": cmd}}).to_string()
@@ -51,7 +55,7 @@ fn run(cmd: &str, env: &[(&str, &str)]) -> (i32, String, String) {
     )
 }
 
-/// makibad down: no socket at the door's path and no key file.
+/// makibad down: nothing at the door's path and no key file.
 fn down(dir: &Path) -> Vec<(String, String)> {
     vec![
         (
@@ -175,19 +179,36 @@ fn reads_and_the_dequeue_pass_with_makibad_down() {
     }
 }
 
+/// The door the hook must not ask is a loopback listener behind an endpoint file of the test
+/// transport (docs/design/test-transports.md) at the door's path, and the hook runs with
+/// `MAKIBA_TEST_TRANSPORT=tcp`, so a connection to the door would reach this listener. The
+/// listener is polled here directly (no stand-in thread), so no connection can be missed.
 #[test]
 fn the_hook_asks_no_door() {
     let tmp = tempfile::tempdir().unwrap();
     let sock = tmp.path().join("door.sock");
     let key = tmp.path().join("gate.key");
     std::fs::write(&key, "k\n").unwrap();
-    let listener = std::os::unix::net::UnixListener::bind(&sock)
-        .unwrap_or_else(|e| panic!("a Unix socket (this test needs a host that lets it): {e}"));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut endpoint = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600) // not an executable: the endpoint file, owner only
+        .open(&sock)
+        .unwrap();
+    writeln!(
+        endpoint,
+        "makiba-test-endpoint tcp 127.0.0.1:{port} {TOKEN}"
+    )
+    .unwrap();
+    drop(endpoint);
     let cmd = landing_forms().remove(0);
     let env = [
         ("MAKIBA_DOOR", sock.to_str().unwrap()),
         ("MAKIBA_GATE_KEY", key.to_str().unwrap()),
+        ("MAKIBA_TEST_TRANSPORT", "tcp"),
     ];
     let mut child = hook(&env).spawn().unwrap();
     child

@@ -1304,8 +1304,9 @@ fn recorded_head(w: &StateWriter, repo: &str, pr: i64) -> Result<Option<String>>
 /// Issue 707: an `acceptance_gate` refusal `e` whose only cause is that the person merges in the
 /// GitHub web UI, which does not count for the pause of two refusals in a row: a passed diff
 /// review of the head, no merge order, no unapproved change to the language check, no acceptance
-/// failure without the person's approval, and a verdict that is `tests_edited` on passed CI,
-/// `no_manifest` (judged only on passed CI), or the owner's lift of a head whose CI passed, which
+/// failure without the person's approval, and a verdict that is `tests_edited` on passed CI (or,
+/// Issue 1103, on a test-only or refactor-only pull request the gate let through as
+/// `no_manifest`), `no_manifest` (judged only on passed CI), or the owner's lift of a head whose CI passed, which
 /// the gate records as `owner_lift` (Issue 730: the reason text is not read). A field the row
 /// lacks makes it NULL, which the caller reads as not web-UI-only.
 const WEB_UI_ONLY: &str = "json_extract(e.payload_json, '$.review.state') = 'passed'
@@ -1315,7 +1316,7 @@ const WEB_UI_ONLY: &str = "json_extract(e.payload_json, '$.review.state') = 'pas
     AND (json_type(e.payload_json, '$.acceptance_failures') IS NULL
          OR json_type(e.payload_json, '$.approved_in') IS NOT NULL)
     AND ((json_extract(e.payload_json, '$.verdict') = 'tests_edited'
-          AND json_extract(e.payload_json, '$.result') = 'passed')
+          AND json_extract(e.payload_json, '$.result') IN ('passed', 'no_manifest'))
          OR (json_extract(e.payload_json, '$.verdict') = 'no_manifest'
              AND json_extract(e.payload_json, '$.result') = 'no_manifest')
          OR (json_extract(e.payload_json, '$.verdict') = 'rejected'
@@ -4000,15 +4001,17 @@ pub fn read_ranges(c: &Connection) -> rusqlite::Result<Vec<Value>> {
 
 fn one_range(c: &Connection, id: i64) -> rusqlite::Result<Value> {
     let mut v = c.query_row(
-        "SELECT g.id, p.slug, g.status, g.ended_reason, g.issues_json, g.takes, g.brief_head,
+        &format!(
+            "SELECT g.id, p.slug, g.status, g.ended_reason, g.issues_json, g.takes, g.brief_head,
                 g.at_once, g.approval_mode, g.budget_tasks, g.approved_by, g.approved_at,
                 g.approved_read_id,
                 (SELECT occurred_at FROM events WHERE id = g.approved_read_id),
                 (SELECT count(*) FROM runs WHERE range_id = g.id),
                 g.budget_hours, g.budget_fixes,
                 round((julianday(coalesce(g.ended_at, 'now')) - julianday(g.approved_at)) * 24.0, 3),
-                g.follow_ups, g.design_ahead = 1, g.replaces
-         FROM ranges g JOIN projects p ON p.id = g.project_id WHERE g.id = ?1",
+                g.follow_ups, g.design_ahead = 1, g.replaces, {COUNTED}
+         FROM ranges g JOIN projects p ON p.id = g.project_id WHERE g.id = ?1"
+        ),
         [id],
         |r| {
             let issues: String = r.get(4)?;
@@ -4023,7 +4026,10 @@ fn one_range(c: &Connection, id: i64) -> rusqlite::Result<Value> {
                 "approved_by": r.get::<_, Option<String>>(10)?,
                 "approved_at": r.get::<_, Option<String>>(11)?,
                 "approved_read_at": r.get::<_, Option<String>>(13)?,
-                "used": {"tasks": r.get::<_, i64>(14)?, "hours": r.get::<_, Option<f64>>(17)?},
+                // `tasks`: every run of the range; `counted`: the runs that count toward
+                // `budget_tasks`, as the fill counts them (Issues 927, 941).
+                "used": {"tasks": r.get::<_, i64>(14)?, "hours": r.get::<_, Option<f64>>(17)?,
+                         "counted": r.get::<_, i64>(21)?},
                 "follow_ups": r.get::<_, String>(18)?,
                 "design_ahead": r.get::<_, bool>(19)?,
                 "replaces": r.get::<_, Option<i64>>(20)?,
@@ -4344,12 +4350,7 @@ fn items(
     placed.sort_by_key(|(e, _)| *e);
     let mut out: Vec<Value> = placed.into_iter().map(|(_, i)| i).collect();
     // The runs that count toward `budget_tasks`, as the fill counts them (Issue 927).
-    let counted: i64 = c.query_row(
-        &format!("SELECT {COUNTED} FROM ranges g WHERE g.id = ?1"),
-        [id],
-        |r| r.get(0),
-    )?;
-    let budget_spent = Some(counted) >= range["budget"]["tasks"].as_i64()
+    let budget_spent = range["used"]["counted"].as_i64() >= range["budget"]["tasks"].as_i64()
         || matches!(
             (range["used"]["hours"].as_f64(), range["budget"]["hours"].as_f64()),
             (Some(used), Some(budget)) if used >= budget

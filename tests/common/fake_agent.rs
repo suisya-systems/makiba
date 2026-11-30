@@ -26,8 +26,8 @@
 //!   hang            never return
 //!   env             record `env NAME=VALUE` for every variable of its environment and
 //!                   `arg VALUE` for every argument, then `env-end`
-//!   door:VERB:PATH  send VERB with no key to the door's Unix socket at PATH; record
-//!                   `door VERB <answer line>`
+//!   door:VERB:PATH  send VERB with no key to the door at PATH (its Unix socket, or the endpoint
+//!                   file of the test transport there); record `door VERB <answer line>`
 //!   port:VERB:ADDR  call the tool VERB with no token on the door's MCP server at ADDR
 //!                   (`POST /mcp`); record `port VERB <answer body>`
 //!   detach:STEP     run STEP in a grandchild that has left this process: a hop process spawns it
@@ -339,7 +339,10 @@ fn call(step: &str) -> String {
 }
 
 fn door_call(verb: &str, path: &str) -> std::io::Result<String> {
-    let mut s = std::os::unix::net::UnixStream::connect(path)?;
+    // The test transport: an endpoint file at PATH is reached on its port; anything else is a
+    // Unix connect, as before.
+    makiba::transport::allow_test_endpoints();
+    let mut s = makiba::transport::connect(std::path::Path::new(path))?;
     s.set_read_timeout(Some(Duration::from_secs(10)))?;
     writeln!(s, "{{\"v\":1,\"verb\":\"{verb}\",\"args\":{{}}}}")?;
     let mut line = String::new();

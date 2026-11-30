@@ -6,7 +6,7 @@
 //! the secretary or fail the worker's run. A loss whose `terminal_gone` the database refused past
 //! the monitor's retry still raises the anomaly, from its `observation_lost`.
 //!
-//! A stand-in core listens on a Unix socket in a temporary folder and answers makiba's real base
+//! A stand-in core listens on the test transport (Issue 945) in a temporary folder and answers makiba's real base
 //! (`makiba::base::connect_as`), so the wire is read as on the real base. The shapes are those
 //! the person read on hc 0.1.22 (a kept `sh -c` killed by SIGKILL; a server stop and start; a
 //! program never lost): a replaced terminal stays `state` `live` with `reason`, `exit_code`,
@@ -26,8 +26,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::net::Shutdown;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,7 +53,7 @@ struct World {
     pid: i64,
     seq: u64,
     /// The subscribers' connections.
-    conns: Vec<UnixStream>,
+    conns: Vec<TcpStream>,
     /// Restarting: a subscription is closed at once.
     down: bool,
     /// `terminal.list` answers `unavailable`.
@@ -186,7 +185,7 @@ impl Core {
     fn start() -> Core {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("core.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener = common::stand_in::listen(&socket);
         let world = Arc::new(Mutex::new(World::default()));
         let shared = Arc::clone(&world);
         std::thread::spawn(move || {
@@ -273,7 +272,7 @@ impl Core {
 }
 
 /// One connection: requests answered one per line; a subscription is kept for notices.
-fn serve(shared: &Arc<Mutex<World>>, stream: UnixStream) {
+fn serve(shared: &Arc<Mutex<World>>, stream: TcpStream) {
     let mut writer = stream.try_clone().unwrap();
     let reader = BufReader::new(stream);
     for line in reader.lines() {
@@ -579,6 +578,7 @@ impl Org {
             .env("MAKIBA_STATE_DIR", &self.dir)
             .env("MAKIBA_PERSON_KEY", self.root.join("config/person.key"))
             .env("MAKIBA_DOOR", "none")
+            .env(common::stand_in::ENV.0, common::stand_in::ENV.1)
             .output()
             .unwrap();
         format!(
