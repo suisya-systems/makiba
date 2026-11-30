@@ -6,28 +6,29 @@
 //! permission prompt, and the worker waits there until the prompt is refused; a refusal by this
 //! hook comes before that check and tells the worker what to do instead (line S-21).
 //!
-//! It reads the command text as a shell would cut it, far enough to tell a path that expands
-//! from a literal one: quotes (single, double) and backslashes, across lines; commands split at
-//! the unquoted separators; redirections and their operands set aside; the bodies of command
-//! substitutions, of `eval` and of `bash -c` (and `sh -c`, `zsh -c`, `dash -c`) read as commands
-//! too. An `rm` counts only where a command starts: after assignments, after the wrappers and
-//! reserved words in `SKIPPED`, after `xargs` and its options, or after find's `-exec`. A path
-//! that `rm` reads from elsewhere (`xargs rm -rf` with no path, a `find -delete`) is not seen,
-//! and is passed by the person's decision on Issue 788: the sandbox limits where it can write.
+//! It reads only the command's own words (Issue 1097, Issue 697 option D): the shared reader
+//! `words` cuts the command into simple commands, with the commands of every substitution the
+//! shell runs among them, and never reads a heredoc body (but an unquoted one's substitutions)
+//! or the inside of a quoted word (but the substitutions in double quotes). So the argument of
+//! `bash -c` (`sh -c`, `zsh -c`, `dash -c`, also after find's `-exec`) and a quoted `eval` body
+//! are text, not commands; such an rm is left to Claude Code's own check. An `rm` counts only
+//! where a command starts: after assignments, after the wrappers and reserved words in
+//! `SKIPPED` (an unquoted `eval` among them, so its words are read), after `xargs` and its
+//! options, or after find's `-exec`. A path that `rm` reads from elsewhere (`xargs rm -rf` with
+//! no path, a `find -delete`) is not seen, and is passed by the person's decision on Issue 788:
+//! the sandbox limits where it can write. A command the reader cannot cut is refused only when
+//! it names `rm`.
 
 use super::Refusal;
+use super::words;
 use serde_json::Value;
 
 /// The line this hook holds.
 const LINE: &str = "S-21";
 
-/// How deep substitutions and `eval`/`bash -c` bodies are read; deeper text is refused.
-const DEPTH: usize = 8;
-
-/// Put in a word's text before each expansion the shell makes (Issue 792). The outer shell
-/// expands it before an `eval` or `bash -c` body is read, so a word of the body that holds the
-/// mark expands, whatever its quotes there (`bash -c "rm -rf '$X'"`).
-const MARK: char = '\u{E000}';
+/// What the refusal tells the worker to do instead.
+const INSTEAD: &str =
+    "remove what you made by literal paths, or leave it and say so in your report";
 
 /// One word of a command: as written, as the shell reads it once quotes and escapes are gone,
 /// and whether the shell would expand it (an active `$`, a backtick, an unquoted glob, a brace
@@ -48,15 +49,93 @@ struct Word {
 }
 
 impl Word {
+    /// The word written as `raw` (one word the reader cut; a substitution stands in it as
+    /// `$(…)` or a backtick pair), read character by character as the shell expands it.
+    fn read(raw: &str) -> Word {
+        let chars: Vec<char> = raw.chars().collect();
+        let mut w = Word::default();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            match c {
+                '\\' => {
+                    w.quoted();
+                    if let Some(&n) = chars.get(i + 1) {
+                        w.text.push(n);
+                    }
+                    i += 2;
+                }
+                '\'' => {
+                    w.quoted();
+                    let close = (i + 1..chars.len())
+                        .find(|&j| chars[j] == '\'')
+                        .unwrap_or(chars.len());
+                    w.text.extend(&chars[i + 1..close]);
+                    i = close + 1;
+                }
+                '"' => {
+                    w.quoted();
+                    i += 1;
+                    while i < chars.len() && chars[i] != '"' {
+                        match chars[i] {
+                            '\\' if i + 1 < chars.len() => {
+                                let n = chars[i + 1];
+                                if !matches!(n, '$' | '`' | '"' | '\\' | '\n') {
+                                    w.text.push('\\');
+                                }
+                                if n != '\n' {
+                                    w.text.push(n);
+                                }
+                                i += 2;
+                            }
+                            '$' | '`' => {
+                                let next = expansion(&chars, i);
+                                w.expands |= next > i + 1 || chars[i] == '`';
+                                w.text.extend(&chars[i..next]);
+                                i = next;
+                            }
+                            d => {
+                                w.text.push(d);
+                                i += 1;
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+                '$' | '`' => {
+                    let next = expansion(&chars, i);
+                    w.expands |= next > i + 1 || c == '`';
+                    w.text.extend(&chars[i..next]);
+                    i = next;
+                }
+                '*' | '?' | '[' => {
+                    w.expands = true;
+                    w.text.push(c);
+                    i += 1;
+                }
+                _ => {
+                    w.plain(c, i == 0);
+                    i += 1;
+                }
+            }
+        }
+        w.raw = raw.to_string();
+        if w.tilde || w.tilde_done || !w.braces().is_empty() {
+            w.expands = true;
+        }
+        w
+    }
+
     /// A quoted or escaped character joins the word: a tilde prefix holding it stays literal.
     fn quoted(&mut self) {
         self.tilde = false;
     }
 
-    /// An unquoted character `c` that is no other kind of expansion joins the word.
-    fn plain(&mut self, c: char) {
+    /// An unquoted character `c` that is no other kind of expansion joins the word; `first` when
+    /// it is the word's first character as written.
+    fn plain(&mut self, c: char, first: bool) {
         match c {
-            '~' if self.raw.is_empty() => self.tilde = true,
+            '~' if first => self.tilde = true,
             '/' if self.tilde => {
                 self.tilde = false;
                 self.tilde_done = true;
@@ -65,7 +144,6 @@ impl Word {
             _ => {}
         }
         self.plain.push(self.text.len());
-        self.raw.push(c);
         self.text.push(c);
     }
 
@@ -119,12 +197,10 @@ fn sequence(body: &str) -> bool {
     ends && parts.get(2).is_none_or(|n| integer(n))
 }
 
-type Command = Vec<Word>;
-
 /// Words that may stand before the command's name and are passed over.
 const SKIPPED: &[&str] = &[
     "!", "{", "}", "then", "do", "else", "elif", "if", "while", "until", "time", "command", "exec",
-    "builtin", "nohup", "nice", "sudo", "doas", "env",
+    "builtin", "nohup", "nice", "sudo", "doas", "env", "eval",
 ];
 
 /// The options of a wrapper (or `xargs`) that take the next word as their value, short and long.
@@ -190,21 +266,25 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
     if command.is_empty() {
         return Ok(());
     }
-    let mut commands = Vec::new();
-    if !scan(&command, 0, &mut commands) {
-        return Err(Refusal::new(
-            LINE,
-            command.clone(),
-            "the command nests substitutions or eval too deep to read; remove what you made by literal paths, or leave it and say so in your report",
-        ));
-    }
-    for c in &commands {
-        if let Some((rm, word)) = expanding_rm(c) {
-            let word = unmarked(&word);
+    let Ok(simple) = words::simple_commands(&command) else {
+        if names_rm(&command) {
             return Err(Refusal::new(
                 LINE,
-                unmarked(&rm),
-                "a recursive rm whose path holds a variable, a command substitution, a glob, a brace expansion or a ~ can delete more than you made, and stops on a permission prompt; remove what you made by literal paths, or leave it and say so in your report",
+                command.clone(),
+                format!(
+                    "the command cannot be read as the shell cuts it, and it names rm; {INSTEAD}"
+                ),
+            ));
+        }
+        return Ok(());
+    };
+    for c in &simple {
+        let c: Vec<Word> = c.iter().map(|w| Word::read(&w.raw)).collect();
+        if let Some((rm, word)) = expanding_rm(&c) {
+            return Err(Refusal::new(
+                LINE,
+                rm,
+                format!("a recursive rm whose path holds a variable, a command substitution, a glob, a brace expansion or a ~ can delete more than you made, and stops on a permission prompt; {INSTEAD}"),
             )
             .at(word));
         }
@@ -212,317 +292,26 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// The commands of `text`, appended to `out`; the bodies of substitutions, `eval` and
-/// `bash -c` too. False when they nest deeper than `DEPTH`.
-fn scan(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
-    if depth > DEPTH {
-        return false;
-    }
-    let chars: Vec<char> = text.chars().collect();
-    let mut ok = true;
-    let mut mine: Vec<Command> = Vec::new();
-    let mut cmd: Command = Vec::new();
-    let mut word: Option<Word> = None;
-    // The next word is a redirection's operand, not an argument: `Some(None)` a plain one,
-    // `Some(Some(dash))` a here-document's delimiter (`<<`, or `<<-` when dash).
-    let mut operand: Option<Option<bool>> = None;
-    // The here-documents whose bodies start at the next newline: delimiter, quoted, dash.
-    let mut heredocs: Vec<(String, bool, bool)> = Vec::new();
-    let mut i = 0;
-    let end_word = |word: &mut Option<Word>,
-                    cmd: &mut Command,
-                    operand: &mut Option<Option<bool>>,
-                    heredocs: &mut Vec<(String, bool, bool)>| {
-        if let Some(mut w) = word.take() {
-            // A mark from the outer shell: this word expands, whatever its quotes here.
-            w.expands |= w.text.contains(MARK);
-            // An expanding tilde prefix (`~`, `~user`, `~/x`) and every brace expansion;
-            // marked too, as the outer shell makes them before a body reads the word.
-            // Each mark goes where its expansion stands, so the body word holding it expands;
-            // put from the last place back, so the earlier places stay where they are.
-            let mut at = w.braces();
-            if w.tilde || w.tilde_done {
-                at.insert(0, 0);
-            }
-            if !at.is_empty() {
-                w.expands = true;
-            }
-            for &k in at.iter().rev() {
-                w.text.insert(k, MARK);
-            }
-            match operand.take() {
-                None => cmd.push(w),
-                Some(None) => {}
-                Some(Some(dash)) => {
-                    let delim = unmarked(&w.text);
-                    let quoted = unmarked(&w.raw) != delim;
-                    heredocs.push((delim, quoted, dash));
-                }
-            }
-        }
-    };
-    let end_cmd = |cmd: &mut Command, out: &mut Vec<Command>| {
-        if !cmd.is_empty() {
-            out.push(std::mem::take(cmd));
-        }
-    };
-    while i < chars.len() {
-        let c = chars[i];
-        match c {
-            ' ' | '\t' => {
-                end_word(&mut word, &mut cmd, &mut operand, &mut heredocs);
-                i += 1;
-            }
-            '\n' => {
-                end_word(&mut word, &mut cmd, &mut operand, &mut heredocs);
-                end_cmd(&mut cmd, &mut mine);
-                operand = None;
-                i += 1;
-                // The bodies of the here-documents opened on this line: text, not commands,
-                // apart from the substitutions of a body whose delimiter is not quoted.
-                for (delim, quoted, dash) in std::mem::take(&mut heredocs) {
-                    let mut body = String::new();
-                    while i < chars.len() {
-                        let stop = (i..chars.len())
-                            .find(|&j| chars[j] == '\n')
-                            .unwrap_or(chars.len());
-                        let line: String = chars[i..stop].iter().collect();
-                        i = (stop + 1).min(chars.len());
-                        // The mark is left out only to compare with the delimiter: the body
-                        // keeps it for the substitutions read in it.
-                        let bare = unmarked(&line);
-                        let seen = if dash {
-                            bare.trim_start_matches('\t')
-                        } else {
-                            &bare
-                        };
-                        if seen == delim {
-                            break;
-                        }
-                        body.push_str(&line);
-                        body.push('\n');
-                    }
-                    if !quoted {
-                        ok &= substitutions(&body, depth + 1, out);
-                    }
-                }
-            }
-            ';' | '|' | '(' | ')' => {
-                end_word(&mut word, &mut cmd, &mut operand, &mut heredocs);
-                end_cmd(&mut cmd, &mut mine);
-                operand = None;
-                i += 1;
-            }
-            '&' if chars.get(i + 1) != Some(&'>') => {
-                end_word(&mut word, &mut cmd, &mut operand, &mut heredocs);
-                end_cmd(&mut cmd, &mut mine);
-                operand = None;
-                i += 1;
-            }
-            '&' | '>' | '<' => {
-                // A word of digits right before the operator is its descriptor, not an argument.
-                if word
-                    .as_ref()
-                    .is_some_and(|w| !w.raw.is_empty() && w.raw.chars().all(|d| d.is_ascii_digit()))
-                {
-                    word = None;
-                }
-                end_word(&mut word, &mut cmd, &mut operand, &mut heredocs);
-                let from = i;
-                while i < chars.len() && matches!(chars[i], '&' | '>' | '<' | '|' | '-') {
-                    // A `-` belongs to the operator only as `<<-`.
-                    if chars[i] == '-' && chars[from..i].iter().collect::<String>() != "<<" {
-                        break;
-                    }
-                    i += 1;
-                }
-                let op: String = chars[from..i].iter().collect();
-                operand = Some(match op.as_str() {
-                    "<<" => Some(false),
-                    "<<-" => Some(true),
-                    _ => None,
-                });
-            }
-            '#' if word.is_none() => {
-                while i < chars.len() && chars[i] != '\n' {
-                    i += 1;
-                }
-            }
-            // A continued line: gone, as if it were not there; it starts no word.
-            '\\' if chars.get(i + 1) == Some(&'\n') => i += 2,
-            '\\' => {
-                let w = word.get_or_insert_with(Word::default);
-                w.quoted();
-                match chars.get(i + 1) {
-                    Some(&n) => {
-                        w.raw.push(c);
-                        w.raw.push(n);
-                        w.text.push(n);
-                    }
-                    None => w.raw.push(c),
-                }
-                i += 2;
-            }
-            '\'' => {
-                let w = word.get_or_insert_with(Word::default);
-                w.quoted();
-                let close = (i + 1..chars.len())
-                    .find(|&j| chars[j] == '\'')
-                    .unwrap_or(chars.len());
-                w.raw.extend(&chars[i..(close + 1).min(chars.len())]);
-                w.text.extend(&chars[i + 1..close]);
-                i = close + 1;
-            }
-            '"' => {
-                let w = word.get_or_insert_with(Word::default);
-                w.quoted();
-                w.raw.push(c);
-                i += 1;
-                while i < chars.len() && chars[i] != '"' {
-                    match chars[i] {
-                        '\\' if i + 1 < chars.len() => {
-                            let n = chars[i + 1];
-                            w.raw.push('\\');
-                            w.raw.push(n);
-                            if !matches!(n, '$' | '`' | '"' | '\\' | '\n') {
-                                w.text.push('\\');
-                            }
-                            if n != '\n' {
-                                w.text.push(n);
-                            }
-                            i += 2;
-                        }
-                        '$' | '`' => {
-                            let (next, inner) = expansion(&chars, i, depth, out);
-                            ok &= inner;
-                            if next > i + 1 || chars[i] == '`' {
-                                w.expands = true;
-                                w.text.push(MARK);
-                            }
-                            w.raw.extend(&chars[i..next]);
-                            w.text.extend(&chars[i..next]);
-                            i = next;
-                        }
-                        d => {
-                            w.raw.push(d);
-                            w.text.push(d);
-                            i += 1;
-                        }
-                    }
-                }
-                if i < chars.len() {
-                    w.raw.push('"');
-                    i += 1;
-                }
-            }
-            '$' | '`' => {
-                let w = word.get_or_insert_with(Word::default);
-                let (next, inner) = expansion(&chars, i, depth, out);
-                ok &= inner;
-                if next > i + 1 || c == '`' {
-                    w.expands = true;
-                    w.text.push(MARK);
-                }
-                w.raw.extend(&chars[i..next]);
-                w.text.extend(&chars[i..next]);
-                i = next;
-            }
-            '*' | '?' | '[' => {
-                let w = word.get_or_insert_with(Word::default);
-                w.expands = true;
-                w.raw.push(c);
-                w.text.push(MARK);
-                w.text.push(c);
-                i += 1;
-            }
-            _ => {
-                word.get_or_insert_with(Word::default).plain(c);
-                i += 1;
-            }
-        }
-    }
-    end_word(&mut word, &mut cmd, &mut operand, &mut heredocs);
-    end_cmd(&mut cmd, &mut mine);
-    // The bodies of eval and bash -c, as commands of their own.
-    let mut bodies = Vec::new();
-    for c in &mine {
-        for (start, _) in starts(c) {
-            let Some(name) = c.get(start) else { continue };
-            let base = basename(&name.text);
-            if base == "eval" {
-                let rest: Vec<&str> = c[start + 1..].iter().map(|w| w.text.as_str()).collect();
-                bodies.push(rest.join(" "));
-            } else if matches!(base, "bash" | "sh" | "zsh" | "dash")
-                && let Some(body) = shell_body(&c[start + 1..])
-            {
-                bodies.push(body);
-            }
-        }
-    }
-    out.extend(mine);
-    for b in bodies {
-        ok &= scan(&b, depth + 1, out);
-    }
-    ok
+/// Whether `text` holds a token whose name is `rm`, the text cut at blanks, quotes and the
+/// shell's operators.
+fn names_rm(text: &str) -> bool {
+    text.split(|c: char| c.is_whitespace() || "'\"`;|&()<>$".contains(c))
+        .any(|t| basename(t) == "rm")
 }
 
-/// The command string of a shell run with `-c`, given the words after the shell's name: its
-/// first operand once the options (`-c` among them, alone or in a bundle) are passed over.
-fn shell_body(args: &[Word]) -> Option<String> {
-    let mut with_c = false;
-    let mut i = 0;
-    while let Some(w) = args.get(i) {
-        let t = w.text.as_str();
-        if t == "--" {
-            i += 1;
-            break;
-        } else if matches!(t, "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file") {
-            i += 2;
-        } else if t.starts_with("--") {
-            i += 1;
-        } else if (t.starts_with('-') || t.starts_with('+')) && t.len() > 1 {
-            with_c |= t.starts_with('-') && t.contains('c');
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    if with_c {
-        args.get(i).map(|w| w.text.clone())
-    } else {
-        None
-    }
-}
-
-/// The expansion that starts at `chars[i]` (`$` or a backtick): the index after it, and whether
-/// a command body inside it could be read. A body (`$(...)`, backticks) is scanned into `out`.
-fn expansion(chars: &[char], i: usize, depth: usize, out: &mut Vec<Command>) -> (usize, bool) {
+/// The index after the expansion that starts at `chars[i]` (`$` or a backtick); `i + 1` for a
+/// `$` the shell keeps as it is.
+fn expansion(chars: &[char], i: usize) -> usize {
     if chars[i] == '`' {
         let mut j = i + 1;
         while j < chars.len() && chars[j] != '`' {
             j += if chars[j] == '\\' { 2 } else { 1 };
         }
-        let body: String = chars[i + 1..j.min(chars.len())].iter().collect();
-        let ok = scan(&body, depth + 1, out);
-        return ((j + 1).min(chars.len()), ok);
+        return (j + 1).min(chars.len());
     }
     match chars.get(i + 1) {
-        Some('(') => {
-            let close = closing(chars, i + 2, '(', ')');
-            let body: String = chars[i + 2..close.min(chars.len())].iter().collect();
-            // `$((...))` is arithmetic; reading it as commands only leans to refusing.
-            let ok = scan(&body, depth + 1, out);
-            ((close + 1).min(chars.len()), ok)
-        }
-        Some('{') => {
-            // `${X:-$(...)}` runs the substitution in its word: the body is read for those.
-            let close = closing(chars, i + 2, '{', '}');
-            let body: String = chars[i + 2..close.min(chars.len())].iter().collect();
-            (
-                (close + 1).min(chars.len()),
-                substitutions(&body, depth + 1, out),
-            )
-        }
+        Some('(') => (closing(chars, i + 2, '(', ')') + 1).min(chars.len()),
+        Some('{') => (closing(chars, i + 2, '{', '}') + 1).min(chars.len()),
         Some(&n) if n.is_ascii_alphanumeric() || "_@*#?$!-".contains(n) => {
             let mut j = i + 2;
             if n.is_ascii_alphabetic() || n == '_' {
@@ -530,32 +319,10 @@ fn expansion(chars: &[char], i: usize, depth: usize, out: &mut Vec<Command>) -> 
                     j += 1;
                 }
             }
-            (j, true)
+            j
         }
-        // A `$` the shell keeps as it is.
-        _ => (i + 1, true),
+        _ => i + 1,
     }
-}
-
-/// The command substitutions inside `text` (a `${...}` body, an unquoted here-document's body),
-/// scanned into `out`; false when they nest too deep. Quotes are not followed, which only leans
-/// to refusing.
-fn substitutions(text: &str, depth: usize, out: &mut Vec<Command>) -> bool {
-    let chars: Vec<char> = text.chars().collect();
-    let mut ok = true;
-    let mut j = 0;
-    while j < chars.len() {
-        match chars[j] {
-            '\\' => j += 2,
-            '$' | '`' => {
-                let (next, inner) = expansion(&chars, j, depth, out);
-                ok &= inner;
-                j = next.max(j + 1);
-            }
-            _ => j += 1,
-        }
-    }
-    ok
 }
 
 /// The index of the `close` that ends a group opened just before `from`, past nested groups,
@@ -595,12 +362,12 @@ fn closing(chars: &[char], from: usize, open: char, close: char) -> usize {
     chars.len()
 }
 
-/// `text` without the marks of `MARK`.
-fn unmarked(text: &str) -> String {
-    text.chars().filter(|&ch| ch != MARK).collect()
-}
-
+/// The name a program word names: its last path part; none for a word holding a blank, which
+/// names no program (`eval "echo /bin/rm" -rf $X` does not run rm).
 fn basename(text: &str) -> &str {
+    if text.chars().any(char::is_whitespace) {
+        return "";
+    }
     text.rsplit('/').next().unwrap_or(text)
 }
 
@@ -756,8 +523,7 @@ mod tests {
             "rm -rf>/dev/null \"$X\"",
             "rm -rf 2>/dev/null $X",
             "X=1 sudo rm -rf $X",
-            "bash -c 'rm -rf $X'",
-            "eval \"rm -rf \\$X\"",
+            "eval rm -rf $X",
             "find . -name x -exec rm -rf {}/* \\;",
             "xargs -n 1 rm -rf $X",
             "cd a && rm -rf ./*",
@@ -781,6 +547,10 @@ mod tests {
             "git commit -m 'rm -rf $X'",
             "rm -rf /tmp/a 2>&1",
             "echo $",
+            // Issue 1097: quoted bodies are text, and a word with a blank names no program.
+            "bash -c 'rm -rf $X'",
+            "eval \"rm -rf \\$X\"",
+            "eval \"echo /bin/rm\" -rf \"$X\"",
         ] {
             assert!(!refused(c), "{c:?} refused");
         }
@@ -804,10 +574,10 @@ mod tests {
             ("echo \"${X:-plain}\"", false),
             ("find . -exec rm -rf {} \\; -print $X", false),
             ("true && \\\n    rm -rf \"$X\"", true),
-            ("bash -c -e 'rm -rf \"$X\"'", true),
+            ("bash -c -e 'rm -rf \"$X\"'", false),
             ("printf '%s\\n' -exec rm -rf \"$X\"", false),
-            // Issue 792.
-            ("find . -exec sh -c 'rm -rf \"$X\"' sh {} \\;", true),
+            // Issue 792; a shell body is text since Issue 1097.
+            ("find . -exec sh -c 'rm -rf \"$X\"' sh {} \\;", false),
             ("find . -exec sh -c 'rm -rf /tmp/a' \\;", false),
             (
                 "find /dev/null -exec printf '%s\\n' -exec sh -c 'rm -rf \"$X\"' \\;",
@@ -818,11 +588,12 @@ mod tests {
             ("sudo --chroot / rm -rf \"$X\"", true),
             ("sudo -R / rm -rf \"$X\"", true),
             ("nice --adjustment 5 rm -rf $X", true),
-            ("bash -c \"rm -rf '$TMPDIR/build'\"", true),
-            ("eval \"rm -rf '$X'\"", true),
+            ("bash -c \"rm -rf '$TMPDIR/build'\"", false),
+            ("eval \"rm -rf '$X'\"", false),
             ("bash -c \"rm -rf '/tmp/a'\"", false),
             ("cat <<$X\nhello\n$X\nrm -rf \"$Y\"", true),
-            ("cat <<$X\nrm -rf \"$Y\"\n$X", false),
+            // A parse the reader loses, naming rm (Issue 1097).
+            ("cat <<$X\nrm -rf \"$Y\"\n$X", true),
             ("env -S rm -rf \"$X\"", true),
             ("env --split-string rm -rf \"$X\"", true),
             (
@@ -835,7 +606,10 @@ mod tests {
                 "find /dev/null -name -exec -o -exec rm -rf \"$X\" \\;",
                 true,
             ),
-            ("find . -printf -exec -exec sh -c 'rm -rf \"$X\"' \\;", true),
+            (
+                "find . -printf -exec -exec sh -c 'rm -rf \"$X\"' \\;",
+                false,
+            ),
         ]
         .into_iter()
         .filter(|(c, want)| refused(c) != *want)
@@ -872,12 +646,13 @@ mod tests {
             ("xargs rm -rf", false),
             ("find . -delete", false),
             ("rm -f ~/x /tmp/{a,b}", false),
-            // Issue 792 with 788: braces the outer shell expands before a body is read.
+            // Issue 792 with 788: an unquoted eval's own words expand; a quoted body is text
+            // (Issue 1097).
             ("eval rm -rf \\'{a,b}\\'", true),
-            ("bash -c \"rm -rf '/tmp/p/'\"{a,b}", true),
+            ("bash -c \"rm -rf '/tmp/p/'\"{a,b}", false),
             ("eval rm -rf \\'\\{a,b}\\'", false),
             ("eval rm -rf ~\\'/x\\'", false),
-            ("eval \"rm -rf '\"{a,b}\"'; true\"", true),
+            ("eval \"rm -rf '\"{a,b}\"'; true\"", false),
             ("eval \"rm -rf '/tmp/a'; echo \"{a,b}", false),
         ]
         .into_iter()

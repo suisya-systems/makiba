@@ -38,11 +38,8 @@ const REFUSED: &[&str] = &[
     "rm -rf /tmp/a{1..3}",
     "rm -rf ~/x",
     "rm -rf ~",
-    // Issue 792: a find clause's shell body, a wrapper's valued long option, and an outer
-    // expansion that the body reads inside single quotes.
-    "find . -exec sh -c 'rm -rf \"$X\"' sh {} \\;",
+    // Issue 792: a wrapper's valued long option.
     "env --unset FOO rm -rf \"$X\"",
-    "bash -c \"rm -rf '$TMPDIR/build'\"",
 ];
 
 /// Recursive rm forms of literal paths, commands that only name rm, and the deletes whose paths
@@ -262,32 +259,4 @@ fn the_worker_rules_and_the_brief_say_what_to_do_instead() {
             .collect();
         assert_eq!(lines.len(), 1, "{file} has not one line saying {INSTEAD:?}");
     }
-}
-
-/// Issue 855: an outer expansion keeps its mark where the body reads it: in a here-document's
-/// body line, after a tilde prefix closed by `/`, and in every brace expansion of a word, not
-/// only its first.
-const MARKED_IN_BODY: &[&str] = &[
-    "bash -c \"cat <<EOF\n\\$(rm -rf '$X')\nEOF\"",
-    "eval \"rm -rf '\" ~/x \"'\"",
-    "bash -c \"echo \"{1,2}\"; rm -rf '/tmp/\"{a,b}\"'\"",
-];
-
-#[test]
-fn an_outer_expansion_read_in_a_heredoc_after_a_tilde_or_in_a_later_brace_is_refused() {
-    let place = Place::new();
-    let settings = worker_settings();
-    let mut wrong = Vec::new();
-    for command in MARKED_IN_BODY {
-        let refusals = place.refusals(&settings, command);
-        if !refusals
-            .iter()
-            .any(|(_, stdout, stderr)| stdout.trim().is_empty() && stderr.contains(INSTEAD))
-        {
-            wrong.push(format!(
-                "{command:?}: no hook refused it saying {INSTEAD:?}: {refusals:?}"
-            ));
-        }
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
