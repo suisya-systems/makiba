@@ -5339,16 +5339,22 @@ impl Door {
         // pull request, head, verdict and reason a `gate:` stop of a range task shows), on a head
         // whose newest CI passed there. A query names it and claims nothing; a merge request is
         // allowed by it, and its attempt claims it (`merge_attempt`). A read of GitHub that
-        // failed, edited tests and the language question keep their own ways.
-        let mut pass: Option<(i64, i64, String)> = None;
-        let mut pass_waits: Option<i64> = None;
-        if !allow
+        // failed, edited tests, the Issue 513 lines, the language question and an acceptance that
+        // failed by construction keep their own ways: a refusal that still waits for one of them,
+        // whatever its verdict, is no case to pass, and its stop carries none.
+        let passable = !allow
             && range.is_some()
             && verdict != "unavailable"
             && verdict != "tests_edited"
             && !(verdict == "language_check" && language_q.is_some())
-            && now.latest_ci.as_ref() == Some(&("passed".to_string(), head.clone()))
-        {
+            && (edited.is_empty() || carried.is_some() || designed.is_some())
+            && (lists.is_empty() || carried.is_some())
+            && (language.is_empty() || language_ok.is_some())
+            && (failures.is_empty() || approved_in.is_some())
+            && now.latest_ci.as_ref() == Some(&("passed".to_string(), head.clone()));
+        let mut pass: Option<(i64, i64, String)> = None;
+        let mut pass_waits: Option<i64> = None;
+        if passable {
             let case = crate::stop_pass::gate_case(&repo, pr, &head, &verdict, &reason);
             let sum = case["case_sum"].as_str().unwrap_or_default().to_string();
             let found = match gate_pass(w.conn(), &sum) {
@@ -5525,7 +5531,11 @@ impl Door {
                     Some((id, _)) if !stop.refused && !stop.unavailable => {
                         super::belt::tests_carried(w, &stop, *id)
                     }
-                    _ => super::belt::refused_stop(w, &stop, &verdict),
+                    _ => super::belt::refused_stop(
+                        w,
+                        &stop,
+                        Some(verdict.as_str()).filter(|_| passable),
+                    ),
                 },
             };
             let stopped = asked.and_then(|id| super::belt::fill(w, &self.agent).map(|_| id));

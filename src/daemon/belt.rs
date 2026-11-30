@@ -1353,11 +1353,16 @@ pub(super) fn gate_stop(w: &StateWriter, s: &GateStop) -> Result<Option<i64>> {
     gate_stop_asking(w, s, None, None, None)
 }
 
-/// Issue 948 (docs/design/stop-pass.md sections 3 and 4): `gate_stop` for the gate's own answer
-/// with its `verdict`. A refusal of line `gate` under the key `gate:` carries the case the
-/// person's `makiba pass` lets past once (`pass`), and its key holds the case's sum.
-pub(super) fn refused_stop(w: &StateWriter, s: &GateStop, verdict: &str) -> Result<Option<i64>> {
-    gate_stop_asking(w, s, None, None, Some(verdict))
+/// Issue 948 (docs/design/stop-pass.md sections 3 and 4): `gate_stop` for the gate's own answer.
+/// With `verdict` (a refusal the person may pass: `door::judge` decides), a refusal of line `gate`
+/// under the key `gate:` carries the case the person's `makiba pass` lets past once (`pass`), and
+/// its key holds the case's sum; without, it is the stop of before, which no pass lets past.
+pub(super) fn refused_stop(
+    w: &StateWriter,
+    s: &GateStop,
+    verdict: Option<&str>,
+) -> Result<Option<i64>> {
+    gate_stop_asking(w, s, None, None, verdict)
 }
 
 /// The newest person's `stop_passed` of the gate with `case_sum` that a `stop_pass_used` claimed,
