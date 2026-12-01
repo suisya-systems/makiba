@@ -944,7 +944,7 @@ fn base_agents_that_may_read(dir: &Path) -> BaseScan {
         })
     };
     let agents = agents_that_may_read(&per_session, &organization(dir), &denies);
-    lines.extend(agents.iter().map(|a| format!("may read: {a}")));
+    lines.extend(may_read_lines(&agents));
     let all_named = || {
         let pids: Vec<String> = named
             .iter()
@@ -991,6 +991,14 @@ fn base_agents_that_may_read(dir: &Path) -> BaseScan {
         lines,
         agents: failed.map_or(Ok(agents), Err),
     }
+}
+
+/// The snapshot's lines of the agents that may read the key, sorted: a core lists its terminals
+/// in an order of its own, and the same agents in another order are the same case (Issue 949).
+fn may_read_lines(agents: &[String]) -> Vec<String> {
+    let mut lines: Vec<String> = agents.iter().map(|a| format!("may read: {a}")).collect();
+    lines.sort();
+    lines
 }
 
 /// What `base_agents_that_may_read` found (Issue 949): its lines for the scan snapshot, in
@@ -1966,6 +1974,15 @@ mod tests {
             .unwrap();
         std::fs::write(dir.path().join("makibad.lock"), lock_pid.to_string()).unwrap();
         dir
+    }
+
+    /// Issue 949: the same agents listed in another order give the same snapshot lines.
+    #[test]
+    fn the_agents_of_the_snapshot_do_not_follow_the_cores_order() {
+        let a = vec!["s: w2".to_string(), "s: w1".to_string()];
+        let b = vec!["s: w1".to_string(), "s: w2".to_string()];
+        assert_eq!(may_read_lines(&a), may_read_lines(&b));
+        assert_eq!(may_read_lines(&a), ["may read: s: w1", "may read: s: w2"]);
     }
 
     /// Issue 590: only a refused or a missing socket is a stopped session; a socket this user may
