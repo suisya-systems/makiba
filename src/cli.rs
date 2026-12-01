@@ -413,6 +413,10 @@ pub enum Command {
         /// The reason for the recommendation.
         #[arg(long)]
         why: Option<String>,
+        /// An existing test file the design edits (repository-relative, also named on the
+        /// question's first line); give it once per file (Issue 862).
+        #[arg(long = "edits-tests", value_name = "PATH")]
+        edits_tests: Vec<String>,
     },
     /// Answer a pending entry yes or no.
     Answer {
@@ -803,8 +807,12 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
             if_no,
             recommend,
             why,
+            edits_tests,
         } => {
             let mut args = json!({"action": action});
+            if !edits_tests.is_empty() {
+                args["edits_tests"] = json!(edits_tests);
+            }
             if let Some(id) = pending_id {
                 args["id"] = id.into();
             }
