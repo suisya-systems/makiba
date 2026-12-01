@@ -280,7 +280,11 @@ pub(super) fn range(w: &StateWriter, actor: &str, role: Role, args: &Value) -> R
             if g.status == "ended" {
                 return Err(conflict(format!("range {} has ended already", g.id)));
             }
-            let reason = if role == Role::Person {
+            // Issue 1209: the operator's end is recorded as the operator's, apart from the
+            // person's own; both come with the person's role.
+            let reason = if role == Role::Person && actor == crate::spec::AGENT_OPERATOR {
+                "operator"
+            } else if role == Role::Person {
                 "person"
             } else {
                 "secretary"
