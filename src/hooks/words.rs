@@ -574,6 +574,10 @@ struct Parser {
     /// header, an arithmetic); the substitutions inside are read all the same.
     mute: bool,
     depth: usize,
+    /// Where the second `$` of a `$$` stands (it is not a parameter's start).
+    pair: Option<usize>,
+    /// How deep inside `${...}` the parser is: there a backslash-newline stays in the value.
+    in_param: usize,
 }
 
 /// What the next word is for.
@@ -593,6 +597,8 @@ impl Parser {
             pending: vec![],
             mute: false,
             depth,
+            pair: None,
+            in_param: 0,
         }
     }
 
@@ -1068,7 +1074,10 @@ impl Parser {
             }
             '{' => {
                 let mute = self.mute;
-                self.nested(mute, |p| p.param(w, bare))
+                self.in_param += 1;
+                let r = self.nested(mute, |p| p.param(w, bare));
+                self.in_param -= 1;
+                r
             }
             '\'' if bare => {
                 self.i += 2;
@@ -1103,46 +1112,33 @@ impl Parser {
                 w.raw.push('"');
                 Ok(())
             }
-            _ if name_start(nc) => {
-                // A parameter: its name is read as long as the shell reads it, so a quote or a
-                // backslash after it ends it (`$X"Y"` is X's value, then Y); a backslash-newline
-                // is removed before, so it does not (`$X\<newline>Y` is `$XY`).
-                let start = w.value.chars().count();
-                let mut text = String::from("$");
-                w.raw.push('$');
-                self.i += 1;
-                while self.i < self.c.len() {
-                    let c = self.at(self.i);
-                    if c == '\\' && self.at(self.i + 1) == '\n' {
-                        // `raw` as the parser kept it before: dropped outside quotes, kept
-                        // inside double quotes.
-                        if !bare {
-                            w.raw.push_str("\\\n");
-                        }
-                        self.i += 2;
-                    } else if name_char(c) {
-                        text.push(c);
-                        w.raw.push(c);
-                        self.i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                w.value.push_str(&text);
-                w.params.push((start, start + text.chars().count()));
-                Ok(())
-            }
-            '$' | '?' | '#' | '!' | '-' | '@' | '*' | '0'..='9' => {
-                // A special or positional parameter takes one character (`$$X` is the PID,
-                // then X); the reader does not know its value and keeps it as written.
-                w.raw.push('$');
-                w.raw.push(nc);
-                w.value.push('$');
-                w.value.push(nc);
-                self.i += 2;
-                Ok(())
-            }
             _ => {
+                // The tokens are cut as before Issue 1126 (the `$` alone; what follows is read
+                // by the caller), so that the reading before keeps its commands. A parameter
+                // the shell expands is only noted: `$` then a name, as long as bash reads it (a
+                // quote or a backslash ends it, `$X"Y"` is X's value then Y; a removed
+                // backslash-newline does not, `$X\<newline>Y` is `$XY`), unless this `$` is
+                // the second of `$$` (the PID; `$$X` is the PID then X).
+                if name_start(nc) && self.pair != Some(self.i) {
+                    let start = w.value.chars().count();
+                    let mut j = self.i + 1;
+                    let mut len = 1;
+                    loop {
+                        let c = self.at(j);
+                        if c == '\\' && self.at(j + 1) == '\n' && self.in_param == 0 {
+                            j += 2;
+                        } else if j < self.c.len() && name_char(c) {
+                            len += 1;
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    w.params.push((start, start + len));
+                }
+                if nc == '$' && self.pair != Some(self.i) {
+                    self.pair = Some(self.i + 1);
+                }
                 w.raw.push('$');
                 w.value.push('$');
                 self.i += 1;
@@ -1451,6 +1447,18 @@ mod tests {
             values(commands, "X=foo; echo \"$$X\" $$X $?X $1X"),
             ["echo $$X $$X $?X $1X"]
         );
+    }
+
+    #[test]
+    fn the_words_are_cut_as_before() {
+        // Diff review round 2: `$$(` is cut as before (a substitution), in both readings, so
+        // the reading before keeps the commands it read.
+        for read in [commands, commands_as_before] {
+            assert_eq!(
+                values(read, "echo \"$$(git status)\""),
+                ["git status", "echo $$(\u{2026})"]
+            );
+        }
     }
 
     #[test]

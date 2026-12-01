@@ -780,6 +780,14 @@ mod tests {
         }
     }
 
+    /// Issue 1126: what main refuses stays refused (diff review round 2: `$$(` cut as before),
+    /// and a quoted `$X` subcommand is not read as the option its old expansion gave.
+    #[test]
+    fn both_readings_refuse() {
+        assert_eq!(code("echo \"$$(git push)\""), 2);
+        assert_eq!(code("X=-C; git '$X' push origin x"), 2);
+    }
+
     /// Issue 1092's diff review: commands the shell runs behind `time -p`, `env -S`, many
     /// wrappers, or a program word spelt with `$'...'` escapes are read.
     #[test]
