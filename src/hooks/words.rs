@@ -1105,17 +1105,41 @@ impl Parser {
             }
             _ if name_start(nc) => {
                 // A parameter: its name is read as long as the shell reads it, so a quote or a
-                // backslash after it ends it (`$X"Y"` is X's value, then Y).
+                // backslash after it ends it (`$X"Y"` is X's value, then Y); a backslash-newline
+                // is removed before, so it does not (`$X\<newline>Y` is `$XY`).
                 let start = w.value.chars().count();
                 let mut text = String::from("$");
+                w.raw.push('$');
                 self.i += 1;
-                while self.i < self.c.len() && name_char(self.at(self.i)) {
-                    text.push(self.at(self.i));
-                    self.i += 1;
+                while self.i < self.c.len() {
+                    let c = self.at(self.i);
+                    if c == '\\' && self.at(self.i + 1) == '\n' {
+                        // `raw` as the parser kept it before: dropped outside quotes, kept
+                        // inside double quotes.
+                        if !bare {
+                            w.raw.push_str("\\\n");
+                        }
+                        self.i += 2;
+                    } else if name_char(c) {
+                        text.push(c);
+                        w.raw.push(c);
+                        self.i += 1;
+                    } else {
+                        break;
+                    }
                 }
-                w.raw.push_str(&text);
                 w.value.push_str(&text);
                 w.params.push((start, start + text.chars().count()));
+                Ok(())
+            }
+            '$' | '?' | '#' | '!' | '-' | '@' | '*' | '0'..='9' => {
+                // A special or positional parameter takes one character (`$$X` is the PID,
+                // then X); the reader does not know its value and keeps it as written.
+                w.raw.push('$');
+                w.raw.push(nc);
+                w.value.push('$');
+                w.value.push(nc);
+                self.i += 2;
                 Ok(())
             }
             _ => {
@@ -1409,6 +1433,24 @@ mod tests {
         assert_eq!(values(commands, "X=a Y=$X; echo $Y"), ["echo a"]);
         // The reading before Issue 1126 took the first.
         assert_eq!(values(commands_as_before, "X=--; X=foo; rm $X"), ["rm --"]);
+    }
+
+    #[test]
+    fn a_name_is_read_as_bash_reads_it() {
+        // A backslash-newline inside a name is removed first.
+        assert_eq!(
+            values(commands, "X=foo; XY=bar; echo $X\\\nY"),
+            ["echo bar"]
+        );
+        assert_eq!(
+            values(commands, "X=foo; XY=bar; echo \"$X\\\nY\""),
+            ["echo bar"]
+        );
+        // A special parameter takes its one character: `$$X` is the PID, then X.
+        assert_eq!(
+            values(commands, "X=foo; echo \"$$X\" $$X $?X $1X"),
+            ["echo $$X $$X $?X $1X"]
+        );
     }
 
     #[test]
