@@ -3,10 +3,12 @@
 //! - The cases of claude-org-ja's hook tests, ported, pass: `tests/hook_cases.json` holds each
 //!   call those tests make (recorded from them, with makiba's names and folders), and every hook
 //!   refuses each broken payload of `test-hooks-payload-fail-closed.sh`.
-//! - Every line of `docs/design/lines.md` names a settings entry, a hook or a test that exists,
-//!   or an Issue that will hold it.
+//! - Every line and step of `src/lines.rs` names a settings entry, a hook or a test that exists,
+//!   or an Issue that will hold it (a step may be `Open` with no Issue), and the documents carry a
+//!   row for each of paddock's lines.
 //! - The rules file of each role carries the two wrapper sentences of spec section 8 exactly.
 
+use makiba::lines::{self, Kind};
 use serde_json::Value;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -169,12 +171,16 @@ fn holds_string(v: &Value, text: &str) -> bool {
 }
 
 /// Why `reference` does not name something that exists, or `None` when it does.
-fn missing(reference: &str, place: &Place, issues: &[u64]) -> Option<String> {
+fn missing(reference: &str, kind: Kind, place: &Place, issues: &[u64]) -> Option<String> {
     if let Some(name) = reference.strip_prefix("hook ") {
         let (_, err) = place.hook(name, b"", true);
         return err
             .contains("usage:")
             .then(|| format!("no hook named {name}"));
+    }
+    // A bare `Open` (no Issue) is allowed only on a step, held by its brief alone today.
+    if reference == "Open" {
+        return (kind != Kind::Step).then(|| "a line's Open names no Issue".into());
     }
     if let Some(n) = reference.strip_prefix("Open: #") {
         let Ok(n) = n.parse::<u64>() else {
@@ -219,26 +225,41 @@ fn every_line_in_lines_md_names_a_holder_that_exists() {
         .values()
         .filter_map(Value::as_u64)
         .collect();
-    let doc = lines_doc("");
     let mut lines = Vec::new();
     let mut failed = Vec::new();
-    for row in doc.lines().filter(|l| l.starts_with("| L-")) {
-        let cells: Vec<&str> = row.trim_matches('|').split(" | ").collect();
-        let id = cells[0].split_whitespace().next().unwrap().to_string();
-        let held = cells.last().unwrap();
-        let refs: Vec<&str> = held.split('`').skip(1).step_by(2).collect();
-        if refs.is_empty() {
-            failed.push(format!("{id} names nothing"));
+    // The holders are kept in src/lines.rs (Issue 1127), for the lines and the steps.
+    for e in lines::ENTRIES {
+        if e.holders.is_empty() {
+            failed.push(format!("{} names nothing", e.id));
         }
-        for r in refs {
-            if let Some(why) = missing(r, &place, &issues) {
-                failed.push(format!("{id}: `{r}`: {why}"));
+        for h in e.holders {
+            let r = h.to_string();
+            if let Some(why) = missing(&r, e.kind(), &place, &issues) {
+                failed.push(format!("{}: `{r}`: {why}", e.id));
             }
         }
-        lines.push(id);
+        if e.kind() == Kind::Line {
+            lines.push(e.id.to_string());
+        }
     }
+    // The documents still carry one row per line (Issue 586).
+    let rows: Vec<String> = lines_doc("")
+        .lines()
+        .filter(|l| l.starts_with("| L-"))
+        .map(|l| {
+            l.trim_start_matches("| ")
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
     let expected = paddock_lines();
-    assert_eq!(lines, expected, "lines.md does not carry paddock's lines");
+    assert_eq!(
+        lines, expected,
+        "src/lines.rs does not carry paddock's lines"
+    );
+    assert_eq!(rows, expected, "lines.md does not carry paddock's lines");
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 

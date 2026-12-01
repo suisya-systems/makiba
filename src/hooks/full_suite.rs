@@ -6,18 +6,26 @@
 //! The grant is makibad's marker `<hooks path>/suite-grant/<task>` (`prepare::suite_markers`),
 //! the task being the name of the run's git folder, as the test-commit hook reads its design
 //! marker. A suite that runs is a `cargo` or `cargo-nextest` process whose working folder is in the
-//! worktree (`daemon::suite::running`). Like the other Bash hooks it reads the command as text: a
-//! spelling it does not read passes.
+//! worktree (`daemon::suite::running`).
+//!
+//! It reads only the command's own words (Issue 1098, docs/design/text-hook-refusals.md section
+//! 5.1): the simple commands as `hooks::words` cuts them, so the body of a heredoc, a quoted
+//! message or pattern and the argument of `bash -c` are not read. A word the shell expands (a
+//! `$NAME`, a substitution) may be any word but a narrowing option: the reader's expansion is a
+//! guess, and a guess must not clear a command. A command the reader cannot cut is read as text,
+//! as before. A spelling it does not read passes.
 
 use super::Refusal;
+use super::words::{self, Word};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// The line held by asking first.
-const ASK: &str = "S-1";
+const ASK: crate::lines::Id = crate::lines::S_1;
 /// The line held by one suite at a time.
-const ONE: &str = "S-2";
+const ONE: crate::lines::Id = crate::lines::S_2;
 
 /// The options of `cargo test` and `cargo nextest run` that narrow a run to some targets.
 const NARROW: &[&str] = &[
@@ -82,7 +90,41 @@ fn assignment(word: &str) -> bool {
     }
 }
 
-/// Whether the words of one simple command run the full suite.
+/// How a word of a command is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Written out: the shell expands nothing in it.
+    Lit,
+    /// One word the shell expands (a `$NAME`, a substitution): it may be any word, but it never
+    /// narrows the run.
+    Exp,
+    /// A quoted expansion of a name the command assigns more than once: one word whose value is
+    /// a guess, so it may be any word, a widening option too, but it never narrows the run.
+    Guess,
+    /// An unquoted expansion of a name the command assigns more than once: which value it has is
+    /// a guess, so it may be any run of words, but it never narrows the run.
+    Any,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Tok<'a> {
+    v: &'a str,
+    k: Kind,
+}
+
+impl Tok<'_> {
+    fn lit(&self) -> Option<&str> {
+        (self.k == Kind::Lit).then_some(self.v)
+    }
+
+    /// True when the word is `want`, or may be it.
+    fn may_be(&self, want: &[&str]) -> bool {
+        self.k != Kind::Lit || want.contains(&self.v)
+    }
+}
+
+/// Whether the words of one simple command, given as text, run the full suite (the reading for
+/// a command the word reader cannot cut).
 pub fn full_suite(words: &str) -> bool {
     // A word that starts with `#` starts a comment: the shell runs nothing of it.
     let mut w: Vec<&str> = words
@@ -95,25 +137,38 @@ pub fn full_suite(words: &str) -> bool {
             w.remove(0);
         }
     }
+    let toks: Vec<Tok> = w.iter().map(|v| Tok { v, k: Kind::Lit }).collect();
+    suite(&toks)
+}
+
+/// Whether the words `w` of one simple command run the full suite.
+fn suite(w: &[Tok]) -> bool {
     let mut i = 0;
     // Leading assignments and wrappers, with their options.
     loop {
-        while w.get(i).is_some_and(|x| assignment(x)) {
+        while w.get(i).and_then(Tok::lit).is_some_and(assignment) {
             i += 1;
         }
         let Some(word) = w.get(i) else {
             return false;
         };
-        let Some((name, takes)) = WRAPPERS.iter().find(|(n, _)| *n == base(word)) else {
+        let Some(lit) = word.lit() else {
+            // An expanded program word may also be a wrapper of the words after it.
+            if suite(&w[i + 1..]) {
+                return true;
+            }
+            break;
+        };
+        let Some((name, takes)) = WRAPPERS.iter().find(|(n, _)| *n == base(lit)) else {
             break;
         };
         i += 1;
-        while let Some(o) = w.get(i).filter(|o| o.starts_with('-')) {
+        while let Some(o) = w.get(i).and_then(Tok::lit).filter(|o| o.starts_with('-')) {
             i += 1;
-            if *o == "--" {
+            if o == "--" {
                 break;
             }
-            if takes.contains(o) {
+            if takes.contains(&o) {
                 i += 1;
             }
         }
@@ -122,57 +177,91 @@ pub fn full_suite(words: &str) -> bool {
             i += 1;
         }
     }
-    let program = base(w[i]);
+    let program = w[i];
     i += 1;
-    let skip_options = |i: &mut usize, takes: &[&str]| {
-        while let Some(o) = w
-            .get(*i)
-            .filter(|o| o.starts_with('-') || o.starts_with('+'))
-        {
-            *i += 1;
-            if takes.contains(o) {
-                *i += 1;
-            }
-        }
-    };
-    match program {
-        "cargo" => {
-            skip_options(&mut i, CARGO_VALUE);
-            match w.get(i).copied() {
-                Some("test" | "t") => i += 1,
-                Some("nextest") => {
-                    i += 1;
-                    skip_options(&mut i, &[]);
-                    if w.get(i).copied() != Some("run") {
-                        return false;
-                    }
-                    i += 1;
-                }
-                _ => return false,
-            }
-        }
-        "cargo-nextest" => {
-            if w.get(i).copied() == Some("nextest") {
-                i += 1;
-            }
-            skip_options(&mut i, &[]);
-            if w.get(i).copied() != Some("run") {
-                return false;
-            }
+    match program.k {
+        Kind::Any => targets(&w[i..]),
+        Kind::Exp | Kind::Guess => cargo(w, i) || nextest(w, i),
+        Kind::Lit => match base(program.v) {
+            "cargo" => cargo(w, i),
+            "cargo-nextest" => nextest(w, i),
+            _ => false,
+        },
+    }
+}
+
+/// `i` past the options at `w[i..]` that are written out, and the values of those in `takes`.
+fn skip_options(w: &[Tok], mut i: usize, takes: &[&str]) -> usize {
+    while let Some(o) = w
+        .get(i)
+        .and_then(Tok::lit)
+        .filter(|o| o.starts_with('-') || o.starts_with('+'))
+    {
+        i += 1;
+        if takes.contains(&o) {
             i += 1;
         }
-        _ => return false,
     }
-    // Cargo selects the union of the targets named: `--all-targets` or `--tests` beside a narrowing
-    // option still runs every test target.
-    let options: Vec<&str> = w[i..].iter().copied().take_while(|x| *x != "--").collect();
-    let wide = options
+    i
+}
+
+/// After the program word `cargo`, at `w[i..]`: whether it runs the full suite.
+fn cargo(w: &[Tok], i: usize) -> bool {
+    let i = skip_options(w, i, CARGO_VALUE);
+    let Some(sub) = w.get(i) else {
+        return false;
+    };
+    match sub.k {
+        Kind::Any => targets(&w[i + 1..]),
+        // `cargo $X` may be `cargo test`; the words after it are then its arguments.
+        Kind::Exp | Kind::Guess => targets(&w[i + 1..]),
+        Kind::Lit => match sub.v {
+            "test" | "t" => targets(&w[i + 1..]),
+            "nextest" => run(w, i + 1),
+            _ => false,
+        },
+    }
+}
+
+/// After the program word `cargo-nextest`, at `w[i..]`: whether it runs the full suite.
+fn nextest(w: &[Tok], i: usize) -> bool {
+    let i = if w.get(i).is_some_and(|t| t.lit() == Some("nextest")) {
+        i + 1
+    } else {
+        i
+    };
+    run(w, i)
+}
+
+/// After `nextest`, at `w[i..]`: whether `run` and its arguments run the full suite.
+fn run(w: &[Tok], i: usize) -> bool {
+    let i = skip_options(w, i, &[]);
+    match w.get(i) {
+        Some(t) if t.k == Kind::Any => targets(&w[i + 1..]),
+        Some(t) if t.may_be(&["run"]) => targets(&w[i + 1..]),
+        _ => false,
+    }
+}
+
+/// Whether the arguments `w` of a test run leave it the full suite: no narrowing option written
+/// out before the end of the options (`--`, or an expanded word, which may be `--`), or a
+/// widening one.
+fn targets(w: &[Tok]) -> bool {
+    let end = w
         .iter()
-        .any(|x| matches!(*x, "--all-targets" | "--tests"));
-    let narrowed = options.iter().any(|x| {
+        .position(|x| x.lit() == Some("--"))
+        .unwrap_or(w.len());
+    let written = w[..end].iter().take_while(|x| x.k == Kind::Lit).count();
+    // Cargo selects the union of the targets named: `--all-targets` or `--tests` beside a narrowing
+    // option still runs every test target. An expanded word widens by its value, a guessed one
+    // may be either.
+    let wide = w[..end].iter().any(|x| {
+        matches!(x.k, Kind::Any | Kind::Guess) || matches!(x.v, "--all-targets" | "--tests")
+    });
+    let narrowed = w[..written].iter().any(|x| {
         NARROW
             .iter()
-            .any(|n| *x == *n || x.starts_with(&format!("{n}=")))
+            .any(|n| x.v == *n || x.v.starts_with(&format!("{n}=")))
     });
     wide || !narrowed
 }
@@ -209,6 +298,147 @@ fn folder(payload: &Value) -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+/// The simple commands of `simple` (the command's own words) that run the full suite, each as
+/// written. A command is read twice, with a word holding a quote taken as one word (Issue 1098)
+/// and split at each expansion's own place (Issue 1144); it runs the full suite when either
+/// reading finds it, so a guess in one reading does not clear what the other finds.
+fn own_words(simple: &[Vec<Word>]) -> Vec<String> {
+    let assigns = words::assignment_words(simple);
+    let mut count: HashMap<String, usize> = HashMap::new();
+    for name in words::assigned_names(&assigns) {
+        *count.entry(name).or_default() += 1;
+    }
+    let pairs: Vec<String> = assigns
+        .iter()
+        .map(|w| w.value.clone())
+        .filter(|v| !v.is_empty())
+        .collect();
+    let mut out = Vec::new();
+    type Reading = fn(&Word, &[String], &HashMap<String, usize>) -> Vec<(Kind, String)>;
+    let readings: [Reading; 2] = [word_tokens, tokens_at_place];
+    for command in simple {
+        let runs = readings.iter().any(|read| {
+            let expanded: Vec<(Kind, String)> = command
+                .iter()
+                .flat_map(|w| read(w, &pairs, &count))
+                .collect();
+            let toks: Vec<Tok> = expanded.iter().map(|(k, v)| Tok { v, k: *k }).collect();
+            suite(&toks)
+        });
+        if runs {
+            out.push(
+                command
+                    .iter()
+                    .map(|w| w.raw.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+        }
+    }
+    out
+}
+
+/// The names a word's value expands (`$NAME`, `${NAME...}`).
+fn expanded_names(value: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = value;
+    while let Some(at) = rest.find('$') {
+        let after = rest[at + 1..].strip_prefix('{').unwrap_or(&rest[at + 1..]);
+        let len = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(after.len());
+        if len > 0 {
+            out.push(&after[..len]);
+        }
+        rest = &after[len..];
+    }
+    out
+}
+
+/// The words of one written word `w` as this hook reads them, a word with a quote anywhere
+/// taken as one word (the first reading, Issue 1098).
+fn word_tokens(w: &Word, pairs: &[String], count: &HashMap<String, usize>) -> Vec<(Kind, String)> {
+    // An assignment stays one: whatever its value, the shell does not split it, and it is not
+    // the program.
+    if !w.value.contains(['$', '`']) || words::is_assignment(w) {
+        return vec![(Kind::Lit, w.value.clone())];
+    }
+    let unquoted = !w.raw.contains(['"', '\'']);
+    let guessed = expanded_names(&w.value)
+        .iter()
+        .any(|n| count.get(*n).is_some_and(|c| *c > 1));
+    if guessed && unquoted {
+        return vec![(Kind::Any, w.value.clone())];
+    }
+    if w.raw.contains('\'') || guessed {
+        // What a single quote keeps, or which value a name has, is not known: one word, which
+        // may be a widening option.
+        return vec![(Kind::Guess, w.value.clone())];
+    }
+    let value = super::shell::expand(&w.value, pairs);
+    if unquoted && value != w.value {
+        // The shell splits an unquoted expansion into words at blanks.
+        return value
+            .split_whitespace()
+            .map(|v| (Kind::Exp, v.to_string()))
+            .collect();
+    }
+    vec![(Kind::Exp, value)]
+}
+
+/// The words of one written word `w` split at each expansion's own place (the second reading,
+/// Issue 1144): `$C""` splits though another part of the word is quoted, as the shell splits it.
+fn tokens_at_place(
+    w: &Word,
+    pairs: &[String],
+    count: &HashMap<String, usize>,
+) -> Vec<(Kind, String)> {
+    if !w.value.contains(['$', '`']) || words::is_assignment(w) {
+        return vec![(Kind::Lit, w.value.clone())];
+    }
+    let split = words::unquoted_param(&w.raw);
+    let guessed = expanded_names(&w.value)
+        .iter()
+        .any(|n| count.get(*n).is_some_and(|c| *c > 1));
+    if guessed && split {
+        return vec![(Kind::Any, w.value.clone())];
+    }
+    // What a single quote keeps, or which value a name has, is not known: the word, or each of
+    // its fields, may be a widening option.
+    let kind = if w.raw.contains('\'') || guessed {
+        Kind::Guess
+    } else {
+        Kind::Exp
+    };
+    let value = super::shell::expand(&w.value, pairs);
+    if split && value != w.value {
+        // The whole value is split at blanks, also its quoted parts; each field keeps the word's
+        // kind, which never narrows the run.
+        return value
+            .split_whitespace()
+            .map(|v| (kind, v.to_string()))
+            .collect();
+    }
+    if kind == Kind::Guess {
+        return vec![(Kind::Guess, w.value.clone())];
+    }
+    vec![(Kind::Exp, value)]
+}
+
+/// The segments of `command` that run the full suite, read as text (heredoc bodies and quoted
+/// text included), for a command the word reader cannot cut.
+fn as_text(command: &str) -> Vec<String> {
+    let (segments, assigns) = super::shell::segments_and_assignments(command);
+    segments
+        .iter()
+        .filter(|s| {
+            let words = super::shell::expand(s, &assigns).replace(['"', '\'', '\\'], "");
+            full_suite(&words)
+        })
+        .map(|s| s.trim().to_string())
+        .collect()
+}
+
 pub fn check(payload: &Value) -> Result<(), Refusal> {
     if super::field(payload, "/tool_name") != "Bash" {
         return Ok(());
@@ -217,15 +447,10 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
     if command.is_empty() {
         return Ok(());
     }
-    let (segments, assigns) = super::shell::segments_and_assignments(&command);
-    let suites: Vec<String> = segments
-        .iter()
-        .filter(|s| {
-            let words = super::shell::expand(s, &assigns).replace(['"', '\'', '\\'], "");
-            full_suite(&words)
-        })
-        .map(|s| s.trim().to_string())
-        .collect();
+    let suites = match words::simple_commands(&command) {
+        Ok(simple) => own_words(&simple),
+        Err(words::Lost) => as_text(&command),
+    };
     let Some(matched) = suites.first().cloned() else {
         return Ok(());
     };
@@ -327,6 +552,31 @@ mod tests {
             "timeout",
         ] {
             assert!(!full_suite(not), "{not} is not the full suite");
+        }
+    }
+
+    #[test]
+    fn a_split_word_with_a_single_quote_may_still_widen_the_run() {
+        // The fields of a word that holds a single quote may be a widening option, split or not
+        // (Issue 1144): bash runs `cargo test --lib --all-targets` here.
+        for full in [
+            "X=; cargo test --lib $X''$(printf %s --all-targets)",
+            "D=x; cargo test --lib $D''$(printf %s --all-targets)",
+            // A reading that leaves no field: `read` sets the name where this reader does not look.
+            "X=; read -r X <<< --all-targets; cargo test --lib $X''",
+            "X=' '; read -r X <<< --all-targets; cargo test --lib $X''",
+            // The same with an expanded word as the program or the subcommand.
+            "X=; read -r X <<< cargo; $X\"\" test",
+            "X=' '; read -r X <<< cargo; $X\"\" test",
+            "X=; read -r X <<< test; cargo $X\"\"",
+            "X=' '; read -r X <<< test; cargo $X\"\"",
+            // A substitution beside an escaped `$C` of a name assigned twice.
+            "C=x; C=y; $(printf cargo\\ test\\ --target-dir=target/)\\$C",
+            // An empty expansion before a wrapper's option.
+            "X=; env $X -u MAKIBA_UNUSED cargo test",
+        ] {
+            let simple = super::words::simple_commands(full).expect("cut");
+            assert!(!super::own_words(&simple).is_empty(), "{full} runs it");
         }
     }
 }

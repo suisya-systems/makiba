@@ -49,7 +49,7 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
     let root = std::env::var("CLAUDE_PROJECT_DIR").unwrap_or_default();
     if root.is_empty() {
         return Err(Refusal::new(
-            "L-K4",
+            crate::lines::L_K4,
             "CLAUDE_PROJECT_DIR unset",
             "CLAUDE_PROJECT_DIR is not set, so the agent's folder is not known",
         ));
@@ -69,7 +69,7 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
         .any(|l| file == root.join(l) || file == resolve(&root.join(l)))
     {
         return Err(Refusal::new(
-            "L-K5",
+            crate::lines::L_K5,
             path.clone(),
             format!(
                 "{path} configures this agent (its settings carry the guard hooks); ask the secretary instead"
@@ -86,7 +86,7 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
         }
     }
     Err(Refusal::new(
-        "L-K4",
+        crate::lines::L_K4,
         path.clone(),
         format!(
             "{path} is outside this agent's folder {}; write only inside it",

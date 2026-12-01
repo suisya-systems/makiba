@@ -300,23 +300,23 @@ fn an_agent_key_cannot_change_the_list() {
 /// 5. Lines L-K2 and L-K7 name this holder and no longer the Issue.
 #[test]
 fn lines_k2_and_k7_name_this_holder() {
-    for id in ["L-K2", "L-K7"] {
-        // One file per line (Issue 586).
-        let doc = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("docs/design/lines/{id}.md")),
-        )
-        .unwrap_or_default();
-        let row = doc
-            .lines()
-            .find(|l| l.starts_with(&format!("| {id} ")))
-            .unwrap_or_else(|| panic!("lines.md has no {id} row"));
+    use makiba::lines::{self, Holder};
+    // The holders are kept in src/lines.rs (Issue 1127).
+    for id in [lines::L_K2, lines::L_K7] {
+        let held = lines::entry(id).holders;
         assert!(
-            !row.contains("`Open: #244`"),
-            "{id} still names #244: {row}"
+            !held.contains(&Holder::Open(Some(244))),
+            "{id} still names #244: {held:?}"
         );
         assert!(
-            row.contains("`tests/network_allowlist.rs::"),
-            "{id} does not name tests/network_allowlist.rs: {row}"
+            held.iter().any(|h| matches!(
+                h,
+                Holder::Test {
+                    file: "tests/network_allowlist.rs",
+                    func: Some(_)
+                }
+            )),
+            "{id} does not name tests/network_allowlist.rs: {held:?}"
         );
     }
 }

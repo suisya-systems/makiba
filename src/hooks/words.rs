@@ -80,6 +80,17 @@ pub fn simple_commands(text: &str) -> Result<Vec<Vec<Word>>, Lost> {
     Ok(p.out)
 }
 
+/// The commands of `text` as [`commands`] gives them, but with no variable expanded: each word's
+/// `value` keeps `$X` as written. For a reader that must not trust a guessed expansion (a name
+/// assigned twice, or a `$X` in single quotes, which [`commands`] expands too).
+pub fn commands_as_written(text: &str) -> Result<Vec<Command>, Lost> {
+    let mut out = Vec::new();
+    for words in simple_commands(text)? {
+        resolve(&words, Vec::new(), &mut out, 0)?;
+    }
+    Ok(out)
+}
+
 /// The commands of `text` as the shell runs them, with the known variables expanded in their
 /// words (see [`assignments`]), or `Lost`.
 pub fn commands(text: &str) -> Result<Vec<Command>, Lost> {
@@ -112,13 +123,28 @@ pub fn commands(text: &str) -> Result<Vec<Command>, Lost> {
     Ok(out)
 }
 
-/// True when the word as written holds a `$NAME` or `${...}` outside quotes.
-fn unquoted_param(raw: &str) -> bool {
+/// True when the word as written holds a `$NAME` or `${...}` outside quotes: at its own place in
+/// the word, so another part of the word may be quoted (Issue 1144). In an ANSI-C quote `$'...'` a
+/// backslash escapes the next character, so `\'` does not close it.
+pub(crate) fn unquoted_param(raw: &str) -> bool {
     let c: Vec<char> = raw.chars().collect();
-    let (mut single, mut double) = (false, false);
+    let (mut single, mut double, mut ansi) = (false, false, false);
     let mut i = 0;
     while i < c.len() {
+        if ansi {
+            match c[i] {
+                '\\' => i += 1,
+                '\'' => ansi = false,
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
         match c[i] {
+            '$' if !single && !double && c.get(i + 1) == Some(&'\'') => {
+                ansi = true;
+                i += 1;
+            }
             '\\' if !single => i += 1,
             '\'' if !double => single = !single,
             '"' if !single => double = !double,
@@ -848,12 +874,25 @@ impl Parser {
                 if self.i >= self.c.len() {
                     return Err(Lost);
                 }
-                let mut e = self.i;
-                while e < self.c.len() && self.c[e] != '\n' {
-                    e += 1;
+                // In an unquoted heredoc the shell joins a backslash-newline before it compares
+                // the line with the delimiter: `EO\` then `F` ends a heredoc of `EOF` (Issue
+                // 1095). A quoted heredoc's lines are taken as written.
+                let mut line = String::new();
+                let mut e;
+                loop {
+                    e = self.i;
+                    while e < self.c.len() && self.c[e] != '\n' {
+                        e += 1;
+                    }
+                    line.extend(&self.c[self.i..e]);
+                    self.i = (e + 1).min(self.c.len());
+                    let escapes = line.chars().rev().take_while(|&c| c == '\\').count();
+                    if expand && e < self.c.len() && escapes % 2 == 1 {
+                        line.pop();
+                        continue;
+                    }
+                    break;
                 }
-                let line: String = self.c[self.i..e].iter().collect();
-                self.i = (e + 1).min(self.c.len());
                 let cmp = if strip {
                     line.trim_start_matches('\t')
                 } else {
