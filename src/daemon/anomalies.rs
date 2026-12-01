@@ -600,6 +600,7 @@ fn run_scene(w: &StateWriter, run: i64) -> Result<RunScene> {
                           (SELECT {} FROM events v JOIN events e
                              ON e.id = json_extract(v.payload_json, '$.event_id')
                            WHERE v.run_id = l.run_id AND v.kind = 'worker_spawn_verified'
+                             AND json_valid(v.payload_json)
                              AND json_extract(v.payload_json, '$.spawn_id') = l.spawn_id
                            ORDER BY v.id DESC LIMIT 1)
                         END
