@@ -847,6 +847,8 @@ fn unit_test_change(
     };
     let (before, after) = (parse(&old.1)?, parse(&new.1)?);
     let changed = before != after;
+    let mut names = Names::default();
+    syn::visit::Visit::visit_file(&mut names, &before);
     let (mut b, mut a) = (before, after);
     let (mut old_units, mut new_units) = (Units::default(), Units::default());
     strip(&mut b.items, &mut Vec::new(), &mut old_units);
@@ -865,7 +867,10 @@ fn unit_test_change(
             }
             None => false,
         });
-    let kept = found && added.iter().all(|u| accepted_new(u, &old_units.mods));
+    let kept = found
+        && added
+            .iter()
+            .all(|u| accepted_new(u, &old_units.mods, &names.0));
     if !kept && !unit_tests_edited(repo, mb, old, head, path).ok()? {
         return None;
     }
@@ -1017,27 +1022,33 @@ fn test_units(item: syn::Item, path: &mut ModPath, units: &mut Units) {
 }
 
 /// Issue 1167: a test unit head adds may not change what an existing test runs. Accepted: a new
-/// `#[test]` function anywhere (it takes no argument, so it cannot stand in for one a test
-/// calls), a new inline test module, and inside a module that is new (its path is no module of
-/// the file at the merge base) a function, `use`, `const`, `static`, `struct`, `enum` or `type`.
+/// `#[test]` function and a new inline test module, each, when not inside a new module, with a
+/// name that is no identifier of the file at the merge base; and inside a module that is new (its
+/// path is no module of the file at the merge base) a function, `use`, `const`, `static`,
+/// `struct`, `enum` or `type`.
 /// Each must hold no `impl`, item macro (`macro_rules!` included), `extern` item or attribute
 /// outside `accepted_attr`, at any depth. Refused: anything else, such as a new `use` or helper
 /// in an existing test module (it may shadow a name an existing test reads) or a test item in
 /// an `impl` block. A macro invocation is not expanded: an existing macro that emits an `impl`
 /// is not seen.
-fn accepted_new(u: &TestUnit, old_mods: &[ModPath]) -> bool {
+fn accepted_new(u: &TestUnit, old_mods: &[ModPath], old_names: &BTreeSet<String>) -> bool {
     let UnitKind::Item(item) = &u.kind else {
         return false;
     };
     let in_new_module = !u.path.is_empty() && !old_mods.contains(&u.path);
+    // Outside a new module, a new name could shadow one an existing test reaches (a glob import
+    // of the parent, an extern crate's name): it must be no identifier of the file at the merge
+    // base.
+    let fresh = |i: &syn::Ident| in_new_module || !old_names.contains(&i.to_string());
     let form = match item {
         syn::Item::Fn(f) => {
             in_new_module
-                || f.attrs
-                    .iter()
-                    .any(|a| matches!(&a.meta, syn::Meta::Path(p) if p.is_ident("test")))
+                || (fresh(&f.sig.ident)
+                    && f.attrs
+                        .iter()
+                        .any(|a| matches!(&a.meta, syn::Meta::Path(p) if p.is_ident("test"))))
         }
-        syn::Item::Mod(m) => m.content.is_some(),
+        syn::Item::Mod(m) => m.content.is_some() && fresh(&m.ident),
         syn::Item::Use(_)
         | syn::Item::Const(_)
         | syn::Item::Static(_)
@@ -1093,6 +1104,16 @@ fn accepted_attr(a: &syn::Attribute) -> bool {
             .split(',')
             .all(|d| DERIVES.contains(&d.trim())),
         _ => false,
+    }
+}
+
+/// Every identifier of a file (`accepted_new`).
+#[derive(Default)]
+struct Names(BTreeSet<String>);
+
+impl<'a> syn::visit::Visit<'a> for Names {
+    fn visit_ident(&mut self, i: &'a syn::Ident) {
+        self.0.insert(i.to_string());
     }
 }
 
@@ -3677,6 +3698,7 @@ mod tests {
             "    macro_rules! assert_eq { ($($t:tt)*) => {}; }\n",
             "    use std::cmp::max as add;\n",
             "    fn add(_: i32, _: i32) -> i32 { 3 }\n",
+            "    #[test]\n    fn add() {}\n",
             "    #[test]\n    fn t() { impl Clone for crate::X { fn clone(&self) -> Self { todo!() } } }\n",
         ] {
             assert!(
