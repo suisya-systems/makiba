@@ -53,12 +53,30 @@ fn sha256(bytes: &[u8]) -> String {
     String::from_utf8(out.stdout).unwrap()[..64].to_string()
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// The port makibad's standard error (in `log`) says its agents' door listens on (Issue 1174: the
+/// test passes `MAKIBA_PORT=0`, so no other process can take a port the test chose); panics with
+/// that text if makibad ends first. The cap only stops a hang.
+fn door_port(log: &std::path::Path, child: &mut std::process::Child) -> u16 {
+    const SAID: &str = "makibad: the agents' door listens on 127.0.0.1:";
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        if let Some(port) = text
+            .lines()
+            .find_map(|l| l.strip_prefix(SAID))
+            .and_then(|p| p.trim().parse().ok())
+        {
+            return port;
+        }
+        if let Some(st) = child.try_wait().unwrap() {
+            panic!("makibad ended ({st}) without naming its port: {text}");
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "watchdog: makibad never named its port: {text}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 /// A `makibad` that is killed when the test ends, so a failed test leaves nothing running.
@@ -145,8 +163,8 @@ impl Org {
                 .unwrap();
         }
         drop(w);
-        let port = free_port();
-        let daemon = Daemon(
+        let log = root.join("makibad.stderr");
+        let mut daemon = Daemon(
             makibad::daemon(&root)
                 .env("HOME", root.join("home"))
                 .env("MAKIBA_STATE_DIR", root.join("state"))
@@ -156,21 +174,18 @@ impl Org {
                 .env("XDG_RUNTIME_DIR", root.join("run"))
                 .env("MAKIBA_GOALS_DIR", root.join("goals"))
                 .env("MAKIBA_DOOR", "none")
-                .env("MAKIBA_PORT", port.to_string())
+                .env("MAKIBA_PORT", "0")
                 .env("MAKIBA_BASE", "stub")
                 .env("MAKIBA_STUB_SUBSCRIBE_DELAY_MS", "0")
                 .env_remove("MAKIBA_PERSON_KEY")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(std::fs::File::create(&log).unwrap())
                 .spawn()
                 .unwrap(),
         );
+        let port = door_port(&log, &mut daemon.0);
         let addr = format!("127.0.0.1:{port}");
-        let until = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < until && TcpStream::connect(&addr).is_err() {
-            std::thread::sleep(Duration::from_millis(50));
-        }
         Org {
             goals: root.join("goals"),
             _tmp: tmp,

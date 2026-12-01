@@ -85,6 +85,32 @@ fn entry<'a>(v: &'a Value, slug: &str) -> Option<&'a Value> {
 }
 
 /// A tool call on the agents' port: whether it is an error, and the JSON it carries.
+/// The port makibad's standard error (in `log`) says its agents' door listens on (Issue 1174: the
+/// test passes `MAKIBA_PORT=0`, so no other process can take a port the test chose); panics with
+/// that text if makibad ends first. The cap only stops a hang.
+fn door_port(log: &std::path::Path, child: &mut std::process::Child) -> u16 {
+    const SAID: &str = "makibad: the agents' door listens on 127.0.0.1:";
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        if let Some(port) = text
+            .lines()
+            .find_map(|l| l.strip_prefix(SAID))
+            .and_then(|p| p.trim().parse().ok())
+        {
+            return port;
+        }
+        if let Some(st) = child.try_wait().unwrap() {
+            panic!("makibad ended ({st}) without naming its port: {text}");
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "watchdog: makibad never named its port: {text}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 fn tool(port: u16, key: &str, verb: &str, args: Value) -> (bool, Value) {
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": verb, "arguments": args}})
@@ -139,11 +165,7 @@ fn status_says_when_no_project_is_registered_and_names_a_registered_one_with_its
     );
     drop(door);
 
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let log = root.join("makibad.stderr");
     let mut c = makibad::daemon(&root);
     c.env("HOME", root.join("home"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -161,7 +183,7 @@ fn status_says_when_no_project_is_registered_and_names_a_registered_one_with_its
             "MAKIBA_GIT_URL",
             format!("file://{}", root.join("remote").display()),
         )
-        .env("MAKIBA_PORT", port.to_string())
+        .env("MAKIBA_PORT", "0")
         .env("MAKIBA_DOOR", "none")
         .env("MAKIBA_BASE", "stub");
     for v in [
@@ -173,18 +195,14 @@ fn status_says_when_no_project_is_registered_and_names_a_registered_one_with_its
     ] {
         c.env_remove(v);
     }
-    let _daemon = Daemon(
+    let mut daemon = Daemon(
         c.stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
             .unwrap(),
     );
-    let until = Instant::now() + Duration::from_secs(15);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < until, "the agents' door did not open");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let port = door_port(&log, &mut daemon.0);
 
     // No project yet: one line says so, and the tool's list is empty.
     let text = stdout(&status(&state, false));

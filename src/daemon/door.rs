@@ -8440,6 +8440,9 @@ pub fn start(cfg: &Config, db: &Path, base: Arc<dyn Base>, hub: Hub) -> Result<R
     let tcp = TcpListener::bind(("127.0.0.1", cfg.port))
         .map_err(|e| format!("cannot listen on 127.0.0.1:{}: {e}", cfg.port))?;
     let addr = tcp.local_addr().map_err(|e| e.to_string())?;
+    // With `MAKIBA_PORT=0` the system chose the port: say which, so a test reads it from here
+    // instead of choosing one that another process may take first (Issue 1174).
+    eprintln!("makibad: the agents' door listens on {addr}");
     let (mut unix, mut test) = (None, None);
     match &cfg.socket {
         Some(path) if transport::test_endpoints_on() => test = Some(transport::listen(path)?),

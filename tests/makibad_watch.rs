@@ -34,13 +34,40 @@ const HOLD_MS: &str = "500";
 /// `makiba status`'s first line when the heartbeat is stale.
 const STALE_LINE: &str = "makibad is not running: the heartbeat is older than 30 s";
 
+/// The port makibad's standard error (in `log`) says its agents' door listens on (Issue 1174: the
+/// test passes `MAKIBA_PORT=0`, so no other process can take a port the test chose); panics with
+/// that text if makibad ends first. The cap only stops a hang.
+fn door_port(log: &std::path::Path, child: &mut std::process::Child) -> u16 {
+    const SAID: &str = "makibad: the agents' door listens on 127.0.0.1:";
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        if let Some(port) = text
+            .lines()
+            .find_map(|l| l.strip_prefix(SAID))
+            .and_then(|p| p.trim().parse().ok())
+        {
+            return port;
+        }
+        if let Some(st) = child.try_wait().unwrap() {
+            panic!("makibad ended ({st}) without naming its port: {text}");
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "watchdog: makibad never named its port: {text}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 // ---- an organization in a temporary folder ------------------------------------------------------
 
 /// A temporary root: `state/makiba` is the state folder (what `up` finds through
 /// `XDG_STATE_HOME`), `bin` holds the stand-in `claude` and `hc` that `up` runs.
 struct Org {
     root: tempfile::TempDir,
-    port: u16,
+    /// The standard error of the latest `daemon()`, which names the port of its agents' door.
+    log: PathBuf,
     /// Processes this test started, killed when it ends.
     children: Vec<Child>,
 }
@@ -61,14 +88,10 @@ impl Org {
             &bin.join("hc"),
             &format!("echo \"CALL $*\" >> {}", rec.display()),
         );
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let log = root.path().join("makibad.stderr");
         Org {
             root,
-            port,
+            log,
             children: Vec::new(),
         }
     }
@@ -85,8 +108,10 @@ impl Org {
         self.state().join("state.db")
     }
 
-    fn door(&self) -> String {
-        format!("127.0.0.1:{}", self.port)
+    /// The agents' door of the latest `daemon()`: the port it says it listens on (Issue 1174).
+    fn door(&mut self) -> String {
+        let latest = self.children.last_mut().expect("no makibad started");
+        format!("127.0.0.1:{}", door_port(&self.log, latest))
     }
 
     /// The environment every `makiba` of this test runs with; nothing of the person's.
@@ -151,13 +176,12 @@ impl Org {
     /// `makiba daemon` on this state folder, its door on the test's port. Returns its index.
     fn daemon(&mut self) -> usize {
         let mut c = makibad::daemon(self.root.path());
-        let port = self.port.to_string();
         c.with(|c| {
-            self.env(c, &port);
+            self.env(c, "0");
         });
         let child = c
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&self.log).unwrap())
             .spawn()
             .unwrap();
         self.children.push(child);

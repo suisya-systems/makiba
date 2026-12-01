@@ -26,14 +26,6 @@ const WATCHDOG: Duration = Duration::from_secs(60);
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 const OTHER_TOKEN: &str = "fedcba9876543210fedcba9876543210";
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 /// Write an endpoint line at `path` with `mode`, replacing what is there.
 fn write_endpoint(path: &Path, addr: &str, token: &str, mode: u32) {
     let _ = std::fs::remove_file(path);
@@ -163,15 +155,16 @@ fn folders(root: &Path) {
     }
 }
 
-/// The environment of a binary run in `root`, with `state` as its state folder.
-fn env(c: &mut Command, root: &Path, state: &str, port: u16) {
+/// The environment of a binary run in `root`, with `state` as its state folder. No case calls the
+/// agents' door, so makibad's port is the system's choice at its own bind (Issue 1174).
+fn env(c: &mut Command, root: &Path, state: &str) {
     c.env("HOME", root.join("home"))
         .env("MAKIBA_STATE_DIR", root.join(state))
         .env("XDG_STATE_HOME", root.join("xdg-state"))
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("XDG_DATA_HOME", root.join("data"))
         .env("XDG_RUNTIME_DIR", root.join("run"))
-        .env("MAKIBA_PORT", port.to_string())
+        .env("MAKIBA_PORT", "0")
         .env("MAKIBA_PERSON_KEY", root.join("config/person.key"))
         .env("MAKIBA_STUB_SUBSCRIBE_DELAY_MS", "0")
         .env_remove(transport::ENV)
@@ -194,8 +187,7 @@ impl Drop for Daemon {
 /// transport, on the stand-in base.
 fn door_daemon(root: &Path, state: &str, door: &Path) -> makibad::Makibad {
     let mut c = makibad::daemon(root);
-    let port = free_port();
-    c.with(|c| env(c, root, state, port));
+    c.with(|c| env(c, root, state));
     c.env("MAKIBA_BASE", "stub")
         .env("MAKIBA_DOOR", door)
         .env(transport::ENV, "tcp")
@@ -252,8 +244,7 @@ fn output_text(o: &Output) -> String {
 /// base call is `hello` (src/daemon/mod.rs); with `tcp`, over the test transport.
 fn core_daemon(root: &Path, tcp: bool) -> Output {
     let mut c = makibad::daemon(root);
-    let port = free_port();
-    c.with(|c| env(c, root, "state", port));
+    c.with(|c| env(c, root, "state"));
     c.env("MAKIBA_BASE_SESSION", "t1")
         .env("MAKIBA_DOOR", "none");
     if tcp {
@@ -308,8 +299,7 @@ fn the_event_stream_of_a_stand_in_core_is_subscribed_through_the_endpoint() {
         makiba::base::version::PINNED,
     );
     let mut c = makibad::daemon(root);
-    let port = free_port();
-    c.with(|c| env(c, root, "state", port));
+    c.with(|c| env(c, root, "state"));
     let mut daemon = Daemon(
         c.env("MAKIBA_BASE_SESSION", "t1")
             .env("MAKIBA_DOOR", "none")
@@ -342,7 +332,7 @@ fn the_person_command_reaches_the_door_through_the_endpoint() {
     wait_live(&door, &mut daemon.0);
 
     let mut c = Command::new(MAKIBA);
-    env(&mut c, root, "state", free_port());
+    env(&mut c, root, "state");
     let out = c
         .env("MAKIBA_DOOR", &door)
         .env(transport::ENV, "tcp")
@@ -369,7 +359,7 @@ fn the_person_command_reaches_the_door_through_the_endpoint() {
     // Without the variable the person's command does not read the endpoint: it fails, and the
     // door records nothing more.
     let mut c = Command::new(MAKIBA);
-    env(&mut c, root, "state", free_port());
+    env(&mut c, root, "state");
     let out = c
         .env("MAKIBA_DOOR", &door)
         .args(["pending", "list"])
