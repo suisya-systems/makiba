@@ -9251,3 +9251,33 @@ mod gate_ask_again_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod ask_again_owner_lift_tests {
+    use super::{GateRows, ask_again, changed_while_gate_ran};
+    use crate::daemon::gate::Verdict;
+
+    /// Issue 778 (Issue 730): an owner's-lift refusal whose rows changed while the gate ran is
+    /// asked again, and the new refusal is not the owner's lift: `ask_again` clears `owner_lift`,
+    /// so the door does not record it on the `acceptance_gate` row the belt reads.
+    #[test]
+    fn asking_again_clears_the_owners_lift() {
+        let mut v = Verdict {
+            result: "rejected".into(),
+            reason: "a path under .github/ differs between the base and head: the owner's lift"
+                .into(),
+            owner_lift: true,
+            ..Default::default()
+        };
+        let rows = GateRows::default();
+        let now = GateRows {
+            latest_ci: Some(("passed".into(), "b".repeat(40))),
+            ..Default::default()
+        };
+        let why = changed_while_gate_ran(&rows, &now, &v).expect("a change of the CI result");
+        ask_again(&mut v, why);
+        assert_eq!(v.result, "rejected");
+        assert_eq!(v.reason, why);
+        assert!(!v.owner_lift, "the owner's lift stays after ask_again");
+    }
+}
