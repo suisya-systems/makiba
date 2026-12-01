@@ -4158,6 +4158,7 @@ fn ask_again(v: &mut super::gate::Verdict, why: &str) {
     v.reason = why.into();
     v.tests_carried = None;
     v.tests_designed = None;
+    v.declared_designed = None;
     v.owner_lift = false;
 }
 
@@ -4834,7 +4835,8 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
             &mut v,
         )
     } else {
-        gate::evaluate(
+        // Issue 1169: the person's yes naming the declared test lifts condition (a) for it.
+        gate::evaluate_designed(
             &clone,
             &base,
             head,
@@ -4842,6 +4844,7 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
             rows.pin.as_ref(),
             &mut ci,
             &failed,
+            &rows.design_tests,
             &mut v,
         )
     };
@@ -5208,6 +5211,15 @@ impl Door {
             let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
             reason = format!(
                 "{reason}; the person approved editing these tests in pending entry {}",
+                ids.join(", ")
+            );
+        }
+        // Issue 1169: the declared tests changed after the test commit that the person's yes named.
+        if let Some((paths, ids)) = event.as_ref().and_then(|v| v.declared_designed.as_ref()) {
+            let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
+            reason = format!(
+                "{reason}; the declared test(s) {} changed after the test commit: the person approved editing them in pending entry {}",
+                paths.join(", "),
                 ids.join(", ")
             );
         }
