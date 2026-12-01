@@ -1374,23 +1374,44 @@ pub fn helper_changes(
 /// Issue 1137: keep in `based` (the helpers the base changed, `base_helpers`) only those a
 /// declared test refers to. The declared files must be Rust test targets (`tests/<n>.rs`,
 /// `tests/<n>/main.rs`); from them the walk follows `mod <name>;` declarations by Rust's module
-/// file rules, in the trees of `head` and of `base`. A helper is referred to when the walk
-/// reaches it, or when its file name or its stem appears in the text of a file the walk read.
-/// References that cannot be read (another kind of declared path, a declared file missing at
-/// head, an entry that is no regular file, text that is not UTF-8, an inline or
-/// macro-built module, `#[path]`, `include!`, a folder listed or globbed) keep every helper.
-/// A git that fails is an error.
+/// file rules, in the trees of `head` and of `base`, each text read as it is and with its
+/// comments taken out. A helper is referred to when the walk reaches it, or when its file name or
+/// its stem appears in the text of a file the walk read. References that cannot be read
+/// (another kind of declared path, a declared file missing at head, an entry that is no regular
+/// file, text that is not UTF-8, an inline or macro-built module, `#[path]`, `include!`, a
+/// folder listed or globbed) and a git that fails keep every helper: the list is then as before.
 pub fn referred_helpers(
     repo: &Path,
     base: &str,
     head: &str,
     manifest: &[String],
     based: &mut Vec<Change>,
-) -> Result<(), Reject> {
+) {
     if based.is_empty() {
-        return Ok(());
+        return;
     }
-    let roots: Option<Vec<&String>> = manifest
+    let Some((seen, texts)) = module_walk(repo, base, head, manifest) else {
+        return;
+    };
+    based.retain(|c| {
+        let name = c.path.rsplit('/').next().unwrap_or(&c.path);
+        let stem = name.split('.').next().unwrap_or(name);
+        seen.contains(&c.path)
+            || texts
+                .iter()
+                .any(|t| t.contains(name) || (!stem.is_empty() && t.contains(stem)))
+    });
+}
+
+/// The files the declared Rust tests reach through `mod` declarations and their texts (each as
+/// it is and without comments); `None` when the references cannot be read or a git fails.
+fn module_walk(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    manifest: &[String],
+) -> Option<(BTreeSet<String>, Vec<String>)> {
+    let roots: Vec<&String> = manifest
         .iter()
         .map(|m| {
             let r = m.strip_prefix("tests/")?;
@@ -1401,13 +1422,13 @@ pub fn referred_helpers(
             };
             target.then_some(m)
         })
-        .collect();
-    let Some(roots) = roots.filter(|r| !r.is_empty()) else {
-        return Ok(());
-    };
-    let (th, tb) = (tree(repo, head)?, tree(repo, base)?);
+        .collect::<Option<Vec<_>>>()?;
+    if roots.is_empty() {
+        return None;
+    }
+    let (th, tb) = (tree(repo, head).ok()?, tree(repo, base).ok()?);
     if roots.iter().any(|r| !th.contains_key(*r)) {
-        return Ok(());
+        return None;
     }
     let unreadable = regex::Regex::new(
         r"\bmod\s+(r#)?[A-Za-z_][A-Za-z0-9_]*\s*\{|\bmod\s+\$|#\s*!?\s*\[\s*path\b|\binclude\s*!|\bread_dir\b|\bglob\b",
@@ -1428,17 +1449,23 @@ pub fn referred_helpers(
                 continue;
             };
             if mode != "100644" && mode != "100755" {
-                return Ok(());
+                return None;
             }
-            let text = git(repo, &["cat-file", "blob", obj])?;
-            if text.contains('\u{fffd}') || unreadable.is_match(&text) {
-                return Ok(());
+            let text = git(repo, &["cat-file", "blob", obj]).ok()?;
+            if text.contains('\u{fffd}') {
+                return None;
+            }
+            let bare = without_comments(&text);
+            if unreadable.is_match(&text) || unreadable.is_match(&bare) {
+                return None;
             }
             found.push(text);
+            found.push(bare);
         }
-        // The folder a child module's file lies in (Rust's module file rules).
+        // The folder a child module's file lies in (Rust's module file rules): beside a crate
+        // root or a `mod.rs`, else in the folder named after the file.
         let (dir, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
-        let folder = if root || name == "mod.rs" || name == "main.rs" || name == "lib.rs" {
+        let folder = if root || name == "mod.rs" {
             dir.to_string()
         } else {
             format!("{dir}/{}", name.trim_end_matches(".rs"))
@@ -1457,15 +1484,40 @@ pub fn referred_helpers(
         }
         texts.extend(found);
     }
-    based.retain(|c| {
-        let name = c.path.rsplit('/').next().unwrap_or(&c.path);
-        let stem = name.split('.').next().unwrap_or(name);
-        seen.contains(&c.path)
-            || texts
-                .iter()
-                .any(|t| t.contains(name) || (!stem.is_empty() && t.contains(stem)))
-    });
-    Ok(())
+    Some((seen, texts))
+}
+
+/// `text` with its line comments and (nested) block comments replaced by a space. Strings are
+/// not read, so a comment marker inside one cuts more than a comment; the caller reads the text
+/// as it is too.
+fn without_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut depth = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('/', Some('*')) => {
+                chars.next();
+                depth += 1;
+                out.push(' ');
+            }
+            ('*', Some('/')) if depth > 0 => {
+                chars.next();
+                depth -= 1;
+            }
+            ('/', Some('/')) if depth == 0 => {
+                for n in chars.by_ref() {
+                    if n == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+            }
+            _ if depth > 0 => {}
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// `git diff --stat from to -- paths` under a heading line naming the range; nothing for no path.
@@ -3389,5 +3441,90 @@ mod tests {
     fn a_header_over_two_lines_is_one_item() {
         let text = "#[test]\npub(crate)\nfn t() {\n    assert!(true);\n}\n\npub fn p() {}\n";
         assert_eq!(test_items(text), vec![(1, 5)]);
+    }
+
+    /// Issue 1137: `files` committed in a new repository; the repository and its commit.
+    fn helper_tree(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, String) {
+        let (dir, path) = repo();
+        for (p, text) in files {
+            let dest = path.join(p);
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::write(dest, text).unwrap();
+        }
+        run(&path, &["add", "--all"]);
+        run(&path, &["commit", "-q", "-m", "c"]);
+        let sha = run(&path, &["rev-parse", "HEAD"]).trim().to_string();
+        (dir, path, sha)
+    }
+
+    /// The paths of `asked` that `referred_helpers` keeps for declared test `tests/declared.rs`.
+    fn kept(files: &[(&str, &str)], asked: &[&str], head: Option<&str>) -> Vec<String> {
+        let (_dir, path, sha) = helper_tree(files);
+        let mut based: Vec<Change> = asked
+            .iter()
+            .map(|p| Change {
+                path: p.to_string(),
+                ids: Vec::new(),
+            })
+            .collect();
+        let manifest = vec!["tests/declared.rs".to_string()];
+        referred_helpers(&path, &sha, head.unwrap_or(&sha), &manifest, &mut based);
+        based.into_iter().map(|c| c.path).collect()
+    }
+
+    /// Issue 1137: a helper no declared test refers to is dropped.
+    #[test]
+    fn a_helper_the_declared_test_does_not_reach_is_dropped() {
+        let files = [
+            ("tests/declared.rs", "#[test]\nfn t() {}\n"),
+            ("tests/common/mod.rs", "pub fn one() {}\n"),
+        ];
+        assert!(kept(&files, &["tests/common/mod.rs"], None).is_empty());
+    }
+
+    /// Issue 1137 (diff review round 3): a comment between `mod` and the name is still a
+    /// declaration, so the module it declares is reached.
+    #[test]
+    fn a_comment_inside_a_mod_declaration_still_reaches_the_module() {
+        let files = [
+            ("tests/declared.rs", "mod /* shared */ common;\n"),
+            (
+                "tests/common/mod.rs",
+                "pub mod // the stand-in\n    stand_in;\n",
+            ),
+            ("tests/common/stand_in.rs", "pub fn two() {}\n"),
+        ];
+        let asked = ["tests/common/stand_in.rs"];
+        assert_eq!(kept(&files, &asked, None), asked);
+    }
+
+    /// Issue 1137 (diff review round 3): a `lib.rs` or `main.rs` that is no crate root declares
+    /// its children in the folder named after it.
+    #[test]
+    fn a_nested_lib_rs_declares_children_in_its_own_folder() {
+        let files = [
+            ("tests/declared.rs", "mod common;\n"),
+            ("tests/common/mod.rs", "pub mod lib;\n"),
+            ("tests/common/lib.rs", "pub mod reader;\n"),
+            (
+                "tests/common/lib/reader.rs",
+                "pub const F: &str = \"tests/data/fixture_x.json\";\n",
+            ),
+            ("tests/data/fixture_x.json", "{}\n"),
+        ];
+        let asked = ["tests/data/fixture_x.json"];
+        assert_eq!(kept(&files, &asked, None), asked);
+    }
+
+    /// Issue 1137 (diff review round 3): a git that fails keeps every helper.
+    #[test]
+    fn a_git_that_fails_keeps_every_helper() {
+        let files = [
+            ("tests/declared.rs", "#[test]\nfn t() {}\n"),
+            ("tests/common/mod.rs", "pub fn one() {}\n"),
+        ];
+        let missing = "0123456789abcdef0123456789abcdef01234567";
+        let asked = ["tests/common/mod.rs"];
+        assert_eq!(kept(&files, &asked, Some(missing)), asked);
     }
 }
