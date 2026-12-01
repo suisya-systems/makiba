@@ -84,6 +84,8 @@ conv.size_whole	Whole column
 conv.waiting_input	The secretary is waiting for your input
 conv.sent_only	Sent
 conv.sent	Sent · the secretary is working
+conv.sent_text	Sent: {text}
+conv.send_failed	Not sent: {text}
 conv.in_terminal	The conversation is in the terminal
 conv.where	terminal {x}
 conv.no_secretary	No terminal of the secretary is recorded

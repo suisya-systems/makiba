@@ -24,7 +24,8 @@ const JA: &str = include_str!("../roles/locale/screen/ja.tsv");
 
 /// The version of the JSON `makiba screen` prints (Issue 939): every output carries it as
 /// `interface`, and a frame outside the binary draws only the version it was written for. Raised
-/// whenever the shape of what `model`, `history` or `confirmed` return changes.
+/// whenever the shape of what `model`, `history` or `confirmed` return changes; a field added
+/// beside the others, which a frame of the same version may ignore, does not raise it.
 /// 2 (Issue 721): `band` and `conv`, and `failures` holds the task failures only.
 pub const INTERFACE: i64 = 2;
 
@@ -370,7 +371,10 @@ fn project_rows(c: &Ctx) -> Value {
 
 /// The secretary's line, folded (screen.md 3.4): its terminal's state and age from the row of
 /// `terminals[]` whose role is `secretary`, and how many questions are with it. Blocked is
-/// `waiting_input`; no row is `no_secretary`. "Sent" is the frame's memory of its send, not here.
+/// `waiting_input`; no row is `no_secretary`. "Sent" is the frame's memory of its send: the
+/// model gives its words (`sent_only`, `sent`) and those of a line sent or not sent
+/// (`sent_text`, `send_failed`, with `{text}` left for the frame to fill with the line); the
+/// frame decides when to show them.
 fn conv(c: &Ctx, answers: &Value) -> Value {
     let open = answers["with_secretary"].as_u64().unwrap_or(0);
     let with = if open > 0 {
@@ -387,7 +391,10 @@ fn conv(c: &Ctx, answers: &Value) -> Value {
             "term_state": null, "since": null, "age_s": null, "with_secretary": open,
             "words": {"secretary": c.w.get("conv.secretary"),
                       "state": c.w.get("conv.no_secretary"),
-                      "with_secretary": with, "where": null},
+                      "with_secretary": with, "where": null,
+                      "sent_only": c.w.get("conv.sent_only"), "sent": c.w.get("conv.sent"),
+                      "sent_text": c.w.get("conv.sent_text"),
+                      "send_failed": c.w.get("conv.send_failed")},
         });
     };
     let term_state = str_of(&t["state"]);
@@ -402,7 +409,10 @@ fn conv(c: &Ctx, answers: &Value) -> Value {
         "since": t["since"], "age_s": c.age_s(&t["since"]), "with_secretary": open,
         "words": {"secretary": c.w.get("conv.secretary"),
                   "state": key.as_deref().map(|k| c.w.get(k)),
-                  "with_secretary": with, "where": where_words},
+                  "with_secretary": with, "where": where_words,
+                  "sent_only": c.w.get("conv.sent_only"), "sent": c.w.get("conv.sent"),
+                  "sent_text": c.w.get("conv.sent_text"),
+                  "send_failed": c.w.get("conv.send_failed")},
     })
 }
 
@@ -517,7 +527,11 @@ fn answers(c: &Ctx) -> Value {
         .iter()
         .filter(|p| p["status"] == "open")
         .count();
-    json!({"entries": rows, "with_secretary": open})
+    // The card's "Discuss it first" and its mark "Discussing" (screen.md 3.4), the same on
+    // every card.
+    json!({"entries": rows, "with_secretary": open,
+           "words": {"discuss": c.w.get("answer.discuss"),
+                     "discussing": c.w.get("answer.discussing")}})
 }
 
 fn control(c: &Ctx, key: &str, line: Value) -> Value {
@@ -979,6 +993,12 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
             }
             _ => Value::Null,
         };
+        // "Ask to change it" opens the conversation and sends nothing (screen.md 3.4): no line.
+        let change = if status == "proposed" {
+            control(c, "range.change", Value::Null)
+        } else {
+            Value::Null
+        };
         let proposal = if status == "proposed" {
             let (yes, no): (Vec<&Value>, Vec<&Value>) = arr(&r["candidates"])
                 .iter()
@@ -1031,6 +1051,7 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
                 "end": line(status == "active" || status == "paused", "end"),
             },
             "approve": approve,
+            "change": change,
         }));
     }
     let sel = (0..out.len())
