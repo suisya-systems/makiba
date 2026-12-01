@@ -3558,11 +3558,64 @@ fn held_of(c: &Connection, id: i64, base_tip: Option<String>) -> Result<Held> {
     })
 }
 
+/// Whether `from` waits for `to` by the person's merge orders (Issue 338) not yet landed, directly
+/// or through other followed pull requests of `all` (Issue 1195): an order after a pull request
+/// names the followed one of that number in the same repository, and an order after an Issue
+/// names each followed pull request whose run is of the order's project and names the Issue in
+/// its `issue_refs`. Ledger only.
+fn order_waits(c: &Connection, all: &[Followed], from: &Followed, to: &Followed) -> Result<bool> {
+    let same = |a: &Followed, b: &Followed| a.pr == b.pr && a.repo.eq_ignore_ascii_case(&b.repo);
+    let mut seen: Vec<&Followed> = vec![from];
+    let mut next: Vec<&Followed> = vec![from];
+    while let Some(f) = next.pop() {
+        for o in super::gate::person_orders(c, &f.repo, f.pr)? {
+            if o.landed {
+                continue;
+            }
+            for g in all {
+                if g.closed
+                    || !g.repo.eq_ignore_ascii_case(&f.repo)
+                    || seen.iter().any(|s| same(s, g))
+                {
+                    continue;
+                }
+                let named = if o.after == "pr" {
+                    g.pr == o.number
+                } else {
+                    let Some(project) = o.project.as_deref() else {
+                        continue;
+                    };
+                    c.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM runs r JOIN projects p ON p.id = r.project_id
+                           WHERE r.task_id = ?1 AND p.slug = ?2
+                             AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(r.issue_refs)
+                                                                 THEN r.issue_refs ELSE '[]' END) j
+                                         WHERE j.value = ?3))",
+                        params![g.task, project, super::belt::issue_ref(project, o.number)],
+                        |q| q.get::<_, bool>(0),
+                    )?
+                };
+                if !named {
+                    continue;
+                }
+                if same(g, to) {
+                    return Ok(true);
+                }
+                seen.push(g);
+                next.push(g);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// The peers of `x` among the followed pull requests `all` (queue-overlap.md section 3.2): of the
 /// same repository, not read closed, at their newest recorded head, and in the merge queue, or
 /// told ready (their head's newest `queue_readiness`) before `x` was and not being updated (no
 /// `update` of their task `accepted`), one per pull request (the run that registered it last).
-/// None while `x` is itself in the queue.
+/// None while `x` is itself in the queue. Out of the queue, the person's merge orders (Issue 1195)
+/// come before the order of the ready verdicts: a pull request that waits for `x` is no peer, and
+/// one `x` waits for is a peer once told ready, whenever that was.
 fn peers_of(
     c: &Connection,
     all: &[Followed],
@@ -3597,10 +3650,16 @@ fn peers_of(
             };
             // A pull request out of the queue that is being updated holds nobody: its head will
             // change, and its new head is judged again.
-            if r.verdict != "ready"
-                || ready_id.is_some_and(|mine| mine < r.id)
-                || update_running(c, &o.task)?.is_some()
-            {
+            if r.verdict != "ready" || update_running(c, &o.task)?.is_some() {
+                continue;
+            }
+            // Issue 1195: a recorded merge order decides who goes first. One that waits for `x`
+            // (through orders not landed) holds nothing of `x`; one that `x` waits for comes
+            // before it whenever it was told ready.
+            if order_waits(c, all, o, x)? {
+                continue;
+            }
+            if ready_id.is_some_and(|mine| mine < r.id) && !order_waits(c, all, x, o)? {
                 continue;
             }
         }
