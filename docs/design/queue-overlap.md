@@ -85,6 +85,19 @@ verdict (`hold` included: a held pull request the person queues by hand holds th
 the queue, a pull request held (`hold`), updating (an `update` of its task `accepted`, also after
 a `ready`), or judged `update` or `unknown` is nobody's peer.
 
+**A recorded merge order comes before rule 2 (Issue 1195).** Out of the queue, the person's merge
+orders (`merge_order_set`, docs/design/merge-order.md, Issue 338) not yet landed decide who goes
+first, directly or through a chain of followed pull requests (A after B, B after C: A waits for C).
+An order after a pull request names the followed one of that number; an order after an Issue names
+each followed pull request whose run is of the order's project and names the Issue in its
+`issue_refs`. O is no peer of X when O waits for X, whatever the ready verdicts' order; O is a peer
+of X when X waits for O and O is told ready, also when O was told ready after X. Without that, the
+overlap rule could hold the pull request an order puts first behind the one that waits for it, and
+the gate's order would refuse the other: neither could land. Nothing new triggers the
+recomputation: the pass lists the peers from the ledger each interval, so the order changes the
+named heads' peers on the next pass, and their readers read them again (held and no peers left:
+told ready; a peer added: held, "no longer ready for the queue" for a watched head).
+
 A pull request that two runs follow is one peer: the run that registered it last (the newest
 `pr_opened` or `fix_pushed`), so a reading never fetches two branches into one peer ref (diff
 review of the rebuilt branch).
