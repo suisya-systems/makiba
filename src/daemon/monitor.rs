@@ -519,10 +519,15 @@ impl Memory {
                         // from the memory alone.
                         let _ = super::recover::restore(w, self, t);
                     }
-                    out.extend(self.lose_seen(org, t, false));
+                    let seen = self.lose_seen(org, t, false);
+                    // As in `rebuild`, a status it would write comes after any recorded gone, so
+                    // that gone no longer counts.
+                    let status = seen.iter().any(|(k, ..)| *k == "terminal_status");
+                    out.extend(seen);
                     if !t.alive {
-                        let recorded =
-                            !known && super::recover::recorded_gone(w, t).unwrap_or(false);
+                        let recorded = !known
+                            && !status
+                            && super::recover::recorded_gone(w, t).unwrap_or(false);
                         match self.tracked.get_mut(&t.id) {
                             Some(tr) if recorded => tr.exited = true,
                             _ => out.extend(self.lose_gone(&t.id)),
@@ -1053,6 +1058,13 @@ mod tests {
         assert_eq!(
             lost_at_a_locked_stop(vec![BaseEvent::Resync(vec![dead()])]),
             ["terminal_status:x", "terminal_turn:x", "terminal_gone:x"]
+        );
+        // A changed status is written after the recorded gone: rebuild writes the gone again.
+        let mut changed = dead();
+        changed.status.as_mut().unwrap().state = State::Error;
+        assert_eq!(
+            lost_at_a_locked_stop_after(recorded, vec![BaseEvent::Resync(vec![changed])]),
+            ["terminal_status:x", "terminal_gone:x"]
         );
     }
 }
