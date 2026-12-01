@@ -1000,7 +1000,16 @@ fn notice(
             ));
         }
     }
+    // An Issue left out as `dependency_unreadable` has a line of its own (Issue 784): its warning
+    // would name the same line twice (Issue 1076).
+    let left_out: Vec<(String, Value)> = arr(&scan["excluded_dependency_unreadable"])
+        .iter()
+        .map(|d| (s(&d["repo"]), d["issue"].clone()))
+        .collect();
     for d in arr(&scan["dependency_warnings"]) {
+        if left_out.contains(&(s(&d["repo"]), d["issue"].clone())) {
+            continue;
+        }
         out.push(format!(
             "Dependency warning: {}#{}: {}",
             s(&d["repo"]),
