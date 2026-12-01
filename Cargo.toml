@@ -21,6 +21,8 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
 signal-hook = "0.4.6"
+# Issue 1167: the merge gate parses Rust source to tell a change confined to test items.
+syn = { version = "3.0.10", default-features = false, features = ["full", "parsing", "extra-traits", "clone-impls"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

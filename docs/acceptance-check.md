@@ -149,6 +149,7 @@ A pull request's head that is its test commit alone runs only its declared tests
 A pull request that only adds or changes tests, or only restructures code, has no test that fails before it. The owner and the person decided on 2026-12-01 (Issue 1103) that such changes land without one. This checker is unchanged: a pull request with no `Acceptance-Test` trailer prints `ACCEPTANCE: none` and passes. makibad's merge gate (`src/daemon/gate.rs`, `src/daemon/door.rs`) records it as `no_manifest`. Under `merge_approval_mode` `acceptance` it lets such a pull request through, as it does a docs-only one, when one of these holds:
 
 - **Test-only** (`gate::test_only`, git alone). The pull request's own change (from its merge base, renames read as both paths) touches at least one path under `tests/`. Every path it touches is either under `tests/` and not test infrastructure (`INFRA_NAMES`, `INFRA_PREFIXES`), or Markdown or under `docs/`. A change to code, a manifest, `scripts/`, `tools/`, `.github/` or a root config makes it not test-only.
+  - A Rust source file outside `tests/` counts as a test too (Issue 1167) when its change lies only inside its test items (`gate::unit_test_change`). The gate reads the file at the merge base and at head with a Rust parser (`syn`), removes every item under an outer `#[cfg(test)]` or `#[test]` (also inside inline modules and `impl` blocks), and requires what is left to be equal as syntax trees: whitespace and plain comments are not in them, doc comments, attributes and literals are. The file must be a regular file of the same mode at both. Every test item it held at the merge base must be found unchanged at head, or the gate must stop the file as an edited test (`unit_tests_edited`, below). Such a file is the test the change needs when its test items changed. A reading that fails is not test-only: a file added, deleted or renamed, a symlink, a blob that is not UTF-8, a file the parser cannot read, a git that fails.
 - **Refactor-only**, declared by the worker and checked by the review. Three conditions:
   - A commit of the pull request's own (its first-parent line the base cannot reach, merges left out, each commit read alone) carries the trailer `Refactor-Only: <what is restructured and why behaviour is unchanged>`.
   - The pull request touches nothing under `.github/`.
@@ -158,7 +159,9 @@ Every other rule of the gate stays. CI must pass at the final head. A code pull 
 
 Limits:
 
-- A change of only `#[cfg(test)]` items in a Rust source file outside `tests/` is a code change, not test-only. It can land as refactor-only, or by the person.
+- A Rust source file's test items are read only under an outer `#[cfg(test)]` or `#[test]`. A test module in a file of its own, an inner `#![cfg(test)]`, `#[cfg(all(test, ...))]`, `#[tokio::test]`, and test items inside a function body, a trait or an `extern` block are code: such a change is not test-only.
+- A line only added inside an existing test item, or an edit of a test item the edited-test reading does not see (an attribute spelled `#[test ]`, or not at the start of its line), is not test-only either: it needs the person.
+- A plain comment changed outside test items beside a real test change is let through: comments are not compiled.
 - Whether a refactor changes behaviour is the reader's judgment, bounded by CI's suite at the head; no test shows it.
 
 ## Merge order

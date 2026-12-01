@@ -20,8 +20,10 @@
 //! Before it, the PR's head must be the head asked for and the latest `ci_completed` of the PR must
 //! be `passed` at that head. A PR without a manifest is `no_manifest`; the merge approval mode
 //! decides it (`human` lets it through, `acceptance` only when the change is docs-only, or, Issue
-//! 1103, test-only (`test_only`) or refactor-only: a `Refactor-Only` trailer (`refactor_values`)
-//! that the passed diff review of the head was asked to check, and no change under `.github/`).
+//! 1103, test-only (`test_only`; Issue 1167: a Rust source file changed only inside its test
+//! items, read with `syn`, counts as a test) or refactor-only: a `Refactor-Only` trailer
+//! (`refactor_values`) that the passed diff review of the head was asked to check, and no change
+//! under `.github/`).
 //!
 //! What it does not prove: that the declared test itself ran in CI. A change outside the protected
 //! paths can drop it from discovery. And it is not the bound: GitHub's branch protection is.
@@ -261,6 +263,11 @@ pub fn merge_approval_mode() -> &'static str {
 const HOOKS_OFF: &str = super::run_repo::HOOKS_OFF;
 
 fn git(repo: &Path, args: &[&str]) -> Result<String, Reject> {
+    Ok(String::from_utf8_lossy(&git_bytes(repo, args)?).into_owned())
+}
+
+/// `git`, its output as bytes (Issue 1167: a blob read as text must not be read lossily).
+fn git_bytes(repo: &Path, args: &[&str]) -> Result<Vec<u8>, Reject> {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -276,7 +283,7 @@ fn git(repo: &Path, args: &[&str]) -> Result<String, Reject> {
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(out.stdout)
 }
 
 fn git_ok(repo: &Path, args: &[&str]) -> bool {
@@ -767,13 +774,199 @@ fn own_paths(repo: &Path, base: &str, head: &str) -> Result<Vec<String>, Reject>
 /// Markdown or under `docs/` (the `docs_only` set). Any other path (code, a manifest, `scripts/`,
 /// `tools/`, `.github/`, a root `pytest.ini`) is a change that is not test-only. A failed git is
 /// not test-only. An existing test it changes or deletes is still an edited test.
+///
+/// Issue 1167: a Rust source file outside `tests/` (not test infrastructure) changed only inside
+/// its test items counts as a test too (`unit_test_change`); it is the test the change needs when
+/// its test items really changed. A reading that fails is not test-only.
 pub fn test_only(repo: &Path, base: &str, head: &str) -> bool {
     let Ok(paths) = own_paths(repo, base, head) else {
         return false;
     };
     let test = |p: &str| p.starts_with("tests/") && !is_infra(p);
     let doc = |p: &str| p.ends_with(".md") || p.starts_with("docs/");
-    paths.iter().any(|p| test(p)) && paths.iter().all(|p| test(p) || doc(p))
+    let mut has_test = paths.iter().any(|p| test(p));
+    let mut trees: Option<(String, Tree, Tree)> = None;
+    for p in &paths {
+        if test(p) || doc(p) {
+            continue;
+        }
+        if !p.ends_with(".rs") || is_infra(p) {
+            return false;
+        }
+        if trees.is_none() {
+            let read = || -> Result<(String, Tree, Tree), Reject> {
+                let mb = git(repo, &["merge-base", base, head])?.trim().to_string();
+                let tm = tree(repo, &mb)?;
+                Ok((mb, tm, tree(repo, head)?))
+            };
+            let Ok(t) = read() else {
+                return false;
+            };
+            trees = Some(t);
+        }
+        let Some((mb, tm, th)) = trees.as_ref() else {
+            return false;
+        };
+        match unit_test_change(repo, mb, head, p, tm, th) {
+            Some(changed) => has_test |= changed,
+            None => return false,
+        }
+    }
+    has_test
+}
+
+/// Issue 1167: the Rust source file `path`, changed from `mb` to `head`, changed only inside its
+/// test items, and every existing test of it is unchanged or is an edited test the gate stops
+/// (`unit_tests_edited`). `Some(true)` when its test items changed, `Some(false)` when nothing
+/// compiled changed, `None` when the change is not confined to test items or cannot be read
+/// (fail closed): the path is added or deleted, not a regular file of the same mode at both, its
+/// blob is not UTF-8, `syn` cannot parse it, a git fails. The file is parsed at both, every test
+/// item (`strip`) removed, and the rest compared as syntax trees: whitespace and plain comments
+/// are not in them; doc comments, attributes and literals are.
+fn unit_test_change(
+    repo: &Path,
+    mb: &str,
+    head: &str,
+    path: &str,
+    tm: &Tree,
+    th: &Tree,
+) -> Option<bool> {
+    let (old, new) = (tm.get(path)?, th.get(path)?);
+    if old.0 != new.0 || !(old.0 == "100644" || old.0 == "100755") {
+        return None;
+    }
+    let parse = |oid: &str| -> Option<syn::File> {
+        let bytes = git_bytes(repo, &["cat-file", "blob", oid]).ok()?;
+        syn::parse_file(std::str::from_utf8(&bytes).ok()?).ok()
+    };
+    let (before, after) = (parse(&old.1)?, parse(&new.1)?);
+    let changed = before != after;
+    let (mut b, mut a) = (before, after);
+    let (mut old_units, mut new_units) = (Vec::new(), Vec::new());
+    strip(&mut b.items, &mut old_units);
+    strip(&mut a.items, &mut new_units);
+    if b != a {
+        return None;
+    }
+    // Every existing test unit is found unchanged at head, or the gate stops the file as an
+    // edited test (the reading `edited_tests` makes).
+    let kept = old_units
+        .iter()
+        .all(|u| match new_units.iter().position(|n| n == u) {
+            Some(i) => {
+                new_units.swap_remove(i);
+                true
+            }
+            None => false,
+        });
+    if !kept && !unit_tests_edited(repo, mb, old, head, path).ok()? {
+        return None;
+    }
+    Some(changed)
+}
+
+/// A test item `strip` removed: an item, or an item of an `impl` block.
+#[derive(PartialEq)]
+enum TestUnit {
+    Item(syn::Item),
+    Impl(syn::ImplItem),
+}
+
+/// Issue 1167: an outer `#[cfg(test)]` (path `cfg`, tokens exactly `test`) or `#[test]`, the
+/// attributes `test_items` reads (Issue 928).
+fn is_test_attr(a: &syn::Attribute) -> bool {
+    if !matches!(a.style, syn::AttrStyle::Outer) {
+        return false;
+    }
+    match &a.meta {
+        syn::Meta::Path(p) => p.is_ident("test"),
+        syn::Meta::List(l) => l.path.is_ident("cfg") && l.tokens.to_string() == "test",
+        syn::Meta::NameValue(_) => false,
+    }
+}
+
+fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
+    use syn::Item as I;
+    match item {
+        I::Const(i) => &i.attrs,
+        I::Enum(i) => &i.attrs,
+        I::ExternCrate(i) => &i.attrs,
+        I::Fn(i) => &i.attrs,
+        I::ForeignMod(i) => &i.attrs,
+        I::Impl(i) => &i.attrs,
+        I::Macro(i) => &i.attrs,
+        I::Mod(i) => &i.attrs,
+        I::Static(i) => &i.attrs,
+        I::Struct(i) => &i.attrs,
+        I::Trait(i) => &i.attrs,
+        I::TraitAlias(i) => &i.attrs,
+        I::Type(i) => &i.attrs,
+        I::Union(i) => &i.attrs,
+        I::Use(i) => &i.attrs,
+        _ => &[],
+    }
+}
+
+fn impl_item_attrs(item: &syn::ImplItem) -> &[syn::Attribute] {
+    use syn::ImplItem as I;
+    match item {
+        I::Const(i) => &i.attrs,
+        I::Fn(i) => &i.attrs,
+        I::Type(i) => &i.attrs,
+        I::Macro(i) => &i.attrs,
+        _ => &[],
+    }
+}
+
+/// Issue 1167: remove every test item from `items`, from the items of every inline module and
+/// from every `impl` block among them, and put what was removed in `units`: a removed inline
+/// module as its shell (its content emptied) and, recursively, each item inside it.
+fn strip(items: &mut Vec<syn::Item>, units: &mut Vec<TestUnit>) {
+    let mut kept = Vec::new();
+    for mut item in std::mem::take(items) {
+        if item_attrs(&item).iter().any(is_test_attr) {
+            test_units(item, units);
+            continue;
+        }
+        match &mut item {
+            syn::Item::Mod(m) => {
+                if let Some((_, inner)) = m.content.as_mut() {
+                    strip(inner, units);
+                }
+            }
+            syn::Item::Impl(i) => {
+                let all = std::mem::take(&mut i.items);
+                for ii in all {
+                    if impl_item_attrs(&ii).iter().any(is_test_attr) {
+                        units.push(TestUnit::Impl(ii));
+                    } else {
+                        i.items.push(ii);
+                    }
+                }
+            }
+            _ => {}
+        }
+        kept.push(item);
+    }
+    *items = kept;
+}
+
+/// The units of a removed test item: an inline module as its shell and each item inside it.
+fn test_units(item: syn::Item, units: &mut Vec<TestUnit>) {
+    match item {
+        syn::Item::Mod(mut m) if m.content.is_some() => {
+            let inner = m
+                .content
+                .as_mut()
+                .map(|(_, v)| std::mem::take(v))
+                .unwrap_or_default();
+            units.push(TestUnit::Item(syn::Item::Mod(m)));
+            for i in inner {
+                test_units(i, units);
+            }
+        }
+        other => units.push(TestUnit::Item(other)),
+    }
 }
 
 /// The trailer a worker puts on a commit of a change that alters no behaviour (Issue 1103).
