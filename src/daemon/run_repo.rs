@@ -256,7 +256,15 @@ fn keep(gitdir: &Path, workplace: &Path) -> Result<(), String> {
                 "the project tracks {KEEP}, the folder a worker keeps its artifacts in: rename it in the project"
             ),
             _ => format!("{}: {e}", dir.display()),
-        })
+        })?;
+    // The project's own ignore files come before `info/exclude`: one that takes the folder back
+    // (`!*`) would let an artifact be committed and counted as unsaved.
+    read(gitdir, workplace, &["check-ignore", "-q", &format!("{KEEP}/artifact")]).map_err(|_| {
+        format!(
+            "the project's ignore rules take back {KEEP}, the folder a worker keeps its artifacts in: it must stay ignored"
+        )
+    })?;
+    Ok(())
 }
 
 /// Make the run's repository at `gitdir` and its work tree `workplace` on a new `branch` at the
@@ -722,11 +730,12 @@ mod tests {
         assert!(commit(&gitdir, &wt, "HEAD").is_some());
     }
 
-    /// A project that tracks the kept folder's name (a link elsewhere, a folder of its own) gets no
-    /// run: the kept folder would be outside the work tree, or tracked (Issue 1121).
+    /// A project that tracks the kept folder's name (a link elsewhere, a folder of its own) or whose
+    /// own ignore file takes it back (`!*`) gets no run: the kept folder would be outside the work
+    /// tree, or could be committed and counted as unsaved (Issue 1121).
     #[test]
     fn a_run_is_refused_when_the_project_tracks_the_kept_folder() {
-        for linked in [true, false] {
+        for case in ["link", "folder", "negated"] {
             let dir = tempfile::tempdir().unwrap();
             let repo = dir.path().join("repo");
             let git = |args: &[&str]| {
@@ -743,19 +752,31 @@ mod tests {
             git(&["init", "-q", "-b", "main"]);
             let outside = dir.path().join("outside");
             std::fs::create_dir(&outside).unwrap();
-            if linked {
-                std::os::unix::fs::symlink(&outside, repo.join(KEEP)).unwrap();
-            } else {
-                std::fs::create_dir(repo.join(KEEP)).unwrap();
-                std::fs::write(repo.join(KEEP).join("tracked"), "x").unwrap();
-            }
-            git(&["add", KEEP]);
+            let added = match case {
+                "link" => {
+                    std::os::unix::fs::symlink(&outside, repo.join(KEEP)).unwrap();
+                    KEEP
+                }
+                "folder" => {
+                    std::fs::create_dir(repo.join(KEEP)).unwrap();
+                    std::fs::write(repo.join(KEEP).join("tracked"), "x").unwrap();
+                    KEEP
+                }
+                _ => {
+                    std::fs::write(repo.join(".gitignore"), "!*\n").unwrap();
+                    ".gitignore"
+                }
+            };
+            git(&["add", added]);
             git(&["commit", "-q", "-m", "m"]);
             let (gitdir, wt) = (dir.path().join("git"), dir.path().join("work"));
             let r = create(&repo, &gitdir, &wt, "b", "main", &dir.path().join("hooks"));
-            let e = r.expect_err("a run was made over a tracked kept folder");
-            assert!(e.contains(KEEP), "{e}");
-            assert!(!wt.join(".git").exists(), "the work tree was finished: {e}");
+            let e = r.expect_err(&format!("{case}: a run was made over the kept folder"));
+            assert!(e.contains(KEEP), "{case}: {e}");
+            assert!(
+                !wt.join(".git").exists(),
+                "{case}: the work tree was finished: {e}"
+            );
         }
     }
 
