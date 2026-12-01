@@ -324,6 +324,26 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
         .collect();
     let views = views(&c, &all, &ready, &one_off, &pull_requests);
     let top = top(&c, &all);
+    // Issue 1192: the words of the bands that are lists, beside them.
+    let empty = |list: &Value, key: &str| {
+        if arr(list).is_empty() {
+            json!(c.w.get(key))
+        } else {
+            Value::Null
+        }
+    };
+    let one_off_words = json!({"heading": c.w.get("tab.one_off"),
+                               "none": empty(&one_off, "one_off.none")});
+    let pull_requests_words = json!({"heading": c.w.get("tab.prs"),
+                                     "none": empty(&pull_requests, "pr.none")});
+    let others_words = json!({"more": match others_more.as_u64() {
+        Some(k) if k > 0 => json!(c.w.fill("list.more", &[n(k)])),
+        _ => Value::Null,
+    }});
+    let views_words = json!({"heading": c.w.get("col.more"),
+                             "history": c.w.get("tab.history")});
+    let projects_words = json!({"heading": c.w.get("projects.all")});
+    let projects = project_rows(&c, &ranges, &failures);
     json!({
         "top": top,
         "answers": answers,
@@ -333,15 +353,32 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
         "ranges": ranges,
         "others": others,
         "others_more": others_more,
+        "others_words": others_words,
         "ready": ready,
         "one_off": one_off,
+        "one_off_words": one_off_words,
         "pull_requests": pull_requests,
+        "pull_requests_words": pull_requests_words,
         "views": views,
-        "projects": project_rows(&c),
+        "views_words": views_words,
+        "projects": projects,
+        "projects_words": projects_words,
     })
 }
 
-fn project_rows(c: &Ctx) -> Value {
+/// The range a project's entry shows (Issue 1192; screen.md section 2): the first of its ranges
+/// not ended, active before paused before proposed, the newest id first within each.
+fn shown_range<'r>(ranges: &'r [Value], slug: &str, statuses: &[&str]) -> Option<&'r Value> {
+    statuses.iter().find_map(|s| {
+        ranges
+            .iter()
+            .filter(|r| r["project"] == slug && r["status"] == *s)
+            .max_by_key(|r| r["id"].as_i64().unwrap_or(0))
+    })
+}
+
+fn project_rows(c: &Ctx, ranges: &Value, failures: &Value) -> Value {
+    let ranges = arr(ranges);
     let rows: Vec<Value> = c
         .projects
         .iter()
@@ -363,7 +400,50 @@ fn project_rows(c: &Ctx) -> Value {
                 )),
                 _ => Value::Null,
             };
-            json!({"slug": slug, "repo": repo, "shared_with": others, "heading_words": heading})
+            // Issue 1192: the entry's range, budget and state line, a proposal waiting beside its
+            // range, and the words for a project with no repository recorded.
+            let shown = shown_range(ranges, slug, &["active", "paused", "proposed"]);
+            let of = |k: &str| shown.map_or(Value::Null, |r| r[k].clone());
+            let proposal = match shown {
+                Some(r) if r["status"] != "proposed" => shown_range(ranges, slug, &["proposed"])
+                    .map_or(Value::Null, |p| {
+                        json!({"range_id": p["id"], "range_words": p["heading"],
+                               "status_words": p["status_words"]})
+                    }),
+                _ => Value::Null,
+            };
+            let needs = arr(&c.st["pending"])
+                .iter()
+                .filter(|p| {
+                    p["status"] == "escalated"
+                        && c.project_of_pending(p).as_deref() == Some(slug.as_str())
+                })
+                .count();
+            let failed = arr(&failures["rows"])
+                .iter()
+                .filter(|r| r["project"] == slug.as_str())
+                .count();
+            let mut parts = Vec::new();
+            if needs > 0 {
+                parts.push(c.w.fill("tab.mark_needs_you", &[n(needs)]));
+            }
+            if failed > 0 {
+                parts.push(c.w.fill("tab.mark_failed", &[n(failed)]));
+            }
+            let state_words = if parts.is_empty() {
+                Value::Null
+            } else {
+                json!(parts.join(" \u{b7} "))
+            };
+            let no_repo = if repo.is_none() {
+                json!(c.w.get("notready.no_repo"))
+            } else {
+                Value::Null
+            };
+            json!({"slug": slug, "repo": repo, "shared_with": others, "heading_words": heading,
+                   "no_repo_words": no_repo, "range_id": of("id"), "range_words": of("heading"),
+                   "status_words": of("status_words"), "budget_words": of("budget_words"),
+                   "proposal": proposal, "state_words": state_words})
         })
         .collect();
     json!(rows)
@@ -749,7 +829,30 @@ fn failures(c: &Ctx) -> (Value, Value) {
     };
     let mut band = list(band, 2);
     band["heading_words"] = json!(c.w.get("band.whole"));
-    (band, list(tasks, 3))
+    let mut tasks = list(tasks, 3);
+    // Issue 1192: the heading and the fold line's words. The stuck rows past the cap are named by
+    // their projects, each once, in the rows' order.
+    let more = tasks["more"].as_u64().unwrap_or(0);
+    let stuck = tasks["more_unattended"].as_u64().unwrap_or(0);
+    let mut where_: Vec<String> = Vec::new();
+    for r in arr(&tasks["rows"]).iter().skip(arr(&tasks["shown"]).len()) {
+        if r["unattended"] == true
+            && let Some(p) = str_of(&r["project"])
+            && !where_.iter().any(|w| w == p)
+        {
+            where_.push(p.to_string());
+        }
+    }
+    tasks["words"] = json!({
+        "heading": c.w.get("fail.title"),
+        "more": if more > 0 { json!(c.w.fill("list.more", &[n(more)])) } else { Value::Null },
+        "more_stuck": if stuck > 0 {
+            json!(c.w.fill("fail.fold_stuck", &[n(stuck), ("x", where_.join(", "))]))
+        } else {
+            Value::Null
+        },
+    });
+    (band, tasks)
 }
 
 fn place_words(c: &Ctx, place: &str) -> String {
@@ -1039,6 +1142,11 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
             "approved_by": r["approved_by"], "approved_at": r["approved_at"],
             "ended_reason": r["ended_reason"], "budget": r["budget"], "used": r["used"],
         });
+        // Issue 1192: the tasks of this range not closed (`runs[]` holds only those).
+        let open_runs = arr(&c.st["runs"])
+            .iter()
+            .filter(|run| !r["id"].is_null() && run["range_id"] == r["id"])
+            .count();
         flagged.push(flag);
         out.push(json!({
             "id": r["id"], "project": project, "status": status,
@@ -1055,6 +1163,12 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
             },
             "approve": approve,
             "change": change,
+            "open_runs": open_runs,
+            "open_runs_words": if open_runs > 0 {
+                json!(c.w.fill("range.open_tasks", &[n(open_runs)]))
+            } else {
+                Value::Null
+            },
         }));
     }
     let sel = (0..out.len())
@@ -1304,10 +1418,23 @@ fn one_off(c: &Ctx) -> Value {
                 );
                 (4, words, term.map_or(Value::Null, |t| t["since"].clone()))
             };
+            // Issue 1192: the row's state by name, its kind in words, and "Show its history".
+            let state = match rank {
+                0 => "launch_failed",
+                1 => "anomaly",
+                2 => "needs_you",
+                _ => "other",
+            };
+            let kind_words = match str_of(&r["kind"]) {
+                Some(k @ ("code" | "document")) => json!(c.w.get(&format!("task.kind.{k}"))),
+                _ => Value::Null,
+            };
             let row = json!({
                 "task_id": task, "project": r["project"], "title": r["title"],
                 "ref": c.reference(&str_of(&r["project"]).map(String::from), &r["issue"]),
                 "words": words, "age_s": c.age_s(&at), "status": r["status"],
+                "state": state, "kind": r["kind"], "kind_words": kind_words,
+                "history": control(c, "act.history", Value::Null),
             });
             // Within a rank, by the age shown: the time of the state's own record.
             let order = c.ms(&at).or_else(|| c.ms(&r["since"])).unwrap_or(0);
@@ -1352,11 +1479,52 @@ fn pull_requests(c: &Ctx) -> Value {
                 (_, Some("passed")) => (2, "pr.checks_passed"),
                 _ => (2, "pr.open"),
             };
+            // Issue 1192: the merge state's words (a class makibad does not name, `other:<status>`,
+            // is shown as GitHub wrote it), each merge order's words, and "also under".
+            let merge_state_words = match str_of(&p["merge_state"]) {
+                Some(k @ ("ready" | "behind" | "conflict" | "blocked" | "unknown" | "draft")) => {
+                    json!(c.w.get(&format!("pr.merge.{k}")))
+                }
+                Some(s) => json!(s.strip_prefix("other:").unwrap_or(s)),
+                None => Value::Null,
+            };
+            let merge_order: Vec<Value> = arr(&p["merge_order"])
+                .iter()
+                .map(|o| {
+                    let mut o = o.clone();
+                    let key = if o["after"] == "issue" {
+                        "pr.order.issue"
+                    } else {
+                        "pr.order.pr"
+                    };
+                    o["words"] = match o["number"].as_i64() {
+                        Some(nr) => json!(c.w.fill(key, &[n(nr)])),
+                        None => Value::Null,
+                    };
+                    o["landed_words"] = if o["landed"] == true {
+                        json!(c.w.get("place.merged"))
+                    } else {
+                        Value::Null
+                    };
+                    o
+                })
+                .collect();
+            let merge_order = if p["merge_order"].is_array() {
+                json!(merge_order)
+            } else {
+                p["merge_order"].clone()
+            };
+            let also = if projects.len() > 1 {
+                json!(c.w.fill("shared.also", &[("x", projects[1..].join(", "))]))
+            } else {
+                Value::Null
+            };
             let row = json!({
                 "ref": reference, "repo": repo, "pr": p["pr"], "title": p["title"],
                 "task_id": p["task_id"], "projects": projects, "words": c.w.get(key),
                 "ci": p["ci"], "state": p["state"], "merged_by": p["merged_by"],
-                "merge_state": p["merge_state"], "merge_order": p["merge_order"],
+                "merge_state": p["merge_state"], "merge_state_words": merge_state_words,
+                "merge_order": merge_order, "also_words": also,
             });
             (rank, idx, row)
         })
@@ -1403,16 +1571,38 @@ fn views(c: &Ctx, failures: &[Value], ready: &Value, one_off: &Value, prs: &Valu
         .iter()
         .filter(|r| r["ci"] == "failed" && r["state"] == "open")
         .count();
+    // Issue 1192: each view's name.
+    let named = |mut v: Value, key: &str| {
+        v["words"] = json!(c.w.get(key));
+        v
+    };
+    let counted = |count: usize, key: &str| {
+        if count > 0 {
+            json!(c.w.fill(key, &[n(count)]))
+        } else {
+            Value::Null
+        }
+    };
     let mut out = BTreeMap::new();
-    out.insert("failures", view(f, f, 0));
+    out.insert("failures", named(view(f, f, 0), "tab.failures"));
     // The Issues view: the ready count, with the Issues not ready and the projects not
     // checked counted apart (screen.md 3.1, "14 · not ready 5 · 1 project unchecked").
-    let mut issues = view(arr(&ready["rows"]).len(), 0, 0);
-    issues["not_ready"] = json!(arr(&ready["not_ready"]).len());
-    issues["unchecked"] = json!(arr(&ready["unranked"]).len());
+    let mut issues = named(view(arr(&ready["rows"]).len(), 0, 0), "tab.issues");
+    let not_ready = arr(&ready["not_ready"]).len();
+    let unchecked = arr(&ready["unranked"]).len();
+    issues["not_ready"] = json!(not_ready);
+    issues["unchecked"] = json!(unchecked);
+    issues["not_ready_words"] = counted(not_ready, "issues.not_ready");
+    issues["unchecked_words"] = counted(unchecked, "issues.unchecked");
     out.insert("issues", issues);
-    out.insert("one_off", view(oo.len(), oo_failed, oo_wait));
-    out.insert("pull_requests", view(p.len(), p_failed, 0));
+    out.insert(
+        "one_off",
+        named(view(oo.len(), oo_failed, oo_wait), "tab.one_off"),
+    );
+    out.insert(
+        "pull_requests",
+        named(view(p.len(), p_failed, 0), "tab.prs"),
+    );
     json!(out)
 }
 

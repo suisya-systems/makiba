@@ -174,3 +174,16 @@ hist.closed.completed	Closed
 hist.closed.abandoned	Abandoned
 task.kind.document	document task
 task.kind.code	code task
+one_off.none	No one-off task
+pr.none	No pull request
+pr.merge.ready	can merge
+pr.merge.behind	behind its base
+pr.merge.conflict	conflicts with its base
+pr.merge.blocked	GitHub blocks its merge
+pr.merge.unknown	not yet known whether it can merge
+pr.merge.draft	draft
+pr.order.issue	after Issue #{n}
+pr.order.pr	after pull request #{n}
+issues.not_ready	not ready {n}
+projects.all	All repositories
+range.open_tasks	{n} tasks not closed

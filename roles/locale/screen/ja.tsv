@@ -141,3 +141,17 @@ hist.closed.completed	終了
 hist.closed.abandoned	放棄
 task.kind.document	文書タスク
 task.kind.code	コードタスク
+shared.also	{x} にも該当
+one_off.none	単発の作業はありません
+pr.none	プルリクエストはありません
+pr.merge.ready	マージ可能
+pr.merge.behind	ベースより遅れている
+pr.merge.conflict	ベースと競合
+pr.merge.blocked	GitHub がマージを止めている
+pr.merge.unknown	マージできるか未確定
+pr.merge.draft	ドラフト
+pr.order.issue	Issue #{n} の後
+pr.order.pr	プルリクエスト #{n} の後
+issues.not_ready	まだ着手できない {n} 件
+projects.all	すべてのリポジトリ
+range.open_tasks	未完了のタスク {n} 件
