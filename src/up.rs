@@ -433,18 +433,25 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
     // runs in a terminal of a base on this machine, of this organization or of another that may
     // share the key's place. With the stand-in (`MAKIBA_BASE=stub`) nothing was probed and no
     // base is read.
-    let on_base = match &probe {
-        None => Ok(Vec::new()),
+    let scan_base = || match &probe {
+        None => BaseScan::not_read(),
         Some(_) => base_agents_that_may_read(&dir),
     };
-    let needs_person = approval_key(&dir, on_base);
+    let (needs_person, pass) = approval_key(&dir, &scan_base);
     // Issue 664: what needs the person reaches the secretary as a notice and the person as a
     // pending entry, written here, before makibad starts or beside a running one. A failed write
-    // does not stop `up`, as nothing in the key step does.
+    // does not stop `up`, as nothing in the key step does. Issue 949: the entry carries the case
+    // a pass lets past, when the step gives one.
     if !needs_person.is_empty()
         && let Err((_, e)) = with_ledger(&dir, |w| {
-            daemon::door::up_needs_person(w, "approval_key", &needs_person, None)
-                .map_err(|e| (ErrorKind::Internal, e.to_string()))
+            daemon::door::up_needs_person_pass(
+                w,
+                "approval_key",
+                &needs_person,
+                None,
+                pass.as_ref(),
+            )
+            .map_err(|e| (ErrorKind::Internal, e.to_string()))
         })
     {
         eprintln!(
@@ -556,9 +563,17 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
 /// The approval key (Issue 590, docs/design/acceptance-approval.md section 3): kept private when
 /// it exists, made when it is absent and nothing that could read it runs, its line printed. `up`
 /// goes on whatever happens here: without the key no approval can be signed. `on_base`: the
-/// agents running on a base of this machine that may read it (`base_agents_that_may_read`).
-/// Returns the lines printed that leave the person something to do (Issue 664), in order.
-fn approval_key(dir: &Path, on_base: Result<Vec<String>, String>) -> Vec<String> {
+/// agents running on a base of this machine that may read it (`base_agents_that_may_read`),
+/// scanned by `scan_base`, which may be called again. Returns the lines printed that leave the
+/// person something to do (Issue 664), in order, and the case a pass of the person lets past
+/// (Issue 949), when the scan refuses a key that is absent.
+fn approval_key(
+    dir: &Path,
+    scan_base: &dyn Fn() -> BaseScan,
+) -> (Vec<String>, Option<serde_json::Value>) {
+    let base = scan_base();
+    let on_base = &base.agents;
+    let mut pass = None;
     let key = crate::cli::approval_key_path();
     let staging = crate::cli::approval_staging_path();
     let way = "run makiba down --secretary, then makiba up";
@@ -618,8 +633,77 @@ fn approval_key(dir: &Path, on_base: Result<Vec<String>, String>) -> Vec<String>
                 Err(e) => say(format!("approval key: warning: {e}"), false, true),
             }
         }
-        Ok(false) => match approval_refusal(dir, &on_base, &lacking) {
-            Some(why) => say(format!("approval key: not made: {why}; {way}"), false, true),
+        Ok(false) => match approval_refusal(dir, on_base, &lacking) {
+            // Issue 949: the case the person may pass, or the pass of it they gave.
+            Some(why) => {
+                let case = up_case_of(dir, &base, &key);
+                let sum = case["case_sum"].as_str().unwrap_or_default().to_string();
+                match unclaimed_up_pass(dir, &sum) {
+                    None => {
+                        say(format!("approval key: not made: {why}; {way}"), false, true);
+                        pass = Some(case);
+                    }
+                    Some(event) => {
+                        // The scan again, the base too: the case passed must be the one now.
+                        let again = up_case_of(dir, &scan_base(), &key);
+                        let claimed = if again["case_sum"] != case["case_sum"] {
+                            Err("the scan changed since it was given".to_string())
+                        } else {
+                            with_ledger(dir, |w| {
+                                claim_up_pass(w, event, &sum, &key)
+                                    .map_err(|e| (ErrorKind::Internal, e))
+                            })
+                            .map_err(|(_, e)| e)
+                        };
+                        match claimed {
+                            Err(e) => {
+                                say(
+                                    format!(
+                                        "approval key: not made: {why}; the pass {event} was not \
+                                         claimed: {e}; {way}"
+                                    ),
+                                    false,
+                                    true,
+                                );
+                                pass = Some(again);
+                            }
+                            Ok(()) => match person_key::make_approval(&key, &staging) {
+                                Ok(true) => {
+                                    let how = format!("created by the person's pass {event}");
+                                    let (line, failed) = signer(&how);
+                                    say(line, failed, failed);
+                                    if let Err(e) = record_passed_key(dir, &key, &why, event) {
+                                        say(
+                                            format!(
+                                                "approval key: made by the person's pass {event} \
+                                                 but approval_key_made was not recorded: {e}"
+                                            ),
+                                            true,
+                                            true,
+                                        );
+                                    }
+                                }
+                                made => {
+                                    let e = match made {
+                                        Err(e) => e.to_string(),
+                                        _ => "another call put its key in place first".into(),
+                                    };
+                                    say(
+                                        format!(
+                                            "approval key: cannot make {}: {e}; the pass {event} \
+                                             is spent",
+                                            key.display()
+                                        ),
+                                        true,
+                                        true,
+                                    );
+                                    pass = Some(again);
+                                }
+                            },
+                        }
+                    }
+                }
+            }
             None => match person_key::make_approval(&key, &staging) {
                 // False: another call's link put its key in place first (Issue 700).
                 Ok(made) => {
@@ -643,7 +727,87 @@ fn approval_key(dir: &Path, on_base: Result<Vec<String>, String>) -> Vec<String>
         },
         Err(e) => say(format!("approval key: {e}"), true, true),
     }
-    needs
+    (needs, pass)
+}
+
+/// The case of `up`'s approval key stop for the scan of the base `base` (Issue 949).
+fn up_case_of(dir: &Path, base: &BaseScan, key: &Path) -> serde_json::Value {
+    let scan = approval_scan(dir, base, key).join("\n");
+    crate::stop_pass::up_case(&resolved(key), &scan)
+}
+
+/// The person's newest `stop_passed` of holder `up` whose case sum is `sum`, that no
+/// `stop_pass_used` claims (stop-pass.md section 5.2).
+const UP_PASS: &str = "SELECT p.id FROM events p
+     WHERE p.kind = 'stop_passed' AND p.actor = 'person'
+       AND json_extract(p.payload_json, '$.holder') = 'up'
+       AND json_extract(p.payload_json, '$.case_sum') = ?1
+       AND NOT EXISTS (SELECT 1 FROM events u WHERE u.kind = 'stop_pass_used'
+                         AND json_extract(u.payload_json, '$.pass_event') = p.id)
+     ORDER BY p.id DESC LIMIT 1";
+
+/// `UP_PASS` read on a read-only connection; none when the ledger cannot be read.
+fn unclaimed_up_pass(dir: &Path, sum: &str) -> Option<i64> {
+    use rusqlite::OptionalExtension;
+    read_only(dir)?
+        .query_row(UP_PASS, [sum], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten()
+}
+
+/// Claim the pass `event` of the case `sum` (Issue 949), in the caller's transaction, before the
+/// key is made: it must still be the person's unclaimed pass of that case; `stop_pass_used` names
+/// it and the key's path. A crash or a failure after this commits leaves the pass spent.
+fn claim_up_pass(w: &StateWriter, event: i64, sum: &str, key: &Path) -> Result<(), String> {
+    use rusqlite::OptionalExtension;
+    let found: Option<i64> = w
+        .conn()
+        .query_row(UP_PASS, [sum], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if found != Some(event) {
+        return Err(format!(
+            "it is not the person's unclaimed pass of this case (found {found:?})"
+        ));
+    }
+    w.append_event(&crate::db::writer::NewEvent {
+        kind: "stop_pass_used",
+        actor: Some("makibad"),
+        payload: Some(&serde_json::json!({
+            "pass_event": event, "holder": crate::stop_pass::HOLDER_UP, "case_sum": sum,
+            "where": {"key": resolved(key)},
+        })),
+        ..Default::default()
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Record the key made by the person's pass `event` (Issue 949) as `approval-key --make` records
+/// its own: `approval_key_made`, actor `person`, with the refusal the scan gave (`scan`) and the
+/// pass.
+fn record_passed_key(dir: &Path, key: &Path, why: &str, event: i64) -> Result<(), String> {
+    let mut payload =
+        serde_json::json!({"path": key.to_string_lossy(), "scan": why, "pass": event});
+    match crate::cli::approval_signer_line(key) {
+        Ok(line) => payload["public"] = line.into(),
+        Err(e) => {
+            payload["public"] = serde_json::Value::Null;
+            payload["public_error"] = e.into();
+        }
+    }
+    with_ledger(dir, |w| {
+        w.append_event(&crate::db::writer::NewEvent {
+            kind: "approval_key_made",
+            actor: Some("person"),
+            payload: Some(&payload),
+            ..Default::default()
+        })
+        .map_err(|e| (ErrorKind::Internal, e.to_string()))
+    })
+    .map(|_| ())
+    .map_err(|(_, e)| e)
 }
 
 /// The live agents whose settings do not deny the approval key `key`, as the ledger of `dir`
@@ -711,40 +875,76 @@ fn organization(dir: &Path) -> String {
 /// base. One that does not (the base's own holder, or a real base failing) is skipped, with a
 /// line, only when a session that answered names the process serving it in its `server.status`
 /// (`vouched`); otherwise it is an error, so a failing real base never lets the key be made.
-fn base_agents_that_may_read(dir: &Path) -> Result<Vec<String>, String> {
+///
+/// Issue 949: the scan goes on past a session it cannot read, so its lines (`BaseScan::lines`)
+/// name every session, agent and socket; `agents` is the first failure, as before.
+fn base_agents_that_may_read(dir: &Path) -> BaseScan {
     let timeout = Duration::from_secs(5);
+    let mut lines = Vec::new();
+    let mut failed: Option<String> = None;
     let mut per_session = Vec::new();
     // The pids each session that answered names, by session.
     let mut named: Vec<(String, Vec<u32>)> = Vec::new();
     // The sockets that did not answer as the base: (socket, the hello error).
     let mut unanswered = Vec::new();
-    for session in base::sessions()? {
+    let sessions = match base::sessions() {
+        Ok(s) => s,
+        Err(e) => {
+            lines.push(format!("sessions: cannot list: {e}"));
+            return BaseScan {
+                lines,
+                agents: Err(e),
+            };
+        }
+    };
+    for session in sessions {
         let socket = base::session_socket(&session);
         // Only a socket nothing listens at, or one gone, is a stopped session: the base's own
         // error names every failure to connect alike, so the socket is tried here first.
         if let Err(e) = crate::transport::connect(&socket) {
             if stopped_session(e.kind()) {
+                lines.push(format!("session {session}: stopped"));
                 continue;
             }
-            return Err(format!("cannot connect to session {session}: {e}"));
+            lines.push(format!("session {session}: cannot connect: {e}"));
+            failed.get_or_insert(format!("cannot connect to session {session}: {e}"));
+            continue;
         }
         let the_base = base::connect_session(&session, timeout);
         if let Err(e) = the_base.hello() {
+            lines.push(format!(
+                "session {session}: did not answer hello as the base"
+            ));
             unanswered.push((socket, e));
             continue;
         }
         match the_base.list_session() {
-            Ok(ts) => per_session.push((session.clone(), ts)),
+            Ok(ts) => {
+                lines.push(format!("session {session}: listed"));
+                per_session.push((session.clone(), ts));
+            }
             Err(e) => {
-                return Err(format!(
+                lines.push(format!("session {session}: cannot list its terminals: {e}"));
+                failed.get_or_insert(format!(
                     "cannot list the terminals of session {session}: {e}"
                 ));
+                continue;
             }
         }
         if let Ok(status) = base::server_status(&socket, timeout) {
             named.push((session, vouched(&status)));
         }
     }
+    let conn = read_only(dir);
+    let key = crate::cli::approval_key_path();
+    let settings = dir.join("settings");
+    let denies = |spawn: &str| {
+        conn.as_ref().is_some_and(|c| {
+            person_key::launch_denies_approval(c, &settings, spawn, &key).unwrap_or(false)
+        })
+    };
+    let agents = agents_that_may_read(&per_session, &organization(dir), &denies);
+    lines.extend(agents.iter().map(|a| format!("may read: {a}")));
     let all_named = || {
         let pids: Vec<String> = named
             .iter()
@@ -759,36 +959,95 @@ fn base_agents_that_may_read(dir: &Path) -> Result<Vec<String>, String> {
     for (socket, e) in unanswered {
         let pid = base::socket_server_pid(&socket);
         match (pid, vouched_by(pid, &named)) {
-            (Some(pid), Some(session)) => println!(
-                "approval key: skipped {}: it did not answer hello as the base ({e}); its server \
-                 (pid {pid}; the bases name: {}) belongs to the base of session {session}",
-                socket.display(),
-                all_named()
-            ),
-            _ => {
-                return Err(format!(
-                    "cannot tell whether {} is a base: it did not answer hello as the base ({e}), \
-                     and no base of this machine names its server (pid {}; the bases name: {})",
+            (Some(pid), Some(session)) => {
+                println!(
+                    "approval key: skipped {}: it did not answer hello as the base ({e}); its \
+                     server (pid {pid}; the bases name: {}) belongs to the base of session \
+                     {session}",
                     socket.display(),
-                    pid.map_or("unknown".to_string(), |p| p.to_string()),
+                    all_named()
+                );
+                lines.push(format!(
+                    "skipped {}: its server (pid {pid}) belongs to the base of session {session}",
+                    socket.display()
+                ));
+            }
+            _ => {
+                let pid = pid.map_or("unknown".to_string(), |p| p.to_string());
+                lines.push(format!(
+                    "not a known base: {} (pid {pid})",
+                    socket.display()
+                ));
+                failed.get_or_insert(format!(
+                    "cannot tell whether {} is a base: it did not answer hello as the base ({e}), \
+                     and no base of this machine names its server (pid {pid}; the bases name: {})",
+                    socket.display(),
                     all_named()
                 ));
             }
         }
     }
-    let conn = read_only(dir);
-    let key = crate::cli::approval_key_path();
-    let settings = dir.join("settings");
-    let denies = |spawn: &str| {
-        conn.as_ref().is_some_and(|c| {
-            person_key::launch_denies_approval(c, &settings, spawn, &key).unwrap_or(false)
-        })
-    };
-    Ok(agents_that_may_read(
-        &per_session,
-        &organization(dir),
-        &denies,
-    ))
+    BaseScan {
+        lines,
+        agents: failed.map_or(Ok(agents), Err),
+    }
+}
+
+/// What `base_agents_that_may_read` found (Issue 949): its lines for the scan snapshot, in
+/// order, and the agents that may read the key, or the first failure to tell.
+struct BaseScan {
+    lines: Vec<String>,
+    agents: Result<Vec<String>, String>,
+}
+
+impl BaseScan {
+    /// With the stand-in base (`MAKIBA_BASE=stub`) no base is read.
+    fn not_read() -> BaseScan {
+        BaseScan {
+            lines: vec!["base: not read (the stand-in base)".into()],
+            agents: Ok(Vec::new()),
+        }
+    }
+}
+
+/// The scan snapshot of the approval key step (Issue 949, stop-pass.md section 5.2): every reason
+/// in a fixed order, none stopping the rest: whether makibad runs; the base's lines (`base`); the
+/// live agents of the ledger launched without the key's deny rule; the key's resolved path.
+fn approval_scan(dir: &Path, base: &BaseScan, key: &Path) -> Vec<String> {
+    let mut lines = vec![match daemon_running(dir) {
+        Ok(true) => "makibad: running".to_string(),
+        Ok(false) => "makibad: not running".to_string(),
+        Err((_, e)) => format!("makibad: cannot tell: {e}"),
+    }];
+    lines.extend(base.lines.iter().cloned());
+    let ledger = dir.join("state.db");
+    if ledger.exists() {
+        match rusqlite::Connection::open_with_flags(
+            &ledger,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(|e| e.to_string())
+        .and_then(|c| {
+            person_key::agents_without_approval_deny(&c, &dir.join("settings"), key)
+                .map_err(|e| e.to_string())
+        }) {
+            Ok(ids) => lines.extend(
+                ids.iter()
+                    .map(|id| format!("launched without its deny rule: {id}")),
+            ),
+            Err(e) => lines.push(format!("ledger agents: cannot read: {e}")),
+        }
+    }
+    lines.push(format!("key: {}", resolved(key)));
+    lines
+}
+
+/// The key's path as the case names it: absolute, as `launch_denies_approval` reads it.
+fn resolved(key: &Path) -> String {
+    std::path::absolute(key)
+        .unwrap_or_else(|_| key.to_path_buf())
+        .display()
+        .to_string()
 }
 
 /// The processes a core vouches for as its own (Issue 672): its pid, and each holder that is
@@ -1025,7 +1284,7 @@ fn approval_key_make() -> Result<(), Failure> {
     let on_base = if std::env::var("MAKIBA_BASE").as_deref() == Ok("stub") {
         Ok(Vec::new())
     } else {
-        base_agents_that_may_read(&dir)
+        base_agents_that_may_read(&dir).agents
     };
     let scan = approval_refusal(&dir, &on_base, &lacking_deny(&dir, &key));
     match &scan {

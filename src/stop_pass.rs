@@ -14,6 +14,14 @@ const GATE_FIELDS: &[&str] = &["repo", "pr", "head", "verdict", "reason_sum"];
 /// The texts of the gate's case, in the order they are shown.
 const GATE_TEXTS: &[&str] = &["reason"];
 
+/// `makiba up`'s approval key step's holder (stop-pass.md sections 4 and 5.2, Issue 949).
+pub const HOLDER_UP: &str = "up";
+
+/// The fields of `up`'s case, in the order they are shown.
+const UP_FIELDS: &[&str] = &["subject", "key", "scan_sum"];
+/// The texts of `up`'s case, in the order they are shown.
+const UP_TEXTS: &[&str] = &["scan"];
+
 /// The SHA-256 of `text`, in hex.
 pub fn sha256_hex(text: &str) -> String {
     Sha256::digest(text.as_bytes())
@@ -23,7 +31,22 @@ pub fn sha256_hex(text: &str) -> String {
 }
 
 fn order(holder: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
-    (holder == HOLDER_GATE).then_some((GATE_FIELDS, GATE_TEXTS))
+    match holder {
+        HOLDER_GATE => Some((GATE_FIELDS, GATE_TEXTS)),
+        HOLDER_UP => Some((UP_FIELDS, UP_TEXTS)),
+        _ => None,
+    }
+}
+
+/// The `pass` object of `makiba up`'s approval key stop (Issue 949): the subject `approval_key`,
+/// the key's resolved path `key`, and `scan`, the scan snapshot's lines, whose SHA-256 is
+/// `scan_sum`.
+pub fn up_case(key: &str, scan: &str) -> Value {
+    let case = json!({"subject": "approval_key", "key": key, "scan_sum": sha256_hex(scan)});
+    let texts = json!({"scan": scan});
+    let text = case_text(HOLDER_UP, &case, &texts).unwrap_or_default();
+    json!({"holder": HOLDER_UP, "case": case, "texts": texts, "case_sum": sha256_hex(&text),
+           "case_text": text})
 }
 
 /// The lines shown for `case` and `texts` of `holder`: one `name: value` line per field in the
@@ -102,6 +125,15 @@ mod tests {
         assert_eq!(check(&p), Ok(()));
         assert_eq!(p["case"]["repo"], json!("o/r"));
         p["texts"]["reason"] = json!("other");
+        assert!(check(&p).is_err());
+    }
+
+    #[test]
+    fn an_up_case_checks_and_an_altered_scan_does_not() {
+        let mut p = up_case("/k", "makibad: running\nkey: /k");
+        assert_eq!(check(&p), Ok(()));
+        assert_eq!(p["case"]["subject"], json!("approval_key"));
+        p["texts"]["scan"] = json!("makibad: not running\nkey: /k");
         assert!(check(&p).is_err());
     }
 }

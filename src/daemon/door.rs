@@ -2158,6 +2158,19 @@ pub(crate) fn up_needs_person(
     lines: &[String],
     kept: Option<UpKept<'_>>,
 ) -> crate::db::Result<i64> {
+    up_needs_person_pass(w, subject, lines, kept, None)
+}
+
+/// `up_needs_person` with the case a pass lets past (Issue 949, `crate::stop_pass::up_case`), or
+/// none: a new entry carries it as `pass`; the entry still open takes it in place of its own, or
+/// loses its own with none. The door passes only the case an entry shows now (`stale` otherwise).
+pub(crate) fn up_needs_person_pass(
+    w: &StateWriter,
+    subject: &str,
+    lines: &[String],
+    kept: Option<UpKept<'_>>,
+    pass: Option<&Value>,
+) -> crate::db::Result<i64> {
     // A record an `up` kept beside the ledger (Issue 695) is taken in once: one that an entry of
     // `up`, whatever its status, has taken in already writes nothing more.
     if let Some(k) = &kept
@@ -2215,7 +2228,9 @@ pub(crate) fn up_needs_person(
                 "UPDATE pending SET context_json = json_patch(context_json, ?1)
                  WHERE id = ?2 AND coalesce(json_extract(context_json, '$.lines_at'), '') <= ?3",
                 params![
-                    json!({"lines": lines, "background": background, "lines_at": at}).to_string(),
+                    json!({"lines": lines, "background": background, "lines_at": at,
+                           "pass": pass})
+                    .to_string(),
                     id,
                     at
                 ],
@@ -2228,11 +2243,14 @@ pub(crate) fn up_needs_person(
         }
         None => {
             let t = up_texts(subject);
-            let context = json!({
+            let mut context = json!({
                 "by": UP_BY, "subject": subject, "to": crate::spec::AGENT_PERSON,
                 "lines": lines, "background": background, "lines_at": at,
                 "if_yes": t.if_yes, "if_no": t.if_no, "recommend": "Yes.", "why": t.why,
             });
+            if let Some(p) = pass {
+                context["pass"] = p.clone();
+            }
             w.conn().execute(
                 "INSERT INTO pending (run_id, kind, question, context_json, status)
                  VALUES (NULL, 'question', ?1, ?2, 'escalated')",
@@ -6347,19 +6365,22 @@ fn stop_pass_in(w: &StateWriter, id: i64, shown: &str) -> Response {
         })
         .map_err(internal)?;
     let case = &pass["case"];
-    let head = case["head"].as_str().unwrap_or_default();
-    person_act(
-        w,
-        task.as_deref(),
-        &format!(
+    let body = if holder == crate::stop_pass::HOLDER_UP {
+        format!(
+            "The person passed makiba up's approval key stop, pending entry {id}, for the key {}: the next makiba up makes the key once if its scan is the one shown; another scan is a new stop.",
+            case["key"].as_str().unwrap_or_default()
+        )
+    } else {
+        let head = case["head"].as_str().unwrap_or_default();
+        format!(
             "The person passed the merge gate's stop, pending entry {id}, {}#{} at {} ({}): ask merge again at this head; the gate lets that one merge through, once. A new head is judged anew.",
             case["repo"].as_str().unwrap_or_default(),
             case["pr"],
             &head[..head.len().min(12)],
             case["verdict"].as_str().unwrap_or_default()
-        ),
-    )
-    .map_err(internal)?;
+        )
+    };
+    person_act(w, task.as_deref(), &body).map_err(internal)?;
     Ok(
         json!({"status": "passed", "pending_id": id, "event": event, "holder": holder,
               "case_sum": sum}),
