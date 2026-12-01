@@ -887,11 +887,12 @@ struct TestUnit {
     kind: UnitKind,
 }
 
-/// An item, or an item of an `impl` block.
+/// An item, or an item of an `impl` block with that block's header (its items emptied), so an
+/// item moved to another block is no longer the same unit.
 #[derive(PartialEq)]
 enum UnitKind {
-    Item(syn::Item),
-    Impl(syn::ImplItem),
+    Item(Box<syn::Item>),
+    Impl(Box<syn::ItemImpl>, Box<syn::ImplItem>),
 }
 
 /// What `strip` collects from a file: its test units, and the path of every inline module.
@@ -976,11 +977,13 @@ fn strip(items: &mut Vec<syn::Item>, path: &mut ModPath, units: &mut Units) {
                 path.pop();
             }
             syn::Item::Impl(i) => {
-                for ii in std::mem::take(&mut i.items) {
+                let all = std::mem::take(&mut i.items);
+                let header = Box::new((*i).clone());
+                for ii in all {
                     if impl_item_attrs(&ii).iter().any(is_test_attr) {
                         units.units.push(TestUnit {
                             path: path.clone(),
-                            kind: UnitKind::Impl(ii),
+                            kind: UnitKind::Impl(header.clone(), Box::new(ii)),
                         });
                     } else {
                         i.items.push(ii);
@@ -1007,7 +1010,7 @@ fn test_units(item: syn::Item, path: &mut ModPath, units: &mut Units) {
             units.mods.push(path.clone());
             units.units.push(TestUnit {
                 path: path[..path.len() - 1].to_vec(),
-                kind: UnitKind::Item(syn::Item::Mod(m)),
+                kind: UnitKind::Item(Box::new(syn::Item::Mod(m))),
             });
             for i in inner {
                 test_units(i, path, units);
@@ -1016,7 +1019,7 @@ fn test_units(item: syn::Item, path: &mut ModPath, units: &mut Units) {
         }
         other => units.units.push(TestUnit {
             path: path.clone(),
-            kind: UnitKind::Item(other),
+            kind: UnitKind::Item(Box::new(other)),
         }),
     }
 }
@@ -1039,8 +1042,10 @@ fn accepted_new(u: &TestUnit, old_mods: &[ModPath], old_names: &BTreeSet<String>
     // Outside a new module, a new name could shadow one an existing test reaches (a glob import
     // of the parent, an extern crate's name): it must be no identifier of the file at the merge
     // base.
-    let fresh = |i: &syn::Ident| in_new_module || !old_names.contains(&i.to_string());
-    let form = match item {
+    let fresh = |i: &syn::Ident| {
+        in_new_module || !old_names.contains(&syn::ext::IdentExt::unraw(i).to_string())
+    };
+    let form = match &**item {
         syn::Item::Fn(f) => {
             in_new_module
                 || (fresh(&f.sig.ident)
@@ -1113,7 +1118,8 @@ struct Names(BTreeSet<String>);
 
 impl<'a> syn::visit::Visit<'a> for Names {
     fn visit_ident(&mut self, i: &'a syn::Ident) {
-        self.0.insert(i.to_string());
+        // A raw identifier (`r#check`) is the same name as `check`.
+        self.0.insert(syn::ext::IdentExt::unraw(i).to_string());
     }
 }
 
@@ -3699,6 +3705,7 @@ mod tests {
             "    use std::cmp::max as add;\n",
             "    fn add(_: i32, _: i32) -> i32 { 3 }\n",
             "    #[test]\n    fn add() {}\n",
+            "    #[test]\n    fn r#add() {}\n",
             "    #[test]\n    fn t() { impl Clone for crate::X { fn clone(&self) -> Self { todo!() } } }\n",
         ] {
             assert!(
@@ -3711,6 +3718,20 @@ mod tests {
             "#[cfg(test)]\nmod tests {\n",
             "#[cfg(test)]\nmacro_rules! assert_eq { ($($t:tt)*) => {}; }\n\n#[cfg(test)]\nmod tests {\n"
         ));
+    }
+
+    /// Issue 1167, diff review round 3: a test item moved from one `impl` block to another, with
+    /// an attribute the edited-test reading does not read, is no longer the same unit.
+    #[test]
+    fn a_test_item_moved_between_impl_blocks_is_not_test_only() {
+        let (_tmp, dir) = repo();
+        let text = |a: &str, b: &str| {
+            format!("pub struct A;\npub struct B;\n\nimpl A {{\n{a}}}\n\nimpl B {{\n{b}}}\n")
+        };
+        let item = "    #[cfg(test )]\n    fn check() {}\n";
+        let base = commit(&dir, "base", &[("src/lib.rs", &text(item, ""))]);
+        let head = commit(&dir, "move", &[("src/lib.rs", &text("", item))]);
+        assert!(!test_only(&dir, &base, &head));
     }
 
     /// Issue 1167: a new test, and a new test module with its own helpers, are test-only.

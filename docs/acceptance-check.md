@@ -162,6 +162,7 @@ Limits:
 - A Rust source file's test items are read only under an outer `#[cfg(test)]` or `#[test]`. A test module in a file of its own, an inner `#![cfg(test)]`, `#[cfg(all(test, ...))]`, `#[tokio::test]`, and test items inside a function body, a trait or an `extern` block are code: such a change is not test-only.
 - A line only added inside an existing test item, or an edit of a test item the edited-test reading does not see (an attribute spelled `#[test ]`, or not at the start of its line), is not test-only either: it needs the person.
 - A new `use` or helper in an existing test module, a test item in an `impl` block, a new macro and a new `impl` are not test-only (they may change what an existing test runs). A macro invocation is not expanded: an existing macro that emits an `impl` is not seen.
+- Name freshness reads the changed file alone. A new test item in a module that another file glob-imports (`pub use helpers::*` re-exported, then `use super::*` in a test module of its own file) can shadow a name that file's tests call, and the gate does not see it; the diff review the gate requires is what reads it.
 - A plain comment changed outside test items beside a real test change is let through: comments are not compiled.
 - Whether a refactor changes behaviour is the reader's judgment, bounded by CI's suite at the head; no test shows it.
 
