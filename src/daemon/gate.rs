@@ -1473,13 +1473,20 @@ fn module_walk(
         };
         for code in &codes {
             for cap in decl.captures_iter(code) {
+                let mut found = false;
                 for child in [
                     format!("{folder}/{}.rs", &cap[1]),
                     format!("{folder}/{}/mod.rs", &cap[1]),
                 ] {
                     if th.contains_key(&child) || tb.contains_key(&child) {
+                        found = true;
                         queue.push((child, false));
                     }
+                }
+                // A module whose file is in neither tree (behind a symlinked folder, say) cannot
+                // be read.
+                if !found {
+                    return None;
                 }
             }
         }
@@ -3652,11 +3659,39 @@ mod tests {
             // Round 8: a name pieced together by `concat!` for a read at run time. Names built
             // otherwise in code (`format!`, `+`, a join of pieces) are the approved known limit.
             "fn t() {\n    let _ = std::fs::read(concat!(\"tests/common/stand\", \"_in.rs\"));\n}\n",
+            // Round 9: a module whose file is in neither tree (a symlinked folder, say).
+            "mod support;\n",
         ] {
             let mut files = vec![("tests/declared.rs", declared)];
             files.extend(stand);
             assert_eq!(kept(&files, &asked, None), asked, "{declared}");
         }
+    }
+
+    /// Issue 1137 (diff review round 9): a module reached through a tracked symlinked folder is
+    /// not in git's tree, so the data file it names keeps its stop.
+    #[test]
+    fn a_module_behind_a_symlinked_folder_keeps_every_helper() {
+        let files = [
+            ("tests/declared.rs", "mod support;\n"),
+            (
+                "support/mod.rs",
+                "pub const F: &str = \"tests/data/cases.json\";\n",
+            ),
+            ("tests/data/cases.json", "{}\n"),
+        ];
+        let (_dir, path, _) = helper_tree(&files);
+        std::os::unix::fs::symlink("../support", path.join("tests/support")).unwrap();
+        run(&path, &["add", "--all"]);
+        run(&path, &["commit", "-q", "-m", "link"]);
+        let sha = run(&path, &["rev-parse", "HEAD"]).trim().to_string();
+        let mut based = vec![Change {
+            path: "tests/data/cases.json".into(),
+            ids: Vec::new(),
+        }];
+        let manifest = vec!["tests/declared.rs".to_string()];
+        referred_helpers(&path, &sha, &sha, &manifest, &mut based);
+        assert_eq!(based.len(), 1, "{based:?}");
     }
 
     /// Issue 1137: `code_only` empties literals and drops comments, and refuses an open one.
