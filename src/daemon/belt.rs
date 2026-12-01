@@ -3143,10 +3143,12 @@ impl Drop for Belt {
     }
 }
 
-/// The range whose read is due, oldest first, with the newest trigger event id and the range's
-/// activation. Due: no read since its proposal, approval, resume or the close of one of its tasks;
-/// a newest read that failed, after `RETRY_MS`; an active range's newest read older than the
-/// interval.
+/// The range whose read is due, with the newest trigger event id and the range's activation. Due:
+/// no read since its proposal, approval, resume or the close of one of its tasks; a newest read
+/// that failed, after `RETRY_MS`; an active range's newest read older than the interval. First the
+/// oldest due range with no complete read since its proposal, approval or resume, then the oldest
+/// due range: an active range due again at every turn does not keep a fresh one unread (Issue
+/// 1139).
 fn due(w: &StateWriter, interval_ms: i64) -> Result<Option<(Spec, i64, Option<i64>)>> {
     type Due = (i64, String, String, Option<String>, String, String, String);
     let ranges: Vec<Due> = {
@@ -3169,6 +3171,7 @@ fn due(w: &StateWriter, interval_ms: i64) -> Result<Option<(Spec, i64, Option<i6
         })?
         .collect::<std::result::Result<_, _>>()?
     };
+    let mut first = None;
     for (id, status, slug, origin, issues, takes, follow_ups) in ranges {
         let trigger: i64 = count(
             w,
@@ -3212,20 +3215,38 @@ fn due(w: &StateWriter, interval_ms: i64) -> Result<Option<(Spec, i64, Option<i6
                     || (status == "active" && age >= interval_ms as f64)
             }
         };
-        if is_due {
-            let listed: Vec<i64> = serde_json::from_str(&issues).unwrap_or_default();
-            let spec = Spec {
-                id,
-                slug,
-                origin,
-                listed,
-                takes: Takes::parse(&takes).unwrap_or_default(),
-                follow_inside: follow_ups == "inside",
-            };
+        if !is_due {
+            continue;
+        }
+        // Fresh: no complete read since its newest proposal, approval or resume.
+        let fresh = count(
+            w,
+            "SELECT NOT EXISTS (SELECT 1 FROM events r WHERE r.kind = 'range_read'
+               AND json_extract(r.payload_json, '$.range_id') = ?1
+               AND json_extract(r.payload_json, '$.complete') = 1
+               AND json_extract(r.payload_json, '$.through') >= (SELECT coalesce(max(e.id), 0)
+                 FROM events e WHERE e.kind IN ('range_proposed', 'range_approved', 'range_resumed')
+                   AND json_extract(e.payload_json, '$.range_id') = ?1))",
+            [id],
+        )? == 1;
+        if !fresh && first.is_some() {
+            continue;
+        }
+        let listed: Vec<i64> = serde_json::from_str(&issues).unwrap_or_default();
+        let spec = Spec {
+            id,
+            slug,
+            origin,
+            listed,
+            takes: Takes::parse(&takes).unwrap_or_default(),
+            follow_inside: follow_ups == "inside",
+        };
+        if fresh {
             return Ok(Some((spec, trigger, activation)));
         }
+        first = Some((spec, trigger, activation));
     }
-    Ok(None)
+    Ok(first)
 }
 
 /// Whether the run of `task` has a `pr_merged` of its current pull request (`current_pr_sql`).
