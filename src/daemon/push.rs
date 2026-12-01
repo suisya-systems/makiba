@@ -139,7 +139,9 @@ pub fn design_wait(c: &rusqlite::Connection, task: &str) -> Result<Option<String
     let approved = |(_, status, answer, by): &(i64, String, Option<String>, Option<String>)| {
         status == "answered"
             && answer.as_deref() == Some("yes")
-            && by.as_deref() == Some(crate::spec::AGENT_PERSON)
+            && by
+                .as_deref()
+                .is_some_and(crate::spec::approved_for_the_person)
     };
     if entries.iter().any(approved) {
         return Ok(None);

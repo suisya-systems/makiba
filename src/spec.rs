@@ -184,6 +184,7 @@ pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
     "lines",
     "lines_at",
     "method",
+    "owner",
     "pass",
     "pr",
     "range_id",
@@ -452,6 +453,16 @@ pub struct DoorError {
 pub const AGENT_SECRETARY: &str = "secretary";
 pub const AGENT_CURATOR: &str = "curator";
 pub const AGENT_PERSON: &str = "person";
+/// The operator (Issue 1201): an outside agent that enters the person's verbs on the person's
+/// behalf with a key of its own; its row has the person's role and this agent id.
+pub const AGENT_OPERATOR: &str = "operator";
+
+/// Whether an entry answered by `by` is an approval of the person's side (Issue 1201): the
+/// owner lets the operator's yes to a design approval, an `edits_tests` entry and makibad's tests
+/// stop line count as the person's. Other approvals read the person's answer alone.
+pub fn approved_for_the_person(by: &str) -> bool {
+    by == AGENT_PERSON || by == AGENT_OPERATOR
+}
 pub const WORKER_AGENT_PREFIX: &str = "w-";
 
 /// The agent id of the worker of `task_id`.

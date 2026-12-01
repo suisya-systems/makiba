@@ -5,8 +5,8 @@
 //! `schema_v5.sql` adds the launch identity to `agents`, `schema_v6.sql` the triggers that keep a
 //! `worker_spawn_verified` to its evidence, `schema_v7.sql` the launch without a run, `schema_v8.sql` the ranges of the belt, `schema_v9.sql` their budgets, `schema_v10.sql`
 //! the status `parked` of a run, `schema_v11.sql` a range's `follow_ups` and `design_ahead`,
-//! `schema_v12.sql` the pending kind `merge`. `open` opens a database with the project's pragmas
-//! and `migrate` brings it to v12.
+//! `schema_v12.sql` the pending kind `merge`, `schema_v13.sql` the ended reason `operator` of a
+//! range. `open` opens a database with the project's pragmas and `migrate` brings it to v13.
 
 use std::fmt;
 use std::path::Path;
@@ -43,6 +43,9 @@ pub const SCHEMA_V11: &str = include_str!("schema_v11.sql");
 /// v12: `pending.kind` `merge`, a landing the person approves (Issue 432). The table is made again
 /// with every row kept.
 pub const SCHEMA_V12: &str = include_str!("schema_v12.sql");
+/// v13: `ranges.ended_reason` `operator`, a range the operator ended (Issue 1209). The table is made
+/// again with every row kept; the script leaves its transaction open, as v10's does.
+pub const SCHEMA_V13: &str = include_str!("schema_v13.sql");
 
 /// A row as a map of column name to value (what the carried Python returned as a dict).
 pub type Row = serde_json::Map<String, Value>;
@@ -148,7 +151,7 @@ fn ddl_of(table: &str) -> String {
     ddl
 }
 
-/// Whether every step of `migrate` is already done: versions 1 to 9 recorded, the session row and
+/// Whether every step of `migrate` is already done: versions 1 to 13 recorded, the session row and
 /// the delivery ledger present. It only reads, so a current ledger is opened without the write
 /// lock (Issue 288).
 fn is_current(conn: &Connection) -> Result<bool> {
@@ -158,12 +161,12 @@ fn is_current(conn: &Connection) -> Result<bool> {
         }
     }
     let (versions, session): (i64, i64) = conn.query_row(
-        "SELECT (SELECT COUNT(DISTINCT version) FROM schema_migrations WHERE version BETWEEN 1 AND 12),
+        "SELECT (SELECT COUNT(DISTINCT version) FROM schema_migrations WHERE version BETWEEN 1 AND 13),
                 (SELECT COUNT(*) FROM org_sessions WHERE id = 1)",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    Ok(versions == 12 && session == 1)
+    Ok(versions == 13 && session == 1)
 }
 
 /// Bring a database to v9: apply v3 to an empty one, upgrade an older one in place, then add v4 to v9.
@@ -265,29 +268,7 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
         )?;
     }
     if done == 0 && rebuild {
-        let checked = conn
-            .execute_batch(SCHEMA_V10)
-            .and_then(|()| {
-                conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
-                    r.get::<_, i64>(0)
-                })
-            })
-            .and_then(|broken| match broken {
-                0 => conn.execute_batch("COMMIT"),
-                n => Err(rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
-                    Some(format!(
-                        "migration v10: {n} rows break a foreign key; nothing was changed"
-                    )),
-                )),
-            });
-        if let Err(e) = checked {
-            if !conn.is_autocommit() {
-                let _ = conn.execute_batch("ROLLBACK");
-            }
-            let _ = conn.pragma_update(None, "foreign_keys", true);
-            return Err(e.into());
-        }
+        checked_rebuild(conn, 10, SCHEMA_V10)?;
     }
     conn.pragma_update(None, "foreign_keys", true)?;
     // v11 only adds columns (Issue 284), in a transaction of its own.
@@ -316,6 +297,47 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
         if !conn.is_autocommit() {
             let _ = conn.execute_batch("ROLLBACK");
         }
+        return Err(e.into());
+    }
+    // v13 makes `ranges` again (Issue 1209), the way v10 makes `runs`.
+    let done: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM schema_migrations WHERE version = 13",
+        [],
+        |r| r.get(0),
+    )?;
+    if done == 0 {
+        checked_rebuild(conn, 13, SCHEMA_V13)?;
+    }
+    conn.pragma_update(None, "foreign_keys", true)?;
+    Ok(())
+}
+
+/// Run `script`, a table rebuild that turns the foreign keys off and leaves its transaction open,
+/// and commit it only when `PRAGMA foreign_key_check` finds no row; otherwise roll back and fail,
+/// leaving the database as it was. The foreign keys are on again on the failing paths; the caller
+/// turns them on after a success.
+fn checked_rebuild(conn: &Connection, version: i64, script: &str) -> Result<()> {
+    let checked = conn
+        .execute_batch(script)
+        .and_then(|()| {
+            conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get::<_, i64>(0)
+            })
+        })
+        .and_then(|broken| match broken {
+            0 => conn.execute_batch("COMMIT"),
+            n => Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
+                Some(format!(
+                    "migration v{version}: {n} rows break a foreign key; nothing was changed"
+                )),
+            )),
+        });
+    if let Err(e) = checked {
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        let _ = conn.pragma_update(None, "foreign_keys", true);
         return Err(e.into());
     }
     Ok(())
@@ -378,7 +400,7 @@ mod tests {
         );
         assert!(!is_current(&conn).unwrap());
         migrate(&mut conn).unwrap();
-        assert_eq!(n(&conn, "SELECT MAX(version) FROM schema_migrations"), 12);
+        assert_eq!(n(&conn, "SELECT MAX(version) FROM schema_migrations"), 13);
         assert_eq!(
             n(
                 &conn,
@@ -416,7 +438,7 @@ mod tests {
         migrate(&mut conn).unwrap();
         migrate(&mut conn).unwrap();
         let n = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(n("SELECT MAX(version) FROM schema_migrations"), 12);
+        assert_eq!(n("SELECT MAX(version) FROM schema_migrations"), 13);
         assert_eq!(n("PRAGMA foreign_keys"), 1);
         assert_eq!(n("SELECT count(*) FROM pragma_foreign_key_check"), 0);
         let row: (String, i64, i64, String, String, Option<f64>, i64) = conn
@@ -518,7 +540,7 @@ mod tests {
         migrate(&mut conn).unwrap();
         assert!(is_current(&conn).unwrap());
         let n = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(n("SELECT MAX(version) FROM schema_migrations"), 12);
+        assert_eq!(n("SELECT MAX(version) FROM schema_migrations"), 13);
         assert_eq!(n("PRAGMA foreign_keys"), 1);
         assert_eq!(n("SELECT count(*) FROM pragma_foreign_key_check"), 0);
         assert_eq!(n("SELECT count(*) FROM run_launch WHERE run_id = 7"), 1);
@@ -601,7 +623,7 @@ mod tests {
         migrate(&mut conn).unwrap();
         assert!(is_current(&conn).unwrap());
         let n = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(n("SELECT MAX(version) FROM schema_migrations"), 12);
+        assert_eq!(n("SELECT MAX(version) FROM schema_migrations"), 13);
         assert_eq!(n("SELECT count(*) FROM ranges"), 1);
         assert_eq!(n("SELECT count(*) FROM range_candidates"), 1);
         let (follow, ahead, waits): (String, i64, Option<String>) = conn

@@ -1435,6 +1435,9 @@ pub const SILENT_DENY_RULES: &[(&str, &str)] = &[
     ("Edit(~/.config/makiba/base/**)", PATH),
     ("Read(~/.config/makiba/person.key)", PATH),
     ("Edit(~/.config/makiba/person.key)", PATH),
+    // Issue 1201: the operator's key, denied as the person key is.
+    ("Read(~/.config/makiba/operator.key)", PATH),
+    ("Edit(~/.config/makiba/operator.key)", PATH),
     ("Read(~/.config/makiba/gate.key)", PATH),
     ("Edit(~/.config/makiba/gate.key)", PATH),
     ("Read(~/.config/makiba/approval.key)", PATH),

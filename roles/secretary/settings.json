@@ -14,6 +14,8 @@
       "Edit(~/.config/makiba/base/**)",
       "Read(~/.config/makiba/person.key)",
       "Edit(~/.config/makiba/person.key)",
+      "Read(~/.config/makiba/operator.key)",
+      "Edit(~/.config/makiba/operator.key)",
       "Read(~/.config/makiba/approval.key)",
       "Edit(~/.config/makiba/approval.key)",
       "Read(~/.config/makiba/approval.key.new/**)",
@@ -114,6 +116,7 @@
         "~/.config/makiba/approval.key",
         "~/.config/makiba/approval.key.new",
         "~/.config/makiba/person.key",
+        "~/.config/makiba/operator.key",
         "~/.config/makiba/gate.key"
       ],
       "denyWrite": [
@@ -124,6 +127,7 @@
         "~/.config/makiba/approval.key",
         "~/.config/makiba/approval.key.new",
         "~/.config/makiba/person.key",
+        "~/.config/makiba/operator.key",
         "~/.config/makiba/gate.key",
         "~/.local/share/makiba"
       ]

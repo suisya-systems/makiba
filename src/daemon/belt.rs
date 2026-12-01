@@ -280,7 +280,11 @@ pub(super) fn range(w: &StateWriter, actor: &str, role: Role, args: &Value) -> R
             if g.status == "ended" {
                 return Err(conflict(format!("range {} has ended already", g.id)));
             }
-            let reason = if role == Role::Person {
+            // Issue 1209: the operator's end is recorded as the operator's, apart from the
+            // person's own; both come with the person's role.
+            let reason = if role == Role::Person && actor == crate::spec::AGENT_OPERATOR {
+                "operator"
+            } else if role == Role::Person {
                 "person"
             } else {
                 "secretary"
@@ -295,14 +299,15 @@ pub(super) fn range(w: &StateWriter, actor: &str, role: Role, args: &Value) -> R
         ))),
     }?;
     if role == Role::Person && action != "propose" {
-        person_told(w, action, args, &r).map_err(db)?;
+        person_told(w, actor, action, args, &r).map_err(db)?;
     }
     Ok(r)
 }
 
 /// The notice of the person's range act to the secretary (Issue 612, belt.md 3.4), in the verb's
 /// transaction after the act stood: the person deals with the secretary only.
-fn person_told(w: &StateWriter, action: &str, args: &Value, r: &Value) -> Result<()> {
+fn person_told(w: &StateWriter, actor: &str, action: &str, args: &Value, r: &Value) -> Result<()> {
+    let who = super::door::who(actor);
     let id = r["id"].as_i64().unwrap_or_default();
     let (slug, at_once): (String, i64) = w.conn().query_row(
         "SELECT p.slug, g.at_once FROM ranges g JOIN projects p ON p.id = g.project_id
@@ -343,12 +348,12 @@ fn person_told(w: &StateWriter, action: &str, args: &Value, r: &Value) -> Result
                 ));
             }
             format!(
-                "The person approved range {id} of project {slug} (at_once {at_once}, merge approval mode {}){replaced}. makibad reads its candidates next and then dispatches; each task's worker reports to you. Tell the person what went in.",
+                "{who} approved range {id} of project {slug} (at_once {at_once}, merge approval mode {}){replaced}. makibad reads its candidates next and then dispatches; each task's worker reports to you. Tell the person what went in.",
                 r["approval_mode"].as_str().unwrap_or("-")
             )
         }
         "resume" => format!(
-            "The person resumed range {id} of project {slug}{reason}{}. makibad reads its candidates again and then dispatches.",
+            "{who} resumed range {id} of project {slug}{reason}{}. makibad reads its candidates again and then dispatches.",
             // Issues 794, 1081: the active and paused ranges the resume replaced.
             r["replaced"]
                 .as_array()
@@ -358,12 +363,12 @@ fn person_told(w: &StateWriter, action: &str, args: &Value, r: &Value) -> Result
                 .collect::<String>()
         ),
         "pause" => format!(
-            "The person paused range {id} of project {slug}{reason}. Nothing new goes in; work already running goes on."
+            "{who} paused range {id} of project {slug}{reason}. Nothing new goes in; work already running goes on."
         ),
         // The end's one notice is `end_told`'s, which names what still runs (Issue 665).
         "end" => return Ok(()),
         "skip" => format!(
-            "The person skipped #{} in range {id} of project {slug}{reason}.",
+            "{who} skipped #{} in range {id} of project {slug}{reason}.",
             r["issue"]
         ),
         _ => return Ok(()),

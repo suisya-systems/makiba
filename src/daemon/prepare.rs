@@ -571,6 +571,7 @@ impl Prepare {
                         crate::cli::person_key_path(),
                         crate::cli::gate_key_path(),
                         crate::cli::approval_key_path(),
+                        crate::cli::operator_key_path(),
                         PathBuf::from(&state_db),
                         PathBuf::from(format!("{state_db}-wal")),
                         PathBuf::from(format!("{state_db}-shm")),
