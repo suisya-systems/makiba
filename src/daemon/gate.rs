@@ -1374,11 +1374,12 @@ pub fn helper_changes(
 /// Issue 1137: keep in `based` (the helpers the base changed, `base_helpers`) only those a
 /// declared test refers to. The declared files must be Rust test targets (`tests/<n>.rs`,
 /// `tests/<n>/main.rs`); from them the walk follows `mod <name>;` declarations by Rust's module
-/// file rules, in the trees of `head` and of `base`, each text read as it is and with its
-/// comments taken out. A helper is referred to when the walk reaches it, or when its file name or
-/// its stem appears in the text of a file the walk read. References that cannot be read
-/// (another kind of declared path, a declared file missing at head, an entry that is no regular
-/// file, text that is not UTF-8, an inline or macro-built module, `#[path]`, `include!`, a
+/// file rules, in the trees of `head` and of `base`, reading declarations in the code alone
+/// (`code_only`: no comment, no literal's contents). A helper is referred to when the walk
+/// reaches it, or when its file name or its stem appears in the text of a file the walk read.
+/// References that cannot be read (another kind of declared path, a declared file missing at
+/// head, an entry that is no regular file, text that is not UTF-8, a comment or literal left
+/// open, an inline or macro-built module, `#[path]` or a `cfg_attr` naming `path`, `include!`, a
 /// folder listed or globbed) and a git that fails keep every helper: the list is then as before.
 pub fn referred_helpers(
     repo: &Path,
@@ -1403,8 +1404,8 @@ pub fn referred_helpers(
     });
 }
 
-/// The files the declared Rust tests reach through `mod` declarations and their texts (each as
-/// it is and without comments); `None` when the references cannot be read or a git fails.
+/// The files the declared Rust tests reach through `mod` declarations and their texts; `None`
+/// when the references cannot be read or a git fails.
 fn module_walk(
     repo: &Path,
     base: &str,
@@ -1431,7 +1432,7 @@ fn module_walk(
         return None;
     }
     let unreadable = regex::Regex::new(
-        r#"\bmod\s+(r#)?[\p{XID_Start}_]\p{XID_Continue}*\s*\{|\bmod\s+\$|#\s*!?\s*\[\s*path\b|\bcfg_attr\b[^\]]*\bpath\b|\binclude\s*!|\bread_dir\b|\bglob\b|"[^"\n]*(/\*|\*/)"#,
+        r#"\bmod\s+(r#)?[\p{XID_Start}_]\p{XID_Continue}*\s*\{|\bmod\s+\$|#\s*!?\s*\[\s*path\b|\bcfg_attr\b[^\]]*\bpath\b|\binclude\s*!|\bread_dir\b|\bglob\b"#,
     )
     .expect("a valid pattern");
     let decl = regex::Regex::new(r"\bmod\s+(?:r#)?([\p{XID_Start}_]\p{XID_Continue}*)\s*;")
@@ -1443,7 +1444,7 @@ fn module_walk(
         if !seen.insert(path.clone()) {
             continue;
         }
-        let mut found = Vec::new();
+        let mut codes = Vec::new();
         for t in [&th, &tb] {
             let Some((mode, obj)) = t.get(&path) else {
                 continue;
@@ -1455,12 +1456,12 @@ fn module_walk(
             if text.contains('\u{fffd}') {
                 return None;
             }
-            let bare = without_comments(&text)?;
-            if unreadable.is_match(&text) || unreadable.is_match(&bare) {
+            let code = code_only(&text)?;
+            if unreadable.is_match(&code) {
                 return None;
             }
-            found.push(text);
-            found.push(bare);
+            codes.push(code);
+            texts.push(text);
         }
         // The folder a child module's file lies in (Rust's module file rules): beside a crate
         // root or a `mod.rs`, else in the folder named after the file.
@@ -1470,8 +1471,8 @@ fn module_walk(
         } else {
             format!("{dir}/{}", name.trim_end_matches(".rs"))
         };
-        for text in &found {
-            for cap in decl.captures_iter(text) {
+        for code in &codes {
+            for cap in decl.captures_iter(code) {
                 for child in [
                     format!("{folder}/{}.rs", &cap[1]),
                     format!("{folder}/{}/mod.rs", &cap[1]),
@@ -1482,43 +1483,119 @@ fn module_walk(
                 }
             }
         }
-        texts.extend(found);
     }
     Some((seen, texts))
 }
 
-/// `text` with its line comments and (nested) block comments replaced by a space; `None` when a
-/// block comment is left open at the end. Strings are not read, so a comment marker inside one
-/// cuts more than a comment: the caller reads the text as it is too, and holds a block comment
-/// marker after a quote on one line unreadable.
-fn without_comments(text: &str) -> Option<String> {
+/// The code of Rust source `text`: line and (nested) block comments taken out, and the contents
+/// of string, raw string, byte string and character literals emptied (their quotes kept), so
+/// that what is left is read as code alone. `None` when a comment or a literal is left open.
+fn code_only(text: &str) -> Option<String> {
+    let c: Vec<char> = text.chars().collect();
+    let ident = |i: usize| i < c.len() && (c[i].is_alphanumeric() || c[i] == '_');
     let mut out = String::with_capacity(text.len());
-    let mut depth = 0usize;
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match (c, chars.peek()) {
-            ('/', Some('*')) => {
-                chars.next();
-                depth += 1;
-                out.push(' ');
+    let mut i = 0;
+    while i < c.len() {
+        let next = c.get(i + 1).copied();
+        // A raw string: `r`, `br` or `cr`, then hashes and a quote, not inside an identifier.
+        let raw_at = if c[i] == 'r' && (i == 0 || !ident(i - 1)) {
+            Some(i + 1)
+        } else if (c[i] == 'b' || c[i] == 'c') && next == Some('r') && (i == 0 || !ident(i - 1)) {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(mut j) = raw_at {
+            let start = j;
+            while j < c.len() && c[j] == '#' {
+                j += 1;
             }
-            ('*', Some('/')) if depth > 0 => {
-                chars.next();
-                depth -= 1;
-            }
-            ('/', Some('/')) if depth == 0 => {
-                for n in chars.by_ref() {
-                    if n == '\n' {
-                        out.push('\n');
+            if j < c.len() && c[j] == '"' {
+                let hashes = j - start;
+                let mut k = j + 1;
+                loop {
+                    if k >= c.len() {
+                        return None;
+                    }
+                    if c[k] == '"'
+                        && c[k + 1..]
+                            .iter()
+                            .take(hashes)
+                            .filter(|h| **h == '#')
+                            .count()
+                            == hashes
+                    {
                         break;
                     }
+                    k += 1;
+                }
+                out.push_str("\"\"");
+                i = k + 1 + hashes;
+                continue;
+            }
+        }
+        match (c[i], next) {
+            ('/', Some('/')) => {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
                 }
             }
-            _ if depth > 0 => {}
-            _ => out.push(c),
+            ('/', Some('*')) => {
+                let mut depth = 1;
+                i += 2;
+                while depth > 0 {
+                    match (c.get(i), c.get(i + 1)) {
+                        (None, _) => return None,
+                        (Some('/'), Some('*')) => {
+                            depth += 1;
+                            i += 2;
+                        }
+                        (Some('*'), Some('/')) => {
+                            depth -= 1;
+                            i += 2;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                out.push(' ');
+            }
+            ('"', _) => {
+                i += 1;
+                loop {
+                    match c.get(i) {
+                        None => return None,
+                        Some('\\') => i += 2,
+                        Some('"') => break,
+                        _ => i += 1,
+                    }
+                }
+                out.push_str("\"\"");
+                i += 1;
+            }
+            // A character literal (`'x'`, `'\n'`, `'\u{..}'`); otherwise a lifetime or label.
+            ('\'', Some('\\')) => {
+                i += 2;
+                loop {
+                    match c.get(i) {
+                        None => return None,
+                        Some('\'') => break,
+                        _ => i += 1,
+                    }
+                }
+                out.push_str("''");
+                i += 1;
+            }
+            ('\'', Some(_)) if c.get(i + 2) == Some(&'\'') => {
+                out.push_str("''");
+                i += 3;
+            }
+            (ch, _) => {
+                out.push(ch);
+                i += 1;
+            }
         }
     }
-    (depth == 0).then_some(out)
+    Some(out)
 }
 
 /// `git diff --stat from to -- paths` under a heading line naming the range; nothing for no path.
@@ -3552,5 +3629,45 @@ mod tests {
         ];
         let asked = ["tests/café/mod.rs"];
         assert_eq!(kept(&files, &asked, None), asked);
+    }
+
+    /// Issue 1137 (diff review round 5): a comment marker or a `]` inside a string does not hide a
+    /// declaration or a conditional `path`.
+    #[test]
+    fn markers_inside_strings_hide_nothing() {
+        let stand = [
+            ("tests/common/mod.rs", "pub mod stand_in;\n"),
+            ("tests/common/stand_in.rs", "pub fn two() {}\n"),
+        ];
+        let asked = ["tests/common/stand_in.rs"];
+        for declared in [
+            "const S: &str = \"//\"; mod // shared\n common;\n",
+            "const R: &str = r#\"/* \"# ; mod /* c */ common;\n",
+            "const Q: char = '\"'; mod common;\n",
+            "#[cfg_attr(all(), doc = \"]\", path = \"alternate/mod.rs\")]\nmod other;\n",
+        ] {
+            let mut files = vec![("tests/declared.rs", declared)];
+            files.extend(stand);
+            assert_eq!(kept(&files, &asked, None), asked, "{declared}");
+        }
+    }
+
+    /// Issue 1137: `code_only` empties literals and drops comments, and refuses an open one.
+    #[test]
+    fn code_only_keeps_the_code_alone() {
+        assert_eq!(
+            code_only("let a = \"x // y\"; // c\nmod /* n /* m */ */ b;\n").as_deref(),
+            Some("let a = \"\"; \nmod   b;\n")
+        );
+        assert_eq!(
+            code_only("fn f<'a>(x: &'a str) -> char { 'z' }").as_deref(),
+            Some("fn f<'a>(x: &'a str) -> char { '' }")
+        );
+        assert_eq!(
+            code_only("let s = br##\"a\"#b\"##;").as_deref(),
+            Some("let s = \"\";")
+        );
+        assert_eq!(code_only("/* open"), None);
+        assert_eq!(code_only("\"open"), None);
     }
 }
