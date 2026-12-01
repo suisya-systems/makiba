@@ -74,7 +74,7 @@ answer.discussing	相談中
 conv.open	会話を開く
 conv.waiting_input	入力待ち
 conv.sent_only	送信済み
-conv.sent	送信済み
+conv.sent	送信済み・窓口が作業中
 conv.sent_text	送りました: {text}
 conv.send_failed	送れませんでした: {text}
 conv.in_terminal	会話は端末で
