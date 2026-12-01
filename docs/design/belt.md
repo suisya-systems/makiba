@@ -37,7 +37,7 @@ Today the person is the clock: a run closes, `makibad` scans, the secretary prop
 | `proposed_by`, `proposed_at`, `replaces` | The proposer (the secretary or the person); the draft this one replaces. | `makibad` |
 | `approved_by`, `approved_at`, `approved_read_at` | The person whose key approved (a field: `person` while makiba knows one person), the time, and the read shown at approval (its content is kept in the `range_approved` event, since later reads replace `range_candidates`). The range's stops are put to `approved_by`. | `makibad` |
 | `status` | `proposed`, `active`, `paused`, `ended`. | `makibad` |
-| `ended_reason` | `person`, `secretary`, `budget_tasks`, `budget_hours`, `used_up`, `scan_error`, `replaced` (also a draft replaced by a newer draft). | `makibad` |
+| `ended_reason` | `person`, `operator` (the operator's `range end`, apart from the person's own; Issue 1209), `secretary`, `budget_tasks`, `budget_hours`, `used_up`, `scan_error`, `replaced` (also a draft replaced by a newer draft). | `makibad` |
 
 The condition and `brief_head` must be enough to admit a task with nobody looking (review): `makibad` dispatches in the same step a slot frees, so a candidate that needs a person's or the secretary's look first belongs in an explicit list, not in `takes`. The secretary may take a candidate out before it is dispatched (`skip`, with a reason, recorded); it can never put one in. What could only be judged by reading (on 2026-11-21: "the body asks for no decision of the person first") is the secretary's `skip`, or the proposal's list.
 
