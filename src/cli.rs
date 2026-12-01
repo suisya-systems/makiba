@@ -238,6 +238,58 @@ fn person_key() -> Option<String> {
     (!key.is_empty()).then(|| key.to_string())
 }
 
+/// `$MAKIBA_OPERATOR_KEY`, default `operator.key` beside the person key (by default
+/// `${XDG_CONFIG_HOME:-~/.config}/makiba/operator.key`): the operator's key (Issue 1201), which
+/// `makiba approval-key --operator` makes. Every agent role's settings deny it.
+pub fn operator_key_path() -> PathBuf {
+    env_path("MAKIBA_OPERATOR_KEY")
+        .unwrap_or_else(|| person_key_path().with_file_name("operator.key"))
+}
+
+/// Whether the person's command acts as the operator (Issue 1201): `MAKIBA_ACTOR=operator`. Unset,
+/// empty or `person` is the person; any other value is refused, so a typo never acts as the
+/// person.
+pub fn acting_operator() -> Result<bool, String> {
+    match std::env::var("MAKIBA_ACTOR") {
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Ok(v) if v.is_empty() || v == crate::spec::AGENT_PERSON => Ok(false),
+        Ok(v) if v == crate::spec::AGENT_OPERATOR => Ok(true),
+        Ok(v) => Err(format!("MAKIBA_ACTOR is operator or person, not {v:?}")),
+        Err(e) => Err(format!("MAKIBA_ACTOR: {e}")),
+    }
+}
+
+/// The person's local verb `c` that the operator may not run (Issue 1201), by its name: these run
+/// without the door, so the command itself refuses them. It holds only against an operator that
+/// leaves `MAKIBA_ACTOR` set; what holds is the operator's own setup denying the person's files.
+pub fn operator_refused_local(c: &Command) -> Option<&'static str> {
+    match c {
+        Command::Up { .. } => Some("up"),
+        Command::Down { .. } => Some("down"),
+        Command::Base { .. } => Some("base"),
+        Command::ApprovalKey { .. } => Some("approval-key"),
+        _ => None,
+    }
+}
+
+/// The key a request carries: the operator key when acting as the operator, which must be there
+/// (never the person key in its place), else the person key or none.
+fn sender_key() -> Result<Option<String>, String> {
+    if !acting_operator()? {
+        return Ok(person_key());
+    }
+    let path = operator_key_path();
+    let key = std::fs::read_to_string(&path).unwrap_or_default();
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(format!(
+            "MAKIBA_ACTOR=operator but no operator key at {}: the person makes it with makiba approval-key --operator",
+            path.display()
+        ));
+    }
+    Ok(Some(key.to_string()))
+}
+
 /// The person's command: one subcommand per verb of spec section 12 that the person runs.
 /// `makiba --help` and each verb's help come from here; `tests/cli_secretary.rs` compares it with
 /// the table of section 12. `daemon`, `channel` and `hook` are not the person's verbs and are
@@ -594,6 +646,10 @@ pub enum Command {
         /// Make the key even when `makiba up`'s scan would not, and record it (Issue 673).
         #[arg(long)]
         make: bool,
+        /// Make the operator key instead (Issue 1201), only when `makiba up`'s scan for the
+        /// approval key would make it, and record its hash.
+        #[arg(long, conflicts_with = "make")]
+        operator: bool,
     },
     /// Run the acceptance gate for a pull request at a head; merges nothing.
     Gate {
@@ -989,7 +1045,7 @@ fn ask(verb: &str, args: Value) -> Result<Value, (ErrorKind, String)> {
         unavailable("neither MAKIBA_DOOR nor XDG_RUNTIME_DIR is set: no door to call".into())
     })?;
     let mut req = json!({"v": 1, "verb": verb, "args": args});
-    if let Some(key) = person_key() {
+    if let Some(key) = sender_key().map_err(|e| (ErrorKind::Usage, e))? {
         req["key"] = Value::String(key);
     }
     let mut s = crate::transport::connect(&path)
@@ -1268,6 +1324,11 @@ fn pass_preview(id: i64, yes: bool) -> Result<String, Refusal> {
 
 /// A verb that goes over the door: send it and print the answer.
 pub fn main(c: Command) -> ExitCode {
+    // Issue 1201: no key for the operator is refused before any preview or local read.
+    if let Err(e) = sender_key() {
+        eprintln!("makiba: usage: {e}");
+        return exit(ErrorKind::Usage.exit_code());
+    }
     let pass_preview_of = match &c {
         Command::Pass { pending_id, yes } => Some((*pending_id, *yes)),
         _ => None,
