@@ -69,13 +69,32 @@ fn check_with(payload: &Value, commit_flag: bool) -> Result<(), Refusal> {
     if command.is_empty() {
         return Ok(());
     }
-    let (Ok(simple), Ok(expanded)) = (words::simple_commands(&command), words::commands(&command))
-    else {
+    let (Ok(simple), Ok(before)) = (
+        words::simple_commands(&command),
+        words::commands_as_before(&command),
+    ) else {
         return check_text(&command, commit_flag);
     };
     if let Some((matched, why)) = shell::unreadable_at(&command) {
         return refuse(matched, why);
     }
+    // Both expansions, each read on its own (Issue 1126): the reader's expansion before Issue
+    // 1126 first, then the shell's; a command either refuses is refused.
+    check_commands(before, &simple, commit_flag, words::commands_as_before)?;
+    if let Ok(expanded) = words::commands(&command) {
+        check_commands(expanded, &simple, commit_flag, words::commands)?;
+    }
+    Ok(())
+}
+
+/// The hook over the commands `expanded` (one reading of the command), with the simple commands
+/// `simple` as written; `read` cuts again the command an `env` runs, as `expanded` was read.
+fn check_commands(
+    expanded: Vec<Command>,
+    simple: &[Vec<words::Word>],
+    commit_flag: bool,
+    read: fn(&str) -> Result<Vec<Command>, words::Lost>,
+) -> Result<(), Refusal> {
     // The commands as written: no variable expanded, so a value the reader gets wrong cannot
     // clear a command (Issue 1126).
     let written: Vec<Command> = simple
@@ -99,7 +118,7 @@ fn check_with(payload: &Value, commit_flag: bool) -> Result<(), Refusal> {
             && q < all[k].words.len()
         {
             let rest: Vec<&str> = all[k].words[q..].iter().map(|w| w.raw.as_str()).collect();
-            if let Ok(cmds) = words::commands(&rest.join(" ")) {
+            if let Ok(cmds) = read(&rest.join(" ")) {
                 all.extend(cmds);
             }
         }

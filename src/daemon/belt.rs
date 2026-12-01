@@ -3055,6 +3055,8 @@ pub struct Belt {
     agent: String,
     /// The reads under way, by range.
     reads: BTreeMap<i64, Job>,
+    /// The ranges of `reads` that were fresh when their read started (`due`).
+    fresh: BTreeSet<i64>,
     /// The clone checks under way.
     clones: Option<Job>,
     last_landing: Option<Instant>,
@@ -3075,6 +3077,7 @@ impl Belt {
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| "claude_code".into()),
             reads: BTreeMap::new(),
+            fresh: BTreeSet::new(),
             clones: None,
             last_landing: None,
             landing_retry: Duration::from_millis(
@@ -3107,10 +3110,16 @@ impl Belt {
             super::ahead::settle(w)?;
             fill(w, &self.agent)
         })?;
-        // Each range due and not read already is read in a job of its own.
-        for (spec, through, activation) in due(w, self.interval_ms)? {
-            if self.reads.contains_key(&spec.id) {
+        // Each range due and not read already is read in a job of its own, the fresh ones first;
+        // while a fresh range is read, no other range's read starts (Issue 1139), but a fresh
+        // range's read starts whatever else is under way (Issue 1157).
+        self.fresh.retain(|id| self.reads.contains_key(id));
+        for (spec, through, activation, fresh) in due(w, self.interval_ms)? {
+            if self.reads.contains_key(&spec.id) || (!fresh && !self.fresh.is_empty()) {
                 continue;
+            }
+            if fresh {
+                self.fresh.insert(spec.id);
             }
             let waiting = design_waiting(w.conn(), spec.id)?;
             let (gh, repos_dir, id) = (self.gh.clone(), self.repos_dir.clone(), spec.id);
@@ -3174,11 +3183,18 @@ impl Drop for Belt {
     }
 }
 
-/// The ranges whose read is due, oldest first, each with the newest trigger event id and the
-/// range's activation. Due: no read since its proposal, approval, resume or the close of one of
-/// its tasks; a newest read that failed, after `RETRY_MS`; an active range's newest read older
-/// than the interval.
-fn due(w: &StateWriter, interval_ms: i64) -> Result<Vec<(Spec, i64, Option<i64>)>> {
+/// A range whose read is due (`due`): what to read, the newest trigger event id, the range's
+/// activation and whether it is fresh.
+type DueRead = (Spec, i64, Option<i64>, bool);
+
+/// The ranges whose read is due, each with the newest trigger event id, the range's activation
+/// and whether it is fresh. Due: no read since its proposal, approval, resume or the close of one
+/// of its tasks; a newest read that failed, after `RETRY_MS`; an active range's newest read older
+/// than the interval. Fresh: no complete read since its proposal, approval or resume. First the
+/// fresh ones, oldest first, then the others, oldest first: an active range due again at every
+/// turn does not keep a fresh one unread (Issue 1139), and each is read in a job of its own
+/// (Issue 1157).
+fn due(w: &StateWriter, interval_ms: i64) -> Result<Vec<DueRead>> {
     type Due = (i64, String, String, Option<String>, String, String, String);
     let ranges: Vec<Due> = {
         let mut q = w.conn().prepare(
@@ -3200,7 +3216,7 @@ fn due(w: &StateWriter, interval_ms: i64) -> Result<Vec<(Spec, i64, Option<i64>)
         })?
         .collect::<std::result::Result<_, _>>()?
     };
-    let mut out = Vec::new();
+    let (mut fresh_ones, mut others) = (Vec::new(), Vec::new());
     for (id, status, slug, origin, issues, takes, follow_ups) in ranges {
         let trigger: i64 = count(
             w,
@@ -3244,20 +3260,37 @@ fn due(w: &StateWriter, interval_ms: i64) -> Result<Vec<(Spec, i64, Option<i64>)
                     || (status == "active" && age >= interval_ms as f64)
             }
         };
-        if is_due {
-            let listed: Vec<i64> = serde_json::from_str(&issues).unwrap_or_default();
-            let spec = Spec {
-                id,
-                slug,
-                origin,
-                listed,
-                takes: Takes::parse(&takes).unwrap_or_default(),
-                follow_inside: follow_ups == "inside",
-            };
-            out.push((spec, trigger, activation));
+        if !is_due {
+            continue;
+        }
+        // Fresh: no complete read since its newest proposal, approval or resume.
+        let fresh = count(
+            w,
+            "SELECT NOT EXISTS (SELECT 1 FROM events r WHERE r.kind = 'range_read'
+               AND json_extract(r.payload_json, '$.range_id') = ?1
+               AND json_extract(r.payload_json, '$.complete') = 1
+               AND json_extract(r.payload_json, '$.through') >= (SELECT coalesce(max(e.id), 0)
+                 FROM events e WHERE e.kind IN ('range_proposed', 'range_approved', 'range_resumed')
+                   AND json_extract(e.payload_json, '$.range_id') = ?1))",
+            [id],
+        )? == 1;
+        let listed: Vec<i64> = serde_json::from_str(&issues).unwrap_or_default();
+        let spec = Spec {
+            id,
+            slug,
+            origin,
+            listed,
+            takes: Takes::parse(&takes).unwrap_or_default(),
+            follow_inside: follow_ups == "inside",
+        };
+        if fresh {
+            fresh_ones.push((spec, trigger, activation, true));
+        } else {
+            others.push((spec, trigger, activation, false));
         }
     }
-    Ok(out)
+    fresh_ones.extend(others);
+    Ok(fresh_ones)
 }
 
 /// Whether the run of `task` has a `pr_merged` of its current pull request (`current_pr_sql`).
