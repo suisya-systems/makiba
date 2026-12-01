@@ -154,8 +154,8 @@ cannot run and the secretary has the worker merge the base. The `Push` pass runs
 ### 3.4 The update's end
 
 The update thread, for a job whose args carry `readiness`, also computes `base_merge` for the head
-it ends with (`gate::pushed_base_merge` of the project's repository, the base, the args' `head` and
-that head: true only for a clean merge of the base), as the door computes it for `pr pushed`
+it ends with (`gate::merge_of_base_onto` of the project's repository, the base, the args' `head` and
+that head: true for a merge commit of the base onto the args' `head`, Issue 1194), as the door computes it for `pr pushed`
 outside its lock. The job merges only the judged head: a worktree behind it (the worker has not fast-forwarded after
 an earlier update of makibad) is let through, and one that holds commits of its own (the worker
 committed since) fails with nothing merged or pushed. `push.rs` `finish`, for such a job, and only while the

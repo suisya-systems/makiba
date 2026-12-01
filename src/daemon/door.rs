@@ -3107,7 +3107,8 @@ fn unsaved_work(w: &StateWriter, run: i64) -> Result<(), DoorError> {
 
 /// `pr opened|pushed|rerun` (spec section 12): the event, the older watches of the PR `superseded`
 /// and the watch of the new head, as `prwatch::register` does in one transaction. `base_merge`:
-/// the door found the pushed head to be a clean merge of the base (Issue 358). makibad's own
+/// the door found the pushed head to be a merge commit of the base onto the head recorded before
+/// (Issues 358, 1194). makibad's own
 /// update on its queue readiness judgement records its head through this too (`push.rs`, Issue
 /// 475), in the transaction of the update's end.
 pub(super) fn pr(w: &StateWriter, args: &Value, base_merge: bool) -> Response {
@@ -3234,7 +3235,7 @@ pub(super) fn pr(w: &StateWriter, args: &Value, base_merge: bool) -> Response {
     )
     .map_err(internal)?;
     // The belt (Issue 282): the stops of an older head go, and a fix that reaches the range's
-    // `budget_fixes` is a stop of the task; a clean merge of the base is no fix (Issue 358). The
+    // `budget_fixes` is a stop of the task; a merge of the base is no fix (Issues 358, 1194). The
     // push is recorded whatever the count.
     super::belt::head_recorded(w, task, repo, number, head).map_err(internal)?;
     Ok(json!({"watch_id": r.watch_id, "status": r.status}))
@@ -4499,8 +4500,9 @@ pub(super) fn failed_heads(
 /// or a project clone whose origin does not name it (the gate fetches only through such an
 /// origin). Otherwise the pull request is read and fetched as the gate does, and
 /// `gate::before_ci` judges the head against the failed runs recorded for this pull request; what
-/// cannot be read refuses. Let through, the answer says whether `head` is a clean merge of the
-/// base onto `prev`, the head recorded last (Issue 358); unchecked, it is not.
+/// cannot be read refuses. Let through, the answer says whether `head` is a merge commit of the
+/// base onto `prev`, the head recorded last (Issues 358, 1194: also one that resolved a
+/// conflict); unchecked, it is not.
 fn pr_before_ci(
     projects: &[(String, Option<String>)],
     failed: &std::collections::BTreeSet<String>,
@@ -4539,7 +4541,7 @@ fn pr_before_ci(
         &format!("for {repo}#{pr}"),
     )
     .map_err(|e| e.0)?;
-    Ok(prev.is_some_and(|p| p != head && gate::pushed_base_merge(&clone, &base, p, head)))
+    Ok(prev.is_some_and(|p| p != head && gate::merge_of_base_onto(&clone, &base, p, head)))
 }
 
 /// `(repo, pr, head)` of a `gate` request.
@@ -8899,7 +8901,7 @@ fn tool(v: Verb) -> Value {
             &["action", "repo"],
         ),
         Verb::Range => (
-            "Ranges of work the person approves once; makibad then dispatches each range's next Issue itself when a slot frees. propose (project, issues and/or takes, at_once, budget_tasks, brief_head, replaces; budget_hours: hours from approval after which nothing new goes in; budget_fixes: fixes pushed to a task's pull request after its first head before it is a stop, default 3 (a head whose only new commit is a clean merge of the base is no fix); follow_ups: inside (default: an Issue created after the approval with a line Follow-up of #<n> naming an Issue of the range is in it, unless a line Needs host: names a host the project does not list or a line Stop line: names one) or ask; design_ahead: true lets a candidate whose open dependencies are range tasks with a pull request go in for its design only, parked until they land; design_first: true when the Issues touch a trust boundary: each task's test commit is refused, at the push and in the worker's commit hook, until a pending entry of the task with stop_kind design is answered yes by the person): a draft, read by makibad. pause, end (id), skip (id, issue, reason). approve and resume are the person's alone (approve: id, read and approval_mode, the read and the merge approval mode shown; one that is no longer the newest read or makibad's mode is stale). makibad pauses a range itself after two failed launches or two refused pull requests in a row, and writes the stops of the gate and the budgets as pending entries for the person.",
+            "Ranges of work the person approves once; makibad then dispatches each range's next Issue itself when a slot frees. propose (project, issues and/or takes, at_once, budget_tasks, brief_head, replaces; budget_hours: hours from approval after which nothing new goes in; budget_fixes: fixes pushed to a task's pull request after its first head before it is a stop, default 3 (a head that is a merge commit of the base onto the head recorded before is no fix, also one that resolved a conflict); follow_ups: inside (default: an Issue created after the approval with a line Follow-up of #<n> naming an Issue of the range is in it, unless a line Needs host: names a host the project does not list or a line Stop line: names one) or ask; design_ahead: true lets a candidate whose open dependencies are range tasks with a pull request go in for its design only, parked until they land; design_first: true when the Issues touch a trust boundary: each task's test commit is refused, at the push and in the worker's commit hook, until a pending entry of the task with stop_kind design is answered yes by the person): a draft, read by makibad. pause, end (id), skip (id, issue, reason). approve and resume are the person's alone (approve: id, read and approval_mode, the read and the merge approval mode shown; one that is no longer the newest read or makibad's mode is stale). makibad pauses a range itself after two failed launches or two refused pull requests in a row, and writes the stops of the gate and the budgets as pending entries for the person.",
             Map::from_iter([
                 (
                     "action".into(),

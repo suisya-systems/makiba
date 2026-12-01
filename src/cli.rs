@@ -558,7 +558,7 @@ pub enum Command {
         #[arg(long)]
         budget_hours: Option<f64>,
         /// Fixes pushed to a task's pull request after its first head before it is a stop (default 3);
-        /// a clean merge of the base is no fix.
+        /// a merge commit of the base onto the head recorded before is no fix.
         #[arg(long)]
         budget_fixes: Option<i64>,
         /// Follow-ups found on the way: inside (the default of a proposal) or ask.

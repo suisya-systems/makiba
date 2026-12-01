@@ -4,8 +4,8 @@
 //!   parents: the head recorded before and a commit of the base, with the tree git's own merge
 //!   makes) is recorded and watched as any push, but is not a fix: it never reaches
 //!   `budget_fixes`, also when it is recorded again.
-//! - A merge of the base that resolved a conflict is a fix; a clean merge that touches a file of
-//!   the pull request is not.
+//! - A merge of the base that resolved a conflict is no fix either (Issue 1194), nor is a clean
+//!   merge that touches a file of the pull request.
 //! - The stop says how many fixes, not how many pushes.
 //!
 //! The world is that of tests/pr_open_test_commit.rs: a local origin publishes
@@ -350,9 +350,9 @@ fn three_fixes_are_stopped_at_budget_fixes_2() {
     assert_eq!(c.budget_stops(), vec!["fixes:t1:2".to_string()]);
 }
 
-/// A merge of the base that resolved a conflict is work: it counts, under `budget_fixes` 1.
+/// A merge of the base that resolved a conflict is no fix (Issue 1194), under `budget_fixes` 1.
 #[test]
-fn a_merge_of_the_base_that_resolves_a_conflict_counts_as_a_fix() {
+fn a_merge_of_the_base_that_resolves_a_conflict_is_not_counted() {
     let c = Case::new("conflict", 1);
     c.work(
         "feat: the work",
@@ -382,7 +382,8 @@ fn a_merge_of_the_base_that_resolves_a_conflict_counts_as_a_fix() {
         "the case is a merge commit: {parents}"
     );
     c.record("pushed");
-    assert_eq!(c.budget_stops(), vec!["fixes:t1:1".to_string()]);
+    assert_eq!(c.fix_pushed(), 1);
+    assert_eq!(c.budget_stops(), Vec::<String>::new());
 }
 
 /// A clean merge of a base that changed another line of a file the pull request changes is not
