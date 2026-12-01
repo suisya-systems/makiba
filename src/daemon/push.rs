@@ -69,8 +69,12 @@ struct Readiness {
     head: String,
 }
 
-/// Issue 307: the project's default branch and the heads with a failed CI run on any of the task's
-/// pull requests (`door::failed_heads`, the gate's reader).
+/// Issue 307: the project's default branch and the heads with a failed CI run on any pull request
+/// of the task's branch (`door::failed_heads`, the gate's reader). Issue 1125: a pull request of
+/// the branch is one watched by any run of the same project on the same branch, so a task
+/// dispatched to continue a closed task's pull request counts the failed run recorded there at the
+/// test commit; the check asks for it by the test commit's full id, which fixes the declared tests.
+/// The binding is the recording run's project and branch, as the door recorded it.
 #[derive(Clone, Default)]
 struct Before {
     default_branch: String,
@@ -84,7 +88,11 @@ impl Before {
         let c = w.conn();
         let mut st = c.prepare(
             "SELECT p.repo, p.pr FROM pr_watches p JOIN runs r ON r.id = p.run_id
-             WHERE r.task_id = ?1 ORDER BY p.id DESC",
+             JOIN runs me ON me.task_id = ?1
+             WHERE r.project_id = me.project_id
+               AND COALESCE(r.branch, 'makiba/' || r.task_id)
+                   = COALESCE(me.branch, 'makiba/' || me.task_id)
+             ORDER BY p.id DESC",
         )?;
         let prs: Vec<(String, i64)> = st
             .query_map([task], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -178,14 +186,14 @@ fn judged_base(dir: &Path, j: &Job) -> std::result::Result<String, String> {
 }
 
 /// Issue 307: `sent` may go to origin only when it is the branch's test commit or a failed CI run
-/// is recorded at that commit on one of the task's pull requests (`gate::before_ci`).
+/// is recorded at that commit on a pull request of the task's branch (`gate::before_ci`).
 fn before_ci(dir: &Path, j: &Job, base: &str, sent: &str) -> std::result::Result<(), String> {
     gate::before_ci(
         dir,
         base,
         sent,
         &|sha| j.before.failed.contains(sha),
-        "on this task's pull requests",
+        "on this branch's pull requests",
     )
     .map_err(|e| format!("{}; nothing was pushed", e.0))?;
     // Issue 337: a declared test cannot change after its test commit, so it does not go before
