@@ -270,7 +270,7 @@ impl Case {
                 "fix the declared test",
                 &[(
                     "tests/answer.rs",
-                    "#[test]\nfn a() { assert_eq!(answer(), 42); }\n",
+                    "#[test]\nfn a() { assert_eq!(answer() + x() * 0, 42); }\n",
                 )],
             );
         }

@@ -44,7 +44,8 @@
 //! the base changed after the test commit's parent). A helper is no edited test; test
 //! infrastructure stays under condition (a). Issue 739: a base helper the repository's acceptance
 //! check showed the declared test still failing with, without the fix, is recorded as
-//! `base_helpers_shown` and not asked (`split_base_helpers`).
+//! `base_helpers_shown` and not asked (`split_base_helpers`). Issue 1137: a base helper no
+//! declared test refers to is not asked either (`referred_helpers`).
 //!
 //! Merge order (Issue 331, docs/design/merge-order.md): a pull request whose own changes touch
 //! `landing::CHECKS` may add or tighten a check over `tests/`; `merge_order` reads, git only,
@@ -1368,6 +1369,250 @@ pub fn helper_changes(
         })
         .collect();
     Ok((changed, based))
+}
+
+/// Issue 1137: keep in `based` (the helpers the base changed, `base_helpers`) only those a
+/// declared test refers to. The declared files must be Rust test targets (`tests/<n>.rs`,
+/// `tests/<n>/main.rs`); from them the walk follows `mod <name>;` declarations by Rust's module
+/// file rules, in the trees of `head` and of `base`, reading declarations in the code alone
+/// (`code_only`: no comment, no literal's contents). A helper is referred to when the walk
+/// reaches it, or when its file name or its stem appears in the text of a file the walk read.
+/// References that cannot be read (another kind of declared path, a declared file missing at
+/// head, an entry that is no regular file, text that is not UTF-8, a comment or literal left
+/// open, an inline or macro-built module, an attribute naming `path`, `include!`, `include_str!`, `include_bytes!`, `concat!`, a
+/// folder listed or globbed, a module in neither tree, any symlink in either tree) and a git that
+/// fails keep every helper: the list is then as before. A data file name built in code is not
+/// seen (the approved known limit).
+pub fn referred_helpers(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    manifest: &[String],
+    based: &mut Vec<Change>,
+) {
+    if based.is_empty() {
+        return;
+    }
+    let Some((seen, texts)) = module_walk(repo, base, head, manifest) else {
+        return;
+    };
+    based.retain(|c| {
+        let name = c.path.rsplit('/').next().unwrap_or(&c.path);
+        let stem = name.split('.').next().unwrap_or(name);
+        seen.contains(&c.path)
+            || texts
+                .iter()
+                .any(|t| t.contains(name) || (!stem.is_empty() && t.contains(stem)))
+    });
+}
+
+/// The files the declared Rust tests reach through `mod` declarations and their texts; `None`
+/// when the references cannot be read or a git fails.
+fn module_walk(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    manifest: &[String],
+) -> Option<(BTreeSet<String>, Vec<String>)> {
+    let roots: Vec<&String> = manifest
+        .iter()
+        .map(|m| {
+            let r = m.strip_prefix("tests/")?;
+            let target = match r.matches('/').count() {
+                0 => r.ends_with(".rs"),
+                1 => r.ends_with("/main.rs"),
+                _ => false,
+            };
+            target.then_some(m)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if roots.is_empty() {
+        return None;
+    }
+    let (th, tb) = (tree(repo, head).ok()?, tree(repo, base).ok()?);
+    if roots.iter().any(|r| !th.contains_key(*r)) {
+        return None;
+    }
+    // A symlink anywhere in the tree lets a name the text holds stand for another file:
+    // unreadable.
+    if [&th, &tb]
+        .iter()
+        .any(|t| t.values().any(|(mode, _)| mode == "120000"))
+    {
+        return None;
+    }
+    let unreadable = regex::Regex::new(
+        r#"\bmod\s+(r#)?[\p{XID_Start}_]\p{XID_Continue}*\s*\{|\bmod\s+\$|#\s*!?\s*\[[^\]]*\bpath\b|\binclude(_str|_bytes)?\s*!|\bconcat\s*!|\bread_dir\b|\bglob\b"#,
+    )
+    .expect("a valid pattern");
+    let decl = regex::Regex::new(r"\bmod\s+(?:r#)?([\p{XID_Start}_]\p{XID_Continue}*)\s*;")
+        .expect("a valid pattern");
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut texts: Vec<String> = Vec::new();
+    let mut queue: Vec<(String, bool)> = roots.iter().map(|r| ((*r).clone(), true)).collect();
+    while let Some((path, root)) = queue.pop() {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let mut codes = Vec::new();
+        for t in [&th, &tb] {
+            let Some((mode, obj)) = t.get(&path) else {
+                continue;
+            };
+            if mode != "100644" && mode != "100755" {
+                return None;
+            }
+            let text = git(repo, &["cat-file", "blob", obj]).ok()?;
+            if text.contains('\u{fffd}') {
+                return None;
+            }
+            let code = code_only(&text)?;
+            if unreadable.is_match(&code) {
+                return None;
+            }
+            codes.push(code);
+            texts.push(text);
+        }
+        // The folder a child module's file lies in (Rust's module file rules): beside a crate
+        // root or a `mod.rs`, else in the folder named after the file.
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
+        let folder = if root || name == "mod.rs" {
+            dir.to_string()
+        } else {
+            format!("{dir}/{}", name.trim_end_matches(".rs"))
+        };
+        for code in &codes {
+            for cap in decl.captures_iter(code) {
+                let mut found = false;
+                for child in [
+                    format!("{folder}/{}.rs", &cap[1]),
+                    format!("{folder}/{}/mod.rs", &cap[1]),
+                ] {
+                    if th.contains_key(&child) || tb.contains_key(&child) {
+                        found = true;
+                        queue.push((child, false));
+                    }
+                }
+                // A module whose file is in neither tree (behind a symlinked folder, say) cannot
+                // be read.
+                if !found {
+                    return None;
+                }
+            }
+        }
+    }
+    Some((seen, texts))
+}
+
+/// The code of Rust source `text`: line and (nested) block comments taken out, and the contents
+/// of string, raw string, byte string and character literals emptied (their quotes kept), so
+/// that what is left is read as code alone. `None` when a comment or a literal is left open.
+fn code_only(text: &str) -> Option<String> {
+    let c: Vec<char> = text.chars().collect();
+    let ident = |i: usize| i < c.len() && (c[i].is_alphanumeric() || c[i] == '_');
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < c.len() {
+        let next = c.get(i + 1).copied();
+        // A raw string: `r`, `br` or `cr`, then hashes and a quote, not inside an identifier.
+        let raw_at = if c[i] == 'r' && (i == 0 || !ident(i - 1)) {
+            Some(i + 1)
+        } else if (c[i] == 'b' || c[i] == 'c') && next == Some('r') && (i == 0 || !ident(i - 1)) {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(mut j) = raw_at {
+            let start = j;
+            while j < c.len() && c[j] == '#' {
+                j += 1;
+            }
+            if j < c.len() && c[j] == '"' {
+                let hashes = j - start;
+                let mut k = j + 1;
+                loop {
+                    if k >= c.len() {
+                        return None;
+                    }
+                    if c[k] == '"'
+                        && c[k + 1..]
+                            .iter()
+                            .take(hashes)
+                            .filter(|h| **h == '#')
+                            .count()
+                            == hashes
+                    {
+                        break;
+                    }
+                    k += 1;
+                }
+                out.push_str("\"\"");
+                i = k + 1 + hashes;
+                continue;
+            }
+        }
+        match (c[i], next) {
+            ('/', Some('/')) => {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+            }
+            ('/', Some('*')) => {
+                let mut depth = 1;
+                i += 2;
+                while depth > 0 {
+                    match (c.get(i), c.get(i + 1)) {
+                        (None, _) => return None,
+                        (Some('/'), Some('*')) => {
+                            depth += 1;
+                            i += 2;
+                        }
+                        (Some('*'), Some('/')) => {
+                            depth -= 1;
+                            i += 2;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                out.push(' ');
+            }
+            ('"', _) => {
+                i += 1;
+                loop {
+                    match c.get(i) {
+                        None => return None,
+                        Some('\\') => i += 2,
+                        Some('"') => break,
+                        _ => i += 1,
+                    }
+                }
+                out.push_str("\"\"");
+                i += 1;
+            }
+            // A character literal (`'x'`, `'\n'`, `'\u{..}'`); otherwise a lifetime or label.
+            ('\'', Some('\\')) => {
+                i += 2;
+                loop {
+                    match c.get(i) {
+                        None => return None,
+                        Some('\'') => break,
+                        _ => i += 1,
+                    }
+                }
+                out.push_str("''");
+                i += 1;
+            }
+            ('\'', Some(_)) if c.get(i + 2) == Some(&'\'') => {
+                out.push_str("''");
+                i += 3;
+            }
+            (ch, _) => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    Some(out)
 }
 
 /// `git diff --stat from to -- paths` under a heading line naming the range; nothing for no path.
@@ -3291,5 +3536,240 @@ mod tests {
     fn a_header_over_two_lines_is_one_item() {
         let text = "#[test]\npub(crate)\nfn t() {\n    assert!(true);\n}\n\npub fn p() {}\n";
         assert_eq!(test_items(text), vec![(1, 5)]);
+    }
+
+    /// Issue 1137: `files` committed in a new repository; the repository and its commit.
+    fn helper_tree(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, String) {
+        let (dir, path) = repo();
+        for (p, text) in files {
+            let dest = path.join(p);
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::write(dest, text).unwrap();
+        }
+        run(&path, &["add", "--all"]);
+        run(&path, &["commit", "-q", "-m", "c"]);
+        let sha = run(&path, &["rev-parse", "HEAD"]).trim().to_string();
+        (dir, path, sha)
+    }
+
+    /// The paths of `asked` that `referred_helpers` keeps for declared test `tests/declared.rs`.
+    fn kept(files: &[(&str, &str)], asked: &[&str], head: Option<&str>) -> Vec<String> {
+        let (_dir, path, sha) = helper_tree(files);
+        let mut based: Vec<Change> = asked
+            .iter()
+            .map(|p| Change {
+                path: p.to_string(),
+                ids: Vec::new(),
+            })
+            .collect();
+        let manifest = vec!["tests/declared.rs".to_string()];
+        referred_helpers(&path, &sha, head.unwrap_or(&sha), &manifest, &mut based);
+        based.into_iter().map(|c| c.path).collect()
+    }
+
+    /// Issue 1137: a helper no declared test refers to is dropped.
+    #[test]
+    fn a_helper_the_declared_test_does_not_reach_is_dropped() {
+        let files = [
+            ("tests/declared.rs", "#[test]\nfn t() {}\n"),
+            ("tests/common/mod.rs", "pub fn one() {}\n"),
+        ];
+        assert!(kept(&files, &["tests/common/mod.rs"], None).is_empty());
+    }
+
+    /// Issue 1137 (diff review round 3): a comment between `mod` and the name is still a
+    /// declaration, so the module it declares is reached.
+    #[test]
+    fn a_comment_inside_a_mod_declaration_still_reaches_the_module() {
+        let files = [
+            ("tests/declared.rs", "mod /* shared */ common;\n"),
+            (
+                "tests/common/mod.rs",
+                "pub mod // the stand-in\n    stand_in;\n",
+            ),
+            ("tests/common/stand_in.rs", "pub fn two() {}\n"),
+        ];
+        let asked = ["tests/common/stand_in.rs"];
+        assert_eq!(kept(&files, &asked, None), asked);
+    }
+
+    /// Issue 1137 (diff review round 3): a `lib.rs` or `main.rs` that is no crate root declares
+    /// its children in the folder named after it.
+    #[test]
+    fn a_nested_lib_rs_declares_children_in_its_own_folder() {
+        let files = [
+            ("tests/declared.rs", "mod common;\n"),
+            ("tests/common/mod.rs", "pub mod lib;\n"),
+            ("tests/common/lib.rs", "pub mod reader;\n"),
+            (
+                "tests/common/lib/reader.rs",
+                "pub const F: &str = \"tests/data/fixture_x.json\";\n",
+            ),
+            ("tests/data/fixture_x.json", "{}\n"),
+        ];
+        let asked = ["tests/data/fixture_x.json"];
+        assert_eq!(kept(&files, &asked, None), asked);
+    }
+
+    /// Issue 1137 (diff review round 3): a git that fails keeps every helper.
+    #[test]
+    fn a_git_that_fails_keeps_every_helper() {
+        let files = [
+            ("tests/declared.rs", "#[test]\nfn t() {}\n"),
+            ("tests/common/mod.rs", "pub fn one() {}\n"),
+        ];
+        let missing = "0123456789abcdef0123456789abcdef01234567";
+        let asked = ["tests/common/mod.rs"];
+        assert_eq!(kept(&files, &asked, Some(missing)), asked);
+    }
+
+    /// Issue 1137 (diff review round 4): a block comment marker inside a string, a conditional
+    /// `path` attribute and a module named outside ASCII each keep the helper they would hide.
+    #[test]
+    fn strings_conditional_paths_and_unicode_names_keep_the_helper() {
+        let stand = [
+            ("tests/common/mod.rs", "pub mod stand_in;\n"),
+            ("tests/common/stand_in.rs", "pub fn two() {}\n"),
+        ];
+        let asked = ["tests/common/stand_in.rs"];
+        for declared in [
+            "const S: &str = \"/*\";\nmod /* shared */ common;\n",
+            "#[cfg_attr(all(), path = \"alternate/mod.rs\")]\nmod other;\n",
+        ] {
+            let mut files = vec![("tests/declared.rs", declared)];
+            files.extend(stand);
+            assert_eq!(kept(&files, &asked, None), asked, "{declared}");
+        }
+        let files = [
+            ("tests/declared.rs", "mod café;\n"),
+            ("tests/café/mod.rs", "pub fn one() {}\n"),
+        ];
+        let asked = ["tests/café/mod.rs"];
+        assert_eq!(kept(&files, &asked, None), asked);
+    }
+
+    /// Issue 1137 (diff review round 5): a comment marker or a `]` inside a string does not hide a
+    /// declaration or a conditional `path`.
+    #[test]
+    fn markers_inside_strings_hide_nothing() {
+        let stand = [
+            ("tests/common/mod.rs", "pub mod stand_in;\n"),
+            ("tests/common/stand_in.rs", "pub fn two() {}\n"),
+        ];
+        let asked = ["tests/common/stand_in.rs"];
+        for declared in [
+            "const S: &str = \"//\"; mod // shared\n common;\n",
+            "const R: &str = r#\"/* \"# ; mod /* c */ common;\n",
+            "const Q: char = '\"'; mod common;\n",
+            "#[cfg_attr(all(), doc = \"]\", path = \"alternate/mod.rs\")]\nmod other;\n",
+            // Round 6: `r#path` is the attribute `path` (rustc 2024 builds it).
+            "#[r#path = \"common/mod.rs\"]\nmod other;\n",
+            // Round 7: a file name pieced together at compile time.
+            "const T: &str = include_str!(concat!(\"common/stand\", \"_\", \"in.rs\"));\n",
+            // Round 8: a name pieced together by `concat!` for a read at run time. Names built
+            // otherwise in code (`format!`, `+`, a join of pieces) are the approved known limit.
+            "fn t() {\n    let _ = std::fs::read(concat!(\"tests/common/stand\", \"_in.rs\"));\n}\n",
+            // Round 9: a module whose file is in neither tree (a symlinked folder, say).
+            "mod support;\n",
+        ] {
+            let mut files = vec![("tests/declared.rs", declared)];
+            files.extend(stand);
+            assert_eq!(kept(&files, &asked, None), asked, "{declared}");
+        }
+    }
+
+    /// Issue 1137 (diff review round 9): a module reached through a tracked symlinked folder is
+    /// not in git's tree, so the data file it names keeps its stop.
+    #[test]
+    fn a_module_behind_a_symlinked_folder_keeps_every_helper() {
+        let files = [
+            ("tests/declared.rs", "mod support;\n"),
+            (
+                "support/mod.rs",
+                "pub const F: &str = \"tests/data/cases.json\";\n",
+            ),
+            ("tests/data/cases.json", "{}\n"),
+        ];
+        let (_dir, path, _) = helper_tree(&files);
+        std::os::unix::fs::symlink("../support", path.join("tests/support")).unwrap();
+        run(&path, &["add", "--all"]);
+        run(&path, &["commit", "-q", "-m", "link"]);
+        let sha = run(&path, &["rev-parse", "HEAD"]).trim().to_string();
+        let mut based = vec![Change {
+            path: "tests/data/cases.json".into(),
+            ids: Vec::new(),
+        }];
+        let manifest = vec!["tests/declared.rs".to_string()];
+        referred_helpers(&path, &sha, &sha, &manifest, &mut based);
+        assert_eq!(based.len(), 1, "{based:?}");
+    }
+
+    /// Issue 1137 (diff review round 10): a data file read through a symlink under `tests/` keeps
+    /// the stop of the file it points to.
+    #[test]
+    fn a_symlink_under_tests_keeps_every_helper() {
+        let files = [
+            (
+                "tests/declared.rs",
+                "#[test]\nfn t() {\n    let _ = std::fs::read(\"tests/data/current.json\");\n}\n",
+            ),
+            ("tests/data/cases.json", "{}\n"),
+        ];
+        let (_dir, path, _) = helper_tree(&files);
+        std::os::unix::fs::symlink("cases.json", path.join("tests/data/current.json")).unwrap();
+        run(&path, &["add", "--all"]);
+        run(&path, &["commit", "-q", "-m", "link"]);
+        let sha = run(&path, &["rev-parse", "HEAD"]).trim().to_string();
+        let mut based = vec![Change {
+            path: "tests/data/cases.json".into(),
+            ids: Vec::new(),
+        }];
+        let manifest = vec!["tests/declared.rs".to_string()];
+        referred_helpers(&path, &sha, &sha, &manifest, &mut based);
+        assert_eq!(based.len(), 1, "{based:?}");
+    }
+
+    /// Issue 1137 (diff review round 11): a symlink outside `tests/` pointing into it keeps the
+    /// stop of the file it points to.
+    #[test]
+    fn a_symlink_outside_tests_keeps_every_helper() {
+        let files = [
+            (
+                "tests/declared.rs",
+                "#[test]\nfn t() {\n    let _ = std::fs::read(\"current.json\");\n}\n",
+            ),
+            ("tests/data/cases.json", "{}\n"),
+        ];
+        let (_dir, path, _) = helper_tree(&files);
+        std::os::unix::fs::symlink("tests/data/cases.json", path.join("current.json")).unwrap();
+        run(&path, &["add", "--all"]);
+        run(&path, &["commit", "-q", "-m", "link"]);
+        let sha = run(&path, &["rev-parse", "HEAD"]).trim().to_string();
+        let mut based = vec![Change {
+            path: "tests/data/cases.json".into(),
+            ids: Vec::new(),
+        }];
+        let manifest = vec!["tests/declared.rs".to_string()];
+        referred_helpers(&path, &sha, &sha, &manifest, &mut based);
+        assert_eq!(based.len(), 1, "{based:?}");
+    }
+
+    /// Issue 1137: `code_only` empties literals and drops comments, and refuses an open one.
+    #[test]
+    fn code_only_keeps_the_code_alone() {
+        assert_eq!(
+            code_only("let a = \"x // y\"; // c\nmod /* n /* m */ */ b;\n").as_deref(),
+            Some("let a = \"\"; \nmod   b;\n")
+        );
+        assert_eq!(
+            code_only("fn f<'a>(x: &'a str) -> char { 'z' }").as_deref(),
+            Some("fn f<'a>(x: &'a str) -> char { '' }")
+        );
+        assert_eq!(
+            code_only("let s = br##\"a\"#b\"##;").as_deref(),
+            Some("let s = \"\";")
+        );
+        assert_eq!(code_only("/* open"), None);
+        assert_eq!(code_only("\"open"), None);
     }
 }
