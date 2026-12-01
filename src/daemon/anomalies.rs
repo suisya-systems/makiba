@@ -16,9 +16,10 @@
 //! the events whose `role` is `secretary`, one terminal generation per `agents` row of
 //! `secretary`, and a renewal under way is a `renew` row of `commands` that is `accepted`, or
 //! `done` with the gone inside the time it took, of the terminal it replaces. Elapsed time is
-//! measured from persisted times and the `now` given; which turn a report is in is by event id. The
-//! time of a status is when it was recorded, which is when it changed (the monitor writes only
-//! changes).
+//! measured from persisted times and the `now` given; which turn a report is in is by the time each
+//! record says it happened (`occurred_at`), not by event id, since the monitor may insert a turn's
+//! end after a later report (Issue 1124). The time of a status is when it was recorded, which is
+//! when it changed (the monitor writes only changes).
 //!
 //! Not here: the `pending` entry of `blocked_permission` (spec 7, the permission relay), delivery
 //! of the notices (M2-4) and the relaunch of the secretary (secretary.rs, M6-5).
@@ -138,7 +139,8 @@ pub struct RunScene {
     pub turn_at: Option<i64>,
     /// A `report_done` or `report_blocked` in the turn that just ended or after it: after the
     /// `terminal_turn` before the last one (since the launch when the last is turn 1), or after
-    /// the last one when the turn before it was not recorded (Issue 218).
+    /// the last one when the turn before it was not recorded (Issue 218); by `occurred_at`, not
+    /// by event id (Issue 1124).
     pub reported_in_turn: bool,
 }
 
@@ -538,27 +540,29 @@ fn run_scene(w: &StateWriter, run: i64) -> Result<RunScene> {
         params![run, since],
         |r| r.get(0),
     )?;
-    // The last two turn ends: (id, turn counter, time). A worker reports inside its turn, before
-    // the turn's end is recorded, so a report counts from the end of the turn before (Issue 218).
-    let turns: Vec<(i64, Option<i64>, i64)> = c
+    // The last two turn ends: (turn counter, time). A worker reports inside its turn, before the
+    // turn's end is recorded, so a report counts from the end of the turn before (Issue 218).
+    // A report is placed against them by time, never by id: the monitor writes a turn end with
+    // the time it arrived, sometimes after a later report was already inserted (Issue 1124). The
+    // turn ends themselves are taken by id, which stops at the newest two: the monitor writes them
+    // in arrival order, so among them id order is time order.
+    let turns: Vec<(Option<i64>, i64)> = c
         .prepare(&format!(
-            "SELECT id, json_extract(payload_json, '$.turn'), {at} FROM events
+            "SELECT json_extract(payload_json, '$.turn'), {at} FROM events
              WHERE run_id = ?1 AND kind = 'terminal_turn' AND {at} >= ?2
              ORDER BY id DESC LIMIT 2"
         ))?
-        .query_map(params![run, since], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
+        .query_map(params![run, since], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<_, _>>()?;
     // A turn whose start is not recorded (the counter jumped, as after a resync) counts only the
-    // reports after its end, as before.
-    let from = match turns.as_slice() {
-        [] => 0,
-        [(_, Some(1), _)] => 0,
-        [(_, Some(n), _), (prev, Some(m), _)] if *n == m + 1 => *prev,
-        [(last, ..), ..] => *last,
+    // reports after its end, as before. `None`: every report since the launch counts.
+    let from: Option<i64> = match turns.as_slice() {
+        [] => None,
+        [(Some(1), _)] => None,
+        [(Some(n), _), (Some(m), prev)] if *n == m + 1 => Some(*prev),
+        [(_, last), ..] => Some(*last),
     };
-    let turn_at = turns.first().map(|t| t.2);
+    let turn_at = turns.first().map(|t| t.1);
     let report_done: bool = c.query_row(
         "SELECT EXISTS (SELECT 1 FROM messages WHERE run_id = ?1 AND kind = 'report_done')",
         [run],
@@ -568,8 +572,8 @@ fn run_scene(w: &StateWriter, run: i64) -> Result<RunScene> {
         &format!(
             "SELECT EXISTS (SELECT 1 FROM messages m JOIN events e ON e.id = m.event_id
              WHERE m.run_id = ?1 AND m.kind IN ('report_done', 'report_blocked')
-               AND e.id > ?2 AND {} >= ?3)",
-            ms("e.occurred_at")
+               AND (?2 IS NULL OR {at_e} > ?2) AND {at_e} >= ?3)",
+            at_e = ms("e.occurred_at")
         ),
         params![run, from, since],
         |r| r.get(0),
