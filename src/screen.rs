@@ -993,8 +993,11 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
             }
             _ => Value::Null,
         };
-        // "Ask to change it" opens the conversation and sends nothing (screen.md 3.4): no line.
-        let change = if status == "proposed" {
+        // "Ask to change it" (screen.md 3.4) is on every range that has not ended (Issue 1180). A
+        // press sends a fixed line to the secretary ("About approved work #{n}:",
+        // `range.change_input`) through `makiba send secretary`; the screen builds it from
+        // `ranges[].id`, so the control has no line.
+        let change = if status != "ended" {
             control(c, "range.change", Value::Null)
         } else {
             Value::Null
