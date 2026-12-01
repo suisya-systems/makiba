@@ -48,6 +48,13 @@ fn key(t: &Terminal) -> Key {
     )
 }
 
+/// Whether a gone is recorded for this terminal's task, role and identity, as `rebuild` asks it
+/// of a terminal that is not alive (Issue 1204: the stop's count of a refused `Resync`).
+pub(super) fn recorded_gone(w: &StateWriter, t: &Terminal) -> Result<bool> {
+    let (task, role, spawn) = key(t);
+    gone_recorded(w, &task, Some(&role), &spawn)
+}
+
 /// Whether the last `terminal_status` or `terminal_gone` of this task, role and identity is a
 /// gone. `role` of `None` matches any role: a lost run's terminal is no longer there to ask.
 fn gone_recorded(
@@ -129,7 +136,7 @@ fn restart_runs(w: &StateWriter, ours: &[&Terminal]) -> Result<Vec<i64>> {
     Ok(ids)
 }
 
-fn restore(w: &StateWriter, mem: &mut Memory, t: &Terminal) -> Result<()> {
+pub(super) fn restore(w: &StateWriter, mem: &mut Memory, t: &Terminal) -> Result<()> {
     let (task, role, spawn) = key(t);
     let status: Option<String> = w
         .conn()
