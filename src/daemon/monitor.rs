@@ -76,6 +76,9 @@ pub(super) struct Memory {
     pub(super) tracked: HashMap<TerminalRef, Tracked>,
     status: HashMap<TerminalRef, Written>,
     turn: HashMap<TerminalRef, u64>,
+    /// A stop's count only (Issue 1204): whether the last `terminal_status` or `terminal_gone`
+    /// counted as lost for a terminal is a gone, read in place of the ledger's last one.
+    assumed_gone: HashMap<TerminalRef, bool>,
     /// The arrival time of the event being written: its records' `occurred_at`.
     at: Option<String>,
 }
@@ -359,6 +362,7 @@ impl Memory {
         self.tracked.remove(id);
         self.status.remove(id);
         self.turn.remove(id);
+        self.assumed_gone.remove(id);
     }
 
     /// A terminal address now carries another identity than the one remembered for it: nothing
@@ -519,19 +523,19 @@ impl Memory {
                         // from the memory alone.
                         let _ = super::recover::restore(w, self, t);
                     }
-                    let seen = self.lose_seen(org, t, false);
-                    // As in `rebuild`, a status it would write comes after any recorded gone, so
-                    // that gone no longer counts.
-                    let status = seen.iter().any(|(k, ..)| *k == "terminal_status");
-                    out.extend(seen);
+                    out.extend(self.lose_seen(org, t, false));
+                    // As `rebuild` decides it after its writes: the terminal's exit is what its
+                    // last status or gone says, here the last one counted, else the ledger's.
+                    let recorded = !t.alive
+                        && match self.assumed_gone.get(&t.id) {
+                            Some(&gone) => gone,
+                            None => super::recover::recorded_gone(w, t).unwrap_or(false),
+                        };
+                    if let Some(tr) = self.tracked.get_mut(&t.id) {
+                        tr.exited = recorded;
+                    }
                     if !t.alive {
-                        let recorded = !known
-                            && !status
-                            && super::recover::recorded_gone(w, t).unwrap_or(false);
-                        match self.tracked.get_mut(&t.id) {
-                            Some(tr) if recorded => tr.exited = true,
-                            _ => out.extend(self.lose_gone(&t.id)),
-                        }
+                        out.extend(self.lose_gone(&t.id));
                     }
                 }
                 out
@@ -570,6 +574,7 @@ impl Memory {
             if self.status.get(&t.id) != Some(&now) {
                 out.push(("terminal_status", task.clone(), role.clone(), spawn.clone()));
                 self.status.insert(t.id.clone(), now);
+                self.assumed_gone.insert(t.id.clone(), false);
             }
         }
         if let Some(turn) = t.turn
@@ -590,6 +595,7 @@ impl Memory {
             return Vec::new();
         };
         tr.exited = true;
+        self.assumed_gone.insert(id.clone(), true);
         vec![(
             "terminal_gone",
             tr.tags.get("makiba.task_id").cloned(),
@@ -831,22 +837,22 @@ mod tests {
     /// Issue 1204: the records a stop marks lost while another connection holds the write lock,
     /// as `kind:spawn_id`, in order.
     fn lost_at_a_locked_stop(events: Vec<BaseEvent>) -> Vec<String> {
-        lost_at_a_locked_stop_after(|_| {}, events)
+        lost_at_a_locked_stop_after(|_, _| {}, events)
     }
 
     /// As `lost_at_a_locked_stop`, with `seed` written to the ledger before the lock is taken.
     fn lost_at_a_locked_stop_after(
-        seed: impl FnOnce(&StateWriter),
+        seed: impl FnOnce(&StateWriter, &mut Monitor),
         events: Vec<BaseEvent>,
     ) -> Vec<String> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.db");
         let w = StateWriter::open(&path).unwrap();
-        seed(&w);
+        let mut m = Monitor::new("me");
+        seed(&w, &mut m);
         w.conn().busy_timeout(Duration::from_millis(50)).unwrap();
         let lock = crate::db::open(&path).unwrap();
         lock.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let mut m = Monitor::new("me");
         m.mark = Some(dir.path().join("lost.mark"));
         for e in events {
             m.push(&w, e, SystemTime::now());
@@ -1053,7 +1059,8 @@ mod tests {
             }
         };
         assert!(
-            lost_at_a_locked_stop_after(recorded, vec![BaseEvent::Resync(vec![dead()])]).is_empty()
+            lost_at_a_locked_stop_after(|w, _| recorded(w), vec![BaseEvent::Resync(vec![dead()])])
+                .is_empty()
         );
         assert_eq!(
             lost_at_a_locked_stop(vec![BaseEvent::Resync(vec![dead()])]),
@@ -1063,8 +1070,32 @@ mod tests {
         let mut changed = dead();
         changed.status.as_mut().unwrap().state = State::Error;
         assert_eq!(
-            lost_at_a_locked_stop_after(recorded, vec![BaseEvent::Resync(vec![changed])]),
+            lost_at_a_locked_stop_after(|w, _| recorded(w), vec![BaseEvent::Resync(vec![changed])]),
             ["terminal_status:x", "terminal_gone:x"]
+        );
+    }
+
+    /// Issue 1204: after this monitor wrote a terminal's exit, a refused `Resync` that reports a
+    /// changed status for it counts the status and, as `rebuild` writes it again after that
+    /// status, a second gone; an unchanged status counts nothing.
+    #[test]
+    fn a_stop_counts_a_second_gone_after_a_changed_status_of_an_exited_terminal() {
+        let dead = |state| {
+            let mut t = spawned("x", state, 1);
+            (t.alive, t.exit_code) = (false, Some(0));
+            t
+        };
+        let exited = |w: &StateWriter, m: &mut Monitor| {
+            m.handle(w, ev(TerminalEvent::Exited(dead(State::Done))))
+                .unwrap();
+        };
+        assert_eq!(
+            lost_at_a_locked_stop_after(exited, vec![BaseEvent::Resync(vec![dead(State::Error)])]),
+            ["terminal_status:x", "terminal_gone:x"]
+        );
+        assert!(
+            lost_at_a_locked_stop_after(exited, vec![BaseEvent::Resync(vec![dead(State::Done)])])
+                .is_empty()
         );
     }
 }
