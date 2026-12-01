@@ -76,6 +76,9 @@ pub(super) struct Memory {
     pub(super) tracked: HashMap<TerminalRef, Tracked>,
     status: HashMap<TerminalRef, Written>,
     turn: HashMap<TerminalRef, u64>,
+    /// A stop's count only (Issue 1204): whether the last `terminal_status` or `terminal_gone`
+    /// counted as lost for a terminal is a gone, read in place of the ledger's last one.
+    assumed_gone: HashMap<TerminalRef, bool>,
     /// The arrival time of the event being written: its records' `occurred_at`.
     at: Option<String>,
 }
@@ -237,16 +240,61 @@ impl Monitor {
 
     /// The `observation_lost` payloads of `q`, refused with `e`: one per record it would write.
     fn records(&self, q: &Queued, e: &crate::db::Error) -> Vec<Value> {
-        self.mem
-            .unwritten(&self.org, &q.event)
-            .into_iter()
-            .map(|(kind, task, role, spawn)| {
-                json!({
-                    "kind": kind, "task_id": task, "role": role, "spawn_id": spawn,
-                    "observed_at": q.at, "error": e.to_string(),
-                })
-            })
-            .collect()
+        payloads(
+            self.mem.unwritten(&self.org, &q.event),
+            q.at.as_deref(),
+            &e.to_string(),
+        )
+    }
+
+    /// At a stop (Issue 1204): every queued event is tried once, in order; the first one the
+    /// database refuses, and every one after it, is recorded as lost, one `observation_lost` per
+    /// record it would still have written. `ready` false (the subscription was never recorded):
+    /// nothing is written before `dispatcher_started`, so every queued event is lost. The losses,
+    /// with any left from before, are written once; one the database still refuses is said in the
+    /// log, one line each.
+    pub fn stop(&mut self, w: &StateWriter, ready: bool) {
+        let queued = self.queue.len();
+        let mut written = 0;
+        let mut refusal =
+            (!ready).then(|| "makibad stopped before the subscription was recorded".to_string());
+        // What the events not written would have changed, as if each had been written.
+        let mut assumed: Option<Memory> = None;
+        while let Some(q) = self.queue.pop_front() {
+            if refusal.is_none() {
+                self.mem.at = q.at.clone();
+                let result = self.handle(w, q.event.clone());
+                self.mem.at = None;
+                match result {
+                    Ok(()) => {
+                        written += 1;
+                        continue;
+                    }
+                    Err(e) => {
+                        if matches!(q.event, BaseEvent::Resync(_)) {
+                            eprintln!("makibad: a stop could not write a resync of the base: {e}");
+                        }
+                        refusal = Some(e.to_string());
+                    }
+                }
+            }
+            let error = refusal.as_deref().unwrap_or_default();
+            let mem = assumed.get_or_insert_with(|| self.mem.clone());
+            let lost = payloads(mem.lose(w, &self.org, &q.event), q.at.as_deref(), error);
+            mark(self.mark.as_ref(), &lost, "an event lost at the stop");
+            self.lost.extend(lost);
+        }
+        if queued > 0 {
+            eprintln!(
+                "makibad: at the stop, {queued} terminal event(s) were queued: {written} written, \
+                 {} recorded as lost",
+                queued - written
+            );
+        }
+        self.write_lost(w);
+        for p in self.lost.drain(..) {
+            eprintln!("makibad: a stop could not record a lost terminal record: {p}");
+        }
     }
 
     /// The losses recorded so far, each once; one the database refuses waits for the next tick.
@@ -314,6 +362,7 @@ impl Memory {
         self.tracked.remove(id);
         self.status.remove(id);
         self.turn.remove(id);
+        self.assumed_gone.remove(id);
     }
 
     /// A terminal address now carries another identity than the one remembered for it: nothing
@@ -429,7 +478,132 @@ impl Memory {
 /// Kind, task, role and spawn of a record.
 type Lost = (&'static str, Option<String>, Option<String>, Option<String>);
 
+/// The `observation_lost` payloads of `lost`, observed at `at` and refused with `error`.
+fn payloads(lost: Vec<Lost>, at: Option<&str>, error: &str) -> Vec<Value> {
+    lost.into_iter()
+        .map(|(kind, task, role, spawn)| {
+            json!({
+                "kind": kind, "task_id": task, "role": role, "spawn_id": spawn,
+                "observed_at": at, "error": error,
+            })
+        })
+        .collect()
+}
+
 impl Memory {
+    /// The records `event` would still write, as `handle` and `rebuild` decide them, and the
+    /// memory advanced as if they had been written: a stop counts each lost record once
+    /// (Issue 1204). An identity change at an address is applied before deciding, as `observe`
+    /// applies it. For a `Resync`, a terminal the memory does not know under its identity is
+    /// first restored from what is recorded, as `rebuild` restores it, so a record already written
+    /// is not counted as lost.
+    fn lose(&mut self, w: &StateWriter, org: &str, event: &BaseEvent) -> Vec<Lost> {
+        match event {
+            BaseEvent::Resync(list) => {
+                let ours: Vec<&Terminal> = list.iter().filter(|t| mine(org, &t.tags)).collect();
+                let vanished: Vec<TerminalRef> = self
+                    .tracked
+                    .keys()
+                    .filter(|id| !ours.iter().any(|t| &t.id == *id))
+                    .cloned()
+                    .collect();
+                let mut out = Vec::new();
+                for id in vanished {
+                    out.extend(self.lose_gone(&id));
+                    self.forget(&id);
+                }
+                for t in ours {
+                    let known = self
+                        .tracked
+                        .get(&t.id)
+                        .is_some_and(|tr| spawn_of(&tr.tags) == spawn_of(&t.tags));
+                    if !known {
+                        self.retag(t);
+                        // A read: a refused write does not stop it. One that fails counts
+                        // from the memory alone.
+                        let _ = super::recover::restore(w, self, t);
+                    }
+                    out.extend(self.lose_seen(org, t, false));
+                    // As `rebuild` decides it after its writes: the terminal's exit is what its
+                    // last status or gone says, here the last one counted, else the ledger's.
+                    let recorded = !t.alive
+                        && match self.assumed_gone.get(&t.id) {
+                            Some(&gone) => gone,
+                            None => super::recover::recorded_gone(w, t).unwrap_or(false),
+                        };
+                    if let Some(tr) = self.tracked.get_mut(&t.id) {
+                        tr.exited = recorded;
+                    }
+                    if !t.alive {
+                        out.extend(self.lose_gone(&t.id));
+                    }
+                }
+                out
+            }
+            BaseEvent::Event(TerminalEvent::Removed(id)) => {
+                let out = self.lose_gone(id);
+                self.forget(id);
+                out
+            }
+            BaseEvent::Event(TerminalEvent::Created(t) | TerminalEvent::StatusChanged(t)) => {
+                self.lose_seen(org, t, false)
+            }
+            BaseEvent::Event(TerminalEvent::Exited(t)) => self.lose_seen(org, t, true),
+        }
+    }
+
+    /// As `observe`, and `gone` when `exited`, without writing.
+    fn lose_seen(&mut self, org: &str, t: &Terminal, exited: bool) -> Vec<Lost> {
+        if !mine(org, &t.tags) {
+            return Vec::new();
+        }
+        self.retag(t);
+        self.tracked
+            .entry(t.id.clone())
+            .or_insert(Tracked {
+                tags: t.tags.clone(),
+                exited: false,
+            })
+            .tags = t.tags.clone();
+        let task = t.tags.get("makiba.task_id").cloned();
+        let role = t.tags.get("makiba.role").cloned();
+        let spawn = spawn_of(&t.tags);
+        let mut out = Vec::new();
+        if let Some(s) = &t.status {
+            let now: Written = (s.state, s.kind, s.msg.clone());
+            if self.status.get(&t.id) != Some(&now) {
+                out.push(("terminal_status", task.clone(), role.clone(), spawn.clone()));
+                self.status.insert(t.id.clone(), now);
+                self.assumed_gone.insert(t.id.clone(), false);
+            }
+        }
+        if let Some(turn) = t.turn
+            && turn > self.turn.get(&t.id).copied().unwrap_or(0)
+        {
+            out.push(("terminal_turn", task, role, spawn));
+            self.turn.insert(t.id.clone(), turn);
+        }
+        if exited {
+            out.extend(self.lose_gone(&t.id));
+        }
+        out
+    }
+
+    /// As `gone`, without writing.
+    fn lose_gone(&mut self, id: &TerminalRef) -> Vec<Lost> {
+        let Some(tr) = self.tracked.get_mut(id).filter(|tr| !tr.exited) else {
+            return Vec::new();
+        };
+        tr.exited = true;
+        self.assumed_gone.insert(id.clone(), true);
+        vec![(
+            "terminal_gone",
+            tr.tags.get("makiba.task_id").cloned(),
+            tr.tags.get("makiba.role").cloned(),
+            spawn_of(&tr.tags),
+        )]
+    }
+
     /// The records an event would still write, as `observe` and `gone` decide them.
     fn unwritten(&self, org: &str, event: &BaseEvent) -> Vec<Lost> {
         let ident = |tags: &BTreeMap<String, String>| {
@@ -647,6 +821,281 @@ mod tests {
                 "terminal_status:b",
                 "terminal_turn:b"
             ]
+        );
+    }
+
+    fn spawned(spawn: &str, state: State, turn: u64) -> Terminal {
+        let mut t = term(Some(state), Some(turn), "me");
+        t.tags.insert("makiba.spawn".into(), spawn.into());
+        t
+    }
+
+    fn ev(e: TerminalEvent) -> BaseEvent {
+        BaseEvent::Event(e)
+    }
+
+    /// Issue 1204: the records a stop marks lost while another connection holds the write lock,
+    /// as `kind:spawn_id`, in order.
+    fn lost_at_a_locked_stop(events: Vec<BaseEvent>) -> Vec<String> {
+        lost_at_a_locked_stop_after(|_, _| {}, events)
+    }
+
+    /// As `lost_at_a_locked_stop`, with `seed` written to the ledger before the lock is taken.
+    fn lost_at_a_locked_stop_after(
+        seed: impl FnOnce(&StateWriter, &mut Monitor),
+        events: Vec<BaseEvent>,
+    ) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let w = StateWriter::open(&path).unwrap();
+        let mut m = Monitor::new("me");
+        seed(&w, &mut m);
+        w.conn().busy_timeout(Duration::from_millis(50)).unwrap();
+        let lock = crate::db::open(&path).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        m.mark = Some(dir.path().join("lost.mark"));
+        for e in events {
+            m.push(&w, e, SystemTime::now());
+        }
+        m.stop(&w, true);
+        lock.execute_batch("COMMIT").unwrap();
+        let text = std::fs::read_to_string(dir.path().join("lost.mark")).unwrap_or_default();
+        text.lines()
+            .map(|l| {
+                let v: Value = serde_json::from_str(l).unwrap();
+                assert!(v["observed_at"].is_string(), "no arrival time: {v}");
+                format!(
+                    "{}:{}",
+                    v["kind"].as_str().unwrap(),
+                    v["spawn_id"].as_str().unwrap_or("")
+                )
+            })
+            .collect()
+    }
+
+    /// Issue 1204: a queue the database takes at the stop is written, in order, at the arrival
+    /// times, and nothing is lost.
+    #[test]
+    fn a_stop_writes_the_queue_when_the_database_takes_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        let mut m = Monitor::new("me");
+        let seen = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        m.push(
+            &w,
+            ev(TerminalEvent::StatusChanged(spawned(
+                "a",
+                State::Working,
+                1,
+            ))),
+            seen,
+        );
+        m.push(
+            &w,
+            ev(TerminalEvent::StatusChanged(spawned("a", State::Idle, 2))),
+            seen,
+        );
+        m.stop(&w, true);
+        let rows: Vec<(String, String)> = w
+            .conn()
+            .prepare("SELECT kind, occurred_at FROM events ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let kinds: Vec<_> = rows.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "terminal_status",
+                "terminal_turn",
+                "terminal_status",
+                "terminal_turn"
+            ]
+        );
+        assert!(
+            rows.iter()
+                .all(|(_, at)| at.starts_with("2001-09-09T01:46:40"))
+        );
+        assert!(m.queue.is_empty() && m.lost.is_empty());
+    }
+
+    /// Issue 1204: behind a refused head, a record is counted once: a second identical report
+    /// writes nothing, so it loses nothing.
+    #[test]
+    fn a_stop_counts_a_repeated_report_once() {
+        let working = || {
+            ev(TerminalEvent::StatusChanged(spawned(
+                "a",
+                State::Working,
+                1,
+            )))
+        };
+        assert_eq!(
+            lost_at_a_locked_stop(vec![working(), working()]),
+            ["terminal_status:a", "terminal_turn:a"]
+        );
+    }
+
+    /// Issue 1204: a queued event of another spawn at the same address loses its own records,
+    /// and its exit is a gone of the new spawn.
+    #[test]
+    fn a_stop_counts_a_reused_address_under_its_new_identity() {
+        let mut dead = spawned("b", State::Working, 1);
+        (dead.alive, dead.exit_code) = (false, Some(0));
+        assert_eq!(
+            lost_at_a_locked_stop(vec![
+                ev(TerminalEvent::StatusChanged(spawned(
+                    "a",
+                    State::Working,
+                    1
+                ))),
+                ev(TerminalEvent::Exited(dead)),
+            ]),
+            [
+                "terminal_status:a",
+                "terminal_turn:a",
+                "terminal_status:b",
+                "terminal_turn:b",
+                "terminal_gone:b"
+            ]
+        );
+    }
+
+    /// Issue 1204: a refused `Resync` counts the records its rebuild would write, and a removal
+    /// queued after it is a gone of the terminal only its list showed.
+    #[test]
+    fn a_stop_counts_a_refused_resync_and_the_removal_after_it() {
+        let mut t = term(None, None, "me");
+        t.tags.insert("makiba.spawn".into(), "x".into());
+        assert_eq!(
+            lost_at_a_locked_stop(vec![
+                BaseEvent::Resync(vec![t]),
+                ev(TerminalEvent::Removed(TerminalRef("t".into()))),
+            ]),
+            ["terminal_gone:x"]
+        );
+    }
+
+    /// Issue 1204: a stop before the subscription was recorded writes no terminal record; each
+    /// is recorded as lost.
+    #[test]
+    fn a_stop_before_the_subscription_was_recorded_loses_every_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        let mut m = Monitor::new("me");
+        m.push(
+            &w,
+            ev(TerminalEvent::StatusChanged(spawned(
+                "a",
+                State::Working,
+                1,
+            ))),
+            SystemTime::now(),
+        );
+        m.stop(&w, false);
+        let kinds: Vec<(String, String)> = w
+            .conn()
+            .prepare(
+                "SELECT json_extract(payload_json, '$.kind'), json_extract(payload_json, '$.error')
+                 FROM events WHERE kind = 'observation_lost' ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            kinds.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            ["terminal_status", "terminal_turn"]
+        );
+        assert!(
+            kinds
+                .iter()
+                .all(|(_, e)| e.contains("before the subscription"))
+        );
+        let written: i64 = w
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM events WHERE kind LIKE 'terminal_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(written, 0);
+    }
+
+    /// Issue 1204: a refused `Resync` of a fresh monitor does not count as lost what is already
+    /// recorded for its terminals (rebuild restores it first); without a record, each is lost.
+    #[test]
+    fn a_stop_counts_a_refused_resync_against_what_is_recorded() {
+        let dead = || {
+            let mut t = spawned("x", State::Done, 1);
+            (t.alive, t.exit_code) = (false, Some(0));
+            t
+        };
+        let recorded = |w: &StateWriter| {
+            let who = json!({"task_id": "k", "role": null, "spawn_id": "x"});
+            let with = |extra: Value| {
+                let mut p = who.clone();
+                p.as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                p
+            };
+            for (kind, p) in [
+                (
+                    "terminal_status",
+                    with(json!({"state": "done", "kind": null, "msg": null})),
+                ),
+                ("terminal_turn", with(json!({"turn": 1}))),
+                (
+                    "terminal_gone",
+                    with(json!({"reason": "exited", "exit_code": 0})),
+                ),
+            ] {
+                append(w, kind, Some("k"), &p).unwrap();
+            }
+        };
+        assert!(
+            lost_at_a_locked_stop_after(|w, _| recorded(w), vec![BaseEvent::Resync(vec![dead()])])
+                .is_empty()
+        );
+        assert_eq!(
+            lost_at_a_locked_stop(vec![BaseEvent::Resync(vec![dead()])]),
+            ["terminal_status:x", "terminal_turn:x", "terminal_gone:x"]
+        );
+        // A changed status is written after the recorded gone: rebuild writes the gone again.
+        let mut changed = dead();
+        changed.status.as_mut().unwrap().state = State::Error;
+        assert_eq!(
+            lost_at_a_locked_stop_after(|w, _| recorded(w), vec![BaseEvent::Resync(vec![changed])]),
+            ["terminal_status:x", "terminal_gone:x"]
+        );
+    }
+
+    /// Issue 1204: after this monitor wrote a terminal's exit, a refused `Resync` that reports a
+    /// changed status for it counts the status and, as `rebuild` writes it again after that
+    /// status, a second gone; an unchanged status counts nothing.
+    #[test]
+    fn a_stop_counts_a_second_gone_after_a_changed_status_of_an_exited_terminal() {
+        let dead = |state| {
+            let mut t = spawned("x", state, 1);
+            (t.alive, t.exit_code) = (false, Some(0));
+            t
+        };
+        let exited = |w: &StateWriter, m: &mut Monitor| {
+            m.handle(w, ev(TerminalEvent::Exited(dead(State::Done))))
+                .unwrap();
+        };
+        assert_eq!(
+            lost_at_a_locked_stop_after(exited, vec![BaseEvent::Resync(vec![dead(State::Error)])]),
+            ["terminal_status:x", "terminal_gone:x"]
+        );
+        assert!(
+            lost_at_a_locked_stop_after(exited, vec![BaseEvent::Resync(vec![dead(State::Done)])])
+                .is_empty()
         );
     }
 }
