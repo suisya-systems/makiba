@@ -736,6 +736,19 @@ fn serve_until(
         clock.finish(&w);
     }
 
+    // Issue 1204: what the subscription has handed over is taken into the monitor's queue, bounded
+    // as a tick's intake is (Issue 1197); then what the monitor holds is written, or recorded as
+    // lost, before the stop is recorded. A subscription's answer met here changes nothing.
+    let began = Instant::now();
+    for msg in rx.try_iter() {
+        if let Msg::Event(e, seen, received) = msg {
+            monitor.push(&w, e, seen);
+            if received > began {
+                break;
+            }
+        }
+    }
+    monitor.stop(&w, started_recorded);
     // A stop: end the pollers (their `gh` children too), say so, release the lock, leave no pid behind.
     person_call.stop(&w);
     drop(prwatch);
