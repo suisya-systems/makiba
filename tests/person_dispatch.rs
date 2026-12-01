@@ -96,21 +96,22 @@ impl Org {
         if !socket {
             c.env("MAKIBA_DOOR", "none");
         }
-        let mut daemon = c
+        let daemon = c
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
             .unwrap();
-        let port = door_port(&log, &mut daemon);
-        let org = Org {
+        // The org owns makibad before the wait, so a failed start still stops it.
+        let mut org = Org {
             _tmp: tmp,
             root,
-            port,
+            port: 0,
             daemon,
         };
+        org.port = door_port(&log, &mut org.daemon);
         let until = Instant::now() + Duration::from_secs(15);
-        while !(TcpStream::connect(("127.0.0.1", port)).is_ok() && org.key_file().exists()) {
+        while !(TcpStream::connect(("127.0.0.1", org.port)).is_ok() && org.key_file().exists()) {
             assert!(Instant::now() < until, "the door did not open");
             std::thread::sleep(Duration::from_millis(50));
         }

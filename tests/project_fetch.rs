@@ -168,21 +168,23 @@ impl Org {
             c.env_remove(v);
         }
         let log = root.join("makibad.stderr");
-        let mut daemon = c
+        let daemon = c
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
             .unwrap();
-        let port = door_port(&log, &mut daemon);
-        Org {
+        // The org owns makibad before the wait, so a failed start still stops it.
+        let mut org = Org {
             root,
-            port,
+            port: 0,
             secretary,
             worker,
             daemon,
             _tmp: tmp,
-        }
+        };
+        org.port = door_port(&log, &mut org.daemon);
+        org
     }
 
     fn db(&self) -> Connection {
