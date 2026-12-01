@@ -350,8 +350,10 @@ fn serve_until(
     // What the thread passes on: whether the subscription exists, then every event of it.
     enum Msg {
         Subscribed(Result<(), String>),
-        /// An event and the time it was received, before the loop (which a lock may hold) sees it.
-        Event(BaseEvent, std::time::SystemTime),
+        /// An event and the time it was received, before the loop (which a lock may hold) sees it:
+        /// the wall clock's (its records' `occurred_at`) and the monotonic one's (the cutoff of a
+        /// tick's intake, which a step of the wall clock must not move).
+        Event(BaseEvent, std::time::SystemTime, Instant),
     }
     let (tx, rx) = channel();
     let events_base = Arc::<dyn Base>::from(base);
@@ -393,7 +395,11 @@ fn serve_until(
                 // The blocking read stays on this thread; the monitor gets what it yields.
                 for event in std::iter::once(first).chain(stream) {
                     if tx
-                        .send(Msg::Event(event, std::time::SystemTime::now()))
+                        .send(Msg::Event(
+                            event,
+                            std::time::SystemTime::now(),
+                            Instant::now(),
+                        ))
                         .is_err()
                     {
                         return;
@@ -483,7 +489,7 @@ fn serve_until(
             Ok(Msg::Subscribed(Ok(()))) => subscribed = true,
             Ok(Msg::Subscribed(Err(e))) => return Err(e),
             // Queued with its arrival time; written below, and again on later ticks if refused.
-            Ok(Msg::Event(e, seen)) => clock.time("event", || monitor.push(&w, e, seen)),
+            Ok(Msg::Event(e, seen, _)) => clock.time("event", || monitor.push(&w, e, seen)),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) if !subscribed => {
                 return Err("the subscription thread ended before it subscribed".into());
@@ -519,7 +525,7 @@ fn serve_until(
         // that keeps sending cannot hold the tick here.
         let mut ended = None;
         clock.time("event", || {
-            let began = std::time::SystemTime::now();
+            let began = Instant::now();
             for msg in rx.try_iter() {
                 match msg {
                     Msg::Subscribed(Ok(())) => subscribed = true,
@@ -527,9 +533,9 @@ fn serve_until(
                         ended = Some(e);
                         break;
                     }
-                    Msg::Event(e, seen) => {
+                    Msg::Event(e, seen, received) => {
                         monitor.push(&w, e, seen);
-                        if seen > began {
+                        if received > began {
                             break;
                         }
                     }
