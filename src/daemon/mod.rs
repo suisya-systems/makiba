@@ -492,22 +492,6 @@ fn serve_until(
         }
         // When this tick's work began: verification counts a tick held longer than its stall.
         let tick = Instant::now();
-        if subscribed && !started_recorded {
-            clock.time("subscription", || {
-                match w.transaction(|w| {
-                    w.conn()
-                        .execute(
-                            "UPDATE dispatcher SET subscribed = 1, base_version = ?1 WHERE id = 1",
-                            [&info.version],
-                        )
-                        .map_err(crate::db::Error::from)?;
-                    event(w, "dispatcher_started", &info.name, &info.version)
-                }) {
-                    Ok(()) => started_recorded = true,
-                    Err(e) => eprintln!("makibad: cannot record the subscription: {e}"),
-                }
-            });
-        }
         // Needs only state.db: not held back by the reconcile.
         clock.time("exe_watch", || {
             if let Err(e) = exe_watch.pass(&w) {
@@ -529,6 +513,48 @@ fn serve_until(
                 eprintln!("makibad: the call to the person: {e}");
             }
         });
+        // Issue 1197: what the subscription has handed over by now is taken before the subscription
+        // is recorded and the monitor's pass, not one message per tick, so its records are written
+        // on this tick. The batch ends at the first event received after it began: a subscription
+        // that keeps sending cannot hold the tick here.
+        let mut ended = None;
+        clock.time("event", || {
+            let began = std::time::SystemTime::now();
+            for msg in rx.try_iter() {
+                match msg {
+                    Msg::Subscribed(Ok(())) => subscribed = true,
+                    Msg::Subscribed(Err(e)) => {
+                        ended = Some(e);
+                        break;
+                    }
+                    Msg::Event(e, seen) => {
+                        monitor.push(&w, e, seen);
+                        if seen > began {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(e) = ended {
+            return Err(e);
+        }
+        if subscribed && !started_recorded {
+            clock.time("subscription", || {
+                match w.transaction(|w| {
+                    w.conn()
+                        .execute(
+                            "UPDATE dispatcher SET subscribed = 1, base_version = ?1 WHERE id = 1",
+                            [&info.version],
+                        )
+                        .map_err(crate::db::Error::from)?;
+                    event(w, "dispatcher_started", &info.name, &info.version)
+                }) {
+                    Ok(()) => started_recorded = true,
+                    Err(e) => eprintln!("makibad: cannot record the subscription: {e}"),
+                }
+            });
+        }
         // Not before the subscription is recorded: the first Resync's records come after it.
         if started_recorded {
             clock.time("monitor", || monitor.drain(&w));
