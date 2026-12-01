@@ -39,6 +39,11 @@ pub const DEFAULT_EFFORT_HISTORY: usize = 60;
 /// order only approximates merge recency.
 const OVERFETCH: usize = 3;
 
+/// The blockers of repositories not scanned, looked up one by one by the caller (Issue 1160):
+/// keyed by the lowercased `owner/name` and the number; `Ok(true)` open, `Ok(false)` closed,
+/// `Err` why the lookup failed.
+pub type OtherStates = BTreeMap<(String, i64), Result<bool, String>>;
+
 /// One repository's fetched input.
 #[derive(Debug, Clone, Default)]
 pub struct Bundle {
@@ -566,6 +571,18 @@ struct Ctx<'a> {
     effort_model: Option<&'a Value>,
     base_done: BTreeMap<QualRef, Done>,
     canon: Canon,
+    others: &'a OtherStates,
+}
+
+impl Ctx<'_> {
+    /// The lookup of a blocker of a repository not scanned, if the caller made one.
+    fn looked_up(&self, r: &QualRef) -> Option<&Result<bool, String>> {
+        let repo = r.0.as_deref()?;
+        if self.scanned.contains(&r.0) {
+            return None;
+        }
+        self.others.get(&(repo.to_lowercase(), r.1))
+    }
 }
 
 fn disp_repo(repo: Option<&str>, collapse: Option<&str>) -> Value {
@@ -598,8 +615,9 @@ fn build_candidate(issue: &Value, home: Option<&str>, x: &Ctx) -> Option<Map<Str
     signals.extend(effort_signals);
     signals.extend(par_signals);
     signals.extend(merge_signals);
-    for (repo, num) in &all {
-        if repo.is_some() && !x.scanned.contains(repo) {
+    for r in &all {
+        let (repo, num) = r;
+        if repo.is_some() && !x.scanned.contains(repo) && x.looked_up(r).is_none() {
             signals.push(format!(
                 "cross-repo ref {}#{num} to un-scanned repo - treated resolved",
                 repo.as_deref().unwrap_or("")
@@ -713,8 +731,42 @@ pub fn scan_repos(
     effort_model: Option<&Value>,
     goals: Option<&Path>,
 ) -> Value {
+    scan_repos_with(
+        bundles,
+        config,
+        truncated,
+        collapse_repo,
+        effort_model,
+        goals,
+        &OtherStates::new(),
+    )
+}
+
+/// `scan_repos` with the blockers of repositories not scanned looked up (`others`, Issue 1160):
+/// one read open holds its Issue as blocked, one read closed is met, and one whose lookup failed
+/// leaves its Issue out as `dependency_unreadable` with `lookup_error`. A blocker of a repository
+/// not scanned that `others` does not hold is treated resolved, with a signal, as before.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_repos_with(
+    bundles: &[Bundle],
+    config: &ScanConfig,
+    truncated: Option<&Truncation>,
+    collapse_repo: Option<&str>,
+    effort_model: Option<&Value>,
+    goals: Option<&Path>,
+    others: &OtherStates,
+) -> Value {
     let distinct: HashSet<Option<&str>> = bundles.iter().map(|b| b.repo.as_deref()).collect();
     let effort_model = effort_model.filter(|_| distinct.len() == 1);
+    let mut canon: Canon = bundles
+        .iter()
+        .filter_map(|b| b.repo.clone())
+        .map(|r| (r.to_lowercase(), r))
+        .collect();
+    // A repository looked up is named by its lowercased name, however each ref writes it.
+    for (r, _) in others.keys() {
+        canon.entry(r.clone()).or_insert_with(|| r.clone());
+    }
     let mut x = Ctx {
         open: HashSet::new(),
         merged_prs: HashSet::new(),
@@ -724,12 +776,14 @@ pub fn scan_repos(
         collapse: collapse_repo,
         effort_model,
         base_done: BTreeMap::new(),
-        canon: bundles
-            .iter()
-            .filter_map(|b| b.repo.clone())
-            .map(|r| (r.to_lowercase(), r))
-            .collect(),
+        canon,
+        others,
     };
+    for ((r, n), state) in others {
+        if state == &Ok(true) {
+            x.open.insert((Some(canon_repo(r.clone(), &x.canon)), *n));
+        }
+    }
     let mut raw_done: Vec<BTreeMap<QualRef, Done>> = Vec::new();
     let mut base_branch_scan = Vec::new();
     let mut base_signals: Vec<String> = Vec::new();
@@ -861,7 +915,20 @@ pub fn scan_repos(
                 }));
                 continue;
             }
-            let (blocked, open_blocking, _) = classify_q(issue, repo, &x.open, &x.canon);
+            let (blocked, open_blocking, all) = classify_q(issue, repo, &x.open, &x.canon);
+            // A blocker of a repository not scanned whose lookup failed is not read as met
+            // (Issue 1160): the Issue is left out until a later scan reads it.
+            if let Some((r, e)) = all.iter().find_map(|r| match x.looked_up(r) {
+                Some(Err(e)) => Some((r, e)),
+                _ => None,
+            }) {
+                excluded_unreadable.push(json!({
+                    "repo": disp_repo(repo, collapse_repo), "issue": number,
+                    "line": ref_to_disp(r, collapse_repo), "lookup_error": e,
+                    "title": issue.get("title").cloned().unwrap_or(Value::Null),
+                }));
+                continue;
+            }
             if blocked {
                 excluded_blocked.push(json!({
                     "repo": disp_repo(repo, collapse_repo),

@@ -2181,18 +2181,25 @@ fn dep_runs(c: &Connection, slug: &str, d: i64) -> Result<Vec<DepRun>> {
 /// project's clone has not been seen to hold (`landed_in_clone`), or has no merge recorded while
 /// the PR watch still reads its pull request (`prwatch::followed`). A dependency no such run
 /// names, or whose run the watch no longer reads, holds nothing.
-fn landings(c: &Connection, slug: &str, body: &str) -> Result<Option<Vec<Landed>>> {
-    Ok(landings_or_held(c, slug, body)?.ok())
+/// `repo` is the project's repository as the range's read recorded it (`read_repo`, Issue 1160).
+fn landings(
+    c: &Connection,
+    slug: &str,
+    repo: Option<&str>,
+    body: &str,
+) -> Result<Option<Vec<Landed>>> {
+    Ok(landings_or_held(c, slug, repo, body)?.ok())
 }
 
 /// `landings`, or the dependency that holds the candidate, which the read names (Issue 613).
 fn landings_or_held(
     c: &Connection,
     slug: &str,
+    repo: Option<&str>,
     body: &str,
 ) -> Result<std::result::Result<Vec<Landed>, i64>> {
     let mut out = Vec::new();
-    for d in admitted_dependencies(body) {
+    for d in admitted_dependencies(body, repo) {
         for r in dep_runs(c, slug, d)? {
             if r.merged {
                 let Some(merge) = r.seen else {
@@ -2215,10 +2222,10 @@ fn landings_or_held(
 /// dependency names whose merge is recorded and not yet seen in the project's clone. A merge
 /// recorded without its commit is checked by its pull request, read again (`check_clone`).
 fn held_checks(w: &StateWriter) -> Result<Vec<CloneCheck>> {
-    let rows: Vec<(String, String, String)> = w
+    let rows: Vec<(String, String, String, i64)> = w
         .conn()
         .prepare(
-            "SELECT p.slug, coalesce(p.default_branch, 'main'), c.body
+            "SELECT p.slug, coalesce(p.default_branch, 'main'), c.body, c.range_id
              FROM range_candidates c
              JOIN ranges g ON g.id = c.range_id
              JOIN projects p ON p.id = g.project_id
@@ -2226,11 +2233,12 @@ fn held_checks(w: &StateWriter) -> Result<Vec<CloneCheck>> {
                AND NOT EXISTS (SELECT 1 FROM runs t WHERE t.task_id = 'r' || g.id || '-' || c.issue)
              ORDER BY c.range_id, c.position",
         )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<std::result::Result<_, _>>()?;
     let mut out: Vec<CloneCheck> = Vec::new();
-    for (slug, branch, body) in rows {
-        for d in admitted_dependencies(&body) {
+    for (slug, branch, body, range) in rows {
+        let repo = read_repo(w.conn(), range)?;
+        for d in admitted_dependencies(&body, repo.as_deref()) {
             for r in dep_runs(w.conn(), &slug, d)? {
                 if !r.merged || r.seen.is_some() {
                     continue;
@@ -2265,6 +2273,7 @@ fn next_candidate(w: &StateWriter, id: i64, slug: &str) -> Result<Option<Next>> 
 /// hold (Issue 490): such a range is not used up.
 fn pick(w: &StateWriter, id: i64, slug: &str) -> Result<(Option<Next>, bool)> {
     let mut held = false;
+    let repo = read_repo(w.conn(), id)?;
     let sql = format!(
         "{CHAIN} SELECT c.issue, c.title, c.body, c.comments_json, c.waits_json,
                 coalesce((SELECT 1 FROM events rd JOIN json_each(rd.payload_json, '$.follow_ups') f
@@ -2300,7 +2309,7 @@ fn pick(w: &StateWriter, id: i64, slug: &str) -> Result<(Option<Next>, bool)> {
         let mut landed = Vec::new();
         let waits = match waits {
             None => {
-                match landings(w.conn(), slug, &body)? {
+                match landings(w.conn(), slug, repo.as_deref(), &body)? {
                     Some(l) => landed = l,
                     None => {
                         held = true;
@@ -2678,35 +2687,62 @@ impl Takes {
 
 /// The Issues of the repository `repo` (`owner/name`) the body depends on, read by the one parser
 /// of dependency lines (`work_discovery::refs::dependency_lines`, Issue 356): every keyword
-/// (`Blocked by`, `Depends on`, `Requires`) behind any Markdown lead, and inside a line. `Err`
-/// says why they cannot be read: a dependency line not read whole, or a dependency of another
-/// repository, whose state the range does not read.
-fn dependencies(body: &str, repo: &str) -> std::result::Result<Vec<i64>, String> {
+/// (`Blocked by`, `Depends on`, `Requires`) behind any Markdown lead, and inside a line; and the
+/// Issues of other repositories it depends on (`owner/name` as first written, each once whatever
+/// its case), whose state the read looks up by itself (Issue 1160). `Err` says why they cannot be
+/// read: a dependency line not read whole.
+type Deps = (Vec<i64>, Vec<(String, i64)>);
+fn dependencies(body: &str, repo: &str) -> std::result::Result<Deps, String> {
     let d = crate::work_discovery::refs::dependency_lines(body);
     if let Some(line) = d.unreadable {
         return Err(line);
     }
-    let mut out = d.home;
+    let (mut home, mut other) = (d.home, Vec::<(String, i64)>::new());
     for (r, n) in d.cross {
-        if !r.eq_ignore_ascii_case(repo) {
-            return Err(format!("{r}#{n} is of another repository"));
+        if r.eq_ignore_ascii_case(repo) {
+            home.push(n);
+        } else if !other
+            .iter()
+            .any(|(o, m)| *m == n && o.eq_ignore_ascii_case(&r))
+        {
+            other.push((r, n));
         }
-        out.push(n);
     }
-    out.sort_unstable();
-    out.dedup();
-    Ok(out)
+    home.sort_unstable();
+    home.dedup();
+    Ok((home, other))
 }
 
-/// The dependencies of an admitted candidate's body: home and cross refs alike, since `admit`
-/// leaves out a body naming another repository's Issue.
-fn admitted_dependencies(body: &str) -> Vec<i64> {
+/// The Issues of the project an admitted candidate's body depends on: its home refs and the cross
+/// refs naming `repo`, the project's repository as the range's read recorded it (`read_repo`). A
+/// cross ref of another repository names no Issue a run of the project can carry (Issue 1160).
+/// With no `repo` known every cross ref is read as home.
+fn admitted_dependencies(body: &str, repo: Option<&str>) -> Vec<i64> {
     let d = crate::work_discovery::refs::dependency_lines(body);
     let mut out = d.home;
-    out.extend(d.cross.into_iter().map(|(_, n)| n));
+    out.extend(
+        d.cross
+            .into_iter()
+            .filter(|(r, _)| repo.is_none_or(|repo| r.eq_ignore_ascii_case(repo)))
+            .map(|(_, n)| n),
+    );
     out.sort_unstable();
     out.dedup();
     out
+}
+
+/// The project's repository (`owner/name`) as the newest complete read of range `id` recorded it.
+fn read_repo(c: &Connection, id: i64) -> rusqlite::Result<Option<String>> {
+    c.query_row(
+        "SELECT json_extract(payload_json, '$.repo') FROM events
+         WHERE kind = 'range_read' AND json_extract(payload_json, '$.range_id') = ?1
+           AND json_extract(payload_json, '$.complete') = 1
+         ORDER BY id DESC LIMIT 1",
+        [id],
+        |r| r.get(0),
+    )
+    .optional()
+    .map(Option::flatten)
 }
 
 /// The `#<n>` numbers of the body's lines that start with `prefix` (any case).
@@ -2826,6 +2862,11 @@ struct Fetched {
 /// The key `read` adds to an open Issue that a merged pull request already built (Issue 782):
 /// that pull request's number. It is makiba's, not a field GitHub answers.
 const BUILT_KEY: &str = "makibaBuiltByMergedPr";
+
+/// The key `read` adds to an open Issue the range could admit that depends on Issues of other
+/// repositories (Issue 1160): for each, by `<lowercased owner/name>#<n>`, `"OPEN"` or `"CLOSED"`,
+/// or `{"error": <why the lookup failed>}`. It is makiba's, not a field GitHub answers.
+const OTHERS_KEY: &str = "makibaOtherDependencies";
 
 /// A read, or why it failed and whether the project cannot be read at all.
 type ReadResult = std::result::Result<Fetched, (String, bool)>;
@@ -3417,14 +3458,34 @@ fn read(gh: &str, s: &Spec, waiting: &[i64], repos_dir: &Path, cancel: &AtomicBo
         .copied()
         .filter(|n| !open_numbers.contains(n))
         .collect();
-    for i in &open {
-        if admissible(i) {
-            need.extend(
-                dependencies(i["body"].as_str().unwrap_or(""), &repo)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|d| !open_numbers.contains(d)),
-            );
+    let mut others = crate::work_discovery::OtherStates::new();
+    for i in &mut open {
+        if !admissible(i) {
+            continue;
+        }
+        let (home, other) =
+            dependencies(i["body"].as_str().unwrap_or(""), &repo).unwrap_or_default();
+        need.extend(home.into_iter().filter(|d| !open_numbers.contains(d)));
+        // A dependency of another repository is looked up by itself, once (Issue 1160).
+        let mut states = Map::new();
+        for (r, n) in other {
+            let key = (r.to_lowercase(), n);
+            if !others.contains_key(&key) {
+                let state = super::triage::issue_state(gh, cancel, &r, n);
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(("cancelled".into(), false));
+                }
+                others.insert(key.clone(), state);
+            }
+            let state = match &others[&key] {
+                Ok(true) => json!("OPEN"),
+                Ok(false) => json!("CLOSED"),
+                Err(e) => json!({ "error": e }),
+            };
+            states.insert(format!("{}#{n}", key.0), state);
+        }
+        if !states.is_empty() {
+            i[OTHERS_KEY] = Value::Object(states);
         }
     }
     let view = |n: i64| -> Option<Value> {
@@ -3722,6 +3783,38 @@ fn admit(
                 None => format!("dependency_unreadable ({line})"),
             });
         }
+        // The Issues of other repositories it depends on, as `read` looked them up (Issue 1160):
+        // `None` the state was not read, `Some(true)` open.
+        let others: Vec<(String, Option<bool>)> = deps
+            .as_ref()
+            .map(|(_, o)| o.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(r, d)| {
+                let state = &i[OTHERS_KEY][format!("{}#{d}", r.to_lowercase())];
+                let open = match state.as_str() {
+                    Some("OPEN") => Some(true),
+                    Some("CLOSED") => Some(false),
+                    _ => None,
+                };
+                (format!("{r}#{d}"), open)
+            })
+            .collect();
+        if why.is_none()
+            && let Some((r, _)) = others.iter().find(|(_, open)| open.is_none())
+        {
+            // A dependency of another repository whose lookup failed is not read as met; like a
+            // line not read whole, it holds the range open, unless the range's records come first.
+            let key = r.to_lowercase();
+            let error = i[OTHERS_KEY][&key]["error"]
+                .as_str()
+                .unwrap_or("not looked up")
+                .to_string();
+            why = Some(match records_why(w, s, n)? {
+                Some(rw) => rw,
+                None => format!("dependency_unreadable ({r} could not be read: {error})"),
+            });
+        }
         if why.is_none()
             && let Some(line) = crate::work_discovery::goals::goal_clause_unreadable(&body)
         {
@@ -3735,7 +3828,12 @@ fn admit(
         }
         let mut waits = None;
         if why.is_none() {
-            let deps: Vec<i64> = deps.unwrap_or_default();
+            let deps: Vec<i64> = deps.map(|(home, _)| home).unwrap_or_default();
+            let others_open: Vec<&str> = others
+                .iter()
+                .filter(|(_, open)| *open == Some(true))
+                .map(|(r, _)| r.as_str())
+                .collect();
             let waiting: Vec<i64> = deps
                 .into_iter()
                 .filter(|d| {
@@ -3749,7 +3847,9 @@ fn admit(
                 .collect();
             // With `design_ahead`, a candidate whose every open dependency is a task of the range
             // it may wait for goes in for its design only (belt.md 4.3).
-            let mut ahead = design_ahead && !waiting.is_empty();
+            // An Issue of another repository is no task of the range: it is not waited for by
+            // design only.
+            let mut ahead = design_ahead && !waiting.is_empty() && others_open.is_empty();
             for d in &waiting {
                 if ahead && ahead_of(w.conn(), s.id, *d)?.is_none() {
                     ahead = false;
@@ -3757,7 +3857,7 @@ fn admit(
             }
             if ahead {
                 waits = Some(waiting);
-            } else if !waiting.is_empty() {
+            } else if !waiting.is_empty() || !others_open.is_empty() {
                 // The range's own records come first here too (Issue 356): a skipped candidate
                 // does not hold the range open while its dependency is open.
                 why = Some(match records_why(w, s, n)? {
@@ -3767,6 +3867,7 @@ fn admit(
                         waiting
                             .iter()
                             .map(|d| format!("#{d}"))
+                            .chain(others_open.iter().map(|r| r.to_string()))
                             .collect::<Vec<_>>()
                             .join(" ")
                     ),
@@ -4511,7 +4612,8 @@ fn kept_out(
     }
     match waits {
         None => {
-            if let Err(d) = landings_or_held(c, slug, body).map_err(sqlite)? {
+            let repo = read_repo(c, id)?;
+            if let Err(d) = landings_or_held(c, slug, repo.as_deref(), body).map_err(sqlite)? {
                 return Ok(format!("waits_landing #{d}"));
             }
         }
@@ -6158,9 +6260,21 @@ pub(in crate::daemon) mod tests {
     #[test]
     fn dependencies_are_read_by_the_one_parser() {
         let body = "Depends on #3 and #4\n  depends on: #6\n- Blocked by o/R#9\n> **Requires** #10";
-        assert_eq!(dependencies(body, "o/r"), Ok(vec![3, 4, 6, 9, 10]));
-        assert_eq!(admitted_dependencies(body), vec![3, 4, 6, 9, 10]);
-        assert!(dependencies("Depends on other/x#5", "o/r").is_err());
+        assert_eq!(
+            dependencies(body, "o/r"),
+            Ok((vec![3, 4, 6, 9, 10], vec![]))
+        );
+        assert_eq!(
+            admitted_dependencies(body, Some("o/r")),
+            vec![3, 4, 6, 9, 10]
+        );
+        // An Issue of another repository is read apart, for its state to be looked up (Issue
+        // 1160), and names no Issue of the project.
+        assert_eq!(
+            dependencies("Depends on other/x#5", "o/r"),
+            Ok((vec![], vec![("other/x".to_string(), 5)]))
+        );
+        assert!(admitted_dependencies("Depends on other/x#5", Some("o/r")).is_empty());
         // Only the one form is read: a keyword inside prose with a ref, or a URL, is not.
         assert!(dependencies("This mentions depends on #5", "o/r").is_err());
         assert!(dependencies("Depends on https://github.com/o/r/issues/30", "o/r").is_err());
@@ -6354,7 +6468,7 @@ pub(in crate::daemon) mod tests {
     }
 
     fn landed_of(w: &StateWriter) -> Option<Vec<(i64, String, String)>> {
-        landings(w.conn(), "p", "On top.\n\nDepends on #1\n")
+        landings(w.conn(), "p", Some("o/p"), "On top.\n\nDepends on #1\n")
             .unwrap()
             .map(|l| l.into_iter().map(|l| (l.issue, l.task, l.merge)).collect())
     }

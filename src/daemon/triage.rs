@@ -225,6 +225,37 @@ pub(crate) fn naming_search(n: i64) -> String {
     format!("{n} in:title,body sort:updated-desc")
 }
 
+/// The state of Issue `n` of another repository (`owner/name`) a dependency line names (Issue
+/// 1160), as the range's read and the triage scan both read it: `Ok(true)` open, `Ok(false)`
+/// closed. `Err` says why it could not be read: the first line gh wrote to stderr, else the
+/// failure's message, or a state that is neither `OPEN` nor `CLOSED`.
+pub(crate) fn issue_state(
+    gh: &str,
+    cancel: &AtomicBool,
+    repo: &str,
+    n: i64,
+) -> std::result::Result<bool, String> {
+    let (host, num) = (format!("github.com/{repo}"), n.to_string());
+    let args = ["issue", "view", &num, "--repo", &host, "--json", "state"];
+    let text = run_gh(gh, &args, cancel).map_err(|e| match e {
+        GhError::Missing => format!("{gh} not found"),
+        GhError::Cancelled => "cancelled".into(),
+        GhError::Failed(f) => f
+            .stderr
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map_or(f.message, str::to_string),
+    })?;
+    let v: Value =
+        serde_json::from_str(&text).map_err(|_| "gh issue view wrote no JSON".to_string())?;
+    match v["state"].as_str() {
+        Some("OPEN") => Ok(true),
+        Some("CLOSED") => Ok(false),
+        other => Err(format!("state {}", other.unwrap_or("(none)"))),
+    }
+}
+
 impl GhFetch {
     /// The merged pull requests whose title or body holds the number `n`, most recently updated
     /// first (Issue 783): a search by the Issue's number, so a merge older than the window of
@@ -496,6 +527,28 @@ fn scan(
             bundles.push(b);
             t = t.or(tr);
         }
+        // Each blocker of a repository not scanned is looked up by itself, once (Issue 1160):
+        // closed is met, open holds the Issue, a failed lookup leaves it out as unreadable.
+        let mut others = wd::OtherStates::new();
+        for b in &bundles {
+            for issue in &b.issues {
+                for (r, n) in wd::refs::issue_blocking_refs_q(issue, b.repo.as_deref()) {
+                    let Some(r) = r.filter(|r| !repos.iter().any(|s| s.eq_ignore_ascii_case(r)))
+                    else {
+                        continue;
+                    };
+                    let key = (r.to_lowercase(), n);
+                    if others.contains_key(&key) {
+                        continue;
+                    }
+                    let state = issue_state(&f.gh, &f.cancel, &r, n);
+                    if f.cancel.load(Ordering::SeqCst) {
+                        return Err("cancelled".into());
+                    }
+                    others.insert(key, state);
+                }
+            }
+        }
         // The learned model is one repository's (carried): only for a scan of one. Its reads
         // failing leave the heuristic, and say so.
         let model = (repos.len() == 1).then(|| {
@@ -517,7 +570,7 @@ fn scan(
         // out, and the ranking is made again until the whole cut has been searched.
         let mut searched = BTreeSet::<(String, i64)>::new();
         let (every, keep) = loop {
-            let every = wd::scan_repos(
+            let every = wd::scan_repos_with(
                 &bundles,
                 &ScanConfig {
                     top_n: -1,
@@ -527,6 +580,7 @@ fn scan(
                 None,
                 model.as_ref(),
                 Some(goals),
+                &others,
             );
             let all = every["candidates"].as_array().map_or(0, Vec::len);
             let keep = all.min(usize::try_from(cfg.top_n).unwrap_or(all));
@@ -651,8 +705,23 @@ fn left_out_keys(scan: &Value, built: &[Built]) -> Vec<(String, String)> {
         })
         .collect();
     for d in arr(&scan["excluded_dependency_unreadable"]) {
+        let key = format!("dependency_unreadable:{}#{}", s(&d["repo"]), d["issue"]);
+        if let Some(e) = d["lookup_error"].as_str() {
+            // A dependency of another repository whose lookup failed (Issue 1160).
+            out.push((
+                key,
+                format!(
+                    "Dependency of another repository not read: {}#{} {}: {}: {e}; it is read again at the next scan.",
+                    s(&d["repo"]),
+                    d["issue"],
+                    s(&d["title"]),
+                    s(&d["line"])
+                ),
+            ));
+            continue;
+        }
         out.push((
-            format!("dependency_unreadable:{}#{}", s(&d["repo"]), d["issue"]),
+            key,
             format!(
                 "Dependency line not in the one form: {}#{} {}: \"{}\"; write it as Depends on #<n> (one keyword, Issue numbers, nothing else on the line), or remove it.",
                 s(&d["repo"]),
@@ -842,10 +911,16 @@ fn shown(o: &Outcome, goals: &Path) -> Value {
         }
     }
     for d in arr(&scan["excluded_dependency_unreadable"]) {
-        let reason = format!(
-            "a dependency line is not in the one form: \"{}\"; write it as Depends on #<n> (one keyword, Issue numbers, nothing else on the line), or remove it",
-            s(&d["line"])
-        );
+        let reason = match d["lookup_error"].as_str() {
+            Some(e) => format!(
+                "a dependency of another repository could not be read: {}: {e}; it is read again at the next scan",
+                s(&d["line"])
+            ),
+            None => format!(
+                "a dependency line is not in the one form: \"{}\"; write it as Depends on #<n> (one keyword, Issue numbers, nothing else on the line), or remove it",
+                s(&d["line"])
+            ),
+        };
         leave(
             &d["repo"],
             d["issue"].clone(),
