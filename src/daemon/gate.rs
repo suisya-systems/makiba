@@ -816,13 +816,19 @@ pub fn test_only(repo: &Path, base: &str, head: &str) -> bool {
 }
 
 /// Issue 1167: the Rust source file `path`, changed from `mb` to `head`, changed only inside its
-/// test items, and every existing test of it is unchanged or is an edited test the gate stops
-/// (`unit_tests_edited`). `Some(true)` when its test items changed, `Some(false)` when nothing
-/// compiled changed, `None` when the change is not confined to test items or cannot be read
-/// (fail closed): the path is added or deleted, not a regular file of the same mode at both, its
-/// blob is not UTF-8, `syn` cannot parse it, a git fails. The file is parsed at both, every test
-/// item (`strip`) removed, and the rest compared as syntax trees: whitespace and plain comments
-/// are not in them; doc comments, attributes and literals are.
+/// test items, and its existing tests are either kept or stopped for the person. `Some(true)` when
+/// its test items changed, `Some(false)` when nothing compiled changed, `None` when the change is
+/// not confined to test items or cannot be read (fail closed): the path is added or deleted, not a
+/// regular file of the same mode at both, its blob is not UTF-8, `syn` cannot parse it, a git
+/// fails. The file is parsed at both, every test item (`strip`) removed, and the rest compared as
+/// syntax trees: whitespace and plain comments are not in them; doc comments, attributes and
+/// literals are.
+///
+/// Existing tests are kept when every test unit of `mb` is found unchanged at head at the same
+/// module path, and every unit head adds is of the accepted form (`accepted_new`): new code could
+/// otherwise change what an existing test runs (a wrapping module, a shadowing macro or import, a
+/// new impl) with added lines alone, which the edited-test reading does not see. When they are
+/// not kept, the file must be an edited test the gate stops (`unit_tests_edited`).
 fn unit_test_change(
     repo: &Path,
     mb: &str,
@@ -842,34 +848,61 @@ fn unit_test_change(
     let (before, after) = (parse(&old.1)?, parse(&new.1)?);
     let changed = before != after;
     let (mut b, mut a) = (before, after);
-    let (mut old_units, mut new_units) = (Vec::new(), Vec::new());
-    strip(&mut b.items, &mut old_units);
-    strip(&mut a.items, &mut new_units);
+    let (mut old_units, mut new_units) = (Units::default(), Units::default());
+    strip(&mut b.items, &mut Vec::new(), &mut old_units);
+    strip(&mut a.items, &mut Vec::new(), &mut new_units);
     if b != a {
         return None;
     }
-    // Every existing test unit is found unchanged at head, or the gate stops the file as an
-    // edited test (the reading `edited_tests` makes).
-    let kept = old_units
+    let mut added = new_units.units;
+    let found = old_units
+        .units
         .iter()
-        .all(|u| match new_units.iter().position(|n| n == u) {
+        .all(|u| match added.iter().position(|n| n == u) {
             Some(i) => {
-                new_units.swap_remove(i);
+                added.swap_remove(i);
                 true
             }
             None => false,
         });
+    let kept = found && added.iter().all(|u| accepted_new(u, &old_units.mods));
     if !kept && !unit_tests_edited(repo, mb, old, head, path).ok()? {
         return None;
     }
     Some(changed)
 }
 
-/// A test item `strip` removed: an item, or an item of an `impl` block.
+/// The inline modules enclosing an item, outermost first, each as its shell (`shell`).
+type ModPath = Vec<syn::ItemMod>;
+
+/// A test item `strip` removed, with the modules it sits in.
 #[derive(PartialEq)]
-enum TestUnit {
+struct TestUnit {
+    path: ModPath,
+    kind: UnitKind,
+}
+
+/// An item, or an item of an `impl` block.
+#[derive(PartialEq)]
+enum UnitKind {
     Item(syn::Item),
     Impl(syn::ImplItem),
+}
+
+/// What `strip` collects from a file: its test units, and the path of every inline module.
+#[derive(Default)]
+struct Units {
+    units: Vec<TestUnit>,
+    mods: Vec<ModPath>,
+}
+
+/// A module with its content emptied: its attributes, visibility and name.
+fn shell(m: &syn::ItemMod) -> syn::ItemMod {
+    let mut s = m.clone();
+    if let Some((_, v)) = s.content.as_mut() {
+        v.clear();
+    }
+    s
 }
 
 /// Issue 1167: an outer `#[cfg(test)]` (path `cfg`, tokens exactly `test`) or `#[test]`, the
@@ -919,26 +952,31 @@ fn impl_item_attrs(item: &syn::ImplItem) -> &[syn::Attribute] {
 }
 
 /// Issue 1167: remove every test item from `items`, from the items of every inline module and
-/// from every `impl` block among them, and put what was removed in `units`: a removed inline
-/// module as its shell (its content emptied) and, recursively, each item inside it.
-fn strip(items: &mut Vec<syn::Item>, units: &mut Vec<TestUnit>) {
+/// from every `impl` block among them, and put what was removed in `units`, each with its module
+/// path: a removed inline module as its shell and, recursively, each item inside it.
+fn strip(items: &mut Vec<syn::Item>, path: &mut ModPath, units: &mut Units) {
     let mut kept = Vec::new();
     for mut item in std::mem::take(items) {
         if item_attrs(&item).iter().any(is_test_attr) {
-            test_units(item, units);
+            test_units(item, path, units);
             continue;
         }
         match &mut item {
-            syn::Item::Mod(m) => {
+            syn::Item::Mod(m) if m.content.is_some() => {
+                path.push(shell(m));
+                units.mods.push(path.clone());
                 if let Some((_, inner)) = m.content.as_mut() {
-                    strip(inner, units);
+                    strip(inner, path, units);
                 }
+                path.pop();
             }
             syn::Item::Impl(i) => {
-                let all = std::mem::take(&mut i.items);
-                for ii in all {
+                for ii in std::mem::take(&mut i.items) {
                     if impl_item_attrs(&ii).iter().any(is_test_attr) {
-                        units.push(TestUnit::Impl(ii));
+                        units.units.push(TestUnit {
+                            path: path.clone(),
+                            kind: UnitKind::Impl(ii),
+                        });
                     } else {
                         i.items.push(ii);
                     }
@@ -952,7 +990,7 @@ fn strip(items: &mut Vec<syn::Item>, units: &mut Vec<TestUnit>) {
 }
 
 /// The units of a removed test item: an inline module as its shell and each item inside it.
-fn test_units(item: syn::Item, units: &mut Vec<TestUnit>) {
+fn test_units(item: syn::Item, path: &mut ModPath, units: &mut Units) {
     match item {
         syn::Item::Mod(mut m) if m.content.is_some() => {
             let inner = m
@@ -960,12 +998,123 @@ fn test_units(item: syn::Item, units: &mut Vec<TestUnit>) {
                 .as_mut()
                 .map(|(_, v)| std::mem::take(v))
                 .unwrap_or_default();
-            units.push(TestUnit::Item(syn::Item::Mod(m)));
+            path.push(m.clone());
+            units.mods.push(path.clone());
+            units.units.push(TestUnit {
+                path: path[..path.len() - 1].to_vec(),
+                kind: UnitKind::Item(syn::Item::Mod(m)),
+            });
             for i in inner {
-                test_units(i, units);
+                test_units(i, path, units);
             }
+            path.pop();
         }
-        other => units.push(TestUnit::Item(other)),
+        other => units.units.push(TestUnit {
+            path: path.clone(),
+            kind: UnitKind::Item(other),
+        }),
+    }
+}
+
+/// Issue 1167: a test unit head adds may not change what an existing test runs. Accepted: a new
+/// `#[test]` function anywhere (it takes no argument, so it cannot stand in for one a test
+/// calls), a new inline test module, and inside a module that is new (its path is no module of
+/// the file at the merge base) a function, `use`, `const`, `static`, `struct`, `enum` or `type`.
+/// Each must hold no `impl`, item macro (`macro_rules!` included), `extern` item or attribute
+/// outside `accepted_attr`, at any depth. Refused: anything else, such as a new `use` or helper
+/// in an existing test module (it may shadow a name an existing test reads) or a test item in
+/// an `impl` block. A macro invocation is not expanded: an existing macro that emits an `impl`
+/// is not seen.
+fn accepted_new(u: &TestUnit, old_mods: &[ModPath]) -> bool {
+    let UnitKind::Item(item) = &u.kind else {
+        return false;
+    };
+    let in_new_module = !u.path.is_empty() && !old_mods.contains(&u.path);
+    let form = match item {
+        syn::Item::Fn(f) => {
+            in_new_module
+                || f.attrs
+                    .iter()
+                    .any(|a| matches!(&a.meta, syn::Meta::Path(p) if p.is_ident("test")))
+        }
+        syn::Item::Mod(m) => m.content.is_some(),
+        syn::Item::Use(_)
+        | syn::Item::Const(_)
+        | syn::Item::Static(_)
+        | syn::Item::Struct(_)
+        | syn::Item::Enum(_)
+        | syn::Item::Type(_) => in_new_module,
+        _ => false,
+    };
+    form && {
+        let mut v = Plain(true);
+        syn::visit::Visit::visit_item(&mut v, item);
+        v.0
+    }
+}
+
+/// Issue 1167: an attribute a new test unit may carry: `#[test]`, `#[cfg(test)]`,
+/// `#[should_panic]`, `#[ignore]`, a doc comment, a lint level, and `#[derive]` of the standard
+/// traits.
+fn accepted_attr(a: &syn::Attribute) -> bool {
+    const DERIVES: [&str; 9] = [
+        "Debug",
+        "Clone",
+        "Copy",
+        "PartialEq",
+        "Eq",
+        "PartialOrd",
+        "Ord",
+        "Hash",
+        "Default",
+    ];
+    let p = a.path();
+    if is_test_attr(a) {
+        return true;
+    }
+    if [
+        "should_panic",
+        "ignore",
+        "doc",
+        "allow",
+        "expect",
+        "warn",
+        "deny",
+    ]
+    .iter()
+    .any(|w| p.is_ident(w))
+    {
+        return true;
+    }
+    match &a.meta {
+        syn::Meta::List(l) if p.is_ident("derive") => l
+            .tokens
+            .to_string()
+            .split(',')
+            .all(|d| DERIVES.contains(&d.trim())),
+        _ => false,
+    }
+}
+
+/// The walk of `accepted_new`: false once it meets an `impl`, an item macro, an `extern` item or
+/// an attribute outside `accepted_attr`.
+struct Plain(bool);
+
+impl<'a> syn::visit::Visit<'a> for Plain {
+    fn visit_attribute(&mut self, a: &'a syn::Attribute) {
+        self.0 &= accepted_attr(a);
+    }
+    fn visit_item_impl(&mut self, _: &'a syn::ItemImpl) {
+        self.0 = false;
+    }
+    fn visit_item_macro(&mut self, _: &'a syn::ItemMacro) {
+        self.0 = false;
+    }
+    fn visit_item_extern_crate(&mut self, _: &'a syn::ItemExternCrate) {
+        self.0 = false;
+    }
+    fn visit_item_foreign_mod(&mut self, _: &'a syn::ItemForeignMod) {
+        self.0 = false;
     }
 }
 
@@ -3476,6 +3625,86 @@ mod tests {
         let head = run(&dir, &["rev-parse", "HEAD"]);
         assert!(!test_only(&dir, &base, &head));
         assert!(leaves_github(&dir, &base, &head));
+    }
+
+    /// Issue 1167: the base's Rust source, an existing test module with one test.
+    const UNIT_BASE: &str = "pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adds() {
+        assert_eq!(add(1, 2), 3);
+    }
+}
+";
+
+    /// Whether a pull request that turns `src/lib.rs` from `UNIT_BASE` into `UNIT_BASE` with
+    /// `from` replaced by `to` is test-only.
+    fn unit_change(from: &str, to: &str) -> bool {
+        assert_eq!(UNIT_BASE.matches(from).count(), 1, "{from}");
+        let (_tmp, dir) = repo();
+        let base = commit(&dir, "base", &[("src/lib.rs", UNIT_BASE)]);
+        let head = commit(
+            &dir,
+            "change",
+            &[("src/lib.rs", &UNIT_BASE.replacen(from, to, 1))],
+        );
+        test_only(&dir, &base, &head)
+    }
+
+    /// Issue 1167, diff review round 2: added lines alone that wrap an existing test in a module
+    /// compiled out are not test-only (the units are matched at their module path).
+    #[test]
+    fn a_new_module_wrapping_existing_tests_is_not_test_only() {
+        let wrapped = "mod tests {\n    #[cfg(any())]\n    mod disabled {\n    use super::*;\n\n    #[test]\n    fn adds() {\n        assert_eq!(add(1, 2), 3);\n    }\n    }\n}\n";
+        assert!(!unit_change(
+            "mod tests {\n    use super::*;\n\n    #[test]\n    fn adds() {\n        assert_eq!(add(1, 2), 3);\n    }\n}\n",
+            wrapped
+        ));
+    }
+
+    /// Issue 1167, diff review round 2: a macro, an import or a helper added to an existing test
+    /// module may change what its tests run; a new impl anywhere may too. Not test-only.
+    #[test]
+    fn a_shadowing_addition_to_an_existing_test_module_is_not_test_only() {
+        let at = "    use super::*;\n";
+        for added in [
+            "    macro_rules! assert_eq { ($($t:tt)*) => {}; }\n",
+            "    use std::cmp::max as add;\n",
+            "    fn add(_: i32, _: i32) -> i32 { 3 }\n",
+            "    #[test]\n    fn t() { impl Clone for crate::X { fn clone(&self) -> Self { todo!() } } }\n",
+        ] {
+            assert!(
+                !unit_change(at, &format!("{at}{added}")),
+                "{added} was read as test-only"
+            );
+        }
+        // At the file's top level too.
+        assert!(!unit_change(
+            "#[cfg(test)]\nmod tests {\n",
+            "#[cfg(test)]\nmacro_rules! assert_eq { ($($t:tt)*) => {}; }\n\n#[cfg(test)]\nmod tests {\n"
+        ));
+    }
+
+    /// Issue 1167: a new test, and a new test module with its own helpers, are test-only.
+    #[test]
+    fn new_tests_and_a_new_test_module_are_test_only() {
+        let end = "        assert_eq!(add(1, 2), 3);\n    }\n}\n";
+        assert!(unit_change(
+            end,
+            &format!(
+                "{end}\n#[cfg(test)]\nmod more {{\n    use super::add;\n\n    fn two() -> i32 {{\n        2\n    }}\n\n    #[derive(Debug)]\n    struct S;\n\n    #[test]\n    fn adds_two() {{\n        assert_eq!(add(two(), 0), 2);\n        let _ = S;\n    }}\n}}\n"
+            )
+        ));
+        assert!(unit_change(
+            "    #[test]\n    fn adds() {\n",
+            "    #[test]\n    fn adds_zero() {\n        assert_eq!(add(0, 0), 0);\n    }\n\n    #[test]\n    fn adds() {\n"
+        ));
     }
 
     /// Issue 1103: README.md plus a moved submodule that `.gitmodules` marks `ignore = all` is
