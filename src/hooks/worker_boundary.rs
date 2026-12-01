@@ -23,8 +23,11 @@ pub(crate) const LOCKED: &[&str] = &[
     ".mcp.json",
 ];
 
-pub fn check(payload: &Value) -> Result<(), Refusal> {
-    // The path as the tool will open it, byte for byte: a trimmed name could be another file.
+/// The path the file tool will open, byte for byte (a trimmed name could be another file):
+/// `file_path`, or `notebook_path` when `file_path` is absent, null or empty; empty when neither
+/// is given. A key read whose value is not a string is refused. `worker-boundary` and
+/// `secretary-boundary` both read the path here (Issue 1090).
+pub fn tool_path(payload: &Value) -> Result<String, Refusal> {
     let given = |key: &str| match payload.pointer(&format!("/tool_input/{key}")) {
         None | Some(Value::Null) => Ok(String::new()),
         Some(Value::String(s)) => Ok(s.clone()),
@@ -34,10 +37,15 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
             format!("the file tool's {key} is not a string"),
         )),
     };
-    let mut path = given("file_path")?;
+    let path = given("file_path")?;
     if path.is_empty() {
-        path = given("notebook_path")?;
+        return given("notebook_path");
     }
+    Ok(path)
+}
+
+pub fn check(payload: &Value) -> Result<(), Refusal> {
+    let path = tool_path(payload)?;
     let root = std::env::var("CLAUDE_PROJECT_DIR").unwrap_or_default();
     if root.is_empty() {
         return Err(Refusal::new(

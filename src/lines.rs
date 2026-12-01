@@ -52,14 +52,30 @@ impl Id {
     }
 }
 
-impl fmt::Display for Id {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let prefix = match self.series {
+impl Series {
+    /// The text an id of this series starts with.
+    fn prefix(self) -> &'static str {
+        match self {
             Series::Kept => "L-K",
             Series::New => "L-N",
             Series::Step => "S-",
-        };
-        write!(f, "{prefix}{}", self.n)
+        }
+    }
+}
+
+impl fmt::Display for Id {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{}", self.series.prefix(), self.n)
+    }
+}
+
+/// An id equals the text it is written as (`L_K11 == "L-K11"`). It makes no `Id`, so an id the
+/// registry does not hold still cannot be named in code.
+impl PartialEq<&str> for Id {
+    fn eq(&self, other: &&str) -> bool {
+        other
+            .strip_prefix(self.series.prefix())
+            .is_some_and(|n| n == self.n.to_string().as_str())
     }
 }
 
