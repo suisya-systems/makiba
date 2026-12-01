@@ -1,7 +1,7 @@
 //! Issue 1175: `makiba screen model` sends the words of the screen's discuss, change and sent
 //! controls, so the screen (makiba-screen#6) shows words and not record names:
-//! `answers.words.discuss` and `.discussing`, `ranges[].change` (a control with no line, on a
-//! proposed range only), and `conv.words.sent_only`, `.sent`, `.sent_text` and `.send_failed`,
+//! `answers.words.discuss` and `.discussing`, `ranges[].change` (a control with no line, on
+//! every range that has not ended since Issue 1180), and `conv.words.sent_only`, `.sent`, `.sent_text` and `.send_failed`,
 //! in both forms of the secretary's line. The texts are the tables' (the owner's Japanese of
 //! Issue 169 and #1115, and the owner's `conv.sent_text` and `conv.send_failed` of 2026-12-01,
 //! whose `{text}` the screen fills with the line it sent).
@@ -144,22 +144,14 @@ fn the_model_sends_the_words_of_discuss_change_and_sent() {
         check_word(lang, "answer.discuss", &a["discuss"]);
         check_word(lang, "answer.discussing", &a["discussing"]);
 
-        for id in [41, 42] {
+        // Every range that has not ended, the active range 43 too (Issue 1180).
+        for id in [41, 42, 43] {
             let ch = &range_of(&m, id)["change"];
             assert_eq!(ch["key"], "range.change", "{lang} range {id}: {ch}");
             check_word(lang, "range.change", &ch["words"]);
-            assert_eq!(
-                ch["line"],
-                Value::Null,
-                "{lang} range {id}: it sends nothing"
-            );
+            assert_eq!(ch["line"], Value::Null, "{lang} range {id}: no line");
             assert_eq!(ch["confirm"], Value::Null, "{lang} range {id}");
         }
-        assert_eq!(
-            range_of(&m, 43)["change"],
-            Value::Null,
-            "{lang}: an active range has nothing to change"
-        );
 
         check_conv(lang, &m["conv"]);
 
