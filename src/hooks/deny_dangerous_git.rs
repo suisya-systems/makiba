@@ -171,10 +171,10 @@ pub fn check(payload: &Value) -> Result<(), super::Refusal> {
     if let Some((matched, why)) = shell::unreadable_at(&command) {
         return Err(super::Refusal::new(LINE, matched, why));
     }
-    // Expanded, and as written, since the expansion can read a value the shell would not give
-    // (Issue 1126): a command either reading refuses is refused.
+    // Expanded both ways, and as written, since an expansion can read a value the shell would
+    // not give (Issue 1126): a command any reading refuses is refused.
     let (Ok(expanded), Ok(written)) = (
-        words::commands(&command),
+        words::commands_both_ways(&command),
         words::commands_as_written(&command),
     ) else {
         return check_text(&command);

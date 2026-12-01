@@ -1127,7 +1127,8 @@ pub fn unreadable_at(command: &str) -> Option<(String, String)> {
         let (segments, assigns) = segments_and_assignments(command);
         return unreadable_text(&segments, &assigns);
     };
-    let commands = super::words::commands(command).unwrap_or_default();
+    // Both expansions (Issue 1126): a quoted subcommand either reading shows is refused.
+    let commands = super::words::commands_both_ways(command).unwrap_or_default();
     for (c, at) in commands
         .iter()
         .flat_map(|c| c.calls("git").into_iter().map(move |i| (c, i)))

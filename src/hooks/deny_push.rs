@@ -175,7 +175,8 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
     if command.is_empty() {
         return Ok(());
     }
-    let Ok(commands) = words::commands(&command) else {
+    // Both expansions (Issue 1126): a command either reading refuses is refused.
+    let Ok(commands) = words::commands_both_ways(&command) else {
         return check_text(&command);
     };
     if let Some((matched, why)) = shell::unreadable_at(&command) {
@@ -777,6 +778,14 @@ mod tests {
             Ok(()) => 0,
             Err(_) => 2,
         }
+    }
+
+    /// Issue 1126: what main refuses stays refused (diff review round 2: `$$(` cut as before),
+    /// and a quoted `$X` subcommand is not read as the option its old expansion gave.
+    #[test]
+    fn both_readings_refuse() {
+        assert_eq!(code("echo \"$$(git push)\""), 2);
+        assert_eq!(code("X=-C; git '$X' push origin x"), 2);
     }
 
     /// Issue 1092's diff review: commands the shell runs behind `time -p`, `env -S`, many
