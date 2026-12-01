@@ -216,10 +216,63 @@ pub fn count_not(
         .map_err(|_| format!("git rev-list: {text:?}"))
 }
 
+/// The folder at the root of a run's work tree where the worker keeps an artifact for a later step
+/// of its task (Issue 1121): a design, a fix patch kept for the step after the test commit. The
+/// work tree survives `makiba down` and `makiba up`, the launch's `TMPDIR` does not; the run's
+/// close removes it with the work tree.
+pub const KEEP: &str = ".makiba-keep";
+
+/// The kept folder `KEEP` of `workplace`, made with mode 0700, and ignored by the run's repository
+/// at `gitdir` through its `info/exclude`, so it is never committed and a close does not count it
+/// as unsaved. Called by `create` only, before the worker has either folder (no write into a run's
+/// repository afterwards, see the module's note).
+fn keep(gitdir: &Path, workplace: &Path) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let info = gitdir.join("info");
+    std::fs::create_dir_all(&info).map_err(|e| format!("{}: {e}", info.display()))?;
+    let exclude = info.join("exclude");
+    let mut text = match std::fs::read_to_string(&exclude) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", exclude.display())),
+    };
+    let line = format!("/{KEEP}/");
+    if !text.lines().any(|l| l == line) {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&line);
+        text.push('\n');
+        std::fs::write(&exclude, text).map_err(|e| format!("{}: {e}", exclude.display()))?;
+    }
+    // The work tree was just checked out: anything already at the name (a link, a folder, a file)
+    // is the project's own, tracked, and would put the kept artifacts elsewhere or into a commit.
+    let dir = workplace.join(KEEP);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => format!(
+                "the project tracks {KEEP}, the folder a worker keeps its artifacts in: rename it in the project"
+            ),
+            _ => format!("{}: {e}", dir.display()),
+        })?;
+    // The project's own ignore files come before `info/exclude`: one that takes the folder back
+    // (`!*`, `!*/`) would let an artifact be committed and counted as unsaved. The folder itself
+    // is asked, not a file in it: git never looks inside an ignored folder, so nothing in it can
+    // be taken back, while a sample file could be ignored by a rule another name escapes.
+    read(gitdir, workplace, &["check-ignore", "-q", &format!("{KEEP}/")]).map_err(|_| {
+        format!(
+            "the project's ignore rules take back {KEEP}, the folder a worker keeps its artifacts in: it must stay ignored"
+        )
+    })?;
+    Ok(())
+}
+
 /// Make the run's repository at `gitdir` and its work tree `workplace` on a new `branch` at the
 /// commit `start` of the clone `repo`, with `hooks` as its hooks path and the project's own hooks
-/// folder recorded as `git_hook::PROJECT_KEY` (`project_hooks`). The `.git` file is written last:
-/// a workplace without one is a preparation cut short.
+/// folder recorded as `git_hook::PROJECT_KEY` (`project_hooks`), and its kept folder (`keep`). The
+/// `.git` file is written last: a workplace without one is a preparation cut short.
 pub fn create(
     repo: &Path,
     gitdir: &Path,
@@ -304,6 +357,7 @@ pub fn create(
         &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")],
     )?;
     read(gitdir, workplace, &["reset", "-q", "--hard"])?;
+    keep(gitdir, workplace)?;
     std::fs::write(
         workplace.join(".git"),
         format!("gitdir: {}\n", gitdir.display()),
@@ -676,6 +730,62 @@ mod tests {
             "sha256"
         );
         assert!(commit(&gitdir, &wt, "HEAD").is_some());
+    }
+
+    /// A project that tracks the kept folder's name (a link elsewhere, a folder of its own) or whose
+    /// own ignore file takes it back (`!*`) gets no run: the kept folder would be outside the work
+    /// tree, or could be committed and counted as unsaved (Issue 1121).
+    #[test]
+    fn a_run_is_refused_when_the_project_tracks_the_kept_folder() {
+        for case in ["link", "folder", "negated", "selective"] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path().join("repo");
+            let git = |args: &[&str]| {
+                let o = Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(["-c", "user.name=t", "-c", "user.email=t@e"])
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            };
+            std::fs::create_dir(&repo).unwrap();
+            git(&["init", "-q", "-b", "main"]);
+            let outside = dir.path().join("outside");
+            std::fs::create_dir(&outside).unwrap();
+            let added = match case {
+                "link" => {
+                    std::os::unix::fs::symlink(&outside, repo.join(KEEP)).unwrap();
+                    KEEP
+                }
+                "folder" => {
+                    std::fs::create_dir(repo.join(KEEP)).unwrap();
+                    std::fs::write(repo.join(KEEP).join("tracked"), "x").unwrap();
+                    KEEP
+                }
+                "negated" => {
+                    std::fs::write(repo.join(".gitignore"), "!*\n").unwrap();
+                    ".gitignore"
+                }
+                // Folders taken back, every file ignored but `*.md`: a design.md would show.
+                _ => {
+                    std::fs::write(repo.join(".gitignore"), "*\n!*/\n!*.md\n").unwrap();
+                    git(&["add", "-f", ".gitignore"]);
+                    ".gitignore"
+                }
+            };
+            git(&["add", "-f", added]);
+            git(&["commit", "-q", "-m", "m"]);
+            let (gitdir, wt) = (dir.path().join("git"), dir.path().join("work"));
+            let r = create(&repo, &gitdir, &wt, "b", "main", &dir.path().join("hooks"));
+            let e = r.expect_err(&format!("{case}: a run was made over the kept folder"));
+            assert!(e.contains(KEEP), "{case}: {e}");
+            assert!(
+                !wt.join(".git").exists(),
+                "{case}: the work tree was finished: {e}"
+            );
+        }
     }
 
     /// A submodule counts only when its folder holds something: an empty one is not checked out.
