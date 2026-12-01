@@ -606,13 +606,20 @@ pub enum Command {
     },
     /// A pending merge (Issue 432): approve prints the entry (the pull request, head and method,
     /// the gate's reason and each warning) and asks before the person's key lets it land; refuse
-    /// ends it.
+    /// ends it. hold and lift (Issue 871) keep makibad from asking for a pull request's merge
+    /// itself, and end that hold.
     Merge {
-        #[arg(value_parser = ["approve", "refuse"])]
+        #[arg(value_parser = ["approve", "refuse", "hold", "lift"])]
         action: String,
-        /// The pending entry's id (`makiba status` lists it).
-        pending_id: i64,
-        /// refuse: why, for the secretary.
+        /// approve and refuse: the pending entry's id (`makiba status` lists it).
+        pending_id: Option<i64>,
+        /// hold and lift: the pull request's repository, `owner/name`.
+        #[arg(long)]
+        repo: Option<String>,
+        /// hold and lift: the pull request's number.
+        #[arg(long)]
+        pr: Option<i64>,
+        /// refuse and hold: why, for the secretary (hold needs it); lift: optional.
         #[arg(long)]
         reason: Option<String>,
         /// approve without asking (the entry is still printed).
@@ -929,10 +936,27 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
         Command::Merge {
             action,
             pending_id,
+            repo,
+            pr,
             reason,
             ..
         } => {
-            let mut args = json!({"action": action, "id": pending_id});
+            let mut args = match (action.as_str(), pending_id, repo, pr) {
+                ("hold" | "lift", None, Some(repo), Some(pr)) => {
+                    json!({"action": action, "repo": repo, "pr": pr})
+                }
+                ("hold" | "lift", ..) => {
+                    return Err(format!(
+                        "merge {action} takes --repo <owner/name> and --pr <n>, and no pending id"
+                    ));
+                }
+                (_, Some(id), None, None) => json!({"action": action, "id": id}),
+                _ => {
+                    return Err(format!(
+                        "merge {action} takes a pending id, and neither --repo nor --pr"
+                    ));
+                }
+            };
             if let Some(r) = reason {
                 args["reason"] = r.into();
             }
@@ -1249,9 +1273,10 @@ pub fn main(c: Command) -> ExitCode {
         _ => None,
     };
     let merge_preview_of = match &c {
+        // With no id, `request` refuses it as usage before any preview.
         Command::Merge {
             action,
-            pending_id,
+            pending_id: Some(pending_id),
             yes,
             ..
         } if action == "approve" => Some((*pending_id, *yes)),

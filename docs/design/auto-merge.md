@@ -128,6 +128,11 @@ time before makibad asks. A hold stops only makibad's own request: the secretary
 held head is judged by the gate as any other. A person's hold or lift tells the secretary, as
 every act of the person's key does (`door::person_act`, Issue 612).
 
+The person's command (Issue 871) is `makiba merge hold --repo <owner/name> --pr <n> --reason <t>`
+and `makiba merge lift --repo <owner/name> --pr <n> [--reason <t>]`; the door answers it as it
+answers the secretary's tool, and only a hold or lift it records tells the secretary (a hold that
+already stands is answered again with no event and no notice).
+
 ## 5. The set time
 
 `MAKIBA_AUTO_MERGE_AFTER_MS`, read once at start as the other intervals are (`park::after_from_env`
