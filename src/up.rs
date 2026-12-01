@@ -902,6 +902,11 @@ fn organization(dir: &Path) -> String {
 /// Issue 949: the scan goes on past a session it cannot read, so its lines (`BaseScan::lines`)
 /// name every session, agent and socket; `agents` is the first failure, as before.
 fn base_agents_that_may_read(dir: &Path) -> BaseScan {
+    base_agents_that_may_read_key(dir, &crate::cli::approval_key_path())
+}
+
+/// `base_agents_that_may_read` for the key at `key` (Issue 1201: the operator key too).
+fn base_agents_that_may_read_key(dir: &Path, key: &Path) -> BaseScan {
     let timeout = Duration::from_secs(5);
     let mut lines = Vec::new();
     let mut failed: Option<String> = None;
@@ -959,11 +964,10 @@ fn base_agents_that_may_read(dir: &Path) -> BaseScan {
         }
     }
     let conn = read_only(dir);
-    let key = crate::cli::approval_key_path();
     let settings = dir.join("settings");
     let denies = |spawn: &str| {
         conn.as_ref().is_some_and(|c| {
-            person_key::launch_denies_approval(c, &settings, spawn, &key).unwrap_or(false)
+            person_key::launch_denies_approval(c, &settings, spawn, key).unwrap_or(false)
         })
     };
     let agents = agents_that_may_read(&per_session, &organization(dir), &denies);
@@ -1291,6 +1295,66 @@ pub fn approval_key_make_main() -> ExitCode {
             ExitCode::from(kind.exit_code() as u8)
         }
     }
+}
+
+/// `makiba approval-key --operator` (Issue 1201): make the operator key and record its hash.
+pub fn operator_key_make_main() -> ExitCode {
+    match operator_key_make() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err((kind, message)) => {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "makiba approval-key: {message}");
+            ExitCode::from(kind.exit_code() as u8)
+        }
+    }
+}
+
+/// The operator key is made only where the approval key would be (Issue 1201): no `makibad`
+/// running, and no live agent, in the ledger or on a base of this machine, launched without the
+/// deny of its path. Unlike `--make`, a scan that says no makes nothing, so no agent launched
+/// before its deny rule can read it.
+fn operator_key_make() -> Result<(), Failure> {
+    if let Some(v) = agent_variable() {
+        return Err((
+            ErrorKind::Denied,
+            format!(
+                "{v} is set: this shell is inside an agent or a terminal of the base; run it from \
+                 a login shell"
+            ),
+        ));
+    }
+    let key = crate::cli::operator_key_path();
+    if std::fs::symlink_metadata(&key).is_ok() {
+        return Err((
+            ErrorKind::Conflict,
+            format!(
+                "an operator key exists at {}: nothing made (delete it to make a new one)",
+                key.display()
+            ),
+        ));
+    }
+    let dir = daemon::state_dir();
+    std::fs::create_dir_all(&dir).map_err(unavailable("cannot create the state folder"))?;
+    let on_base = if std::env::var("MAKIBA_BASE").as_deref() == Ok("stub") {
+        Ok(Vec::new())
+    } else {
+        base_agents_that_may_read_key(&dir, &key).agents
+    };
+    if let Some(why) = approval_refusal(&dir, &on_base, &lacking_deny(&dir, &key)) {
+        return Err((
+            ErrorKind::Conflict,
+            format!("the operator key is not made: {why}"),
+        ));
+    }
+    with_ledger(&dir, |w| {
+        person_key::ensure_operator(w, &key).map_err(|e| (ErrorKind::Internal, e))
+    })?;
+    say(&format!(
+        "operator key: {} (created by approval-key --operator); the person's command sends it \
+         instead of the person key when MAKIBA_ACTOR=operator is set",
+        key.display()
+    ));
+    Ok(())
 }
 
 /// A line on standard output; a closed output is ignored, so that no failure to print stops the

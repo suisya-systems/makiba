@@ -1096,14 +1096,18 @@ pub(crate) struct Mask {
 
 impl Mask {
     pub(crate) fn new(conn: &Connection) -> Mask {
-        let literals = [crate::cli::person_key_path(), crate::cli::gate_key_path()]
-            .iter()
-            .filter_map(|f| std::fs::read_to_string(f).ok())
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty())
-            // The approval key (Issue 590): its whole content first, then each of its lines.
-            .chain(crate::daemon::person_key::approval_key_literals())
-            .collect();
+        let literals = [
+            crate::cli::person_key_path(),
+            crate::cli::gate_key_path(),
+            crate::cli::operator_key_path(),
+        ]
+        .iter()
+        .filter_map(|f| std::fs::read_to_string(f).ok())
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        // The approval key (Issue 590): its whole content first, then each of its lines.
+        .chain(crate::daemon::person_key::approval_key_literals())
+        .collect();
         let hashes = conn
             .prepare("SELECT key_sha256 FROM agents")
             .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())

@@ -94,6 +94,68 @@ pub fn issue_key(
     Ok(key)
 }
 
+/// Issue 1201: why the operator may not make the request `v` with `args`, or `None`. The owner
+/// allowed it: `answer` (save an entry the secretary marked as the owner's decision), `range`
+/// `propose`, `pause`, `end` and `skip`, `merge` `hold` and `lift`, `pending` (save withdrawing an
+/// entry marked as the owner's, which would let it be asked again unmarked), and the reads `send`,
+/// `status`, `show`, `peek`, `events` and `gate`. Everything else stays the person's.
+fn operator_refusal(w: &StateWriter, v: Verb, args: &Value) -> rusqlite::Result<Option<String>> {
+    let action = args.get("action").and_then(Value::as_str);
+    let owners = |w: &StateWriter| -> rusqlite::Result<Option<i64>> {
+        let Some(id) = args.get("id").and_then(Value::as_i64) else {
+            return Ok(None);
+        };
+        let marked: bool = w.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM pending WHERE id = ?1
+                              AND json_extract(context_json, '$.owner') = 1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        Ok(marked.then_some(id))
+    };
+    let allowed = match v {
+        Verb::Answer | Verb::Pending if v == Verb::Answer || action == Some("withdraw") => {
+            if let Some(id) = owners(w)? {
+                let what = if v == Verb::Answer {
+                    "answer"
+                } else {
+                    "withdraw"
+                };
+                return Ok(Some(format!(
+                    "the operator may not {what} pending entry {id}: the brief marks it as the owner's decision"
+                )));
+            }
+            true
+        }
+        Verb::Pending
+        | Verb::Send
+        | Verb::Status
+        | Verb::Show
+        | Verb::Peek
+        | Verb::Events
+        | Verb::Gate => true,
+        Verb::Range => matches!(action, Some("propose" | "pause" | "end" | "skip")),
+        Verb::Merge => matches!(action, Some("hold" | "lift")),
+        _ => false,
+    };
+    Ok((!allowed).then(|| match action {
+        Some(a) => format!(
+            "the operator may not {} {a}: the person keeps it",
+            v.as_str()
+        ),
+        None => format!("the operator may not {}: the person keeps it", v.as_str()),
+    }))
+}
+
+/// Who made a person's act, as its notice to the secretary names them (Issue 1201).
+pub(super) fn who(actor: &str) -> &'static str {
+    if actor == crate::spec::AGENT_OPERATOR {
+        "The operator"
+    } else {
+        "The person"
+    }
+}
+
 fn caller(conn: &Connection, key: &str) -> rusqlite::Result<Option<(String, Role)>> {
     if key.is_empty() {
         return Ok(None);
@@ -342,6 +404,18 @@ impl Door {
                 ErrorKind::Denied,
                 format!("{} may not use {verb}", role.as_str()),
                 "",
+            ));
+            let _ = record(&w, &actor, verb, &args, idem, &r);
+            return r;
+        }
+        // Issue 1201: the operator, with the person's role, may make only the acts the owner allowed.
+        if actor == crate::spec::AGENT_OPERATOR
+            && let Some(message) = operator_refusal(&w, v, &args).map_err(internal)?
+        {
+            let r = Err(refuse(
+                ErrorKind::Denied,
+                message,
+                "the person makes it in their own shell with the person key",
             ));
             let _ = record(&w, &actor, verb, &args, idem, &r);
             return r;
@@ -1018,6 +1092,17 @@ fn pending(w: &StateWriter, args: &Value) -> Response {
             {
                 m.insert("edits_tests".into(), json!(list));
             }
+            // Issue 1201: a decision the brief marks as the owner's, whose answer the operator may
+            // not give. Only set, never cleared: an add of the same question without it keeps it.
+            match args.get("owner") {
+                None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+                Some(Value::Bool(true)) => {
+                    if let Value::Object(m) = &mut context {
+                        m.insert("owner".into(), json!(true));
+                    }
+                }
+                Some(_) => return Err(usage("the argument owner is true or false")),
+            }
             if !run_exists(w, task)? {
                 return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
             }
@@ -1287,8 +1372,11 @@ impl Question {
                 w,
                 self.task.as_deref(),
                 &format!(
-                    "The person answered pending entry {} of task {task}: {}. The answer was sent to the worker.\n{}",
-                    self.id, self.answer, self.body
+                    "{} answered pending entry {} of task {task}: {}. The answer was sent to the worker.\n{}",
+                    who(actor),
+                    self.id,
+                    self.answer,
+                    self.body
                 ),
             )
             .map_err(internal)?;
@@ -1790,8 +1878,12 @@ fn answer_prompt(
                 w,
                 Some(&p.task),
                 &format!(
-                    "The person answered the permission prompt of pending entry {} of task {}: {} (key {} pressed).",
-                    p.id, p.task, p.answer, p.key
+                    "{} answered the permission prompt of pending entry {} of task {}: {} (key {} pressed).",
+                    who(actor),
+                    p.id,
+                    p.task,
+                    p.answer,
+                    p.key
                 ),
             )?;
         }
@@ -4224,7 +4316,7 @@ fn ask_again(v: &mut super::gate::Verdict, why: &str) {
 impl GateRows {
     fn tests_approval(&self) -> Option<TestsApproval> {
         let (id, answer, by, c) = self.tests_answer.as_ref()?;
-        if answer != "yes" || by != crate::spec::AGENT_PERSON {
+        if answer != "yes" || !crate::spec::approved_for_the_person(by) {
             return None;
         }
         let c = PendingContext::of(c.clone());
@@ -4395,14 +4487,16 @@ fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<GateRows>
                 "SELECT p.id, json_extract(p.context_json, '$.edits_tests') FROM pending p
                    JOIN runs r ON r.id = p.run_id
                  WHERE r.task_id = ?1 AND p.kind = 'question' AND p.status = 'answered'
-                   AND p.answer = 'yes' AND p.answered_by = ?2
+                   AND p.answer = 'yes' AND p.answered_by IN (?2, ?3)
                    AND coalesce(json_extract(p.context_json, '$.by'), '') != 'makibad'
                    AND json_type(p.context_json, '$.edits_tests') = 'array'
                  ORDER BY p.id",
             )?;
-            st.query_map(params![t, crate::spec::AGENT_PERSON], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })?
+            // Issue 1201: the operator's yes counts as the person's here.
+            st.query_map(
+                params![t, crate::spec::AGENT_PERSON, crate::spec::AGENT_OPERATOR],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
             .map(|(id, list)| {
@@ -7668,7 +7762,8 @@ fn merge_hold(
                             w,
                             Some(&f.task),
                             &format!(
-                                "The person held {repo}#{pr} at {short}: makibad does not ask for its merge itself while the hold stands: {}",
+                                "{} held {repo}#{pr} at {short}: makibad does not ask for its merge itself while the hold stands: {}",
+                                who(actor),
                                 reason.as_deref().unwrap_or_default()
                             ),
                         )?;
@@ -7700,7 +7795,7 @@ fn merge_hold(
             person_act(
                 w,
                 Some(&f.task),
-                &format!("The person lifted the hold of {repo}#{pr} at {short}."),
+                &format!("{} lifted the hold of {repo}#{pr} at {short}.", who(actor)),
             )?;
         }
         Ok(Ok(
@@ -8814,7 +8909,7 @@ fn tool(v: Verb) -> Value {
             &["task_id"],
         ),
         Verb::Pending => (
-            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files.",
+            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true when the brief marks the decision as the owner's (screen words, reversing a recorded rule): the operator's answer to it is refused, and an add never clears the mark.",
             Map::from_iter(
                 [
                     (
@@ -8836,6 +8931,7 @@ fn tool(v: Verb) -> Value {
                         "edits_tests".into(),
                         json!({"type": "array", "items": {"type": "string"}}),
                     ),
+                    ("owner".into(), json!({"type": "boolean"})),
                 ]
                 .into_iter()
                 .chain(CONTEXT_PARTS.map(|p| (p.into(), text.clone()))),
