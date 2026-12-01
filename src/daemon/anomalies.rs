@@ -542,13 +542,15 @@ fn run_scene(w: &StateWriter, run: i64) -> Result<RunScene> {
     )?;
     // The last two turn ends: (turn counter, time). A worker reports inside its turn, before the
     // turn's end is recorded, so a report counts from the end of the turn before (Issue 218).
-    // Order is by time, never by id: the monitor writes a turn end with the time it arrived,
-    // sometimes after a later report was already inserted (Issue 1124).
+    // A report is placed against them by time, never by id: the monitor writes a turn end with
+    // the time it arrived, sometimes after a later report was already inserted (Issue 1124). The
+    // turn ends themselves are taken by id, which stops at the newest two: the monitor writes them
+    // in arrival order, so among them id order is time order.
     let turns: Vec<(Option<i64>, i64)> = c
         .prepare(&format!(
             "SELECT json_extract(payload_json, '$.turn'), {at} FROM events
              WHERE run_id = ?1 AND kind = 'terminal_turn' AND {at} >= ?2
-             ORDER BY {at} DESC, id DESC LIMIT 2"
+             ORDER BY id DESC LIMIT 2"
         ))?
         .query_map(params![run, since], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<_, _>>()?;
