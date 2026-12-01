@@ -52,7 +52,7 @@ The Issue bodies of 712, 721 and 722 are on GitHub and could not be read here. W
 - **A second kind with no word: `built_by_merged_pr`.** The triage writes the `left_out` kind `built_by_merged_pr` (`src/daemon/triage.rs`, line 748), and `notready_words` has no arm for it either (`src/screen.rs`, lines 999 to 1009), so it too would reach the screen as its record name. Whether Issue 712 covers it is **not established** (its body); question W5 asks for its word so that both can go in one change *(judgment)*.
 - **721, the screen model's band.** The band of the whole organization is decided (screen.md section 2, round 5, line 74 and the bullet after it; the region table, line 89). Its word `band.whole` is in the wording table of 2.4 (screen.md line 262) but in neither `.tsv` file (grep for `^band` in `roles/locale/screen/`). If the brief is right, the band is the model's work (which rows it holds, at most two lines, "and N more"): makiba code *(judgment)*.
 - **722, the conversation panel frame.** By screen.md line 504, the line and its states are the screen's, and the panel can be the frame's pane. The words `conv.*` of the line are in the table of 2.4 (screen.md lines 250 to 261) and in neither `.tsv` file (grep for `^conv` in `roles/locale/screen/`). Whether Issue 722's body asks for the model's line, the frame's pane or both is **not established**: it needs the Issue's body.
-- **Cross-repository dependencies are not read.** A dependency line naming an Issue of another repository leaves the candidate out as `dependency_unreadable` (spec.md section 5.8, line 509). So an Issue in a screen repository cannot write `Depends on suisya-systems/makiba#N` and still be taken by a range.
+- **Cross-repository dependencies are read by their state** (Issue 1160; this limit stood until then). A dependency line naming an Issue of another repository is looked up with `gh issue view` (spec.md section 5.8): closed is met, open holds the candidate, and only a failed lookup leaves it out as `dependency_unreadable`. So an Issue in a screen repository can write `Depends on suisya-systems/makiba#N` and be taken by a range once that Issue is closed.
 
 ### 2.5 What registering a repository takes (makiba's docs)
 
@@ -102,7 +102,7 @@ Register a project `screen` on `suisya-systems/makiba` beside `makiba` (Issue 41
 3. Workers cannot run or install a mod (`roles/worker/settings.json`, lines 6, 9, 10 and 96), so the mod's repository needs the person's hand for every real check in any option; keeping it apart keeps makiba's own gate free of a check only the person can run *(judgment)*.
 4. It matches the owner's reading that the screen's frame is the mod side of herdr-app.
 
-What C costs: one more repository to register, a ledger to place, and an order between two repositories that the range reader does not follow (2.4: a cross-repository dependency is `dependency_unreadable`), so the order is held by the order of ranges, not by `Depends on` lines *(judgment)*.
+What C costs: one more repository to register, a ledger to place, and an order between two repositories that the range reader did not follow when this was written (2.4: a cross-repository dependency was `dependency_unreadable`), so the order was held by the order of ranges, not by `Depends on` lines *(judgment)*. Since Issue 1160 the range reader follows it: a `Depends on <owner>/<name>#<n>` line holds the order.
 
 ## 5. The steps
 
