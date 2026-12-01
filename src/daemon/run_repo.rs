@@ -245,15 +245,18 @@ fn keep(gitdir: &Path, workplace: &Path) -> Result<(), String> {
         text.push('\n');
         std::fs::write(&exclude, text).map_err(|e| format!("{}: {e}", exclude.display()))?;
     }
+    // The work tree was just checked out: anything already at the name (a link, a folder, a file)
+    // is the project's own, tracked, and would put the kept artifacts elsewhere or into a commit.
     let dir = workplace.join(KEEP);
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&dir)
-        .or_else(|e| match e.kind() {
-            std::io::ErrorKind::AlreadyExists if dir.is_dir() => Ok(()),
-            _ => Err(e),
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => format!(
+                "the project tracks {KEEP}, the folder a worker keeps its artifacts in: rename it in the project"
+            ),
+            _ => format!("{}: {e}", dir.display()),
         })
-        .map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 /// Make the run's repository at `gitdir` and its work tree `workplace` on a new `branch` at the
@@ -717,6 +720,43 @@ mod tests {
             "sha256"
         );
         assert!(commit(&gitdir, &wt, "HEAD").is_some());
+    }
+
+    /// A project that tracks the kept folder's name (a link elsewhere, a folder of its own) gets no
+    /// run: the kept folder would be outside the work tree, or tracked (Issue 1121).
+    #[test]
+    fn a_run_is_refused_when_the_project_tracks_the_kept_folder() {
+        for linked in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path().join("repo");
+            let git = |args: &[&str]| {
+                let o = Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(["-c", "user.name=t", "-c", "user.email=t@e"])
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            };
+            std::fs::create_dir(&repo).unwrap();
+            git(&["init", "-q", "-b", "main"]);
+            let outside = dir.path().join("outside");
+            std::fs::create_dir(&outside).unwrap();
+            if linked {
+                std::os::unix::fs::symlink(&outside, repo.join(KEEP)).unwrap();
+            } else {
+                std::fs::create_dir(repo.join(KEEP)).unwrap();
+                std::fs::write(repo.join(KEEP).join("tracked"), "x").unwrap();
+            }
+            git(&["add", KEEP]);
+            git(&["commit", "-q", "-m", "m"]);
+            let (gitdir, wt) = (dir.path().join("git"), dir.path().join("work"));
+            let r = create(&repo, &gitdir, &wt, "b", "main", &dir.path().join("hooks"));
+            let e = r.expect_err("a run was made over a tracked kept folder");
+            assert!(e.contains(KEEP), "{e}");
+            assert!(!wt.join(".git").exists(), "the work tree was finished: {e}");
+        }
     }
 
     /// A submodule counts only when its folder holds something: an empty one is not checked out.
