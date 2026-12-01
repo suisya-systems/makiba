@@ -1379,7 +1379,7 @@ pub fn helper_changes(
 /// reaches it, or when its file name or its stem appears in the text of a file the walk read.
 /// References that cannot be read (another kind of declared path, a declared file missing at
 /// head, an entry that is no regular file, text that is not UTF-8, a comment or literal left
-/// open, an inline or macro-built module, `#[path]` or a `cfg_attr` naming `path`, `include!`, a
+/// open, an inline or macro-built module, an attribute naming `path`, `include!`, a
 /// folder listed or globbed) and a git that fails keep every helper: the list is then as before.
 pub fn referred_helpers(
     repo: &Path,
@@ -1432,7 +1432,7 @@ fn module_walk(
         return None;
     }
     let unreadable = regex::Regex::new(
-        r#"\bmod\s+(r#)?[\p{XID_Start}_]\p{XID_Continue}*\s*\{|\bmod\s+\$|#\s*!?\s*\[\s*path\b|\bcfg_attr\b[^\]]*\bpath\b|\binclude\s*!|\bread_dir\b|\bglob\b"#,
+        r#"\bmod\s+(r#)?[\p{XID_Start}_]\p{XID_Continue}*\s*\{|\bmod\s+\$|#\s*!?\s*\[[^\]]*\bpath\b|\binclude\s*!|\bread_dir\b|\bglob\b"#,
     )
     .expect("a valid pattern");
     let decl = regex::Regex::new(r"\bmod\s+(?:r#)?([\p{XID_Start}_]\p{XID_Continue}*)\s*;")
@@ -3645,6 +3645,8 @@ mod tests {
             "const R: &str = r#\"/* \"# ; mod /* c */ common;\n",
             "const Q: char = '\"'; mod common;\n",
             "#[cfg_attr(all(), doc = \"]\", path = \"alternate/mod.rs\")]\nmod other;\n",
+            // Round 6: `r#path` is the attribute `path` (rustc 2024 builds it).
+            "#[r#path = \"common/mod.rs\"]\nmod other;\n",
         ] {
             let mut files = vec![("tests/declared.rs", declared)];
             files.extend(stand);
