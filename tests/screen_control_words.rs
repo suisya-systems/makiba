@@ -4,7 +4,8 @@
 //! every range that has not ended since Issue 1180), and `conv.words.sent_only`, `.sent`, `.sent_text` and `.send_failed`,
 //! in both forms of the secretary's line. The texts are the tables' (the owner's Japanese of
 //! Issue 169 and #1115, and the owner's `conv.sent_text` and `conv.send_failed` of 2026-12-01,
-//! whose `{text}` the screen fills with the line it sent).
+//! whose `{text}` the screen fills with the line it sent). Issue 1177: the owner's Japanese of
+//! `conv.sent` (2026-12-01) reads apart from `conv.sent_only`.
 
 use makiba::screen::{self, Words};
 use serde_json::{Value, json};
@@ -34,7 +35,7 @@ const WORDS: [(&str, &str, &str); 7] = [
     (
         "conv.sent",
         "Sent \u{b7} the secretary is working",
-        "\u{9001}\u{4fe1}\u{6e08}\u{307f}",
+        "\u{9001}\u{4fe1}\u{6e08}\u{307f}\u{30fb}\u{7a93}\u{53e3}\u{304c}\u{4f5c}\u{696d}\u{4e2d}",
     ),
     (
         "conv.sent_text",
@@ -119,6 +120,10 @@ fn check_conv(lang: &str, conv: &Value) {
     let w = &conv["words"];
     check_word(lang, "conv.sent_only", &w["sent_only"]);
     check_word(lang, "conv.sent", &w["sent"]);
+    assert_ne!(
+        w["sent"], w["sent_only"],
+        "{lang}: conv.sent reads as conv.sent_only"
+    );
     check_word(lang, "conv.sent_text", &w["sent_text"]);
     check_word(lang, "conv.send_failed", &w["send_failed"]);
     // `{text}` is the one name the screen fills: the line it sent.
