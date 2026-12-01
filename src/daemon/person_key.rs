@@ -44,8 +44,20 @@ fn private_folder(dir: &Path) -> Result<(), String> {
 /// Create the key file at `path` when it is absent (mode 0600, in a folder of mode 0700), and make
 /// its hash the one person row that is not revoked. A new file revokes the hash of the old one.
 pub fn ensure(w: &StateWriter, path: &Path) -> Result<(), String> {
+    ensure_key(w, path, crate::spec::AGENT_PERSON, "person key")
+}
+
+/// The operator key (Issue 1201) as `ensure` keeps the person key: the file at `path` made when
+/// absent, its hash the one `operator` row that is not revoked, with the person's role. Called
+/// only by `makiba approval-key --operator`, never at a start.
+pub fn ensure_operator(w: &StateWriter, path: &Path) -> Result<(), String> {
+    ensure_key(w, path, crate::spec::AGENT_OPERATOR, "operator key")
+}
+
+/// The key file at `path` of the row `agent_id` (role `person`), made when absent; `what` names it.
+fn ensure_key(w: &StateWriter, path: &Path, agent_id: &str, what: &str) -> Result<(), String> {
     let shown = path.display();
-    private_folder_of(path, "person key")?;
+    private_folder_of(path, what)?;
     let key = match OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -66,7 +78,7 @@ pub fn ensure(w: &StateWriter, path: &Path) -> Result<(), String> {
                 .to_string();
             if key.is_empty() {
                 return Err(format!(
-                    "the person key {shown} is empty: delete it and start again"
+                    "the {what} {shown} is empty: delete it and start again"
                 ));
             }
             std::fs::set_permissions(path, Permissions::from_mode(0o600))
@@ -76,20 +88,23 @@ pub fn ensure(w: &StateWriter, path: &Path) -> Result<(), String> {
         Err(e) => return Err(format!("cannot create {shown}: {e}")),
     };
     let sha = sha256_hex(&key);
+    // Issue 1201: the person's and the operator's rows share the role and are told apart by the
+    // agent id, so a new key of one never revokes the other's.
     w.transaction(|w| {
         w.conn().execute(
             "UPDATE agents SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-             WHERE role = 'person' AND revoked_at IS NULL AND key_sha256 <> ?1",
-            [&sha],
+             WHERE role = 'person' AND agent_id = ?2 AND revoked_at IS NULL AND key_sha256 <> ?1",
+            [&sha, agent_id],
         )?;
         w.conn().execute(
-            "INSERT INTO agents (agent_id, role, key_sha256) VALUES ('person', 'person', ?1)
-             ON CONFLICT(key_sha256) DO UPDATE SET revoked_at = NULL WHERE agents.role = 'person'",
-            [&sha],
+            "INSERT INTO agents (agent_id, role, key_sha256) VALUES (?2, 'person', ?1)
+             ON CONFLICT(key_sha256) DO UPDATE SET revoked_at = NULL
+               WHERE agents.role = 'person' AND agents.agent_id = ?2",
+            [&sha, agent_id],
         )?;
         Ok(())
     })
-    .map_err(|e| format!("cannot store the person key's hash: {e}"))
+    .map_err(|e| format!("cannot store the {what}'s hash: {e}"))
 }
 
 /// The approval key at `path` when it exists: made private again (0600 in a 0700 folder), and

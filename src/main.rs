@@ -18,6 +18,21 @@ fn main() -> ExitCode {
             return makiba::cli::exit(e.exit_code());
         }
     };
+    // Issue 1201: the operator's command refuses the person's local verbs itself.
+    match makiba::cli::acting_operator() {
+        Err(e) => {
+            eprintln!("makiba: usage: {e}");
+            return makiba::cli::exit(makiba::spec::ErrorKind::Usage.exit_code());
+        }
+        Ok(true) => {
+            if let Some(verb) = makiba::cli::operator_refused_local(&parsed.verb) {
+                eprintln!("makiba: denied: the operator may not {verb}: the person keeps it");
+                eprintln!("the person runs it in their own shell");
+                return makiba::cli::exit(makiba::spec::ErrorKind::Denied.exit_code());
+            }
+        }
+        Ok(false) => {}
+    }
     match parsed.verb {
         Command::Up { .. } => makiba::up::main(&args[1..]),
         Command::Down { .. } => makiba::down::main(&args[1..]),
@@ -37,8 +52,9 @@ fn main() -> ExitCode {
             typed,
             lang,
         } => makiba::screen_verb::main(&part, task, control, typed, lang),
-        Command::ApprovalKey { make: true } => makiba::up::approval_key_make_main(),
-        Command::ApprovalKey { make: false } => makiba::cli::approval_key_main(),
+        Command::ApprovalKey { operator: true, .. } => makiba::up::operator_key_make_main(),
+        Command::ApprovalKey { make: true, .. } => makiba::up::approval_key_make_main(),
+        Command::ApprovalKey { make: false, .. } => makiba::cli::approval_key_main(),
         other => makiba::cli::main(other),
     }
 }

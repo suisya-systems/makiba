@@ -948,6 +948,7 @@ fn same_settings(places: &Places, snap: &Snapshot) -> Result<PathBuf, String> {
             crate::cli::person_key_path(),
             crate::cli::gate_key_path(),
             crate::cli::approval_key_path(),
+            crate::cli::operator_key_path(),
             PathBuf::from(&db),
             PathBuf::from(format!("{db}-wal")),
             PathBuf::from(format!("{db}-shm")),
@@ -1011,6 +1012,7 @@ fn denied(places: &Places, home: Option<&Path>) -> Vec<PathBuf> {
         crate::cli::gate_key_path(),
         crate::cli::approval_key_path(),
         crate::cli::approval_staging_path(),
+        crate::cli::operator_key_path(),
     ];
     if let Some(state) = places.state_db.parent() {
         out.push(state.to_path_buf());
@@ -1591,13 +1593,17 @@ pub fn run(
 
 /// What in `text` must not leave makibad: a token shape of the secret scanner or a key's content.
 pub fn secret_in(text: &str) -> Option<String> {
-    let keys: Vec<String> = [crate::cli::person_key_path(), crate::cli::gate_key_path()]
-        .iter()
-        .filter_map(|p| std::fs::read_to_string(p).ok())
-        .map(|k| k.trim().to_string())
-        .chain(super::person_key::approval_key_literals())
-        .filter(|k| k.len() >= 16)
-        .collect();
+    let keys: Vec<String> = [
+        crate::cli::person_key_path(),
+        crate::cli::gate_key_path(),
+        crate::cli::operator_key_path(),
+    ]
+    .iter()
+    .filter_map(|p| std::fs::read_to_string(p).ok())
+    .map(|k| k.trim().to_string())
+    .chain(super::person_key::approval_key_literals())
+    .filter(|k| k.len() >= 16)
+    .collect();
     crate::hooks::git_hook::find(text.as_bytes())
         .map(|(shape, _)| shape.to_string())
         .or_else(|| {
