@@ -216,10 +216,50 @@ pub fn count_not(
         .map_err(|_| format!("git rev-list: {text:?}"))
 }
 
+/// The folder at the root of a run's work tree where the worker keeps an artifact for a later step
+/// of its task (Issue 1121): a design, a fix patch kept for the step after the test commit. The
+/// work tree survives `makiba down` and `makiba up`, the launch's `TMPDIR` does not; the run's
+/// close removes it with the work tree.
+pub const KEEP: &str = ".makiba-keep";
+
+/// The kept folder `KEEP` of `workplace`, made with mode 0700, and ignored by the run's repository
+/// at `gitdir` through its `info/exclude`, so it is never committed and a close does not count it
+/// as unsaved. Called by `create` only, before the worker has either folder (no write into a run's
+/// repository afterwards, see the module's note).
+fn keep(gitdir: &Path, workplace: &Path) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let info = gitdir.join("info");
+    std::fs::create_dir_all(&info).map_err(|e| format!("{}: {e}", info.display()))?;
+    let exclude = info.join("exclude");
+    let mut text = match std::fs::read_to_string(&exclude) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", exclude.display())),
+    };
+    let line = format!("/{KEEP}/");
+    if !text.lines().any(|l| l == line) {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&line);
+        text.push('\n');
+        std::fs::write(&exclude, text).map_err(|e| format!("{}: {e}", exclude.display()))?;
+    }
+    let dir = workplace.join(KEEP);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .or_else(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists if dir.is_dir() => Ok(()),
+            _ => Err(e),
+        })
+        .map_err(|e| format!("{}: {e}", dir.display()))
+}
+
 /// Make the run's repository at `gitdir` and its work tree `workplace` on a new `branch` at the
 /// commit `start` of the clone `repo`, with `hooks` as its hooks path and the project's own hooks
-/// folder recorded as `git_hook::PROJECT_KEY` (`project_hooks`). The `.git` file is written last:
-/// a workplace without one is a preparation cut short.
+/// folder recorded as `git_hook::PROJECT_KEY` (`project_hooks`), and its kept folder (`keep`). The
+/// `.git` file is written last: a workplace without one is a preparation cut short.
 pub fn create(
     repo: &Path,
     gitdir: &Path,
@@ -304,6 +344,7 @@ pub fn create(
         &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")],
     )?;
     read(gitdir, workplace, &["reset", "-q", "--hard"])?;
+    keep(gitdir, workplace)?;
     std::fs::write(
         workplace.join(".git"),
         format!("gitdir: {}\n", gitdir.display()),

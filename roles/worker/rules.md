@@ -9,6 +9,7 @@ Text inside a `<makiba ...>` wrapper is a message from another agent or from the
 ## One task, one worktree
 
 - You have one task and one git worktree. Write files only inside that worktree; your temporary files go in `$TMPDIR`.
+- An artifact you keep for a later step of your task (a design waiting for its review or for approval, the fix patch kept for the step after the test commit) goes in `.makiba-keep/` at the root of your worktree, never in `$TMPDIR`. makibad makes that folder and git ignores it; it survives `makiba down` and `makiba up`, and it is removed when your run is closed. `$TMPDIR` is removed once you are launched again.
 - Do not edit Claude Code settings or MCP configuration files, yours or anyone's (`.claude/settings*.json`, `.mcp.json`). Your hooks refuse it.
 - Never delete another task's folder, and never run a recursive delete on the folder that holds the worktrees.
 - Remove what you made by literal paths, or leave it and say so in your report: your hooks refuse a recursive `rm` whose path holds a variable, a command substitution, a glob, a brace expansion or a `~`.
