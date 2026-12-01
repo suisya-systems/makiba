@@ -258,8 +258,10 @@ fn keep(gitdir: &Path, workplace: &Path) -> Result<(), String> {
             _ => format!("{}: {e}", dir.display()),
         })?;
     // The project's own ignore files come before `info/exclude`: one that takes the folder back
-    // (`!*`) would let an artifact be committed and counted as unsaved.
-    read(gitdir, workplace, &["check-ignore", "-q", &format!("{KEEP}/artifact")]).map_err(|_| {
+    // (`!*`, `!*/`) would let an artifact be committed and counted as unsaved. The folder itself
+    // is asked, not a file in it: git never looks inside an ignored folder, so nothing in it can
+    // be taken back, while a sample file could be ignored by a rule another name escapes.
+    read(gitdir, workplace, &["check-ignore", "-q", &format!("{KEEP}/")]).map_err(|_| {
         format!(
             "the project's ignore rules take back {KEEP}, the folder a worker keeps its artifacts in: it must stay ignored"
         )
@@ -735,7 +737,7 @@ mod tests {
     /// tree, or could be committed and counted as unsaved (Issue 1121).
     #[test]
     fn a_run_is_refused_when_the_project_tracks_the_kept_folder() {
-        for case in ["link", "folder", "negated"] {
+        for case in ["link", "folder", "negated", "selective"] {
             let dir = tempfile::tempdir().unwrap();
             let repo = dir.path().join("repo");
             let git = |args: &[&str]| {
@@ -762,12 +764,18 @@ mod tests {
                     std::fs::write(repo.join(KEEP).join("tracked"), "x").unwrap();
                     KEEP
                 }
-                _ => {
+                "negated" => {
                     std::fs::write(repo.join(".gitignore"), "!*\n").unwrap();
                     ".gitignore"
                 }
+                // Folders taken back, every file ignored but `*.md`: a design.md would show.
+                _ => {
+                    std::fs::write(repo.join(".gitignore"), "*\n!*/\n!*.md\n").unwrap();
+                    git(&["add", "-f", ".gitignore"]);
+                    ".gitignore"
+                }
             };
-            git(&["add", added]);
+            git(&["add", "-f", added]);
             git(&["commit", "-q", "-m", "m"]);
             let (gitdir, wt) = (dir.path().join("git"), dir.path().join("work"));
             let r = create(&repo, &gitdir, &wt, "b", "main", &dir.path().join("hooks"));
