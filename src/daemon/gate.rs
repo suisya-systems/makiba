@@ -44,7 +44,8 @@
 //! the base changed after the test commit's parent). A helper is no edited test; test
 //! infrastructure stays under condition (a). Issue 739: a base helper the repository's acceptance
 //! check showed the declared test still failing with, without the fix, is recorded as
-//! `base_helpers_shown` and not asked (`split_base_helpers`).
+//! `base_helpers_shown` and not asked (`split_base_helpers`). Issue 1137: a base helper no
+//! declared test refers to is not asked either (`referred_helpers`).
 //!
 //! Merge order (Issue 331, docs/design/merge-order.md): a pull request whose own changes touch
 //! `landing::CHECKS` may add or tighten a check over `tests/`; `merge_order` reads, git only,
@@ -1368,6 +1369,103 @@ pub fn helper_changes(
         })
         .collect();
     Ok((changed, based))
+}
+
+/// Issue 1137: keep in `based` (the helpers the base changed, `base_helpers`) only those a
+/// declared test refers to. The declared files must be Rust test targets (`tests/<n>.rs`,
+/// `tests/<n>/main.rs`); from them the walk follows `mod <name>;` declarations by Rust's module
+/// file rules, in the trees of `head` and of `base`. A helper is referred to when the walk
+/// reaches it, or when its file name or its stem appears in the text of a file the walk read.
+/// References that cannot be read (another kind of declared path, a declared file missing at
+/// head, an entry that is no regular file, text that is not UTF-8, an inline or
+/// macro-built module, `#[path]`, `include!`, a folder listed or globbed) keep every helper.
+/// A git that fails is an error.
+pub fn referred_helpers(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    manifest: &[String],
+    based: &mut Vec<Change>,
+) -> Result<(), Reject> {
+    if based.is_empty() {
+        return Ok(());
+    }
+    let roots: Option<Vec<&String>> = manifest
+        .iter()
+        .map(|m| {
+            let r = m.strip_prefix("tests/")?;
+            let target = match r.matches('/').count() {
+                0 => r.ends_with(".rs"),
+                1 => r.ends_with("/main.rs"),
+                _ => false,
+            };
+            target.then_some(m)
+        })
+        .collect();
+    let Some(roots) = roots.filter(|r| !r.is_empty()) else {
+        return Ok(());
+    };
+    let (th, tb) = (tree(repo, head)?, tree(repo, base)?);
+    if roots.iter().any(|r| !th.contains_key(*r)) {
+        return Ok(());
+    }
+    let unreadable = regex::Regex::new(
+        r"\bmod\s+(r#)?[A-Za-z_][A-Za-z0-9_]*\s*\{|\bmod\s+\$|#\s*!?\s*\[\s*path\b|\binclude\s*!|\bread_dir\b|\bglob\b",
+    )
+    .expect("a valid pattern");
+    let decl =
+        regex::Regex::new(r"\bmod\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*;").expect("a valid pattern");
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut texts: Vec<String> = Vec::new();
+    let mut queue: Vec<(String, bool)> = roots.iter().map(|r| ((*r).clone(), true)).collect();
+    while let Some((path, root)) = queue.pop() {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let mut found = Vec::new();
+        for t in [&th, &tb] {
+            let Some((mode, obj)) = t.get(&path) else {
+                continue;
+            };
+            if mode != "100644" && mode != "100755" {
+                return Ok(());
+            }
+            let text = git(repo, &["cat-file", "blob", obj])?;
+            if text.contains('\u{fffd}') || unreadable.is_match(&text) {
+                return Ok(());
+            }
+            found.push(text);
+        }
+        // The folder a child module's file lies in (Rust's module file rules).
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
+        let folder = if root || name == "mod.rs" || name == "main.rs" || name == "lib.rs" {
+            dir.to_string()
+        } else {
+            format!("{dir}/{}", name.trim_end_matches(".rs"))
+        };
+        for text in &found {
+            for cap in decl.captures_iter(text) {
+                for child in [
+                    format!("{folder}/{}.rs", &cap[1]),
+                    format!("{folder}/{}/mod.rs", &cap[1]),
+                ] {
+                    if th.contains_key(&child) || tb.contains_key(&child) {
+                        queue.push((child, false));
+                    }
+                }
+            }
+        }
+        texts.extend(found);
+    }
+    based.retain(|c| {
+        let name = c.path.rsplit('/').next().unwrap_or(&c.path);
+        let stem = name.split('.').next().unwrap_or(name);
+        seen.contains(&c.path)
+            || texts
+                .iter()
+                .any(|t| t.contains(name) || (!stem.is_empty() && t.contains(stem)))
+    });
+    Ok(())
 }
 
 /// `git diff --stat from to -- paths` under a heading line naming the range; nothing for no path.

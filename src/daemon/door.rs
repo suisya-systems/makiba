@@ -4862,6 +4862,8 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
             v.helpers_changed = c;
             v.base_helpers = b;
             gate::split_base_helpers(&clone, &base, head, repo, &mut ci, &mut v);
+            // Issue 1137: a base helper no declared test refers to is not asked.
+            gate::referred_helpers(&clone, &base, head, &v.paths, &mut v.base_helpers)?;
             let own: Vec<&gate::Change> = v
                 .helpers_changed
                 .iter()
