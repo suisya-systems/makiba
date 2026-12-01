@@ -1379,7 +1379,7 @@ pub fn helper_changes(
 /// reaches it, or when its file name or its stem appears in the text of a file the walk read.
 /// References that cannot be read (another kind of declared path, a declared file missing at
 /// head, an entry that is no regular file, text that is not UTF-8, a comment or literal left
-/// open, an inline or macro-built module, an attribute naming `path`, `include!`, `include_str!`, `include_bytes!`, a
+/// open, an inline or macro-built module, an attribute naming `path`, `include!`, `include_str!`, `include_bytes!`, `concat!`, a
 /// folder listed or globbed) and a git that fails keep every helper: the list is then as before.
 pub fn referred_helpers(
     repo: &Path,
@@ -1432,7 +1432,7 @@ fn module_walk(
         return None;
     }
     let unreadable = regex::Regex::new(
-        r#"\bmod\s+(r#)?[\p{XID_Start}_]\p{XID_Continue}*\s*\{|\bmod\s+\$|#\s*!?\s*\[[^\]]*\bpath\b|\binclude(_str|_bytes)?\s*!|\bread_dir\b|\bglob\b"#,
+        r#"\bmod\s+(r#)?[\p{XID_Start}_]\p{XID_Continue}*\s*\{|\bmod\s+\$|#\s*!?\s*\[[^\]]*\bpath\b|\binclude(_str|_bytes)?\s*!|\bconcat\s*!|\bread_dir\b|\bglob\b"#,
     )
     .expect("a valid pattern");
     let decl = regex::Regex::new(r"\bmod\s+(?:r#)?([\p{XID_Start}_]\p{XID_Continue}*)\s*;")
@@ -3649,6 +3649,9 @@ mod tests {
             "#[r#path = \"common/mod.rs\"]\nmod other;\n",
             // Round 7: a file name pieced together at compile time.
             "const T: &str = include_str!(concat!(\"common/stand\", \"_\", \"in.rs\"));\n",
+            // Round 8: a name pieced together by `concat!` for a read at run time. Names built
+            // otherwise in code (`format!`, `+`, a join of pieces) are the approved known limit.
+            "fn t() {\n    let _ = std::fs::read(concat!(\"tests/common/stand\", \"_in.rs\"));\n}\n",
         ] {
             let mut files = vec![("tests/declared.rs", declared)];
             files.extend(stand);
