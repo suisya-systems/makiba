@@ -684,8 +684,8 @@ impl Prepare {
         }
     }
 
-    /// The run's own repository (Issue 241, `run_repo`) on `<branch>` from the project's default
-    /// branch, its git folder `<state>/git/<task>`.
+    /// The run's own repository (Issue 241, `run_repo`) on `<branch>` from the clone's fetched
+    /// default branch (`start_of`, Issue 1184), its git folder `<state>/git/<task>`.
     fn add_worktree(&self, l: &Launch, path: &Path) -> std::result::Result<(), String> {
         let repo = Some(self.places.repos.join(&l.project)).filter(|r| r.join(".git").exists());
         let repo = repo.ok_or_else(|| {
@@ -720,10 +720,13 @@ impl Prepare {
     }
 }
 
-/// Where a run's branch starts in the clone `repo`: the default branch `branch`; for a range task
-/// dispatched on its dependencies' landings (`landed`, Issue 490), the commit the clone's
-/// `refs/remotes/origin/<branch>` names, which the belt's fetch moved and which must hold each
-/// landed merge. Resolved once, so a fetch that moves the ref meanwhile cannot change the start.
+/// Where a run's branch starts in the clone `repo`: the commit the clone's
+/// `refs/remotes/origin/<branch>` names, the newest tip of the default branch `branch` the clone
+/// has fetched (Issue 1184: the clone's local `branch` moves only by the verb `project`, while the
+/// verbs `push` and `update` and the belt's clone check move the tracking ref); the local `branch`
+/// only when the clone has no such ref. For a range task dispatched on its dependencies' landings
+/// (`landed`, Issue 490) the tracking ref must be there and hold each landed merge. Resolved once,
+/// so a fetch that moves the ref meanwhile cannot change the start.
 fn start_of(
     repo: &Path,
     branch: &str,
@@ -732,9 +735,6 @@ fn start_of(
     let landed: Vec<serde_json::Value> = landed
         .and_then(|j| serde_json::from_str(j).ok())
         .unwrap_or_default();
-    if landed.is_empty() {
-        return Ok(branch.to_string());
-    }
     let git = |args: &[&str]| {
         let mut c = Command::new("git");
         c.arg("-C")
@@ -744,6 +744,11 @@ fn start_of(
             .stdin(std::process::Stdio::null());
         run_repo::out(c, &format!("git {}", args.join(" ")))
     };
+    if landed.is_empty() {
+        let tracking = format!("refs/remotes/origin/{branch}^{{commit}}");
+        return Ok(git(&["rev-parse", "--verify", "--quiet", &tracking])
+            .unwrap_or_else(|_| branch.to_string()));
+    }
     let start = git(&[
         "rev-parse",
         "--verify",
