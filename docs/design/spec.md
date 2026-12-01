@@ -808,7 +808,7 @@ Pure functions of (the run, its latest status record, recorded events, now). Eac
 | Rule | Raised when | Told to |
 | --- | --- | --- |
 | `blocked_question` | status `blocked`, kind `question` or none, for 60 s | secretary |
-| `blocked_permission` | status `blocked`, kind `permission` | secretary, as a `pending` entry of kind `prompt` (section 7) |
+| `blocked_permission` | status `blocked`, kind `permission`, unless it is the startup dialogs' (section 7; Issue 1193): the newest launch is at `launched` or `dialog_passed`, or it is `verified` and the status is older than the record its `worker_spawn_verified` names (the folder-trust dialog is shown as `blocked`, `permission`, and the base reports no status once it is passed, so that record can stay the newest) | secretary, as a `pending` entry of kind `prompt` (section 7) |
 | `blocked_auth` | status `blocked`, kind `auth` | secretary, marked as needing the person |
 | `error` | status `error` | secretary |
 | `gone` | `terminal_gone` of the run's newest launch (or one with no `spawn_id`), or an `observation_lost` of kind `terminal_gone` (the gone the database refused, timed by its `observed_at`), with no `report_done` for the run | secretary; the run becomes `failed` |

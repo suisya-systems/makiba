@@ -142,6 +142,11 @@ pub struct RunScene {
     /// the last one when the turn before it was not recorded (Issue 218); by `occurred_at`, not
     /// by event id (Issue 1124).
     pub reported_in_turn: bool,
+    /// Until when a status of the newest launch is its startup dialogs' (spec section 7; Issue
+    /// 1193): `i64::MAX` while the launch is at `launched` or `dialog_passed`, the time of the
+    /// record its `worker_spawn_verified` names once it is verified, `None` otherwise (no
+    /// terminal yet, or a launch verified with no such event).
+    pub startup_until: Option<i64>,
 }
 
 /// What the secretary rules need to know about the current secretary terminal.
@@ -158,7 +163,15 @@ pub fn run_rules(s: &RunScene, now: i64) -> Vec<Rule> {
     if let Some(st) = &s.status {
         let age = now - st.at;
         match (st.state.as_str(), st.kind.as_deref()) {
-            ("blocked", Some("permission")) => out.push(Rule::BlockedPermission),
+            // The folder-trust dialog is shown as blocked, permission (spec section 7): a status
+            // from before the launch's first turn is its startup dialogs', no prompt (Issue 1193),
+            // and no question either.
+            ("blocked", Some("permission"))
+                if s.startup_until.is_none_or(|until| st.at >= until) =>
+            {
+                out.push(Rule::BlockedPermission)
+            }
+            ("blocked", Some("permission")) => {}
             ("blocked", Some("auth")) => out.push(Rule::BlockedAuth),
             ("blocked", _) if age >= BLOCKED_QUESTION_MS => out.push(Rule::BlockedQuestion),
             ("error", _) => out.push(Rule::Error),
@@ -578,6 +591,26 @@ fn run_scene(w: &StateWriter, run: i64) -> Result<RunScene> {
         params![run, from, since],
         |r| r.get(0),
     )? || resumed_report_stands(w, run, since)?;
+    // The newest launch's stage, and the time of the record that verified it (Issue 1193).
+    let startup_until: Option<i64> = c
+        .query_row(
+            &format!(
+                "SELECT CASE WHEN l.stage IN ('launched', 'dialog_passed') THEN ?2
+                        WHEN l.stage = 'verified' THEN
+                          (SELECT {} FROM events v JOIN events e
+                             ON e.id = json_extract(v.payload_json, '$.event_id')
+                           WHERE v.kind = 'worker_spawn_verified'
+                             AND json_extract(v.payload_json, '$.spawn_id') = l.spawn_id
+                           ORDER BY v.id DESC LIMIT 1)
+                        END
+                 FROM run_launch l WHERE l.run_id = ?1 ORDER BY l.id DESC LIMIT 1",
+                ms("e.occurred_at")
+            ),
+            params![run, i64::MAX],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
     Ok(RunScene {
         launched,
         status,
@@ -585,6 +618,7 @@ fn run_scene(w: &StateWriter, run: i64) -> Result<RunScene> {
         report_done,
         turn_at,
         reported_in_turn,
+        startup_until,
     })
 }
 
