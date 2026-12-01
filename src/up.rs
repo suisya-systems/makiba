@@ -1861,10 +1861,14 @@ mod tests {
     #[test]
     fn a_kept_record_is_taken_in_once_and_never_over_newer_lines() {
         let dir = tempfile::tempdir().unwrap();
-        keep_beside(dir.path(), &["old".into()], "busy").unwrap();
+        let kept = keep_beside(dir.path(), &["old".into()], "busy").unwrap();
+        // The record's own time set well before now, not read from the wall clock, which can
+        // step back between two readings (Issue 865).
+        let record = serde_json::json!({"subject": "up", "lines": ["old"],
+                                        "at": "2000-01-01T00:00:00.000Z", "ledger_error": "busy"});
+        std::fs::write(&kept, format!("{record}\n")).unwrap();
         let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
         // A newer failure written in the ledger first.
-        std::thread::sleep(Duration::from_millis(5));
         w.begin().unwrap();
         daemon::door::up_needs_person(&w, "up", &["new".into()], None).unwrap();
         w.commit().unwrap();
