@@ -254,6 +254,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.merge_order",
     "$.merge_state",
     "$.mode",
+    "$.new",
     "$.notified",
     "$.observed",
     "$.observed_at",

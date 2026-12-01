@@ -3149,6 +3149,7 @@ pub(super) fn pr(w: &StateWriter, args: &Value, base_merge: bool) -> Response {
     if !run_exists(w, task)? {
         return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
     }
+    head_on_branch(w, task, repo, number, head)?;
     if kind == "ci_rerun" {
         // Issue 375: the same head watched again after a rerun of its failed jobs. No new head
         // is recorded, so neither the check before CI nor the belt reads it.
@@ -3237,6 +3238,63 @@ pub(super) fn pr(w: &StateWriter, args: &Value, base_merge: bool) -> Response {
     // push is recorded whatever the count.
     super::belt::head_recorded(w, task, repo, number, head).map_err(internal)?;
     Ok(json!({"watch_id": r.watch_id, "status": r.status}))
+}
+
+/// Issue 1188: `pr` names the task whose branch holds the head. makibad's own push records of
+/// `head` in `repo` (`branch_pushed`, `branch_updated`, through their run's project whose origin
+/// names `repo`) that put it only on branches other than the run's refuse the call, naming the
+/// task of the newest such record. No record of the head in `repo` lets it through: the pull
+/// request's head branch at GitHub is not read. The run's branch is `makiba/<task>` when it has
+/// none, as push.rs takes it.
+fn head_on_branch(
+    w: &StateWriter,
+    task: &str,
+    repo: &str,
+    number: i64,
+    head: &str,
+) -> Result<(), DoorError> {
+    let c = w.conn();
+    let mine: String = c
+        .query_row(
+            "SELECT COALESCE(branch, 'makiba/' || task_id) FROM runs WHERE task_id = ?1",
+            [task],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    let rows: Vec<(String, Option<String>, Option<String>)> = c
+        .prepare(
+            "SELECT r.task_id, json_extract(e.payload_json, '$.branch'), p.origin_url
+               FROM events e JOIN runs r ON r.id = e.run_id
+               JOIN projects p ON p.id = r.project_id
+              WHERE (e.kind = 'branch_pushed' AND json_extract(e.payload_json, '$.head') = ?1)
+                 OR (e.kind = 'branch_updated' AND json_extract(e.payload_json, '$.new') = ?1)
+              ORDER BY e.id DESC",
+        )
+        .and_then(|mut st| {
+            st.query_map([head], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()
+        })
+        .map_err(internal)?;
+    let here: Vec<(String, String)> = rows
+        .into_iter()
+        .filter(|(_, _, url)| {
+            url.as_deref()
+                .and_then(super::triage::owner_repo_from_url)
+                .is_some_and(|r| r.eq_ignore_ascii_case(repo))
+        })
+        .filter_map(|(t, b, _)| Some((t, b?)))
+        .collect();
+    match here.first() {
+        Some((owner, branch)) if !here.iter().any(|(_, b)| *b == mine) => Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "{repo}#{number}: the head {} was pushed on {branch}, the branch of {owner}, not on {mine}, the branch of {task}; nothing was recorded",
+                &head[..12]
+            ),
+            format!("record it with task {owner}"),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The four headings of a raw note (skills/curate, roles/curator).
