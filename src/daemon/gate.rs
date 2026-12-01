@@ -954,6 +954,22 @@ pub fn pushed_base_merge(repo: &Path, base: &str, prev: &str, head: &str) -> boo
     }
 }
 
+/// `head` is a merge commit of the base onto `prev` (Issue 1194, the fix budget): two parents,
+/// the first `prev` and the second a commit of `base`, whoever made it and whatever conflict it
+/// resolved. A failed git is not.
+pub fn merge_of_base_onto(repo: &Path, base: &str, prev: &str, head: &str) -> bool {
+    let Ok(line) = git(repo, &["rev-list", "--parents", "-n", "1", head]) else {
+        return false;
+    };
+    let ids: Vec<&str> = line.split_whitespace().collect();
+    match ids[..] {
+        [_, first, other] if first == prev => {
+            git_ok(repo, &["merge-base", "--is-ancestor", other, base])
+        }
+        _ => false,
+    }
+}
+
 /// The commits after the head `read` that a diff review read, up to `head` (Issue 344): `(all,
 /// not_merges)`, oldest first. `all` is `read..head` less the commits of the base (which a
 /// merge of the base brings), or `base..head` when `read` is not an ancestor of `head` (a rebase,

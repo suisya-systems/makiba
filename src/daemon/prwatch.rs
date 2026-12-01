@@ -4660,8 +4660,8 @@ pub fn register(
     register_with(w, kind, task, repo, pr, head, false)
 }
 
-/// As `register`; `base_merge` (Issue 358) marks a `fix_pushed` head whose only new commit is a
-/// clean merge of the base, which the fix budget of a range task does not count.
+/// As `register`; `base_merge` (Issues 358, 1194) marks a `fix_pushed` head that is a merge commit
+/// of the base onto the head recorded before, which the fix budget of a range task does not count.
 pub fn register_with(
     w: &StateWriter,
     kind: &str,

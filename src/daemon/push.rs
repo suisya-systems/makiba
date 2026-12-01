@@ -220,7 +220,7 @@ enum Done {
     /// `push`: the head pushed, and whether it is the branch's test commit alone (Issue 654).
     Pushed { head: String, test_commit: bool },
     /// `update`: origin's head of the branch before and after; `base_merge` (a readiness update,
-    /// Issue 475): `new` is a clean merge of the base onto the judged head.
+    /// Issue 475): `new` is a merge commit of the base onto the judged head (Issue 1194).
     Updated {
         old: String,
         new: String,
@@ -370,12 +370,12 @@ fn judged_head(
     }
 }
 
-/// For a readiness update (Issue 475): whether the head it ends with is a clean merge of the base
-/// onto the judged head (`gate::pushed_base_merge`, as the door judges `pr pushed`).
+/// For a readiness update (Issue 475): whether the head it ends with is a merge commit of the base
+/// onto the judged head (`gate::merge_of_base_onto`, as the door judges `pr pushed`, Issue 1194).
 fn judged_merge(dir: &Path, j: &Job, base: &str, d: Done) -> Done {
     let Some(r) = &j.readiness else { return d };
     let merged = |head: &str| {
-        gate::pushed_base_merge(dir, &format!("refs/remotes/origin/{base}"), &r.head, head)
+        gate::merge_of_base_onto(dir, &format!("refs/remotes/origin/{base}"), &r.head, head)
     };
     match d {
         Done::Updated { old, new, .. } => {

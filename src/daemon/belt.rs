@@ -1770,7 +1770,7 @@ fn sentence(text: &str) -> String {
 /// transaction. The open stops `makibad` wrote for an older head of that pull request are
 /// withdrawn: their subject is gone, and the run counts again. A `pushed` head that reaches
 /// `budget_fixes` fixes (and each `budget_fixes` fixes after it) is a stop of the task, line
-/// `budget`; a head recorded as a clean merge of the base is no fix (Issue 358). The push itself
+/// `budget`; a head recorded as a merge of the base is no fix (Issues 358, 1194). The push itself
 /// is recorded as any other (belt.md 2.1).
 pub(super) fn head_recorded(
     w: &StateWriter,
@@ -1798,7 +1798,7 @@ pub(super) fn head_recorded(
         [range],
         |r| r.get(0),
     )?;
-    // A head ever recorded as a clean merge of the base is no fix (Issue 358), also when it is
+    // A head ever recorded as a merge of the base is no fix (Issues 358, 1194), also when it is
     // recorded again (the head before it is then itself, and the new record is not marked).
     let merges = "SELECT json_extract(m.payload_json, '$.head_oid') FROM events m
          JOIN runs mr ON mr.id = m.run_id WHERE m.kind = 'fix_pushed' AND mr.task_id = ?1
@@ -1834,7 +1834,7 @@ pub(super) fn head_recorded(
                 "Task {task} has {fixes} fix(es) on {repo}#{pr} after its first head (budget_fixes {budget}); merges of the base are not counted. Should it go on?"
             ),
             background: format!(
-                "The range allows {budget} fix(es) of a task's pull request before it asks; makibad counted the heads recorded with pr pushed that change the pull request's own work, and not a head whose only new commit is a clean merge of the base."
+                "The range allows {budget} fix(es) of a task's pull request before it asks; makibad counted the heads recorded with pr pushed that change the pull request's own work, and not a head that is a merge commit of the base onto the head recorded before."
             ),
             if_yes: format!("The worker goes on; the next stop comes after {budget} more fix(es)."),
             if_no: "The secretary closes the task as abandoned, or you take the pull request over."
