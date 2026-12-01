@@ -2974,6 +2974,9 @@ pub(super) fn in_clone(
     )
 }
 
+/// A job of the belt on a thread of its own: one range's read, or the clone checks (Issue 1157:
+/// each range is read in a job of its own, and the clone checks in another, so that a slow or
+/// hung job holds back no other's).
 struct Job {
     through: i64,
     activation: Option<i64>,
@@ -2984,6 +2987,58 @@ struct Job {
 }
 
 impl Job {
+    /// Start `work` on a thread of its own; its outcome is sent unless it was cancelled.
+    fn start(
+        through: i64,
+        activation: Option<i64>,
+        work: impl FnOnce(&AtomicBool) -> Outcome + Send + 'static,
+    ) -> Job {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel();
+        let handle = {
+            let cancel = Arc::clone(&cancel);
+            std::thread::spawn(move || {
+                let o = work(&cancel);
+                if !cancel.load(Ordering::SeqCst) {
+                    let _ = tx.send(o);
+                }
+            })
+        };
+        Job {
+            through,
+            activation,
+            cancel,
+            handle: Some(handle),
+            rx,
+            done: None,
+        }
+    }
+
+    /// Whether the job has finished: its outcome received (and recorded, in a transaction of its
+    /// own) or its thread gone with the sender dropped (cancelled or crashed: nothing to write, a
+    /// read stays due). An outcome is kept until its transaction commits.
+    fn finish(&mut self, w: &StateWriter, agent: &str) -> Result<bool> {
+        let mut finished = self.done.is_some();
+        if !finished {
+            match self.rx.try_recv() {
+                Ok(o) => {
+                    self.done = Some(o);
+                    finished = true;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => finished = true,
+            }
+        }
+        if finished {
+            if let Some(o) = &self.done {
+                let (through, activation) = (self.through, self.activation);
+                w.transaction(|w| record(w, through, activation, o, agent))?;
+            }
+            self.stop();
+        }
+        Ok(finished)
+    }
+
     fn stop(&mut self) {
         self.cancel.store(true, Ordering::SeqCst);
         if let Some(h) = self.handle.take() {
@@ -2998,7 +3053,12 @@ pub struct Belt {
     repos_dir: PathBuf,
     interval_ms: i64,
     agent: String,
-    job: Option<Job>,
+    /// The reads under way, by range.
+    reads: BTreeMap<i64, Job>,
+    /// The ranges of `reads` that were fresh when their read started (`due`).
+    fresh: BTreeSet<i64>,
+    /// The clone checks under way.
+    clones: Option<Job>,
     last_landing: Option<Instant>,
     landing_retry: Duration,
 }
@@ -3016,7 +3076,9 @@ impl Belt {
                 .ok()
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| "claude_code".into()),
-            job: None,
+            reads: BTreeMap::new(),
+            fresh: BTreeSet::new(),
+            clones: None,
             last_landing: None,
             landing_retry: Duration::from_millis(
                 std::env::var(LANDING_RETRY_ENV)
@@ -3028,30 +3090,18 @@ impl Belt {
     }
 
     pub fn pass(&mut self, w: &StateWriter) -> Result<()> {
-        if let Some(job) = self.job.as_mut() {
-            // Finished only once its outcome is received or its thread has dropped the sender
-            // (cancelled or crashed: nothing to write, the read stays due). An outcome is kept
-            // until its transaction commits.
-            let mut finished = job.done.is_some();
-            if !finished {
-                match job.rx.try_recv() {
-                    Ok(o) => {
-                        job.done = Some(o);
-                        finished = true;
-                    }
-                    Err(TryRecvError::Empty) => {}
-                    Err(TryRecvError::Disconnected) => finished = true,
-                }
+        let ids: Vec<i64> = self.reads.keys().copied().collect();
+        for id in ids {
+            if let Some(job) = self.reads.get_mut(&id)
+                && job.finish(w, &self.agent)?
+            {
+                self.reads.remove(&id);
             }
-            if finished {
-                if let Some(o) = &job.done {
-                    let (through, activation, agent) = (job.through, job.activation, &self.agent);
-                    w.transaction(|w| record(w, through, activation, o, agent))?;
-                }
-                if let Some(mut job) = self.job.take() {
-                    job.stop();
-                }
-            }
+        }
+        if let Some(job) = self.clones.as_mut()
+            && job.finish(w, &self.agent)?
+        {
+            self.clones = None;
         }
         // The catch-all: a design-only wait settled by what changed elsewhere (a dependency
         // abandoned or failed), a slot freed where no fill ran (a restart, a launch settled).
@@ -3060,96 +3110,91 @@ impl Belt {
             super::ahead::settle(w)?;
             fill(w, &self.agent)
         })?;
-        if self.job.is_some() {
-            return Ok(());
+        // Each range due and not read already is read in a job of its own, the fresh ones first;
+        // while a fresh range is read, no other range's read starts (Issue 1139), but a fresh
+        // range's read starts whatever else is under way (Issue 1157).
+        self.fresh.retain(|id| self.reads.contains_key(id));
+        for (spec, through, activation, fresh) in due(w, self.interval_ms)? {
+            if self.reads.contains_key(&spec.id) || (!fresh && !self.fresh.is_empty()) {
+                continue;
+            }
+            if fresh {
+                self.fresh.insert(spec.id);
+            }
+            let waiting = design_waiting(w.conn(), spec.id)?;
+            let (gh, repos_dir, id) = (self.gh.clone(), self.repos_dir.clone(), spec.id);
+            let job = Job::start(through, activation, move |cancel| {
+                let f = read(&gh, &spec, &waiting, &repos_dir, cancel);
+                Outcome {
+                    range: Some((spec, f)),
+                    clones: Vec::new(),
+                }
+            });
+            self.reads.insert(id, job);
         }
-        let due = due(w, self.interval_ms)?;
-        let checks = if self
-            .last_landing
-            .is_none_or(|t| t.elapsed() >= self.landing_retry)
+        if self.clones.is_some()
+            || self
+                .last_landing
+                .is_some_and(|t| t.elapsed() < self.landing_retry)
         {
-            // Only a dependency whose merge is recorded (by the PR watch, Issue 388): the belt
-            // reads no pull request's state, and reads one again only for the commit of a merge
-            // recorded without it.
-            let mut checks = Vec::new();
-            for c in clone_checks(w)? {
-                if c.merge.is_some() || merge_recorded(w, &c.task)? {
-                    checks.push(c);
-                }
-            }
-            // And the merges a held ready candidate's base must hold (Issue 490).
-            for c in held_checks(w)? {
-                if !checks
-                    .iter()
-                    .any(|k| k.task == c.task && k.merge == c.merge)
-                {
-                    checks.push(c);
-                }
-            }
-            checks
-        } else {
-            Vec::new()
-        };
-        if due.is_none() && checks.is_empty() {
             return Ok(());
         }
-        if !checks.is_empty() {
-            self.last_landing = Some(Instant::now());
+        // Only a dependency whose merge is recorded (by the PR watch, Issue 388): the belt
+        // reads no pull request's state, and reads one again only for the commit of a merge
+        // recorded without it.
+        let mut checks = Vec::new();
+        for c in clone_checks(w)? {
+            if c.merge.is_some() || merge_recorded(w, &c.task)? {
+                checks.push(c);
+            }
         }
-        let (through, activation) = due.as_ref().map_or((0, None), |(_, t, a)| (*t, *a));
-        let waiting = match due.as_ref() {
-            Some((s, _, _)) => design_waiting(w.conn(), s.id)?,
-            None => Vec::new(),
-        };
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = channel();
-        let handle = {
-            let (gh, repos_dir, cancel) =
-                (self.gh.clone(), self.repos_dir.clone(), Arc::clone(&cancel));
-            let spec = due.map(|(s, _, _)| s);
-            std::thread::spawn(move || {
-                let range = spec.map(|s| {
-                    let f = read(&gh, &s, &waiting, &repos_dir, &cancel);
-                    (s, f)
-                });
-                // A dependency of a design-only run has landed for its worker only once its merge
-                // is in the project's clone, the worker's `origin` (belt.md 4.3).
-                let clones = checks
-                    .iter()
-                    .filter_map(|c| check_clone(&gh, &repos_dir, c, &cancel))
-                    .collect();
-                if !cancel.load(Ordering::SeqCst) {
-                    let _ = tx.send(Outcome { range, clones });
-                }
-            })
-        };
-        self.job = Some(Job {
-            through,
-            activation,
-            cancel,
-            handle: Some(handle),
-            rx,
-            done: None,
-        });
+        // And the merges a held ready candidate's base must hold (Issue 490).
+        for c in held_checks(w)? {
+            if !checks
+                .iter()
+                .any(|k| k.task == c.task && k.merge == c.merge)
+            {
+                checks.push(c);
+            }
+        }
+        if checks.is_empty() {
+            return Ok(());
+        }
+        self.last_landing = Some(Instant::now());
+        let (gh, repos_dir) = (self.gh.clone(), self.repos_dir.clone());
+        // A dependency of a design-only run has landed for its worker only once its merge is in
+        // the project's clone, the worker's `origin` (belt.md 4.3).
+        self.clones = Some(Job::start(0, None, move |cancel| Outcome {
+            range: None,
+            clones: checks
+                .iter()
+                .filter_map(|c| check_clone(&gh, &repos_dir, c, cancel))
+                .collect(),
+        }));
         Ok(())
     }
 }
 
 impl Drop for Belt {
     fn drop(&mut self) {
-        if let Some(job) = self.job.as_mut() {
+        for job in self.reads.values_mut().chain(self.clones.as_mut()) {
             job.stop();
         }
     }
 }
 
-/// The range whose read is due, with the newest trigger event id and the range's activation. Due:
-/// no read since its proposal, approval, resume or the close of one of its tasks; a newest read
-/// that failed, after `RETRY_MS`; an active range's newest read older than the interval. First the
-/// oldest due range with no complete read since its proposal, approval or resume, then the oldest
-/// due range: an active range due again at every turn does not keep a fresh one unread (Issue
-/// 1139).
-fn due(w: &StateWriter, interval_ms: i64) -> Result<Option<(Spec, i64, Option<i64>)>> {
+/// A range whose read is due (`due`): what to read, the newest trigger event id, the range's
+/// activation and whether it is fresh.
+type DueRead = (Spec, i64, Option<i64>, bool);
+
+/// The ranges whose read is due, each with the newest trigger event id, the range's activation
+/// and whether it is fresh. Due: no read since its proposal, approval, resume or the close of one
+/// of its tasks; a newest read that failed, after `RETRY_MS`; an active range's newest read older
+/// than the interval. Fresh: no complete read since its proposal, approval or resume. First the
+/// fresh ones, oldest first, then the others, oldest first: an active range due again at every
+/// turn does not keep a fresh one unread (Issue 1139), and each is read in a job of its own
+/// (Issue 1157).
+fn due(w: &StateWriter, interval_ms: i64) -> Result<Vec<DueRead>> {
     type Due = (i64, String, String, Option<String>, String, String, String);
     let ranges: Vec<Due> = {
         let mut q = w.conn().prepare(
@@ -3171,7 +3216,7 @@ fn due(w: &StateWriter, interval_ms: i64) -> Result<Option<(Spec, i64, Option<i6
         })?
         .collect::<std::result::Result<_, _>>()?
     };
-    let mut first = None;
+    let (mut fresh_ones, mut others) = (Vec::new(), Vec::new());
     for (id, status, slug, origin, issues, takes, follow_ups) in ranges {
         let trigger: i64 = count(
             w,
@@ -3229,9 +3274,6 @@ fn due(w: &StateWriter, interval_ms: i64) -> Result<Option<(Spec, i64, Option<i6
                    AND json_extract(e.payload_json, '$.range_id') = ?1))",
             [id],
         )? == 1;
-        if !fresh && first.is_some() {
-            continue;
-        }
         let listed: Vec<i64> = serde_json::from_str(&issues).unwrap_or_default();
         let spec = Spec {
             id,
@@ -3242,11 +3284,13 @@ fn due(w: &StateWriter, interval_ms: i64) -> Result<Option<(Spec, i64, Option<i6
             follow_inside: follow_ups == "inside",
         };
         if fresh {
-            return Ok(Some((spec, trigger, activation)));
+            fresh_ones.push((spec, trigger, activation, true));
+        } else {
+            others.push((spec, trigger, activation, false));
         }
-        first = Some((spec, trigger, activation));
     }
-    Ok(first)
+    fresh_ones.extend(others);
+    Ok(fresh_ones)
 }
 
 /// Whether the run of `task` has a `pr_merged` of its current pull request (`current_pr_sql`).
