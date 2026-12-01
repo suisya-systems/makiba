@@ -175,7 +175,8 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
     if command.is_empty() {
         return Ok(());
     }
-    let Ok(commands) = words::commands(&command) else {
+    // Both expansions (Issue 1126): a command either reading refuses is refused.
+    let Ok(commands) = words::commands_both_ways(&command) else {
         return check_text(&command);
     };
     if let Some((matched, why)) = shell::unreadable_at(&command) {

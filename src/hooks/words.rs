@@ -17,6 +17,10 @@
 pub struct Word {
     pub raw: String,
     pub value: String,
+    /// The parameters the shell expands, as char ranges of `value` (`$NAME` or `${NAME}`,
+    /// unquoted or in double quotes). A `$` the shell keeps as text (single-quoted, escaped, in
+    /// `$'...'`, not followed by a name) is in none (Issue 1126).
+    params: Vec<(usize, usize)>,
 }
 
 impl Word {
@@ -82,7 +86,8 @@ pub fn simple_commands(text: &str) -> Result<Vec<Vec<Word>>, Lost> {
 
 /// The commands of `text` as [`commands`] gives them, but with no variable expanded: each word's
 /// `value` keeps `$X` as written. For a reader that must not trust a guessed expansion (a name
-/// assigned twice, or a `$X` in single quotes, which [`commands`] expands too).
+/// set inside a substitution's subshell, or by `unset`, `read` or `for`, which [`commands`] does
+/// not model).
 pub fn commands_as_written(text: &str) -> Result<Vec<Command>, Lost> {
     let mut out = Vec::new();
     for words in simple_commands(text)? {
@@ -92,8 +97,64 @@ pub fn commands_as_written(text: &str) -> Result<Vec<Command>, Lost> {
 }
 
 /// The commands of `text` as the shell runs them, with the known variables expanded in their
-/// words (see [`assignments`]), or `Lost`.
+/// words, or `Lost` (Issue 1126). The commands are read in order, each seeing the assignments
+/// made before it, the last of a name winning: those of a command of assignments only, and the
+/// `NAME=value` arguments of `export`, `declare`, `typeset`, `local` and `readonly`. A command's
+/// own leading assignments are not seen by its other words and are not kept after it. A `$` the
+/// shell keeps as text (single-quoted, escaped, in `$'...'`) is not expanded, and a name the
+/// reader does not know stays `$NAME`.
 pub fn commands(text: &str) -> Result<Vec<Command>, Lost> {
+    let mut env: Env = Vec::new();
+    let mut out = Vec::new();
+    for words in simple_commands(text)? {
+        let k = words.iter().take_while(|w| is_assignment(w)).count();
+        let mut local = env.clone();
+        let mut expanded = Vec::new();
+        for w in &words[..k] {
+            let e = expand(w, &local);
+            assign(&mut local, &e);
+            expanded.push(e);
+        }
+        let exports = words.get(k).is_some_and(|w| {
+            matches!(
+                w.raw.as_str(),
+                "export" | "declare" | "typeset" | "local" | "readonly"
+            )
+        });
+        let mut exported = Vec::new();
+        for (j, w) in words.iter().enumerate().skip(k) {
+            let e = expand(w, &env);
+            if is_assignment(w) {
+                if exports && j > k {
+                    exported.push(e.clone());
+                }
+                expanded.push(e);
+                continue;
+            }
+            // An unquoted expansion is split into words at blanks, as the shell splits it (the
+            // whole word is split, also its quoted parts: that leans to reading more words). Each
+            // field is a word of its own, written as its value: no quote of the word was its.
+            if unquoted_param(&w.raw) && e.value != w.value {
+                expanded.extend(e.value.split_whitespace().map(|v| text_word(v.to_string())));
+                continue;
+            }
+            expanded.push(e);
+        }
+        if k == words.len() {
+            env = local;
+        }
+        for e in &exported {
+            assign(&mut env, e);
+        }
+        resolve(&expanded, Vec::new(), &mut out, 0)?;
+    }
+    Ok(out)
+}
+
+/// The commands of `text` as the reader expanded them before Issue 1126: every assignment of the
+/// line known to every command, the first of a name winning, a `$NAME` expanded wherever it is
+/// written (also in single quotes). Kept so that a refusing hook refuses what it refused before.
+pub fn commands_as_before(text: &str) -> Result<Vec<Command>, Lost> {
     let simple = simple_commands(text)?;
     let known = assignment_words(&simple);
     let pairs: Vec<String> = known
@@ -106,19 +167,29 @@ pub fn commands(text: &str) -> Result<Vec<Command>, Lost> {
         let mut expanded = Vec::new();
         for w in words {
             let value = super::shell::expand(&w.value, &pairs);
-            // An unquoted expansion is split into words at blanks, as the shell splits it (the
-            // whole word is split, also its quoted parts: that leans to reading more words). Each
-            // field is a word of its own, written as its value: no quote of the word was its.
             if unquoted_param(&w.raw) && !is_assignment(&w) && value != w.value {
-                expanded.extend(value.split_whitespace().map(|v| Word {
-                    raw: v.to_string(),
-                    value: v.to_string(),
-                }));
+                expanded.extend(value.split_whitespace().map(|v| text_word(v.to_string())));
                 continue;
             }
-            expanded.push(Word { value, raw: w.raw });
+            expanded.push(Word {
+                value,
+                raw: w.raw,
+                params: Vec::new(),
+            });
         }
         resolve(&expanded, Vec::new(), &mut out, 0)?;
+    }
+    Ok(out)
+}
+
+/// The commands of `text` read both ways, for a hook that refuses when either reading shows the
+/// act (Issue 1126): [`commands_as_before`]'s, then [`commands`]'s. `Lost` when the reading
+/// before is lost, so that the hook falls back as it did; when only [`commands`] is lost (its
+/// expansion can nest wrappers deeper), the reading before alone.
+pub fn commands_both_ways(text: &str) -> Result<Vec<Command>, Lost> {
+    let mut out = commands_as_before(text)?;
+    if let Ok(new) = commands(text) {
+        out.extend(new);
     }
     Ok(out)
 }
@@ -313,10 +384,7 @@ fn env_split_string(words: &[Word]) -> Option<Vec<Word>> {
     if base(&words[0].value) != "env" {
         return None;
     }
-    let piece = |v: &str| Word {
-        raw: v.to_string(),
-        value: v.to_string(),
-    };
+    let piece = |v: &str| text_word(v.to_string());
     let mut j = 1;
     while j < words.len() {
         let v = words[j].value.as_str();
@@ -1035,6 +1103,21 @@ impl Parser {
                 w.raw.push('"');
                 Ok(())
             }
+            _ if name_start(nc) => {
+                // A parameter: its name is read as long as the shell reads it, so a quote or a
+                // backslash after it ends it (`$X"Y"` is X's value, then Y).
+                let start = w.value.chars().count();
+                let mut text = String::from("$");
+                self.i += 1;
+                while self.i < self.c.len() && name_char(self.at(self.i)) {
+                    text.push(self.at(self.i));
+                    self.i += 1;
+                }
+                w.raw.push_str(&text);
+                w.value.push_str(&text);
+                w.params.push((start, start + text.chars().count()));
+                Ok(())
+            }
             _ => {
                 w.raw.push('$');
                 w.value.push('$');
@@ -1047,6 +1130,8 @@ impl Parser {
     /// A `${...}` at `self.i`: a parameter, whose substitutions are the line's.
     fn param(&mut self, w: &mut Word, bare: bool) -> Result<(), Lost> {
         self.i += 2;
+        let from = self.i;
+        let start = w.value.chars().count();
         w.raw.push_str("${");
         w.value.push_str("${");
         loop {
@@ -1056,6 +1141,14 @@ impl Parser {
             let ch = self.at(self.i);
             match ch {
                 '}' => {
+                    // `${NAME}` as written is a parameter the reader may expand; any other form
+                    // (an operator, a quote inside) is kept as written.
+                    let inner = &self.c[from..self.i];
+                    if inner.first().is_some_and(|c| name_start(*c))
+                        && inner.iter().all(|c| name_char(*c))
+                    {
+                        w.params.push((start, start + inner.len() + 3));
+                    }
                     self.i += 1;
                     w.raw.push('}');
                     w.value.push('}');
@@ -1176,8 +1269,158 @@ fn ansi_c(body: &str) -> Result<String, Lost> {
 }
 
 fn empty() -> Word {
+    text_word(String::new())
+}
+
+/// A word whose raw text and value are `v`, with no parameter in it.
+fn text_word(v: String) -> Word {
     Word {
-        raw: String::new(),
-        value: String::new(),
+        raw: v.clone(),
+        value: v,
+        params: Vec::new(),
+    }
+}
+
+/// True when `c` may start a shell name.
+fn name_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_'
+}
+
+/// True when `c` may continue a shell name.
+fn name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// The names whose values are known, each with its value.
+type Env = Vec<(String, String)>;
+
+/// `w` with each parameter whose name `env` knows replaced by its value, once (the text a value
+/// brings is not expanded again, as in bash). The parameters left unknown are kept.
+fn expand(w: &Word, env: &Env) -> Word {
+    let c: Vec<char> = w.value.chars().collect();
+    let mut value = String::new();
+    let mut params = Vec::new();
+    let mut at = 0;
+    let mut len = 0;
+    for &(s, e) in &w.params {
+        value.extend(&c[at..s]);
+        len += s - at;
+        let text: String = c[s..e].iter().collect();
+        let name = text
+            .trim_start_matches('$')
+            .trim_start_matches('{')
+            .trim_end_matches('}');
+        match env.iter().rev().find(|(n, _)| n == name) {
+            Some((_, v)) => {
+                value.push_str(v);
+                len += v.chars().count();
+            }
+            None => {
+                params.push((len, len + (e - s)));
+                value.push_str(&text);
+                len += e - s;
+            }
+        }
+        at = e;
+    }
+    value.extend(&c[at..]);
+    Word {
+        raw: w.raw.clone(),
+        value,
+        params,
+    }
+}
+
+/// Sets in `env` what the assignment word `w` (already expanded) assigns: `NAME=v` replaces,
+/// `NAME+=v` appends to a known value, and forgets an unknown one, `NAME[...]=v` forgets NAME.
+fn assign(env: &mut Env, w: &Word) {
+    let Some(end) = w.raw.find(['=', '[', '+']) else {
+        return;
+    };
+    let name = &w.raw[..end];
+    let value = w.value.split_once('=').map(|(_, v)| v).unwrap_or("");
+    let known = env.iter().position(|(n, _)| n == name);
+    let new = match (w.raw.as_bytes()[end], known) {
+        (b'=', _) => Some(value.to_string()),
+        (b'+', Some(k)) => Some(format!("{}{value}", env[k].1)),
+        _ => None,
+    };
+    if let Some(k) = known {
+        env.remove(k);
+    }
+    if let Some(v) = new {
+        env.push((name.to_string(), v));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{commands, commands_as_before, commands_both_ways};
+
+    /// The words (values) of each command of `text` with a program, as `read` gives them.
+    fn values(
+        read: fn(&str) -> Result<Vec<super::Command>, super::Lost>,
+        text: &str,
+    ) -> Vec<String> {
+        read(text)
+            .expect("cut into words")
+            .into_iter()
+            .filter(|c| !c.words.is_empty())
+            .map(|c| {
+                c.words
+                    .iter()
+                    .map(|w| w.value.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn no_expansion_inside_single_quotes() {
+        assert_eq!(values(commands, "X=--; rm '$X' -rf x"), ["rm $X -rf x"]);
+        assert_eq!(values(commands, "X=--; rm '${X}' -rf x"), ["rm ${X} -rf x"]);
+        assert_eq!(values(commands, "X=--; rm \"'$X'\""), ["rm '--'"]);
+        assert_eq!(values(commands, "X=--; rm '\"$X\"'"), ["rm \"$X\""]);
+        assert_eq!(
+            values(commands, "X=a; echo \"${X:-'$X'}\""),
+            ["echo ${X:-'a'}"]
+        );
+        // The reading before Issue 1126 expanded it.
+        assert_eq!(
+            values(commands_as_before, "X=--; rm '$X' -rf x"),
+            ["rm -- -rf x"]
+        );
+    }
+
+    #[test]
+    fn the_last_assignment_wins() {
+        assert_eq!(values(commands, "X=--; X=foo; rm $X"), ["rm foo"]);
+        assert_eq!(values(commands, "X=a\nX=b\necho ${X}"), ["echo b"]);
+        assert_eq!(
+            values(commands, "export X=a; X=b; echo $X"),
+            ["export X=a", "echo b"]
+        );
+        assert_eq!(values(commands, "X=a; X+=b; echo $X"), ["echo ab"]);
+        // An array element, or an append to an unknown name, leaves the name unknown.
+        assert_eq!(values(commands, "X=a; X[1]=b; echo $X"), ["echo $X"]);
+        assert_eq!(values(commands, "X+=b; echo $X"), ["echo $X"]);
+        // Assignments in one command apply in order.
+        assert_eq!(values(commands, "X=a Y=$X; echo $Y"), ["echo a"]);
+        // The reading before Issue 1126 took the first.
+        assert_eq!(values(commands_as_before, "X=--; X=foo; rm $X"), ["rm --"]);
+    }
+
+    #[test]
+    fn both_ways_keeps_the_reading_before_when_the_new_one_is_lost() {
+        let y = vec!["command"; 70].join(" ");
+        let text = format!("Y=\"{y}\"; X=$Y; $X; rm -r x");
+        assert!(commands(&text).is_err());
+        let both = values(commands_both_ways, &text);
+        assert!(both.contains(&"rm -r x".to_string()), "{both:?}");
+        assert_eq!(
+            values(commands_both_ways, "X=--; rm '$X'"),
+            ["rm --", "rm $X"]
+        );
     }
 }

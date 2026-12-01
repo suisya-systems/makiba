@@ -89,11 +89,12 @@ pub fn check(payload: &Value) -> Result<(), super::Refusal> {
     if command.is_empty() {
         return Ok(());
     }
-    // Read twice: with the reader's expansion of known variables, and as written. The expansion
-    // is a guess (a name assigned twice, a `$X` in single quotes), so a `--` or a path it makes
-    // must not hide a recursive rm that the words as written show, nor the other way round.
+    // Read with the reader's expansions of known variables (the shell's and the one before Issue
+    // 1126), and as written. An expansion is a guess (a name set in a substitution's subshell or
+    // by `unset`; before Issue 1126 also a name assigned twice, a `$X` in single quotes), so a
+    // `--` or a path it makes must not hide a recursive rm that another reading shows.
     let (Ok(expanded), Ok(written)) = (
-        words::commands(&command),
+        words::commands_both_ways(&command),
         words::commands_as_written(&command),
     ) else {
         // The folder is not searched for in a command that cannot be cut into words: its
@@ -192,7 +193,7 @@ mod tests {
         .iter()
         .map(|(f, r)| (f.to_string(), r.to_string()))
         .collect();
-        let expanded = words::commands(command).expect("cut into words");
+        let expanded = words::commands_both_ways(command).expect("cut into words");
         let written = words::commands_as_written(command).expect("cut into words");
         refused_rm(expanded.iter().chain(&written), &forms).is_err()
     }
