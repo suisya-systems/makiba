@@ -645,12 +645,13 @@ fn approval_key(
                     }
                     Some(event) => {
                         // The scan again, the base too: the case passed must be the one now.
-                        let again = up_case_of(dir, &scan_base(), &key);
+                        let again_base = scan_base();
+                        let again = up_case_of(dir, &again_base, &key);
                         let claimed = if again["case_sum"] != case["case_sum"] {
                             Err("the scan changed since it was given".to_string())
                         } else {
                             with_ledger(dir, |w| {
-                                claim_up_pass(w, event, &sum, &key)
+                                claim_up_pass(w, dir, &again_base, event, &sum, &key)
                                     .map_err(|e| (ErrorKind::Internal, e))
                             })
                             .map_err(|(_, e)| e)
@@ -732,7 +733,17 @@ fn approval_key(
 
 /// The case of `up`'s approval key stop for the scan of the base `base` (Issue 949).
 fn up_case_of(dir: &Path, base: &BaseScan, key: &Path) -> serde_json::Value {
-    let scan = approval_scan(dir, base, key).join("\n");
+    up_case_on(dir, base, key, None)
+}
+
+/// `up_case_of`, the ledger read on `in_tx` when given (`approval_scan`).
+fn up_case_on(
+    dir: &Path,
+    base: &BaseScan,
+    key: &Path,
+    in_tx: Option<&rusqlite::Connection>,
+) -> serde_json::Value {
+    let scan = approval_scan(dir, base, key, in_tx).join("\n");
     crate::stop_pass::up_case(&resolved(key), &scan)
 }
 
@@ -757,10 +768,22 @@ fn unclaimed_up_pass(dir: &Path, sum: &str) -> Option<i64> {
 }
 
 /// Claim the pass `event` of the case `sum` (Issue 949), in the caller's transaction, before the
-/// key is made: it must still be the person's unclaimed pass of that case; `stop_pass_used` names
-/// it and the key's path. A crash or a failure after this commits leaves the pass spent.
-fn claim_up_pass(w: &StateWriter, event: i64, sum: &str, key: &Path) -> Result<(), String> {
+/// key is made: the case, its ledger part read in this transaction beside the base's scan `base`,
+/// must still give `sum` (stop-pass.md section 4), and the pass must still be the person's
+/// unclaimed pass of that case; `stop_pass_used` names it and the key's path. A crash or a
+/// failure after this commits leaves the pass spent.
+fn claim_up_pass(
+    w: &StateWriter,
+    dir: &Path,
+    base: &BaseScan,
+    event: i64,
+    sum: &str,
+    key: &Path,
+) -> Result<(), String> {
     use rusqlite::OptionalExtension;
+    if up_case_on(dir, base, key, Some(w.conn()))["case_sum"].as_str() != Some(sum) {
+        return Err("the scan changed while the pass was claimed".into());
+    }
     let found: Option<i64> = w
         .conn()
         .query_row(UP_PASS, [sum], |r| r.get(0))
@@ -1020,8 +1043,15 @@ impl BaseScan {
 
 /// The scan snapshot of the approval key step (Issue 949, stop-pass.md section 5.2): every reason
 /// in a fixed order, none stopping the rest: whether makibad runs; the base's lines (`base`); the
-/// live agents of the ledger launched without the key's deny rule; the key's resolved path.
-fn approval_scan(dir: &Path, base: &BaseScan, key: &Path) -> Vec<String> {
+/// live agents of the ledger launched without the key's deny rule; the key's resolved path. The
+/// ledger is read on `in_tx` when given (the claiming transaction, stop-pass.md section 4), else
+/// on a read-only connection of its own.
+fn approval_scan(
+    dir: &Path,
+    base: &BaseScan,
+    key: &Path,
+    in_tx: Option<&rusqlite::Connection>,
+) -> Vec<String> {
     let mut lines = vec![match daemon_running(dir) {
         Ok(true) => "makibad: running".to_string(),
         Ok(false) => "makibad: not running".to_string(),
@@ -1029,16 +1059,21 @@ fn approval_scan(dir: &Path, base: &BaseScan, key: &Path) -> Vec<String> {
     }];
     lines.extend(base.lines.iter().cloned());
     let ledger = dir.join("state.db");
-    if ledger.exists() {
-        match rusqlite::Connection::open_with_flags(
-            &ledger,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .map_err(|e| e.to_string())
-        .and_then(|c| {
-            person_key::agents_without_approval_deny(&c, &dir.join("settings"), key)
-                .map_err(|e| e.to_string())
-        }) {
+    let lacking = |c: &rusqlite::Connection| {
+        person_key::agents_without_approval_deny(c, &dir.join("settings"), key)
+            .map_err(|e| e.to_string())
+    };
+    if in_tx.is_some() || ledger.exists() {
+        let read = match in_tx {
+            Some(c) => lacking(c),
+            None => rusqlite::Connection::open_with_flags(
+                &ledger,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .map_err(|e| e.to_string())
+            .and_then(|c| lacking(&c)),
+        };
+        match read {
             Ok(ids) => lines.extend(
                 ids.iter()
                     .map(|id| format!("launched without its deny rule: {id}")),
@@ -1974,6 +2009,58 @@ mod tests {
             .unwrap();
         std::fs::write(dir.path().join("makibad.lock"), lock_pid.to_string()).unwrap();
         dir
+    }
+
+    /// Issue 949: the claim reads the ledger's part of the case in its own transaction, so an
+    /// agent that landed while `up` waited for the write lock refuses it, and none claims it.
+    #[test]
+    fn a_ledger_agent_that_lands_before_the_claim_refuses_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("approval.key");
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        let base = BaseScan::not_read();
+        let sum = up_case_of(dir.path(), &base, &key)["case_sum"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let event = w
+            .append_event(&crate::db::writer::NewEvent {
+                kind: "stop_passed",
+                actor: Some("person"),
+                payload: Some(&serde_json::json!({"holder": "up", "case_sum": sum})),
+                ..Default::default()
+            })
+            .unwrap();
+        let used = |w: &StateWriter| -> i64 {
+            w.conn()
+                .query_row(
+                    "SELECT count(*) FROM events WHERE kind = 'stop_pass_used'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        w.conn()
+            .execute(
+                "INSERT INTO agents (agent_id, role, key_sha256) VALUES ('w9', 'worker', 'k')",
+                [],
+            )
+            .unwrap();
+        w.begin().unwrap();
+        let r = claim_up_pass(&w, dir.path(), &base, event, &sum, &key);
+        w.rollback().unwrap();
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(used(&w), 0);
+        w.conn()
+            .execute("DELETE FROM agents WHERE agent_id = 'w9'", [])
+            .unwrap();
+        w.begin().unwrap();
+        assert_eq!(
+            claim_up_pass(&w, dir.path(), &base, event, &sum, &key),
+            Ok(())
+        );
+        w.commit().unwrap();
+        assert_eq!(used(&w), 1);
     }
 
     /// Issue 949: the same agents listed in another order give the same snapshot lines.
