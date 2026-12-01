@@ -52,3 +52,18 @@ Decision: it passes. The yes is given at design, before any content exists, so t
 
 - `docs/design/lines.md`, S-9: the gate reads the person's yes to a pending entry that names the files (`edits_tests`) as what lets an edited existing test pass, with the test.
 - `docs/design/spec/verbs/pending.md`: the `edits_tests` argument.
+
+## 7. The declared test edited after its test commit (Issue 1169)
+
+Status: design for Issue 1169, 2026-12-01, on origin/main a0810a19e2714b8568a94a0c34aa55fc92e342f4; approved by the person (one slice); built.
+
+The approvals of section 2 were read only for `edited_tests`, which leaves out the declared paths, so a yes naming the task's own declared test was read by nothing: condition (a) of the gate refused an edit of it after the test commit as "protected paths changed after the test commit" (makiba-screen#7, range 65).
+
+- The form: the same record. An `edits_tests` path of an approval of section 2 (the person's yes, an entry of the pull request's task, not makibad's own) that names the declared test word for word.
+- The rule (`gate::evaluate_designed`, through `check_protected_held`): a path condition (a) would refuse is lifted when it is named so, lies under a declared path, is not test infrastructure, was held by the test commit, and is a regular file at head. The lift comes after the split of `merged_tests` (a declared path the base merged in cleanly stays an Issue 513 line). When any other path is refused, the refusal is today's and names every path.
+- The verdict carries the lifted paths and the entries that named them (`Verdict::declared_designed`); the gate's reason names them. A change of the approvals while the gate ran asks again, as in section 3.
+- Only the route of a head whose CI passed and that has no acceptance approval (`evaluate`) reads it. A head whose CI failed (`evaluate_failed`) or that lands on a signed acceptance approval (`evaluate_approved`) is judged as before.
+- Every other rule still runs: the rest of condition (a), condition (b), the pin, the diff review of the head, `edited_tests` and section 3, the Issue 513 lines, the merge orders and the language check. Under `human` the person's key still decides the landing.
+- A new file the design adds after the test commit (a helper with no version at the test commit) is judged as before, named or not: an Issue 513 line for the person's key.
+- Not covered: in a repository whose CI runs `scripts/acceptance-check.sh` (makiba itself), a declared path changed after the test commit fails the acceptance job, so the head is judged by `evaluate_failed`; a pull request with no test commit (`no_manifest`) is judged as before.
+- The test: `tests/gate_declared_test_edit_approved.rs`.

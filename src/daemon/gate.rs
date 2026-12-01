@@ -492,7 +492,9 @@ fn changed_by(repo: &Path, sha: &str) -> Result<BTreeSet<String>, Reject> {
     .collect())
 }
 
-/// Condition (a): the protected entries are those of the manifest commit.
+/// Condition (a): the protected entries are those of the manifest commit (the gate's routes call
+/// `check_protected_held`; this form is the unit tests').
+#[cfg(test)]
 fn check_protected(
     repo: &Path,
     msha: &str,
@@ -500,11 +502,23 @@ fn check_protected(
     head: &str,
     manifest: &[String],
 ) -> Result<Vec<Change>, Reject> {
-    check_protected_held(repo, msha, base, head, manifest, &BTreeSet::new())
+    Ok(check_protected_held(
+        repo,
+        msha,
+        base,
+        head,
+        manifest,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+    )?
+    .0)
 }
 
 /// Condition (a) with its refusals for the paths of `held` held back (Issue 591: the `changed`
 /// records of a head whose acceptance failed by construction); every other path as before.
+/// Issue 1169: a changed path of `approved` (the paths the person's yes named in `edits_tests`)
+/// that is a declared test the test commit held, not infrastructure, and a regular file at head is
+/// lifted, and returned second; when any other path is refused, the refusal names them all.
 fn check_protected_held(
     repo: &Path,
     msha: &str,
@@ -512,7 +526,8 @@ fn check_protected_held(
     head: &str,
     manifest: &[String],
     held: &BTreeSet<String>,
-) -> Result<Vec<Change>, Reject> {
+    approved: &BTreeSet<String>,
+) -> Result<(Vec<Change>, Vec<String>), Reject> {
     let short = &msha[..12];
     if git(repo, &["rev-list", "--parents", "-n1", msha])?
         .split_whitespace()
@@ -590,12 +605,21 @@ fn check_protected_held(
             .collect()
     };
     let changed: Vec<&str> = changed.into_iter().filter(|p| !held.contains(*p)).collect();
-    if !changed.is_empty() {
+    let lifted = |p: &str| {
+        approved.contains(p)
+            && manifest.iter().any(|m| under(p, m))
+            && !is_infra(p)
+            && pm.contains_key(p)
+            && ph
+                .get(p)
+                .is_some_and(|(mode, _)| mode == "100644" || mode == "100755")
+    };
+    if changed.iter().any(|p| !lifted(p)) {
         return reject(format!(
             "protected paths changed after the test commit {short}: {changed:?} (rebase so the test commit sits on the new base if the change came from base)"
         ));
     }
-    Ok(merged)
+    Ok((merged, changed.into_iter().map(String::from).collect()))
 }
 
 /// The tree `git merge-tree --write-tree a b` writes, and the paths it left in conflict. A git
@@ -1281,6 +1305,10 @@ pub struct Verdict {
     /// Issue 843: the pending entries the person answered yes that name, in `edits_tests`, every
     /// existing test this head edits (design-tests-approval.md); `None` otherwise.
     pub tests_designed: Option<Vec<i64>>,
+    /// Issue 1169: the declared tests changed after the test commit that condition (a) did not
+    /// refuse, because the person's yes named them in `edits_tests`, and the ids of those entries
+    /// (`evaluate_designed`); `None` otherwise.
+    pub declared_designed: Option<(Vec<String>, Vec<i64>)>,
     /// Issue 730: the refusal of a head whose CI passed is the owner's lift (`evaluate_approved`):
     /// only the person merges it, in the GitHub web UI. The door records it on the
     /// `acceptance_gate` row, and the belt reads it there instead of the reason text.
@@ -2361,12 +2389,49 @@ pub fn evaluate(
     failed_at: FailedAt,
     v: &mut Verdict,
 ) -> Result<(), Reject> {
+    evaluate_designed(repo, base, head, slug, pin, ci, failed_at, &[], v)
+}
+
+/// `evaluate`, with the person's yes to entries of the task that name paths in `edits_tests`
+/// (`designed`: id, paths). Issue 1169 (design-tests-approval.md section 7): condition (a) does
+/// not refuse the task's own declared test those entries name (`check_protected_held`); the
+/// paths lifted and the entries that named them are `v.declared_designed`.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_designed(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    slug: &str,
+    pin: Option<&Pin>,
+    ci: &mut Ci,
+    failed_at: FailedAt,
+    designed: &[(i64, Vec<String>)],
+    v: &mut Verdict,
+) -> Result<(), Reject> {
     let Some((msha, manifest)) = manifest_of(repo, base, head, pin, v)? else {
         v.result = "no_manifest".into();
         v.reason = format!("no commit in base..head has an {TRAILER} trailer");
         return Ok(());
     };
-    v.merged_tests = check_protected(repo, &msha, base, head, &manifest)?;
+    let approved: BTreeSet<String> = designed.iter().flat_map(|(_, l)| l.clone()).collect();
+    let (merged, lifted) = check_protected_held(
+        repo,
+        &msha,
+        base,
+        head,
+        &manifest,
+        &BTreeSet::new(),
+        &approved,
+    )?;
+    v.merged_tests = merged;
+    if !lifted.is_empty() {
+        let ids: Vec<i64> = designed
+            .iter()
+            .filter(|(_, l)| lifted.iter().any(|p| l.contains(p)))
+            .map(|(id, _)| *id)
+            .collect();
+        v.declared_designed = Some((lifted, ids));
+    }
     check_first(repo, &msha, base, head)?;
     let check = repo_check(repo, base)?;
     // The job behind the name is the base's: neither the PR nor an older branch point may swap in
@@ -2754,7 +2819,8 @@ pub fn evaluate_failed(
     }
     let set = set.unwrap_or_default();
     let held = approvable_held(repo, &msha, base, head, &manifest, &set)?;
-    v.merged_tests = check_protected_held(repo, &msha, base, head, &manifest, &held)?;
+    v.merged_tests =
+        check_protected_held(repo, &msha, base, head, &manifest, &held, &BTreeSet::new())?.0;
     v.result = "passed".into();
     v.reason = format!(
         "the repository's acceptance check {check:?} ({REPO_CHECK} at base) failed at head {h12} by construction ({} approvable record(s)); condition (b) is not judged on this path",
@@ -2857,7 +2923,8 @@ pub fn evaluate_approved(
         ));
     }
     let held = approvable_held(repo, &msha, base, head, &manifest, set)?;
-    v.merged_tests = check_protected_held(repo, &msha, base, head, &manifest, &held)?;
+    v.merged_tests =
+        check_protected_held(repo, &msha, base, head, &manifest, &held, &BTreeSet::new())?.0;
     let at_head: Vec<String> = ci
         .check_runs(slug, head)?
         .into_iter()
