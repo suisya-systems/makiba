@@ -1380,7 +1380,9 @@ pub fn helper_changes(
 /// References that cannot be read (another kind of declared path, a declared file missing at
 /// head, an entry that is no regular file, text that is not UTF-8, a comment or literal left
 /// open, an inline or macro-built module, an attribute naming `path`, `include!`, `include_str!`, `include_bytes!`, `concat!`, a
-/// folder listed or globbed) and a git that fails keep every helper: the list is then as before.
+/// folder listed or globbed, a module in neither tree, any symlink under `tests/`) and a git that
+/// fails keep every helper: the list is then as before. A data file name built in code is not
+/// seen (the approved known limit).
 pub fn referred_helpers(
     repo: &Path,
     base: &str,
@@ -1429,6 +1431,13 @@ fn module_walk(
     }
     let (th, tb) = (tree(repo, head).ok()?, tree(repo, base).ok()?);
     if roots.iter().any(|r| !th.contains_key(*r)) {
+        return None;
+    }
+    // A symlink under `tests/` lets a name the text holds stand for another file: unreadable.
+    if [&th, &tb].iter().any(|t| {
+        t.iter()
+            .any(|(p, (mode, _))| p.starts_with("tests/") && mode == "120000")
+    }) {
         return None;
     }
     let unreadable = regex::Regex::new(
@@ -3682,6 +3691,31 @@ mod tests {
         ];
         let (_dir, path, _) = helper_tree(&files);
         std::os::unix::fs::symlink("../support", path.join("tests/support")).unwrap();
+        run(&path, &["add", "--all"]);
+        run(&path, &["commit", "-q", "-m", "link"]);
+        let sha = run(&path, &["rev-parse", "HEAD"]).trim().to_string();
+        let mut based = vec![Change {
+            path: "tests/data/cases.json".into(),
+            ids: Vec::new(),
+        }];
+        let manifest = vec!["tests/declared.rs".to_string()];
+        referred_helpers(&path, &sha, &sha, &manifest, &mut based);
+        assert_eq!(based.len(), 1, "{based:?}");
+    }
+
+    /// Issue 1137 (diff review round 10): a data file read through a symlink under `tests/` keeps
+    /// the stop of the file it points to.
+    #[test]
+    fn a_symlink_under_tests_keeps_every_helper() {
+        let files = [
+            (
+                "tests/declared.rs",
+                "#[test]\nfn t() {\n    let _ = std::fs::read(\"tests/data/current.json\");\n}\n",
+            ),
+            ("tests/data/cases.json", "{}\n"),
+        ];
+        let (_dir, path, _) = helper_tree(&files);
+        std::os::unix::fs::symlink("cases.json", path.join("tests/data/current.json")).unwrap();
         run(&path, &["add", "--all"]);
         run(&path, &["commit", "-q", "-m", "link"]);
         let sha = run(&path, &["rev-parse", "HEAD"]).trim().to_string();
