@@ -154,7 +154,8 @@ pub const FIX_DUE: &str = "(r.status = 'review'
 /// 794: `range_resumed` lists it the same way). A `replaces` the range's approval ignored
 /// (`replaces_ignored`) is not followed when the range it names had been approved (Issue 798):
 /// another range replaced that one, and its runs count in that range's chain. A draft named is
-/// one this range's own proposal ended, and stays (its skips are this range's).
+/// one this range's own proposal ended, and stays. Skips are not read through the chain (Issue
+/// 1179): a skip is the range's own, and a range that replaces it reads the Issue afresh.
 const CHAIN: &str = "WITH RECURSIVE chain(id) AS (
     SELECT ?1
     UNION SELECT g.replaces FROM ranges g JOIN chain c ON g.id = c.id
@@ -167,6 +168,14 @@ const CHAIN: &str = "WITH RECURSIVE chain(id) AS (
           JOIN events e ON e.kind IN ('range_approved', 'range_resumed')
                        AND json_extract(e.payload_json, '$.range_id') = c.id
           JOIN json_each(e.payload_json, '$.replaced') j)";
+
+/// After `CHAIN`, for a candidate `c` of range `?1`: no range of the chain dispatched it, and the
+/// range `?1` itself did not skip it (Issue 1179: a skip is the range's own).
+const NOT_TAKEN: &str = "NOT EXISTS (SELECT 1 FROM events e
+    WHERE json_extract(e.payload_json, '$.issue') = c.issue
+      AND (e.kind = 'belt_dispatched'
+             AND json_extract(e.payload_json, '$.range_id') IN (SELECT id FROM chain)
+           OR e.kind = 'belt_skipped' AND json_extract(e.payload_json, '$.range_id') = ?1))";
 
 /// Whether the range `g` is past its `budget_hours` by the clock, counted from its approval
 /// (belt.md 2.1). `fill` records it once as `range_hours_past` and reads the record after that.
@@ -606,7 +615,7 @@ fn approve(w: &StateWriter, actor: &str, args: &Value) -> Response {
         }
         // A range replaced with no `replaces` named is recorded as the one this range replaces,
         // so its runs count against this range's `at_once` (CHAIN). A `replaces` named is kept as
-        // proposed: the skips of a draft it names stay in this range's chain.
+        // proposed. Skips are not carried by the chain (Issue 1179).
         if g.replaces.is_none()
             && let Some(old) = replaced.first()
         {
@@ -717,9 +726,10 @@ fn skip(w: &StateWriter, actor: &str, args: &Value) -> Response {
         .conn()
         .query_row(
             &format!(
-                "{CHAIN} SELECT EXISTS (SELECT 1 FROM events WHERE kind IN ('belt_dispatched','belt_skipped')
-                   AND json_extract(payload_json, '$.range_id') IN (SELECT id FROM chain)
-                   AND json_extract(payload_json, '$.issue') = ?2)"
+                "{CHAIN} SELECT EXISTS (SELECT 1 FROM events WHERE json_extract(payload_json, '$.issue') = ?2
+                   AND (kind = 'belt_dispatched'
+                          AND json_extract(payload_json, '$.range_id') IN (SELECT id FROM chain)
+                        OR kind = 'belt_skipped' AND json_extract(payload_json, '$.range_id') = ?1))"
             ),
             params![g.id, issue],
             |r| r.get(0),
@@ -893,10 +903,10 @@ fn still_running(w: &StateWriter, id: i64) -> Result<String> {
 }
 
 /// What is left inside range `id` that its end leaves out, as a sentence, or `None`: candidates
-/// neither dispatched nor skipped in its chain, without a run and held by no open run (as `pick`),
-/// admitted or left out only for a dependency, an unreadable Issue or an unreadable goal clause
-/// line (those `fill` keeps a range open for before `used_up`), or a newest read that is not
-/// complete.
+/// neither dispatched in its chain nor skipped in it, without a run and held by no open run (as
+/// `pick`), admitted or left out only for a dependency, an unreadable Issue or an unreadable goal
+/// clause line (those `fill` keeps a range open for before `used_up`), or a newest read that is
+/// not complete.
 fn left_inside(w: &StateWriter, id: i64) -> Result<Option<String>> {
     let mut q = w.conn().prepare(&format!(
         "{CHAIN} SELECT c.issue FROM range_candidates c
@@ -904,9 +914,7 @@ fn left_inside(w: &StateWriter, id: i64) -> Result<Option<String>> {
            AND (c.admitted = 1 OR c.left_out_why LIKE 'waits_for%'
                 OR c.left_out_why LIKE 'unreadable%' OR c.left_out_why LIKE 'dependency_unreadable%'
                 OR c.left_out_why LIKE 'goal_clause_unreadable%')
-           AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind IN ('belt_dispatched', 'belt_skipped')
-                 AND json_extract(e.payload_json, '$.range_id') IN (SELECT id FROM chain)
-                 AND json_extract(e.payload_json, '$.issue') = c.issue)
+           AND {NOT_TAKEN}
            AND NOT EXISTS (SELECT 1 FROM runs t WHERE t.task_id = 'r' || ?1 || '-' || c.issue)
            AND NOT EXISTS (SELECT 1 FROM runs o
                  JOIN json_each(CASE WHEN json_valid(o.issue_refs) THEN o.issue_refs ELSE '[]' END) j
@@ -2281,9 +2289,7 @@ fn pick(w: &StateWriter, id: i64, slug: &str) -> Result<(Option<Next>, bool)> {
                             AND f.value = c.issue), 0) = 1
          FROM range_candidates c
          WHERE c.range_id = ?1 AND c.admitted = 1
-           AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind IN ('belt_dispatched', 'belt_skipped')
-                 AND json_extract(e.payload_json, '$.range_id') IN (SELECT id FROM chain)
-                 AND json_extract(e.payload_json, '$.issue') = c.issue)
+           AND {NOT_TAKEN}
            AND NOT EXISTS (SELECT 1 FROM runs t WHERE t.task_id = 'r' || ?1 || '-' || c.issue)
            AND NOT EXISTS (SELECT 1 FROM runs o
                  JOIN json_each(CASE WHEN json_valid(o.issue_refs) THEN o.issue_refs ELSE '[]' END) j
@@ -3938,7 +3944,7 @@ fn records_why(w: &StateWriter, s: &Spec, n: i64) -> Result<Option<String>> {
     if let Some(t) = mine {
         return Ok(Some(format!("dispatched {t}")));
     }
-    if dispatched_or_skipped(w, s.id, n, "belt_skipped")? {
+    if skipped_in(w, s.id, n)? {
         return Ok(Some("skipped".into()));
     }
     let other: Option<String> = c
@@ -3953,15 +3959,15 @@ fn records_why(w: &StateWriter, s: &Spec, n: i64) -> Result<Option<String>> {
     Ok(other.map(|t| format!("run {t}")))
 }
 
-fn dispatched_or_skipped(w: &StateWriter, id: i64, issue: i64, kind: &str) -> Result<bool> {
+/// Whether range `id` itself skipped `issue`: a skip of a range it replaced is not its own
+/// (Issue 1179).
+fn skipped_in(w: &StateWriter, id: i64, issue: i64) -> Result<bool> {
     Ok(count(
         w,
-        &format!(
-            "{CHAIN} SELECT count(*) FROM events WHERE kind = ?3
-               AND json_extract(payload_json, '$.range_id') IN (SELECT id FROM chain)
-               AND json_extract(payload_json, '$.issue') = ?2"
-        ),
-        params![id, issue, kind],
+        "SELECT count(*) FROM events WHERE kind = 'belt_skipped'
+           AND json_extract(payload_json, '$.range_id') = ?1
+           AND json_extract(payload_json, '$.issue') = ?2",
+        params![id, issue],
     )? > 0)
 }
 

@@ -9,8 +9,8 @@
 //!   `replaced`, and only of that project.
 //! - A `replaces` naming an approved range that another range replaced, ignored at the approval,
 //!   does not bring that range's runs into the approved range's count.
-//! - A `replaces` naming a draft that the range's own proposal ended stays in the chain: the
-//!   draft's skips are the approved range's.
+//! - A `replaces` naming a draft that the range's own proposal ended stays in the chain, but the
+//!   draft's skips are not the approved range's (Issue 1179: a skip is the range's own).
 //!
 //! No daemon runs: each test opens a state of its own with projects `p` and `q`, the person's and
 //! the secretary's keys and a door on the stand-in base, seeds the ranges, and acts through the
@@ -20,7 +20,7 @@ use makiba::base::stub::Stub;
 use makiba::daemon::belt::read_ranges;
 use makiba::daemon::door::{Door, issue_key};
 use makiba::db::writer::{NewEvent, RunUpsert, StateWriter};
-use makiba::spec::{DoorError, ErrorKind, Role};
+use makiba::spec::{DoorError, Role};
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -272,9 +272,9 @@ fn an_ignored_replaces_is_not_in_the_chain() {
 }
 
 /// A draft D with #5 skipped; E, naming D, ends D at its proposal; E's approval ignores D (it has
-/// ended), but D's skip stays E's: skipping #5 in E again is refused.
+/// ended), and D's skip is not E's (Issue 1179): skipping #5 in E is accepted.
 #[test]
-fn a_draft_ended_by_the_proposal_keeps_its_skips_in_the_chain() {
+fn a_draft_ended_by_the_proposal_does_not_pass_its_skips_on() {
     let org = Org::new();
     let d = org.propose(None);
     org.secretary(json!({"action": "skip", "id": d, "issue": 5, "reason": "not now"}))
@@ -283,8 +283,8 @@ fn a_draft_ended_by_the_proposal_keeps_its_skips_in_the_chain() {
     ended_replaced(&org, d);
     let v = org.approve(e);
     assert_eq!(v["replaces_ignored"], json!(d), "{v}");
-    let err = org
+    let v = org
         .secretary(json!({"action": "skip", "id": e, "issue": 5, "reason": "again"}))
-        .expect_err("#5 was skipped in D, which E replaced");
-    assert_eq!(err.kind, ErrorKind::Conflict, "{err:?}");
+        .unwrap_or_else(|e| panic!("#5 was skipped in D only: {e:?}"));
+    assert_eq!(v["skipped"], json!(true), "{v}");
 }
