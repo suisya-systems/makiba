@@ -1431,11 +1431,11 @@ fn module_walk(
         return None;
     }
     let unreadable = regex::Regex::new(
-        r"\bmod\s+(r#)?[A-Za-z_][A-Za-z0-9_]*\s*\{|\bmod\s+\$|#\s*!?\s*\[\s*path\b|\binclude\s*!|\bread_dir\b|\bglob\b",
+        r#"\bmod\s+(r#)?[\p{XID_Start}_]\p{XID_Continue}*\s*\{|\bmod\s+\$|#\s*!?\s*\[\s*path\b|\bcfg_attr\b[^\]]*\bpath\b|\binclude\s*!|\bread_dir\b|\bglob\b|"[^"\n]*(/\*|\*/)"#,
     )
     .expect("a valid pattern");
-    let decl =
-        regex::Regex::new(r"\bmod\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*;").expect("a valid pattern");
+    let decl = regex::Regex::new(r"\bmod\s+(?:r#)?([\p{XID_Start}_]\p{XID_Continue}*)\s*;")
+        .expect("a valid pattern");
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut texts: Vec<String> = Vec::new();
     let mut queue: Vec<(String, bool)> = roots.iter().map(|r| ((*r).clone(), true)).collect();
@@ -1455,7 +1455,7 @@ fn module_walk(
             if text.contains('\u{fffd}') {
                 return None;
             }
-            let bare = without_comments(&text);
+            let bare = without_comments(&text)?;
             if unreadable.is_match(&text) || unreadable.is_match(&bare) {
                 return None;
             }
@@ -1487,10 +1487,11 @@ fn module_walk(
     Some((seen, texts))
 }
 
-/// `text` with its line comments and (nested) block comments replaced by a space. Strings are
-/// not read, so a comment marker inside one cuts more than a comment; the caller reads the text
-/// as it is too.
-fn without_comments(text: &str) -> String {
+/// `text` with its line comments and (nested) block comments replaced by a space; `None` when a
+/// block comment is left open at the end. Strings are not read, so a comment marker inside one
+/// cuts more than a comment: the caller reads the text as it is too, and holds a block comment
+/// marker after a quote on one line unreadable.
+fn without_comments(text: &str) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut depth = 0usize;
     let mut chars = text.chars().peekable();
@@ -1517,7 +1518,7 @@ fn without_comments(text: &str) -> String {
             _ => out.push(c),
         }
     }
-    out
+    (depth == 0).then_some(out)
 }
 
 /// `git diff --stat from to -- paths` under a heading line naming the range; nothing for no path.
@@ -3526,5 +3527,30 @@ mod tests {
         let missing = "0123456789abcdef0123456789abcdef01234567";
         let asked = ["tests/common/mod.rs"];
         assert_eq!(kept(&files, &asked, Some(missing)), asked);
+    }
+
+    /// Issue 1137 (diff review round 4): a block comment marker inside a string, a conditional
+    /// `path` attribute and a module named outside ASCII each keep the helper they would hide.
+    #[test]
+    fn strings_conditional_paths_and_unicode_names_keep_the_helper() {
+        let stand = [
+            ("tests/common/mod.rs", "pub mod stand_in;\n"),
+            ("tests/common/stand_in.rs", "pub fn two() {}\n"),
+        ];
+        let asked = ["tests/common/stand_in.rs"];
+        for declared in [
+            "const S: &str = \"/*\";\nmod /* shared */ common;\n",
+            "#[cfg_attr(all(), path = \"alternate/mod.rs\")]\nmod other;\n",
+        ] {
+            let mut files = vec![("tests/declared.rs", declared)];
+            files.extend(stand);
+            assert_eq!(kept(&files, &asked, None), asked, "{declared}");
+        }
+        let files = [
+            ("tests/declared.rs", "mod café;\n"),
+            ("tests/café/mod.rs", "pub fn one() {}\n"),
+        ];
+        let asked = ["tests/café/mod.rs"];
+        assert_eq!(kept(&files, &asked, None), asked);
     }
 }
