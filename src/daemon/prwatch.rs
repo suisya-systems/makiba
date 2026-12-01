@@ -82,7 +82,7 @@
 //! up as `pr rerun` does (`take_up`), after checking the same rule again in that transaction;
 //! the rerun's poller then writes the result.
 
-use super::belt::{AWAITED, current_pr_sql, is_current_pr_sql, pr_closed_sql};
+use super::belt::{AWAITED, current_pr_sql, pr_closed_sql};
 use super::gh::{Failure, GhError, SLICE, run_gh};
 use crate::db::Result;
 use crate::db::writer::{NewEvent, StateWriter};
@@ -1850,9 +1850,25 @@ pub(super) struct Followed {
 /// `--abandon` (Issue 385: its work may still land), within a day of its close; and, whatever the
 /// run's status or age, while the pull request has a merge act awaiting its landing (Issue 434).
 pub(super) fn followed(c: &Connection, task: Option<&str>) -> Result<Vec<Followed>> {
+    // Each run's current pull request is read once (the CTE is materialized, so the planner
+    // does not put `current_pr_sql` back into each comparison below): compared per event of
+    // `merge_attempted`, `merge_dequeued` and `pr_merged` as `is_current_pr_sql`, it was read
+    // again for each of those events, about 0.3 s a call on a ledger of 65000 events (Issue
+    // 1203).
+    let of_current = |t: &str| {
+        format!(
+            "(lower(json_extract({t}.payload_json, '$.repo')) = lower(r.repo)
+              AND json_extract({t}.payload_json, '$.pr') = r.pr)"
+        )
+    };
     let mut q = c.prepare(&format!(
-        "SELECT * FROM (
-           SELECT r.id AS run, r.task_id, {repo} AS repo, {pr} AS pr,
+        "WITH cur AS MATERIALIZED (
+           SELECT r.id, r.task_id, r.status, r.range_id, r.completed_at,
+                  {repo} AS repo, {pr} AS pr
+           FROM runs r
+           WHERE (?1 IS NULL OR r.task_id = ?1))
+         SELECT * FROM (
+           SELECT r.id AS run, r.task_id, r.repo, r.pr,
                   coalesce((SELECT max(g.id) FROM events g WHERE g.run_id = r.id
                             AND g.kind IN ('pr_opened', 'fix_pushed')), 0),
                   coalesce((SELECT max(g.id) FROM events g WHERE g.run_id = r.id
@@ -1870,9 +1886,8 @@ pub(super) fn followed(c: &Connection, task: Option<&str>) -> Result<Vec<Followe
                   EXISTS (SELECT 1 FROM events d WHERE d.kind = 'merge_dequeued'
                           AND json_extract(d.payload_json, '$.why') = 'unmergeable'
                           AND {dequeued}) AS dequeued
-           FROM runs r
-           WHERE (?1 IS NULL OR r.task_id = ?1)
-             AND {repo} IS NOT NULL AND {pr} IS NOT NULL
+           FROM cur r
+           WHERE r.repo IS NOT NULL AND r.pr IS NOT NULL
              AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind = 'pr_merged'
                              AND e.run_id = r.id AND {merged}))
          WHERE plain OR attempted OR dequeued
@@ -1881,21 +1896,9 @@ pub(super) fn followed(c: &Connection, task: Option<&str>) -> Result<Vec<Followe
         pr = current_pr_sql("r", "pr"),
         closed = pr_closed_sql("r"),
         awaited = AWAITED,
-        merged = is_current_pr_sql(
-            "r",
-            "json_extract(e.payload_json, '$.repo')",
-            "json_extract(e.payload_json, '$.pr')"
-        ),
-        attempted = is_current_pr_sql(
-            "r",
-            "json_extract(a.payload_json, '$.repo')",
-            "json_extract(a.payload_json, '$.pr')"
-        ),
-        dequeued = is_current_pr_sql(
-            "r",
-            "json_extract(d.payload_json, '$.repo')",
-            "json_extract(d.payload_json, '$.pr')"
-        ),
+        merged = of_current("e"),
+        attempted = of_current("a"),
+        dequeued = of_current("d"),
     ))?;
     let rows: Vec<(i64, Followed, bool, bool, bool)> = q
         .query_map([task], |r| {
