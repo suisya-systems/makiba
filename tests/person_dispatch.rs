@@ -22,6 +22,32 @@ use std::time::{Duration, Instant};
 const MAKIBA: &str = env!("CARGO_BIN_EXE_makiba");
 const BRIEF: &str = "Write the release notes.\nSecond line, with a quote: \"x\".\n";
 
+/// The port makibad's standard error (in `log`) says its agents' door listens on (Issue 1174: the
+/// test passes `MAKIBA_PORT=0`, so no other process can take a port the test chose); panics with
+/// that text if makibad ends first. The cap only stops a hang.
+fn door_port(log: &std::path::Path, child: &mut std::process::Child) -> u16 {
+    const SAID: &str = "makibad: the agents' door listens on 127.0.0.1:";
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        if let Some(port) = text
+            .lines()
+            .find_map(|l| l.strip_prefix(SAID))
+            .and_then(|p| p.trim().parse().ok())
+        {
+            return port;
+        }
+        if let Some(st) = child.try_wait().unwrap() {
+            panic!("makibad ended ({st}) without naming its port: {text}");
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "watchdog: makibad never named its port: {text}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 struct Org {
     _tmp: tempfile::TempDir,
     root: PathBuf,
@@ -63,30 +89,29 @@ impl Org {
         for d in ["home", "state", "config", "data", "run"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let log = root.join("makibad.stderr");
         let mut c = makibad::daemon(&root);
-        c.with(|c| Org::env(&root, port, c, agent, capacity));
+        // Port 0: the system chooses at makibad's own bind (Issue 1174).
+        c.with(|c| Org::env(&root, 0, c, agent, capacity));
         if !socket {
             c.env("MAKIBA_DOOR", "none");
         }
         let daemon = c
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
             .unwrap();
-        let org = Org {
+        // The org owns makibad before the wait, so a failed start still stops it.
+        let mut org = Org {
             _tmp: tmp,
             root,
-            port,
+            port: 0,
             daemon,
         };
+        org.port = door_port(&log, &mut org.daemon);
         let until = Instant::now() + Duration::from_secs(15);
-        while !(TcpStream::connect(("127.0.0.1", port)).is_ok() && org.key_file().exists()) {
+        while !(TcpStream::connect(("127.0.0.1", org.port)).is_ok() && org.key_file().exists()) {
             assert!(Instant::now() < until, "the door did not open");
             std::thread::sleep(Duration::from_millis(50));
         }

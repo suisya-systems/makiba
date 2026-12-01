@@ -74,12 +74,30 @@ fn sha256(text: &str) -> String {
     String::from_utf8(out.stdout).unwrap()[..64].to_string()
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// The port makibad's standard error (in `log`) says its agents' door listens on (Issue 1174: the
+/// test passes `MAKIBA_PORT=0`, so no other process can take a port the test chose); panics with
+/// that text if makibad ends first. The cap only stops a hang.
+fn door_port(log: &std::path::Path, child: &mut std::process::Child) -> u16 {
+    const SAID: &str = "makibad: the agents' door listens on 127.0.0.1:";
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        if let Some(port) = text
+            .lines()
+            .find_map(|l| l.strip_prefix(SAID))
+            .and_then(|p| p.trim().parse().ok())
+        {
+            return port;
+        }
+        if let Some(st) = child.try_wait().unwrap() {
+            panic!("makibad ended ({st}) without naming its port: {text}");
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "watchdog: makibad never named its port: {text}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 /// One organization: its scratch folder and its running `makibad`, stopped when dropped.
@@ -182,17 +200,21 @@ impl Org {
         let mut org = Org {
             _tmp: tmp,
             root,
-            port: free_port(),
+            // Port 0: the system chooses at makibad's own bind; the port is read once it is
+            // bound (Issue 1174).
+            port: 0,
             daemon: Command::new("true").spawn().unwrap(),
         };
+        let log = org.root.join("makibad.stderr");
         let mut c = makibad::daemon(&org.root);
         c.with(|c| org.env(c));
         org.daemon = c
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
             .unwrap();
+        org.port = door_port(&log, &mut org.daemon);
         let until = Instant::now() + Duration::from_secs(15);
         let mut open = false;
         while Instant::now() < until {

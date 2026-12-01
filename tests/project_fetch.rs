@@ -24,6 +24,32 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// The port makibad's standard error (in `log`) says its agents' door listens on (Issue 1174: the
+/// test passes `MAKIBA_PORT=0`, so no other process can take a port the test chose); panics with
+/// that text if makibad ends first. The cap only stops a hang.
+fn door_port(log: &std::path::Path, child: &mut std::process::Child) -> u16 {
+    const SAID: &str = "makibad: the agents' door listens on 127.0.0.1:";
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        if let Some(port) = text
+            .lines()
+            .find_map(|l| l.strip_prefix(SAID))
+            .and_then(|p| p.trim().parse().ok())
+        {
+            return port;
+        }
+        if let Some(st) = child.try_wait().unwrap() {
+            panic!("makibad ended ({st}) without naming its port: {text}");
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "watchdog: makibad never named its port: {text}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 struct Org {
     root: PathBuf,
     port: u16,
@@ -81,11 +107,6 @@ impl Org {
             std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
         ))
         .unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
         for owner in ["acme", "other"] {
             let bare = root.join(format!("remote/{owner}/widget.git"));
             git(
@@ -133,7 +154,7 @@ impl Org {
                 "MAKIBA_GIT_URL",
                 format!("file://{}", root.join("remote").display()),
             )
-            .env("MAKIBA_PORT", port.to_string())
+            .env("MAKIBA_PORT", "0")
             .env("MAKIBA_DOOR", "none")
             .env("MAKIBA_BASE", "stub")
             .env("MAKIBA_MAX_CONCURRENT_WORKERS", "4");
@@ -146,25 +167,23 @@ impl Org {
         ] {
             c.env_remove(v);
         }
+        let log = root.join("makibad.stderr");
         let daemon = c
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
             .unwrap();
-        let org = Org {
+        // The org owns makibad before the wait, so a failed start still stops it.
+        let mut org = Org {
             root,
-            port,
+            port: 0,
             secretary,
             worker,
             daemon,
             _tmp: tmp,
         };
-        let until = Instant::now() + Duration::from_secs(15);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < until, "the agents' door did not open");
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        org.port = door_port(&log, &mut org.daemon);
         org
     }
 

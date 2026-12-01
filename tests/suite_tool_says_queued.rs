@@ -29,15 +29,34 @@ impl Drop for Daemon {
     }
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// The port makibad's standard error (in `log`) says its agents' door listens on (Issue 1174: the
+/// test passes `MAKIBA_PORT=0`, so no other process can take a port the test chose); panics with
+/// that text if makibad ends first. The cap only stops a hang.
+fn door_port(log: &Path, child: &mut Child) -> u16 {
+    const SAID: &str = "makibad: the agents' door listens on 127.0.0.1:";
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        if let Some(port) = text
+            .lines()
+            .find_map(|l| l.strip_prefix(SAID))
+            .and_then(|p| p.trim().parse().ok())
+        {
+            return port;
+        }
+        if let Some(st) = child.try_wait().unwrap() {
+            panic!("makibad ended ({st}) without naming its port: {text}");
+        }
+        assert!(
+            Instant::now() < until,
+            "watchdog: makibad never named its port: {text}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
-fn start(root: &Path, port: u16) -> Daemon {
+/// The daemon in `root`, and the port its agents' door listens on.
+fn start(root: &Path) -> (Daemon, u16) {
     for d in ["home", "state", "config", "data", "run", "xdg-state"] {
         std::fs::create_dir_all(root.join(d)).unwrap();
     }
@@ -51,6 +70,7 @@ fn start(root: &Path, port: u16) -> Daemon {
         )
         .unwrap();
     drop(w);
+    let log = root.join("makibad.stderr");
     let mut c = makibad::daemon(root);
     c.with(|c| {
         c.env("HOME", root.join("home"))
@@ -59,7 +79,7 @@ fn start(root: &Path, port: u16) -> Daemon {
             .env("XDG_CONFIG_HOME", root.join("config"))
             .env("XDG_DATA_HOME", root.join("data"))
             .env("XDG_RUNTIME_DIR", root.join("run"))
-            .env("MAKIBA_PORT", port.to_string())
+            .env("MAKIBA_PORT", "0")
             .env("MAKIBA_BASE", "stub")
             .env("MAKIBA_STUB_SUBSCRIBE_DELAY_MS", "0")
             // Only the agents' entrance is read: the person's socket stays off.
@@ -76,20 +96,12 @@ fn start(root: &Path, port: u16) -> Daemon {
     let child = c
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap())
         .spawn()
         .unwrap();
-    let d = Daemon(child);
-    // The condition is the port accepting; the cap only stops a hang.
-    let until = Instant::now() + Duration::from_secs(15);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(
-            Instant::now() < until,
-            "the door did not open on port {port}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    d
+    let mut d = Daemon(child);
+    let port = door_port(&log, &mut d.0);
+    (d, port)
 }
 
 /// The secretary's `tools/list`, as Claude Code asks for it.
@@ -112,8 +124,7 @@ fn tools_list(port: u16) -> Value {
 #[test]
 fn the_suite_tool_says_a_refused_asker_is_queued_and_does_not_ask_again() {
     let tmp = tempfile::tempdir().unwrap();
-    let port = free_port();
-    let _d = start(tmp.path(), port);
+    let (_d, port) = start(tmp.path());
     let r = tools_list(port);
     let suite = r["result"]["tools"]
         .as_array()
