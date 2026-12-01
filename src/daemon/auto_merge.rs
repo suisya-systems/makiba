@@ -92,9 +92,22 @@ fn requested(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<bool> {
 /// Section 2's rule for `head` of `repo#pr`, the set time aside: `Some` while it waits. Run by the
 /// pass, and again by the door's final transaction of makibad's request.
 pub(super) fn waiting(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<Option<Waiting>> {
-    let Some(f) = super::prwatch::followed(c, None)?
-        .into_iter()
+    waiting_in(c, &super::prwatch::followed(c, None)?, repo, pr, head)
+}
+
+/// `waiting` among the followed pull requests `follows`, as `prwatch::followed` read them: the
+/// pass reads them once and asks for each (Issue 1203).
+fn waiting_in(
+    c: &Connection,
+    follows: &[super::prwatch::Followed],
+    repo: &str,
+    pr: i64,
+    head: &str,
+) -> Result<Option<Waiting>> {
+    let Some(f) = follows
+        .iter()
         .find(|f| !f.closed && f.pr == pr && f.repo.eq_ignore_ascii_case(repo))
+        .cloned()
     else {
         return Ok(None);
     };
@@ -179,7 +192,8 @@ impl AutoMerge {
         }
         record(w)?;
         let after_ms = self.after.as_millis() as i64;
-        for f in super::prwatch::followed(w.conn(), None)? {
+        let follows = super::prwatch::followed(w.conn(), None)?;
+        for f in &follows {
             if f.closed {
                 continue;
             }
@@ -190,7 +204,7 @@ impl AutoMerge {
             if self.running.contains_key(&key) {
                 continue;
             }
-            let Some(wt) = waiting(w.conn(), &f.repo, f.pr, &head)? else {
+            let Some(wt) = waiting_in(w.conn(), &follows, &f.repo, f.pr, &head)? else {
                 continue;
             };
             if self
