@@ -41,6 +41,7 @@ use rusqlite::params;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -95,6 +96,9 @@ struct Attempt {
     command: Option<i64>,
     task: Option<String>,
     boot: String,
+    /// The project's clone (its slug in the repositories folder) and default branch, through
+    /// the attempt's task (Issue 1210); none when the attempt names no task of a project.
+    clone: Option<(String, String)>,
 }
 
 /// What a thread found.
@@ -149,8 +153,11 @@ pub struct Merge {
     next_read: HashMap<i64, Instant>,
     /// Why a run that sent cannot tell its outcome, kept for its later reads.
     why: HashMap<i64, String>,
-    tx: Sender<(Attempt, Outcome)>,
-    rx: Receiver<(Attempt, Outcome)>,
+    tx: Sender<(Attempt, Outcome, Option<bool>)>,
+    rx: Receiver<(Attempt, Outcome, Option<bool>)>,
+    /// The repositories folder (`$MAKIBA_REPOS_DIR`), where a landed merge is fetched into the
+    /// project's clone before it is told (Issue 1210).
+    repos: PathBuf,
     /// The dequeue requests (Issue 575).
     dq: Dequeues,
     dq_tx: Sender<(Request, DqOutcome)>,
@@ -168,6 +175,7 @@ impl Merge {
         let (tx, rx) = channel();
         let (dq_tx, dq_rx) = channel();
         Merge {
+            repos: super::prepare::repos_from_env(),
             dq: Dequeues::default(),
             dq_tx,
             dq_rx,
@@ -189,7 +197,7 @@ impl Merge {
 
     /// Write what the threads found, then give every open attempt without a thread one.
     pub fn pass(&mut self, w: &StateWriter) -> Result<()> {
-        while let Ok((a, o)) = self.rx.try_recv() {
+        while let Ok((a, o, held)) = self.rx.try_recv() {
             let o = match o {
                 Outcome::NoRead { act, read } => {
                     if let Some(act) = act {
@@ -216,7 +224,7 @@ impl Merge {
                 }
                 o => o,
             };
-            match finish(w, &a, &o) {
+            match finish(w, &a, &o, held) {
                 Ok(()) => {
                     self.release(&a);
                     self.first_unreadable.remove(&a.id);
@@ -229,7 +237,7 @@ impl Merge {
                         a.id
                     );
                     // Tried again on the next tick.
-                    let _ = self.tx.send((a, o));
+                    let _ = self.tx.send((a, o, held));
                     break;
                 }
             }
@@ -252,14 +260,15 @@ impl Merge {
             let why = self.why_of(&a);
             self.running.insert(a.id);
             self.busy.insert(pair);
-            let (tx, program) = (self.tx.clone(), gh::program());
+            let (tx, program, repos) = (self.tx.clone(), gh::program(), self.repos.clone());
             std::thread::spawn(move || {
                 let o = if run {
                     act(&program, &a)
                 } else {
                     reconcile(&program, &a, why)
                 };
-                let _ = tx.send((a, o));
+                let held = fetched(&repos, &a, &o);
+                let _ = tx.send((a, o, held));
             });
         }
         self.dequeues(w)
@@ -280,17 +289,26 @@ impl Merge {
 /// The attempts no outcome names, oldest first.
 fn open_attempts(w: &StateWriter) -> Result<Vec<Attempt>> {
     let mut st = w.conn().prepare(&format!(
-        "SELECT e.id, e.payload_json FROM events e WHERE e.kind = 'merge_attempted'
+        "SELECT e.id, e.payload_json, p.slug, coalesce(p.default_branch, 'main')
+         FROM events e
+         LEFT JOIN runs r ON r.task_id = json_extract(e.payload_json, '$.task_id')
+         LEFT JOIN projects p ON p.id = r.project_id
+         WHERE e.kind = 'merge_attempted'
            AND NOT EXISTS (SELECT 1 FROM events o WHERE o.kind IN ({MERGE_OUTCOMES})
                            AND json_extract(o.payload_json, '$.attempt') = e.id)
          ORDER BY e.id"
     ))?;
     let rows = st.query_map([], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, String>(3)?,
+        ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, text) = row?;
+        let (id, text, slug, branch) = row?;
         let v: Value = text
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or(Value::Null);
@@ -304,6 +322,7 @@ fn open_attempts(w: &StateWriter) -> Result<Vec<Attempt>> {
             command: v["command"].as_i64(),
             task: v["task_id"].as_str().map(String::from),
             boot: s("boot"),
+            clone: slug.map(|slug| (slug, branch)),
         });
     }
     Ok(out)
@@ -609,9 +628,41 @@ fn enqueue(program: &str, a: &Attempt, r: &PrRead) -> Outcome {
     )
 }
 
+/// The sentence a landing's notice ends with when the project's clone holds the merge after the
+/// act's fetch (Issue 1210).
+const CLONE_HOLDS: &str =
+    "The project's clone holds it: a worker's git fetch origin sees it now.";
+/// The sentence a landing's notice ends with when it does not (the fetch failed, there is no
+/// clone, or the fetched branch lacks the merge).
+const CLONE_LACKS: &str = "The project's clone does not hold it yet, so a worker's git fetch origin does not see it yet; makibad fetches it again once the PR watch records the landing.";
+
+/// The merge commit an outcome says landed: `merge_done`'s, or the one GitHub shows for an outcome
+/// read merged.
+fn landed(o: &Outcome) -> Option<String> {
+    match o {
+        Outcome::Done { merge_commit, .. } => merge_commit.as_str().map(String::from),
+        Outcome::Unknown { state, .. } if state["state"].as_str() == Some("MERGED") => state
+            ["mergeCommit"]["oid"]
+            .as_str()
+            .map(String::from),
+        _ => None,
+    }
+}
+
+/// On the act's thread, before its outcome is written and told (Issue 1210): a landed merge is
+/// fetched into the project's clone, which the workers' `git fetch origin` reads. Whether the
+/// clone's tracking ref of the default branch then holds it; `None` when the outcome names no
+/// landed merge or the attempt names no project's clone.
+fn fetched(repos: &Path, a: &Attempt, o: &Outcome) -> Option<bool> {
+    let merge = landed(o)?;
+    let (slug, branch) = a.clone.as_ref()?;
+    let never = AtomicBool::new(false);
+    Some(super::belt::in_clone(&repos.join(slug), branch, &merge, &never).is_some())
+}
+
 /// The outcome event, the command's end and the notice, together; nothing when the attempt has an
-/// outcome already.
-fn finish(w: &StateWriter, a: &Attempt, o: &Outcome) -> Result<()> {
+/// outcome already. `held`: whether the project's clone holds the landing (`fetched`).
+fn finish(w: &StateWriter, a: &Attempt, o: &Outcome, held: Option<bool>) -> Result<()> {
     w.transaction(|w| {
         let ended: bool = w.conn().query_row(
             &format!(
@@ -692,6 +743,12 @@ fn finish(w: &StateWriter, a: &Attempt, o: &Outcome) -> Result<()> {
                 false,
             ),
             Outcome::NoRead { .. } => return Ok(()),
+        };
+        // Issue 1210: whether the project's clone, which the workers fetch, holds the landing.
+        let body = match held {
+            Some(true) => format!("{body} {CLONE_HOLDS}"),
+            Some(false) => format!("{body} {CLONE_LACKS}"),
+            None => body,
         };
         w.append_event(&NewEvent {
             kind,
