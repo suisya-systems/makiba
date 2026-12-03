@@ -630,8 +630,7 @@ fn enqueue(program: &str, a: &Attempt, r: &PrRead) -> Outcome {
 
 /// The sentence a landing's notice ends with when the project's clone holds the merge after the
 /// act's fetch (Issue 1210).
-const CLONE_HOLDS: &str =
-    "The project's clone holds it: a worker's git fetch origin sees it now.";
+const CLONE_HOLDS: &str = "The project's clone holds it: a worker's git fetch origin sees it now.";
 /// The sentence a landing's notice ends with when it does not (the fetch failed, there is no
 /// clone, or the fetched branch lacks the merge).
 const CLONE_LACKS: &str = "The project's clone does not hold it yet, so a worker's git fetch origin does not see it yet; makibad fetches it again once the PR watch records the landing.";
@@ -641,10 +640,9 @@ const CLONE_LACKS: &str = "The project's clone does not hold it yet, so a worker
 fn landed(o: &Outcome) -> Option<String> {
     match o {
         Outcome::Done { merge_commit, .. } => merge_commit.as_str().map(String::from),
-        Outcome::Unknown { state, .. } if state["state"].as_str() == Some("MERGED") => state
-            ["mergeCommit"]["oid"]
-            .as_str()
-            .map(String::from),
+        Outcome::Unknown { state, .. } if state["state"].as_str() == Some("MERGED") => {
+            state["mergeCommit"]["oid"].as_str().map(String::from)
+        }
         _ => None,
     }
 }
