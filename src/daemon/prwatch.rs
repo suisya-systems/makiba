@@ -113,6 +113,11 @@ fn millis_env(name: &str, default: Duration) -> Duration {
 /// `gh`'s bucket for one check run or commit status, as the carried `_rollup_entry_bucket`: a
 /// commit status has a `state`, a check run a `status` and, once completed, a `conclusion`.
 /// What cannot be read conclusively is `pending`: a `pass` is never made up.
+///
+/// A GitHub Actions check run is read by its conclusion whatever its status (Issue 1215): GitHub
+/// may keep reporting a finished run `in_progress` beside its conclusion, and an Actions rerun
+/// makes new check runs, so an Actions run with a conclusion is finished. Another producer may
+/// put an old check run back to work with its old conclusion on it: its status decides.
 pub fn bucket(entry: &Value) -> &'static str {
     let up = |k: &str| {
         entry
@@ -129,18 +134,20 @@ pub fn bucket(entry: &Value) -> &'static str {
             _ => "pending",
         };
     }
-    let status = up("status");
-    if !status.is_empty() && status != "COMPLETED" {
-        return "pending";
-    }
-    match up("conclusion").as_str() {
+    let concluded = match up("conclusion").as_str() {
         "SUCCESS" => "pass",
         "SKIPPED" | "NEUTRAL" => "skipping",
         "FAILURE" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE" | "STALE" => {
             "fail"
         }
-        _ => "pending",
+        _ => return "pending",
+    };
+    let status = up("status");
+    let actions = entry.get("app").and_then(Value::as_str) == Some("github-actions");
+    if !actions && !status.is_empty() && status != "COMPLETED" {
+        return "pending";
     }
+    concluded
 }
 
 /// What the checks add up to, as the carried `_summarize_checks`.
