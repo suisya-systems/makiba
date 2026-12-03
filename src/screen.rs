@@ -1533,12 +1533,10 @@ fn pull_requests(c: &Ctx) -> Value {
     json!(rows.into_iter().map(|(_, _, v)| v).collect::<Vec<_>>())
 }
 
-fn mark(c: &Ctx, failed: usize, waiting: usize) -> (Value, Value) {
+/// A view's mark: `failed` in the words of `failed_key`, else the rows waiting for the person.
+fn mark(c: &Ctx, failed: usize, failed_key: &str, waiting: usize) -> (Value, Value) {
     if failed > 0 {
-        (
-            json!("failed"),
-            json!(c.w.fill("tab.mark_failed", &[n(failed)])),
-        )
+        (json!("failed"), json!(c.w.fill(failed_key, &[n(failed)])))
     } else if waiting > 0 {
         (
             json!("needs_you"),
@@ -1551,7 +1549,7 @@ fn mark(c: &Ctx, failed: usize, waiting: usize) -> (Value, Value) {
 
 fn views(c: &Ctx, failures: &[Value], ready: &Value, one_off: &Value, prs: &Value) -> Value {
     let view = |count: usize, failed: usize, waiting: usize| {
-        let (m, w) = mark(c, failed, waiting);
+        let (m, w) = mark(c, failed, "tab.mark_failed", waiting);
         json!({"count": count, "mark": m, "mark_words": w})
     };
     let f = failures.len();
@@ -1567,9 +1565,11 @@ fn views(c: &Ctx, failures: &[Value], ready: &Value, one_off: &Value, prs: &Valu
         .count();
     let oo_wait = oo.iter().filter(|r| r["words"] == needs.as_str()).count();
     let p = arr(prs);
-    let p_failed = p
+    // Issue 1206: counted from the status rows (one screen row each), which say whether the head
+    // is its branch's test commit; CI failing there is the expected step before the fix.
+    let p_failed = arr(&c.st["pull_requests"])
         .iter()
-        .filter(|r| r["ci"] == "failed" && r["state"] == "open")
+        .filter(|r| r["ci"] == "failed" && r["state"] == "open" && r["at_test_commit"] != true)
         .count();
     // Issue 1192: each view's name.
     let named = |mut v: Value, key: &str| {
@@ -1599,9 +1599,14 @@ fn views(c: &Ctx, failures: &[Value], ready: &Value, one_off: &Value, prs: &Valu
         "one_off",
         named(view(oo.len(), oo_failed, oo_wait), "tab.one_off"),
     );
+    // Issue 1206: the pull requests' mark in words of its own, apart from the top line's Failed.
+    let (m, w) = mark(c, p_failed, "tab.mark_checks_failed", 0);
     out.insert(
         "pull_requests",
-        named(view(p.len(), p_failed, 0), "tab.prs"),
+        named(
+            json!({"count": p.len(), "mark": m, "mark_words": w}),
+            "tab.prs",
+        ),
     );
     json!(out)
 }

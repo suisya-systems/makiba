@@ -835,7 +835,8 @@ fn pull_requests(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
 /// `ci` (`running` while a watch of the head is under way, else the newest result of that
 /// repository, number and head after the newest `pr_closed` unless the head was recorded again
 /// since, else null); `state` (`merged`, `closed` or `open`); `merged_via`, `merged_by`; and
-/// `merge_state` (of an open pull request, the newest `pr_read` when it is of `head_oid`).
+/// `merge_state` (of an open pull request, the newest `pr_read` when it is of `head_oid`); and
+/// `at_test_commit` (Issue 1206: `head_oid` was pushed as its branch's test commit alone).
 fn pull_request(conn: &Connection, row: &Value, repo: &str, pr: i64) -> rusqlite::Result<Value> {
     let merged: Option<Value> = row["merged"]
         .as_str()
@@ -902,6 +903,22 @@ fn pull_request(conn: &Connection, row: &Value, repo: &str, pr: i64) -> rusqlite
             .map_or(Value::Null, |(_, p)| p["merge_state"].clone()),
         _ => Value::Null,
     };
+    // Issue 1206: whether the head is its branch's declared test commit, as the push that sent it
+    // alone recorded (`branch_pushed` `test_commit`, push.rs), by any run.
+    let at_test_commit = match &head {
+        None => false,
+        Some(h) => conn
+            .query_row(
+                "SELECT 1 FROM events WHERE kind = 'branch_pushed'
+                   AND json_extract(payload_json, '$.test_commit') = 1
+                   AND lower(json_extract(payload_json, '$.head')) = lower(?1)
+                 LIMIT 1",
+                params![h],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some(),
+    };
     let of_merge = |k: &str| merged.as_ref().map_or(Value::Null, |m| m[k].clone());
     // Issue 338: the merge orders the person set on it, each with whether it has landed.
     let merge_order: Vec<Value> = crate::daemon::gate::person_orders(conn, repo, pr)?
@@ -915,7 +932,7 @@ fn pull_request(conn: &Connection, row: &Value, repo: &str, pr: i64) -> rusqlite
         json!({"repo": repo, "pr": pr, "task_id": row["task_id"], "title": title,
               "head_oid": head, "ci": ci, "state": state, "merged_via": of_merge("merged_via"),
               "merged_by": of_merge("merged_by"), "merge_state": merge_state,
-              "merge_order": merge_order}),
+              "merge_order": merge_order, "at_test_commit": at_test_commit}),
     )
 }
 
@@ -1448,5 +1465,72 @@ mod tests {
         assert_eq!(listed.len(), 1, "{}", v["pull_requests"]);
         assert_eq!(listed[0]["state"], json!("merged"), "{}", listed[0]);
         assert_eq!(listed[0]["task_id"], json!("tm"), "{}", listed[0]);
+    }
+
+    /// Issue 1206: a pull request whose head was pushed as its branch's test commit alone says so
+    /// (`at_test_commit`), in any case of the head; once a later head is recorded, it does not.
+    #[test]
+    fn a_head_pushed_as_the_test_commit_alone_is_marked() {
+        use crate::db::writer::{NewEvent, StateWriter};
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("state.db");
+        let w = StateWriter::open(&db).unwrap();
+        let project = w
+            .ensure_project("p", None, Some("https://github.com/o/p"))
+            .unwrap();
+        w.conn()
+            .execute(
+                "INSERT INTO runs (task_id, project_id, pattern, title, status)
+                 VALUES ('t', ?1, 'B', 't', 'review')",
+                params![project],
+            )
+            .unwrap();
+        let event = |kind: &str, payload: Value| {
+            w.append_event(&NewEvent {
+                kind,
+                actor: Some("makibad"),
+                payload: Some(&payload),
+                run_task_id: Some("t"),
+                ..Default::default()
+            })
+            .unwrap();
+        };
+        let (test, fix, other) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let at = || -> Value {
+            let v = read(&db).unwrap();
+            let e = v["pull_requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["repo"] == json!("o/q") && e["pr"] == json!(9))
+                .cloned()
+                .unwrap_or_else(|| panic!("{}", v["pull_requests"]));
+            e["at_test_commit"].clone()
+        };
+        // A push of another head as the test commit, and of this one not alone: neither marks it.
+        event(
+            "branch_pushed",
+            json!({"task_id": "t", "branch": "b", "head": other, "test_commit": true}),
+        );
+        event(
+            "branch_pushed",
+            json!({"task_id": "t", "branch": "b", "head": test, "test_commit": false}),
+        );
+        event(
+            "pr_opened",
+            json!({"repo": "o/q", "pr": 9, "head_oid": test}),
+        );
+        assert_eq!(at(), json!(false));
+        event(
+            "branch_pushed",
+            json!({"task_id": "t", "branch": "b", "head": test.to_uppercase(),
+                   "test_commit": true}),
+        );
+        assert_eq!(at(), json!(true));
+        event(
+            "fix_pushed",
+            json!({"repo": "o/q", "pr": 9, "head_oid": fix}),
+        );
+        assert_eq!(at(), json!(false));
     }
 }
