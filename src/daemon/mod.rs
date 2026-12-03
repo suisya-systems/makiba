@@ -556,7 +556,15 @@ fn serve_until(
                         .map_err(crate::db::Error::from)?;
                     event(w, "dispatcher_started", &info.name, &info.version)
                 }) {
-                    Ok(()) => started_recorded = true,
+                    Ok(()) => {
+                        started_recorded = true;
+                        // Issue 1202: what the launches' terminals did before now is recorded by
+                        // the start Resync, dated now; it is not charged to their clocks.
+                        match verify::now_text(&w) {
+                            Ok(at) => verify.subscribed_at(at),
+                            Err(e) => eprintln!("makibad: verify: the subscription's time: {e}"),
+                        }
+                    }
                     Err(e) => eprintln!("makibad: cannot record the subscription: {e}"),
                 }
             });
