@@ -155,3 +155,36 @@ pr.order.pr	プルリクエスト #{n} の後
 issues.not_ready	まだ着手できない {n} 件
 projects.all	すべてのリポジトリ
 range.open_tasks	未完了のタスク {n} 件
+# Issue 1186: the keys that had no Japanese row.
+act.abandon_confirm	このタスクを放棄します。作業はマージされず、あなたが放棄したと記録されます。
+answer.discuss_input	質問 {n}:
+band.whole	組織全体
+conv.close	会話を閉じる
+conv.no_secretary	窓口の端末が記録されていない
+conv.size_half	列の半分
+conv.size_whole	列全体
+conv.with_secretary	窓口が対応中の質問 {n} 件
+fail.stuck_permission	許可の確認画面で停止
+gap.missing	欠落: {x}
+hist.blocked	行き詰まりを報告
+list.not_recorded	ほかに一覧にない {n} 件
+pr.checks_passed	CI 通過
+pr.closed_outside	makiba の外で終了
+pr.merged_gate	ゲート経由
+pr.merged_hand	手作業・ゲート外
+pr.open	オープン
+pr.reopened	再オープン・CI 未監視
+range.change_input	まとめて任せた仕事 #{n} について:
+ready.all_held	着手できる Issue はすべて、まとめて任せた仕事に入っている
+ready.not_recorded	{n} 件見つかったが詳細は未記録。次の確認で一覧に出る
+shared.ask_for	{x} 向け
+shared.heading	{repo}（{x} と共有）
+stage.checks_failed	CI 失敗
+stage.design_only	先に設計を作成中
+stage.starting	起動中
+stage.waits_landing	#{n} のマージ待ち
+term.blocked	入力待ちで停止
+term.done	完了
+term.idle	待機中
+term.suspended	makiba の再起動まで中断
+term.working	作業中
