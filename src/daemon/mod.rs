@@ -459,7 +459,8 @@ fn serve_until(
     let mut secretary = secretary::Secretary::from_env(dir);
     let mut dialogs = dialogs::Dialogs::new();
     let mut prompts = prompts::Prompts::new();
-    let mut verify = verify::Verify::new(verify::timeout_from_env());
+    // Issue 1223: no launch is failed before the loop has said what is written.
+    let mut verify = verify::Verify::new(verify::timeout_from_env()).with_marks();
     let mut prwatch = prwatch::PrWatch::from_env();
     let mut belt = belt::Belt::from_env(Places::from_env(dir).repos);
     let mut landing = landing::Landing::from_env(Places::from_env(dir).repos);
@@ -598,10 +599,12 @@ fn serve_until(
             clock.time("monitor", || {
                 monitor.drain(&w);
                 // Issue 1223: what is written by now, for verification's failing step.
-                // A cutoff that cannot be formatted keeps the last mark, which is not later.
-                match monitor::time_text(&w, cutoff) {
-                    Some(at) => verify.written_through(monitor.written_through(&at)),
-                    None => eprintln!("makibad: verify: the intake's cutoff could not be read"),
+                // A time that cannot be formatted keeps the last mark, which is not later; with
+                // none yet, no launch is failed on its timeout.
+                match monitor::time_text(&w, cutoff).and_then(|at| monitor.written_through(&w, &at))
+                {
+                    Some(at) => verify.written_through(at),
+                    None => eprintln!("makibad: verify: what is written by now could not be read"),
                 }
             });
         }

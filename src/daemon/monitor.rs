@@ -83,9 +83,11 @@ pub(super) struct Memory {
     at: Option<String>,
 }
 
-/// An event waiting to be written: its arrival time, and when it was first refused.
+/// An event waiting to be written: its arrival time (as received, and as the database writes
+/// times once SQLite formatted it), and when it was first refused.
 struct Queued {
     event: BaseEvent,
+    seen: SystemTime,
     at: Option<String>,
     refused: Option<Instant>,
 }
@@ -183,6 +185,7 @@ impl Monitor {
     pub fn push(&mut self, w: &StateWriter, event: BaseEvent, seen: SystemTime) {
         self.queue.push_back(Queued {
             event,
+            seen,
             at: time_text(w, seen),
             refused: None,
         });
@@ -191,17 +194,22 @@ impl Monitor {
     /// Issue 1223: the time before which every event received is written, as its records or as
     /// its `observation_lost`: the earliest of `cutoff` (when the tick's intake began; every event
     /// stamped before it was taken in), the arrival of every event still queued, and the
-    /// `observed_at` of every loss not yet written. An event whose time could not be formatted is
-    /// dated at its write, never before it, and holds nothing.
-    pub fn written_through(&self, cutoff: &str) -> String {
-        self.queue
-            .iter()
-            .filter_map(|q| q.at.as_deref())
-            .chain(self.lost.iter().filter_map(|p| p["observed_at"].as_str()))
-            .chain(std::iter::once(cutoff))
+    /// `observed_at` of every loss not yet written. A queued event whose time could not be
+    /// formatted is formatted again here (and keeps it for its write); `None`, no mark, while any
+    /// pending event or loss has no known time.
+    pub fn written_through(&mut self, w: &StateWriter, cutoff: &str) -> Option<String> {
+        for q in self.queue.iter_mut().filter(|q| q.at.is_none()) {
+            q.at = time_text(w, q.seen);
+        }
+        let queued = self.queue.iter().map(|q| q.at.as_deref());
+        let lost = self.lost.iter().map(|p| p["observed_at"].as_str());
+        queued
+            .chain(lost)
+            .chain(std::iter::once(Some(cutoff)))
+            .collect::<Option<Vec<&str>>>()?
+            .into_iter()
             .min()
-            .unwrap_or(cutoff)
-            .to_string()
+            .map(str::to_string)
     }
 
     /// Write what is queued, in order, until the database refuses one; called on every tick.
@@ -1127,21 +1135,38 @@ mod tests {
         let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
         let mut m = Monitor::new("me");
         let cutoff = "2026-12-04T10:00:10.000Z";
-        assert_eq!(m.written_through(cutoff), cutoff);
+        assert_eq!(m.written_through(&w, cutoff).as_deref(), Some(cutoff));
         let at = |s: u64| UNIX_EPOCH + Duration::from_secs(s);
         let ev = || BaseEvent::Event(TerminalEvent::StatusChanged(term(None, None, "me")));
         // 2026-12-04T10:00:05Z, then 10:00:02Z: queued in arrival order, stamps decreasing.
         m.push(&w, ev(), at(1_796_378_405));
         m.push(&w, ev(), at(1_796_378_402));
-        assert_eq!(m.written_through(cutoff), "2026-12-04T10:00:02.000Z");
+        assert_eq!(
+            m.written_through(&w, cutoff).as_deref(),
+            Some("2026-12-04T10:00:02.000Z")
+        );
+        // A queued event whose time is not known yet is formatted again; one still unknown
+        // holds every mark.
+        m.queue[1].at = None;
+        assert_eq!(
+            m.written_through(&w, cutoff).as_deref(),
+            Some("2026-12-04T10:00:02.000Z")
+        );
+        m.lost
+            .push(json!({"kind": "terminal_status", "observed_at": null}));
+        assert_eq!(m.written_through(&w, cutoff), None);
+        m.lost.clear();
         // A loss not yet written holds the mark at its time.
         m.queue.clear();
         m.lost
             .push(json!({"kind": "terminal_status", "observed_at": "2026-12-04T10:00:01.500Z"}));
-        assert_eq!(m.written_through(cutoff), "2026-12-04T10:00:01.500Z");
+        assert_eq!(
+            m.written_through(&w, cutoff).as_deref(),
+            Some("2026-12-04T10:00:01.500Z")
+        );
         // Once written, nothing pending: the cutoff.
         m.write_lost(&w);
         assert!(m.lost.is_empty());
-        assert_eq!(m.written_through(cutoff), cutoff);
+        assert_eq!(m.written_through(&w, cutoff).as_deref(), Some(cutoff));
     }
 }

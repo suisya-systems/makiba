@@ -97,6 +97,9 @@ pub struct Verify {
     /// The time before which every event the subscription received is written (Issue 1223), as
     /// the database writes times; `None` until the loop first says it.
     written: Option<String>,
+    /// The loop says `written` (`with_marks`): with no mark yet, no launch is failed on its
+    /// timeout. Without it (a `Verify` driven directly), the timeout alone decides.
+    marks: bool,
 }
 
 impl Verify {
@@ -109,7 +112,15 @@ impl Verify {
             graced: BTreeMap::new(),
             subscribed: None,
             written: None,
+            marks: false,
         }
+    }
+
+    /// The loop's verification (Issue 1223): a launch is failed on its timeout only once the loop
+    /// has said what is written, and past its deadline.
+    pub fn with_marks(mut self) -> Verify {
+        self.marks = true;
+        self
     }
 
     /// This process's subscription was recorded at `at` (the database's clock): no launch's clock
@@ -228,8 +239,8 @@ impl Verify {
     /// of its clock's start (one recorded later does not count, even if a pass sees it before the
     /// launch is failed), the milliseconds since that start, and whether every event received by
     /// the deadline is written: `written` past the deadline, the exact complement of the evidence's
-    /// test, so a record stamped at the mark would not have counted (true while the loop has not
-    /// said it).
+    /// test, so a record stamped at the mark would not have counted (with no mark: false for the
+    /// loop's `with_marks`, true otherwise).
     fn clock(
         &self,
         w: &StateWriter,
@@ -243,7 +254,8 @@ impl Verify {
                             AND json_extract(e.payload_json, '$.state') = 'working'))
                        AND julianday(e.occurred_at) <= s.start + ?2 / 86400000.0),
                     CAST((julianday('now') - s.start) * 86400000 AS INTEGER),
-                    ?8 IS NULL OR julianday(?8) > s.start + ?2 / 86400000.0
+                    CASE WHEN ?8 IS NULL THEN NOT ?9
+                         ELSE julianday(?8) > s.start + ?2 / 86400000.0 END
              FROM (SELECT max(julianday(?3), COALESCE(julianday(?4), 0),
                               COALESCE(julianday(?5), 0), COALESCE(julianday(?6), 0),
                               COALESCE(julianday(?7), 0)) AS start) s",
@@ -256,6 +268,7 @@ impl Verify {
                 keyed,
                 self.subscribed,
                 self.written,
+                self.marks,
             ],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?)
@@ -1085,6 +1098,25 @@ mod tests {
         let (_d, w) = org("dialog_passed", 10_000);
         let mut v = Verify::new(Duration::from_secs(5));
         v.written_through(after_spawned(&w, 4_000));
+        v.pass(&w, &Stub::new(), &BTreeMap::new(), Instant::now())
+            .unwrap();
+        assert_eq!(
+            one::<String>(&w, "SELECT stage FROM run_launch"),
+            "dialog_passed"
+        );
+        v.written_through(after_spawned(&w, 6_000));
+        v.next = Instant::now();
+        v.pass(&w, &Stub::new(), &BTreeMap::new(), Instant::now())
+            .unwrap();
+        assert_eq!(one::<String>(&w, "SELECT stage FROM run_launch"), "failed");
+    }
+
+    /// Issue 1223: the loop's verification fails nothing on its timeout before the loop has said
+    /// what is written.
+    #[test]
+    fn with_marks_and_no_mark_yet_nothing_fails() {
+        let (_d, w) = org("dialog_passed", 10_000);
+        let mut v = Verify::new(Duration::from_secs(5)).with_marks();
         v.pass(&w, &Stub::new(), &BTreeMap::new(), Instant::now())
             .unwrap();
         assert_eq!(
