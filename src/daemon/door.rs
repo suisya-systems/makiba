@@ -1584,20 +1584,21 @@ impl Reopen {
 }
 
 /// The reservation undone, in one transaction: the entry back to what it was, its event gone, and
-/// the command finished with the refusal. Only while the answer's command is still `accepted`: a
-/// record whose undo already landed (kept in the file by a stop before its rewrite, Issue 1067)
-/// writes nothing. Returns whether it wrote.
+/// the command finished with the refusal. Only while the answer's command is still `accepted` and
+/// its `prompt_answered` of that entry is still there: a record whose undo already landed (kept in
+/// the file by a stop before its rewrite, Issue 1067), or one that outlived its state.db, writes
+/// nothing. Returns whether it wrote.
 fn reopen(w: &StateWriter, r: &Reopen) -> crate::db::Result<bool> {
     w.transaction(|w| {
-        let status: Option<String> = w
-            .conn()
-            .query_row(
-                "SELECT status FROM commands WHERE id = ?1",
-                [r.command],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if status.as_deref() != Some("accepted") {
+        let ours: bool = w.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM commands WHERE id = ?1 AND verb = 'answer'
+                              AND status = 'accepted')
+                AND EXISTS (SELECT 1 FROM events WHERE id = ?2 AND kind = 'prompt_answered'
+                              AND json_extract(payload_json, '$.pending_id') = ?3)",
+            params![r.command, r.event, r.pending],
+            |row| row.get(0),
+        )?;
+        if !ours {
             return Ok(false);
         }
         w.conn().execute(
