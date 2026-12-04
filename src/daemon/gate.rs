@@ -1618,6 +1618,38 @@ const NODE_BUILTINS: [&str; 41] = [
     "zlib",
 ];
 
+/// The built-in subpaths Node loads (`assert/strict`); any other subpath of a bare specifier may
+/// be a package's file.
+const NODE_SUBPATHS: [&str; 12] = [
+    "assert/strict",
+    "dns/promises",
+    "fs/promises",
+    "inspector/promises",
+    "path/posix",
+    "path/win32",
+    "readline/promises",
+    "stream/consumers",
+    "stream/promises",
+    "stream/web",
+    "timers/promises",
+    "util/types",
+];
+
+/// Issue 1260: `text` with its `\uXXXX` and `\u{X..}` escapes replaced by their characters, so
+/// that an identifier written with escapes (`requ\u0069re`) is read as the word it is.
+fn js_unescape(text: &str) -> String {
+    let re = regex::Regex::new(r"\\u(?:([0-9A-Fa-f]{4})|\{([0-9A-Fa-f]{1,6})\})")
+        .expect("a valid pattern");
+    re.replace_all(text, |c: &regex::Captures| {
+        let hex = c.get(1).or_else(|| c.get(2)).map_or("", |m| m.as_str());
+        u32::from_str_radix(hex, 16)
+            .ok()
+            .and_then(char::from_u32)
+            .map_or_else(|| c[0].to_string(), String::from)
+    })
+    .into_owned()
+}
+
 /// Issue 1260: the files under `tests/` the declared JavaScript tests reach and the texts of the
 /// ones scanned; `None` when the references cannot be read or a git fails. The reading is a
 /// strict accepted form of the raw text (no lexer: comments and strings are read too). Every
@@ -1625,13 +1657,16 @@ const NODE_BUILTINS: [&str; 41] = [
 /// `import <bindings> from L`, `import.meta`, `export default|const|let|var|function|class|async`,
 /// `export {..};`, `export {..} from L`, `export * [as n] from L`, where `L` is a quoted literal
 /// with no quote, backslash or newline inside; a word that loads code or lists a folder
-/// (`createRequire`, `readdir`, `glob`, `eval`, `Function` and the like) is not read. A relative
+/// (`createRequire`, a module loader's `_load`, `vm`'s `runInThisContext`, `readdir`, `glob`,
+/// `eval`, `Function` and the like) is not read. A relative
 /// specifier into `tests/` is followed (the exact path, then with `.js`, `.mjs`, `.cjs`, `.json`,
-/// then `/index.*`), one out of `tests/` is not (as the Rust walk does not read the crate under
-/// test), a bare one is read only as `node:*` or a built-in name. Not read either: a reached file
+/// `.node`, then `/index.*` of those), one out of `tests/` is not (as the Rust walk does not read
+/// the crate under test), a bare one is read only as `node:*` or exactly a built-in's name. Not read either: a reached file
 /// of another kind than `.js`, `.mjs`, `.cjs` (scanned) or `.json` (not scanned), a
 /// `package.json` under `tests/`, any symlink in either tree, a file that is no regular file or
-/// not UTF-8, a relative specifier into `tests/` that names no file in either tree.
+/// not UTF-8, a relative specifier into `tests/` that names no file in either tree or holds `%`,
+/// `?` or `#` (read by URL rules in an ES module). Each file is read twice, as it is and with its
+/// `\u` escapes replaced (`js_unescape`), and both readings must pass.
 fn js_walk(
     repo: &Path,
     base: &str,
@@ -1666,8 +1701,18 @@ fn js_walk(
     .map(|p| regex::Regex::new(p).expect("a valid pattern"))
     .collect();
     let word = regex::Regex::new(r"[A-Za-z0-9_$]+").expect("a valid pattern");
-    const REFUSED: [&str; 9] = [
+    // Words that load code or list a folder in a way a literal does not show: `require` made
+    // anew, Node's module loader called directly, code run from a string, a folder listed.
+    const REFUSED: [&str; 17] = [
         "createRequire",
+        "_load",
+        "_compile",
+        "_resolveFilename",
+        "dlopen",
+        "runInThisContext",
+        "runInNewContext",
+        "runInContext",
+        "compileFunction",
         "readdir",
         "readdirSync",
         "opendir",
@@ -1703,17 +1748,19 @@ fn js_walk(
                 return None;
             }
             let mut specs: Vec<String> = Vec::new();
-            for w in word.find_iter(&text) {
-                if REFUSED.contains(&w.as_str()) {
-                    return None;
-                }
-                if !matches!(w.as_str(), "require" | "import" | "export") {
-                    continue;
-                }
-                let rest = &text[w.start()..];
-                let cap = shapes.iter().find_map(|s| s.captures(rest))?;
-                if let Some(s) = cap.get(1).or_else(|| cap.get(2)) {
-                    specs.push(s.as_str().to_string());
+            for reading in [text.clone(), js_unescape(&text)] {
+                for w in word.find_iter(&reading) {
+                    if REFUSED.contains(&w.as_str()) {
+                        return None;
+                    }
+                    if !matches!(w.as_str(), "require" | "import" | "export") {
+                        continue;
+                    }
+                    let rest = &reading[w.start()..];
+                    let cap = shapes.iter().find_map(|s| s.captures(rest))?;
+                    if let Some(s) = cap.get(1).or_else(|| cap.get(2)) {
+                        specs.push(s.as_str().to_string());
+                    }
                 }
             }
             for s in specs {
@@ -1732,8 +1779,11 @@ fn js_resolve(from: &str, spec: &str, th: &Tree, tb: &Tree) -> Option<Vec<String
         if let Some(name) = spec.strip_prefix("node:") {
             return (!name.is_empty()).then(Vec::new);
         }
-        let name = spec.split('/').next().unwrap_or(spec);
-        return NODE_BUILTINS.contains(&name).then(Vec::new);
+        let builtin = NODE_BUILTINS.contains(&spec) || NODE_SUBPATHS.contains(&spec);
+        return builtin.then(Vec::new);
+    }
+    if spec.contains(['%', '?', '#']) {
+        return None;
     }
     let mut parts: Vec<&str> = from.split('/').collect();
     parts.pop();
@@ -1754,14 +1804,20 @@ fn js_resolve(from: &str, spec: &str, th: &Tree, tb: &Tree) -> Option<Vec<String
     let mut found = Vec::new();
     let candidates = std::iter::once(path.clone())
         .chain(
-            [".js", ".mjs", ".cjs", ".json"]
+            [".js", ".mjs", ".cjs", ".json", ".node"]
                 .iter()
                 .map(|e| format!("{path}{e}")),
         )
         .chain(
-            ["index.js", "index.mjs", "index.cjs"]
-                .iter()
-                .map(|i| format!("{path}/{i}")),
+            [
+                "index.js",
+                "index.mjs",
+                "index.cjs",
+                "index.json",
+                "index.node",
+            ]
+            .iter()
+            .map(|i| format!("{path}/{i}")),
         );
     for c in candidates {
         if th.contains_key(&c) || tb.contains_key(&c) {
