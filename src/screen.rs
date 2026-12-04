@@ -454,7 +454,8 @@ fn project_rows(c: &Ctx, ranges: &Value, failures: &Value) -> Value {
 /// `waiting_input`; no row is `no_secretary`. "Sent" is the frame's memory of its send: the
 /// model gives its words (`sent_only`, `sent`) and those of a line sent or not sent
 /// (`sent_text`, `send_failed`, with `{text}` left for the frame to fill with the line); the
-/// frame decides when to show them.
+/// frame decides when to show them. Both forms also give the panel's words (`open`, `close`,
+/// `size_half`, `size_whole`, and `in_terminal` where no terminal is beside the screen).
 fn conv(c: &Ctx, answers: &Value) -> Value {
     let open = answers["with_secretary"].as_u64().unwrap_or(0);
     let with = if open > 0 {
@@ -469,12 +470,7 @@ fn conv(c: &Ctx, answers: &Value) -> Value {
         return json!({
             "state": "no_secretary", "key": "conv.no_secretary", "name": null,
             "term_state": null, "since": null, "age_s": null, "with_secretary": open,
-            "words": {"secretary": c.w.get("conv.secretary"),
-                      "state": c.w.get("conv.no_secretary"),
-                      "with_secretary": with, "where": null,
-                      "sent_only": c.w.get("conv.sent_only"), "sent": c.w.get("conv.sent"),
-                      "sent_text": c.w.get("conv.sent_text"),
-                      "send_failed": c.w.get("conv.send_failed")},
+            "words": conv_words(c, json!(c.w.get("conv.no_secretary")), with, Value::Null),
         });
     };
     let term_state = str_of(&t["state"]);
@@ -487,13 +483,22 @@ fn conv(c: &Ctx, answers: &Value) -> Value {
     json!({
         "state": state, "key": key, "name": t["name"], "term_state": t["state"],
         "since": t["since"], "age_s": c.age_s(&t["since"]), "with_secretary": open,
-        "words": {"secretary": c.w.get("conv.secretary"),
-                  "state": key.as_deref().map(|k| c.w.get(k)),
-                  "with_secretary": with, "where": where_words,
-                  "sent_only": c.w.get("conv.sent_only"), "sent": c.w.get("conv.sent"),
-                  "sent_text": c.w.get("conv.sent_text"),
-                  "send_failed": c.w.get("conv.send_failed")},
+        "words": conv_words(c, json!(key.as_deref().map(|k| c.w.get(k))), with,
+                            json!(where_words)),
     })
+}
+
+/// The words of the secretary's line and of the conversation panel, the same in both forms of
+/// the line; `state`, `with_secretary` and `where` are the form's own.
+fn conv_words(c: &Ctx, state: Value, with: Value, where_words: Value) -> Value {
+    json!({"secretary": c.w.get("conv.secretary"),
+           "state": state, "with_secretary": with, "where": where_words,
+           "sent_only": c.w.get("conv.sent_only"), "sent": c.w.get("conv.sent"),
+           "sent_text": c.w.get("conv.sent_text"),
+           "send_failed": c.w.get("conv.send_failed"),
+           "open": c.w.get("conv.open"), "close": c.w.get("conv.close"),
+           "size_half": c.w.get("conv.size_half"), "size_whole": c.w.get("conv.size_whole"),
+           "in_terminal": c.w.get("conv.in_terminal")})
 }
 
 fn top(c: &Ctx, rows: &[Value]) -> Value {
