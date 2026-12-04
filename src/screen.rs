@@ -27,6 +27,8 @@ const JA: &str = include_str!("../roles/locale/screen/ja.tsv");
 /// whenever the shape of what `model`, `history` or `confirmed` return changes; a field added
 /// beside the others, which a frame of the same version may ignore, does not raise it.
 /// 2 (Issue 721): `band` and `conv`, and `failures` holds the task failures only.
+/// 2, added (Issue 1262): each entry's `row` (title, detail, state key, state words, bar), the
+/// left column's `line`, `headings`, and `top.tiles` and `top.updated_words`, beside the words.
 pub const INTERFACE: i64 = 2;
 
 /// The places of a range's items, in the order the band and the counts show them (screen.md 3.3).
@@ -165,6 +167,79 @@ fn rule_key(rule: &str) -> Option<&'static str> {
 
 fn eq_repo(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
+}
+
+/// Issue 1262: the parts of a row's detail line, each a non-empty string, joined by " · " (the
+/// separator the words use); null when none is left.
+fn joined(parts: &[Value]) -> Value {
+    let kept: Vec<&str> = parts
+        .iter()
+        .filter_map(|p| p.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if kept.is_empty() {
+        Value::Null
+    } else {
+        json!(kept.join(" \u{b7} "))
+    }
+}
+
+/// The first non-empty string of `options`, as a row's title.
+fn title_of(options: &[&Value]) -> Value {
+    options
+        .iter()
+        .find(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+        .map_or(Value::Null, |v| (*v).clone())
+}
+
+/// Issue 1262 (makiba-screen#65's approved design): a three-layer row beside an entry's words.
+/// `state` is one of the screen's fixed state keys, or none (no tag, and no words); the age's
+/// words wait for words of their own, so `age_words` is null.
+fn row(title: Value, detail: Value, state: Option<&str>, state_words: Value, bar: Value) -> Value {
+    let state_words = if state.is_some() {
+        state_words
+    } else {
+        Value::Null
+    };
+    json!({"title": title, "detail": detail, "state": state, "state_words": state_words,
+           "age_words": null, "bar": bar})
+}
+
+/// Issue 1262: a left-column line: its name, the count it shows, and its state.
+fn column_line(name: &str, count: usize, state: Option<&str>, state_words: Value) -> Value {
+    let state_words = if state.is_some() {
+        state_words
+    } else {
+        Value::Null
+    };
+    json!({"name": name, "count": count, "state": state, "state_words": state_words})
+}
+
+/// The state key of a range item's place (a cell of a range's bar).
+fn place_state(place: &str, did_not_start: bool) -> Option<&'static str> {
+    if did_not_start {
+        return Some("failed");
+    }
+    match place {
+        "landed" => Some("merged"),
+        "closed" | "skipped" => Some("ended"),
+        "waiting_person" => Some("needs_you"),
+        "review" => Some("in_review"),
+        "in_work" => Some("in_progress"),
+        "not_in" => Some("not_started"),
+        _ => None,
+    }
+}
+
+/// The state key of a range's status.
+fn range_state(status: &str) -> Option<&'static str> {
+    match status {
+        "active" => Some("in_progress"),
+        "proposed" => Some("proposed"),
+        "paused" => Some("paused"),
+        "ended" => Some("ended"),
+        _ => None,
+    }
 }
 
 struct Ctx<'a> {
@@ -345,7 +420,15 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
                              "history": c.w.get("tab.history")});
     let projects_words = json!({"heading": c.w.get("projects.all")});
     let projects = project_rows(&c, &ranges, &failures);
+    // Issue 1262: each part's heading; its count is the screen's (the entries it draws).
+    let heading = |key: &str| json!({"words": c.w.get(key)});
+    let headings = json!({
+        "answers": heading("answer.title"), "failures": heading("fail.title"),
+        "ranges": heading("tab.approved_items"), "ready": heading("ready.title"),
+        "one_off": heading("tab.one_off"), "pull_requests": heading("tab.prs"),
+    });
     json!({
+        "headings": headings,
         "top": top,
         "answers": answers,
         "band": band,
@@ -441,11 +524,34 @@ fn project_rows(c: &Ctx, ranges: &Value, failures: &Value) -> Value {
             } else {
                 Value::Null
             };
+            // Issue 1262: the left column's line, from the same counts as the words above.
+            let line = if failed > 0 {
+                column_line(
+                    slug,
+                    failed,
+                    Some("failed"),
+                    json!(c.w.fill("tab.mark_failed", &[n(failed)])),
+                )
+            } else if needs > 0 {
+                column_line(
+                    slug,
+                    needs,
+                    Some("needs_you"),
+                    json!(c.w.fill("tab.mark_needs_you", &[n(needs)])),
+                )
+            } else {
+                let open = arr(&c.st["runs"])
+                    .iter()
+                    .filter(|r| r["project"] == slug.as_str())
+                    .count();
+                let state = shown.and_then(|r| range_state(str_of(&r["status"]).unwrap_or("")));
+                column_line(slug, open, state, of("status_words"))
+            };
             json!({"slug": slug, "repo": repo, "shared_with": others, "heading_words": heading,
                    "no_repo_words": no_repo, "range_id": of("id"), "range_words": of("heading"),
                    "status_words": of("status_words"), "budget_words": of("budget_words"),
                    "total_words": of("total_words"),
-                   "proposal": proposal, "state_words": state_words})
+                   "proposal": proposal, "state_words": state_words, "line": line})
         })
         .collect();
     json!(rows)
@@ -469,10 +575,19 @@ fn conv(c: &Ctx, answers: &Value) -> Value {
         .iter()
         .find(|t| t["role"] == "secretary")
     else {
+        let words = json!(c.w.get("conv.no_secretary"));
+        // Issue 1262: the secretary's row.
+        let row = row(
+            json!(c.w.get("conv.secretary")),
+            joined(std::slice::from_ref(&with)),
+            Some("failed"),
+            words.clone(),
+            Value::Null,
+        );
         return json!({
             "state": "no_secretary", "key": "conv.no_secretary", "name": null,
             "term_state": null, "since": null, "age_s": null, "with_secretary": open,
-            "words": conv_words(c, json!(c.w.get("conv.no_secretary")), with, Value::Null),
+            "words": conv_words(c, words, with, Value::Null), "row": row,
         });
     };
     let term_state = str_of(&t["state"]);
@@ -482,11 +597,24 @@ fn conv(c: &Ctx, answers: &Value) -> Value {
         None => ("ordinary", None),
     };
     let where_words = str_of(&t["name"]).map(|nm| c.w.fill("conv.where", &[("x", nm.to_string())]));
+    let state_words = json!(key.as_deref().map(|k| c.w.get(k)));
+    // Issue 1262: the secretary's row: waiting for the person, working, or no tag.
+    let row_state = match term_state {
+        Some("blocked") => Some("needs_you"),
+        Some("working") => Some("in_progress"),
+        _ => None,
+    };
+    let row = row(
+        json!(c.w.get("conv.secretary")),
+        joined(&[json!(where_words), with.clone()]),
+        row_state,
+        state_words.clone(),
+        Value::Null,
+    );
     json!({
         "state": state, "key": key, "name": t["name"], "term_state": t["state"],
         "since": t["since"], "age_s": c.age_s(&t["since"]), "with_secretary": open,
-        "words": conv_words(c, json!(key.as_deref().map(|k| c.w.get(k))), with,
-                            json!(where_words)),
+        "words": conv_words(c, state_words, with, json!(where_words)), "row": row,
     })
 }
 
@@ -544,7 +672,27 @@ fn top(c: &Ctx, rows: &[Value]) -> Value {
         c.w.fill("top.stopped", &[n(hb.as_i64().unwrap_or(0) / 60)])
     };
     w.insert("running".into(), json!(state));
+    // Issue 1262: the large numbers, organization-wide as the line above: the tasks being
+    // worked on are the runs in use or in review; the merged ones, the pull requests listed
+    // merged (those of runs not closed, and those merged today).
+    let working = arr(&c.st["runs"])
+        .iter()
+        .filter(|r| r["status"] == "in_use" || r["status"] == "review")
+        .count();
+    let merged = arr(&c.st["pull_requests"])
+        .iter()
+        .filter(|p| p["state"] == "merged")
+        .count();
+    let tile = |key: &str, count: usize, words: &str| json!({"key": key, "count": count, "words": c.w.get(words)});
+    let tiles = json!([
+        tile("needs_you", needs.len(), "answer.title"),
+        tile("failed", rows.len(), "tab.failures"),
+        tile("in_progress", working, "place.working.long"),
+        tile("merged", merged, "place.merged"),
+    ]);
     json!({
+        "tiles": tiles,
+        "updated_words": null,
         "organization": c.st["organization"],
         "needs_you": needs.len(),
         "needs_you_in": needs_in,
@@ -598,7 +746,25 @@ fn answers(c: &Ctx) -> Value {
                 None => json!({"yes": null, "no": null}),
             };
             let ctx = &p["context"];
+            // Issue 1262: the row; the kind goes to the detail when the title is the task's.
+            let kind_words = json!(c.w.get(kind));
+            let row = row(
+                title_of(&[&title, &kind_words]),
+                joined(&[
+                    json!(c.project_of_pending(p)),
+                    p["task_id"].clone(),
+                    if title.as_str().is_some_and(|t| !t.is_empty()) {
+                        kind_words.clone()
+                    } else {
+                        Value::Null
+                    },
+                ]),
+                Some("needs_you"),
+                json!(c.w.get("place.needs_you")),
+                Value::Null,
+            );
             json!({
+                "row": row,
                 "id": p["id"], "task_id": p["task_id"], "project": c.project_of_pending(p),
                 "heading": heading, "question": p["question"],
                 "background": ctx["background"], "if_yes": ctx["if_yes"], "if_no": ctx["if_no"],
@@ -810,11 +976,22 @@ fn failures(c: &Ctx) -> (Value, Value) {
             } else {
                 3
             };
+            // Issue 1262: the row: the failure's words are its state's words.
+            let mut detail_parts = vec![reference.clone()];
+            detail_parts.extend(who_words.iter().map(|w| json!(w)));
+            let words_v = json!(words);
+            let three = row(
+                title_of(&[&title, &words_v]),
+                joined(&detail_parts),
+                Some(if unattended { "unattended" } else { "failed" }),
+                words_v.clone(),
+                Value::Null,
+            );
             let row = json!({
                 "kind": kind, "project": project, "ref": reference, "task_id": task,
                 "title": title, "words": words, "reason": reason, "who": who,
                 "who_words": who_words, "unattended": unattended, "since": since,
-                "age_s": c.age_s(&since), "controls": controls,
+                "age_s": c.age_s(&since), "controls": controls, "row": three,
             });
             (group, -since_ms, row)
         })
@@ -957,6 +1134,9 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
         let project = str_of(&r["project"]).map(String::from);
         let mut items = Vec::new();
         let mut dns = 0;
+        // Issue 1262: the items the range's line counts as failed, and as waiting for the person.
+        let mut troubled = 0;
+        let mut waiting = 0;
         // A stop of the whole range (a budget spent) waits for the person with no task.
         let mut flag = arr(&c.st["pending"])
             .iter()
@@ -1001,14 +1181,38 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
                 Some(a) if rank == Some(1) => &a["since"],
                 _ => &i["since"],
             };
+            // Issue 1262: the item's row; an anomaly its words show is a failure.
+            let shows_anomaly = anomaly.is_some() && matches!(place, "in_work" | "review");
+            if did_not_start || shows_anomaly {
+                troubled += 1;
+            } else if place == "waiting_person" {
+                waiting += 1;
+            }
+            let reference = c.reference(&project, &i["issue"]);
+            let item_detail = detail(c, i, project.as_deref().and_then(|p| c.repo_of(p)));
+            let number = i["issue"]
+                .as_i64()
+                .map_or(Value::Null, |nr| json!(format!("#{nr}")));
+            let three = row(
+                title_of(&[&i["title"], &reference, &number]),
+                joined(&[reference.clone(), item_detail.clone()]),
+                if shows_anomaly {
+                    Some("failed")
+                } else {
+                    place_state(place, did_not_start)
+                },
+                json!(words),
+                Value::Null,
+            );
             items.push((
                 rank,
                 c.ms(at).unwrap_or(0),
                 json!({
-                    "issue": i["issue"], "ref": c.reference(&project, &i["issue"]),
+                    "issue": i["issue"], "ref": reference,
                     "title": i["title"], "place": place, "words": words,
-                    "detail": detail(c, i, project.as_deref().and_then(|p| c.repo_of(p))), "age_s": c.age_s(at), "task_id": i["task_id"],
+                    "detail": item_detail, "age_s": c.age_s(at), "task_id": i["task_id"],
                     "did_not_start": did_not_start, "pr": i["pr"], "pr_title": i["pr_title"],
+                    "row": three,
                 }),
             ));
         }
@@ -1160,7 +1364,56 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
             .filter(|run| !r["id"].is_null() && run["range_id"] == r["id"])
             .count();
         flagged.push(flag);
+        // Issue 1262: the range's row (its Issues' places as the bar) and its left-column line;
+        // a stop of the whole range waits for the person with no item.
+        let heading = c.w.fill("range.title", &[n(id.unwrap_or(0))]);
+        let bar: Vec<Value> = items
+            .iter()
+            .map(|i| {
+                json!(place_state(
+                    str_of(&i["place"]).unwrap_or(""),
+                    i["did_not_start"] == true
+                ))
+            })
+            .collect();
+        let three = row(
+            json!(heading),
+            joined(&[json!(project), budget_words.clone(), total_words.clone()]),
+            range_state(status),
+            json!(status_words),
+            json!(bar),
+        );
+        let waiting = waiting
+            + arr(&c.st["pending"])
+                .iter()
+                .filter(|p| {
+                    p["status"] == "escalated" && p["task_id"].is_null() && p["range_id"] == r["id"]
+                })
+                .count();
+        let left = if troubled > 0 {
+            column_line(
+                &heading,
+                troubled,
+                Some("failed"),
+                json!(c.w.fill("tab.mark_failed", &[n(troubled)])),
+            )
+        } else if waiting > 0 {
+            column_line(
+                &heading,
+                waiting,
+                Some("needs_you"),
+                json!(c.w.fill("tab.mark_needs_you", &[n(waiting)])),
+            )
+        } else {
+            column_line(
+                &heading,
+                open_runs,
+                range_state(status),
+                json!(status_words),
+            )
+        };
         out.push(json!({
+            "row": three, "line": left,
             "id": r["id"], "project": project, "status": status,
             "selected": false,
             "heading": c.w.fill("range.title", &[n(id.unwrap_or(0))]),
@@ -1335,7 +1588,17 @@ fn ready(c: &Ctx) -> Value {
         let size_words = str_of(&k["size"]).map_or(Value::Null, |s| {
             json!(c.w.fill(size_key, &[("x", s.to_string())]))
         });
+        // Issue 1262: the row: an Issue not yet started.
+        let reference = json!(reference);
+        let three = row(
+            title_of(&[&k["title"], &reference]),
+            joined(&[reference.clone(), size_words.clone()]),
+            Some("not_started"),
+            json!(c.w.get("place.not_started")),
+            Value::Null,
+        );
         rows.push(json!({
+            "row": three,
             "ref": reference, "repo": repo, "issue": issue, "title": k["title"],
             "projects": ps, "also_words": also, "suggested": k["recommended"] == true,
             "no_goal": k["clause_id"].is_null(), "clause_id": k["clause_id"],
@@ -1442,12 +1705,28 @@ fn one_off(c: &Ctx) -> Value {
                 Some(k @ ("code" | "document")) => json!(c.w.get(&format!("task.kind.{k}"))),
                 _ => Value::Null,
             };
+            // Issue 1262: the row; a task held until makiba starts again is paused.
+            let reference = c.reference(&str_of(&r["project"]).map(String::from), &r["issue"]);
+            let row_state = match rank {
+                0 | 1 => "failed",
+                2 => "needs_you",
+                _ if r["status"] == "suspended" => "paused",
+                _ => "in_progress",
+            };
+            let task_v = json!(task);
+            let three = row(
+                title_of(&[&r["title"], &task_v]),
+                joined(&[title_of(&[&reference, &task_v]), kind_words.clone()]),
+                Some(row_state),
+                json!(words),
+                Value::Null,
+            );
             let row = json!({
                 "task_id": task, "project": r["project"], "title": r["title"],
-                "ref": c.reference(&str_of(&r["project"]).map(String::from), &r["issue"]),
+                "ref": reference,
                 "words": words, "age_s": c.age_s(&at), "status": r["status"],
                 "state": state, "kind": r["kind"], "kind_words": kind_words,
-                "history": control(c, "act.history", Value::Null),
+                "history": control(c, "act.history", Value::Null), "row": three,
             });
             // Within a rank, by the age shown: the time of the state's own record.
             let order = c.ms(&at).or_else(|| c.ms(&r["since"])).unwrap_or(0);
@@ -1532,7 +1811,35 @@ fn pull_requests(c: &Ctx) -> Value {
             } else {
                 Value::Null
             };
+            // Issue 1262: the row; an open one's bar is one cell, its checks.
+            let pr_state = match (str_of(&p["state"]), ci) {
+                (Some("merged"), _) => "merged",
+                (Some("closed"), _) => "ended",
+                (_, Some("failed")) => "checks_failed",
+                (_, Some("running")) => "in_progress",
+                (_, Some("passed")) => "checks_passed",
+                _ => "in_review",
+            };
+            let bar = if rank < 3 {
+                let cell = match ci {
+                    Some("failed") => Some("checks_failed"),
+                    Some("running") => Some("in_progress"),
+                    Some("passed") => Some("checks_passed"),
+                    _ => None,
+                };
+                json!([cell])
+            } else {
+                Value::Null
+            };
+            let three = row(
+                title_of(&[&p["title"], &reference]),
+                joined(&[reference.clone(), merge_state_words.clone()]),
+                Some(pr_state),
+                json!(c.w.get(key)),
+                bar,
+            );
             let row = json!({
+                "row": three,
                 "ref": reference, "repo": repo, "pr": p["pr"], "title": p["title"],
                 "task_id": p["task_id"], "projects": projects, "words": c.w.get(key),
                 "ci": p["ci"], "state": p["state"], "merged_by": p["merged_by"],
