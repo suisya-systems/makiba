@@ -328,6 +328,7 @@ impl Door {
             .path()
             .and_then(|p| Path::new(p).parent().map(Path::to_path_buf))
             .unwrap_or_default();
+        let reopens = Reopens::load(&state);
         Door {
             w: Mutex::new(w),
             base,
@@ -335,7 +336,7 @@ impl Door {
             state,
             review: super::review::Programs::from_env(),
             reviewing: Mutex::new(Default::default()),
-            reopens: Reopens::default(),
+            reopens,
         }
     }
 
@@ -1554,10 +1555,51 @@ struct Reopen {
     refusal: Response,
 }
 
+impl Reopen {
+    /// The record as kept in the file beside state.db (Issue 1067).
+    fn to_json(&self) -> Value {
+        json!({
+            "pending": self.pending,
+            "was": self.was,
+            "event": self.event,
+            "command": self.command,
+            "message": self.refusal.as_ref().err().map_or("", |e| e.message.as_str()),
+        })
+    }
+
+    /// A record read back from the file: its refusal is the one the answer made.
+    fn from_json(v: &Value) -> Option<Reopen> {
+        Some(Reopen {
+            pending: v.get("pending")?.as_i64()?,
+            was: v.get("was")?.as_str()?.to_string(),
+            event: v.get("event")?.as_i64()?,
+            command: v.get("command")?.as_i64()?,
+            refusal: Err(refuse(
+                ErrorKind::Unavailable,
+                v.get("message")?.as_str()?,
+                "",
+            )),
+        })
+    }
+}
+
 /// The reservation undone, in one transaction: the entry back to what it was, its event gone, and
-/// the command finished with the refusal.
-fn reopen(w: &StateWriter, r: &Reopen) -> crate::db::Result<()> {
+/// the command finished with the refusal. Only while the answer's command is still `accepted`: a
+/// record whose undo already landed (kept in the file by a stop before its rewrite, Issue 1067)
+/// writes nothing. Returns whether it wrote.
+fn reopen(w: &StateWriter, r: &Reopen) -> crate::db::Result<bool> {
     w.transaction(|w| {
+        let status: Option<String> = w
+            .conn()
+            .query_row(
+                "SELECT status FROM commands WHERE id = ?1",
+                [r.command],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if status.as_deref() != Some("accepted") {
+            return Ok(false);
+        }
         w.conn().execute(
             "UPDATE pending SET status = ?1, answer = NULL, answered_by = NULL,
                answered_at = NULL WHERE id = ?2 AND status = 'answered'",
@@ -1566,47 +1608,127 @@ fn reopen(w: &StateWriter, r: &Reopen) -> crate::db::Result<()> {
         w.conn()
             .execute("DELETE FROM events WHERE id = ?1", [r.event])?;
         finish_command(w, r.command, &r.refusal)?;
-        Ok(())
+        Ok(true)
     })
+}
+
+/// The file beside state.db that keeps the entries to reopen across a restart (Issue 1067).
+const REOPENS_FILE: &str = "prompt-reopens.json";
+
+/// The kept entries and the file that holds them; `file` is `None` when they live in memory only.
+#[derive(Default)]
+struct Kept {
+    list: Vec<Reopen>,
+    file: Option<PathBuf>,
+}
+
+impl Kept {
+    /// The file written anew with what is kept (removed when nothing is): written beside it,
+    /// synced, then renamed over it. A failure is logged; memory still holds the entries.
+    fn save(&self) {
+        let Some(file) = &self.file else { return };
+        let done = if self.list.is_empty() {
+            match std::fs::remove_file(file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        } else {
+            let text = Value::Array(self.list.iter().map(Reopen::to_json).collect()).to_string();
+            let tmp = file.with_extension("json.tmp");
+            (|| {
+                let mut f = std::fs::File::create(&tmp)?;
+                f.write_all(text.as_bytes())?;
+                f.sync_all()?;
+                std::fs::rename(&tmp, file)?;
+                if let Some(dir) = file.parent() {
+                    std::fs::File::open(dir)?.sync_all()?;
+                }
+                Ok(())
+            })()
+        };
+        if let Err(e) = done {
+            eprintln!("makibad: cannot write {}: {e}", file.display());
+        }
+    }
 }
 
 /// The entries whose key the base refused and whose reopening did not land in the answer's tries
 /// (Issue 629): the write lock was held each time. The tick's `pass` reopens them once it gets
 /// the lock.
 ///
-/// They are kept in makibad's memory, since the ledger cannot be written while the lock is held.
-/// Restart rule: an entry whose reopening had not landed when makibad stopped stays answered,
-/// its command accepted with the outcome not known, as a request ended inside the key press
-/// leaves it; no key is pressed again for it.
+/// The ledger cannot be written while the lock is held, so they are kept in makibad's memory and
+/// in `prompt-reopens.json` beside state.db (Issue 1067). Restart rule: the next makibad reads the
+/// file when its door is made, and its first pass that gets the lock reopens them; no key is
+/// pressed again for them. One lock covers the list, the pass's transactions and the file, so an
+/// answer kept during a pass is never written over. A file that cannot be read is left as it is,
+/// and the entries are then kept in memory only.
 #[derive(Clone, Default)]
-pub struct Reopens(Arc<Mutex<Vec<Reopen>>>);
+pub struct Reopens(Arc<Mutex<Kept>>);
 
 impl Reopens {
+    /// The entries kept in the state folder `state` by an earlier makibad. With no folder (a
+    /// database in memory), they are kept in memory only.
+    fn load(state: &Path) -> Reopens {
+        if state.as_os_str().is_empty() {
+            return Reopens::default();
+        }
+        let file = state.join(REOPENS_FILE);
+        let read = match std::fs::read_to_string(&file) {
+            Ok(text) => serde_json::from_str::<Value>(&text)
+                .map_err(|e| e.to_string())
+                .and_then(|v| {
+                    v.as_array()
+                        .ok_or("not a list".to_string())?
+                        .iter()
+                        .map(|r| Reopen::from_json(r).ok_or(format!("not a record: {r}")))
+                        .collect::<Result<Vec<_>, _>>()
+                }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.to_string()),
+        };
+        match read {
+            Ok(list) => Reopens(Arc::new(Mutex::new(Kept {
+                list,
+                file: Some(file),
+            }))),
+            Err(e) => {
+                eprintln!(
+                    "makibad: cannot read {}: {e}; the prompt entries to reopen are kept in memory only",
+                    file.display()
+                );
+                Reopens::default()
+            }
+        }
+    }
+
     fn push(&self, r: Reopen) {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).push(r);
+        let mut k = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        k.list.push(r);
+        k.save();
     }
 
     /// Reopen every entry kept, each in its own transaction; one that fails stays for the next
     /// pass. With none kept, nothing is written. Returns how many were reopened.
     pub fn pass(&self, w: &StateWriter) -> crate::db::Result<usize> {
-        let kept = std::mem::take(&mut *self.0.lock().unwrap_or_else(|p| p.into_inner()));
+        let mut k = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if k.list.is_empty() {
+            return Ok(0);
+        }
         let mut done = 0;
         let mut first = None;
         let mut left = Vec::new();
-        for r in kept {
+        for r in std::mem::take(&mut k.list) {
             match reopen(w, &r) {
-                Ok(()) => done += 1,
+                Ok(true) => done += 1,
+                Ok(false) => {}
                 Err(e) => {
                     first.get_or_insert(e);
                     left.push(r);
                 }
             }
         }
-        if !left.is_empty() {
-            let mut q = self.0.lock().unwrap_or_else(|p| p.into_inner());
-            left.append(&mut q);
-            *q = left;
-        }
+        k.list = left;
+        k.save();
         match first {
             Some(e) => Err(e),
             None => Ok(done),
