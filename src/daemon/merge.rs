@@ -630,10 +630,11 @@ fn enqueue(program: &str, a: &Attempt, r: &PrRead) -> Outcome {
 
 /// The sentence a landing's notice ends with when the project's clone holds the merge after the
 /// act's fetch (Issue 1210).
-const CLONE_HOLDS: &str = "The project's clone holds it: a worker's git fetch origin sees it now.";
+pub(super) const CLONE_HOLDS: &str =
+    "The project's clone holds it: a worker's git fetch origin sees it now.";
 /// The sentence a landing's notice ends with when it does not (the fetch failed, there is no
 /// clone, or the fetched branch lacks the merge).
-const CLONE_LACKS: &str = "The project's clone does not hold it yet, so a worker's git fetch origin does not see it yet; makibad fetches it again once the PR watch records the landing.";
+pub(super) const CLONE_LACKS: &str = "The project's clone does not hold it yet, so a worker's git fetch origin does not see it yet; makibad fetches it again once the PR watch records the landing.";
 
 /// The merge commit an outcome says landed: `merge_done`'s, or the one GitHub shows for an outcome
 /// read merged.

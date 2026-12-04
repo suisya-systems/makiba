@@ -1439,7 +1439,7 @@ impl PrWatch {
         // and the membership read write nothing, so they share it (Issue 1203).
         let follows = followed(w.conn(), None)?;
         self.scouts(w, &follows)?;
-        self.state_pollers(&follows)?;
+        self.state_pollers(w, &follows)?;
         self.memberships(w, &follows)
     }
 
@@ -1636,8 +1636,9 @@ impl PrWatch {
 
     /// Every followed pull request has one state poller of its generation: one of a task no longer
     /// followed, of another key, or that has ended (its result sent, or crashed) is stopped, and
-    /// the missing ones are started.
-    fn state_pollers(&mut self, follows: &[Followed]) -> Result<()> {
+    /// the missing ones are started, each with the project's clone it fetches a landing into
+    /// (`clone_of`, Issue 1220).
+    fn state_pollers(&mut self, w: &StateWriter, follows: &[Followed]) -> Result<()> {
         let now = follows.to_vec();
         let tasks: Vec<String> = self.states.keys().cloned().collect();
         for task in tasks {
@@ -1652,6 +1653,7 @@ impl PrWatch {
             if self.states.contains_key(&f.task) {
                 continue;
             }
+            let clone = clone_of(w.conn(), &self.repos, &f)?;
             let cancel = Arc::new(AtomicBool::new(false));
             let handle = {
                 let (gh, tx, cancel) =
@@ -1659,7 +1661,7 @@ impl PrWatch {
                 let (interval, f, merge_tx) = (self.interval, f.clone(), self.merge_tx.clone());
                 std::thread::spawn(move || {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        poll_state(&gh, &f, interval, &cancel, &tx, &merge_tx)
+                        poll_state(&gh, &f, clone.as_ref(), interval, &cancel, &tx, &merge_tx)
                     }));
                 })
             };
@@ -2198,6 +2200,59 @@ fn apply_entered(w: &StateWriter, m: &Membership) -> Result<()> {
     })
 }
 
+/// The key a merged read carries, from its poller to `apply_state`, saying whether the project's
+/// clone holds the merge after the poller's fetch (Issue 1220). makibad's own: the read is held in
+/// memory only, and `apply_state` records named fields of it, never this one.
+const CLONE_HOLDS_KEY: &str = "clone_holds";
+
+/// The project's clone (in `repos`) and default branch the state poller of `f` fetches a landing
+/// into (Issue 1220): none when the run's project has no clone folder, or while the pull request's
+/// open act is makibad's direct merge (not a queue act), whose own thread fetches its landing
+/// (Issue 1210): two fetches of one ref at once collide on git's ref lock.
+fn clone_of(c: &Connection, repos: &Path, f: &Followed) -> Result<Option<(PathBuf, String)>> {
+    if f.act
+        && let Some(a) = super::door::act_awaiting(c, &f.repo, f.pr)?
+        && !a.queue
+    {
+        return Ok(None);
+    }
+    let found: Option<(String, String)> = c
+        .query_row(
+            "SELECT p.slug, coalesce(p.default_branch, 'main')
+             FROM runs r JOIN projects p ON p.id = r.project_id WHERE r.task_id = ?1",
+            [&f.task],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(found
+        .map(|(slug, branch)| (repos.join(slug), branch))
+        .filter(|(dir, _)| dir.is_dir()))
+}
+
+/// Fetch the default branch `branch` into the clone `dir` and see `merge` in it (`belt::in_clone`),
+/// on a thread of its own with a cancel flag that is never set, as the merge act does: a `git
+/// fetch` killed while it holds the ref lock would leave the lock behind. Whether the clone holds
+/// the merge; `None` when `cancel` is set first (the fetch then ends on its own, unwaited).
+fn fetch_landing(dir: &Path, branch: &str, merge: &str, cancel: &AtomicBool) -> Option<bool> {
+    let (tx, rx) = channel();
+    let (dir, branch, merge) = (dir.to_path_buf(), branch.to_string(), merge.to_string());
+    std::thread::spawn(move || {
+        let never = AtomicBool::new(false);
+        let _ = tx.send(super::belt::in_clone(&dir, &branch, &merge, &never).is_some());
+    });
+    loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(held) => return Some(held),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Some(false),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if cancel.load(Ordering::SeqCst) {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 /// The arguments of the state read of `f`: `gh pr view`, or, while it has a merge act awaiting
 /// its landing, `gh api graphql` (Issue 434). Both name github.com, whatever `GH_HOST` says.
 fn state_args(f: &Followed) -> Vec<String> {
@@ -2237,9 +2292,14 @@ fn state_args(f: &Followed) -> Vec<String> {
 /// (`f.act`, Issue 434) the read is GraphQL's, and the poller does not return after sending a
 /// merge, a close or a reopen: the loop holds such a read while the attempt is open, so it reads
 /// again on its interval until the loop writes one and stops it.
+///
+/// Issue 1220: a read merged with a merge commit is sent only after the default branch was
+/// fetched into the project's clone (`clone`, when it has one), which the workers' `git fetch
+/// origin` reads; the read carries whether the clone then holds the merge (`CLONE_HOLDS_KEY`).
 fn poll_state(
     gh: &str,
     f: &Followed,
+    clone: Option<&(PathBuf, String)>,
     interval: Duration,
     cancel: &AtomicBool,
     states: &Sender<StateDone>,
@@ -2264,8 +2324,18 @@ fn poll_state(
                         v
                     }
                 });
-                if let Some(v) = read.filter(Value::is_object) {
-                    let state = v["state"].as_str().unwrap_or("");
+                if let Some(mut v) = read.filter(Value::is_object) {
+                    let state = v["state"].as_str().unwrap_or("").to_string();
+                    let state = state.as_str();
+                    if state == "MERGED"
+                        && let (Some(merge), Some((dir, branch))) =
+                            (v["mergeCommit"]["oid"].as_str(), clone)
+                    {
+                        let Some(held) = fetch_landing(dir, branch, merge, cancel) else {
+                            return;
+                        };
+                        v[CLONE_HOLDS_KEY] = json!(held);
+                    }
                     if state == "OPEN" && !closed {
                         let _ = merges.send(MergeRead {
                             f: f.clone(),
@@ -2575,6 +2645,13 @@ fn apply_state(w: &StateWriter, d: &StateDone) -> Result<bool> {
                     format!(
                         "Pull request {repo}#{pr} of task {task} was merged by hand outside makiba's gate (by {by}, at {at}, merge commit {merge}): run the retro and close the task."
                     )
+                };
+                // Issue 1220: whether the project's clone, which the workers fetch, holds the
+                // landing, as the merge act tells it (Issue 1210).
+                let notice = match v[CLONE_HOLDS_KEY].as_bool() {
+                    Some(true) => format!("{notice} {}", super::merge::CLONE_HOLDS),
+                    Some(false) => format!("{notice} {}", super::merge::CLONE_LACKS),
+                    None => notice,
                 };
                 super::verify::notify_secretary(w, Some(task), &notice)?;
                 Ok(true)
