@@ -2493,18 +2493,10 @@ pub(crate) fn up_needs_person_pass(
             Ok((r.get(0)?, r.get(1)?))
         })
         .optional()?;
-    // A clean `up` withdraws the entry of the key step by itself (Issue 696, `up_clean`); the
-    // entry of a failure that stopped `up` it does not.
-    let tail = match subject {
-        "up" => {
-            "Put it to the person with its id; their answer closes it and comes back to you. \
-             If they act without answering, withdraw it with pending withdraw."
-        }
-        _ => {
-            "Put it to the person with its id; their answer closes it and comes back to you. \
-             If they act without answering, a clean makiba up withdraws it by itself."
-        }
-    };
+    // A clean `up` withdraws the entry by itself (`up_clean`): the key step's when that step is
+    // clean (Issue 696), a failure's when `up` runs to its end (Issue 815).
+    let tail = "Put it to the person with its id; their answer closes it and comes back to you. \
+                If they act without answering, a clean makiba up withdraws it by itself.";
     let (entry, body) = match known {
         Some((id, status)) => {
             w.conn().execute(
@@ -2612,7 +2604,8 @@ pub(crate) fn up_entry_open(c: &rusqlite::Connection, subject: &str) -> crate::d
         .is_some())
 }
 
-/// A `makiba up` whose step of `subject` was clean (Issue 696). In the caller's transaction: the
+/// A `makiba up` whose step of `subject` was clean (Issue 696): for `up`, one that ran to its end
+/// (Issue 815). In the caller's transaction: the
 /// entry `up_needs_person` keeps open or escalated for `subject` is withdrawn as makibad's own,
 /// and one notice tells the secretary it was withdrawn and why. Returns the entry's id, or `None`
 /// with nothing written when no such entry is open.
@@ -2630,12 +2623,21 @@ pub(crate) fn up_clean(w: &StateWriter, subject: &str) -> crate::db::Result<Opti
          WHERE id = ?1",
         [id],
     )?;
-    let what = subject.replace('_', " ");
-    let body = format!(
-        "makiba up: the {what} no longer needs the person; pending entry {id} was withdrawn by \
-         makibad: this makiba up's {what} step was clean. Tell the person it is closed; no answer \
-         is needed."
-    );
+    let body = match subject {
+        "up" => format!(
+            "makiba up: makiba up no longer needs the person; pending entry {id} was withdrawn \
+             by makibad: this makiba up ran to its end. Tell the person it is closed; no answer \
+             is needed."
+        ),
+        _ => {
+            let what = subject.replace('_', " ");
+            format!(
+                "makiba up: the {what} no longer needs the person; pending entry {id} was \
+                 withdrawn by makibad: this makiba up's {what} step was clean. Tell the person it \
+                 is closed; no answer is needed."
+            )
+        }
+    };
     notice_untasked(w, crate::spec::AGENT_SECRETARY, &body)?;
     Ok(Some(id))
 }
