@@ -2206,16 +2206,8 @@ fn apply_entered(w: &StateWriter, m: &Membership) -> Result<()> {
 const CLONE_HOLDS_KEY: &str = "clone_holds";
 
 /// The project's clone (in `repos`) and default branch the state poller of `f` fetches a landing
-/// into (Issue 1220): none when the run's project has no clone folder, or while the pull request's
-/// open act is makibad's direct merge (not a queue act), whose own thread fetches its landing
-/// (Issue 1210): two fetches of one ref at once collide on git's ref lock.
+/// into (Issue 1220): none when the run's project has no clone folder.
 fn clone_of(c: &Connection, repos: &Path, f: &Followed) -> Result<Option<(PathBuf, String)>> {
-    if f.act
-        && let Some(a) = super::door::act_awaiting(c, &f.repo, f.pr)?
-        && !a.queue
-    {
-        return Ok(None);
-    }
     let found: Option<(String, String)> = c
         .query_row(
             "SELECT p.slug, coalesce(p.default_branch, 'main')
@@ -2229,16 +2221,16 @@ fn clone_of(c: &Connection, repos: &Path, f: &Followed) -> Result<Option<(PathBu
         .filter(|(dir, _)| dir.is_dir()))
 }
 
-/// Fetch the default branch `branch` into the clone `dir` and see `merge` in it (`belt::in_clone`),
-/// on a thread of its own with a cancel flag that is never set, as the merge act does: a `git
-/// fetch` killed while it holds the ref lock would leave the lock behind. Whether the clone holds
-/// the merge; `None` when `cancel` is set first (the fetch then ends on its own, unwaited).
+/// Fetch the default branch `branch` into the clone `dir` and see `merge` in it
+/// (`merge::landing_in_clone`: one such fetch at a time per clone, the merge act's included, with
+/// a cancel flag that is never set, since a `git fetch` killed while it holds the ref lock would
+/// leave the lock behind), on a thread of its own. Whether the clone holds the merge; `None` when
+/// `cancel` is set first (the fetch then ends on its own, unwaited).
 fn fetch_landing(dir: &Path, branch: &str, merge: &str, cancel: &AtomicBool) -> Option<bool> {
     let (tx, rx) = channel();
     let (dir, branch, merge) = (dir.to_path_buf(), branch.to_string(), merge.to_string());
     std::thread::spawn(move || {
-        let never = AtomicBool::new(false);
-        let _ = tx.send(super::belt::in_clone(&dir, &branch, &merge, &never).is_some());
+        let _ = tx.send(super::merge::landing_in_clone(&dir, &branch, &merge));
     });
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
