@@ -53,9 +53,9 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -2879,6 +2879,57 @@ const BUILT_KEY: &str = "makibaBuiltByMergedPr";
 /// or `{"error": <why the lookup failed>}`. It is makiba's, not a field GitHub answers.
 const OTHERS_KEY: &str = "makibaOtherDependencies";
 
+/// The answers of the read's search by an Issue's number among the merged pull requests (Issue
+/// 1071), kept from one read to the next (Issue 1088), by repository (lowercased `owner/name`):
+/// the window of the newest merged pull requests they were taken under, and the rows each search
+/// answered, by Issue. The window is read most recently updated first with its rows' `updatedAt`,
+/// so any update of a merged pull request since (the only way one comes to name an Issue) changes
+/// it; a changed window drops the repository's answers.
+#[derive(Default)]
+struct NamingCache {
+    repos: BTreeMap<String, Naming>,
+}
+
+/// One repository's entry of `NamingCache`.
+#[derive(Default)]
+struct Naming {
+    /// The window the answers were taken under.
+    window: Vec<Value>,
+    /// The rows each search answered, by Issue.
+    answers: BTreeMap<i64, Vec<Value>>,
+}
+
+impl NamingCache {
+    /// Take `window` as the repository's current one: the answers taken under another are dropped.
+    fn see(&mut self, repo: &str, window: &[Value]) {
+        let e = self.repos.entry(repo.to_lowercase()).or_default();
+        if e.window != window {
+            *e = Naming {
+                window: window.to_vec(),
+                answers: BTreeMap::new(),
+            };
+        }
+    }
+
+    /// The rows the search for `n` answered, if taken under `window`.
+    fn get(&self, repo: &str, window: &[Value], n: i64) -> Option<Vec<Value>> {
+        let e = self.repos.get(&repo.to_lowercase())?;
+        (e.window == window)
+            .then(|| e.answers.get(&n).cloned())
+            .flatten()
+    }
+
+    /// Keep the rows the search for `n` answered, unless the repository's window is no longer
+    /// `window` (another read saw it change while this one searched).
+    fn put(&mut self, repo: &str, window: &[Value], n: i64, rows: Vec<Value>) {
+        if let Some(e) = self.repos.get_mut(&repo.to_lowercase())
+            && e.window == window
+        {
+            e.answers.insert(n, rows);
+        }
+    }
+}
+
 /// A read, or why it failed and whether the project cannot be read at all.
 type ReadResult = std::result::Result<Fetched, (String, bool)>;
 
@@ -3111,6 +3162,8 @@ pub struct Belt {
     fresh: BTreeSet<i64>,
     /// The clone checks under way.
     clones: Option<Job>,
+    /// The answers of the reads' searches by an Issue's number, shared by the reads (Issue 1088).
+    naming: Arc<Mutex<NamingCache>>,
     last_landing: Option<Instant>,
     landing_retry: Duration,
 }
@@ -3131,6 +3184,7 @@ impl Belt {
             reads: BTreeMap::new(),
             fresh: BTreeSet::new(),
             clones: None,
+            naming: Arc::default(),
             last_landing: None,
             landing_retry: Duration::from_millis(
                 std::env::var(LANDING_RETRY_ENV)
@@ -3175,8 +3229,9 @@ impl Belt {
             }
             let waiting = design_waiting(w.conn(), spec.id)?;
             let (gh, repos_dir, id) = (self.gh.clone(), self.repos_dir.clone(), spec.id);
+            let naming = Arc::clone(&self.naming);
             let job = Job::start(through, activation, move |cancel| {
-                let f = read(&gh, &spec, &waiting, &repos_dir, cancel);
+                let f = read(&gh, &spec, &waiting, &repos_dir, &naming, cancel);
                 Outcome {
                     range: Some((spec, f)),
                     clones: Vec::new(),
@@ -3372,8 +3427,15 @@ fn gh_json(gh: &str, args: &[&str], cancel: &AtomicBool) -> std::result::Result<
 }
 
 /// One read, on the job's thread. The error's flag: the project has no GitHub repository (the
-/// range cannot be read at all, `scan_error`).
-fn read(gh: &str, s: &Spec, waiting: &[i64], repos_dir: &Path, cancel: &AtomicBool) -> ReadResult {
+/// range cannot be read at all, `scan_error`). `naming`: the searches' answers kept between reads.
+fn read(
+    gh: &str,
+    s: &Spec,
+    waiting: &[i64],
+    repos_dir: &Path,
+    naming: &Mutex<NamingCache>,
+    cancel: &AtomicBool,
+) -> ReadResult {
     let repo = super::triage::repo_of(&s.slug, s.origin.as_deref(), repos_dir)
         .ok_or_else(|| (format!("project {} has no GitHub repository", s.slug), true))?;
     let host = format!("github.com/{repo}");
@@ -3426,7 +3488,7 @@ fn read(gh: &str, s: &Spec, waiting: &[i64], repos_dir: &Path, cancel: &AtomicBo
                 "--limit",
                 &limit,
                 "--json",
-                "number,title,body,mergedAt",
+                "number,title,body,mergedAt,updatedAt",
             ],
             cancel,
         )
@@ -3445,19 +3507,30 @@ fn read(gh: &str, s: &Spec, waiting: &[i64], repos_dir: &Path, cancel: &AtomicBo
     // The last merged pull requests, as the triage scan reads them for its built check (Issue
     // 782): a window, not a read known to be whole. Each Issue the range could admit that the
     // window does not name as built is then searched for by its number among all merged pull
-    // requests (Issue 1071, as the triage scan after Issue 783).
+    // requests (Issue 1071, as the triage scan after Issue 783). A search's answer is kept until
+    // the window changes (Issue 1088, `NamingCache`).
     let merges = merged(super::triage::RECENT[1])?;
+    let lock = || naming.lock().unwrap_or_else(|e| e.into_inner());
+    lock().see(&repo, &merges);
     for i in &mut open {
         if let Some((pr, _)) = super::triage::built_by(i, &repo, &merges) {
             i[BUILT_KEY] = json!(pr);
         } else if admissible(i)
             && let Some(n) = i["number"].as_i64()
         {
-            let naming = merged(&super::triage::naming_search(n))?;
-            if cancel.load(Ordering::SeqCst) {
-                return Err(("cancelled".into(), false));
-            }
-            if let Some((pr, _)) = super::triage::built_by(i, &repo, &naming) {
+            let kept = lock().get(&repo, &merges, n);
+            let found = match kept {
+                Some(rows) => rows,
+                None => {
+                    let rows = merged(&super::triage::naming_search(n))?;
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err(("cancelled".into(), false));
+                    }
+                    lock().put(&repo, &merges, n, rows.clone());
+                    rows
+                }
+            };
+            if let Some((pr, _)) = super::triage::built_by(i, &repo, &found) {
                 i[BUILT_KEY] = json!(pr);
             }
         }
