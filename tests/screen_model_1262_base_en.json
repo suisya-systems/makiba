@@ -1,0 +1,1691 @@
+{
+  "answers": {
+    "entries": [
+      {
+        "age_s": 1800,
+        "background": null,
+        "heading": "A decision · Issue 14 title",
+        "id": 21,
+        "if_no": null,
+        "if_yes": null,
+        "lines": {
+          "no": "makiba answer 21 no",
+          "yes": "makiba answer 21 yes"
+        },
+        "project": "loom",
+        "question": "Question 21?",
+        "range_id": 1,
+        "recommend": null,
+        "recommended_answer": "yes",
+        "stop_kind": "design",
+        "stop_line": null,
+        "task_id": "r1-14",
+        "why": null
+      },
+      {
+        "age_s": 1200,
+        "background": null,
+        "heading": "A question · Title of task o-5",
+        "id": 22,
+        "if_no": null,
+        "if_yes": null,
+        "lines": {
+          "no": "makiba answer 22 no",
+          "yes": "makiba answer 22 yes"
+        },
+        "project": "weft",
+        "question": "Question 22?",
+        "range_id": null,
+        "recommend": null,
+        "recommended_answer": null,
+        "stop_kind": null,
+        "stop_line": null,
+        "task_id": "o-5",
+        "why": null
+      },
+      {
+        "age_s": 600,
+        "background": null,
+        "heading": "A question",
+        "id": 24,
+        "if_no": null,
+        "if_yes": null,
+        "lines": {
+          "no": "makiba answer 24 no",
+          "yes": "makiba answer 24 yes"
+        },
+        "project": "loom",
+        "question": "Question 24?",
+        "range_id": 3,
+        "recommend": null,
+        "recommended_answer": null,
+        "stop_kind": null,
+        "stop_line": null,
+        "task_id": null,
+        "why": null
+      }
+    ],
+    "with_secretary": 1,
+    "words": {
+      "discuss": "Discuss it first",
+      "discussing": "Discussing"
+    }
+  },
+  "band": {
+    "heading_words": "Whole organization",
+    "more": 0,
+    "more_unattended": 0,
+    "rows": [
+      {
+        "age_s": 1620,
+        "controls": [
+          {
+            "confirm": null,
+            "key": "act.ask_look",
+            "line": "makiba send secretary 'Please look at binary_replaced.'",
+            "words": "Ask the secretary to look"
+          }
+        ],
+        "kind": "binary_replaced",
+        "project": null,
+        "reason": null,
+        "ref": null,
+        "since": "2026-11-24T09:33:00.000Z",
+        "task_id": null,
+        "title": null,
+        "unattended": true,
+        "who": "no_sign",
+        "who_words": [
+          "No sign that anyone is on it"
+        ],
+        "words": "runs a copy other than the one installed"
+      }
+    ],
+    "shown": [
+      {
+        "age_s": 1620,
+        "controls": [
+          {
+            "confirm": null,
+            "key": "act.ask_look",
+            "line": "makiba send secretary 'Please look at binary_replaced.'",
+            "words": "Ask the secretary to look"
+          }
+        ],
+        "kind": "binary_replaced",
+        "project": null,
+        "reason": null,
+        "ref": null,
+        "since": "2026-11-24T09:33:00.000Z",
+        "task_id": null,
+        "title": null,
+        "unattended": true,
+        "who": "no_sign",
+        "who_words": [
+          "No sign that anyone is on it"
+        ],
+        "words": "runs a copy other than the one installed"
+      }
+    ]
+  },
+  "conv": {
+    "age_s": 120,
+    "key": "term.working",
+    "name": "secretary",
+    "since": "2026-11-24T09:58:00.000Z",
+    "state": "ordinary",
+    "term_state": "working",
+    "with_secretary": 1,
+    "words": {
+      "close": "Close the conversation",
+      "in_terminal": "The conversation is in the terminal",
+      "open": "Open the conversation",
+      "secretary": "Secretary",
+      "send_failed": "Not sent: {text}",
+      "sent": "Sent · the secretary is working",
+      "sent_only": "Sent",
+      "sent_text": "Sent: {text}",
+      "size_half": "Half the column",
+      "size_whole": "Whole column",
+      "state": "working",
+      "where": "terminal secretary",
+      "with_secretary": "1 questions with the secretary"
+    }
+  },
+  "failures": {
+    "more": 1,
+    "more_unattended": 0,
+    "rows": [
+      {
+        "age_s": 480,
+        "controls": [
+          {
+            "confirm": null,
+            "key": "act.ask_look",
+            "line": "makiba send secretary 'Please look at launch_failed on task o-3.'",
+            "words": "Ask the secretary to look"
+          },
+          {
+            "confirm": null,
+            "key": "act.history",
+            "line": null,
+            "words": "Show its history"
+          },
+          {
+            "confirm": {
+              "act": "abandon",
+              "id": "o-3",
+              "type_words": "Type o-3 to show its line.",
+              "words": "This abandons the task: its work is not landed, and you are recorded as the one who abandoned it."
+            },
+            "key": "act.abandon",
+            "line": null,
+            "words": "Abandon and close…"
+          }
+        ],
+        "kind": "launch_failed",
+        "project": "felt",
+        "reason": null,
+        "ref": null,
+        "since": "2026-11-24T09:52:00.000Z",
+        "task_id": "o-3",
+        "title": "Title of task o-3",
+        "unattended": true,
+        "who": "no_sign",
+        "who_words": [
+          "No sign that anyone is on it"
+        ],
+        "words": "did not start"
+      },
+      {
+        "age_s": 1500,
+        "controls": [
+          {
+            "confirm": null,
+            "key": "act.ask_look",
+            "line": "makiba send secretary 'Please look at no_status on task r1-15.'",
+            "words": "Ask the secretary to look"
+          },
+          {
+            "confirm": null,
+            "key": "act.history",
+            "line": null,
+            "words": "Show its history"
+          }
+        ],
+        "kind": "no_status",
+        "project": "loom",
+        "reason": null,
+        "ref": "loom#15",
+        "since": "2026-11-24T09:35:00.000Z",
+        "task_id": "r1-15",
+        "title": "Issue 15 title",
+        "unattended": true,
+        "who": "no_sign",
+        "who_words": [
+          "No sign that anyone is on it"
+        ],
+        "words": "silent since it started"
+      },
+      {
+        "age_s": 1560,
+        "controls": [
+          {
+            "confirm": null,
+            "key": "act.ask_look",
+            "line": "makiba send secretary 'Please look at gone on task o-4.'",
+            "words": "Ask the secretary to look"
+          },
+          {
+            "confirm": null,
+            "key": "act.history",
+            "line": null,
+            "words": "Show its history"
+          }
+        ],
+        "kind": "gone",
+        "project": "felt",
+        "reason": null,
+        "ref": null,
+        "since": "2026-11-24T09:34:00.000Z",
+        "task_id": "o-4",
+        "title": "Title of task o-4",
+        "unattended": true,
+        "who": "no_sign",
+        "who_words": [
+          "No sign that anyone is on it"
+        ],
+        "words": "its terminal is gone"
+      },
+      {
+        "age_s": 360,
+        "controls": [
+          {
+            "confirm": null,
+            "key": "act.ask_look",
+            "line": "makiba send secretary 'Please look at launch_failed on task r1-13.'",
+            "words": "Ask the secretary to look"
+          },
+          {
+            "confirm": null,
+            "key": "act.history",
+            "line": null,
+            "words": "Show its history"
+          },
+          {
+            "confirm": {
+              "act": "abandon",
+              "id": "r1-13",
+              "type_words": "Type r1-13 to show its line.",
+              "words": "This abandons the task: its work is not landed, and you are recorded as the one who abandoned it."
+            },
+            "key": "act.abandon",
+            "line": null,
+            "words": "Abandon and close…"
+          }
+        ],
+        "kind": "launch_failed",
+        "project": "loom",
+        "reason": null,
+        "ref": "loom#13",
+        "since": "2026-11-24T09:54:00.000Z",
+        "task_id": "r1-13",
+        "title": "Issue 13 title",
+        "unattended": false,
+        "who": "told",
+        "who_words": [
+          "With the secretary",
+          "told 5 min ago"
+        ],
+        "words": "did not start"
+      }
+    ],
+    "shown": [
+      {
+        "age_s": 480,
+        "controls": [
+          {
+            "confirm": null,
+            "key": "act.ask_look",
+            "line": "makiba send secretary 'Please look at launch_failed on task o-3.'",
+            "words": "Ask the secretary to look"
+          },
+          {
+            "confirm": null,
+            "key": "act.history",
+            "line": null,
+            "words": "Show its history"
+          },
+          {
+            "confirm": {
+              "act": "abandon",
+              "id": "o-3",
+              "type_words": "Type o-3 to show its line.",
+              "words": "This abandons the task: its work is not landed, and you are recorded as the one who abandoned it."
+            },
+            "key": "act.abandon",
+            "line": null,
+            "words": "Abandon and close…"
+          }
+        ],
+        "kind": "launch_failed",
+        "project": "felt",
+        "reason": null,
+        "ref": null,
+        "since": "2026-11-24T09:52:00.000Z",
+        "task_id": "o-3",
+        "title": "Title of task o-3",
+        "unattended": true,
+        "who": "no_sign",
+        "who_words": [
+          "No sign that anyone is on it"
+        ],
+        "words": "did not start"
+      },
+      {
+        "age_s": 1500,
+        "controls": [
+          {
+            "confirm": null,
+            "key": "act.ask_look",
+            "line": "makiba send secretary 'Please look at no_status on task r1-15.'",
+            "words": "Ask the secretary to look"
+          },
+          {
+            "confirm": null,
+            "key": "act.history",
+            "line": null,
+            "words": "Show its history"
+          }
+        ],
+        "kind": "no_status",
+        "project": "loom",
+        "reason": null,
+        "ref": "loom#15",
+        "since": "2026-11-24T09:35:00.000Z",
+        "task_id": "r1-15",
+        "title": "Issue 15 title",
+        "unattended": true,
+        "who": "no_sign",
+        "who_words": [
+          "No sign that anyone is on it"
+        ],
+        "words": "silent since it started"
+      },
+      {
+        "age_s": 1560,
+        "controls": [
+          {
+            "confirm": null,
+            "key": "act.ask_look",
+            "line": "makiba send secretary 'Please look at gone on task o-4.'",
+            "words": "Ask the secretary to look"
+          },
+          {
+            "confirm": null,
+            "key": "act.history",
+            "line": null,
+            "words": "Show its history"
+          }
+        ],
+        "kind": "gone",
+        "project": "felt",
+        "reason": null,
+        "ref": null,
+        "since": "2026-11-24T09:34:00.000Z",
+        "task_id": "o-4",
+        "title": "Title of task o-4",
+        "unattended": true,
+        "who": "no_sign",
+        "who_words": [
+          "No sign that anyone is on it"
+        ],
+        "words": "its terminal is gone"
+      }
+    ],
+    "words": {
+      "heading": "Failures",
+      "more": "1 more",
+      "more_stuck": null
+    }
+  },
+  "one_off": [
+    {
+      "age_s": 480,
+      "history": {
+        "confirm": null,
+        "key": "act.history",
+        "line": null,
+        "words": "Show its history"
+      },
+      "kind": "code",
+      "kind_words": "code task",
+      "project": "felt",
+      "ref": null,
+      "state": "launch_failed",
+      "status": "failed",
+      "task_id": "o-3",
+      "title": "Title of task o-3",
+      "words": "did not start"
+    },
+    {
+      "age_s": 1560,
+      "history": {
+        "confirm": null,
+        "key": "act.history",
+        "line": null,
+        "words": "Show its history"
+      },
+      "kind": "code",
+      "kind_words": "code task",
+      "project": "felt",
+      "ref": null,
+      "state": "anomaly",
+      "status": "in_use",
+      "task_id": "o-4",
+      "title": "Title of task o-4",
+      "words": "its terminal is gone"
+    },
+    {
+      "age_s": 1200,
+      "history": {
+        "confirm": null,
+        "key": "act.history",
+        "line": null,
+        "words": "Show its history"
+      },
+      "kind": "code",
+      "kind_words": "code task",
+      "project": "weft",
+      "ref": null,
+      "state": "needs_you",
+      "status": "in_use",
+      "task_id": "o-5",
+      "title": "Title of task o-5",
+      "words": "needs you"
+    },
+    {
+      "age_s": null,
+      "history": {
+        "confirm": null,
+        "key": "act.history",
+        "line": null,
+        "words": "Show its history"
+      },
+      "kind": "code",
+      "kind_words": "code task",
+      "project": "weft",
+      "ref": null,
+      "state": "other",
+      "status": "suspended",
+      "task_id": "o-2",
+      "title": "Title of task o-2",
+      "words": "suspended until makiba starts again"
+    },
+    {
+      "age_s": 240,
+      "history": {
+        "confirm": null,
+        "key": "act.history",
+        "line": null,
+        "words": "Show its history"
+      },
+      "kind": "code",
+      "kind_words": "code task",
+      "project": "warp",
+      "ref": null,
+      "state": "other",
+      "status": "in_use",
+      "task_id": "o-6",
+      "title": "Title of task o-6",
+      "words": "idle"
+    },
+    {
+      "age_s": 180,
+      "history": {
+        "confirm": null,
+        "key": "act.history",
+        "line": null,
+        "words": "Show its history"
+      },
+      "kind": "code",
+      "kind_words": "code task",
+      "project": "weft",
+      "ref": "weft#7",
+      "state": "other",
+      "status": "in_use",
+      "task_id": "o-1",
+      "title": "Title of task o-1",
+      "words": "working"
+    }
+  ],
+  "one_off_words": {
+    "heading": "One-off tasks",
+    "none": null
+  },
+  "others": [
+    3,
+    2,
+    4
+  ],
+  "others_more": 1,
+  "others_words": {
+    "more": "1 more"
+  },
+  "projects": [
+    {
+      "budget_words": "budget: 3 of 10 used",
+      "heading_words": null,
+      "no_repo_words": null,
+      "proposal": null,
+      "range_id": 1,
+      "range_words": "Approved work #1",
+      "repo": "example-org/loom",
+      "shared_with": [],
+      "slug": "loom",
+      "state_words": "2 need you · 2 failed",
+      "status_words": "in progress",
+      "total_words": "5 tasks in all"
+    },
+    {
+      "budget_words": "budget: 3 of 10 used",
+      "heading_words": null,
+      "no_repo_words": null,
+      "proposal": null,
+      "range_id": 2,
+      "range_words": "Approved work #2",
+      "repo": "example-org/weft",
+      "shared_with": [],
+      "slug": "weft",
+      "state_words": "1 need you",
+      "status_words": "needs your approval",
+      "total_words": "5 tasks in all"
+    },
+    {
+      "budget_words": null,
+      "heading_words": null,
+      "no_repo_words": null,
+      "proposal": null,
+      "range_id": null,
+      "range_words": null,
+      "repo": "example-org/felt",
+      "shared_with": [],
+      "slug": "felt",
+      "state_words": "2 failed",
+      "status_words": null,
+      "total_words": null
+    },
+    {
+      "budget_words": "budget: 3 of 10 used",
+      "heading_words": null,
+      "no_repo_words": null,
+      "proposal": null,
+      "range_id": 5,
+      "range_words": "Approved work #5",
+      "repo": "example-org/warp",
+      "shared_with": [],
+      "slug": "warp",
+      "state_words": null,
+      "status_words": "in progress",
+      "total_words": "5 tasks in all"
+    },
+    {
+      "budget_words": null,
+      "heading_words": null,
+      "no_repo_words": "No repository recorded for this project",
+      "proposal": null,
+      "range_id": null,
+      "range_words": null,
+      "repo": null,
+      "shared_with": [],
+      "slug": "bare",
+      "state_words": null,
+      "status_words": null,
+      "total_words": null
+    }
+  ],
+  "projects_words": {
+    "heading": "All repositories"
+  },
+  "pull_requests": [
+    {
+      "also_words": null,
+      "ci": "failed",
+      "merge_order": [],
+      "merge_state": "blocked",
+      "merge_state_words": "GitHub blocks its merge",
+      "merged_by": null,
+      "pr": 102,
+      "projects": [
+        "loom"
+      ],
+      "ref": "loom#102",
+      "repo": "example-org/loom",
+      "state": "open",
+      "task_id": "r1-11",
+      "title": "PR 102",
+      "words": "checks failed"
+    },
+    {
+      "also_words": null,
+      "ci": "running",
+      "merge_order": [],
+      "merge_state": null,
+      "merge_state_words": null,
+      "merged_by": null,
+      "pr": 101,
+      "projects": [
+        "loom"
+      ],
+      "ref": "loom#101",
+      "repo": "example-org/loom",
+      "state": "open",
+      "task_id": "r1-12",
+      "title": "PR 101",
+      "words": "checks running"
+    },
+    {
+      "also_words": null,
+      "ci": "passed",
+      "merge_order": [],
+      "merge_state": null,
+      "merge_state_words": null,
+      "merged_by": null,
+      "pr": 103,
+      "projects": [
+        "loom"
+      ],
+      "ref": "loom#103",
+      "repo": "example-org/loom",
+      "state": "open",
+      "task_id": "r1-14",
+      "title": "PR 103",
+      "words": "checks passed"
+    },
+    {
+      "also_words": null,
+      "ci": null,
+      "merge_order": [],
+      "merge_state": null,
+      "merge_state_words": null,
+      "merged_by": null,
+      "pr": 104,
+      "projects": [
+        "weft"
+      ],
+      "ref": "weft#104",
+      "repo": "example-org/weft",
+      "state": "open",
+      "task_id": "o-1",
+      "title": "PR 104",
+      "words": "open"
+    },
+    {
+      "also_words": null,
+      "ci": null,
+      "merge_order": [],
+      "merge_state": null,
+      "merge_state_words": null,
+      "merged_by": null,
+      "pr": 106,
+      "projects": [
+        "loom"
+      ],
+      "ref": "loom#106",
+      "repo": "example-org/loom",
+      "state": "closed",
+      "task_id": "r1-18",
+      "title": "PR 106",
+      "words": "closed outside makiba"
+    },
+    {
+      "also_words": null,
+      "ci": "passed",
+      "merge_order": [],
+      "merge_state": null,
+      "merge_state_words": null,
+      "merged_by": null,
+      "pr": 105,
+      "projects": [
+        "loom"
+      ],
+      "ref": "loom#105",
+      "repo": "example-org/loom",
+      "state": "merged",
+      "task_id": "r1-10",
+      "title": "PR 105",
+      "words": "through the gate"
+    }
+  ],
+  "pull_requests_words": {
+    "heading": "Pull requests",
+    "none": null
+  },
+  "ranges": [
+    {
+      "active": [
+        {
+          "age_s": 3600,
+          "detail": null,
+          "did_not_start": true,
+          "issue": 13,
+          "place": "in_work",
+          "pr": null,
+          "pr_title": null,
+          "ref": "loom#13",
+          "task_id": "r1-13",
+          "title": "Issue 13 title",
+          "words": "did not start"
+        },
+        {
+          "age_s": 1500,
+          "detail": null,
+          "did_not_start": false,
+          "issue": 15,
+          "place": "in_work",
+          "pr": null,
+          "pr_title": null,
+          "ref": "loom#15",
+          "task_id": "r1-15",
+          "title": "Issue 15 title",
+          "words": "silent since it started"
+        },
+        {
+          "age_s": 3600,
+          "detail": null,
+          "did_not_start": false,
+          "issue": 14,
+          "place": "waiting_person",
+          "pr": null,
+          "pr_title": null,
+          "ref": "loom#14",
+          "task_id": "r1-14",
+          "title": "Issue 14 title",
+          "words": "needs you"
+        },
+        {
+          "age_s": 3600,
+          "detail": null,
+          "did_not_start": false,
+          "issue": 11,
+          "place": "in_work",
+          "pr": null,
+          "pr_title": null,
+          "ref": "loom#11",
+          "task_id": "r1-11",
+          "title": "Issue 11 title",
+          "words": "being worked on"
+        },
+        {
+          "age_s": 3600,
+          "detail": "checks running",
+          "did_not_start": false,
+          "issue": 12,
+          "place": "review",
+          "pr": null,
+          "pr_title": null,
+          "ref": "loom#12",
+          "task_id": "r1-12",
+          "title": "Issue 12 title",
+          "words": "in review"
+        }
+      ],
+      "approve": null,
+      "band": {
+        "cells": [
+          "landed",
+          "in_work",
+          "review",
+          "did_not_start",
+          "waiting_person",
+          "in_work",
+          "not_in",
+          "skipped",
+          "closed"
+        ]
+      },
+      "budget_words": "budget: 3 of 10 used",
+      "change": {
+        "confirm": null,
+        "key": "range.change",
+        "line": null,
+        "words": "Ask to change it"
+      },
+      "did_not_start": 1,
+      "groups": {
+        "folded": [
+          {
+            "count": 1,
+            "issues": [
+              10
+            ],
+            "key": "place.merged",
+            "words": "merged"
+          },
+          {
+            "count": 1,
+            "issues": [
+              18
+            ],
+            "key": "place.closed",
+            "words": "closed, not merged"
+          },
+          {
+            "count": 1,
+            "issues": [
+              16
+            ],
+            "key": "place.not_started",
+            "words": "not started"
+          },
+          {
+            "count": 1,
+            "issues": [
+              17
+            ],
+            "key": "place.skipped",
+            "words": "skipped"
+          }
+        ],
+        "open": [
+          {
+            "count": 1,
+            "issues": [
+              14
+            ],
+            "key": "place.needs_you",
+            "words": "needs you"
+          },
+          {
+            "count": 1,
+            "issues": [
+              13
+            ],
+            "key": "fail.did_not_start",
+            "words": "did not start"
+          },
+          {
+            "count": 1,
+            "issues": [
+              12
+            ],
+            "key": "place.in_review",
+            "words": "in review"
+          },
+          {
+            "count": 2,
+            "issues": [
+              11,
+              15
+            ],
+            "key": "place.working.long",
+            "words": "being worked on"
+          }
+        ]
+      },
+      "heading": "Approved work #1",
+      "id": 1,
+      "items": [
+        {
+          "age_s": 3600,
+          "detail": null,
+          "did_not_start": false,
+          "issue": 10,
+          "place": "landed",
+          "pr": null,
+          "pr_title": null,
+          "ref": "loom#10",
+          "task_id": "r1-10",
+          "title": "Issue 10 title",
+          "words": "merged"
+        },
+        {
+          "age_s": 3600,
+          "detail": null,
+          "did_not_start": false,
+          "issue": 11,
+          "place": "in_work",
+          "pr": null,
+          "pr_title": null,
+          "ref": "loom#11",
+          "task_id": "r1-11",
+          "title": "Issue 11 title",
+          "words": "being worked on"
+        },
+        {
+          "age_s": 3600,
+          "detail": "checks running",
+          "did_not_start": false,
+          "issue": 12,
+          "place": "review",
+          "pr": null,
+          "pr_title": null,
+          "ref": "loom#12",
+          "task_id": "r1-12",
+          "title": "Issue 12 title",
+          "words": "in review"
+        },
+        {
+          "age_s": 3600,
+          "detail": null,
+          "did_not_start": true,
+          "issue": 13,
+          "place": "in_work",
+          "pr": null,
+          "pr_title": null,
+          "ref": "loom#13",
+          "task_id": "r1-13",
+          "title": "Issue 13 title",
+          "words": "did not start"
+        },
+        {
+          "age_s": 3600,
+          "detail": null,
+          "did_not_start": false,
+          "issue": 14,
+          "place": "waiting_person",
+          "pr": null,
+          "pr_title": null,
+          "ref": "loom#14",
+          "task_id": "r1-14",
+          "title": "Issue 14 title",
+          "words": "needs you"
+        },
+        {
+          "age_s": 1500,
+          "detail": null,
+          "did_not_start": false,
+          "issue": 15,
+          "place": "in_work",
+          "pr": null,
+          "pr_title": null,
+          "ref": "loom#15",
+          "task_id": "r1-15",
+          "title": "Issue 15 title",
+          "words": "silent since it started"
+        },
+        {
+          "age_s": 3600,
+          "detail": null,
+          "did_not_start": false,
+          "issue": 16,
+          "place": "not_in",
+          "pr": null,
+          "pr_title": null,
+          "ref": "loom#16",
+          "task_id": null,
+          "title": "Issue 16 title",
+          "words": "not started"
+        },
+        {
+          "age_s": 3600,
+          "detail": null,
+          "did_not_start": false,
+          "issue": 17,
+          "place": "skipped",
+          "pr": null,
+          "pr_title": null,
+          "ref": "loom#17",
+          "task_id": null,
+          "title": "Issue 17 title",
+          "words": "skipped"
+        },
+        {
+          "age_s": 3600,
+          "detail": null,
+          "did_not_start": false,
+          "issue": 18,
+          "place": "closed",
+          "pr": null,
+          "pr_title": null,
+          "ref": "loom#18",
+          "task_id": "r1-18",
+          "title": "Issue 18 title",
+          "words": "closed, not merged"
+        }
+      ],
+      "lines": {
+        "end": "makiba range end 1",
+        "hold": "makiba range pause 1",
+        "resume": null
+      },
+      "open_runs": 5,
+      "open_runs_words": "5 tasks not closed",
+      "place_order": [
+        "landed",
+        "closed",
+        "waiting_person",
+        "review",
+        "in_work",
+        "not_in",
+        "skipped"
+      ],
+      "places": {},
+      "project": "loom",
+      "proposal": null,
+      "selected": true,
+      "status": "active",
+      "status_words": "in progress",
+      "terms": {
+        "approval_mode": "human",
+        "approved_at": "2026-11-21T08:00:00.000Z",
+        "approved_by": "person",
+        "at_once": 2,
+        "brief_head": "Brief of range 1.",
+        "budget": {
+          "fixes": 3,
+          "hours": null,
+          "tasks": 10
+        },
+        "design_ahead": false,
+        "ended_reason": null,
+        "follow_ups": "inside",
+        "issues": [
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18
+        ],
+        "takes": null,
+        "used": {
+          "counted": 3,
+          "hours": 5.0,
+          "tasks": 5
+        }
+      },
+      "total_words": "5 tasks in all"
+    },
+    {
+      "active": [],
+      "approve": null,
+      "band": {
+        "cells": []
+      },
+      "budget_words": "budget: 3 of 10 used",
+      "change": {
+        "confirm": null,
+        "key": "range.change",
+        "line": null,
+        "words": "Ask to change it"
+      },
+      "did_not_start": 0,
+      "groups": {
+        "folded": [
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.merged",
+            "words": "merged"
+          },
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.closed",
+            "words": "closed, not merged"
+          },
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.not_started",
+            "words": "not started"
+          },
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.skipped",
+            "words": "skipped"
+          }
+        ],
+        "open": [
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.needs_you",
+            "words": "needs you"
+          },
+          {
+            "count": 0,
+            "issues": [],
+            "key": "fail.did_not_start",
+            "words": "did not start"
+          },
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.in_review",
+            "words": "in review"
+          },
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.working.long",
+            "words": "being worked on"
+          }
+        ]
+      },
+      "heading": "Approved work #2",
+      "id": 2,
+      "items": [],
+      "lines": {
+        "end": null,
+        "hold": null,
+        "resume": null
+      },
+      "open_runs": 0,
+      "open_runs_words": null,
+      "place_order": [
+        "landed",
+        "closed",
+        "waiting_person",
+        "review",
+        "in_work",
+        "not_in",
+        "skipped"
+      ],
+      "places": {},
+      "project": "weft",
+      "proposal": {
+        "approves_under": null,
+        "not_now": [],
+        "read_at": "2026-11-24T09:30:00.000Z",
+        "read_complete": true,
+        "read_id": 72,
+        "replaces": null,
+        "would_start": []
+      },
+      "selected": false,
+      "status": "proposed",
+      "status_words": "needs your approval",
+      "terms": {
+        "approval_mode": "human",
+        "approved_at": "2026-11-22T08:00:00.000Z",
+        "approved_by": "person",
+        "at_once": 2,
+        "brief_head": "Brief of range 2.",
+        "budget": {
+          "fixes": 3,
+          "hours": null,
+          "tasks": 10
+        },
+        "design_ahead": false,
+        "ended_reason": null,
+        "follow_ups": "inside",
+        "issues": [],
+        "takes": null,
+        "used": {
+          "counted": 3,
+          "hours": 5.0,
+          "tasks": 5
+        }
+      },
+      "total_words": "5 tasks in all"
+    },
+    {
+      "active": [],
+      "approve": null,
+      "band": {
+        "cells": [
+          "not_in"
+        ]
+      },
+      "budget_words": "budget: 3 of 10 used",
+      "change": {
+        "confirm": null,
+        "key": "range.change",
+        "line": null,
+        "words": "Ask to change it"
+      },
+      "did_not_start": 0,
+      "groups": {
+        "folded": [
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.merged",
+            "words": "merged"
+          },
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.closed",
+            "words": "closed, not merged"
+          },
+          {
+            "count": 1,
+            "issues": [
+              19
+            ],
+            "key": "place.not_started",
+            "words": "not started"
+          },
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.skipped",
+            "words": "skipped"
+          }
+        ],
+        "open": [
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.needs_you",
+            "words": "needs you"
+          },
+          {
+            "count": 0,
+            "issues": [],
+            "key": "fail.did_not_start",
+            "words": "did not start"
+          },
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.in_review",
+            "words": "in review"
+          },
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.working.long",
+            "words": "being worked on"
+          }
+        ]
+      },
+      "heading": "Approved work #3",
+      "id": 3,
+      "items": [
+        {
+          "age_s": 3600,
+          "detail": null,
+          "did_not_start": false,
+          "issue": 19,
+          "place": "not_in",
+          "pr": null,
+          "pr_title": null,
+          "ref": "loom#19",
+          "task_id": null,
+          "title": "Issue 19 title",
+          "words": "not started"
+        }
+      ],
+      "lines": {
+        "end": "makiba range end 3",
+        "hold": null,
+        "resume": "makiba range resume 3"
+      },
+      "open_runs": 0,
+      "open_runs_words": null,
+      "place_order": [
+        "landed",
+        "closed",
+        "waiting_person",
+        "review",
+        "in_work",
+        "not_in",
+        "skipped"
+      ],
+      "places": {},
+      "project": "loom",
+      "proposal": null,
+      "selected": false,
+      "status": "paused",
+      "status_words": "on hold",
+      "terms": {
+        "approval_mode": "human",
+        "approved_at": "2026-11-23T08:00:00.000Z",
+        "approved_by": "person",
+        "at_once": 2,
+        "brief_head": "Brief of range 3.",
+        "budget": {
+          "fixes": 3,
+          "hours": null,
+          "tasks": 10
+        },
+        "design_ahead": false,
+        "ended_reason": null,
+        "follow_ups": "inside",
+        "issues": [
+          19
+        ],
+        "takes": null,
+        "used": {
+          "counted": 3,
+          "hours": 5.0,
+          "tasks": 5
+        }
+      },
+      "total_words": "5 tasks in all"
+    },
+    {
+      "active": [],
+      "approve": null,
+      "band": {
+        "cells": [
+          "landed"
+        ]
+      },
+      "budget_words": "budget: 3 of 10 used",
+      "change": null,
+      "did_not_start": 0,
+      "groups": {
+        "folded": [
+          {
+            "count": 1,
+            "issues": [
+              20
+            ],
+            "key": "place.merged",
+            "words": "merged"
+          },
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.closed",
+            "words": "closed, not merged"
+          },
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.not_started",
+            "words": "not started"
+          },
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.skipped",
+            "words": "skipped"
+          }
+        ],
+        "open": [
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.needs_you",
+            "words": "needs you"
+          },
+          {
+            "count": 0,
+            "issues": [],
+            "key": "fail.did_not_start",
+            "words": "did not start"
+          },
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.in_review",
+            "words": "in review"
+          },
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.working.long",
+            "words": "being worked on"
+          }
+        ]
+      },
+      "heading": "Approved work #4",
+      "id": 4,
+      "items": [
+        {
+          "age_s": 3600,
+          "detail": null,
+          "did_not_start": false,
+          "issue": 20,
+          "place": "landed",
+          "pr": null,
+          "pr_title": null,
+          "ref": "weft#20",
+          "task_id": "r4-20",
+          "title": "Issue 20 title",
+          "words": "merged"
+        }
+      ],
+      "lines": {
+        "end": null,
+        "hold": null,
+        "resume": null
+      },
+      "open_runs": 0,
+      "open_runs_words": null,
+      "place_order": [
+        "landed",
+        "closed",
+        "waiting_person",
+        "review",
+        "in_work",
+        "not_in",
+        "skipped"
+      ],
+      "places": {},
+      "project": "weft",
+      "proposal": null,
+      "selected": false,
+      "status": "ended",
+      "status_words": "ended",
+      "terms": {
+        "approval_mode": "human",
+        "approved_at": "2026-11-23T08:00:00.000Z",
+        "approved_by": "person",
+        "at_once": 2,
+        "brief_head": "Brief of range 4.",
+        "budget": {
+          "fixes": 3,
+          "hours": null,
+          "tasks": 10
+        },
+        "design_ahead": false,
+        "ended_reason": null,
+        "follow_ups": "inside",
+        "issues": [
+          20
+        ],
+        "takes": null,
+        "used": {
+          "counted": 3,
+          "hours": 5.0,
+          "tasks": 5
+        }
+      },
+      "total_words": "5 tasks in all"
+    },
+    {
+      "active": [],
+      "approve": null,
+      "band": {
+        "cells": []
+      },
+      "budget_words": "budget: 3 of 10 used",
+      "change": {
+        "confirm": null,
+        "key": "range.change",
+        "line": null,
+        "words": "Ask to change it"
+      },
+      "did_not_start": 0,
+      "groups": {
+        "folded": [
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.merged",
+            "words": "merged"
+          },
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.closed",
+            "words": "closed, not merged"
+          },
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.not_started",
+            "words": "not started"
+          },
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.skipped",
+            "words": "skipped"
+          }
+        ],
+        "open": [
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.needs_you",
+            "words": "needs you"
+          },
+          {
+            "count": 0,
+            "issues": [],
+            "key": "fail.did_not_start",
+            "words": "did not start"
+          },
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.in_review",
+            "words": "in review"
+          },
+          {
+            "count": 0,
+            "issues": [],
+            "key": "place.working.long",
+            "words": "being worked on"
+          }
+        ]
+      },
+      "heading": "Approved work #5",
+      "id": 5,
+      "items": [],
+      "lines": {
+        "end": "makiba range end 5",
+        "hold": "makiba range pause 5",
+        "resume": null
+      },
+      "open_runs": 0,
+      "open_runs_words": null,
+      "place_order": [
+        "landed",
+        "closed",
+        "waiting_person",
+        "review",
+        "in_work",
+        "not_in",
+        "skipped"
+      ],
+      "places": {},
+      "project": "warp",
+      "proposal": null,
+      "selected": false,
+      "status": "active",
+      "status_words": "in progress",
+      "terms": {
+        "approval_mode": "human",
+        "approved_at": "2026-11-23T08:00:00.000Z",
+        "approved_by": "person",
+        "at_once": 2,
+        "brief_head": "Brief of range 5.",
+        "budget": {
+          "fixes": 3,
+          "hours": null,
+          "tasks": 10
+        },
+        "design_ahead": false,
+        "ended_reason": null,
+        "follow_ups": "inside",
+        "issues": [],
+        "takes": null,
+        "used": {
+          "counted": 3,
+          "hours": 5.0,
+          "tasks": 5
+        }
+      },
+      "total_words": "5 tasks in all"
+    }
+  ],
+  "ready": {
+    "held": [],
+    "left_out_not_listed": 0,
+    "left_out_not_listed_words": null,
+    "not_listed": 0,
+    "not_listed_words": null,
+    "not_ready": [],
+    "rows": [
+      {
+        "also_words": null,
+        "clause_id": "G2",
+        "issue": 30,
+        "lines": [
+          {
+            "line": "makiba send secretary 'Please take up example-org/weft#30.'",
+            "project": "weft",
+            "words": "Ask to start"
+          }
+        ],
+        "no_goal": false,
+        "projects": [
+          "weft"
+        ],
+        "ref": "weft#30",
+        "repo": "example-org/weft",
+        "size_words": "size M (estimate)",
+        "suggested": false,
+        "title": "Candidate 30",
+        "why": "priority"
+      },
+      {
+        "also_words": null,
+        "clause_id": "G1",
+        "issue": 31,
+        "lines": [
+          {
+            "line": "makiba send secretary 'Please take up example-org/weft#31.'",
+            "project": "weft",
+            "words": "Ask to start"
+          }
+        ],
+        "no_goal": false,
+        "projects": [
+          "weft"
+        ],
+        "ref": "weft#31",
+        "repo": "example-org/weft",
+        "size_words": null,
+        "suggested": false,
+        "title": null,
+        "why": "priority"
+      }
+    ],
+    "scanned_at": "2026-11-24T09:41:00.000Z",
+    "state": "listed",
+    "truncated": [],
+    "unranked": [],
+    "words": "2 Issues, not yet approved"
+  },
+  "top": {
+    "failed": 5,
+    "failed_in": {
+      "felt": 2,
+      "loom": 2,
+      "organization": 1
+    },
+    "heartbeat_age_s": 3,
+    "needs_you": 3,
+    "needs_you_in": [
+      "loom",
+      "weft"
+    ],
+    "organization": "makiba",
+    "running": true,
+    "unattended": 4,
+    "words": {
+      "failed": "Failed 5",
+      "needs_you": "Needs you 3",
+      "running": "Running · updated 3 s ago",
+      "unattended": "unattended 4"
+    }
+  },
+  "views": {
+    "failures": {
+      "count": 5,
+      "mark": "failed",
+      "mark_words": "5 failed",
+      "words": "Failures"
+    },
+    "issues": {
+      "count": 2,
+      "mark": null,
+      "mark_words": null,
+      "not_ready": 0,
+      "not_ready_words": null,
+      "unchecked": 0,
+      "unchecked_words": null,
+      "words": "Issues to start"
+    },
+    "one_off": {
+      "count": 6,
+      "mark": "failed",
+      "mark_words": "2 failed",
+      "words": "One-off tasks"
+    },
+    "pull_requests": {
+      "count": 6,
+      "mark": "failed",
+      "mark_words": "checks failed: 1",
+      "words": "Pull requests"
+    }
+  },
+  "views_words": {
+    "heading": "Views",
+    "history": "Task history"
+  }
+}
