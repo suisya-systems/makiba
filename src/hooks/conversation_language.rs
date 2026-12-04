@@ -1,5 +1,6 @@
-//! `makiba hook conversation-language` (Issue 1018): a `UserPromptSubmit` and `PostToolUse` hook
-//! on the secretary. On every turn and after every tool call it adds one line naming the
+//! `makiba hook conversation-language` (Issue 1018): a `UserPromptSubmit`, `PostToolUse` and
+//! `PostToolUseFailure` (Issue 1048) hook on the secretary. On every turn, after every tool call
+//! that ran and after one that failed, it adds one line naming the
 //! organization's `conversation_language` to the secretary's context, so that a reply to the
 //! person written after a run of English tool output, agents' messages or a brief stays in that
 //! language. Issue 770 holds only the first reply after a launch.
