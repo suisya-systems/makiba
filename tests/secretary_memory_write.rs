@@ -1,6 +1,6 @@
 //! Issue 930: the secretary can write its own memory folder, and only that one. The settings
-//! `makibad` writes for a secretary launch name `<config>/projects/<slug of its working
-//! folder>/memory` in `sandbox.filesystem.allowWrite` and as `autoMemoryDirectory`; nothing else
+//! `makibad` writes for a secretary launch name `<state>/memory/<slug of its working folder>`
+//! (Issue 1056) in `sandbox.filesystem.allowWrite` and as `autoMemoryDirectory`; nothing else
 //! under Claude Code's configuration folder is writable (its siblings, the transcript folder
 //! above it, `projects` and the configuration folder itself), and no deny shadows the folder.
 //!
@@ -98,11 +98,12 @@ impl Org {
             .collect()
     }
 
+    /// `<state>/memory/<slug>`, outside `<config>/projects` (Issue 1056).
     fn memory(&self) -> PathBuf {
-        self.config()
-            .join("projects")
-            .join(Self::slug(&self.secretary))
+        self.root
+            .join("state")
             .join("memory")
+            .join(Self::slug(&self.secretary))
     }
 
     fn list(&self, at: &[&str]) -> Vec<PathBuf> {

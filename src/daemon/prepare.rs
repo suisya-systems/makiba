@@ -126,25 +126,62 @@ fn make_tmp_dir(settings: &Path, id: i64) -> std::result::Result<PathBuf, String
     Ok(dir)
 }
 
-/// The secretary's memory folder for the working folder `workplace`, made (Issue 930); `None`,
-/// said on standard error, when it has no place or cannot be made.
-fn secretary_memory(workplace: &Path) -> Option<PathBuf> {
-    let Some(dir) = agents::claude_code::memory_dir(workplace) else {
-        eprintln!(
-            "makibad: no Claude Code configuration folder; the secretary's memory stays read-only"
-        );
-        return None;
-    };
-    match std::fs::create_dir_all(&dir) {
-        Ok(()) => Some(dir),
+/// The secretary's memory folder for the working folder `workplace`, under the state folder
+/// above `settings`, made (Issues 930, 1056); `None`, said on standard error, when it cannot be
+/// made.
+///
+/// Made for the first time, it starts as a copy of the folder Claude Code kept the memory in
+/// before (`<config>/projects/<slug>/memory`), when there is one; that folder is left as it is.
+/// The copy is made beside it and renamed into place, so a copy cut short is made again at the
+/// next launch, and a folder already there is never copied over.
+fn secretary_memory(settings: &Path, workplace: &Path) -> Option<PathBuf> {
+    let state = settings.parent().unwrap_or(Path::new("."));
+    let made = agents::claude_code::memory_dir(state, workplace).and_then(|dir| {
+        let old = agents::claude_code::default_memory_dir(workplace).filter(|o| o.is_dir());
+        if let Some(old) = old.filter(|_| !dir.exists()) {
+            copy_memory(&old, &dir)?;
+        }
+        std::fs::create_dir_all(&dir)
+            .map(|()| dir.clone())
+            .map_err(|e| std::io::Error::other(format!("{}: {e}", dir.display())))
+    });
+    match made {
+        Ok(dir) => Some(dir),
         Err(e) => {
-            eprintln!(
-                "makibad: the secretary's memory folder {}: {e}; it stays read-only",
-                dir.display()
-            );
+            eprintln!("makibad: the secretary's memory folder: {e}; it stays read-only");
             None
         }
     }
+}
+
+/// Copy the memory folder `old` to `dir` (Issue 1056): into `<dir>.partial` first, then renamed.
+fn copy_memory(old: &Path, dir: &Path) -> std::io::Result<()> {
+    let mut partial = dir.as_os_str().to_owned();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+    let shown =
+        |p: &Path, e: std::io::Error| std::io::Error::other(format!("{}: {e}", p.display()));
+    if partial.exists() {
+        std::fs::remove_dir_all(&partial).map_err(|e| shown(&partial, e))?;
+    }
+    copy_tree(old, &partial).map_err(|e| shown(old, e))?;
+    std::fs::rename(&partial, dir).map_err(|e| shown(dir, e))
+}
+
+/// Copy the folders and plain files under `from` into `to`; anything else is left out.
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
 }
 
 pub struct Prepare {
@@ -528,10 +565,11 @@ impl Prepare {
         // `CLAUDE_CODE_TMPDIR` name it in the settings and in the launch's environment.
         let tmp = make_tmp_dir(&self.places.settings, l.id)?;
         write_dirs.push(tmp.clone());
-        // The secretary's own memory folder (Issue 930), and nothing else under Claude Code's
-        // configuration folder. A folder that cannot be made leaves the launch as before.
+        // The secretary's own memory folder (Issues 930, 1056), under makibad's state folder;
+        // nothing under Claude Code's configuration folder is writable. A folder that cannot be
+        // made leaves the launch as before.
         let memory = if role == Role::Secretary {
-            secretary_memory(&workplace)
+            secretary_memory(&self.places.settings, &workplace)
         } else {
             None
         };

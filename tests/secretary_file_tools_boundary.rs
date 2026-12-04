@@ -105,11 +105,12 @@ impl Org {
             .collect()
     }
 
+    /// `<state>/memory/<slug>`, outside `<config>/projects` (Issue 1056).
     fn memory(&self) -> PathBuf {
-        self.config()
-            .join("projects")
-            .join(Self::slug(&self.secretary))
+        self.root
+            .join("state")
             .join("memory")
+            .join(Self::slug(&self.secretary))
     }
 
     /// The launch's own temporary folder, as the settings' `env` names it.

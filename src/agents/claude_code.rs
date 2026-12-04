@@ -186,9 +186,17 @@ pub fn config_dir() -> Option<PathBuf> {
     std::path::absolute(config).ok()
 }
 
-/// The secretary's own memory folder (Issue 930): `<config>/projects/<slug of its working
-/// folder>/memory`, the folder Claude Code keeps a project's memory in by default.
-pub fn memory_dir(folder: &Path) -> Option<PathBuf> {
+/// The secretary's own memory folder (Issues 930, 1056): `<state>/memory/<slug of its working
+/// folder>` under makibad's state folder `state`, made absolute. Not Claude Code's default
+/// place under `<config>/projects`: its sandbox denies writing `<config>/projects` itself, and
+/// that deny wins over a nested `allowWrite`, so Bash could not write a memory folder there.
+pub fn memory_dir(state: &Path, folder: &Path) -> io::Result<PathBuf> {
+    std::path::absolute(state.join("memory").join(project_slug(folder)))
+}
+
+/// The folder Claude Code keeps a project's memory in by default, `<config>/projects/<slug of
+/// its working folder>/memory`: where the secretary's memory was before Issue 1056.
+pub fn default_memory_dir(folder: &Path) -> Option<PathBuf> {
     Some(
         config_dir()?
             .join("projects")
