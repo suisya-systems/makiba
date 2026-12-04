@@ -424,10 +424,7 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
         take_kept(w, &dir).map_err(|e| (ErrorKind::Internal, e))
     }) {
         Ok(taken) => remove_kept(&taken),
-        Err((_, e)) => eprintln!(
-            "makiba up: the failures kept beside the ledger were not taken in: {e}; they stay \
-             for the next makiba up"
-        ),
+        Err((_, e)) => say_not_taken(&e),
     }
     // Issue 590: outside the ledger's lock, so ssh-keygen never lengthens a hold of it. Every agent
     // runs in a terminal of a base on this machine, of this organization or of another that may
@@ -1817,6 +1814,41 @@ fn remove_kept(taken: &Taken) {
     }
 }
 
+/// The line `up` says when the records kept beside the ledger were not taken in.
+fn say_not_taken(e: &str) {
+    eprintln!(
+        "makiba up: the failures kept beside the ledger were not taken in: {e}; they stay for \
+         the next makiba up"
+    );
+}
+
+/// `take_kept` in a savepoint of the caller's transaction (Issue 836): on its error whatever it
+/// wrote is rolled back (a take-in mark without its notice would make every later `up` skip that
+/// record), the error is said on stderr, and nothing is taken, so the caller still writes its own
+/// record. An error of the savepoint itself is returned.
+fn take_kept_or_none(w: &StateWriter, dir: &Path) -> Result<Taken, Failure> {
+    let sql = |q: &str| {
+        w.conn()
+            .execute_batch(q)
+            .map_err(|e| (ErrorKind::Internal, format!("cannot write state.db: {e}")))
+    };
+    sql("SAVEPOINT take_kept")?;
+    match take_kept(w, dir) {
+        Ok(taken) => {
+            sql("RELEASE take_kept")?;
+            Ok(taken)
+        }
+        Err(e) => {
+            sql("ROLLBACK TO take_kept; RELEASE take_kept")?;
+            say_not_taken(&e);
+            Ok(Taken {
+                kept: None,
+                names: Vec::new(),
+            })
+        }
+    }
+}
+
 /// A failure that stopped `up` (Issue 695): the line it printed, `printed`, reaches the next
 /// secretary and the person as a notice and the escalated entry of subject `up`, with the stall
 /// line when a stalled `makibad` holds the lock. In the ledger when it can be written (not beside
@@ -1844,7 +1876,7 @@ fn record_failure(printed: String) {
              ledger's write lock"
         )),
         None => with_ledger_for(&dir, FAILURE_WAIT, |w| {
-            let taken = take_kept(w, &dir).map_err(|e| (ErrorKind::Internal, e))?;
+            let taken = take_kept_or_none(w, &dir)?;
             daemon::door::up_needs_person(w, "up", &lines, None)
                 .map_err(|e| (ErrorKind::Internal, e.to_string()))?;
             Ok(taken)
