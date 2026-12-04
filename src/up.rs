@@ -407,15 +407,8 @@ fn core_environment(session: &str) -> Result<(), Failure> {
         base::CoreEnvironment::Lacks { pid, gaps } => Err((
             ErrorKind::Unavailable,
             format!(
-                "the core of session {session} (pid {pid}) does not carry the environment \
-                 `makiba up` gives the core: {}. Its terminals would not find makiba's base \
-                 configuration or the person's keys (Issue 1229). It was started with another \
-                 environment: by another client (herdr-app's connect starts a core when none \
-                 listens at its socket), by a `makiba up` before Issue 1229, or before the key \
-                 paths or the configuration folder changed. Stop it with `{exe} down \
-                 --stop-base`, keep herdr-app or whatever started it from starting one again \
-                 meanwhile, then run `{exe} up` again. {stopped}",
-                gaps.join("; ")
+                "{} {stopped}",
+                base::lacks_environment(session, pid, &gaps, &exe)
             ),
         )),
         base::CoreEnvironment::Unreadable { pid, error } => Err((

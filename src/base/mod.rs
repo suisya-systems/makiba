@@ -74,6 +74,22 @@ pub enum CoreEnvironment {
     NoPid,
 }
 
+/// What `makiba up` says of a core of `session`, served by `pid`, whose environment has `gaps`
+/// against the one `Base::start` gives the core (Issue 1236): the cause and the way out, naming
+/// makiba by `exe`. Here, since it names the base's own client.
+pub fn lacks_environment(session: &str, pid: u32, gaps: &[String], exe: &str) -> String {
+    format!(
+        "the core of session {session} (pid {pid}) does not carry the environment `makiba up` \
+         gives the core: {}. Its terminals would not find makiba's base configuration or the \
+         person's keys (Issue 1229). It was started with another environment: by another client \
+         (herdr-app's connect starts a core when none listens at its socket), by a `makiba up` \
+         before Issue 1229, or before the key paths or the configuration folder changed. Stop it \
+         with `{exe} down --stop-base`, keep herdr-app or whatever started it from starting one \
+         again meanwhile, then run `{exe} up` again.",
+        gaps.join("; ")
+    )
+}
+
 /// The environment of the core listening at `session`'s socket against the one `Base::start`
 /// gives the core. The process is the one the kernel names (`SO_PEERCRED`); where it names none
 /// (a test endpoint), the one the core names (`server.status`). Only Linux shows a process's
