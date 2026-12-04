@@ -126,7 +126,11 @@ this start (`boot`) not yet started is **run**:
 3. Otherwise `ahead` = the numbers of the entries with a position smaller than its own (from the
    queue's own snapshot). The pull request is then **read again** (diff review round 2: it may
    have been updated and queued again while the pages were read): anything step 2 names, or
-   another node, base or entry id than the first read's, is `not_sent`. Then
+   another node, base or entry id than the first read's, is `not_sent`. **Re-listing** (Issue
+   633): the read again must show the position the listing shows for the pull request (both
+   known), since an entry may have moved ahead between the two reads; else the queue is listed
+   again and `ahead` taken from the new listing, at most three listings (`QUEUE_LISTINGS`). Still
+   differing after the third, every entry of the last listing but its own counts as ahead. Then
    `DEQUEUE_MUTATION` `mutation($id:ID!){dequeuePullRequest(input:{id:$id}){mergeQueueEntry{id}}}`
    with the pull request's node id [unverified: the input `id` is the pull request's].
 4. Data for the mutation: outcome `dequeued`. GraphQL errors of a `DEFINITIVE_GRAPHQL` type with no
