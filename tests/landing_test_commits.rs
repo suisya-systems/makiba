@@ -371,9 +371,13 @@ impl Org {
             .unwrap();
     }
 
-    /// `pr opened` of `o/<slug>#pr` at `head` for `task`, as the secretary records it.
+    /// `pr opened` of `o/<slug>#pr` at `head` for `task`, as the secretary records it; the pull
+    /// request is from the task's branch `makiba/<task>`.
     fn opened(&self, p: &Project, pr: i64, head: &str, task: &str) {
         p.publish(pr, head);
+        let mut v = view(&p.slug, pr, head, None);
+        v["headRefName"] = json!(format!("makiba/{task}"));
+        p.answer(pr, &v);
         let r = self.door.handle(
             Some(&self.secretary),
             "pr",

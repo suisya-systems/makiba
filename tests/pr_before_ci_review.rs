@@ -102,11 +102,12 @@ fn commit_in(dir: &Path, msg: &str, files: &[(&str, &str)]) -> String {
     git(dir, &["rev-parse", "HEAD"])
 }
 
-fn view(name: &str, pr: i64, head: &str) {
+/// The answer of the stand-in's `pr view <n>` for `o/<name>`, from the head branch `branch`.
+fn view(name: &str, pr: i64, head: &str, branch: &str) {
     let dir = root().join("answers").join(name);
     std::fs::create_dir_all(&dir).unwrap();
     let v = json!({"number": pr, "url": format!("https://github.com/o/{name}/pull/{pr}"),
-                   "baseRefName": "main", "headRefOid": head});
+                   "baseRefName": "main", "headRefOid": head, "headRefName": branch});
     std::fs::write(dir.join(format!("view.{pr}")), v.to_string()).unwrap();
 }
 
@@ -136,7 +137,7 @@ fn a_head_other_than_the_pull_requests_own_is_refused() {
     git(&origin, &["checkout", "-q", "-b", "feature"]);
     let head = commit_in(&origin, "fix: no test", &[("src.txt", "fixed\n")]);
     git(&origin, &["update-ref", "refs/pull/3/head", &head]);
-    view(name, 3, &head);
+    view(name, 3, &head, "makiba/t1");
 
     let db = tmp.path().join("state.db");
     let w = StateWriter::open(&db).unwrap();
@@ -278,7 +279,7 @@ fn an_update_whose_base_is_the_branch_itself_does_not_hide_the_test_commit() {
 
     let m = commit_in(&worktree, DECLARES, &[("tests/adds.rs", TEST_RS)]);
     commit_in(&worktree, "fix: the fix", &[("file.txt", "fixed\n")]);
-    view(task, 1, &m);
+    view(task, 1, &m, &branch);
     let r = door.handle(
         Some(&secretary),
         "pr",

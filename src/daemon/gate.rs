@@ -3017,22 +3017,43 @@ pub fn github_repo_of(url: &str, repo: &str, pr: i64) -> Option<String> {
 /// if it still fails, is `Fault::Unavailable`; an answer that is not what was asked is
 /// `Fault::Refused`.
 pub fn pr_view_read(program: &str, repo: &str, pr: i64) -> Result<(String, String, String), Fault> {
+    let (url, base, head, _) = view_fields(program, repo, pr, false)?;
+    Ok((url, base, head))
+}
+
+/// `pr_view_read` with the PR's head branch too (`headRefName`, Issue 1189): what the `pr` verb
+/// reads. The merge gate's read keeps its fields.
+pub fn pr_view_branch_read(
+    program: &str,
+    repo: &str,
+    pr: i64,
+) -> Result<(String, String, String, String), Fault> {
+    let (url, base, head, branch) = view_fields(program, repo, pr, true)?;
+    Ok((url, base, head, branch.unwrap_or_default()))
+}
+
+fn view_fields(
+    program: &str,
+    repo: &str,
+    pr: i64,
+    branch: bool,
+) -> Result<(String, String, String, Option<String>), Fault> {
     let n = pr.to_string();
-    let args = [
-        "pr",
-        "view",
-        &n,
-        "--repo",
-        repo,
-        "--json",
-        "number,url,baseRefName,headRefOid",
-    ];
+    let fields = if branch {
+        "number,url,baseRefName,headRefOid,headRefName"
+    } else {
+        "number,url,baseRefName,headRefOid"
+    };
+    let args = ["pr", "view", &n, "--repo", repo, "--json", fields];
     let out = with_tries(|| gh_try(program, &args, "gh pr view failed"))?;
     let v: Value = serde_json::from_str(out.trim())
         .map_err(|e| Fault::Refused(format!("gh pr view answered no JSON: {e}")))?;
     let field = |k: &str| v[k].as_str().map(String::from);
+    let head_branch = field("headRefName");
     match (field("url"), field("baseRefName"), field("headRefOid")) {
-        (Some(url), Some(base), Some(head)) => Ok((url, base, head)),
+        (Some(url), Some(base), Some(head)) if !branch || head_branch.is_some() => {
+            Ok((url, base, head, head_branch))
+        }
         _ => Err(Fault::Refused(format!("gh pr view answered {v}"))),
     }
 }
