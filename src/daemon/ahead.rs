@@ -346,16 +346,9 @@ fn dep(c: &Connection, waiting: &str, issue: i64, task: &str) -> rusqlite::Resul
         if status != "completed" {
             continue;
         }
-        let (m, l) = landing(c, &lander)?;
-        if m.is_some() && l.is_some() {
-            in_clone_id = c.query_row(
-                "SELECT min(e.id) FROM events e JOIN runs r ON r.id = e.run_id
-                 WHERE r.task_id = ?1 AND e.kind = 'landed_in_clone'
-                   AND json_extract(e.payload_json, '$.merge_commit') = ?2",
-                rusqlite::params![lander, l.as_ref().and_then(|l| l["merge_commit"].as_str())],
-                |r| r.get(0),
-            )?;
-            (landed_by, merged, in_clone) = (Some(lander), m, l);
+        // The clone record's id is that of the record `landing` chose (Issue 1022).
+        if let (Some(m), Some((id, l))) = landing(c, &lander)? {
+            (landed_by, merged, in_clone, in_clone_id) = (Some(lander), Some(m), Some(l), Some(id));
             break;
         }
     }
@@ -388,18 +381,22 @@ fn dep(c: &Connection, waiting: &str, issue: i64, task: &str) -> rusqlite::Resul
 }
 
 /// The merge of the current pull request of `task` (`pr_merged`) and its record in the clone
-/// (`landed_in_clone`), each when recorded.
-fn landing(c: &Connection, task: &str) -> rusqlite::Result<(Option<Value>, Option<Value>)> {
+/// (`landed_in_clone`, with its event id), each when recorded.
+type Landing = (Option<Value>, Option<(i64, Value)>);
+
+fn landing(c: &Connection, task: &str) -> rusqlite::Result<Landing> {
     // The landing of its current pull request only (`belt::current_pr_sql`, Issue 345): a merge
     // of another, replaced since or of another repository with the same number, is not this
     // task's landing.
-    let payload = |sql: &str, key: &str| -> rusqlite::Result<Option<Value>> {
-        let p: Option<String> = c.query_row(sql, [task, key], |r| r.get(0)).optional()?;
-        Ok(p.and_then(|p| serde_json::from_str(&p).ok()))
+    let payload = |sql: &str, key: &str| -> rusqlite::Result<Option<(i64, Value)>> {
+        let p: Option<(i64, String)> = c
+            .query_row(sql, [task, key], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        Ok(p.and_then(|(id, p)| serde_json::from_str(&p).ok().map(|v| (id, v))))
     };
     let merged = payload(
         &format!(
-            "SELECT e.payload_json FROM events e JOIN runs r ON r.id = e.run_id
+            "SELECT e.id, e.payload_json FROM events e JOIN runs r ON r.id = e.run_id
              WHERE r.task_id = ?1 AND e.kind = 'pr_merged' AND ?2 = '' AND {}
              ORDER BY e.id LIMIT 1",
             super::belt::is_current_pr_sql(
@@ -409,10 +406,11 @@ fn landing(c: &Connection, task: &str) -> rusqlite::Result<(Option<Value>, Optio
             )
         ),
         "",
-    )?;
+    )?
+    .map(|(_, m)| m);
     let in_clone = match merged.as_ref().and_then(|m| m["merge_commit"].as_str()) {
         Some(merge) => payload(
-            "SELECT e.payload_json FROM events e JOIN runs r ON r.id = e.run_id
+            "SELECT e.id, e.payload_json FROM events e JOIN runs r ON r.id = e.run_id
              WHERE r.task_id = ?1 AND e.kind = 'landed_in_clone'
                AND json_extract(e.payload_json, '$.merge_commit') = ?2
              ORDER BY e.id LIMIT 1",
@@ -422,18 +420,18 @@ fn landing(c: &Connection, task: &str) -> rusqlite::Result<(Option<Value>, Optio
         // only its record of this pull request (`repo` and `pr`, Issue 345) is this landing's.
         None => match merged.as_ref() {
             Some(m) => {
-                let p: Option<String> = c
+                let p: Option<(i64, String)> = c
                     .query_row(
-                        "SELECT e.payload_json FROM events e JOIN runs r ON r.id = e.run_id
+                        "SELECT e.id, e.payload_json FROM events e JOIN runs r ON r.id = e.run_id
                          WHERE r.task_id = ?1 AND e.kind = 'landed_in_clone'
                            AND lower(json_extract(e.payload_json, '$.repo')) = lower(?2)
                            AND json_extract(e.payload_json, '$.pr') = ?3
                          ORDER BY e.id DESC LIMIT 1",
                         rusqlite::params![task, m["repo"].as_str(), m["pr"].as_i64()],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
-                p.and_then(|p| serde_json::from_str(&p).ok())
+                p.and_then(|(id, p)| serde_json::from_str(&p).ok().map(|v| (id, v)))
             }
             None => None,
         },
