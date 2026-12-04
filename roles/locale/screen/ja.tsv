@@ -59,6 +59,7 @@ tab.history	作業の経過
 tab.instructions	作業の指示文
 tab.mark_failed	失敗 {n}
 tab.mark_needs_you	判断待ち {n}
+tab.mark_checks_failed	CI 失敗 {n}
 answer.title	判断待ち
 answer.kind_decision	判断
 answer.kind_question	質問

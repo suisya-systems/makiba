@@ -62,6 +62,7 @@ tab.history	Task history
 tab.instructions	Instructions
 tab.mark_failed	{n} failed
 tab.mark_needs_you	{n} need you
+tab.mark_checks_failed	checks failed: {n}
 answer.title	Needs your answer
 answer.kind_decision	A decision
 answer.kind_question	A question

@@ -19,7 +19,9 @@
 //! between two passes longer than `STALL`, or a pass that itself took that long), a key the dialog
 //! step pressed into it (the first `KEYS_RESTART`), and its one grace: a launch at `launched`
 //! whose screen shows a dialog of the policy list when the timeout is reached is given one more
-//! timeout, for the dialog step to answer it. The time makibad was down still counts.
+//! timeout, for the dialog step to answer it. The time makibad was not subscribed to the base is
+//! not counted (Issue 1202): a launch's clock starts no earlier than this process's subscription,
+//! whose start Resync records what its terminal reports then.
 
 use super::dialogs::Decision;
 use crate::agents;
@@ -85,6 +87,9 @@ pub struct Verify {
     restarted: Option<String>,
     /// Per spawn id: when its one grace began (a known dialog on the screen at the timeout).
     graced: BTreeMap<String, String>,
+    /// When this process's subscription to the base was recorded, as the database writes times
+    /// (Issue 1202): what a terminal did before it is recorded by the start Resync, dated then.
+    subscribed: Option<String>,
 }
 
 impl Verify {
@@ -95,7 +100,14 @@ impl Verify {
             last: None,
             restarted: None,
             graced: BTreeMap::new(),
+            subscribed: None,
         }
+    }
+
+    /// This process's subscription was recorded at `at` (the database's clock): no launch's clock
+    /// starts before it.
+    pub fn subscribed_at(&mut self, at: String) {
+        self.subscribed = Some(at);
     }
 
     /// One pass over the launches at `launched` and `dialog_passed`, at most once a second.
@@ -214,7 +226,8 @@ impl Verify {
                        AND julianday(e.occurred_at) <= s.start + ?2 / 86400000.0),
                     CAST((julianday('now') - s.start) * 86400000 AS INTEGER)
              FROM (SELECT max(julianday(?3), COALESCE(julianday(?4), 0),
-                              COALESCE(julianday(?5), 0), COALESCE(julianday(?6), 0)) AS start) s",
+                              COALESCE(julianday(?5), 0), COALESCE(julianday(?6), 0),
+                              COALESCE(julianday(?7), 0)) AS start) s",
             params![
                 row.spawn,
                 self.timeout.as_millis() as i64,
@@ -222,6 +235,7 @@ impl Verify {
                 self.restarted,
                 self.graced.get(&row.spawn),
                 keyed,
+                self.subscribed,
             ],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?)
@@ -799,6 +813,53 @@ mod tests {
         v.pass(&w, &Stub::new(), &BTreeMap::new(), Instant::now())
             .unwrap();
         assert!(v.restarted.is_some());
+    }
+
+    /// Issue 1202: a launch's clock starts no earlier than this process's subscription. A launch
+    /// 10 s past a 5 s timeout, the subscription now: a working status recorded now verifies it.
+    #[test]
+    fn the_subscription_starts_the_clock_and_its_record_verifies() {
+        let (_d, w) = org("dialog_passed", 10_000);
+        record(&w, "terminal_status", "s1", json!({"state": "working"}));
+        let mut v = Verify::new(Duration::from_secs(5));
+        v.subscribed_at(now_text(&w).unwrap());
+        v.pass(&w, &Stub::new(), &BTreeMap::new(), Instant::now())
+            .unwrap();
+        assert_eq!(
+            one::<String>(&w, "SELECT stage FROM run_launch"),
+            "verified"
+        );
+    }
+
+    /// Issue 1202: with no record, the launch waits one timeout from the subscription, then fails.
+    #[test]
+    fn with_no_record_a_launch_fails_one_timeout_after_the_subscription() {
+        let (_d, w) = org("dialog_passed", 10_000);
+        let mut v = Verify::new(Duration::from_secs(5));
+        v.subscribed_at(now_text(&w).unwrap());
+        v.pass(&w, &Stub::new(), &BTreeMap::new(), Instant::now())
+            .unwrap();
+        assert_eq!(
+            one::<String>(&w, "SELECT stage FROM run_launch"),
+            "dialog_passed"
+        );
+        v.subscribed_at(ago(&w, 6_000));
+        v.next = Instant::now();
+        v.pass(&w, &Stub::new(), &BTreeMap::new(), Instant::now())
+            .unwrap();
+        assert_eq!(one::<String>(&w, "SELECT stage FROM run_launch"), "failed");
+    }
+
+    /// Issue 1202: a working status recorded after the subscription's timeout does not verify.
+    #[test]
+    fn a_record_after_the_subscriptions_timeout_does_not_verify() {
+        let (_d, w) = org("dialog_passed", 10_000);
+        record(&w, "terminal_status", "s1", json!({"state": "working"}));
+        let mut v = Verify::new(Duration::from_secs(5));
+        v.subscribed_at(ago(&w, 6_000));
+        v.pass(&w, &Stub::new(), &BTreeMap::new(), Instant::now())
+            .unwrap();
+        assert_eq!(one::<String>(&w, "SELECT stage FROM run_launch"), "failed");
     }
 
     /// The stand-in whose list waits `.1` and whose read with no history is its whole screen.
