@@ -41,7 +41,7 @@ pub const PLACE_ORDER: [&str; 7] = [
 ];
 
 /// The anomaly rules the screen has words for, and so the kinds a fixed sentence may name.
-const RULES: [(&str, &str); 10] = [
+const RULES: [(&str, &str); 11] = [
     ("no_status", "fail.silent"),
     ("gone", "fail.gone"),
     ("error", "fail.error"),
@@ -52,6 +52,7 @@ const RULES: [(&str, &str); 10] = [
     ("secretary_gone", "fail.secretary_gone"),
     ("secretary_still", "fail.secretary_still"),
     ("binary_replaced", "fail.replaced"),
+    ("holding_unreadable", "fail.unreadable_folder"),
 ];
 
 fn parse(text: &'static str) -> Vec<(&'static str, &'static str)> {

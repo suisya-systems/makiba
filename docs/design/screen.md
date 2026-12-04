@@ -280,6 +280,7 @@ The table is the English column of the wording table of 2.2: one key per thing s
 | `fail.secretary_gone` | The secretary's terminal is gone | Anomaly `secretary_gone` | "Failures" | |
 | `fail.secretary_still` | The secretary has not moved | Anomaly `secretary_still` | "Failures" | |
 | `fail.replaced` | runs a copy other than the one installed | Anomaly `binary_replaced` (`src/daemon/exe.rs`): the running `makibad`'s executable differs in content (SHA-256) from the file now at its path; raised once per process, cleared at the next start. The digest tells different, not older | "Failures" | |
+| `fail.unreadable_folder` | cannot read a folder of files it is deleting | Anomaly `holding_unreadable` (`src/daemon/anomalies.rs`, Issue 726): a holding folder that `makibad` has not read or listed through for the set wait (600 s); its `task_id` is null, so it is a row of the whole organization. The Japanese is the owner's (Issue 1060) | "Failures" (the band of the whole organization) | |
 | `who.nobody` | Nobody is on it | 4.1, "nobody is acting" | "Failures" | |
 | `who.no_sign` | No sign that anyone is on it | 4.1, no record of handling | "Failures" | |
 | `who.secretary` | With the secretary | 4.1 | "Failures" | |
@@ -607,7 +608,7 @@ The fixture: `status.json` is one object of `makiba status --json` and `events.j
 | A repository registered by several projects | `projects[]` with the same `repo`, case aside. A row with only a repository is one row over every repository, counted once, written with the first of its projects by name and "also under" the others; under one of its projects' filters it is written with that slug and counted in that project's numbers. A project's view heading names the others ("shared with harbor") | Derivable (section 2, "After Issue 415") |
 | `project#N` | The slug (`projects[].slug`) and the number | Derivable; the slug is unique in the organization |
 | The per-repository counts of the top line and the sidebar | The same rows as the totals, grouped by their project | Derivable |
-| A failure of the whole organization | A row with no project: an anomaly with a null `task_id` (`binary_replaced`), `secretary_gone`, `secretary_still`, a silent `makibad` (`makibad.running`), a failed scan (`next_work.status` `error`, which spans every repository) | Given; it is counted as "organization" in the top line, comes first in "Failures", and is shown under every filter, never hidden by one |
+| A failure of the whole organization | A row with no project: an anomaly with a null `task_id` (`binary_replaced`, `holding_unreadable`), `secretary_gone`, `secretary_still`, a silent `makibad` (`makibad.running`), a failed scan (`next_work.status` `error`, which spans every repository) | Given; it is counted as "organization" in the top line, comes first in "Failures", and is shown under every filter, never hidden by one |
 | A row of a closed run (a pull request merged today) | `task_id` of `pr_merged` to its range's project, as "The project of a row" says; for a one-off task, `repo` of `pr_merged` to every project of that repository; the run itself is no longer in `runs[]` | Derivable from the events |
 
 **Behind the tabs**
