@@ -514,9 +514,28 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
         println!("resumed: {}", resumed.join(" "));
     }
     if daemon_running(&dir)? {
-        match stalled(&dir) {
+        let stall = stalled(&dir);
+        match stall {
             Some((pid, age)) => println!("{}", stall_line(pid, age)),
             None => println!("makibad: already running"),
+        }
+        // Issue 1034: makibad takes approval-key.log in only at its start, so a line written while
+        // it keeps running is taken in here, by the same take-in; one not taken stays for later.
+        // No writer is opened when there is no file, nor beside a stalled makibad.
+        let log = dir.join(daemon::approval_key_log::LOG);
+        if stall.is_none() && std::fs::symlink_metadata(&log).is_ok() {
+            match with_ledger(&dir, |w| {
+                daemon::approval_key_log::take_in(w, &dir).map_err(|e| (ErrorKind::Internal, e))
+            }) {
+                Ok(0) => {}
+                Ok(n) => {
+                    println!("makiba up: {n} line(s) of approval-key.log taken into the ledger")
+                }
+                Err((_, e)) => eprintln!(
+                    "makiba up: approval-key.log was not taken into the ledger: {e}; it stays \
+                     for the next makiba up or makibad start"
+                ),
+            }
         }
         if secretary {
             // The running makibad's secretary pass takes the row up (Issue 46): it launches one
