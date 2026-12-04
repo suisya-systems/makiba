@@ -1430,6 +1430,11 @@ pub fn helper_changes(
 /// folder listed or globbed, a module in neither tree, any symlink in either tree) and a git that
 /// fails keep every helper: the list is then as before. A data file name built in code is not
 /// seen (the approved known limit).
+///
+/// Issue 1260: when every declared file is a JavaScript file under `tests/` (`.js`, `.mjs`,
+/// `.cjs`), the references are read by `js_walk` in a strict accepted form instead, and a helper
+/// is referred to when the walk reaches it or its file name (with its extension) appears in the
+/// text of a file the walk scanned; any form it cannot read keeps every helper.
 pub fn referred_helpers(
     repo: &Path,
     base: &str,
@@ -1438,6 +1443,16 @@ pub fn referred_helpers(
     based: &mut Vec<Change>,
 ) {
     if based.is_empty() {
+        return;
+    }
+    if !manifest.is_empty() && manifest.iter().all(|m| js_root(m)) {
+        let Some((seen, texts)) = js_walk(repo, base, head, manifest) else {
+            return;
+        };
+        based.retain(|c| {
+            let name = c.path.rsplit('/').next().unwrap_or(&c.path);
+            seen.contains(&c.path) || texts.iter().any(|t| t.contains(name))
+        });
         return;
     }
     let Some((seen, texts)) = module_walk(repo, base, head, manifest) else {
@@ -1549,6 +1564,216 @@ fn module_walk(
         }
     }
     Some((seen, texts))
+}
+
+/// Issue 1260: a declared path the JavaScript walk starts from: a `.js`, `.mjs` or `.cjs` file
+/// under `tests/`.
+fn js_root(path: &str) -> bool {
+    path.starts_with("tests/") && [".js", ".mjs", ".cjs"].iter().any(|e| path.ends_with(e))
+}
+
+/// Node's built-in modules, which a bare specifier may name without `node:` (Node loads a
+/// built-in before any package of that name).
+const NODE_BUILTINS: [&str; 41] = [
+    "assert",
+    "async_hooks",
+    "buffer",
+    "child_process",
+    "cluster",
+    "console",
+    "constants",
+    "crypto",
+    "dgram",
+    "diagnostics_channel",
+    "dns",
+    "domain",
+    "events",
+    "fs",
+    "http",
+    "http2",
+    "https",
+    "inspector",
+    "module",
+    "net",
+    "os",
+    "path",
+    "perf_hooks",
+    "process",
+    "punycode",
+    "querystring",
+    "readline",
+    "repl",
+    "stream",
+    "string_decoder",
+    "sys",
+    "timers",
+    "tls",
+    "trace_events",
+    "tty",
+    "url",
+    "util",
+    "v8",
+    "vm",
+    "worker_threads",
+    "zlib",
+];
+
+/// Issue 1260: the files under `tests/` the declared JavaScript tests reach and the texts of the
+/// ones scanned; `None` when the references cannot be read or a git fails. The reading is a
+/// strict accepted form of the raw text (no lexer: comments and strings are read too). Every
+/// word `require`, `import` and `export` must be one of `require(L)`, `import(L)`, `import L`,
+/// `import <bindings> from L`, `import.meta`, `export default|const|let|var|function|class|async`,
+/// `export {..};`, `export {..} from L`, `export * [as n] from L`, where `L` is a quoted literal
+/// with no quote, backslash or newline inside; a word that loads code or lists a folder
+/// (`createRequire`, `readdir`, `glob`, `eval`, `Function` and the like) is not read. A relative
+/// specifier into `tests/` is followed (the exact path, then with `.js`, `.mjs`, `.cjs`, `.json`,
+/// then `/index.*`), one out of `tests/` is not (as the Rust walk does not read the crate under
+/// test), a bare one is read only as `node:*` or a built-in name. Not read either: a reached file
+/// of another kind than `.js`, `.mjs`, `.cjs` (scanned) or `.json` (not scanned), a
+/// `package.json` under `tests/`, any symlink in either tree, a file that is no regular file or
+/// not UTF-8, a relative specifier into `tests/` that names no file in either tree.
+fn js_walk(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    manifest: &[String],
+) -> Option<(BTreeSet<String>, Vec<String>)> {
+    let (th, tb) = (tree(repo, head).ok()?, tree(repo, base).ok()?);
+    if manifest.iter().any(|r| !th.contains_key(r)) {
+        return None;
+    }
+    let trees = [&th, &tb];
+    if trees.iter().any(|t| {
+        t.iter().any(|(p, (mode, _))| {
+            mode == "120000" || (p.starts_with("tests/") && p.ends_with("/package.json"))
+        })
+    }) {
+        return None;
+    }
+    const LIT: &str = r#"(?:'([^'"\\\n]*)'|"([^'"\\\n]*)")"#;
+    let shapes: Vec<regex::Regex> = [
+        format!(r"^require\s*\(\s*{LIT}\s*\)"),
+        format!(r"^import\s*\(\s*{LIT}\s*\)"),
+        format!(r"^import\s*{LIT}"),
+        format!(r"^import\s*[A-Za-z0-9_$\s{{}},*]+?\s*from\s*{LIT}"),
+        r"^import\.meta(?:[^A-Za-z0-9_$]|$)".to_string(),
+        r"^export\s+(?:default|const|let|var|function|class|async)(?:[^A-Za-z0-9_$]|$)".to_string(),
+        r"^export\s*\{[A-Za-z0-9_$\s,]*\}\s*;".to_string(),
+        format!(r"^export\s*\{{[A-Za-z0-9_$\s,]*\}}\s*from\s*{LIT}"),
+        format!(r"^export\s*\*\s*(?:as\s+[A-Za-z0-9_$]+\s+)?from\s*{LIT}"),
+    ]
+    .iter()
+    .map(|p| regex::Regex::new(p).expect("a valid pattern"))
+    .collect();
+    let word = regex::Regex::new(r"[A-Za-z0-9_$]+").expect("a valid pattern");
+    const REFUSED: [&str; 9] = [
+        "createRequire",
+        "readdir",
+        "readdirSync",
+        "opendir",
+        "opendirSync",
+        "glob",
+        "globSync",
+        "eval",
+        "Function",
+    ];
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut texts: Vec<String> = Vec::new();
+    let mut queue: Vec<String> = manifest.to_vec();
+    while let Some(path) = queue.pop() {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let scan = [".js", ".mjs", ".cjs"].iter().any(|e| path.ends_with(e));
+        if !scan && !path.ends_with(".json") {
+            return None;
+        }
+        for t in trees {
+            let Some((mode, obj)) = t.get(&path) else {
+                continue;
+            };
+            if mode != "100644" && mode != "100755" {
+                return None;
+            }
+            if !scan {
+                continue;
+            }
+            let text = git(repo, &["cat-file", "blob", obj]).ok()?;
+            if text.contains('\u{fffd}') {
+                return None;
+            }
+            let mut specs: Vec<String> = Vec::new();
+            for w in word.find_iter(&text) {
+                if REFUSED.contains(&w.as_str()) {
+                    return None;
+                }
+                if !matches!(w.as_str(), "require" | "import" | "export") {
+                    continue;
+                }
+                let rest = &text[w.start()..];
+                let cap = shapes.iter().find_map(|s| s.captures(rest))?;
+                if let Some(s) = cap.get(1).or_else(|| cap.get(2)) {
+                    specs.push(s.as_str().to_string());
+                }
+            }
+            for s in specs {
+                queue.extend(js_resolve(&path, &s, &th, &tb)?);
+            }
+            texts.push(text);
+        }
+    }
+    Some((seen, texts))
+}
+
+/// Issue 1260: the files under `tests/` that specifier `spec`, written in `from`, may load;
+/// `None` when it cannot be read.
+fn js_resolve(from: &str, spec: &str, th: &Tree, tb: &Tree) -> Option<Vec<String>> {
+    if !(spec.starts_with("./") || spec.starts_with("../")) {
+        if let Some(name) = spec.strip_prefix("node:") {
+            return (!name.is_empty()).then(Vec::new);
+        }
+        let name = spec.split('/').next().unwrap_or(spec);
+        return NODE_BUILTINS.contains(&name).then(Vec::new);
+    }
+    let mut parts: Vec<&str> = from.split('/').collect();
+    parts.pop();
+    for part in spec.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            p => parts.push(p),
+        }
+    }
+    let path = parts.join("/");
+    if path != "tests" && !path.starts_with("tests/") {
+        // Out of `tests/`: not followed.
+        return Some(Vec::new());
+    }
+    let mut found = Vec::new();
+    let candidates = std::iter::once(path.clone())
+        .chain(
+            [".js", ".mjs", ".cjs", ".json"]
+                .iter()
+                .map(|e| format!("{path}{e}")),
+        )
+        .chain(
+            ["index.js", "index.mjs", "index.cjs"]
+                .iter()
+                .map(|i| format!("{path}/{i}")),
+        );
+    for c in candidates {
+        if th.contains_key(&c) || tb.contains_key(&c) {
+            found.push(c);
+        }
+    }
+    if found.is_empty() {
+        return None;
+    }
+    // A candidate out of `tests/` (`tests.js` beside the folder) is not followed.
+    found.retain(|c| c.starts_with("tests/"));
+    Some(found)
 }
 
 /// The code of Rust source `text`: line and (nested) block comments taken out, and the contents
