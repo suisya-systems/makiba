@@ -150,12 +150,73 @@ pub fn main() -> ExitCode {
         .with_beat(move || crate::status_local::heartbeat_age_at(&beat_db));
     let delivery = Delivery::new(Box::new(hub.clone()));
     match serve(&dir, &|| connect_base(&dir), delivery, Some((door, hub))) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(Stopped::Signal) => ExitCode::SUCCESS,
+        Ok(Stopped::Restart) => restart_exec(),
         Err(e) => {
             eprintln!("makibad: {e}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// Why the loop ended: a signal (or a test's stop), or the person's `restart` (Issue 1228).
+enum Stopped {
+    Signal,
+    Restart,
+}
+
+/// Issue 1228: the person's `restart`, after the stop: this process becomes the file at the path
+/// it was started from, run as `makiba daemon` with the same environment. Every file and socket
+/// makibad opened is close-on-exec, so the new image takes the lock and opens the door as any
+/// start does. Returns only when the exec failed.
+fn restart_exec() -> ExitCode {
+    use std::os::unix::process::CommandExt;
+    let Some(path) = exe::started_path() else {
+        eprintln!("makibad: cannot restart: the path it was started from is not known");
+        return ExitCode::FAILURE;
+    };
+    eprintln!("makibad: restarting onto {}", path.display());
+    let e = std::process::Command::new(path).arg("daemon").exec();
+    eprintln!("makibad: cannot restart onto {}: {e}", path.display());
+    ExitCode::FAILURE
+}
+
+/// The `restart` command the person asked for and no stop has carried out, if any (Issue 1228).
+/// `commands.status` is indexed, and `accepted` rows are few.
+fn restart_asked(w: &StateWriter) -> Option<i64> {
+    w.conn()
+        .query_row(
+            "SELECT id FROM commands WHERE status = 'accepted' AND verb = 'restart'
+             ORDER BY id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .ok()
+}
+
+/// Mark every `restart` still `accepted` done: the stop for it is recorded, or this start is the
+/// restart (an image that died between the request and its stop).
+fn restart_done(w: &StateWriter) -> crate::db::Result<()> {
+    w.conn().execute(
+        "UPDATE commands SET status = 'done',
+           finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+         WHERE status = 'accepted' AND verb = 'restart'",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Mark every `restart` still `accepted` failed: makibad stops on a signal (`makiba down`, a
+/// kill) before its loop took the restart up, so nothing restarts; the person's command, waiting
+/// on the row, says so.
+fn restart_failed(w: &StateWriter) -> crate::db::Result<()> {
+    w.conn().execute(
+        "UPDATE commands SET status = 'failed', error_kind = 'unavailable',
+           finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+         WHERE status = 'accepted' AND verb = 'restart'",
+        [],
+    )?;
+    Ok(())
 }
 
 /// Take `makibad.lock` or say who holds it. The holder's pid is the file's content; it is emptied
@@ -249,7 +310,7 @@ pub fn run_with(
     connect: &dyn Fn() -> Box<dyn Base>,
     delivery: Delivery,
 ) -> Result<(), String> {
-    serve(dir, connect, delivery, None)
+    serve(dir, connect, delivery, None).map(|_| ())
 }
 
 /// As `run`, until `stop` is set as well as on a signal (a daemon in a test's own process).
@@ -259,7 +320,7 @@ pub fn run_until(
     stop: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let delivery = Delivery::new(Box::new(delivery::NoChannel));
-    serve_until(dir, connect, delivery, None, stop)
+    serve_until(dir, connect, delivery, None, stop).map(|_| ())
 }
 
 /// As `run_with`, and with `door`, the door opened once the base has answered.
@@ -268,7 +329,7 @@ fn serve(
     connect: &dyn Fn() -> Box<dyn Base>,
     delivery: Delivery,
     door: Option<(door::Config, crate::channel::Hub)>,
-) -> Result<(), String> {
+) -> Result<Stopped, String> {
     serve_until(
         dir,
         connect,
@@ -304,7 +365,7 @@ fn serve_until(
     mut delivery: Delivery,
     door: Option<(door::Config, crate::channel::Hub)>,
     stop: Arc<AtomicBool>,
-) -> Result<(), String> {
+) -> Result<Stopped, String> {
     // Issue 352: the path this process was started from, recorded before any launch can ask.
     exe::started_path();
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -358,6 +419,8 @@ fn serve_until(
                 rusqlite::params![std::process::id(), base.name()],
             )
             .map_err(crate::db::Error::from)?;
+        // Issue 1228: a restart the earlier image did not mark is carried out by this start.
+        restart_done(w)?;
         Ok(())
     })
     .map_err(|e| e.to_string())?;
@@ -493,9 +556,15 @@ fn serve_until(
     let mut started_recorded = false;
     let mut resumed = false;
     let mut park = park::Park::new(&org.to_string_lossy(), park::after_from_env());
+    let mut restart = false;
     while !stop.load(Ordering::SeqCst) {
         // A test's stop of the tick while the process lives (Issue 563; debug builds only).
         crash::hold("tick");
+        // Issue 1228: the person's `restart` ends the loop as a signal does.
+        if restart_asked(&w).is_some() {
+            restart = true;
+            break;
+        }
         let got = rx.recv_timeout(TICK);
         // The wait of an ended subscription is idle time, as the receive's is: not counted.
         if matches!(got, Err(RecvTimeoutError::Disconnected)) && subscribed {
@@ -810,7 +879,19 @@ fn serve_until(
     w.conn()
         .execute("UPDATE dispatcher SET subscribed = 0 WHERE id = 1", [])
         .map_err(|e| e.to_string())?;
+    // Issue 1228: after `dispatcher_stopped`, so a `dispatcher_started` newer than it is the
+    // restarted image's.
+    // A restart accepted after the loop's last look, while a signal stopped it, is not carried out.
+    if restart {
+        restart_done(&w).map_err(|e| e.to_string())?;
+    } else {
+        restart_failed(&w).map_err(|e| e.to_string())?;
+    }
     lock.set_len(0).map_err(|e| e.to_string())?;
     drop(lock);
-    Ok(())
+    Ok(if restart {
+        Stopped::Restart
+    } else {
+        Stopped::Signal
+    })
 }

@@ -55,6 +55,7 @@ fn main() -> ExitCode {
         Command::ApprovalKey { operator: true, .. } => makiba::up::operator_key_make_main(),
         Command::ApprovalKey { make: true, .. } => makiba::up::approval_key_make_main(),
         Command::ApprovalKey { make: false, .. } => makiba::cli::approval_key_main(),
+        Command::Restart => makiba::restart::main(),
         other => makiba::cli::main(other),
     }
 }
