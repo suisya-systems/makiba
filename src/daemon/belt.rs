@@ -3471,9 +3471,10 @@ fn read(
         "number,title,body,labels,milestone,comments,createdAt",
     )?;
     let prs = list("pr", PR_LIMIT, "number,closingIssuesReferences")?;
-    // Merged pull requests, most recently updated first, with the search `search` (Issue 782).
-    let limit = super::triage::BUILT_MERGES.to_string();
-    let merged = |search: &str| -> std::result::Result<Vec<Value>, (String, bool)> {
+    // Merged pull requests, most recently updated first, with the search `search` (Issue 782),
+    // at most `limit` of them.
+    let merged = |search: &str, limit: usize| -> std::result::Result<Vec<Value>, (String, bool)> {
+        let limit = limit.to_string();
         gh_json(
             gh,
             &[
@@ -3509,7 +3510,7 @@ fn read(
     // window does not name as built is then searched for by its number among all merged pull
     // requests (Issue 1071, as the triage scan after Issue 783). A search's answer is kept until
     // the window changes (Issue 1088, `NamingCache`).
-    let merges = merged(super::triage::RECENT[1])?;
+    let merges = merged(super::triage::RECENT[1], super::triage::BUILT_MERGES)?;
     let lock = || naming.lock().unwrap_or_else(|e| e.into_inner());
     lock().see(&repo, &merges);
     for i in &mut open {
@@ -3522,15 +3523,31 @@ fn read(
             let found = match kept {
                 Some(rows) => rows,
                 None => {
-                    let rows = merged(&super::triage::naming_search(n))?;
+                    let rows = merged(
+                        &super::triage::naming_search(n),
+                        super::triage::NAMING_MERGES,
+                    )?;
                     if cancel.load(Ordering::SeqCst) {
                         return Err(("cancelled".into(), false));
                     }
-                    lock().put(&repo, &merges, n, rows.clone());
+                    // A search that may have been cut short (Issue 1072) is not kept.
+                    if rows.len() < super::triage::NAMING_MERGES {
+                        lock().put(&repo, &merges, n, rows.clone());
+                    }
                     rows
                 }
             };
-            if let Some((pr, _)) = super::triage::built_by(i, &repo, &found) {
+            // A search cut short cannot tell the Issue built: the read is not whole (Issue 1072).
+            let by = super::triage::built_by_search(i, &repo, &found).map_err(|()| {
+                (
+                    format!(
+                        "{} or more merged pull requests name #{n}: the read is not known to be whole",
+                        super::triage::NAMING_MERGES
+                    ),
+                    false,
+                )
+            })?;
+            if let Some((pr, _)) = by {
                 i[BUILT_KEY] = json!(pr);
             }
         }
