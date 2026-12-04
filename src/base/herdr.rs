@@ -222,6 +222,62 @@ mod started_tests {
     }
 }
 
+/// The environment `start` gives the core, beside `HC_SESSION`, which its programs inherit. The
+/// core reads its configuration from makiba's folder (a client of the same session keeps its own
+/// settings and still reaches it). Since its programs inherit that folder as their
+/// `XDG_CONFIG_HOME`, under which the person's keys are not, the person's command run there (a
+/// base terminal, herdr-app's exec) finds them at the places this process resolves, absolute
+/// (Issue 1229). Paths only; every agent's settings deny the same files. `makiba up` checks a
+/// running core against the same list (Issue 1236).
+pub fn core_environment() -> Vec<(&'static str, PathBuf)> {
+    let mut env = vec![("XDG_CONFIG_HOME", crate::cli::base_config_home())];
+    for (var, path) in [
+        ("MAKIBA_PERSON_KEY", crate::cli::person_key_path()),
+        ("MAKIBA_APPROVAL_KEY", crate::cli::approval_key_path()),
+        ("MAKIBA_OPERATOR_KEY", crate::cli::operator_key_path()),
+        ("MAKIBA_GATE_KEY", crate::cli::gate_key_path()),
+    ] {
+        env.push((var, std::path::absolute(&path).unwrap_or(path)));
+    }
+    env
+}
+
+/// The environment the process `pid` was started with (`/proc/<pid>/environ`, Linux only).
+pub fn environment_of(pid: u32) -> std::io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    if !cfg!(target_os = "linux") {
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
+    let bytes = std::fs::read(format!("/proc/{pid}/environ"))?;
+    Ok(bytes
+        .split(|b| *b == 0)
+        .filter_map(|e| {
+            let at = e.iter().position(|b| *b == b'=')?;
+            Some((e[..at].to_vec(), e[at + 1..].to_vec()))
+        })
+        .collect())
+}
+
+/// Where `found` differs from `core_environment()`: one text per variable not set, or set to
+/// another value.
+pub fn environment_gaps(found: &[(Vec<u8>, Vec<u8>)]) -> Vec<String> {
+    use std::os::unix::ffi::OsStrExt;
+    core_environment()
+        .into_iter()
+        .filter_map(|(var, want)| {
+            let want = want.as_os_str().as_bytes();
+            match found.iter().find(|(k, _)| k == var.as_bytes()) {
+                None => Some(format!("{var} is not set")),
+                Some((_, v)) if v.as_slice() == want => None,
+                Some((_, v)) => Some(format!(
+                    "{var} is {}, not {}",
+                    String::from_utf8_lossy(v),
+                    String::from_utf8_lossy(want)
+                )),
+            }
+        })
+        .collect()
+}
+
 /// `$XDG_RUNTIME_DIR/herdr-core/<session>.sock`; `/tmp` when the variable is not set, as the base does.
 pub fn socket_path(runtime_dir: Option<&Path>, session: &str) -> PathBuf {
     runtime_dir
@@ -644,31 +700,16 @@ impl Base for Herdr {
         for v in crate::daemon::launch::UNSET {
             cmd.env_remove(v);
         }
-        // The core's programs inherit makiba's folder as their `XDG_CONFIG_HOME`, under which the
-        // person's keys are not: the person's command run there (a base terminal, herdr-app's
-        // exec) finds them at the places this process resolves, absolute (Issue 1229). Paths
-        // only; every agent's settings deny the same files.
-        for (var, path) in [
-            ("MAKIBA_PERSON_KEY", crate::cli::person_key_path()),
-            ("MAKIBA_APPROVAL_KEY", crate::cli::approval_key_path()),
-            ("MAKIBA_OPERATOR_KEY", crate::cli::operator_key_path()),
-            ("MAKIBA_GATE_KEY", crate::cli::gate_key_path()),
-        ] {
-            cmd.env(var, std::path::absolute(&path).unwrap_or(path));
+        for (var, value) in core_environment() {
+            cmd.env(var, value);
         }
-        // The core reads its configuration from makiba's folder; a client of the same session
-        // keeps its own settings and still reaches it.
-        let out = cmd
-            .env("HC_SESSION", session)
-            .env("XDG_CONFIG_HOME", &config_home)
-            .output()
-            .map_err(|e| {
-                BaseError::Unavailable(Detail {
-                    kind: "spawn".into(),
-                    message: format!("cannot run {}: {e}", hc.to_string_lossy()),
-                    hint: Some("set HC_BIN to the hc program".into()),
-                })
-            })?;
+        let out = cmd.env("HC_SESSION", session).output().map_err(|e| {
+            BaseError::Unavailable(Detail {
+                kind: "spawn".into(),
+                message: format!("cannot run {}: {e}", hc.to_string_lossy()),
+                hint: Some("set HC_BIN to the hc program".into()),
+            })
+        })?;
         if out.status.success() {
             Ok(())
         } else {

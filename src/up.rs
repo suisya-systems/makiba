@@ -14,7 +14,9 @@
 //! ledger is opened and before the base is started, naming what to run (Issue 418): `up` never stops a core.
 //! A core of another version that the base's own start started (an older server found first,
 //! Issue 382) stops `up` too, before a run is resumed or `makibad` started; the message names the
-//! server's file (Linux) and its version, and the core is left running.
+//! server's file (Linux) and its version, and the core is left running. So does a core, found
+//! running or started meanwhile by another client, that does not carry the environment the base's
+//! start gives the core (Issue 1236).
 
 use crate::agents::version;
 use crate::base::{self, BaseError};
@@ -384,6 +386,43 @@ fn started_other_version(session: &str, found: &str) -> Failure {
     )
 }
 
+/// The refusal of a core of session `session` that does not carry the environment the base's
+/// start gives the core, or whose environment cannot be read (Issue 1236). `up` never stops or
+/// restarts it. No process named: said, and `up` goes on.
+fn core_environment(session: &str) -> Result<(), Failure> {
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "makiba".into());
+    let stopped = "`up` stopped there: no run was resumed and makibad was not started";
+    match base::core_environment_of(session, Duration::from_secs(10)) {
+        base::CoreEnvironment::Carried => Ok(()),
+        base::CoreEnvironment::NoPid => {
+            println!(
+                "base: the environment of the core of session {session} was not checked: no \
+                 process serving {} could be read",
+                base::session_socket(session).display()
+            );
+            Ok(())
+        }
+        base::CoreEnvironment::Lacks { pid, gaps } => Err((
+            ErrorKind::Unavailable,
+            format!(
+                "{} {stopped}",
+                base::lacks_environment(session, pid, &gaps, &exe)
+            ),
+        )),
+        base::CoreEnvironment::Unreadable { pid, error } => Err((
+            ErrorKind::Unavailable,
+            format!(
+                "the environment of the core of session {session} (pid {pid}) cannot be read \
+                 ({error}), so `up` cannot tell whether it carries what `makiba up` gives the core \
+                 (Issue 1236). Stop it with `{exe} down --stop-base`, then run `{exe} up` again. \
+                 {stopped}"
+            ),
+        )),
+    }
+}
+
 /// Everything `up` does but take the session lock, which `main` takes shared and
 /// `base upgrade` (which calls this at its last step) holds exclusively.
 pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
@@ -500,6 +539,11 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
         && let Some(found) = started_version(&*the_base)
     {
         return Err(started_other_version(&session, &found));
+    }
+    // Issue 1236: the core that listens now, found running or started by another client meanwhile,
+    // must carry the environment the base's start gives the core, which its terminals inherit.
+    if probe.is_some() {
+        core_environment(&session)?;
     }
     // Printed only: the app's machine list is the person's (Issue 196).
     println!(

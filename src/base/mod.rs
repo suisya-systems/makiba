@@ -61,6 +61,65 @@ pub fn started_other_version(session: &str, found: &str, exe: &str) -> String {
     herdr::started_other_version(session, found, exe, server)
 }
 
+/// What the core of a session carries of the environment `Base::start` gives the core (Issue 1236).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreEnvironment {
+    /// Every variable, with the value `start` gives it.
+    Carried,
+    /// The process `pid` serves the socket, and `gaps` say what it lacks or holds otherwise.
+    Lacks { pid: u32, gaps: Vec<String> },
+    /// The process `pid` serves the socket, and its environment cannot be read.
+    Unreadable { pid: u32, error: String },
+    /// No process serving the socket could be named.
+    NoPid,
+}
+
+/// What `makiba up` says of a core of `session`, served by `pid`, whose environment has `gaps`
+/// against the one `Base::start` gives the core (Issue 1236): the cause and the way out, naming
+/// makiba by `exe`. Here, since it names the base's own client.
+pub fn lacks_environment(session: &str, pid: u32, gaps: &[String], exe: &str) -> String {
+    format!(
+        "the core of session {session} (pid {pid}) does not carry the environment `makiba up` \
+         gives the core: {}. Its terminals would not find makiba's base configuration or the \
+         person's keys (Issue 1229). It was started with another environment: by another client \
+         (herdr-app's connect starts a core when none listens at its socket), by a `makiba up` \
+         before Issue 1229, or before the key paths or the configuration folder changed. Stop it \
+         with `{exe} down --stop-base`, keep herdr-app or whatever started it from starting one \
+         again meanwhile, then run `{exe} up` again.",
+        gaps.join("; ")
+    )
+}
+
+/// The environment of the core listening at `session`'s socket against the one `Base::start`
+/// gives the core. The process is the one the kernel names (`SO_PEERCRED`); where it names none
+/// (a test endpoint), the one the core names (`server.status`). Only Linux shows a process's
+/// environment: on another system no process is named, and nothing is checked.
+pub fn core_environment_of(session: &str, timeout: Duration) -> CoreEnvironment {
+    if !cfg!(target_os = "linux") {
+        return CoreEnvironment::NoPid;
+    }
+    let socket = session_socket(session);
+    let pid = socket_server_pid(&socket)
+        .or_else(|| server_status(&socket, timeout).ok().and_then(|s| s.pid));
+    let Some(pid) = pid else {
+        return CoreEnvironment::NoPid;
+    };
+    match herdr::environment_of(pid) {
+        Err(e) => CoreEnvironment::Unreadable {
+            pid,
+            error: e.to_string(),
+        },
+        Ok(found) => {
+            let gaps = herdr::environment_gaps(&found);
+            if gaps.is_empty() {
+                CoreEnvironment::Carried
+            } else {
+                CoreEnvironment::Lacks { pid, gaps }
+            }
+        }
+    }
+}
+
 /// The real base of `session`, which `Base::start` can start (`makiba up`).
 pub fn connect_session_for_start(session: &str, timeout: Duration) -> Box<dyn Base> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
