@@ -535,15 +535,21 @@ fn remove_entry(entry: &Path) -> Result<(), String> {
     }
 }
 
+/// What the emptier's threads have said once (Issue 675): a holding folder or an entry with its
+/// error. The folder check and the removal share it (Issue 1059), so a line is said once in all.
+type Said = Mutex<std::collections::HashSet<(PathBuf, String)>>;
+
+/// True the first time `hold` and `why` are said.
+fn first(said: &Said, hold: &Path, why: String) -> bool {
+    said.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert((hold.to_path_buf(), why))
+}
+
 /// Say once per folder and error (Issue 675) that the holding folder `hold` cannot be read (its
 /// metadata) or listed (`what`); the emptier tries it again on its next round.
-fn say_folder(
-    said: &mut std::collections::HashSet<(PathBuf, String)>,
-    hold: &Path,
-    what: &str,
-    e: &std::io::Error,
-) {
-    if said.insert((hold.to_path_buf(), format!("{what}: {e}"))) {
+fn say_folder(said: &Said, hold: &Path, what: &str, e: &std::io::Error) {
+    if first(said, hold, format!("{what}: {e}")) {
         eprintln!(
             "makibad: cannot {what} the holding folder {}: {e}; tried again",
             hold.display()
@@ -574,10 +580,7 @@ fn now_ms() -> i64 {
 
 /// One round's look at the holding folder `hold`: what it lists, and whether it could be read and
 /// listed through. Gone is no failure and lists nothing; a link is said and lists nothing.
-fn look(
-    said: &mut std::collections::HashSet<(PathBuf, String)>,
-    hold: &Path,
-) -> (Vec<PathBuf>, bool) {
+fn look(said: &Said, hold: &Path) -> (Vec<PathBuf>, bool) {
     match hold.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), true),
         Err(e) => {
@@ -585,8 +588,7 @@ fn look(
             return (Vec::new(), false);
         }
         Ok(m) if !m.file_type().is_dir() => {
-            let why = "not a folder".to_string();
-            if said.insert((hold.to_path_buf(), why)) {
+            if first(said, hold, "not a folder".to_string()) {
                 eprintln!(
                     "makibad: {} is not a folder: it is not emptied",
                     hold.display()
@@ -618,29 +620,45 @@ fn look(
     (listed, true)
 }
 
-/// Start the emptier (Issue 644): a thread that, until the returned guard is dropped, empties each
-/// of `folders` (holding folders) every second, off the tick. A holding folder that is not a real
-/// folder (a link) is said and never listed. Each entry removed is said with its time; a failure
-/// is said once per entry and error and tried again on the next round. A holding folder that
-/// cannot be read or listed (an error other than gone, Issue 675) is said the same way, once per
-/// folder and error, and tried again; one that is gone is not said. Each round first looks at
-/// every folder, and only then removes what they list (Issue 726): `failing` holds the folders
-/// that could not be read or listed through, with when that began, and loses one once it lists
-/// through again or is gone. The thread is not joined: a removal under way is not cut short, and
-/// the next start goes on with what is left. `state` arms a test's hold (`crash::arm`).
+/// Start the emptier (Issue 644): until the returned guard is dropped, two threads look at each
+/// of `folders` (holding folders) every second, off the tick. The removal thread empties them: a
+/// holding folder that is not a real folder (a link) is said and never listed; each entry removed
+/// is said with its time; a failure is said once per entry and error and tried again on the next
+/// round. The check thread (Issue 1059) keeps `failing` (Issue 726): the folders that could not be
+/// read or listed through, with when that began; a folder leaves it once it lists through again or
+/// is gone. The check runs apart from removal, so a removal that lasts does not keep a folder that
+/// recovered in `failing`. A holding folder that cannot be read or listed (an error other than
+/// gone, Issue 675) is said once per folder and error, by whichever thread sees it first, and
+/// tried again; one that is gone is not said. The threads are not joined: a removal under way is
+/// not cut short, and the next start goes on with what is left. `state` arms a test's hold
+/// (`crash::arm`) on both threads.
 pub fn empty_holding(state: &Path, folders: Vec<PathBuf>, failing: Failing) -> Emptier {
     let stop = Arc::new(AtomicBool::new(false));
-    let (flag, state) = (stop.clone(), state.to_path_buf());
-    let spawned = std::thread::Builder::new()
-        .name("emptier".into())
-        .spawn(move || {
-            super::crash::arm(&state);
-            let mut said: std::collections::HashSet<(PathBuf, String)> = Default::default();
-            while !flag.load(Ordering::SeqCst) {
-                let mut listed = Vec::new();
-                for hold in &folders {
-                    let (entries, through) = look(&mut said, hold);
-                    {
+    let said: Arc<Said> = Default::default();
+    // Wait a second between rounds; false once the guard is dropped.
+    let pause = |flag: &AtomicBool| {
+        for _ in 0..10 {
+            if flag.load(Ordering::SeqCst) {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        true
+    };
+    let check = {
+        let (flag, state, folders, said) = (
+            stop.clone(),
+            state.to_path_buf(),
+            folders.clone(),
+            said.clone(),
+        );
+        std::thread::Builder::new()
+            .name("holding-check".into())
+            .spawn(move || {
+                super::crash::arm(&state);
+                while !flag.load(Ordering::SeqCst) {
+                    for hold in &folders {
+                        let (_, through) = look(&said, hold);
                         let mut f = failing.lock().unwrap_or_else(PoisonError::into_inner);
                         if through {
                             f.remove(hold);
@@ -648,7 +666,24 @@ pub fn empty_holding(state: &Path, folders: Vec<PathBuf>, failing: Failing) -> E
                             f.entry(hold.clone()).or_insert_with(now_ms);
                         }
                     }
-                    listed.extend(entries);
+                    if !pause(&flag) {
+                        return;
+                    }
+                }
+            })
+    };
+    if let Err(e) = check {
+        eprintln!("makibad: cannot start the check of the holding folders: {e}");
+    }
+    let (flag, state) = (stop.clone(), state.to_path_buf());
+    let spawned = std::thread::Builder::new()
+        .name("emptier".into())
+        .spawn(move || {
+            super::crash::arm(&state);
+            while !flag.load(Ordering::SeqCst) {
+                let mut listed = Vec::new();
+                for hold in &folders {
+                    listed.extend(look(&said, hold).0);
                 }
                 for entry in listed {
                     if flag.load(Ordering::SeqCst) {
@@ -662,17 +697,14 @@ pub fn empty_holding(state: &Path, folders: Vec<PathBuf>, failing: Failing) -> E
                             at.elapsed().as_secs_f64()
                         ),
                         Err(why) => {
-                            if said.insert((entry.clone(), why.clone())) {
+                            if first(&said, &entry, why.clone()) {
                                 eprintln!("makibad: cannot remove {why} off the tick; tried again");
                             }
                         }
                     }
                 }
-                for _ in 0..10 {
-                    if flag.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                if !pause(&flag) {
+                    return;
                 }
             }
         });
