@@ -618,10 +618,18 @@ impl Door {
             unsave();
             return Err(internal(e));
         }
-        // Issue 1104: a closed run's marker goes only after the close is committed, so that a
-        // close rolled back leaves the marker of a grant that still stands.
-        if let (Verb::Close, Ok(_), Some(task)) = (v, &r, args["task_id"].as_str()) {
-            suite_marker(&w, task, None);
+        // Issues 1104 and 1244: the full-suite markers change only after the verb that changed a
+        // grant (a grant, a hand-off, a release, a report, a close) is committed, so that a verb
+        // rolled back leaves no marker the ledger never granted and removes none that stands.
+        if r.is_ok() {
+            let task = match v {
+                Verb::Close => args["task_id"].as_str(),
+                Verb::Suite | Verb::Report => args["task"].as_str(),
+                _ => None,
+            };
+            if let Some(task) = task {
+                super::suite::markers_agree(&w, task);
+            }
         }
         r
     }
@@ -2705,11 +2713,6 @@ fn report(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
     if let super::ahead::Report::Design(_, wait) = &ahead {
         super::ahead::design_reported(w, task, wait).map_err(internal)?;
     }
-    // A worker's done or blocked report ends its full-suite grant (Issue 667): its marker goes at
-    // once, not at makibad's next pass.
-    if role == Role::Worker && state != "start" {
-        suite_marker(w, task, None);
-    }
     if state == "done" {
         let from: Option<String> = w
             .conn()
@@ -2832,7 +2835,6 @@ fn suite(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
                         ..Default::default()
                     })
                     .map_err(internal)?;
-                suite_marker(w, task, Some(event));
                 Ok(json!({
                     "granted": true,
                     "task": task,
@@ -2914,7 +2916,6 @@ fn suite(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
             ..Default::default()
         })
         .map_err(internal)?;
-    suite_marker(w, task, None);
     suite_hand_off(w).map_err(internal)?;
     Ok(json!({"released": grant.is_some(), "left_queue": queued, "task": task, "event": event}))
 }
@@ -2923,23 +2924,23 @@ fn suite(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
 const SUITE_YOURS: &str = "the full-suite grant is yours";
 
 /// The full-suite grant handed to the first queued run when no run holds it (Issue 749, line
-/// S-20, `super::suite::next`): a `suite_granted` by `makibad` (`handed` true), its marker at
-/// once, the run back from review to `in_use`, and a notice to its worker. Called by the door after a release and a worker's done or
-/// blocked report, before an ask, and by makibad's pass (a run's close, a suite that ended, a
-/// restart). Returns the task handed it.
+/// S-20, `super::suite::next`): a `suite_granted` by `makibad` (`handed` true), the run back from
+/// review to `in_use`, and a notice to its worker. Called by the door after a release and a
+/// worker's done or blocked report, before an ask, and by makibad's pass (a run's close, a suite
+/// that ended, a restart). Returns the task handed it. Its marker is written by the caller once
+/// the hand-off is committed (`super::suite::markers_agree`, Issue 1244), never here.
 pub(super) fn suite_hand_off(w: &StateWriter) -> crate::db::Result<Option<String>> {
     let Some(task) = super::suite::next(w.conn())? else {
         return Ok(None);
     };
     let payload = json!({"task_id": task, "handed": true});
-    let event = w.append_event(&NewEvent {
+    w.append_event(&NewEvent {
         kind: "suite_granted",
         actor: Some("makibad"),
         payload: Some(&payload),
         run_task_id: Some(&task),
         ..Default::default()
     })?;
-    suite_marker(w, &task, Some(event));
     // The notice starts a turn that runs the suite: a run in review is at work again and counts
     // again, as a message sends it back (`sent_back`, Issue 654).
     sent_back(w, &worker_agent_id(&task))?;
@@ -2952,27 +2953,6 @@ pub(super) fn suite_hand_off(w: &StateWriter) -> crate::db::Result<Option<String
         ),
     )?;
     Ok(Some(task))
-}
-
-/// The full-suite marker of `task` written (`Some` grant event) or removed (`None`) at once, in
-/// the state folder of `w`'s database, so that the worker's hook agrees with the ledger before
-/// makibad's next pass (`prepare::suite_markers`), which repairs what this could not do. A
-/// failure is logged, not answered: the ledger holds the grant.
-fn suite_marker(w: &StateWriter, task: &str, event: Option<i64>) {
-    let Ok(db) = db_file(w) else {
-        return;
-    };
-    let Some(state) = db.parent() else {
-        return;
-    };
-    let dir = super::suite::marker_dir(state);
-    let done = match event {
-        Some(e) => super::suite::write_marker(&dir, task, e),
-        None => super::suite::remove_marker(&dir, task),
-    };
-    if let Err(e) = done {
-        eprintln!("makibad: the full-suite marker of {task}: {e}");
-    }
 }
 
 /// A message to the worker `recipient` of a run in `review` sends it back to work (Issue 654):
