@@ -66,6 +66,61 @@ pub(crate) fn remove_marker_of(w: &crate::db::StateWriter, task: &str) {
     }
 }
 
+/// The markers made to agree with the committed ledger after a write that may have changed a
+/// grant was committed (Issue 1244): the door's `suite`, `report` and `close` of `task`, and
+/// makibad's hand-off to `task`. The marker of every run that holds the grant is written, and
+/// `task`'s is removed when it holds none; a rolled-back verb reaches none of this, so its
+/// markers stay as the ledger has them. The ledger is read under the write lock (an IMMEDIATE
+/// transaction, read only, then rolled back), so that a write of makibad's loop comes wholly
+/// before or after (Issue 727). A failure is logged, not returned: the ledger holds the grant,
+/// and makibad's next pass (`prepare::suite_markers`) repairs the folder.
+pub(crate) fn markers_agree(w: &crate::db::StateWriter, task: &str) {
+    if let Err(e) = w.begin_as(&format!("suite markers after {task}")) {
+        eprintln!("makibad: the full-suite markers after {task}: the write lock: {e}");
+        return;
+    }
+    let r = markers_agree_locked(w.conn(), task);
+    let _ = w.rollback();
+    if let Err(e) = r {
+        eprintln!("makibad: the full-suite markers after {task}: {e}");
+    }
+}
+
+fn markers_agree_locked(conn: &Connection, task: &str) -> Result<(), String> {
+    let file: String = conn
+        .query_row(
+            "SELECT file FROM pragma_database_list WHERE name = 'main'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let Some(state) = Path::new(&file).parent() else {
+        return Ok(());
+    };
+    let dir = marker_dir(state);
+    let holders = granted(conn).map_err(|e| format!("the grants: {e}"))?;
+    // The ended grant's marker goes first, and every marker is tried: a write that fails (a full
+    // disk) leaves no ended grant allowed, nor another holder's marker unwritten.
+    let mut failed = Vec::new();
+    if !holders.iter().any(|h| h.task == task)
+        && let Err(e) = remove_marker(&dir, task)
+    {
+        failed.push(format!("{task}: {e}"));
+    }
+    for h in &holders {
+        let want = format!("{}\n", h.event);
+        if std::fs::read_to_string(dir.join(&h.task)).ok().as_deref() != Some(want.as_str())
+            && let Err(e) = write_marker(&dir, &h.task, h.event)
+        {
+            failed.push(format!("{}: {e}", h.task));
+        }
+    }
+    match failed.is_empty() {
+        true => Ok(()),
+        false => Err(failed.join("; ")),
+    }
+}
+
 /// The programs whose process in a worktree is a suite that runs there.
 pub const SUITE_PROGRAMS: &[&str] = &["cargo", "cargo-nextest"];
 

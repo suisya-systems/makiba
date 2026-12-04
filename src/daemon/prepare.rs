@@ -351,11 +351,13 @@ impl Prepare {
     /// The full-suite grant's markers made to agree with the ledger (Issue 667, line S-1):
     /// `<hooks path>/suite-grant/<task>` holds the id of the grant's `suite_granted` for each run
     /// that holds it (`suite::granted`), and every other file of that folder is removed. The
-    /// worker's hook `full-suite` reads them. The door writes them too, at once (`door::suite`).
+    /// worker's hook `full-suite` reads them. The door and the hand-off of makibad's loop make
+    /// them agree too, once their write is committed (`suite::markers_agree`, Issue 1244).
     ///
     /// The ledger is read and the files written under the write lock (an IMMEDIATE transaction,
-    /// read only), so that a grant, a release or a report of the door, which writes its marker
-    /// inside its own transaction, comes wholly before or after and is not undone by a stale read.
+    /// read only), so that a grant, a release or a report of the door, whose markers are made to
+    /// agree under that lock after its commit, comes wholly before or after and is not undone by a
+    /// stale read.
     pub fn suite_markers(&self, w: &StateWriter) -> std::result::Result<(), String> {
         // Issue 727: without the lock the read may be stale, so nothing is written this pass.
         w.begin_as("suite markers")

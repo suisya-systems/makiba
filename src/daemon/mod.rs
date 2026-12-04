@@ -682,10 +682,16 @@ fn serve_until(
             clock.time("suite_hand_off", || {
                 let waits = suite::queued(w.conn()).map(|q| !q.is_empty());
                 let r = match waits {
-                    Ok(true) => w.transaction(door::suite_hand_off).map(|_| ()),
-                    Ok(false) => Ok(()),
+                    Ok(true) => w.transaction(door::suite_hand_off),
+                    Ok(false) => Ok(None),
                     Err(e) => Err(e.into()),
                 };
+                // Issue 1244: the handed run's marker once its hand-off is committed.
+                let r = r.map(|handed| {
+                    if let Some(task) = handed {
+                        suite::markers_agree(&w, &task);
+                    }
+                });
                 if let Err(e) = r {
                     eprintln!("makibad: suite hand-off: {e}");
                 }
