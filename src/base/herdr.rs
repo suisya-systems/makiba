@@ -246,10 +246,17 @@ pub fn stop_if_empty(socket: &Path, pid: u32, timeout: Duration) -> EmptyStop {
 
 /// Whether `pid` still serves `socket`: something answers there and names `pid`, by its peer
 /// credentials or, where the kernel names none, by `server.status` on the same connection.
-/// Nothing listening, or another process, is false; an answer that names no pid is true.
+/// Nothing listening (refused, or the socket gone), or another process, is false; any other
+/// failure to connect, and an answer that names no pid, is true, so the caller keeps waiting.
 pub fn serves(socket: &Path, pid: u32, timeout: Duration) -> bool {
-    let Ok(mut c) = Connection::open(socket, timeout) else {
-        return false;
+    let mut c = match Connection::open(socket, timeout) {
+        Ok(c) => c,
+        Err(e) => {
+            return !matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+            );
+        }
     };
     if let Some(p) = peer_pid(&c.stream) {
         return p == pid;
