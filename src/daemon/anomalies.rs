@@ -374,8 +374,11 @@ impl Anomalies {
             match w.transaction(|w| raise(w, s, now, self.holding.as_ref().map(|h| h.after_ms))) {
                 Ok(failed) => {
                     // Issue 1104: a failed run's grant ended with that commit; its marker goes
-                    // now, not at makibad's next `suite_markers` pass.
-                    if let (true, Some(task)) = (failed, s.task.as_deref()) {
+                    // now, not at makibad's next `suite_markers` pass. Inside a caller's open
+                    // transaction nothing is committed yet: the marker is left to `suite_markers`.
+                    if let (true, Some(task), true) =
+                        (failed, s.task.as_deref(), w.conn().is_autocommit())
+                    {
                         super::suite::remove_marker_of(w, task);
                     }
                     if s.rule.about_secretary() {
