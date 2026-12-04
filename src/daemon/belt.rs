@@ -1574,7 +1574,7 @@ fn gate_stop_asking(
             line: "tests",
             key: format!("tests:{subject}@{}", s.head),
             question: format!(
-                "{}#{} at {short} edits tests that were there before its test commit and are not declared: {tests}. Should it land?",
+                "{}#{} at {short} edits tests that were there before its test commit: {tests}. Should it land?",
                 s.repo, s.pr
             ),
             background: format!(
@@ -1606,7 +1606,7 @@ fn gate_stop_asking(
         );
         if !s.edited_tests.is_empty() {
             question.push_str(&format!(
-                " It also edits tests that were there before its test commit and are not declared: {tests}."
+                " It also edits tests that were there before its test commit: {tests}."
             ));
         }
         question.push_str(" Should it land?");

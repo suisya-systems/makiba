@@ -27,7 +27,9 @@
 //! paths can drop it from discovery. And it is not the bound: GitHub's branch protection is.
 //!
 //! Edited tests (Issue 282): a test that was there before the test commit, is not declared and
-//! differs at head is reported (`edited_tests`); under `acceptance` such a pull request is refused,
+//! differs at head is reported (`edited_tests`), and so (Issue 1233) is a declared test that was
+//! there before the test commit and that the test commit itself changed; under `acceptance` such
+//! a pull request is refused,
 //! under `human` the person is asked. Issue 694: a Rust source file outside a folder `tests` is
 //! an edited test, named by its path, when the pull request's own diff removes or rewrites a line
 //! inside a test item of the file at the merge base (Issue 928: a `#[cfg(test)]` module or item,
@@ -1284,7 +1286,8 @@ pub struct Verdict {
     pub manifest_commit: Option<String>,
     pub paths: Vec<String>,
     pub manifest_digest: Option<String>,
-    /// The tests that were there before the test commit, are not declared and differ at head
+    /// The tests that were there before the test commit, are not declared and differ at head, and
+    /// (Issue 1233) the declared tests that were there before it and that it changed
     /// (`edited_tests`); the door decides what they mean under the mode.
     pub edited_tests: Vec<String>,
     /// Issue 513 (docs/design/helper-fix.md, option D): test helpers changed after the test commit
@@ -2036,6 +2039,9 @@ fn lex_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
 /// item of the file at the merge base (`unit_tests_edited`, Issue 928: `test_items`). Known
 /// limits: a test module in a file of its own, and an item under another test attribute (such as
 /// `#[cfg(all(test, ...))]` or `#[tokio::test]`), are not seen.
+/// Issue 1233 (design-tests-approval.md section 8): with a test commit, a declared path that `P`
+/// holds, whose entry the test commit changes, and that `head` does not hold as `base` does, is
+/// an edited test too, as a whole file; a declared file the test commit adds is not.
 pub fn edited_tests(
     repo: &Path,
     base: &str,
@@ -2084,6 +2090,20 @@ pub fn edited_tests(
             }
         }
         out.push(p.clone());
+    }
+    // Issue 1233: a declared path the test commit's parent held and the test commit itself
+    // changed (edited, rewritten or deleted) is an existing test edited, as a whole file, unless
+    // head holds it as the base does. A declared file the test commit adds is not.
+    if let Some(m) = msha {
+        let tm = tree(repo, m)?;
+        out.extend(
+            tp.iter()
+                .filter(|(p, _)| manifest.iter().any(|d| under(p, d)))
+                .filter(|(p, e)| tm.get(*p) != Some(*e) && th.get(*p) != tb.get(*p))
+                .map(|(p, _)| p.clone()),
+        );
+        out.sort();
+        out.dedup();
     }
     Ok(out)
 }

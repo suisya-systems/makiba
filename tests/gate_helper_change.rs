@@ -633,8 +633,10 @@ fn a_clean_base_merge_into_a_declared_test_warns() {
     c.fix(&[]);
     let head = c.publish();
     let v = c.gate_at(&head);
-    assert_ne!(v["verdict"], json!("rejected"), "{v}");
-    warns(&v);
+    // Issue 1233: the test commit edited a test the base had, so it is an edited existing test
+    // (`tests_edited` under acceptance); the Issue 513 line is still made and named.
+    assert_eq!(v["verdict"], json!("tests_edited"), "{v}");
+    assert_eq!(c.last_gate()["edited_tests"], json!(["tests/test_calc.py"]));
     assert_eq!(c.last_gate()["merged_tests"], json!(["tests/test_calc.py"]));
     for id in [
         c.blob(&m, "tests/test_calc.py"),
