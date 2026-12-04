@@ -104,24 +104,42 @@ pub fn read_here() -> Result<Value, String> {
     read(&crate::daemon::state_dir().join("state.db"))
 }
 
+/// Why a read of a pending merge entry gave no answer (Issue 1020): `state.db` could not be opened
+/// or read (`Unreadable`, which `makiba merge approve` answers `unavailable`), or it was read and the
+/// entry is not one to approve (`Refused`, answered `conflict`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntryError {
+    Unreadable(String),
+    Refused(String),
+}
+
+impl std::fmt::Display for EntryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EntryError::Unreadable(e) | EntryError::Refused(e) => f.write_str(e),
+        }
+    }
+}
+
 /// The text of the open pending merge entry `id` in the `state.db` at `path`, read-only (Issue
 /// 432): what `makiba merge approve` prints, and whose SHA-256 its approval carries.
-pub fn merge_entry_text(path: &Path, id: i64) -> Result<String, String> {
+pub fn merge_entry_text(path: &Path, id: i64) -> Result<String, EntryError> {
     merge_entry_context(path, id)?
         .text()
         .map(String::from)
-        .ok_or_else(|| format!("pending merge entry {id} holds no text"))
+        .ok_or_else(|| EntryError::Refused(format!("pending merge entry {id} holds no text")))
 }
 
 /// The acceptance approval text the open pending merge entry `id` asks the person to sign (Issue
 /// 592, docs/design/acceptance-approval.md 4.2), read-only; `None` for an entry that asks none.
-pub fn merge_entry_approval(path: &Path, id: i64) -> Result<Option<String>, String> {
+pub fn merge_entry_approval(path: &Path, id: i64) -> Result<Option<String>, EntryError> {
     Ok(merge_entry_context(path, id)?.approval().map(String::from))
 }
 
 /// The context of the open pending merge entry `id` in the `state.db` at `path`, read-only.
-fn merge_entry_context(path: &Path, id: i64) -> Result<PendingContext, String> {
-    let conn = open(path)?;
+fn merge_entry_context(path: &Path, id: i64) -> Result<PendingContext, EntryError> {
+    let refused = EntryError::Refused;
+    let conn = open(path).map_err(EntryError::Unreadable)?;
     let row: Option<(String, String, String)> = conn
         .query_row(
             "SELECT kind, status, context_json FROM pending WHERE id = ?1",
@@ -129,23 +147,30 @@ fn merge_entry_context(path: &Path, id: i64) -> Result<PendingContext, String> {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
-        .map_err(|e| format!("cannot read pending entry {id}: {e}"))?;
+        .map_err(|e| EntryError::Unreadable(format!("cannot read pending entry {id}: {e}")))?;
     let Some((kind, status, context)) = row else {
-        return Err(format!("no pending entry {id} in state.db"));
+        return Err(refused(format!("no pending entry {id} in state.db")));
     };
     if kind != "merge" {
-        return Err(format!("pending entry {id} is a {kind}, not a merge"));
+        return Err(refused(format!(
+            "pending entry {id} is a {kind}, not a merge"
+        )));
     }
     if status != "open" {
-        return Err(format!("pending merge entry {id} is {status}, not open"));
+        return Err(refused(format!(
+            "pending merge entry {id} is {status}, not open"
+        )));
     }
-    PendingContext::parse(&context)
-        .map_err(|e| format!("pending merge entry {id} holds no readable context: {e}"))
+    PendingContext::parse(&context).map_err(|e| {
+        refused(format!(
+            "pending merge entry {id} holds no readable context: {e}"
+        ))
+    })
 }
 
 /// `merge_entry_text` of this organization's `state.db`, and the SHA-256 of that text, which
 /// `makiba merge approve` sends as `shown` (Issue 432).
-pub fn merge_entry_here(id: i64) -> Result<(String, String), String> {
+pub fn merge_entry_here(id: i64) -> Result<(String, String), EntryError> {
     let text = merge_entry_text(&crate::daemon::state_dir().join("state.db"), id)?;
     let sum = crate::daemon::door::sha256_hex(&text);
     Ok((text, sum))
@@ -187,7 +212,7 @@ pub fn pass_entry_here(id: i64) -> Result<Value, (bool, String)> {
 }
 
 /// `merge_entry_approval` of this organization's `state.db` (Issue 592).
-pub fn merge_approval_here(id: i64) -> Result<Option<String>, String> {
+pub fn merge_approval_here(id: i64) -> Result<Option<String>, EntryError> {
     merge_entry_approval(&crate::daemon::state_dir().join("state.db"), id)
 }
 
