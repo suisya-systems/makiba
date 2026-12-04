@@ -436,19 +436,18 @@ impl Door {
         let mut base_merge = false;
         // A rerun records no new head (Issue 375): the head was checked when it was recorded.
         let rerun = args.get("state").and_then(Value::as_str) == Some("rerun");
+        // Issue 1189: the task's branch, compared with the pull request's head branch at GitHub.
+        let task_branch = |w: &StateWriter| -> Result<Option<String>, DoorError> {
+            let Some(task) = args.get("task").and_then(Value::as_str) else {
+                return Ok(None);
+            };
+            run_branch(w.conn(), task).map_err(internal)
+        };
         let w = match (v, gate_args(&args)) {
             (Verb::Pr, Ok((repo, pr, head))) if !rerun => {
-                let read = (|| -> rusqlite::Result<_> {
-                    let projects: Vec<(String, Option<String>)> = w
-                        .conn()
-                        .prepare(
-                            "SELECT slug, origin_url FROM projects WHERE status = 'active' ORDER BY slug",
-                        )?
-                        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                        .collect::<rusqlite::Result<_>>()?;
-                    Ok((projects, failed_heads(w.conn(), &repo, pr)?))
-                })();
-                let (projects, failed) = read.map_err(internal)?;
+                let projects = active_projects(&w).map_err(internal)?;
+                let failed = failed_heads(w.conn(), &repo, pr).map_err(internal)?;
+                let mine = task_branch(&w)?;
                 let before = newest_watch(&w, &repo, pr).map_err(internal)?;
                 // Issue 358: the head recorded last, which a pushed merge of the base is judged against.
                 let prev = match args.get("state").and_then(Value::as_str) {
@@ -456,7 +455,15 @@ impl Door {
                     _ => None,
                 };
                 drop(w);
-                let mut found = pr_before_ci(&projects, &failed, &repo, pr, &head, prev.as_deref());
+                let mut found = pr_before_ci(
+                    &projects,
+                    &failed,
+                    &repo,
+                    pr,
+                    &head,
+                    prev.as_deref(),
+                    mine.as_deref(),
+                );
                 let w = self.writer();
                 // The same request may have been recorded while the lock was released.
                 if let Some(idem) = idem
@@ -466,12 +473,12 @@ impl Door {
                 }
                 // Another record of this pull request went in meanwhile: this one may be older.
                 if found.is_ok() && newest_watch(&w, &repo, pr).map_err(internal)? != before {
-                    found = Err(format!(
+                    found = Err(Before::Ci(format!(
                         "{repo}#{pr} was recorded again while this record was checked; nothing was recorded, record the newest head again"
-                    ));
+                    )));
                 }
                 match found {
-                    Err(why) => {
+                    Err(Before::Ci(why)) => {
                         let r = Err(refuse(
                             ErrorKind::Conflict,
                             why,
@@ -480,10 +487,45 @@ impl Door {
                         let _ = record(&w, &actor, verb, &args, idem, &r);
                         return r;
                     }
+                    Err(Before::Branch(b)) => {
+                        let r = Err(branch_refusal(&w, &args, &repo, pr, mine.as_deref(), &b)?);
+                        let _ = record(&w, &actor, verb, &args, idem, &r);
+                        return r;
+                    }
                     Ok(merge) => base_merge = merge,
                 }
                 w
             }
+            // Issue 1189: a rerun records no head, but the task it names is checked against the
+            // pull request's head branch as opened and pushed are. The branch of a pull request
+            // does not change, so a record made meanwhile does not matter here.
+            (Verb::Pr, Ok((repo, pr, _))) if rerun => match task_branch(&w)? {
+                None => w,
+                Some(mine) => {
+                    let projects = active_projects(&w).map_err(internal)?;
+                    drop(w);
+                    let found = pr_head_branch(&projects, &repo, pr);
+                    let w = self.writer();
+                    if let Some(idem) = idem
+                        && let Some(first) = replay(&w, &actor, idem).map_err(internal)?
+                    {
+                        return first;
+                    }
+                    let r = match found {
+                        Ok(Some(b)) if b != mine => {
+                            Err(branch_refusal(&w, &args, &repo, pr, Some(&mine), &b)?)
+                        }
+                        Ok(_) => Ok(()),
+                        Err(why) => Err(refuse(ErrorKind::Conflict, why, "")),
+                    };
+                    if let Err(e) = r {
+                        let r = Err(e);
+                        let _ = record(&w, &actor, verb, &args, idem, &r);
+                        return r;
+                    }
+                    w
+                }
+            },
             _ => w,
         };
         // Issue 317: the Issue a dispatch names is read from GitHub with the lock released.
@@ -3336,9 +3378,10 @@ pub(super) fn pr(w: &StateWriter, args: &Value, base_merge: bool) -> Response {
 /// Issue 1188: `pr` names the task whose branch holds the head. makibad's own push records of
 /// `head` in `repo` (`branch_pushed`, `branch_updated`, through their run's project whose origin
 /// names `repo`) that put it only on branches other than the run's refuse the call, naming the
-/// task of the newest such record. No record of the head in `repo` lets it through: the pull
-/// request's head branch at GitHub is not read. The run's branch is `makiba/<task>` when it has
-/// none, as push.rs takes it.
+/// task of the newest such record. No record of the head in `repo` lets it through here; the pull
+/// request's head branch at GitHub is compared before, outside the lock (Issue 1189,
+/// `pr_before_ci`, `pr_head_branch`). The run's branch is `makiba/<task>` when it has none, as
+/// push.rs takes it.
 fn head_on_branch(
     w: &StateWriter,
     task: &str,
@@ -4597,6 +4640,7 @@ pub(super) fn failed_heads(
 /// cannot be read refuses. Let through, the answer says whether `head` is a merge commit of the
 /// base onto `prev`, the head recorded last (Issues 358, 1194: also one that resolved a
 /// conflict); unchecked, it is not.
+#[allow(clippy::too_many_arguments)]
 fn pr_before_ci(
     projects: &[(String, Option<String>)],
     failed: &std::collections::BTreeSet<String>,
@@ -4604,28 +4648,31 @@ fn pr_before_ci(
     pr: i64,
     head: &str,
     prev: Option<&str>,
-) -> Result<bool, String> {
+    mine: Option<&str>,
+) -> Result<bool, Before> {
     use super::gate;
-    let repos = super::prepare::Places::from_env(Path::new("")).repos;
-    let Some(clone) = gate::clone_of(projects, &repos, &repo.to_lowercase()) else {
+    let Some(clone) = read_clone(projects, repo) else {
         return Ok(false);
     };
-    if gate::origin_of(&clone, repo).is_err() {
-        return Ok(false);
-    }
     let why = |e: gate::Reject| {
-        format!(
+        Before::Ci(format!(
             "{repo}#{pr} cannot be checked before CI (Issue 307): {}; nothing was recorded",
             e.0
-        )
+        ))
     };
     let program = super::gh::program();
-    let (_url, base_branch, _) = gate::pr_view(&program, repo, pr).map_err(why)?;
+    let (_url, base_branch, _, head_branch) = gate::pr_view_branch_read(&program, repo, pr)
+        .map_err(gate::Reject::from)
+        .map_err(why)?;
+    // Issue 1189: the task named is the one whose branch the pull request is from.
+    if mine.is_some_and(|m| m != head_branch) {
+        return Err(Before::Branch(head_branch));
+    }
     let (base, fetched) = gate::fetch(&clone, repo, pr, &base_branch).map_err(why)?;
     if fetched != head {
-        return Err(format!(
+        return Err(Before::Ci(format!(
             "{repo}#{pr} has the head {fetched} at origin, not {head}; record the head the pull request has (once makibad's push notice names it)"
-        ));
+        )));
     }
     gate::before_ci(
         &clone,
@@ -4634,8 +4681,102 @@ fn pr_before_ci(
         &|sha| failed.contains(sha),
         &format!("for {repo}#{pr}"),
     )
-    .map_err(|e| e.0)?;
+    .map_err(|e| Before::Ci(e.0))?;
     Ok(prev.is_some_and(|p| p != head && gate::merge_of_base_onto(&clone, &base, p, head)))
+}
+
+/// Why `pr` was refused by what it read outside the door's lock.
+enum Before {
+    /// Issue 307's check before CI, or a read it needs that failed.
+    Ci(String),
+    /// Issue 1189: the pull request's head branch at GitHub, which is not the task's.
+    Branch(String),
+}
+
+/// The project clone the `pr` verb reads `repo` through: a project's clone whose `origin` names
+/// it. None: GitHub is not read (the merge gate can never pass such a pull request).
+fn read_clone(projects: &[(String, Option<String>)], repo: &str) -> Option<PathBuf> {
+    use super::gate;
+    let repos = super::prepare::Places::from_env(Path::new("")).repos;
+    let clone = gate::clone_of(projects, &repos, &repo.to_lowercase())?;
+    gate::origin_of(&clone, repo).ok()?;
+    Some(clone)
+}
+
+/// Issue 1189, for `pr rerun`: the pull request's head branch at GitHub, read as `pr_before_ci`
+/// reads it and for the same repositories (None for the others). A read that fails refuses.
+fn pr_head_branch(
+    projects: &[(String, Option<String>)],
+    repo: &str,
+    pr: i64,
+) -> Result<Option<String>, String> {
+    if read_clone(projects, repo).is_none() {
+        return Ok(None);
+    }
+    let program = super::gh::program();
+    match super::gate::pr_view_branch_read(&program, repo, pr) {
+        Ok((_, _, _, branch)) => Ok(Some(branch)),
+        Err(e) => Err(format!(
+            "{repo}#{pr}: its head branch cannot be read: {}; nothing was recorded",
+            super::gate::Reject::from(e).0
+        )),
+    }
+}
+
+/// The active projects (slug, origin URL), as the `pr` verb's reads outside the lock take them.
+fn active_projects(w: &StateWriter) -> rusqlite::Result<Vec<(String, Option<String>)>> {
+    w.conn()
+        .prepare("SELECT slug, origin_url FROM projects WHERE status = 'active' ORDER BY slug")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
+}
+
+/// The run's branch: `makiba/<task>` when it has none, as push.rs takes it. None: no such run.
+fn run_branch(c: &Connection, task: &str) -> rusqlite::Result<Option<String>> {
+    c.query_row(
+        "SELECT COALESCE(branch, 'makiba/' || task_id) FROM runs WHERE task_id = ?1",
+        [task],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// Issue 1189: the refusal of a `pr` whose task's branch `mine` is not `branch`, the pull
+/// request's head branch at GitHub; it names the newest run of a project of `repo` on `branch`.
+fn branch_refusal(
+    w: &StateWriter,
+    args: &Value,
+    repo: &str,
+    pr: i64,
+    mine: Option<&str>,
+    branch: &str,
+) -> Result<DoorError, DoorError> {
+    let task = args.get("task").and_then(Value::as_str).unwrap_or_default();
+    let runs: Vec<(String, Option<String>)> = w
+        .conn()
+        .prepare(
+            "SELECT r.task_id, p.origin_url FROM runs r JOIN projects p ON p.id = r.project_id
+              WHERE COALESCE(r.branch, 'makiba/' || r.task_id) = ?1 ORDER BY r.id DESC",
+        )
+        .and_then(|mut st| {
+            st.query_map([branch], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()
+        })
+        .map_err(internal)?;
+    let owner = runs.into_iter().find_map(|(t, url)| {
+        url.as_deref()
+            .and_then(super::triage::owner_repo_from_url)
+            .is_some_and(|r| r.eq_ignore_ascii_case(repo))
+            .then_some(t)
+    });
+    Ok(refuse(
+        ErrorKind::Conflict,
+        format!(
+            "{repo}#{pr}: its head branch at GitHub is {branch}, not {}, the branch of {task}; nothing was recorded",
+            mine.unwrap_or_default()
+        ),
+        owner.map_or(String::new(), |o| format!("record it with task {o}")),
+    ))
 }
 
 /// `(repo, pr, head)` of a `gate` request.

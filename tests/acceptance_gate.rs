@@ -293,12 +293,13 @@ impl Case {
         self.land_with(TEST, TRAILER, &[])
     }
 
-    /// Publish HEAD as PR `pr`'s head and let the stand-in answer `gh pr view` for it.
+    /// Publish HEAD as PR `pr`'s head and let the stand-in answer `gh pr view` for it, from t1's
+    /// branch `makiba/t1`.
     fn publish(&self, pr: i64) -> String {
         let head = self.head();
         self.git(&["update-ref", &format!("refs/pull/{pr}/head"), &head]);
         let view = json!({"number": pr, "url": format!("file://{}/pull/{pr}", self.origin.display()),
-                          "baseRefName": "main", "headRefOid": head});
+                          "baseRefName": "main", "headRefOid": head, "headRefName": "makiba/t1"});
         std::fs::write(self.gh.join(format!("view.{pr}")), view.to_string()).unwrap();
         head
     }

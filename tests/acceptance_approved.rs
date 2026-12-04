@@ -323,11 +323,12 @@ impl Case {
         self.git(&["checkout", "-q", "feature"]);
     }
 
-    /// Publish `head` as PR `pr`'s head; `gh pr view` names the repository as GitHub spells it.
+    /// Publish `head` as PR `pr`'s head; `gh pr view` names the repository as GitHub spells it,
+    /// and t1's branch `makiba/t1`.
     fn publish_at(&self, pr: i64, head: &str) {
         self.git(&["update-ref", &format!("refs/pull/{pr}/head"), head]);
         let view = json!({"number": pr, "url": format!("https://github.com/{}/pull/{pr}", self.github),
-                          "baseRefName": "main", "headRefOid": head});
+                          "baseRefName": "main", "headRefOid": head, "headRefName": "makiba/t1"});
         std::fs::write(self.gh.join(format!("view.{pr}")), view.to_string()).unwrap();
     }
 

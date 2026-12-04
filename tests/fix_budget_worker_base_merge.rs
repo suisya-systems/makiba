@@ -105,12 +105,12 @@ fn commit_in(dir: &Path, msg: &str, files: &[(&str, &str)]) -> String {
     git(dir, &["rev-parse", "HEAD"])
 }
 
-/// The answer of the stand-in's `pr view <n>` for `o/<name>`.
+/// The answer of the stand-in's `pr view <n>` for `o/<name>`, from the run's branch `feature`.
 fn view(name: &str, pr: i64, head: &str) {
     let dir = root().join("answers").join(name);
     std::fs::create_dir_all(&dir).unwrap();
     let v = json!({"number": pr, "url": format!("https://github.com/o/{name}/pull/{pr}"),
-                   "baseRefName": "main", "headRefOid": head});
+                   "baseRefName": "main", "headRefOid": head, "headRefName": "feature"});
     std::fs::write(dir.join(format!("view.{pr}")), v.to_string()).unwrap();
 }
 
