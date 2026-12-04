@@ -181,22 +181,27 @@ impl Monitor {
     /// Queue an event with `seen`, the time the subscription received it, formatted by SQLite
     /// (which takes no lock for it).
     pub fn push(&mut self, w: &StateWriter, event: BaseEvent, seen: SystemTime) {
-        let secs = seen
-            .duration_since(UNIX_EPOCH)
-            .map_or(0.0, |d| d.as_secs_f64());
-        let at = w
-            .conn()
-            .query_row(
-                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ?1, 'unixepoch')",
-                [secs],
-                |r| r.get(0),
-            )
-            .ok();
         self.queue.push_back(Queued {
             event,
-            at,
+            at: time_text(w, seen),
             refused: None,
         });
+    }
+
+    /// Issue 1223: the time before which every event received is written, as its records or as
+    /// its `observation_lost`: the earliest of `cutoff` (when the tick's intake began; every event
+    /// stamped before it was taken in), the arrival of every event still queued, and the
+    /// `observed_at` of every loss not yet written. An event whose time could not be formatted is
+    /// dated at its write, never before it, and holds nothing.
+    pub fn written_through(&self, cutoff: &str) -> String {
+        self.queue
+            .iter()
+            .filter_map(|q| q.at.as_deref())
+            .chain(self.lost.iter().filter_map(|p| p["observed_at"].as_str()))
+            .chain(std::iter::once(cutoff))
+            .min()
+            .unwrap_or(cutoff)
+            .to_string()
     }
 
     /// Write what is queued, in order, until the database refuses one; called on every tick.
@@ -338,6 +343,20 @@ impl Monitor {
         self.started = true;
         Ok(())
     }
+}
+
+/// `at` as the database writes times, formatted by SQLite (which takes no lock for it).
+pub(super) fn time_text(w: &StateWriter, at: SystemTime) -> Option<String> {
+    let secs = at
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    w.conn()
+        .query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ?1, 'unixepoch')",
+            [secs],
+            |r| r.get(0),
+        )
+        .ok()
 }
 
 /// The test seams: one line per record, appended to the mark file `path` if one is named. A mark
@@ -1097,5 +1116,32 @@ mod tests {
             lost_at_a_locked_stop_after(exited, vec![BaseEvent::Resync(vec![dead(State::Done)])])
                 .is_empty()
         );
+    }
+
+    /// Issue 1223: the mark is the earliest of the cutoff, every queued event's arrival (in any
+    /// order: a wall clock that stepped back) and every loss not yet written; with nothing
+    /// pending, the cutoff.
+    #[test]
+    fn written_through_is_the_earliest_pending_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        let mut m = Monitor::new("me");
+        let cutoff = "2026-12-04T10:00:10.000Z";
+        assert_eq!(m.written_through(cutoff), cutoff);
+        let at = |s: u64| UNIX_EPOCH + Duration::from_secs(s);
+        let ev = || BaseEvent::Event(TerminalEvent::StatusChanged(term(None, None, "me")));
+        // 2026-12-04T10:00:05Z, then 10:00:02Z: queued in arrival order, stamps decreasing.
+        m.push(&w, ev(), at(1_796_378_405));
+        m.push(&w, ev(), at(1_796_378_402));
+        assert_eq!(m.written_through(cutoff), "2026-12-04T10:00:02.000Z");
+        // A loss not yet written holds the mark at its time.
+        m.queue.clear();
+        m.lost
+            .push(json!({"kind": "terminal_status", "observed_at": "2026-12-04T10:00:01.500Z"}));
+        assert_eq!(m.written_through(cutoff), "2026-12-04T10:00:01.500Z");
+        // Once written, nothing pending: the cutoff.
+        m.write_lost(&w);
+        assert!(m.lost.is_empty());
+        assert_eq!(m.written_through(cutoff), cutoff);
     }
 }

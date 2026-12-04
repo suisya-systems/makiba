@@ -64,10 +64,30 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Issue 1223: the subscription thread's stamps and the intake's cutoff are taken under one lock,
+/// which holds the latest of them (the floor). An event is stamped and sent while the lock is
+/// held, and a tick's intake takes its cutoff while it is held: every event stamped before the
+/// cutoff is in the channel before the intake begins, and every event sent after it is stamped no
+/// earlier than the cutoff, even after a step back of the wall clock.
+#[derive(Clone, Default)]
+struct Stamps(Arc<Mutex<Option<SystemTime>>>);
+
+impl Stamps {
+    /// The lock and the next stamp: now, or the floor when the wall clock stepped back below it;
+    /// the floor becomes that stamp.
+    fn next(&self) -> (MutexGuard<'_, Option<SystemTime>>, SystemTime) {
+        let mut floor = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let now = SystemTime::now();
+        let at = floor.map_or(now, |f| f.max(now));
+        *floor = Some(at);
+        (floor, at)
+    }
+}
 
 /// How often `dispatcher.heartbeat_at` is written.
 pub const HEARTBEAT: Duration = Duration::from_secs(10);
@@ -377,6 +397,8 @@ fn serve_until(
         |d| d.addr.to_string(),
     );
     let thread_base = Arc::clone(&events_base);
+    let stamps = Stamps::default();
+    let thread_stamps = stamps.clone();
     std::thread::spawn(move || match thread_base.events() {
         Err(e) => {
             let _ = tx.send(Msg::Subscribed(Err(format!(
@@ -393,15 +415,10 @@ fn serve_until(
             }));
             if let (true, Some(first)) = (ok, first) {
                 // The blocking read stays on this thread; the monitor gets what it yields.
+                // Stamped and sent under the stamp lock (Issue 1223); the blocking read is not.
                 for event in std::iter::once(first).chain(stream) {
-                    if tx
-                        .send(Msg::Event(
-                            event,
-                            std::time::SystemTime::now(),
-                            Instant::now(),
-                        ))
-                        .is_err()
-                    {
+                    let (_lock, seen) = thread_stamps.next();
+                    if tx.send(Msg::Event(event, seen, Instant::now())).is_err() {
                         return;
                     }
                 }
@@ -523,9 +540,16 @@ fn serve_until(
         // is recorded and the monitor's pass, not one message per tick, so its records are written
         // on this tick. The batch ends at the first event received after it began: a subscription
         // that keeps sending cannot hold the tick here.
+        // Issue 1223: the cutoff is taken under the stamp lock, with the batch's start: every event
+        // stamped before it is taken in by this batch.
         let mut ended = None;
+        let mut cutoff = SystemTime::now();
         clock.time("event", || {
-            let began = Instant::now();
+            let began = {
+                let (_lock, at) = stamps.next();
+                cutoff = at;
+                Instant::now()
+            };
             for msg in rx.try_iter() {
                 match msg {
                     Msg::Subscribed(Ok(())) => subscribed = true,
@@ -571,7 +595,15 @@ fn serve_until(
         }
         // Not before the subscription is recorded: the first Resync's records come after it.
         if started_recorded {
-            clock.time("monitor", || monitor.drain(&w));
+            clock.time("monitor", || {
+                monitor.drain(&w);
+                // Issue 1223: what is written by now, for verification's failing step.
+                // A cutoff that cannot be formatted keeps the last mark, which is not later.
+                match monitor::time_text(&w, cutoff) {
+                    Some(at) => verify.written_through(monitor.written_through(&at)),
+                    None => eprintln!("makibad: verify: the intake's cutoff could not be read"),
+                }
+            });
         }
         // The rules and the delivery read what is committed: not before the first Resync is
         // reconciled. Order: recover, monitor, then anomalies and delivery.
