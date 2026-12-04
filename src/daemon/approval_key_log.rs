@@ -1,6 +1,7 @@
 //! Issue 701: the acts of `makiba approval-key --make` that were recorded only in
 //! `approval-key.log` beside the ledger (the ledger could not be written then) are taken into the
-//! ledger at makibad's start, each as an `approval_key_made` event with `from_log` {file, line}.
+//! ledger at makibad's start, and by `makiba up` beside a running makibad (Issue 1034), each as an
+//! `approval_key_made` event with `from_log` {file, line}.
 //! The file is only read: it keeps its lines, and a line whose exact text an event already holds
 //! is not taken again.
 
