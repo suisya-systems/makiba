@@ -644,6 +644,18 @@ impl Base for Herdr {
         for v in crate::daemon::launch::UNSET {
             cmd.env_remove(v);
         }
+        // The core's programs inherit makiba's folder as their `XDG_CONFIG_HOME`, under which the
+        // person's keys are not: the person's command run there (a base terminal, herdr-app's
+        // exec) finds them at the places this process resolves, absolute (Issue 1229). Paths
+        // only; every agent's settings deny the same files.
+        for (var, path) in [
+            ("MAKIBA_PERSON_KEY", crate::cli::person_key_path()),
+            ("MAKIBA_APPROVAL_KEY", crate::cli::approval_key_path()),
+            ("MAKIBA_OPERATOR_KEY", crate::cli::operator_key_path()),
+            ("MAKIBA_GATE_KEY", crate::cli::gate_key_path()),
+        ] {
+            cmd.env(var, std::path::absolute(&path).unwrap_or(path));
+        }
         // The core reads its configuration from makiba's folder; a client of the same session
         // keeps its own settings and still reaches it.
         let out = cmd
