@@ -630,10 +630,11 @@ fn enqueue(program: &str, a: &Attempt, r: &PrRead) -> Outcome {
 
 /// The sentence a landing's notice ends with when the project's clone holds the merge after the
 /// act's fetch (Issue 1210).
-const CLONE_HOLDS: &str = "The project's clone holds it: a worker's git fetch origin sees it now.";
+pub(super) const CLONE_HOLDS: &str =
+    "The project's clone holds it: a worker's git fetch origin sees it now.";
 /// The sentence a landing's notice ends with when it does not (the fetch failed, there is no
 /// clone, or the fetched branch lacks the merge).
-const CLONE_LACKS: &str = "The project's clone does not hold it yet, so a worker's git fetch origin does not see it yet; makibad fetches it again once the PR watch records the landing.";
+pub(super) const CLONE_LACKS: &str = "The project's clone does not hold it yet, so a worker's git fetch origin does not see it yet; makibad fetches it again once the PR watch records the landing.";
 
 /// The merge commit an outcome says landed: `merge_done`'s, or the one GitHub shows for an outcome
 /// read merged.
@@ -654,8 +655,28 @@ fn landed(o: &Outcome) -> Option<String> {
 fn fetched(repos: &Path, a: &Attempt, o: &Outcome) -> Option<bool> {
     let merge = landed(o)?;
     let (slug, branch) = a.clone.as_ref()?;
+    Some(landing_in_clone(&repos.join(slug), branch, &merge))
+}
+
+/// `belt::in_clone` of a landing told to the secretary (the merge act's, Issue 1210, and the PR
+/// watch's, Issue 1220), with a cancel flag that is never set, one at a time per clone: two
+/// fetches of one tracking ref at once collide on git's ref lock. Whether the clone holds `merge`.
+pub(super) fn landing_in_clone(clone: &Path, branch: &str, merge: &str) -> bool {
+    static LOCKS: OnceLock<
+        std::sync::Mutex<HashMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>>,
+    > = OnceLock::new();
+    let lock = {
+        let mut all = LOCKS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::sync::Arc::clone(all.entry(clone.to_path_buf()).or_default())
+    };
+    let _held = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let never = AtomicBool::new(false);
-    Some(super::belt::in_clone(&repos.join(slug), branch, &merge, &never).is_some())
+    super::belt::in_clone(clone, branch, merge, &never).is_some()
 }
 
 /// The outcome event, the command's end and the notice, together; nothing when the attempt has an
