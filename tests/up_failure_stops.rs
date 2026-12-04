@@ -1,7 +1,8 @@
 //! Issue 695: a `makiba up` that exits non-zero on a failure that needs the person leaves a
 //! record that reaches the next secretary: a notice and an escalated pending entry (by
 //! `makiba up`, subject `up`) in the ledger when it can be written, and otherwise a record beside
-//! the ledger that the next `up` turns into them. This test holds `makibad.lock`, so `up` writes
+//! the ledger that the next `up` turns into them; a clean `up` that runs to its end then
+//! withdraws that entry (Issue 815). This test holds `makibad.lock`, so `up` writes
 //! the ledger itself and starts no makibad.
 
 mod common;
@@ -166,13 +167,15 @@ impl Up {
         files
     }
 
-    /// The one escalated "makiba up" entry of subject `up` and the one notice naming it: the
-    /// entry's lines.
+    /// The one "makiba up" entry of subject `up`, withdrawn by makibad as the clean `up` that
+    /// told it ran to its end (Issue 815), and the two notices naming it, the failure's and the
+    /// withdrawal's: the entry's lines.
     fn assert_one_entry_and_notice(&self, out: &Output) -> Vec<String> {
         let entries = self.entries();
         assert_eq!(entries.len(), 1, "{entries:?}\n{}", text(out));
         let (id, status, ctx) = &entries[0];
-        assert_eq!(status, "escalated", "{ctx}");
+        assert_eq!(status, "withdrawn", "{ctx}");
+        assert_eq!(ctx["withdrawn_by"], "makibad", "{ctx}");
         assert_eq!(ctx["by"], "makiba up", "{ctx}");
         assert_eq!(ctx["subject"], "up", "{ctx}");
         assert_eq!(ctx["to"], "person", "{ctx}");
@@ -183,11 +186,16 @@ impl Up {
             );
         }
         let notices = self.notices();
-        assert_eq!(notices.len(), 1, "{notices:?}\n{}", text(out));
+        assert_eq!(notices.len(), 2, "{notices:?}\n{}", text(out));
         assert!(
             notices[0].contains(&format!("pending entry {id} ")),
             "{}",
             notices[0]
+        );
+        assert!(
+            notices[1].contains(&format!("pending entry {id} was withdrawn by makibad")),
+            "{}",
+            notices[1]
         );
         ctx["lines"]
             .as_array()
@@ -221,7 +229,8 @@ fn a_claude_too_old_reaches_the_next_secretary_through_the_ledger() {
     let failed = s.up();
     assert!(!failed.status.success(), "{}", text(&failed));
 
-    // 2. The person installs a good claude; the clean up goes on and leaves the record.
+    // 2. The person installs a good claude; the clean up goes on and, having run to its end,
+    // withdraws the entry the failure left.
     s.claude(&in_range());
     let out = s.up();
     assert!(out.status.success(), "{}", text(&out));
@@ -239,7 +248,7 @@ fn a_claude_too_old_reaches_the_next_secretary_through_the_ledger() {
     let out = s.up();
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(s.entries().len(), 1, "{}", text(&out));
-    assert_eq!(s.notices().len(), 1, "{}", text(&out));
+    assert_eq!(s.notices().len(), 2, "{}", text(&out));
 }
 
 #[test]
@@ -275,7 +284,7 @@ fn a_stalled_makibad_is_kept_beside_the_ledger_and_reaches_the_next_secretary() 
     assert!(has_stall(&recorded), "{record}");
 
     // 2. makibad's tick runs again: the clean up turns the record into the entry and the notice,
-    // and nothing is left beside the ledger.
+    // and nothing is left beside the ledger; having run to its end, it withdraws the entry.
     s.heartbeat(pid, "+0 seconds");
     let out = s.up();
     assert!(out.status.success(), "{}", text(&out));
@@ -293,5 +302,5 @@ fn a_stalled_makibad_is_kept_beside_the_ledger_and_reaches_the_next_secretary() 
     let out = s.up();
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(s.entries().len(), 1, "{}", text(&out));
-    assert_eq!(s.notices().len(), 1, "{}", text(&out));
+    assert_eq!(s.notices().len(), 2, "{}", text(&out));
 }

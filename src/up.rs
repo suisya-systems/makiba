@@ -510,7 +510,7 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
     if !resumed.is_empty() {
         println!("resumed: {}", resumed.join(" "));
     }
-    if daemon_running(&dir)? {
+    let stall_seen = if daemon_running(&dir)? {
         let stall = stalled(&dir);
         match stall {
             Some((pid, age)) => println!("{}", stall_line(pid, age)),
@@ -552,6 +552,7 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
         } else {
             println!("secretary: not asked (--no-secretary)");
         }
+        stall.is_some()
     } else {
         if let Some(u) = unrecorded(&dir) {
             println!(
@@ -571,6 +572,22 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
             } else {
                 "not started (--no-secretary)"
             }
+        );
+        false
+    };
+    // Issue 815: an `up` that ran to its end withdraws the entry an earlier failing `up` left
+    // open (subject `up`), with one notice, as a clean key step does for its own (Issue 696);
+    // here at the end, so that an `up` that fails after its key step leaves it open. Not beside
+    // a stalled makibad, whose line this `up` printed. With none open, no writer is opened.
+    if !stall_seen
+        && read_only(&dir).is_some_and(|c| daemon::door::up_entry_open(&c, "up").unwrap_or(false))
+        && let Err((_, e)) = with_ledger(&dir, |w| {
+            daemon::door::up_clean(w, "up").map_err(|e| (ErrorKind::Internal, e.to_string()))
+        })
+    {
+        eprintln!(
+            "makiba up: its open pending entry was not withdrawn: {e}; tell the secretary makiba \
+             up ran to its end"
         );
     }
     Ok(())

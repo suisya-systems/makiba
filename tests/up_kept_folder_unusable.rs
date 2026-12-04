@@ -279,7 +279,8 @@ fn a_kept_record_whose_take_in_fails_halfway_is_taken_in_by_the_next_up() {
     assert!(ctx.get("kept").is_none(), "{ctx}");
     assert!(kept.exists());
 
-    // 2. The trigger gone and claude good again: the clean up takes the kept record in.
+    // 2. The trigger gone and claude good again: the clean up takes the kept record in and,
+    // having run to its end, withdraws the entry (Issue 815).
     let w = StateWriter::open(&s.state().join("state.db")).unwrap();
     w.conn()
         .execute_batch("DROP TRIGGER refuse_kept_notice;")
@@ -289,12 +290,17 @@ fn a_kept_record_whose_take_in_fails_halfway_is_taken_in_by_the_next_up() {
     let out = s.up();
     assert!(out.status.success(), "{}", text(&out));
     let notices = s.notices();
-    assert_eq!(notices.len(), 2, "{notices:?}\n{}", text(&out));
+    assert_eq!(notices.len(), 3, "{notices:?}\n{}", text(&out));
     assert!(
         notices[1].contains(&format!("pending entry {entry} "))
             && notices[1].contains("kept beside the ledger since"),
         "{}",
         notices[1]
+    );
+    assert!(
+        notices[2].contains(&format!("pending entry {entry} was withdrawn by makibad")),
+        "{}",
+        notices[2]
     );
     let entries = s.entries();
     assert_eq!(entries.len(), 1, "{entries:?}");
