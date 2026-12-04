@@ -22,6 +22,10 @@
 //! timeout, for the dialog step to answer it. The time makibad was not subscribed to the base is
 //! not counted (Issue 1202): a launch's clock starts no earlier than this process's subscription,
 //! whose start Resync records what its terminal reports then.
+//!
+//! A launch is not failed while an event the subscription received at or before its deadline is
+//! not yet written (Issue 1223): the failing step waits until the monitor has written every event
+//! received up to the deadline, or the `observation_lost` of one it dropped (`written_through`).
 
 use super::dialogs::Decision;
 use crate::agents;
@@ -90,6 +94,12 @@ pub struct Verify {
     /// When this process's subscription to the base was recorded, as the database writes times
     /// (Issue 1202): what a terminal did before it is recorded by the start Resync, dated then.
     subscribed: Option<String>,
+    /// The time before which every event the subscription received is written (Issue 1223), as
+    /// the database writes times; `None` until the loop first says it.
+    written: Option<String>,
+    /// The loop says `written` (`with_marks`): with no mark yet, no launch is failed on its
+    /// timeout. Without it (a `Verify` driven directly), the timeout alone decides.
+    marks: bool,
 }
 
 impl Verify {
@@ -101,13 +111,28 @@ impl Verify {
             restarted: None,
             graced: BTreeMap::new(),
             subscribed: None,
+            written: None,
+            marks: false,
         }
+    }
+
+    /// The loop's verification (Issue 1223): a launch is failed on its timeout only once the loop
+    /// has said what is written, and past its deadline.
+    pub fn with_marks(mut self) -> Verify {
+        self.marks = true;
+        self
     }
 
     /// This process's subscription was recorded at `at` (the database's clock): no launch's clock
     /// starts before it.
     pub fn subscribed_at(&mut self, at: String) {
         self.subscribed = Some(at);
+    }
+
+    /// Every event the subscription received before `at` is written, as its records or as its
+    /// loss (`Monitor::written_through`): a launch whose deadline is not before it is not failed.
+    pub fn written_through(&mut self, at: String) {
+        self.written = Some(at);
     }
 
     /// One pass over the launches at `launched` and `dialog_passed`, at most once a second.
@@ -164,7 +189,7 @@ impl Verify {
             .retain(|spawn, _| rows.iter().any(|r| &r.spawn == spawn));
         let timeout = self.timeout.as_millis() as i64;
         for row in rows {
-            let (evidence, waited) = self.clock(w, &row, keyed.get(&row.spawn))?;
+            let (evidence, waited, settled) = self.clock(w, &row, keyed.get(&row.spawn))?;
             match evidence {
                 Some(event) if row.stage == "dialog_passed" => {
                     let applied = verified(w, &row, event)?;
@@ -176,7 +201,8 @@ impl Verify {
                 // Seen working in time, still at `launched` (a restart came after the timeout):
                 // the dialog step moves it on (Issue M3-7).
                 Some(_) => {}
-                None if waited >= timeout => {
+                // Issue 1223: not while a record received by the deadline may be unwritten.
+                None if waited >= timeout && settled => {
                     let sight = Sight::of(base, &row.spawn, Some(&row.agent));
                     // This pass was held itself (a list or read that blocked): a stall, and
                     // nothing is failed on what was read before it.
@@ -211,20 +237,25 @@ impl Verify {
 
     /// For `row`: the first working status or turn recorded with its spawn id within the timeout
     /// of its clock's start (one recorded later does not count, even if a pass sees it before the
-    /// launch is failed), and the milliseconds since that start.
+    /// launch is failed), the milliseconds since that start, and whether every event received by
+    /// the deadline is written: `written` past the deadline, the exact complement of the evidence's
+    /// test, so a record stamped at the mark would not have counted (with no mark: false for the
+    /// loop's `with_marks`, true otherwise).
     fn clock(
         &self,
         w: &StateWriter,
         row: &Row,
         keyed: Option<&String>,
-    ) -> Result<(Option<i64>, i64)> {
+    ) -> Result<(Option<i64>, i64, bool)> {
         Ok(w.conn().query_row(
             "SELECT (SELECT min(e.id) FROM events e
                      WHERE json_extract(e.payload_json, '$.spawn_id') = ?1
                        AND (e.kind = 'terminal_turn' OR (e.kind = 'terminal_status'
                             AND json_extract(e.payload_json, '$.state') = 'working'))
                        AND julianday(e.occurred_at) <= s.start + ?2 / 86400000.0),
-                    CAST((julianday('now') - s.start) * 86400000 AS INTEGER)
+                    CAST((julianday('now') - s.start) * 86400000 AS INTEGER),
+                    CASE WHEN ?8 IS NULL THEN NOT ?9
+                         ELSE julianday(?8) > s.start + ?2 / 86400000.0 END
              FROM (SELECT max(julianday(?3), COALESCE(julianday(?4), 0),
                               COALESCE(julianday(?5), 0), COALESCE(julianday(?6), 0),
                               COALESCE(julianday(?7), 0)) AS start) s",
@@ -236,8 +267,10 @@ impl Verify {
                 self.graced.get(&row.spawn),
                 keyed,
                 self.subscribed,
+                self.written,
+                self.marks,
             ],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?)
     }
 }
@@ -1042,6 +1075,91 @@ mod tests {
                 "Seen: 2 terminals carry the launch. Its terminals: w-t1 at w-t1, w-t1b at w-t1b."
             ),
             "{body}"
+        );
+    }
+
+    /// The database's clock at `ms` after the launch's `worker_spawned`, as it writes times.
+    fn after_spawned(w: &StateWriter, ms: i64) -> String {
+        one(
+            w,
+            &format!(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', occurred_at, '+{} seconds')
+                 FROM events WHERE kind = 'worker_spawned'",
+                ms as f64 / 1000.0
+            ),
+        )
+    }
+
+    /// Issue 1223: past its timeout, a launch is not failed while an event received before its
+    /// deadline may be unwritten (the mark not past the deadline); once the mark is past it, the
+    /// launch fails.
+    #[test]
+    fn a_launch_is_not_failed_before_everything_received_by_its_deadline_is_written() {
+        let (_d, w) = org("dialog_passed", 10_000);
+        let mut v = Verify::new(Duration::from_secs(5));
+        v.written_through(after_spawned(&w, 4_000));
+        v.pass(&w, &Stub::new(), &BTreeMap::new(), Instant::now())
+            .unwrap();
+        assert_eq!(
+            one::<String>(&w, "SELECT stage FROM run_launch"),
+            "dialog_passed"
+        );
+        v.written_through(after_spawned(&w, 6_000));
+        v.next = Instant::now();
+        v.pass(&w, &Stub::new(), &BTreeMap::new(), Instant::now())
+            .unwrap();
+        assert_eq!(one::<String>(&w, "SELECT stage FROM run_launch"), "failed");
+    }
+
+    /// Issue 1223: the loop's verification fails nothing on its timeout before the loop has said
+    /// what is written.
+    #[test]
+    fn with_marks_and_no_mark_yet_nothing_fails() {
+        let (_d, w) = org("dialog_passed", 10_000);
+        let mut v = Verify::new(Duration::from_secs(5)).with_marks();
+        v.pass(&w, &Stub::new(), &BTreeMap::new(), Instant::now())
+            .unwrap();
+        assert_eq!(
+            one::<String>(&w, "SELECT stage FROM run_launch"),
+            "dialog_passed"
+        );
+        v.written_through(after_spawned(&w, 6_000));
+        v.next = Instant::now();
+        v.pass(&w, &Stub::new(), &BTreeMap::new(), Instant::now())
+            .unwrap();
+        assert_eq!(one::<String>(&w, "SELECT stage FROM run_launch"), "failed");
+    }
+
+    /// Issue 1223: at the boundary, a mark exactly at the deadline lets the launch fail only when
+    /// a working record stamped at that time would not verify it: the two checks never leave a
+    /// record that would count unwritten at a failure.
+    #[test]
+    fn a_mark_at_the_deadline_fails_only_what_a_record_there_would_not_verify() {
+        let stage = |with_record: bool| {
+            let (_d, w) = org("dialog_passed", 10_000);
+            let deadline = after_spawned(&w, 5_000);
+            if with_record {
+                w.append_event(&NewEvent {
+                    kind: "terminal_status",
+                    payload: Some(&json!({"task_id": "t1", "role": "worker", "spawn_id": "s1",
+                                          "state": "working"})),
+                    occurred_at: Some(&deadline),
+                    run_task_id: Some("t1"),
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            let mut v = Verify::new(Duration::from_secs(5));
+            v.written_through(deadline);
+            v.pass(&w, &Stub::new(), &BTreeMap::new(), Instant::now())
+                .unwrap();
+            one::<String>(&w, "SELECT stage FROM run_launch")
+        };
+        let verified = stage(true) == "verified";
+        let failed = stage(false) == "failed";
+        assert!(
+            verified != failed,
+            "a record at the deadline verifies: {verified}; with none, failed: {failed}"
         );
     }
 }
