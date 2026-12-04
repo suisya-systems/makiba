@@ -286,6 +286,7 @@ pub fn has_tool(v: Verb) -> bool {
             | Verb::HolderCost
             | Verb::Screen
             | Verb::Pass
+            | Verb::Restart
     )
 }
 
@@ -921,6 +922,8 @@ fn record(
         ("close", Ok(v)) if v.get("closed").is_none() => Some("accepted"),
         // `makibad`'s secretary pass carries a renewal out (Issue 46).
         ("renew", Ok(_)) => Some("accepted"),
+        // `makibad`'s loop carries a restart out by its stop and exec (Issue 1228).
+        ("restart", Ok(_)) => Some("accepted"),
         ("push" | "update", Ok(_)) => Some("accepted"),
         _ => status_of(r),
     };
@@ -985,6 +988,7 @@ fn run(
         Verb::Update => update(w, args),
         Verb::Range => super::belt::range(w, actor, role, args),
         Verb::Review => review_allowance(w, actor, args),
+        Verb::Restart => restart(w, actor),
         other => Err(internal(format!("{} is not built yet", other.as_str()))),
     }?;
     // A done report, a close, an escalation and a stop written for a recorded head free a slot:
@@ -994,6 +998,58 @@ fn run(
         super::belt::fill(w, agent).map_err(internal)?;
     }
     Ok(r)
+}
+
+/// `restart` (spec section 12, Issue 1228): the person's request that makibad re-execute the file
+/// at the path it was started from. The command's own row, `accepted`, is what makibad's loop
+/// takes up: it stops as on a signal, marks the row `done` after `dispatcher_stopped`, and execs.
+/// Only the person key reaches here: no agent role lists the verb, and the operator is refused.
+/// Refused when the file at that path is not an executable file, or a restart is under way.
+fn restart(w: &StateWriter, actor: &str) -> Response {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(path) = super::exe::started_path() else {
+        return Err(refuse(
+            ErrorKind::Unavailable,
+            "makibad cannot restart: the path it was started from is not known",
+            "run makiba down and makiba up from a login shell",
+        ));
+    };
+    let runnable =
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    if !runnable {
+        return Err(refuse(
+            ErrorKind::Unavailable,
+            format!(
+                "makibad cannot restart: no executable file at {}",
+                path.display()
+            ),
+            "install makiba at that path, then run makiba restart again",
+        ));
+    }
+    let under_way: bool = w
+        .conn()
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM commands WHERE verb = 'restart' AND status = 'accepted')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if under_way {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            "a restart of makibad is under way",
+            "wait for it to finish (makiba status)",
+        ));
+    }
+    let pid = std::process::id();
+    let body = format!(
+        "{} asked makibad to restart onto the installed binary at {} (pid {pid}); the runs and \
+         their terminals are kept.",
+        who(actor),
+        path.display()
+    );
+    person_act(w, None, &body).map_err(internal)?;
+    Ok(json!({"restart": "accepted", "path": path.display().to_string(), "pid": pid}))
 }
 
 /// `renew` (spec section 12, Issue 46): the handover is stored in the command's own row, which

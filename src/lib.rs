@@ -13,6 +13,7 @@ pub mod holder_cost;
 pub mod hooks;
 pub mod lines;
 pub mod pending;
+pub mod restart;
 pub mod screen;
 pub mod screen_verb;
 pub mod spec;

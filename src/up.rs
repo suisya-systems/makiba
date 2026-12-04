@@ -296,7 +296,7 @@ const TAIL_LINE_CHARS: usize = 500;
 
 /// The last lines written to `log` after byte `start`, bounded by `TAIL_LINES` and
 /// `TAIL_LINE_CHARS`, as text to append to the notice of its failure; empty when it wrote none.
-fn log_tail(log: &Path, start: u64) -> String {
+pub(crate) fn log_tail(log: &Path, start: u64) -> String {
     use std::io::{Read, Seek, SeekFrom};
     let mut bytes = Vec::new();
     let read = File::open(log).and_then(|mut f| {

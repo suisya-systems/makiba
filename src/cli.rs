@@ -705,6 +705,9 @@ pub enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Restart makibad onto the installed binary; the runs and terminals are kept. Needs the
+    /// person key (Issue 1228).
+    Restart,
 }
 
 fn read(path: &Path) -> Result<String, String> {
@@ -1033,6 +1036,7 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
         }
         // `shown` is put in by `main`, from the case it printed.
         Command::Pass { pending_id, .. } => ("pass", json!({"id": pending_id})),
+        Command::Restart => ("restart", json!({})),
     })
 }
 
@@ -1048,6 +1052,26 @@ fn wait_for(verb: &str) -> Duration {
 
 /// Send one request to the door and read its answer line.
 fn ask(verb: &str, args: Value) -> Result<Value, (ErrorKind, String)> {
+    ask_idem(verb, args, None).map_err(|(kind, message, _)| (kind, message))
+}
+
+/// As `ask`, with the request's `idem` when given. The third part of a failure says whether the
+/// request was written to the door (its answer was then lost, not refused).
+pub(crate) fn ask_idem(
+    verb: &str,
+    args: Value,
+    idem: Option<&str>,
+) -> Result<Value, (ErrorKind, String, bool)> {
+    let mut written = false;
+    ask_written(verb, args, idem, &mut written).map_err(|(kind, message)| (kind, message, written))
+}
+
+fn ask_written(
+    verb: &str,
+    args: Value,
+    idem: Option<&str>,
+    written: &mut bool,
+) -> Result<Value, (ErrorKind, String)> {
     let unavailable = |e: String| (ErrorKind::Unavailable, e);
     if door_off() {
         return Err(unavailable(
@@ -1061,11 +1085,15 @@ fn ask(verb: &str, args: Value) -> Result<Value, (ErrorKind, String)> {
     if let Some(key) = sender_key().map_err(|e| (ErrorKind::Usage, e))? {
         req["key"] = Value::String(key);
     }
+    if let Some(idem) = idem {
+        req["idem"] = Value::String(idem.to_string());
+    }
     let mut s = crate::transport::connect(&path)
         .map_err(|e| unavailable(format!("makibad is not running ({}: {e})", path.display())))?;
     let io = |e: std::io::Error| unavailable(format!("the door: {e}"));
     s.set_read_timeout(Some(wait_for(verb))).map_err(io)?;
     writeln!(s, "{req}").map_err(io)?;
+    *written = true;
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line).map_err(io)?;
     serde_json::from_str(&line).map_err(|e| {
