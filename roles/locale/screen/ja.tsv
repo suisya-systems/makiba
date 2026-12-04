@@ -94,6 +94,7 @@ fail.no_report	報告なしで終了
 fail.secretary_gone	窓口の端末が消えた
 fail.secretary_still	窓口が動いていない
 fail.replaced	インストール済みとは別のバージョンで動いている
+fail.unreadable_folder	削除中のファイルを置くフォルダを読み取れない
 who.nobody	誰も対応していない
 who.no_sign	対応している形跡なし
 who.secretary	窓口が対応中
