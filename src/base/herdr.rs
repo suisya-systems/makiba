@@ -91,9 +91,22 @@ pub struct Herdr {
 /// listens, or on another system.
 #[cfg(target_os = "linux")]
 pub fn server_process(socket: &Path) -> Option<(u32, Option<PathBuf>)> {
+    let stream = crate::transport::connect(socket).ok()?;
+    let pid = peer_pid(&stream)?;
+    Some((pid, std::fs::read_link(format!("/proc/{pid}/exe")).ok()))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn server_process(_socket: &Path) -> Option<(u32, Option<PathBuf>)> {
+    None
+}
+
+/// The pid of the process at the other end of `stream`, by `SO_PEERCRED` (Linux). A test
+/// endpoint (Issue 944) has no peer credentials: none, as on another system.
+#[cfg(target_os = "linux")]
+fn peer_pid(stream: &crate::transport::Stream) -> Option<u32> {
     use std::os::fd::AsRawFd;
-    // A test endpoint (Issue 944) has no peer credentials: none, as on another system.
-    let crate::transport::Stream::Unix(stream) = crate::transport::connect(socket).ok()? else {
+    let crate::transport::Stream::Unix(stream) = stream else {
         return None;
     };
     let mut cred = libc::ucred {
@@ -115,13 +128,146 @@ pub fn server_process(socket: &Path) -> Option<(u32, Option<PathBuf>)> {
     if rc != 0 || cred.pid <= 0 {
         return None;
     }
-    let pid = cred.pid as u32;
-    Some((pid, std::fs::read_link(format!("/proc/{pid}/exe")).ok()))
+    Some(cred.pid as u32)
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn server_process(_socket: &Path) -> Option<(u32, Option<PathBuf>)> {
+fn peer_pid(_stream: &crate::transport::Stream) -> Option<u32> {
     None
+}
+
+/// A connection that carries several requests, one reply each (Issue 1259): what is read on it
+/// and what is sent on it reach the one process at its other end.
+struct Connection {
+    stream: crate::transport::Stream,
+    next: u64,
+}
+
+/// The most bytes of one reply `Connection::request` reads.
+const REPLY_MAX: usize = 1 << 20;
+
+impl Connection {
+    fn open(socket: &Path, timeout: Duration) -> std::io::Result<Connection> {
+        let stream = crate::transport::connect(socket)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        Ok(Connection { stream, next: 1 })
+    }
+
+    /// One request on this connection and its result; an error reply, or none, is `Err`.
+    fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let id = self.next;
+        self.next += 1;
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        writeln!(self.stream, "{request}").map_err(|e| format!("{method}: write: {e}"))?;
+        // Byte by byte up to the line's end, so that nothing of a later reply is read ahead.
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            match std::io::Read::read(&mut self.stream, &mut byte) {
+                Ok(0) => return Err(format!("{method}: the connection was closed")),
+                Ok(_) if byte[0] == b'\n' => break,
+                Ok(_) if line.len() < REPLY_MAX => line.push(byte[0]),
+                Ok(_) => return Err(format!("{method}: a reply longer than {REPLY_MAX} bytes")),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(format!("{method}: read: {e}")),
+            }
+        }
+        let reply: Value =
+            serde_json::from_slice(&line).map_err(|e| format!("{method}: reply: {e}"))?;
+        if reply.get("id") != Some(&json!(id)) {
+            return Err(format!("{method}: a reply to another request"));
+        }
+        if let Some(err) = reply.get("error") {
+            return Err(format!("{method}: {err}"));
+        }
+        reply
+            .get("result")
+            .cloned()
+            .ok_or_else(|| format!("{method}: no result in the reply"))
+    }
+}
+
+/// What `stop_if_empty` did (Issue 1259).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmptyStop {
+    /// The core was read as holding no terminal and answered `server.stop`.
+    Stopped,
+    /// Nothing was sent past the reads: another process answers, a read failed, or the core may
+    /// hold a terminal.
+    MayHold,
+    /// The core was read as holding no terminal, and `server.stop` failed.
+    Failed(String),
+}
+
+/// On one connection to `socket`: the process at its other end is `pid` (its peer credentials
+/// where the kernel names them, and `server.status`), `terminal.list` with `all` lists no
+/// terminal, and `server.status` counts none (`live`, `finished` and every holder's `terminals`
+/// present and 0); then, on that same connection, `server.stop` (Issue 1259). An absent count is
+/// never read as 0.
+pub fn stop_if_empty(socket: &Path, pid: u32, timeout: Duration) -> EmptyStop {
+    let Ok(mut c) = Connection::open(socket, timeout) else {
+        return EmptyStop::MayHold;
+    };
+    if peer_pid(&c.stream).is_some_and(|p| p != pid) {
+        return EmptyStop::MayHold;
+    }
+    let Ok(list) = c.request("terminal.list", json!({"all": true})) else {
+        return EmptyStop::MayHold;
+    };
+    let listed = list
+        .as_array()
+        .or_else(|| list.get("terminals").and_then(Value::as_array));
+    if !listed.is_some_and(Vec::is_empty) {
+        return EmptyStop::MayHold;
+    }
+    let Ok(status) = c.request("server.status", json!({})) else {
+        return EmptyStop::MayHold;
+    };
+    let zero = |v: Option<&Value>| v.and_then(Value::as_u64) == Some(0);
+    let empty = status.get("pid").and_then(Value::as_u64) == Some(u64::from(pid))
+        && zero(status.get("live"))
+        && zero(status.get("finished"))
+        && status
+            .get("holders")
+            .and_then(Value::as_array)
+            .is_some_and(|hs| hs.iter().all(|h| zero(h.get("terminals"))));
+    if !empty {
+        return EmptyStop::MayHold;
+    }
+    match c.request("server.stop", json!({})) {
+        Ok(r) if r.get("stopped").and_then(Value::as_bool) == Some(false) => {
+            EmptyStop::Failed("it answered stopped: false".into())
+        }
+        Ok(_) => EmptyStop::Stopped,
+        Err(e) => EmptyStop::Failed(e),
+    }
+}
+
+/// Whether `pid` still serves `socket`: something answers there and names `pid`, by its peer
+/// credentials or, where the kernel names none, by `server.status` on the same connection.
+/// Nothing listening (refused, or the socket gone), or another process, is false; any other
+/// failure to connect, and an answer that names no pid, is true, so the caller keeps waiting.
+pub fn serves(socket: &Path, pid: u32, timeout: Duration) -> bool {
+    let mut c = match Connection::open(socket, timeout) {
+        Ok(c) => c,
+        Err(e) => {
+            return !matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+            );
+        }
+    };
+    if let Some(p) = peer_pid(&c.stream) {
+        return p == pid;
+    }
+    match c.request("server.status", json!({})) {
+        Ok(status) => match status.get("pid").and_then(Value::as_u64) {
+            Some(p) => p == u64::from(pid),
+            None => true,
+        },
+        Err(_) => true,
+    }
 }
 
 /// The `hc` that `start` runs (`$HC_BIN`, else `hc` on `PATH`), as a file, when it is found. On

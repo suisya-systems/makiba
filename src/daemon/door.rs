@@ -2551,6 +2551,12 @@ pub(crate) fn up_needs_person_pass(
     Ok(entry)
 }
 
+/// A notice of `makiba up` to the secretary that needs no answer (Issue 1259: a core it stopped
+/// and started again in place), with no pending entry.
+pub(crate) fn up_notice(w: &StateWriter, body: &str) -> crate::db::Result<i64> {
+    notice_untasked(w, crate::spec::AGENT_SECRETARY, body)
+}
+
 /// A record a failing `makiba up` kept beside the ledger (Issue 695): when it was kept, and its
 /// name there, which the entry that takes it in keeps in `kept`.
 pub(crate) struct UpKept<'a> {
