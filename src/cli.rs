@@ -153,26 +153,39 @@ pub fn sign_approval(key: &Path, text: &str) -> Result<String, String> {
 }
 
 /// The person's signature of the acceptance approval the merge entry `id` asks for, when it asks
-/// one (Issue 592): the text must be one `printed` shows, and the approval key signs it.
-fn merge_signature(id: i64, printed: &str) -> Result<Option<String>, String> {
-    let Some(text) = crate::status_local::merge_approval_here(id)? else {
+/// one (Issue 592): the text must be one `printed` shows, and the approval key signs it. A
+/// `state.db` this second read cannot open or read is `unavailable` (Issue 1020); the rest is
+/// `conflict`.
+fn merge_signature(id: i64, printed: &str) -> Result<Option<String>, Refusal> {
+    let conflict = |e: String| (ErrorKind::Conflict, e);
+    let Some(text) = crate::status_local::merge_approval_here(id).map_err(entry_refusal)? else {
         return Ok(None);
     };
     if !printed.contains(&text) {
-        return Err(format!(
+        return Err(conflict(format!(
             "pending merge entry {id} asks to sign an approval its printed text does not show; nothing approved"
-        ));
+        )));
     }
     let key = approval_key_path();
     if !key.exists() {
-        return Err(format!(
+        return Err(conflict(format!(
             "no approval key at {}: makiba up makes it; nothing approved",
             key.display()
-        ));
+        )));
     }
     sign_approval(&key, &text)
         .map(Some)
-        .map_err(|e| format!("{e}; nothing approved"))
+        .map_err(|e| conflict(format!("{e}; nothing approved")))
+}
+
+/// A read of a pending merge entry that gave no answer, as `merge approve` exits with it (Issue
+/// 1020): a `state.db` it cannot open or read is `unavailable`, the entry's own state `conflict`.
+fn entry_refusal(e: crate::status_local::EntryError) -> Refusal {
+    use crate::status_local::EntryError;
+    match e {
+        EntryError::Unreadable(e) => (ErrorKind::Unavailable, e),
+        EntryError::Refused(e) => (ErrorKind::Conflict, e),
+    }
 }
 
 /// `makiba approval-key`: the approval key's line for `.github/acceptance-approvers`, read from
@@ -1258,12 +1271,13 @@ fn on_approval(status: &Value, range: &Value, id: i64) -> String {
 /// read from `state.db`, and `makibad`'s mode beside it, and ask on the terminal unless `yes`. The
 /// SHA-256 of the text printed goes with the approval, so an entry changed since is refused
 /// (`stale`) instead of approved unseen. A `state.db` that cannot be opened or read is
-/// `unavailable` (Issue 658, as Issue 638 for `range approve`); the entry's own state (no such
+/// `unavailable` (Issue 658, as Issue 638 for `range approve`), also in the entry's own read
+/// (Issue 1020); the entry's own state (no such
 /// entry, not a merge, not open, the person's no) is `conflict`.
 fn merge_preview(id: i64, yes: bool) -> Result<(String, String), Refusal> {
     let status = crate::status_local::read_here().map_err(|e| (ErrorKind::Unavailable, e))?;
     let conflict = |e: String| (ErrorKind::Conflict, e);
-    let (text, shown) = crate::status_local::merge_entry_here(id).map_err(conflict)?;
+    let (text, shown) = crate::status_local::merge_entry_here(id).map_err(entry_refusal)?;
     print!("{text}");
     let mode = status["merge_approval_mode"].as_str().unwrap_or("unknown");
     println!("Merge approval mode: {mode} (makibad's)");
@@ -1370,9 +1384,7 @@ pub fn main(c: Command) -> ExitCode {
     }
     if let Some((id, yes)) = merge_preview_of {
         match merge_preview(id, yes).and_then(|(text, shown)| {
-            merge_signature(id, &text)
-                .map(|signature| (shown, signature))
-                .map_err(|e| (ErrorKind::Conflict, e))
+            merge_signature(id, &text).map(|signature| (shown, signature))
         }) {
             Ok((shown, signature)) => {
                 request["shown"] = shown.into();
