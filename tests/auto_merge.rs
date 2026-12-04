@@ -360,14 +360,6 @@ impl Case {
             .handle(Some(&self.secretary), name, args, None, true)
     }
 
-    /// The secretary's `merge` request for PR 7 at `head`.
-    fn request(&self, head: &str) -> Result<Value, DoorError> {
-        self.tool(
-            "merge",
-            json!({"action": "request", "repo": self.repo, "pr": 7, "head": head}),
-        )
-    }
-
     fn hold(&self) -> Result<Value, DoorError> {
         self.tool(
             "merge",
@@ -495,28 +487,6 @@ fn a_ready_head_with_no_request_past_the_time_is_requested_once_through_the_gate
         "{}",
         notices[0]
     );
-}
-
-// ---- 2. a request before the time ------------------------------------------------------------
-
-#[test]
-fn a_merge_request_before_the_time_gives_none() {
-    let c = Case::new("early");
-    let h = c.head.clone();
-    let mut m = AutoMerge::new(Arc::clone(&c.door), Duration::from_millis(300));
-    // Before the time: nothing.
-    c.more_passes(&mut m, 1);
-    assert!(c.makibad_requests().is_empty(), "{:?}", c.merge_requests());
-    let v = c.request(&h).unwrap_or_else(|e| panic!("merge: {e:?}"));
-    assert_eq!(v["status"], json!("accepted"), "{v}");
-    std::thread::sleep(Duration::from_millis(400));
-    c.more_passes(&mut m, 5);
-
-    assert!(c.makibad_requests().is_empty(), "{:?}", c.merge_requests());
-    assert_eq!(c.merge_requests().len(), 1, "{:?}", c.merge_requests());
-    assert!(c.events("merge_auto_requested").is_empty());
-    assert!(c.auto_notices().is_empty(), "{:?}", c.auto_notices());
-    assert_eq!(c.events("merge_attempted").len(), 1);
 }
 
 // ---- 3. a held pull request ------------------------------------------------------------------

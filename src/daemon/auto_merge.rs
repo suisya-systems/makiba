@@ -152,7 +152,12 @@ pub struct AutoMerge {
     /// The `ready` records this process counts (Issue 919), when given: a head whose record is not
     /// among them is not asked for yet.
     counted: Option<ReadyCounted>,
+    /// The time a pass measures the wait to (Issue 1254), when given; SQLite's `'now'` otherwise.
+    now: Option<Clock>,
 }
+
+/// A time in the ledger's own form, as SQLite's `julianday` reads it.
+type Clock = Arc<dyn Fn() -> String + Send + Sync>;
 
 impl AutoMerge {
     pub fn new(door: Arc<Door>, after: Duration) -> AutoMerge {
@@ -161,7 +166,16 @@ impl AutoMerge {
             after,
             running: HashMap::new(),
             counted: None,
+            now: None,
         }
+    }
+
+    /// Measure each wait to the time `now` gives, read once per pass (Issue 1254), instead of
+    /// SQLite's `'now'`: for tests, so that "before the time" does not hang on the runner's speed.
+    /// makibad does not set it.
+    pub fn clock(mut self, now: impl Fn() -> String + Send + Sync + 'static) -> AutoMerge {
+        self.now = Some(Arc::new(now));
+        self
     }
 
     /// Ask only for a head whose `ready` record `counted` holds (Issue 919): one the PR watch of
@@ -192,6 +206,11 @@ impl AutoMerge {
         }
         record(w)?;
         let after_ms = self.after.as_millis() as i64;
+        let now = self
+            .now
+            .as_ref()
+            .map(|f| f())
+            .unwrap_or_else(|| "now".to_owned());
         let follows = super::prwatch::followed(w.conn(), None)?;
         for f in &follows {
             if f.closed {
@@ -215,8 +234,8 @@ impl AutoMerge {
                 continue;
             }
             let waited: f64 = w.conn().query_row(
-                "SELECT (julianday('now') - julianday(?1)) * 86400000.0",
-                [&wt.since],
+                "SELECT (julianday(?2) - julianday(?1)) * 86400000.0",
+                params![wt.since, now],
                 |q| q.get(0),
             )?;
             if waited < after_ms as f64 {
