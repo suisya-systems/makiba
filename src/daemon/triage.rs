@@ -259,7 +259,7 @@ pub(crate) fn issue_state(
 impl GhFetch {
     /// The merged pull requests whose title or body holds the number `n`, most recently updated
     /// first (Issue 783): a search by the Issue's number, so a merge older than the window of
-    /// `recent_merges` is seen too. Its rows are what `built_by` reads.
+    /// `recent_merges` is seen too. Its rows are what `built_by_search` reads.
     fn merges_naming(&mut self, repo: &str, n: i64) -> std::result::Result<Vec<Value>, String> {
         let query = naming_search(n);
         self.list(
@@ -267,7 +267,7 @@ impl GhFetch {
             repo,
             "merged",
             &["--search", &query],
-            BUILT_MERGES,
+            NAMING_MERGES,
             "number,title,body,mergedAt",
         )
     }
@@ -475,6 +475,24 @@ pub(crate) fn built_by(issue: &Value, repo: &str, merges: &[Value]) -> Option<(i
     })
 }
 
+/// Rows asked for by a search by number (`naming_search`, Issue 1072): the most GitHub's search
+/// returns for one query; `gh` pages up to it by itself.
+pub(crate) const NAMING_MERGES: usize = 1000;
+
+/// `built_by` over the rows of a search by number (`naming_search`) for `issue`. `Err`: no row
+/// builds it, and the search returned as many rows as it asked for (`NAMING_MERGES`), so the
+/// merge that builds it may be among the rows it did not return (Issue 1072).
+pub(crate) fn built_by_search(
+    issue: &Value,
+    repo: &str,
+    rows: &[Value],
+) -> std::result::Result<Option<(i64, &'static str)>, ()> {
+    match built_by(issue, repo, rows) {
+        None if rows.len() >= NAMING_MERGES => Err(()),
+        found => Ok(found),
+    }
+}
+
 /// Take out of `b` every open Issue that one of `merges` names as built (`built_by`).
 fn take_built(b: &mut wd::Bundle, repo: &str, merges: &[Value]) -> Vec<Built> {
     let mut built = Vec::new();
@@ -569,7 +587,8 @@ fn scan(
         // 783: the window above holds only the last BUILT_MERGES); one found built is taken
         // out, and the ranking is made again until the whole cut has been searched.
         let mut searched = BTreeSet::<(String, i64)>::new();
-        let (every, keep) = loop {
+        let mut naming_cut = false;
+        let (mut every, keep) = loop {
             let every = wd::scan_repos_with(
                 &bundles,
                 &ScanConfig {
@@ -614,12 +633,19 @@ fn scan(
                     continue;
                 };
                 let home = b.repo.clone().unwrap_or_default();
-                if let Some(p) = b
+                let Some(p) = b
                     .issues
                     .iter()
                     .position(|i| i["number"].as_i64() == Some(n))
-                    && let Some((pr, how)) = built_by(&b.issues[p], &home, &merges)
-                {
+                else {
+                    continue;
+                };
+                // A search cut short leaves the Issue a candidate, and says so (Issue 1072).
+                let Ok(by) = built_by_search(&b.issues[p], &home, &merges) else {
+                    naming_cut = true;
+                    continue;
+                };
+                if let Some((pr, how)) = by {
                     let issue = b.issues.remove(p);
                     built.push(Built {
                         repo: home,
@@ -635,6 +661,9 @@ fn scan(
                 break (every, keep);
             }
         };
+        if naming_cut {
+            every["input_truncated"]["naming_merges"] = json!(true);
+        }
         let mut cut = every.clone();
         let all = every["candidates"].as_array().map_or(0, Vec::len);
         if let Some(c) = cut["candidates"].as_array_mut() {
@@ -961,7 +990,7 @@ fn shown(o: &Outcome, goals: &Path) -> Value {
             "reason": "no GitHub repository: register it with makiba project <slug> <OWNER/NAME>"}),
         );
     }
-    let input: Vec<&str> = ["open_issues", "open_prs", "base_merges"]
+    let input: Vec<&str> = ["open_issues", "open_prs", "base_merges", "naming_merges"]
         .into_iter()
         .filter(|k| scan["input_truncated"][*k] == json!(true))
         .collect();
@@ -1103,6 +1132,7 @@ fn notice(
         ("open_issues", "open Issues"),
         ("open_prs", "open PRs"),
         ("base_merges", "base merges"),
+        ("naming_merges", "merges naming an Issue"),
     ]
     .iter()
     .filter(|(k, _)| t[*k] == json!(true))

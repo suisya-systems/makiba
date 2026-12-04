@@ -3409,9 +3409,10 @@ fn read(gh: &str, s: &Spec, waiting: &[i64], repos_dir: &Path, cancel: &AtomicBo
         "number,title,body,labels,milestone,comments,createdAt",
     )?;
     let prs = list("pr", PR_LIMIT, "number,closingIssuesReferences")?;
-    // Merged pull requests, most recently updated first, with the search `search` (Issue 782).
-    let limit = super::triage::BUILT_MERGES.to_string();
-    let merged = |search: &str| -> std::result::Result<Vec<Value>, (String, bool)> {
+    // Merged pull requests, most recently updated first, with the search `search` (Issue 782),
+    // at most `limit` of them.
+    let merged = |search: &str, limit: usize| -> std::result::Result<Vec<Value>, (String, bool)> {
+        let limit = limit.to_string();
         gh_json(
             gh,
             &[
@@ -3446,18 +3447,31 @@ fn read(gh: &str, s: &Spec, waiting: &[i64], repos_dir: &Path, cancel: &AtomicBo
     // 782): a window, not a read known to be whole. Each Issue the range could admit that the
     // window does not name as built is then searched for by its number among all merged pull
     // requests (Issue 1071, as the triage scan after Issue 783).
-    let merges = merged(super::triage::RECENT[1])?;
+    let merges = merged(super::triage::RECENT[1], super::triage::BUILT_MERGES)?;
     for i in &mut open {
         if let Some((pr, _)) = super::triage::built_by(i, &repo, &merges) {
             i[BUILT_KEY] = json!(pr);
         } else if admissible(i)
             && let Some(n) = i["number"].as_i64()
         {
-            let naming = merged(&super::triage::naming_search(n))?;
+            let naming = merged(
+                &super::triage::naming_search(n),
+                super::triage::NAMING_MERGES,
+            )?;
             if cancel.load(Ordering::SeqCst) {
                 return Err(("cancelled".into(), false));
             }
-            if let Some((pr, _)) = super::triage::built_by(i, &repo, &naming) {
+            // A search cut short cannot tell the Issue built: the read is not whole (Issue 1072).
+            let by = super::triage::built_by_search(i, &repo, &naming).map_err(|()| {
+                (
+                    format!(
+                        "{} or more merged pull requests name #{n}: the read is not known to be whole",
+                        super::triage::NAMING_MERGES
+                    ),
+                    false,
+                )
+            })?;
+            if let Some((pr, _)) = by {
                 i[BUILT_KEY] = json!(pr);
             }
         }
