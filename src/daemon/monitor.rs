@@ -213,9 +213,25 @@ impl Monitor {
     }
 
     /// Write what is queued, in order, until the database refuses one; called on every tick.
+    /// An event whose arrival time cannot be formatted yet waits, as a refused one does, for the
+    /// retry window, so its records carry its arrival (Issue 1223); past it, it is dated at its
+    /// write.
     pub fn drain(&mut self, w: &StateWriter) {
         self.write_lost(w);
-        while let Some(q) = self.queue.front() {
+        while let Some(q) = self.queue.front_mut() {
+            if q.at.is_none() {
+                q.at = time_text(w, q.seen);
+            }
+            if q.at.is_none() {
+                let first = q.refused.is_none();
+                let since = *q.refused.get_or_insert_with(Instant::now);
+                if since.elapsed() < self.window {
+                    if first {
+                        eprintln!("makibad: cannot read a terminal event's time (tried again)");
+                    }
+                    break;
+                }
+            }
             let event = q.event.clone();
             self.mem.at = q.at.clone();
             let result = self.handle(w, event);
@@ -1168,5 +1184,33 @@ mod tests {
         m.write_lost(&w);
         assert!(m.lost.is_empty());
         assert_eq!(m.written_through(&w, cutoff).as_deref(), Some(cutoff));
+    }
+
+    /// Issue 1223: an event whose arrival time was not formatted when it was queued is formatted
+    /// again before its write, so its record carries its arrival, not the time of the write.
+    #[test]
+    fn a_drain_dates_an_event_by_its_arrival_when_formatted_late() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        let mut m = Monitor::new("me");
+        let ev = BaseEvent::Event(TerminalEvent::StatusChanged(term(
+            Some(State::Working),
+            None,
+            "me",
+        )));
+        // 2026-12-04T10:00:05Z.
+        m.push(&w, ev, UNIX_EPOCH + Duration::from_secs(1_796_378_405));
+        m.queue[0].at = None;
+        m.drain(&w);
+        assert!(m.queue.is_empty());
+        let at: String = w
+            .conn()
+            .query_row(
+                "SELECT occurred_at FROM events WHERE kind = 'terminal_status'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(at, "2026-12-04T10:00:05.000Z");
     }
 }
