@@ -90,6 +90,58 @@ pub fn lacks_environment(session: &str, pid: u32, gaps: &[String], exe: &str) ->
     )
 }
 
+pub use herdr::EmptyStop;
+
+/// Stop the core of `session` when the process `pid` serves its socket and holds no terminal,
+/// read and stopped on one connection (Issue 1259, `herdr::stop_if_empty`).
+pub fn stop_if_empty(session: &str, pid: u32, timeout: Duration) -> EmptyStop {
+    herdr::stop_if_empty(&session_socket(session), pid, timeout)
+}
+
+/// Whether the process `pid` still serves `session`'s socket (Issue 1259, `herdr::serves`).
+pub fn still_serves(session: &str, pid: u32, timeout: Duration) -> bool {
+    herdr::serves(&session_socket(session), pid, timeout)
+}
+
+/// What `makiba up` prints once it stopped the core of `session`, served by `pid`, that lacked
+/// the environment `Base::start` gives the core and held no terminal (Issue 1259).
+pub fn stopped_empty_core(session: &str, pid: u32) -> String {
+    format!(
+        "base: the core of session {session} (pid {pid}) did not carry the environment `makiba \
+         up` gives the core and held no terminal when read; `up` stopped it and starts the base \
+         again (Issue 1259)"
+    )
+}
+
+/// The notice to the secretary once the core `up` started in place of that one carries the
+/// environment (Issue 1259). Here, since it names the base's own client.
+pub fn replaced_empty_core(session: &str, pid: u32, gaps: &[String]) -> String {
+    format!(
+        "makiba up: the core of session {session} (pid {pid}) lacked the environment makiba up \
+         gives the core ({}) and held no terminal when read, so makiba up stopped it and started \
+         the base again, now with that environment (Issue 1259). No answer is needed. It had \
+         been started with another environment: by another client (herdr-app's connect starts \
+         a core when none listens at the base's socket, as after makiba down --stop-base), or by \
+         an earlier makiba up.",
+        gaps.join("; ")
+    )
+}
+
+/// The sentence added to the refusal of a core with `lacks_environment` when `up` read it as
+/// holding no terminal and it did not stop: `why` (Issue 1259).
+pub fn empty_core_not_stopped(why: &str) -> String {
+    format!("It held no terminal when read, so `up` asked it to stop, and it did not: {why}.")
+}
+
+/// The sentence added to the refusal of a core with `lacks_environment` found after `up` stopped
+/// the core `stopped` before it (Issue 1259).
+pub fn started_in_place_of(stopped: u32) -> String {
+    format!(
+        "`up` had stopped the core before it (pid {stopped}), which held no terminal when read; \
+         this one was started in its place by another client."
+    )
+}
+
 /// The environment of the core listening at `session`'s socket against the one `Base::start`
 /// gives the core. The process is the one the kernel names (`SO_PEERCRED`); where it names none
 /// (a test endpoint), the one the core names (`server.status`). Only Linux shows a process's

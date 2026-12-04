@@ -386,15 +386,75 @@ fn started_other_version(session: &str, found: &str) -> Failure {
     )
 }
 
-/// The refusal of a core of session `session` that does not carry the environment the base's
-/// start gives the core, or whose environment cannot be read (Issue 1236). `up` never stops or
-/// restarts it. No process named: said, and `up` goes on.
-fn core_environment(session: &str) -> Result<(), Failure> {
+/// The core of session `session` against the environment the base's start gives the core
+/// (Issue 1236). A core that lacks it and holds no terminal when read is stopped, the base is
+/// started again and the new core judged once more, with a notice to the secretary when it
+/// carries the environment (Issue 1259); any other core that lacks it is refused, and never
+/// stopped.
+fn core_environment(session: &str, the_base: &dyn base::Base, dir: &Path) -> Result<(), Failure> {
+    let timeout = Duration::from_secs(10);
+    let found = base::core_environment_of(session, timeout);
+    let base::CoreEnvironment::Lacks { pid, gaps } = &found else {
+        return judged(session, found, None);
+    };
+    let (pid, gaps) = (*pid, gaps.clone());
+    match base::stop_if_empty(session, pid, timeout) {
+        base::EmptyStop::Stopped => {}
+        base::EmptyStop::MayHold => return judged(session, found, None),
+        base::EmptyStop::Failed(e) => {
+            return judged(session, found, Some(base::empty_core_not_stopped(&e)));
+        }
+    }
+    // Until `pid` no longer serves the socket: nothing listens there, or another process does.
+    // The cap is a hang watchdog only.
+    let until = Instant::now() + Duration::from_secs(10);
+    while base::still_serves(session, pid, Duration::from_secs(1)) {
+        if Instant::now() >= until {
+            let why = base::empty_core_not_stopped("it still served after 10 s");
+            return judged(session, found, Some(why));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    println!("{}", base::stopped_empty_core(session, pid));
+    the_base.start().map_err(|e| {
+        (
+            ErrorKind::Unavailable,
+            format!("cannot start the base: {e}"),
+        )
+    })?;
+    if let Some(found) = started_version(the_base) {
+        return Err(started_other_version(session, &found));
+    }
+    match base::core_environment_of(session, timeout) {
+        base::CoreEnvironment::Carried => {
+            let body = base::replaced_empty_core(session, pid, &gaps);
+            if let Err((_, e)) = with_ledger(dir, |w| {
+                daemon::door::up_notice(w, &body).map_err(|e| (ErrorKind::Internal, e.to_string()))
+            }) {
+                eprintln!(
+                    "base: the notice to the secretary was not written: {e}; tell the secretary \
+                     the line above"
+                );
+            }
+            Ok(())
+        }
+        again => judged(session, again, Some(base::started_in_place_of(pid))),
+    }
+}
+
+/// What `up` does with the core's environment as found: goes on when it is carried, says it was
+/// not checked when no process is named, and refuses it otherwise (Issue 1236). `more` is said
+/// after the refusal of a core that lacks it (Issue 1259).
+fn judged(
+    session: &str,
+    found: base::CoreEnvironment,
+    more: Option<String>,
+) -> Result<(), Failure> {
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "makiba".into());
     let stopped = "`up` stopped there: no run was resumed and makibad was not started";
-    match base::core_environment_of(session, Duration::from_secs(10)) {
+    match found {
         base::CoreEnvironment::Carried => Ok(()),
         base::CoreEnvironment::NoPid => {
             println!(
@@ -404,13 +464,16 @@ fn core_environment(session: &str) -> Result<(), Failure> {
             );
             Ok(())
         }
-        base::CoreEnvironment::Lacks { pid, gaps } => Err((
-            ErrorKind::Unavailable,
-            format!(
-                "{} {stopped}",
-                base::lacks_environment(session, pid, &gaps, &exe)
-            ),
-        )),
+        base::CoreEnvironment::Lacks { pid, gaps } => {
+            let more = more.map(|m| format!("{m} ")).unwrap_or_default();
+            Err((
+                ErrorKind::Unavailable,
+                format!(
+                    "{} {more}{stopped}",
+                    base::lacks_environment(session, pid, &gaps, &exe)
+                ),
+            ))
+        }
         base::CoreEnvironment::Unreadable { pid, error } => Err((
             ErrorKind::Unavailable,
             format!(
@@ -534,7 +597,8 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
         )
     })?;
     // The core the base's start started may be an older server found first (Issue 382):
-    // refused before a run is resumed or `makibad` started. Not stopped: `up` never stops a core.
+    // refused before a run is resumed or `makibad` started. Not stopped: `up` stops only a core that
+    // lacks makiba's environment and holds no terminal (Issue 1259).
     if probe.is_some()
         && let Some(found) = started_version(&*the_base)
     {
@@ -542,8 +606,9 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
     }
     // Issue 1236: the core that listens now, found running or started by another client meanwhile,
     // must carry the environment the base's start gives the core, which its terminals inherit.
+    // Issue 1259: one that lacks it and holds no terminal is stopped and the base started again.
     if probe.is_some() {
-        core_environment(&session)?;
+        core_environment(&session, &*the_base, &dir)?;
     }
     // Printed only: the app's machine list is the person's (Issue 196).
     println!(
