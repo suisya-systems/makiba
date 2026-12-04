@@ -1635,6 +1635,19 @@ const NODE_SUBPATHS: [&str; 12] = [
     "util/types",
 ];
 
+/// Built-in modules that load or run code from a file (a module loader, a worker, a child
+/// process, `vm`): a declared test that imports one is not read.
+const LOADING_BUILTINS: [&str; 8] = [
+    "module",
+    "vm",
+    "worker_threads",
+    "child_process",
+    "cluster",
+    "repl",
+    "inspector",
+    "wasi",
+];
+
 /// Issue 1260: `text` with its `\uXXXX` and `\u{X..}` escapes replaced by their characters, so
 /// that an identifier written with escapes (`requ\u0069re`) is read as the word it is.
 fn js_unescape(text: &str) -> String {
@@ -1657,8 +1670,11 @@ fn js_unescape(text: &str) -> String {
 /// `import <bindings> from L`, `import.meta`, `export default|const|let|var|function|class|async`,
 /// `export {..};`, `export {..} from L`, `export * [as n] from L`, where `L` is a quoted literal
 /// with no quote, backslash or newline inside; a word that loads code or lists a folder
-/// (`createRequire`, a module loader's `_load`, `vm`'s `runInThisContext`, `readdir`, `glob`,
-/// `eval`, `Function` and the like) is not read. A relative
+/// (`createRequire`, a module loader's `_load`, `vm`'s `runInThisContext`, `Worker`, `readdir`,
+/// `glob`, `eval`, `Function` and the like) is not read, nor is an object through which a loader
+/// is reached by a computed name (`globalThis`, `global`, `arguments`, `module` but as
+/// `module.exports`, `process` but with a listed property), nor a built-in that loads code from a
+/// file (`module`, `vm`, `worker_threads`, `child_process` and the like). A relative
 /// specifier into `tests/` is followed (the exact path, then with `.js`, `.mjs`, `.cjs`, `.json`,
 /// `.node`, then `/index.*` of those), one out of `tests/` is not (as the Rust walk does not read
 /// the crate under test), a bare one is read only as `node:*` or exactly a built-in's name. Not read either: a reached file
@@ -1701,9 +1717,25 @@ fn js_walk(
     .map(|p| regex::Regex::new(p).expect("a valid pattern"))
     .collect();
     let word = regex::Regex::new(r"[A-Za-z0-9_$]+").expect("a valid pattern");
+    // `module` is read only as `module.exports`, and `process` only with a property of this list,
+    // so that no loader is reached through them by a computed name (`module['requ' + 'ire']`).
+    let module_exports =
+        regex::Regex::new(r"^module\s*\.\s*exports(?:[^A-Za-z0-9_$]|$)").expect("a valid pattern");
+    let process_use = regex::Regex::new(
+        r"^process\s*\.\s*(?:env|argv|exit|exitCode|cwd|platform|arch|pid|stdout|stderr|on|once|nextTick|version|versions|hrtime|memoryUsage)(?:[^A-Za-z0-9_$]|$)",
+    )
+    .expect("a valid pattern");
     // Words that load code or list a folder in a way a literal does not show: `require` made
-    // anew, Node's module loader called directly, code run from a string, a folder listed.
-    const REFUSED: [&str; 17] = [
+    // anew, Node's module loader called directly, code run from a string or in a worker, a folder
+    // listed, and the objects through which a loader is reached by a computed name
+    // (`globalThis['pro' + 'cess']`, `arguments[1]`, which is `require` in a CommonJS module).
+    const REFUSED: [&str; 23] = [
+        "globalThis",
+        "global",
+        "arguments",
+        "Worker",
+        "mainModule",
+        "getBuiltinModule",
         "createRequire",
         "_load",
         "_compile",
@@ -1753,10 +1785,15 @@ fn js_walk(
                     if REFUSED.contains(&w.as_str()) {
                         return None;
                     }
+                    let rest = &reading[w.start()..];
+                    if (w.as_str() == "module" && !module_exports.is_match(rest))
+                        || (w.as_str() == "process" && !process_use.is_match(rest))
+                    {
+                        return None;
+                    }
                     if !matches!(w.as_str(), "require" | "import" | "export") {
                         continue;
                     }
-                    let rest = &reading[w.start()..];
                     let cap = shapes.iter().find_map(|s| s.captures(rest))?;
                     if let Some(s) = cap.get(1).or_else(|| cap.get(2)) {
                         specs.push(s.as_str().to_string());
@@ -1776,7 +1813,12 @@ fn js_walk(
 /// `None` when it cannot be read.
 fn js_resolve(from: &str, spec: &str, th: &Tree, tb: &Tree) -> Option<Vec<String>> {
     if !(spec.starts_with("./") || spec.starts_with("../")) {
-        if let Some(name) = spec.strip_prefix("node:") {
+        let name = spec.strip_prefix("node:").unwrap_or(spec);
+        // A built-in that loads or runs code from a file.
+        if LOADING_BUILTINS.contains(&name) {
+            return None;
+        }
+        if spec.starts_with("node:") {
             return (!name.is_empty()).then(Vec::new);
         }
         let builtin = NODE_BUILTINS.contains(&spec) || NODE_SUBPATHS.contains(&spec);
