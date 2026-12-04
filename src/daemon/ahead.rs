@@ -514,8 +514,15 @@ fn reads_waits(c: &Connection, range: i64) -> rusqlite::Result<bool> {
 /// Extend the wait of `task` (waiting Issue `issue`) by the read `read` (Issue 542): every Issue
 /// the waiting Issue's dependency lines name that descends from an Issue it waits for by a chain
 /// of `Follow-up of` lines of any length, open or closed, is waited for too (`ahead_extended`,
-/// with `of`, the Issue it waits for that the chain reaches).
-fn extend(w: &StateWriter, task: &str, issue: i64, read: &Value, wait: &mut Wait) -> Result<()> {
+/// with `of`, the Issue it waits for that the chain reaches). The Issues it adds, each with its
+/// `of`.
+fn extend(
+    w: &StateWriter,
+    task: &str,
+    issue: i64,
+    read: &Value,
+    wait: &mut Wait,
+) -> Result<Vec<(i64, i64)>> {
     let names: Vec<i64> = read["design_waits"][issue.to_string()]["depends_on"]
         .as_array()
         .map(|a| a.iter().filter_map(Value::as_i64).collect())
@@ -526,6 +533,7 @@ fn extend(w: &StateWriter, task: &str, issue: i64, read: &Value, wait: &mut Wait
             .map(|a| a.iter().filter_map(Value::as_i64).collect())
             .unwrap_or_default()
     };
+    let mut extended = Vec::new();
     loop {
         let mut added = false;
         for n in &names {
@@ -552,11 +560,12 @@ fn extend(w: &StateWriter, task: &str, issue: i64, read: &Value, wait: &mut Wait
                 )?;
                 wait.issues.push(*n);
                 wait.tasks.push(String::new());
+                extended.push((*n, of));
                 added = true;
             }
         }
         if !added {
-            return Ok(());
+            return Ok(extended);
         }
     }
 }
@@ -597,15 +606,35 @@ pub fn settle(w: &StateWriter) -> Result<()> {
             Some(i) => read_of(w.conn(), project, i)?,
             None => None,
         };
-        if let (Some(i), Some((_, r))) = (issue, &read) {
-            extend(w, &task, i, r, &mut wait)?;
-        }
+        // The waiting Issue and the Issues its wait is extended to in this pass.
+        let (on, extended) = match (issue, &read) {
+            (Some(i), Some((_, r))) => (i, extend(w, &task, i, r, &mut wait)?),
+            _ => (0, Vec::new()),
+        };
         let deps: Vec<Dep> = wait
             .issues
             .iter()
             .zip(&wait.tasks)
             .map(|(i, t)| dep(w.conn(), &task, *i, t))
             .collect::<rusqlite::Result<_>>()?;
+        // An Issue the wait was extended to in this pass that no run names (Issue 1023): nothing
+        // at work will land it and no question is asked about it (`Dep::stuck`), so the
+        // secretary is told, once: an Issue is extended to once per run.
+        let left: Vec<i64> = deps
+            .iter()
+            .filter(|d| !d.released && !d.landed())
+            .map(|d| d.issue)
+            .collect();
+        for (n, of) in &extended {
+            if !deps.iter().any(|d| d.issue == *n && d.task.is_empty()) {
+                continue;
+            }
+            let body = format!(
+                "[makiba] design-ahead: {task} (#{on}) now waits for #{n} too: #{on}'s dependency lines name #{n}, a follow-up of #{of}, and no run names #{n}, so nothing at work will land it. {task} waits for {} to land.",
+                named(&left)
+            );
+            super::door::notice(w, crate::spec::AGENT_SECRETARY, &task, &body)?;
+        }
         // A question about a task that has landed since (recovered, or its pull request reopened)
         // has nothing left to decide: withdrawn, so the run does not wait on it.
         for d in deps.iter().filter(|d| d.landed()) {
