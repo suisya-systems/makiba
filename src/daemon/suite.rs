@@ -45,6 +45,27 @@ pub fn remove_marker(dir: &Path, task: &str) -> std::io::Result<()> {
     }
 }
 
+/// Removes the marker of `task` in the state folder of `w`'s database, after a write that ended
+/// its grant was committed (Issue 1104). A failure is logged, not returned: the ledger holds the
+/// grant, and makibad's next pass (`prepare::suite_markers`) repairs the folder.
+pub(crate) fn remove_marker_of(w: &crate::db::StateWriter, task: &str) {
+    let file: rusqlite::Result<String> = w.conn().query_row(
+        "SELECT file FROM pragma_database_list WHERE name = 'main'",
+        [],
+        |r| r.get(0),
+    );
+    let done = match file {
+        Ok(f) => match Path::new(&f).parent() {
+            Some(state) => remove_marker(&marker_dir(state), task),
+            None => return,
+        },
+        Err(e) => Err(std::io::Error::other(e)),
+    };
+    if let Err(e) = done {
+        eprintln!("makibad: the full-suite marker of {task}: {e}");
+    }
+}
+
 /// The programs whose process in a worktree is a suite that runs there.
 pub const SUITE_PROGRAMS: &[&str] = &["cargo", "cargo-nextest"];
 

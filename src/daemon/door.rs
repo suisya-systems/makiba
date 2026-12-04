@@ -617,6 +617,11 @@ impl Door {
             unsave();
             return Err(internal(e));
         }
+        // Issue 1104: a closed run's marker goes only after the close is committed, so that a
+        // close rolled back leaves the marker of a grant that still stands.
+        if let (Verb::Close, Ok(_), Some(task)) = (v, &r, args["task_id"].as_str()) {
+            suite_marker(&w, task, None);
+        }
         r
     }
 
@@ -3024,9 +3029,8 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
             run_task_id: Some(task),
             ..Default::default()
         })?;
-        // Issue 727: the closed run's grant ends with this transaction, and its marker with it,
-        // so that its hook refuses a suite before makibad's next pass.
-        suite_marker(w, task, None);
+        // Issue 727: the closed run's grant ends with this transaction; its marker goes once the
+        // door has committed it (`Door::handle`, Issue 1104), before makibad's next pass.
         Ok(())
     };
     store().map_err(internal)?;

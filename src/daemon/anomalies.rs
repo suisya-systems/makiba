@@ -372,7 +372,12 @@ impl Anomalies {
         let to_raise: Vec<&Subject> = desired.iter().filter(|s| !open.contains(*s)).collect();
         for s in to_raise {
             match w.transaction(|w| raise(w, s, now, self.holding.as_ref().map(|h| h.after_ms))) {
-                Ok(()) => {
+                Ok(failed) => {
+                    // Issue 1104: a failed run's grant ended with that commit; its marker goes
+                    // now, not at makibad's next `suite_markers` pass.
+                    if let (true, Some(task)) = (failed, s.task.as_deref()) {
+                        super::suite::remove_marker_of(w, task);
+                    }
                     if s.rule.about_secretary() {
                         eprintln!("makibad: anomaly {}", s.rule.name());
                     }
@@ -710,8 +715,8 @@ fn secretary_scene(w: &StateWriter, launched: i64, spawn: Option<&str>) -> Resul
 }
 
 /// Record a raise: the event, the notice if the gate sends it, the run's failure for
-/// `gone`. The caller wraps it in a transaction.
-fn raise(w: &StateWriter, s: &Subject, now: &str, holding_after_ms: Option<i64>) -> Result<()> {
+/// `gone`. The caller wraps it in a transaction. `Ok(true)`: it failed the run (`gone`).
+fn raise(w: &StateWriter, s: &Subject, now: &str, holding_after_ms: Option<i64>) -> Result<bool> {
     use crate::db::writer::NewEvent;
     // The gate decides whether the secretary is told; a suppressed raise is still an event.
     let gate = super::notify_gate::decide(s.rule.name());
@@ -755,12 +760,13 @@ fn raise(w: &StateWriter, s: &Subject, now: &str, holding_after_ms: Option<i64>)
             "INSERT INTO event_deliveries (source_event_id, recipient) VALUES (?1, ?2)",
             params![event, AGENT_SECRETARY],
         )?;
-        return Ok(());
+        return Ok(false);
     }
     let Some(task) = s.task.as_deref().filter(|_| gate.send) else {
-        return Ok(());
+        return Ok(false);
     };
-    if s.rule == Rule::Gone {
+    let failed = s.rule == Rule::Gone;
+    if failed {
         w.update_run_status(
             task,
             "failed",
@@ -791,7 +797,7 @@ fn raise(w: &StateWriter, s: &Subject, now: &str, holding_after_ms: Option<i64>)
         "INSERT INTO event_deliveries (source_event_id, recipient) VALUES (?1, ?2)",
         params![event, AGENT_SECRETARY],
     )?;
-    Ok(())
+    Ok(failed)
 }
 
 #[cfg(test)]
