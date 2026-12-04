@@ -206,6 +206,19 @@ fn restart_done(w: &StateWriter) -> crate::db::Result<()> {
     Ok(())
 }
 
+/// Mark every `restart` still `accepted` failed: makibad stops on a signal (`makiba down`, a
+/// kill) before its loop took the restart up, so nothing restarts; the person's command, waiting
+/// on the row, says so.
+fn restart_failed(w: &StateWriter) -> crate::db::Result<()> {
+    w.conn().execute(
+        "UPDATE commands SET status = 'failed', error_kind = 'unavailable',
+           finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+         WHERE status = 'accepted' AND verb = 'restart'",
+        [],
+    )?;
+    Ok(())
+}
+
 /// Take `makibad.lock` or say who holds it. The holder's pid is the file's content; it is emptied
 /// on a clean stop, so a stale pid is only ever left by a process that was killed.
 fn take_lock(dir: &Path) -> Result<File, String> {
@@ -868,8 +881,11 @@ fn serve_until(
         .map_err(|e| e.to_string())?;
     // Issue 1228: after `dispatcher_stopped`, so a `dispatcher_started` newer than it is the
     // restarted image's.
+    // A restart accepted after the loop's last look, while a signal stopped it, is not carried out.
     if restart {
         restart_done(&w).map_err(|e| e.to_string())?;
+    } else {
+        restart_failed(&w).map_err(|e| e.to_string())?;
     }
     lock.set_len(0).map_err(|e| e.to_string())?;
     drop(lock);

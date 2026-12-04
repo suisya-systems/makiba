@@ -88,20 +88,14 @@ pub fn main() -> ExitCode {
     let answer = match ask_idem("restart", json!({}), Some(&idem)) {
         Ok(a) => a,
         Err((kind, message, false)) => return fail(kind, &message),
-        // Written, and the answer lost: the ledger says whether it was accepted.
+        // Written, and the answer lost: the answer the door kept with the request is the answer,
+        // a refusal as well as an acceptance.
         Err((kind, message, true)) => match recorded(&dir, &idem) {
-            Some((status, Some(kept))) if status != "rejected" => {
-                serde_json::from_str::<Value>(&kept)
-                    .map(|v| json!({"ok": true, "result": v["result"].clone()}))
-                    .unwrap_or_else(|_| json!({"ok": true, "result": {}}))
-            }
-            Some((_, kept)) => {
-                let e: Value = kept
-                    .and_then(|k| serde_json::from_str(&k).ok())
-                    .unwrap_or_default();
-                json!({"ok": false, "error": e["error"].clone()})
-            }
-            None => return fail(kind, &message),
+            Some((_, Some(kept))) => match serde_json::from_str::<Value>(&kept) {
+                Ok(v) => v,
+                Err(_) => return fail(kind, &message),
+            },
+            _ => return fail(kind, &message),
         },
     };
     if answer["ok"] != json!(true) {
@@ -125,6 +119,13 @@ pub fn main() -> ExitCode {
     let want = path.as_deref().and_then(digest_of);
     let until = Instant::now() + WAIT;
     while Instant::now() < until {
+        if recorded(&dir, &idem).is_some_and(|(status, _)| status == "failed") {
+            return fail(
+                ErrorKind::Unavailable,
+                "makibad stopped before it restarted (a signal or makiba down came first); \
+                 nothing restarted",
+            );
+        }
         if restarted(&dir, &idem) {
             // The door that answers now is the new image's, of the file at the path.
             if let Ok(a) = ask_idem("status", json!({}), None)
