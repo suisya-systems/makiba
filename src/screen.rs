@@ -1181,9 +1181,11 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
                 Some(a) if rank == Some(1) => &a["since"],
                 _ => &i["since"],
             };
-            // Issue 1262: the item's row; an anomaly its words show is a failure.
+            // Issue 1262: the item's row; an anomaly its words show is a failure. The line counts
+            // every anomaly of an item not landed as failed, as the failures and the range's
+            // flag above do, so it agrees with its project's line.
             let shows_anomaly = anomaly.is_some() && matches!(place, "in_work" | "review");
-            if did_not_start || shows_anomaly {
+            if did_not_start || (anomaly.is_some() && place != "landed") {
                 troubled += 1;
             } else if place == "waiting_person" {
                 waiting += 1;
