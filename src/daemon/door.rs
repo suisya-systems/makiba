@@ -5307,8 +5307,9 @@ impl Door {
             }
         }
         // Issue 282: a test that was there before the test commit, is not declared and differs at
-        // head (belt.md section 5, line 5). Under acceptance no person is asked, so it is refused;
-        // under human the hook asks them. An earlier refusal keeps its verdict and names the files.
+        // head (belt.md section 5, line 5); Issue 1233: or is declared and the test commit itself
+        // changed it. Under acceptance no person is asked, so it is refused; under human the hook
+        // asks them. An earlier refusal keeps its verdict and names the files.
         let edited: Vec<String> = event
             .as_ref()
             .map(|v| v.edited_tests.clone())
@@ -5325,7 +5326,7 @@ impl Door {
             .filter(|_| !edited.is_empty() || !lists.is_empty());
         if !edited.is_empty() {
             let line = format!(
-                "tests edited after the test commit and not declared: {}",
+                "tests that were there before the test commit and are edited (after it and not declared, or in the test commit itself): {}",
                 edited.join(", ")
             );
             if allow && mode == "acceptance" && (carried.is_some() || designed.is_some()) {

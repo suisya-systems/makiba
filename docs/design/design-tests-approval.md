@@ -4,7 +4,7 @@ Status: design for Issue 843, 2026-11-30, on origin/main 7a720607f3420dfbcfc34a4
 
 ## 1. What happens today
 
-A task whose design says it must edit tests that were there before its test commit asks the person first (line S-9 of `lines.md`): the secretary adds a pending entry of the task (stop kind `design`), the person answers yes. The gate does not read that entry. At the pull request it computes `edited_tests` (`gate::edited_tests`: a test the base had before the test commit, not declared, different at head) and
+A task whose design says it must edit tests that were there before its test commit asks the person first (line S-9 of `lines.md`): the secretary adds a pending entry of the task (stop kind `design`), the person answers yes. The gate does not read that entry. At the pull request it computes `edited_tests` (`gate::edited_tests`: a test the base had before the test commit, not declared, different at head; since Issue 1233 also a declared test the test commit itself changed, section 8) and
 
 - under `merge_approval_mode` `acceptance` refuses with `tests_edited` (`door.rs`, Issue 282), unless the person's yes to a `tests` stop of this or an earlier head carries (Issues 663, 686);
 - on a range task's pull request writes a `tests` stop (`belt::gate_stop`), so the person is asked again for what they decided at design, and lands it by hand in the GitHub web UI (#804, #808, #813, #823).
@@ -67,3 +67,15 @@ The approvals of section 2 were read only for `edited_tests`, which leaves out t
 - A new file the design adds after the test commit (a helper with no version at the test commit) is judged as before, named or not: an Issue 513 line for the person's key.
 - Not covered: in a repository whose CI runs `scripts/acceptance-check.sh` (makiba itself), a declared path changed after the test commit fails the acceptance job, so the head is judged by `evaluate_failed`; a pull request with no test commit (`no_manifest`) is judged as before.
 - The test: `tests/gate_declared_test_edit_approved.rs`.
+
+## 8. An existing test the test commit itself edits and declares (Issue 1233)
+
+Status: design for Issue 1233, 2026-12-04, on origin/main aa764ee9273a8fbf02c0740a05d806dcdf19df48; approved by the person (pending entry 418, one slice), revised after one design review (the holder in `src/lines.rs`, the case of an approved edit merged cleanly with the base); built.
+
+`edited_tests` left out every declared path and every path the test commit changed, and neither condition (a) (which compares the test commit with head) nor `scripts/acceptance-check.sh` (which checks that a declared path exists at the test commit) read whether a declared path was already there before it. So a test the base had could be edited, weakened or rewritten inside the test commit, declared, and land under `acceptance` with no stop (makiba-screen#80, range 90: the approval of section 2 was given, but nothing outside the agents held it).
+
+- The rule (`gate::edited_tests`, with a test commit): a path under a declared path that the test commit's parent holds, whose entry the test commit changes (an edit, a rewrite, a mode change or a deletion), and that head does not hold exactly as the base does, is an edited existing test, named by its path, as a whole file. It joins the other edited tests, so every rule that reads them applies: under `acceptance` the `tests_edited` refusal and, on a range task, the `tests` stop; under `human` the warning and the person's key at the merge; the lift by the person's yes to an entry of the task naming it in `edits_tests` (section 3) and the carry of Issue 663.
+- Not counted: a declared file the test commit adds (a new test); an undeclared path the test commit changes, which is a test helper (Issue 513: a helper is no edited test); a pull request with no test commit.
+- The words: the gate's line reads "tests that were there before the test commit and are edited (after it and not declared, or in the test commit itself)", and the `tests` stop's question "edits tests that were there before its test commit".
+- `scripts/acceptance-check.sh` is unchanged: CI cannot read the person's approval, so the gate holds the step.
+- The test: `tests/gate_test_commit_edits_existing.rs`. `tests/gate_helper_change.rs` (a declared test the base had, merged cleanly with the base) now expects `tests_edited` under `acceptance`.
