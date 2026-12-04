@@ -1552,6 +1552,8 @@ struct Reopen {
     event: i64,
     /// The `commands` row of the answer, finished with `refusal`.
     command: i64,
+    /// That row's `received_at`: with the ids, what tells this answer from another state.db's.
+    received: String,
     refusal: Response,
 }
 
@@ -1563,6 +1565,7 @@ impl Reopen {
             "was": self.was,
             "event": self.event,
             "command": self.command,
+            "received": self.received,
             "message": self.refusal.as_ref().err().map_or("", |e| e.message.as_str()),
         })
     }
@@ -1574,6 +1577,7 @@ impl Reopen {
             was: v.get("was")?.as_str()?.to_string(),
             event: v.get("event")?.as_i64()?,
             command: v.get("command")?.as_i64()?,
+            received: v.get("received")?.as_str()?.to_string(),
             refusal: Err(refuse(
                 ErrorKind::Unavailable,
                 v.get("message")?.as_str()?,
@@ -1584,18 +1588,18 @@ impl Reopen {
 }
 
 /// The reservation undone, in one transaction: the entry back to what it was, its event gone, and
-/// the command finished with the refusal. Only while the answer's command is still `accepted` and
-/// its `prompt_answered` of that entry is still there: a record whose undo already landed (kept in
-/// the file by a stop before its rewrite, Issue 1067), or one that outlived its state.db, writes
-/// nothing. Returns whether it wrote.
+/// the command finished with the refusal. Only while the answer's command (by id and
+/// `received_at`) is still `accepted` and its `prompt_answered` of that entry is still there: a
+/// record whose undo already landed (kept in the file by a stop before its rewrite, Issue 1067),
+/// or one that outlived its state.db, writes nothing. Returns whether it wrote.
 fn reopen(w: &StateWriter, r: &Reopen) -> crate::db::Result<bool> {
     w.transaction(|w| {
         let ours: bool = w.conn().query_row(
             "SELECT EXISTS (SELECT 1 FROM commands WHERE id = ?1 AND verb = 'answer'
-                              AND status = 'accepted')
+                              AND status = 'accepted' AND received_at = ?4)
                 AND EXISTS (SELECT 1 FROM events WHERE id = ?2 AND kind = 'prompt_answered'
                               AND json_extract(payload_json, '$.pending_id') = ?3)",
-            params![r.command, r.event, r.pending],
+            params![r.command, r.event, r.pending, r.received],
             |row| row.get(0),
         )?;
         if !ours {
@@ -1889,7 +1893,7 @@ fn answer_prompt(
     if let Err(e) = begin_as(w, "door answer") {
         return Err(internal(e));
     }
-    let reserved = (|| -> Result<(String, i64, i64), DoorError> {
+    let reserved = (|| -> Result<(String, i64, i64, String), DoorError> {
         let was: Option<String> = w
             .conn()
             .query_row(
@@ -1931,9 +1935,17 @@ fn answer_prompt(
             .map_err(internal)?;
         let command = insert_command(w, actor, VERB, args, idem, "accepted", &unknown)
             .ok_or_else(|| internal("cannot record the request"))?;
-        Ok((was, event, command))
+        let received: String = w
+            .conn()
+            .query_row(
+                "SELECT received_at FROM commands WHERE id = ?1",
+                [command],
+                |row| row.get(0),
+            )
+            .map_err(internal)?;
+        Ok((was, event, command, received))
     })();
-    let (was, event, command) = match reserved {
+    let (was, event, command, received) = match reserved {
         Ok(r) => r,
         Err(e) => {
             let _ = w.rollback();
@@ -1966,6 +1978,7 @@ fn answer_prompt(
                 was,
                 event,
                 command,
+                received,
                 refusal: r.clone(),
             };
             let mut undone = reopen(w, &undo);
