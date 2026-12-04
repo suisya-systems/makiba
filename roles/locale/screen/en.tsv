@@ -15,7 +15,8 @@ range.proposed	needs your approval
 range.paused	on hold
 range.ended	ended
 range.at_a_time	{n} at a time
-range.budget	{n} of {m} tasks started
+range.budget	budget: {n} of {m} used
+range.total	{n} tasks in all
 range.hold	Hold new tasks
 range.resume	Start new tasks again
 range.end	End after running tasks

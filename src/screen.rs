@@ -443,6 +443,7 @@ fn project_rows(c: &Ctx, ranges: &Value, failures: &Value) -> Value {
             json!({"slug": slug, "repo": repo, "shared_with": others, "heading_words": heading,
                    "no_repo_words": no_repo, "range_id": of("id"), "range_words": of("heading"),
                    "status_words": of("status_words"), "budget_words": of("budget_words"),
+                   "total_words": of("total_words"),
                    "proposal": proposal, "state_words": state_words})
         })
         .collect();
@@ -1072,6 +1073,11 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
             (Some(u), Some(b)) => json!(c.w.fill("range.budget", &[n(u), ("m", b.to_string())])),
             _ => Value::Null,
         };
+        // Issue 1216: every task of the range, follow-ups included, beside the budget line.
+        let total_words = match r["used"]["tasks"].as_i64() {
+            Some(t) if t > 0 => json!(c.w.fill("range.total", &[n(t)])),
+            _ => Value::Null,
+        };
         let id = r["id"].as_i64();
         let line = |ok: bool, verb: &str| -> Value {
             match (ok, id) {
@@ -1153,6 +1159,7 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
             "selected": false,
             "heading": c.w.fill("range.title", &[n(id.unwrap_or(0))]),
             "status_words": status_words, "budget_words": budget_words,
+            "total_words": total_words,
             "places": r["places"], "place_order": PLACE_ORDER, "did_not_start": dns,
             "band": band, "items": items, "groups": groups, "active": active,
             "terms": terms, "proposal": proposal,

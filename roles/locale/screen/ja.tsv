@@ -15,7 +15,8 @@ range.proposed	承認待ち
 range.paused	保留中
 range.ended	終了
 range.at_a_time	同時に {n} 件
-range.budget	{m} 件中 {n} 件着手
+range.budget	予算 {m} 件中 {n} 件を使用
+range.total	タスク 計 {n} 件
 range.hold	新しい着手を止める
 range.resume	着手を再開する
 range.end	進行中の分で終える

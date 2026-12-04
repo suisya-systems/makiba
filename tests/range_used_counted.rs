@@ -107,7 +107,7 @@ fn the_read_surface_and_the_screen_show_the_counted_tasks() {
         .unwrap_or_else(|| panic!("range {id} not in the model: {m}"));
     assert_eq!(
         card["budget_words"],
-        json!("1 of 2 tasks started"),
+        json!("budget: 1 of 2 used"),
         "the range card: {card}"
     );
 }
