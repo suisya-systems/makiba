@@ -61,6 +61,45 @@ pub fn started_other_version(session: &str, found: &str, exe: &str) -> String {
     herdr::started_other_version(session, found, exe, server)
 }
 
+/// What the core of a session carries of the environment `Base::start` gives the core (Issue 1236).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreEnvironment {
+    /// Every variable, with the value `start` gives it.
+    Carried,
+    /// The process `pid` serves the socket, and `gaps` say what it lacks or holds otherwise.
+    Lacks { pid: u32, gaps: Vec<String> },
+    /// The process `pid` serves the socket, and its environment cannot be read.
+    Unreadable { pid: u32, error: String },
+    /// No process serving the socket could be named.
+    NoPid,
+}
+
+/// The environment of the core listening at `session`'s socket against the one `Base::start`
+/// gives the core. The process is the one the kernel names (`SO_PEERCRED`); where it names none
+/// (a test endpoint), the one the core names (`server.status`).
+pub fn core_environment_of(session: &str, timeout: Duration) -> CoreEnvironment {
+    let socket = session_socket(session);
+    let pid = socket_server_pid(&socket)
+        .or_else(|| server_status(&socket, timeout).ok().and_then(|s| s.pid));
+    let Some(pid) = pid else {
+        return CoreEnvironment::NoPid;
+    };
+    match herdr::environment_of(pid) {
+        Err(e) => CoreEnvironment::Unreadable {
+            pid,
+            error: e.to_string(),
+        },
+        Ok(found) => {
+            let gaps = herdr::environment_gaps(&found);
+            if gaps.is_empty() {
+                CoreEnvironment::Carried
+            } else {
+                CoreEnvironment::Lacks { pid, gaps }
+            }
+        }
+    }
+}
+
 /// The real base of `session`, which `Base::start` can start (`makiba up`).
 pub fn connect_session_for_start(session: &str, timeout: Duration) -> Box<dyn Base> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
