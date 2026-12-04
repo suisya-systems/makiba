@@ -99,16 +99,26 @@ fn markers_agree_locked(conn: &Connection, task: &str) -> Result<(), String> {
     };
     let dir = marker_dir(state);
     let holders = granted(conn).map_err(|e| format!("the grants: {e}"))?;
+    // The ended grant's marker goes first, and every marker is tried: a write that fails (a full
+    // disk) leaves no ended grant allowed, nor another holder's marker unwritten.
+    let mut failed = Vec::new();
+    if !holders.iter().any(|h| h.task == task)
+        && let Err(e) = remove_marker(&dir, task)
+    {
+        failed.push(format!("{task}: {e}"));
+    }
     for h in &holders {
         let want = format!("{}\n", h.event);
-        if std::fs::read_to_string(dir.join(&h.task)).ok().as_deref() != Some(want.as_str()) {
-            write_marker(&dir, &h.task, h.event).map_err(|e| format!("{}: {e}", h.task))?;
+        if std::fs::read_to_string(dir.join(&h.task)).ok().as_deref() != Some(want.as_str())
+            && let Err(e) = write_marker(&dir, &h.task, h.event)
+        {
+            failed.push(format!("{}: {e}", h.task));
         }
     }
-    if !holders.iter().any(|h| h.task == task) {
-        remove_marker(&dir, task).map_err(|e| format!("{task}: {e}"))?;
+    match failed.is_empty() {
+        true => Ok(()),
+        false => Err(failed.join("; ")),
     }
-    Ok(())
 }
 
 /// The programs whose process in a worktree is a suite that runs there.
