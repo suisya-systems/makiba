@@ -76,8 +76,12 @@ pub enum CoreEnvironment {
 
 /// The environment of the core listening at `session`'s socket against the one `Base::start`
 /// gives the core. The process is the one the kernel names (`SO_PEERCRED`); where it names none
-/// (a test endpoint), the one the core names (`server.status`).
+/// (a test endpoint), the one the core names (`server.status`). Only Linux shows a process's
+/// environment: on another system no process is named, and nothing is checked.
 pub fn core_environment_of(session: &str, timeout: Duration) -> CoreEnvironment {
+    if !cfg!(target_os = "linux") {
+        return CoreEnvironment::NoPid;
+    }
     let socket = session_socket(session);
     let pid = socket_server_pid(&socket)
         .or_else(|| server_status(&socket, timeout).ok().and_then(|s| s.pid));
