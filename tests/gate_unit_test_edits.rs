@@ -1,10 +1,11 @@
-//! Issue 694: in a Rust source file outside `tests/`, the pull request's own change is an edited
-//! test, named by the file's path, when its diff (each head against its merge base with the base)
-//! removes or rewrites a line at or after the first `#[cfg(test)]` line of the base side's file.
-//! Lines only added there (a new unit test) are not, nor is a change before that line. Under
-//! `acceptance` such a pull request is `tests_edited` with a `tests` stop, as a file under `tests/`
-//! is, and the person's yes carries over a clean merge of the base (Issue 663), where it lifts the
-//! refusal (Issue 686).
+//! Issue 694, Issue 928: in a Rust source file outside `tests/`, the pull request's own change is
+//! an edited test, named by the file's path, when its diff (each head against its merge base with
+//! the base) removes or rewrites a line inside a test item of the base side's file: a
+//! `#[cfg(test)]` module or item, or an item under `#[test]`. Lines only added (a new unit test)
+//! are not, nor is a change to production lines alone (`tests/gate_unit_test_items.rs` holds the
+//! cases of that rule). Under `acceptance` such a pull request is `tests_edited` with a `tests`
+//! stop, as a file under `tests/` is, and the person's yes carries over a clean merge of the base
+//! (Issue 663), where it lifts the refusal (Issue 686).
 //!
 //! The helpers are those of `tests/belt_tests_carry.rs`, copied (that file keeps its own).
 
