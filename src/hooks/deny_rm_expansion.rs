@@ -25,6 +25,20 @@
 //! it names `rm`. The string of `env -S` (`--split-string`) is env's own arguments, not a shell
 //! body: beside the command's words, it is read as GNU env splits it, its `${NAME}` as
 //! expanding (Issue 852); a string it cannot cut is refused only when it names `rm`.
+//!
+//! A program word that expands (`${E:-rm}`, `$CMD`, `"${E}"`, a substitution, a glob or a brace
+//! expansion; also one a walk passes over as a wrapper, `$P/env`, and one env expands in an `-S`
+//! string) may be rm or any wrapper of it (Issue 1383), whose option grammar the hook cannot
+//! know. So no grammar is read: beside the reading above, such a command is refused when a token
+//! of its arguments (cut at blanks, inside quoted strings too, two ways: at every backslash
+//! escape, as env's `\_` and `\c` end a token, and as eval reads it: backslashes taken out
+//! (`-\rf`) and the shell's operators ending a word (`-rf>/dev/null`)) is rm's recursive
+//! option and an argument expands, by the shell or as env's `${NAME}`. Ordinary commands whose
+//! program word expands pass (`${PAGER:-less} "$f"`, `"$TMPDIR/run.sh" "$A" "$B"`), by the
+//! person's decision on Issue 852: so a recursive option that itself expands
+//! (`$CMD $FLAGS "$X"`), or one carried in the program word's own value (`$P/rm "$X"` with
+//! `P='rm -rf '`, a lone `$CMD`), is not seen. A program that is not rm, given a recursive
+//! option token and an expanding word (`$TOOL -r "$X"`, `$GREP -- -r "$F"`), is refused.
 
 use super::Refusal;
 use super::words;
@@ -77,6 +91,10 @@ struct Word {
     /// The word holds an unquoted ANSI-C quote `$'...'`, which this reader does not decode: it
     /// counts as expanding, as a possible option and as a possible rm name (Issue 852).
     ansi: bool,
+    /// The word holds a parameter or a substitution (unquoted or in double quotes), an unquoted
+    /// glob or a brace expansion: as a program word it may name any program, rm or a wrapper
+    /// (Issue 1383). A tilde prefix alone leaves the basename literal and does not count.
+    opaque: bool,
 }
 
 impl Word {
@@ -123,6 +141,7 @@ impl Word {
                                 let next = expansion(&chars, i);
                                 w.lead |= w.text.is_empty() && (next > i + 1 || chars[i] == '`');
                                 w.expands |= next > i + 1 || chars[i] == '`';
+                                w.opaque |= next > i + 1 || chars[i] == '`';
                                 // `"$@"` and `"${a[@]}"` give a word for each element, and any
                                 // but the first may start with `-` (`"x$@"`).
                                 let e: String = chars[i..next].iter().collect();
@@ -151,6 +170,7 @@ impl Word {
                     w.lead |= next > i + 1 || c == '`';
                     w.splits |= next > i + 1 || c == '`';
                     w.expands |= next > i + 1 || c == '`';
+                    w.opaque |= next > i + 1 || c == '`';
                     w.inner_ansi(&chars[i..next].iter().collect::<String>());
                     w.text.extend(&chars[i..next]);
                     i = next;
@@ -158,6 +178,7 @@ impl Word {
                 '*' | '?' | '[' => {
                     w.expands = true;
                     w.splits = true;
+                    w.opaque = true;
                     w.text.push(c);
                     i += 1;
                 }
@@ -174,6 +195,7 @@ impl Word {
         }
         w.lead |= braces.first() == Some(&0);
         w.splits |= !braces.is_empty();
+        w.opaque |= !braces.is_empty();
         w
     }
 
@@ -405,6 +427,15 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
                     LINE,
                     rm,
                     format!("a recursive rm whose path holds a variable, a command substitution, a glob, a brace expansion or a ~ can delete more than you made, and stops on a permission prompt; {INSTEAD}"),
+                )
+                .at(word));
+            }
+            // Issue 1383: a program word that expands may be rm or a wrapper of it.
+            if let Some((shown, word)) = opaque_program(r) {
+                return Err(Refusal::new(
+                    LINE,
+                    shown,
+                    format!("a program word the shell expands may be rm or a wrapper of it, and with rm's recursive option and a word that expands it can delete more than you made; write the program's name literally, or {INSTEAD}"),
                 )
                 .at(word));
             }
@@ -1212,6 +1243,108 @@ fn expanding_rm(c: &[Word]) -> Option<(String, String)> {
         if recursive && let Some(path) = expanding {
             let shown: Vec<&str> = c[s..end].iter().map(|w| w.raw.as_str()).collect();
             return Some((shown.join(" "), path));
+        }
+    }
+    None
+}
+
+/// Whether `w`, standing where a program word is looked for, may name any program: a word the
+/// shell expands (`opaque`), or a word of an `env -S` string that env expands (`${NAME}`).
+fn opaque_word(w: &Word) -> bool {
+    w.opaque || (w.level > 0 && w.expands)
+}
+
+/// Whether the token `t` is rm's recursive option: a short bundle of rm's own option letters
+/// holding `r` or `R` (`-rf`, `-fR`), or a prefix of `--recursive` from `--r` on.
+fn recursive_text(t: &str) -> bool {
+    if t.starts_with("--") {
+        return t.len() >= 3 && "--recursive".starts_with(t);
+    }
+    t.strip_prefix('-').is_some_and(|o| {
+        !o.is_empty() && o.chars().all(|ch| "dfiIrRv".contains(ch)) && o.contains(['r', 'R'])
+    })
+}
+
+/// Every opaque word that a walk to a command start tests as the program word (the start
+/// itself, or a word it passes over as a wrapper), with whether it stands in a find clause: the
+/// command's own walk and the walk after each `-exec`-like word of a find, as in `starts_walk`.
+fn opaque_starts(c: &[Word]) -> Vec<(usize, bool)> {
+    let mut out = Vec::new();
+    let tested = |from: usize, clause: bool, out: &mut Vec<(usize, bool)>| {
+        let mut wrappers = Vec::new();
+        let start = walk(c, from, &mut wrappers);
+        for k in wrappers.into_iter().chain([start]) {
+            if c.get(k).is_some_and(opaque_word) {
+                out.push((k, clause));
+            }
+        }
+        start
+    };
+    let first = tested(0, false, &mut out);
+    if c.get(first).is_some_and(|w| basename(&w.text) == "find") {
+        for (j, w) in c.iter().enumerate().skip(first + 1) {
+            if matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                tested(j + 1, true, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// `text` with every backslash escape (a backslash and the character after it) read as a blank:
+/// a splitter that may run may end a token there (env's `\_` separates, `\c` ends its string).
+fn escapes_cut(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            chars.next();
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Issue 1383: the command of `c` whose program word expands and may be rm or a wrapper of it,
+/// if there is one: the command as written from that word, and the word. No wrapper's or env's
+/// grammar is read, since an expanding word may be any of them: the command is refused when a
+/// token of its arguments is rm's recursive option (each argument cut at blanks, inside quoted
+/// strings too, its quotes taken out, and either at every backslash escape or with backslashes
+/// taken out and at the shell's operators) and an argument expands, by
+/// the shell or as env's `${NAME}`.
+fn opaque_program(c: &[Word]) -> Option<(String, String)> {
+    let level = starts(c)
+        .first()
+        .and_then(|(f, _)| c.get(*f))
+        .map_or(0, |w| w.level);
+    for (s, clause) in opaque_starts(c) {
+        let end = if clause {
+            (s + 1..c.len())
+                .find(|&j| clause_end(c, j, level))
+                .unwrap_or(c.len())
+        } else {
+            c.len()
+        };
+        let words = &c[s + 1..end];
+        // Two cuts, since the program may be env (an escape ends a token: `\c`, `\_`) or a shell
+        // such as eval (a backslash goes and its character stays: `-\rf` is `-rf`; its operators
+        // end a word: `-rf>/dev/null` gives `-rf`).
+        let shell = |t: &str| {
+            t.replace('\\', "")
+                .replace(|c: char| "`;|&()<>".contains(c), " ")
+        };
+        let recursive = words.iter().any(|w| {
+            [escapes_cut(&w.text), shell(&w.text)].iter().any(|cut| {
+                cut.split_whitespace()
+                    .any(|t| recursive_text(&t.replace(['\'', '"'], "")))
+            })
+        });
+        let expanding = words.iter().any(|w| w.expands || w.text.contains("${"));
+        if recursive && expanding {
+            let shown: Vec<&str> = c[s..end].iter().map(|w| w.raw.as_str()).collect();
+            return Some((shown.join(" "), c[s].raw.clone()));
         }
     }
     None
