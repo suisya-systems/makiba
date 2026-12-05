@@ -29,10 +29,10 @@
 //! A program word that expands (`${E:-rm}`, `$CMD`, `"${E}"`, a substitution, a glob or a brace
 //! expansion; also one a walk passes over as a wrapper, `$P/env`, and one env expands in an `-S`
 //! string) may be rm or a wrapper of it (Issue 1383). Beside the reading above, such a command
-//! is refused when another of its words is rm's recursive option written out and a third word
-//! expands, or when an env split-string option takes a string that, cut as env cuts it, runs rm
-//! with its recursive option and a word of it or after it expands (a string env cannot cut is
-//! refused when it may name rm). Ordinary commands whose program word expands pass (`${PAGER:-less} "$f"`,
+//! is refused when another of its words before a `--` is rm's recursive option written out and a
+//! third word expands, or when its arguments, read as env would read them (Issue 852's reading of
+//! env's options and `-S` strings, nested ones too), run a recursive rm on a path that expands or
+//! are ones Issue 852 refuses as unreadable. Ordinary commands whose program word expands pass (`${PAGER:-less} "$f"`,
 //! `"$TMPDIR/run.sh" "$A" "$B"`), by the person's decision on Issue 852: so a recursive option
 //! that itself expands (`$CMD $FLAGS "$X"`), or one carried in the program word's own value
 //! (`$P/rm "$X"` with `P='rm -rf '`, a lone `$CMD`), is not seen. A non-rm tool given `-r` with
@@ -429,7 +429,7 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
                 .at(word));
             }
             // Issue 1383: a program word that expands may be rm or a wrapper of it.
-            if let Some((shown, word)) = opaque_program(r) {
+            if let Some((shown, word)) = opaque_program(r, 0) {
                 return Err(Refusal::new(
                     LINE,
                     shown,
@@ -1147,57 +1147,40 @@ fn opaque_starts(c: &[Word]) -> Vec<(usize, bool)> {
     out
 }
 
-/// The string an env split-string option at word `j` of `c` takes, with the words after it:
-/// `None` when word `j` is no such option (a short bundle holding `S`, or a long option whose
-/// name is a prefix of `split-string`, as GNU env takes it) or takes no string; else the string
-/// (the value glued to the option, or the next word), whether the shell expanded something in
-/// the word that holds it, and the index of the first word after it.
-fn split_string(c: &[Word], j: usize) -> Option<(String, bool, usize)> {
-    let w = &c[j];
-    let t = &w.text;
-    let value = if let Some(long) = t.strip_prefix("--") {
-        let (name, value) = match long.split_once('=') {
-            Some((n, v)) => (n, Some(v)),
-            None => (long, None),
-        };
-        if name.is_empty() || !"split-string".starts_with(name) {
-            return None;
-        }
-        value.map(str::to_string)
-    } else {
-        let o = t.strip_prefix('-')?;
-        let at = o.find('S')?;
-        Some(o[at + 1..].to_string()).filter(|v| !v.is_empty())
-    };
-    match value {
-        Some(v) => Some((v, w.expands, j + 1)),
-        None => c.get(j + 1).map(|n| (n.text.clone(), n.expands, j + 2)),
+/// Whether the arguments `args` of a program word that may be env (Issue 1383) run a recursive
+/// rm on a path that expands, read as env reads them: Issue 852's `env_program` (env's option
+/// grammar, its `-S` strings cut as env cuts them, a string or a word it cannot read as `Uncut`),
+/// then the program it finds, and the readings of every env inside that program, checked as the
+/// command's own words are (`expanding_rm`, and `opaque_program` again). Past `ENV_DEPTH`,
+/// refused when the words may name rm.
+fn runs_rm_as_env(args: &[Word], depth: usize) -> bool {
+    if depth >= ENV_DEPTH {
+        let shown: Vec<&str> = args.iter().map(|w| w.raw.as_str()).collect();
+        return may_name_rm(&shown.join(" "));
     }
-}
-
-/// Whether the env split-string `string`, with the words `after` it, may run a recursive rm on
-/// a path that expands: cut as env cuts it (`env_string`; `outer` when the shell expanded
-/// something in the word that holds the string, whose place among its words is not known), a
-/// word of it is rm, another is rm's recursive option, and a word of it or after it expands. A
-/// string env's grammar cannot cut is read as one the hook cannot read: refused when it may
-/// name rm (as Issue 852 does).
-fn split_runs_rm(string: &str, outer: bool, after: &[Word]) -> bool {
-    match env_string(string, outer, 1) {
-        Err(_) => may_name_rm(string),
-        Ok(ws) => {
-            ws.iter().any(|w| basename(&w.text) == "rm")
-                && ws.iter().any(|w| recursive_text(&w.text))
-                && ws.iter().chain(after).any(|w| w.expands)
+    match env_program(args, depth + 1) {
+        Err(Uncut(text, always)) => always || may_name_rm(&text),
+        Ok(None) => false,
+        Ok(Some(program)) => {
+            let mut readings = Vec::new();
+            let mut uncut = Vec::new();
+            env_readings(&program, depth + 1, &mut readings, &mut uncut);
+            std::iter::once(&program)
+                .chain(&readings)
+                .any(|r| expanding_rm(r).is_some() || opaque_program(r, depth + 1).is_some())
+                || uncut
+                    .iter()
+                    .any(|Uncut(text, always)| *always || may_name_rm(text))
         }
     }
 }
 
 /// Issue 1383: the command of `c` whose program word expands and may be rm or a wrapper of it,
 /// if there is one: the command as written from that word, and the word. Refused when another
-/// word is rm's recursive option written out and a third word expands, or when an env
-/// split-string option takes a string that may run a recursive rm on a path that expands
-/// (`split_runs_rm`).
-fn opaque_program(c: &[Word]) -> Option<(String, String)> {
+/// word before a `--` is rm's recursive option written out and a third word expands, or when its
+/// arguments, read as env reads them, run a recursive rm on a path that expands
+/// (`runs_rm_as_env`); `depth` counts the env readings this one is inside.
+fn opaque_program(c: &[Word], depth: usize) -> Option<(String, String)> {
     let level = starts(c)
         .first()
         .and_then(|(f, _)| c.get(*f))
@@ -1211,12 +1194,12 @@ fn opaque_program(c: &[Word]) -> Option<(String, String)> {
             c.len()
         };
         let words = &c[s + 1..end];
-        let recursive = words.iter().any(recursive_option);
+        let recursive = words
+            .iter()
+            .take_while(|w| w.text != "--")
+            .any(recursive_option);
         let expanding = words.iter().any(|w| w.expands);
-        let split = (s + 1..end)
-            .filter_map(|j| split_string(&c[..end], j))
-            .any(|(t, outer, after)| split_runs_rm(&t, outer, &c[after.min(end)..end]));
-        if (recursive && expanding) || split {
+        if (recursive && expanding) || runs_rm_as_env(words, depth) {
             let shown: Vec<&str> = c[s..end].iter().map(|w| w.raw.as_str()).collect();
             return Some((shown.join(" "), c[s].raw.clone()));
         }
