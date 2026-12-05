@@ -13,7 +13,7 @@ The person types one short line per stage (section 3) and reads what they print.
 - **The trust entries.** The document task's worker (and the secretary, when `up` starts it) is a real Claude Code launch. Each dialog `makibad` answers adds an entry for the workplace's path to `~/.claude.json`, and Claude Code keeps a transcript folder for that path under `~/.claude/projects/`. The rehearsal leaves such entries too, for its scratch path. Do not edit `~/.claude.json` by hand.
 - **The network list of the project.** Workers of makiba reach only the hosts listed for it (section 5); that list is a setting with its own event.
 
-What can be removed by hand afterwards, if the owner wants: the clone `~/makiba-repos/makiba` (only while no worktree of it is in use), the ledger copy, and the document task's `out/` folder. The scripts remove none of them.
+What can be removed by hand afterwards, if the owner wants: the clone `~/makiba-repos/makiba` (only while no worktree of it is in use) and the document task's `out/` folder. The placed goal ledger is the operator's file, which the scripts only read (section 2). The scripts remove none of them.
 
 `register` and `triage` ask once, print what they are about to change, and need a typed `yes` (or `--yes`).
 
@@ -123,7 +123,7 @@ The rehearsal moves every one of these into `${TMPDIR:-/tmp}/makiba-rehearsal-XX
 | no scan after the close | a scan ran less than 30 minutes before, or `makibad` is not running | the `last-scan` line says how old the last scan was; `makiba status` |
 | scan status `error` with `gh not found` or GitHub CLI text | the CLI cannot be run or read | precondition 3; the close stays due and the next pass after the interval tries again |
 | `diagnostics` holds `unset:suisya-systems/makiba` | no ledger at the place `makibad` reads | `MAKIBA_GOALS_DIR` is read when `makibad` starts: it must be the same in the shell that ran `makiba up` |
-| `diagnostics` holds `error:suisya-systems/makiba` | the ledger cannot be read | the notice gives the line and what is wrong; fix the copy, not the repository |
+| `diagnostics` holds `error:suisya-systems/makiba` | the ledger cannot be read | the notice gives the line and what is wrong; fix the placed ledger with `makiba:goal-setup` (no repository holds a copy) |
 | `diagnostics` holds `norepo:makiba` | the project row has no URL and the clone no single `origin` | run `register` again |
 | scan status `no_candidates` | the scan read makiba and proposed nothing | `makiba status` prints `next work: ... why: ...`; record it with the open Issues of the moment; the owner decides whether item 2 holds |
 
@@ -153,7 +153,6 @@ Leave this empty until the run.
 | Check | Pass / fail / not run | What happened | Issue |
 | --- | --- | --- | --- |
 | Pending list empty, `check_incidents.py` passes (DoD 3) | | | |
-| Ledger of the repository: clause count, clause named by the Issue (`ledger-repository`) | | | |
 | `allowed_repo_owners` set | | | |
 | `project makiba suisya-systems/makiba --hosts ...` accepted, command done (`action`) | | | |
 | `makiba status` lists the project, with its hosts (DoD 1; `status-lists-project`) | | | |
