@@ -35,7 +35,7 @@ Every file in `raw/` and `raw/archive/` is a note saved by the secretary: a `Tas
 
 A note is extended, never rewritten whole: a cycle appends entries, edits one entry in place, adds or removes the `held:` line, adds a `landed:` line, moves an entry to `## Withdrawn`, or narrows the When. Rewriting a whole note into a summary loses what the readers need most, how an earlier failure was found.
 
-A note that stops in the middle of an entry or a sentence is taken as a write cut short by a stop (the Write and Edit tools fall back to writing in place when the rename fails). Rebuild only the cut part, as far as the raw notes it rests on allow (its `sources:` lines that are left and the notes that name its pattern). Keep every entry id still in the note; never guess or reuse a lost id: content put back without its id is appended as a new entry. Name the note in your report with what could not be rebuilt and which ids were lost.
+A note that stops in the middle of an entry or a sentence is taken as a write cut short by a stop (the Write and Edit tools fall back to writing in place when the rename fails). Rebuild only the cut part, as far as the raw notes it rests on allow (its `sources:` lines that are left and the notes that name its pattern). Keep every entry id still in the note; never guess a lost id. Content put back without its id is appended as a new entry whose id is above every id the note still holds and every id of the pattern a use record, a `waiting:` line or `skill-candidates.md` names. Name the note in your report with what could not be rebuilt and the lost ids you know of, or say that they are unknown.
 
 ## The index
 
