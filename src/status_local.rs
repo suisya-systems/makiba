@@ -437,9 +437,21 @@ fn mode_line(makibad: Option<&str>, running: bool, here: &str) -> String {
 }
 
 /// Open `state.db` read-only, in one read transaction, so every query of a read sees one state.
+///
+/// The connection is opened read-write, never created, and made read-only by `query_only`: a
+/// read-only connection to the WAL ledger makes `state.db-wal` and `state.db-shm` when no writer
+/// has them open and cannot remove them on close, while the last read-write connection's close
+/// removes them (Issue 830).
 fn open(path: &Path) -> Result<Connection, String> {
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    conn.pragma_update(None, "query_only", true)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     conn.execute_batch("BEGIN")
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     Ok(conn)
