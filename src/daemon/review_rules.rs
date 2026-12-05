@@ -71,6 +71,66 @@ pub fn for_change(
     )))
 }
 
+/// The paths a design note names (Issue 1045), as paths relative to the repository's top (a
+/// leading `./` or the worktree's own prefix dropped). Each code span as a whole names a path; a
+/// run of path characters, without a trailing `.`, names one when it holds a `/` or a `.`, or is
+/// a file at the worktree's top (`LICENSE`), as `door::unseen_path` reads a note. Each candidate
+/// is taken as written and also without the Markdown marks around it (`_p_`, `~~p~~`, `**p**`),
+/// so a name such as `_config.rs` keeps its own form. A name need not exist: a design names the
+/// files it will add too. A rule's globs then decide which of them it applies to; a broad glob
+/// (`*`) may match a word of prose, which gives the reader a rule more, never one fewer.
+pub fn named_paths(note: &str, workplace: &Path) -> Vec<String> {
+    let top = std::fs::canonicalize(workplace).unwrap_or_else(|_| workplace.to_path_buf());
+    let path_char = |c: char| c.is_alphanumeric() || "._/-~+@%".contains(c);
+    let rel = |t: &str, span: bool| -> Option<String> {
+        let t = t.trim().trim_end_matches('.');
+        if t.is_empty() {
+            return None;
+        }
+        // A bare word names a path only as a file at the worktree's top, so that prose stays prose.
+        if !span
+            && !t.contains('/')
+            && !t.contains('.')
+            && !workplace
+                .join(t)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+        {
+            return None;
+        }
+        let p = Path::new(t);
+        let p = if p.is_absolute() {
+            p.strip_prefix(workplace)
+                .or_else(|_| p.strip_prefix(&top))
+                .ok()?
+        } else {
+            p
+        };
+        let mut parts = vec![];
+        for c in p.components() {
+            match c {
+                Component::Normal(s) => parts.push(s.to_str()?),
+                Component::CurDir => {}
+                _ => return None,
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join("/"))
+    };
+    let bare = |t: &str| t.trim_matches(['_', '~', '*']).to_string();
+    let mut out: Vec<String> = vec![];
+    for s in note.split('`').skip(1).step_by(2) {
+        out.extend(rel(s, true));
+        out.extend(rel(&bare(s.trim()), true));
+    }
+    for w in note.split(|c: char| !path_char(c)) {
+        out.extend(rel(w, false));
+        out.extend(rel(&bare(w.trim_end_matches('.')), false));
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// The blobs `git ls-tree -r` lists under `under` at `rev`: (path, mode, object id).
 fn entries(
     gitdir: &Path,
