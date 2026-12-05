@@ -479,6 +479,18 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
             break;
         }
     }
+    // A `${NAME}` env expands before the first rm, or in an option word, decides what runs or how:
+    // such an argv that names rm is one the hook cannot read.
+    let first_rm = args.iter().position(|w| basename(&w.text) == "rm");
+    if let Some(r) = first_rm
+        && args
+            .iter()
+            .enumerate()
+            .any(|(j, w)| w.level > 0 && w.expands && (j < r || w.text.starts_with('-')))
+    {
+        let shown: Vec<&str> = args.iter().map(|w| w.raw.as_str()).collect();
+        return Err(Uncut(shown.join(" ")));
+    }
     if !(split || vanished) || i >= args.len() {
         return Ok(None);
     }
