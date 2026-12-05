@@ -1226,15 +1226,20 @@ fn expanding_rm(c: &[Word]) -> Option<(String, String)> {
                 end = j;
                 break;
             }
-            // The joined reading only adds a recursive option, cut at blanks as eval cuts it: it
-            // never ends the options (a joined `--` may stand inside a quote that eval reads
-            // across words), so it passes nothing the word as the shell cut it refuses.
+            // The joined reading only adds a recursive option, cut at blanks and at the shell's
+            // operators as eval cuts it (`--rec\<newline>ursive>/dev/null`), its quotes taken out,
+            // as `opaque_program` cuts: it never ends the options (a joined `--` may stand inside a
+            // quote that eval reads across words), so it passes nothing the word as the shell cut
+            // it refuses.
             if options
                 && eval
                 && let joined = line_joined(&w.text)
                 && joined != w.text
             {
-                recursive |= joined.split_whitespace().any(|t| {
+                let cut = joined
+                    .replace(|c: char| "`;|&()<>".contains(c), " ")
+                    .replace(['\'', '"'], "");
+                recursive |= cut.split_whitespace().any(|t| {
                     if t.starts_with("--") {
                         t.len() >= 3 && "--recursive".starts_with(t)
                     } else {
