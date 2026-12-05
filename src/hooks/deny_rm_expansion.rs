@@ -1053,30 +1053,38 @@ fn walk(
     found
 }
 
-/// The short options of a wrapper in `valued` whose value getopt takes only from the rest of
-/// their own word (an optional argument): GNU xargs `-i` and `-l`, sudo `-h`.
-fn glued(wrapper: &str) -> &'static [&'static str] {
+/// The short options of a wrapper that take a value, as the wrapper's getopt string has them: the
+/// letters whose value is required, then those whose value is optional (taken only from the rest
+/// of their own word). sudo 1.9, doas (OpenBSD), GNU env (coreutils 9.4), GNU xargs (findutils
+/// 4.9), nice, GNU time and bash's exec.
+fn takes_value(wrapper: &str) -> (&'static str, &'static str) {
     match wrapper {
-        "xargs" => &["-i", "-l"],
-        "sudo" => &["-h"],
-        _ => &[],
+        "sudo" => ("aCcDgpRrTtUu", "h"),
+        "doas" => ("aCu", ""),
+        "env" => ("CSu", ""),
+        "xargs" => ("aEILnsPd", "eil"),
+        "nice" => ("n", ""),
+        "time" => ("fo", ""),
+        "exec" => ("a", ""),
+        _ => ("", ""),
     }
 }
 
 /// How many words a wrapper's option word `text` takes, itself included, read as getopt reads a
-/// short-option bundle: the first letter whose option is in `valued(base)` takes the rest of the
-/// word as its value, or the next word when it ends the word (`sudo -nu root`), unless its value
-/// is optional (`glued`). A word starting `--` is a long option and takes one.
+/// short-option bundle: the first letter that takes a value (`takes_value`) takes the rest of the
+/// word as its value, or the next word when it ends the word and its value is required (`sudo -nu
+/// root`). A word starting `--` is a long option and takes one.
 fn bundle(base: &str, text: &str) -> usize {
     let Some(letters) = text.strip_prefix('-').filter(|l| !l.starts_with('-')) else {
         return 1;
     };
+    let (required, optional) = takes_value(base);
     for (at, letter) in letters.char_indices() {
-        let option = format!("-{letter}");
-        if valued(base).contains(&option.as_str()) {
-            return if letters[at + letter.len_utf8()..].is_empty()
-                && !glued(base).contains(&option.as_str())
-            {
+        if optional.contains(letter) {
+            return 1;
+        }
+        if required.contains(letter) {
+            return if letters[at + letter.len_utf8()..].is_empty() {
                 2
             } else {
                 1
