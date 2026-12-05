@@ -983,7 +983,10 @@ fn pull_request(conn: &Connection, row: &Value, repo: &str, pr: i64) -> rusqlite
 /// (`pr_closed`) and `open` (`pr_reopened`). Null when none is recorded.
 fn pull_request_history(conn: &Connection, prs: &[Value]) -> rusqlite::Result<Vec<Value>> {
     let mut stmt = conn.prepare(
-        "SELECT kind, json_extract(payload_json, '$.status') FROM events
+        "SELECT kind,
+                CASE WHEN json_type(payload_json, '$.status') = 'text'
+                     THEN json_extract(payload_json, '$.status') END
+         FROM events
          WHERE kind IN ('ci_watch_started', 'ci_completed', 'pr_merged', 'pr_closed',
                         'pr_reopened')
            AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
