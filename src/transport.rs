@@ -10,11 +10,21 @@
 //! `listen` publishes such a file under `<path>.lock` with the rules the door's socket has: a live
 //! endpoint refuses the start, a stale one is replaced, anything else at the path refuses. Whether
 //! an endpoint is live is asked of its port (the token probe): one deadline of `DEADLINE` for the
-//! whole exchange, at most `ANSWER_MAX` bytes read; the file is replaced only when the port refuses
-//! or answers with another endpoint's token, and every unclear answer refuses the start.
+//! whole exchange; the file is replaced only when the port refuses or proves another token, and
+//! every unclear answer refuses the start.
+//!
+//! Every connection on the test transport opens with a mutual challenge (Issue 968), before any
+//! byte of its own protocol: the client sends `makiba-test-endpoint-probe <nonce>`, the listener
+//! answers `makiba-test-endpoint <proof>` made from the endpoint's token, and only when that proof
+//! holds does the client send its own, `makiba-test-endpoint-proof <proof>`. The listener hands a
+//! connection on only after the client's proof holds. So only a process that read the 0600
+//! endpoint file reaches a handler (the stand-in for the Unix socket's user id check), a client
+//! sends nothing of its own to a port that cannot prove the token, and the token itself never
+//! crosses a connection. The probe is the first two lines of the same exchange.
 
+use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -26,14 +36,18 @@ use std::time::{Duration, Instant};
 
 /// The variable that turns the test transport on in a process that is started.
 pub const ENV: &str = "MAKIBA_TEST_TRANSPORT";
-/// The whole token probe (connect, write, read), and the screen of a connection for it.
+/// The whole challenge (connect, writes, reads) on each side, and so the whole token probe.
 pub const DEADLINE: Duration = Duration::from_secs(2);
-/// The longest answer to the probe that is read.
-pub const ANSWER_MAX: usize = 64;
-/// The probe's request line, without its `\n`.
+/// The first word of the challenge's first line (the client's nonce follows).
 pub const PROBE: &str = "makiba-test-endpoint-probe";
-/// The first word of an endpoint file and of the probe's answer.
+/// The first word of the client's proof line.
+const PROOF: &str = "makiba-test-endpoint-proof";
+/// The first word of an endpoint file and of the listener's answer.
 const MAGIC: &str = "makiba-test-endpoint";
+/// The lengths of the challenge's three lines: a word, a space, 32 hex digits, a line end.
+const HELLO_LEN: usize = PROBE.len() + 34;
+const ANSWER_LEN: usize = MAGIC.len() + 34;
+const PROOF_LEN: usize = PROOF.len() + 34;
 /// The longest endpoint file that is read.
 const FILE_MAX: u64 = 128;
 
@@ -212,10 +226,26 @@ pub fn read_endpoint(path: &Path) -> Option<Endpoint> {
 /// loopback port; otherwise to the Unix socket, as before. With the test transport on, nothing at
 /// `path` is NotFound before any Unix socket is made (Issue 945): a sandbox that refuses
 /// `socket(AF_UNIX)` would otherwise answer EPERM, and a stopped stand-in would not look stopped.
+///
+/// On an endpoint, the connection is returned only after the listener proved the endpoint's token
+/// and this side sent its own proof (Issue 968); a listener that answers with another proof is
+/// `PermissionDenied`, and has been sent nothing but the challenge.
 pub fn connect(path: &Path) -> io::Result<Stream> {
     if test_endpoints_on() {
         if let Some(e) = read_endpoint(path) {
-            return TcpStream::connect_timeout(&e.addr, DEADLINE).map(Stream::Tcp);
+            let until = Instant::now() + DEADLINE;
+            let s = TcpStream::connect_timeout(&e.addr, DEADLINE)?;
+            let nonce = match ask(&s, &e.token, until) {
+                Ok(Some(nonce)) => nonce,
+                Ok(None) => return Err(unproven(path)),
+                Err(err) if err.kind() == io::ErrorKind::InvalidData => return Err(unproven(path)),
+                Err(err) => return Err(err),
+            };
+            let line = format!("{PROOF} {}\n", proof("client", &e.token, &nonce));
+            write_by(&s, line.as_bytes(), until)?;
+            s.set_read_timeout(None)?;
+            s.set_write_timeout(None)?;
+            return Ok(Stream::Tcp(s));
         }
         if let Err(e) = std::fs::symlink_metadata(path)
             && e.kind() == io::ErrorKind::NotFound
@@ -226,11 +256,117 @@ pub fn connect(path: &Path) -> io::Result<Stream> {
     UnixStream::connect(path).map(Stream::Unix)
 }
 
+fn unproven(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("the endpoint at {} did not prove its token", path.display()),
+    )
+}
+
 /// 16 random bytes, as 32 hex digits.
 fn random_hex() -> io::Result<String> {
     let mut b = [0u8; 16];
     File::open("/dev/urandom")?.read_exact(&mut b)?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// A proof of `token` for `nonce`: the first 16 bytes of SHA-256, as 32 hex digits. `side` is
+/// `server` or `client`, so that one side's proof is never the other's.
+fn proof(side: &str, token: &str, nonce: &str) -> String {
+    let d = Sha256::digest(format!("{MAGIC} {side} {token} {nonce}").as_bytes());
+    d[..16].iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Whether two byte strings are equal, in a time that does not depend on where they differ.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// The time left until `until`, or TimedOut.
+fn left(until: Instant) -> io::Result<Duration> {
+    Some(until.saturating_duration_since(Instant::now()))
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("no answer within {} s", DEADLINE.as_secs()),
+            )
+        })
+}
+
+/// Read exactly `buf.len()` bytes by `until`: the time left is set before every partial read, so
+/// a peer that drips bytes is cut at `until`, and nothing past `buf` is read.
+fn read_by(s: &TcpStream, buf: &mut [u8], until: Instant) -> io::Result<()> {
+    let mut n = 0;
+    while n < buf.len() {
+        s.set_read_timeout(Some(left(until)?))?;
+        match (&*s).read(&mut buf[n..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "closed without an answer",
+                ));
+            }
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                left(until)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "closed without an answer",
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Write all of `bytes` by `until`, the time left set before every partial write.
+fn write_by(s: &TcpStream, mut bytes: &[u8], until: Instant) -> io::Result<()> {
+    while !bytes.is_empty() {
+        s.set_write_timeout(Some(left(until)?))?;
+        match (&*s).write(bytes) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(k) => bytes = &bytes[k..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                left(until)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// The client's first two steps of the challenge on `s`: send a nonce, read the listener's answer.
+/// `Some(nonce)` when the answer proves `token`, `None` when it is a well-formed proof of another
+/// token, InvalidData when it is not an answer at all; any other error is the connection's.
+fn ask(s: &TcpStream, token: &str, until: Instant) -> io::Result<Option<String>> {
+    let nonce = random_hex()?;
+    write_by(s, format!("{PROBE} {nonce}\n").as_bytes(), until)?;
+    let mut answer = [0u8; ANSWER_LEN];
+    read_by(s, &mut answer, until)?;
+    let got = answer
+        .strip_prefix(format!("{MAGIC} ").as_bytes())
+        .and_then(|a| a.strip_suffix(b"\n"))
+        .and_then(|a| std::str::from_utf8(a).ok())
+        .filter(|a| is_token(a))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed answer"))?;
+    let want = proof("server", token, &nonce);
+    Ok(same(got.as_bytes(), want.as_bytes()).then_some(nonce))
 }
 
 /// `<path>.lock`, held exclusively while it lives.
@@ -286,72 +422,19 @@ pub enum Probe {
     Unclear(String),
 }
 
-/// Ask the port of `e` for its token, within `DEADLINE` in all.
+/// Ask the port of `e` to prove its token, within `DEADLINE` in all: the first two lines of the
+/// challenge, after which the connection is closed and the listener hands it to nobody.
 pub fn probe(e: &Endpoint) -> Probe {
     let until = Instant::now() + DEADLINE;
-    let left = || until.saturating_duration_since(Instant::now());
     let s = match TcpStream::connect_timeout(&e.addr, DEADLINE) {
         Ok(s) => s,
         Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => return Probe::Stale,
         Err(err) => return Probe::Unclear(format!("connect: {err}")),
     };
-    let timeout = |s: &TcpStream| {
-        let d = left().max(Duration::from_millis(1));
-        s.set_read_timeout(Some(d))
-            .and_then(|_| s.set_write_timeout(Some(d)))
-    };
-    if let Err(err) = timeout(&s).and_then(|_| (&s).write_all(format!("{PROBE}\n").as_bytes())) {
-        return Probe::Unclear(format!("write: {err}"));
-    }
-    let mut buf = Vec::new();
-    let mut reader = BufReader::new((&s).take(ANSWER_MAX as u64 + 1));
-    loop {
-        if left().is_zero() {
-            return Probe::Unclear(format!("no answer within {} s", DEADLINE.as_secs()));
-        }
-        if let Err(err) = timeout(&s) {
-            return Probe::Unclear(format!("read: {err}"));
-        }
-        let chunk = match reader.fill_buf() {
-            Ok([]) => return Probe::Unclear("closed without an answer".into()),
-            Ok(c) => c,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Probe::Unclear(format!("no answer within {} s", DEADLINE.as_secs()));
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {
-                return Probe::Unclear("closed without an answer".into());
-            }
-            Err(err) => return Probe::Unclear(format!("read: {err}")),
-        };
-        let end = chunk
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(chunk.len(), |i| i + 1);
-        buf.extend_from_slice(&chunk[..end]);
-        reader.consume(end);
-        if buf.len() > ANSWER_MAX || (buf.len() == ANSWER_MAX && !buf.ends_with(b"\n")) {
-            return Probe::Unclear("malformed answer".into());
-        }
-        if buf.ends_with(b"\n") {
-            break;
-        }
-    }
-    let line = String::from_utf8_lossy(&buf[..buf.len() - 1]).into_owned();
-    match line.split_once(' ') {
-        Some((MAGIC, token)) if is_token(token) => {
-            if token == e.token {
-                Probe::Live
-            } else {
-                Probe::Stale
-            }
-        }
-        _ => Probe::Unclear("malformed answer".into()),
+    match ask(&s, &e.token, until) {
+        Ok(Some(_)) => Probe::Live,
+        Ok(None) => Probe::Stale,
+        Err(err) => Probe::Unclear(err.to_string()),
     }
 }
 
@@ -391,8 +474,8 @@ impl Listener {
         self.published.addr
     }
 
-    /// Accept connections in this thread, each in a thread of its own: a token probe is answered
-    /// there, and every other connection goes to `handler`.
+    /// Accept connections in this thread, each in a thread of its own: the challenge is run there
+    /// (`screen`), and only a connection whose client proved the token goes to `handler`.
     pub fn serve(self, handler: impl Fn(Stream) + Send + Sync + 'static) {
         let handler = std::sync::Arc::new(handler);
         let token = std::sync::Arc::new(self.published.token.clone());
@@ -407,49 +490,30 @@ impl Listener {
     }
 }
 
-/// Answer the token probe on `s`, or give `s` back unread. A probe's connection ends within
-/// `DEADLINE` of the screen's start: the time left is set before each read and each write.
+/// The listener's side of the challenge on `s`: the connection is given back, its timeouts
+/// cleared and none of its own bytes read, only when the client proved the token; a probe, a wrong
+/// proof or anything else is closed. The whole exchange ends within `DEADLINE` of the screen's
+/// start: the time left is set before each read and each write.
 fn screen(s: TcpStream, token: &str) -> Option<TcpStream> {
     let until = Instant::now() + DEADLINE;
-    let left = || Some(until.saturating_duration_since(Instant::now())).filter(|d| !d.is_zero());
-    s.set_read_timeout(Some(DEADLINE)).ok()?;
-    let mut first = [0u8; 1];
-    let peeked = s.peek(&mut first);
-    let _ = s.set_read_timeout(None);
-    if !matches!(peeked, Ok(1)) || first[0] != b'm' {
-        return Some(s);
+    let mut hello = [0u8; HELLO_LEN];
+    read_by(&s, &mut hello, until).ok()?;
+    let nonce = hello
+        .strip_prefix(format!("{PROBE} ").as_bytes())
+        .and_then(|h| h.strip_suffix(b"\n"))
+        .and_then(|h| std::str::from_utf8(h).ok())
+        .filter(|h| is_token(h))?;
+    let answer = format!("{MAGIC} {}\n", proof("server", token, nonce));
+    write_by(&s, answer.as_bytes(), until).ok()?;
+    let mut got = [0u8; PROOF_LEN];
+    read_by(&s, &mut got, until).ok()?;
+    let want = format!("{PROOF} {}\n", proof("client", token, nonce));
+    if !same(&got, want.as_bytes()) {
+        return None;
     }
-    let mut buf = [0u8; ANSWER_MAX];
-    let mut n = 0;
-    let line = loop {
-        if let Some(i) = buf[..n].iter().position(|&b| b == b'\n') {
-            break &buf[..=i];
-        }
-        if n == ANSWER_MAX {
-            return None;
-        }
-        s.set_read_timeout(Some(left()?)).ok()?;
-        match (&s).read(&mut buf[n..]) {
-            Ok(0) => return None,
-            Ok(k) => n += k,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
-        }
-    };
-    if line == format!("{PROBE}\n").as_bytes() {
-        let answer = format!("{MAGIC} {token}\n");
-        let mut out = answer.as_bytes();
-        while !out.is_empty() {
-            s.set_write_timeout(Some(left()?)).ok()?;
-            match (&s).write(out) {
-                Ok(0) => return None,
-                Ok(k) => out = &out[k..],
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => return None,
-            }
-        }
-    }
-    None
+    s.set_read_timeout(None).ok()?;
+    s.set_write_timeout(None).ok()?;
+    Some(s)
 }
 
 /// Listen on loopback and publish the endpoint at `path`, with the rules of the door's socket:
