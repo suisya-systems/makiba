@@ -22,6 +22,15 @@ const UP_FIELDS: &[&str] = &["subject", "key", "scan_sum"];
 /// The texts of `up`'s case, in the order they are shown.
 const UP_TEXTS: &[&str] = &["scan"];
 
+/// The language check question's holder (Issue 1371): the person's yes to the question of
+/// Issue 339 writes its pass from `answer`, and the merge attempt that lands by that yes claims it.
+pub const HOLDER_LANGUAGE: &str = "language";
+
+/// The fields of the language check's case, in the order they are shown.
+const LANGUAGE_FIELDS: &[&str] = &["repo", "pr", "head", "question_sum"];
+/// The texts of the language check's case, in the order they are shown.
+const LANGUAGE_TEXTS: &[&str] = &["question"];
+
 /// The SHA-256 of `text`, in hex.
 pub fn sha256_hex(text: &str) -> String {
     Sha256::digest(text.as_bytes())
@@ -34,6 +43,7 @@ fn order(holder: &str) -> Option<(&'static [&'static str], &'static [&'static st
     match holder {
         HOLDER_GATE => Some((GATE_FIELDS, GATE_TEXTS)),
         HOLDER_UP => Some((UP_FIELDS, UP_TEXTS)),
+        HOLDER_LANGUAGE => Some((LANGUAGE_FIELDS, LANGUAGE_TEXTS)),
         _ => None,
     }
 }
@@ -80,6 +90,19 @@ pub fn gate_case(repo: &str, pr: i64, head: &str, verdict: &str, reason: &str) -
     let text = case_text(HOLDER_GATE, &case, &texts).unwrap_or_default();
     json!({"holder": HOLDER_GATE, "case": case, "texts": texts, "case_sum": sha256_hex(&text),
            "case_text": text})
+}
+
+/// The pass object of the person's yes to the language check `question` of `repo`#`pr`, whose
+/// head recorded when they answered is `head` (Issue 1371).
+pub fn language_case(repo: &str, pr: i64, head: &str, question: &str) -> Value {
+    let case = json!({
+        "repo": repo.to_lowercase(), "pr": pr, "head": head,
+        "question_sum": sha256_hex(question),
+    });
+    let texts = json!({"question": question});
+    let text = case_text(HOLDER_LANGUAGE, &case, &texts).unwrap_or_default();
+    json!({"holder": HOLDER_LANGUAGE, "case": case, "texts": texts,
+           "case_sum": sha256_hex(&text), "case_text": text})
 }
 
 /// Whether a `pass` object's texts give its sums (section 3.1): each `<x>_sum` of the case is the

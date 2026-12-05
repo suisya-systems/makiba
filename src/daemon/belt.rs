@@ -1284,7 +1284,7 @@ pub(super) fn approval_of(w: &StateWriter, task: &str) -> Result<Option<(i64, Op
 /// The head recorded last for a pull request: that of its newest `pr opened` or `pr pushed`
 /// (every registration writes its event, also one that returns to a head watched before, whose
 /// watch row is then left as it was). Without any such event, the newest watch's head.
-fn recorded_head(w: &StateWriter, repo: &str, pr: i64) -> Result<Option<String>> {
+pub(super) fn recorded_head(w: &StateWriter, repo: &str, pr: i64) -> Result<Option<String>> {
     let by_event: Option<String> = w
         .conn()
         .query_row(

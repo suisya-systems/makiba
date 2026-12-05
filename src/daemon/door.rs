@@ -1458,6 +1458,9 @@ struct Question {
     to: String,
     task: Option<String>,
     body: String,
+    /// The entry's kind and its question, word for word.
+    kind: String,
+    question: String,
 }
 
 impl Question {
@@ -1480,6 +1483,9 @@ impl Question {
                 self.id
             )));
         }
+        // Issue 1371: the person's own yes to the language check question is a pass of holder
+        // `language`, recorded with the answer; the merge attempt that lands by it claims it.
+        self.language_passed(w, actor).map_err(internal)?;
         if role == Role::Person && self.to != crate::spec::AGENT_SECRETARY {
             let task = self.task.as_deref().unwrap_or("-");
             person_act(
@@ -1516,6 +1522,38 @@ impl Question {
             return Err(internal(e));
         }
         r
+    }
+
+    /// Issue 1371 (stop-pass.md section 3): when `actor` is the person and the answer is yes to a
+    /// question of a task in the language check's own form (`language_subject`), whose pull
+    /// request has a recorded head, the `stop_passed` of holder `language`, in the caller's
+    /// transaction. The judgment reads the answer as before (`language_approval`); this is its
+    /// record.
+    fn language_passed(&self, w: &StateWriter, actor: &str) -> crate::db::Result<()> {
+        if actor != crate::spec::AGENT_PERSON || self.answer != "yes" || self.kind != "question" {
+            return Ok(());
+        }
+        let Some(task) = self.task.as_deref() else {
+            return Ok(());
+        };
+        let Some((repo, pr)) = language_subject(&self.question) else {
+            return Ok(());
+        };
+        let Some(head) = super::belt::recorded_head(w, &repo, pr)? else {
+            return Ok(());
+        };
+        let pass = crate::stop_pass::language_case(&repo, pr, &head, &self.question);
+        w.append_event(&NewEvent {
+            kind: "stop_passed",
+            actor: Some(crate::spec::AGENT_PERSON),
+            payload: Some(&json!({
+                "pending_id": self.id, "holder": crate::stop_pass::HOLDER_LANGUAGE,
+                "case": pass["case"], "case_sum": pass["case_sum"], "note": null,
+            })),
+            run_task_id: Some(task),
+            ..Default::default()
+        })?;
+        Ok(())
     }
 }
 
@@ -1584,6 +1622,8 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
             to: crate::spec::AGENT_SECRETARY.to_string(),
             task,
             body,
+            kind,
+            question,
         }));
     }
     let Some(task) = task else {
@@ -1602,6 +1642,8 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
         to: worker_agent_id(&task),
         task: Some(task),
         body,
+        kind,
+        question,
     }))
 }
 
@@ -6149,6 +6191,7 @@ impl Door {
             github_repo: event.as_ref().and_then(|v| v.github_repo.clone()),
             tests_approved: carried,
             pass,
+            language: language_ok,
         })
     }
 }
@@ -6160,10 +6203,28 @@ impl Door {
 fn language_question(repo: &str, pr: i64, language: &[super::gate::LanguageEntry]) -> String {
     let words: Vec<String> = language.iter().map(|e| e.words()).collect();
     format!(
-        "Approve the change to the language check of {}#{pr}: {}",
+        "{LANGUAGE_PREFIX}{}#{pr}: {}",
         repo.to_lowercase(),
         words.join(", ")
     )
+}
+
+/// The words `language_question` begins with.
+const LANGUAGE_PREFIX: &str = "Approve the change to the language check of ";
+
+/// The repository and pull request of a question `language_question` wrote, read back exactly
+/// (Issue 1371): the prefix, a lower-case repository, `#`, the number in its own digits, `: ` and
+/// a file list that is not empty. `None` for any other text.
+fn language_subject(question: &str) -> Option<(String, i64)> {
+    let rest = question.strip_prefix(LANGUAGE_PREFIX)?;
+    let (subject, files) = rest.split_once(": ")?;
+    let (repo, number) = subject.rsplit_once('#')?;
+    let pr: i64 = number.parse().ok()?;
+    let exact = !repo.is_empty()
+        && repo == repo.to_lowercase()
+        && pr.to_string() == number
+        && !files.is_empty();
+    exact.then(|| (repo.to_string(), pr))
 }
 
 /// The pending entry that approves `question` on the run of `task` (Issue 339): the newest
@@ -6225,6 +6286,9 @@ struct Judged {
     /// Issue 948: the person's pass (`stop_passed` event, its entry, the case's sum) that allowed
     /// this merge request; its attempt claims it.
     pass: Option<(i64, i64, String)>,
+    /// Issue 1371: the pending entry whose yes approved the change to the language check
+    /// (`acceptance_gate`'s `language_check.approved`); an attempt claims its pass.
+    language: Option<i64>,
 }
 
 // ---- merge (Issue 431, docs/design/merge-act.md) ------------------------------------------------
@@ -6992,6 +7056,39 @@ fn merge_attempt(
             ..Default::default()
         })
         .map_err(|e| e.to_string())?;
+    }
+    // Issue 1371: the person's yes that approved the change to the language check, recorded as
+    // a pass of holder `language`, is claimed by the first attempt that lands by it. The verdict
+    // read the answer itself: a pass missing or claimed already refuses nothing.
+    if let Some(entry) = j.language {
+        let unclaimed: Option<(i64, String)> = w
+            .conn()
+            .query_row(
+                "SELECT p.id, json_extract(p.payload_json, '$.case_sum') FROM events p
+                 WHERE p.kind = 'stop_passed' AND p.actor = 'person'
+                   AND json_extract(p.payload_json, '$.holder') = ?1
+                   AND json_extract(p.payload_json, '$.pending_id') = ?2
+                   AND NOT EXISTS (SELECT 1 FROM events u WHERE u.kind = 'stop_pass_used'
+                                     AND json_extract(u.payload_json, '$.pass_event') = p.id)
+                 ORDER BY p.id DESC LIMIT 1",
+                params![crate::stop_pass::HOLDER_LANGUAGE, entry],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some((event, sum)) = unclaimed {
+            w.append_event(&NewEvent {
+                kind: "stop_pass_used",
+                actor: Some("makibad"),
+                payload: Some(&json!({
+                    "pass_event": event, "holder": crate::stop_pass::HOLDER_LANGUAGE,
+                    "case_sum": sum, "where": {"merge_attempted": attempt},
+                })),
+                run_task_id: Some(task),
+                ..Default::default()
+            })
+            .map_err(|e| e.to_string())?;
+        }
     }
     let mut answer = json!({"status": "accepted", "attempt": attempt, "repo": repo, "pr": pr,
                             "head": head, "method": method, "mode": j.mode});
