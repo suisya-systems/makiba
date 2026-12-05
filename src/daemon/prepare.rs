@@ -134,9 +134,18 @@ fn make_tmp_dir(settings: &Path, id: i64) -> std::result::Result<PathBuf, String
 /// before (`<config>/projects/<slug>/memory`), when there is one; that folder is left as it is.
 /// The copy is made beside it and renamed into place, so a copy cut short is made again at the
 /// next launch, and a folder already there is never copied over.
+///
+/// A symbolic link at the memory folder or at its parent `<state>/memory` is refused before
+/// anything is written there (Issue 1054): it would widen the secretary's write surface to
+/// wherever it points.
 fn secretary_memory(settings: &Path, workplace: &Path) -> Option<PathBuf> {
     let state = settings.parent().unwrap_or(Path::new("."));
     let made = agents::claude_code::memory_dir(state, workplace).and_then(|dir| {
+        for p in dir.parent().into_iter().chain([dir.as_path()]) {
+            if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(std::io::Error::other(format!("{}: is a link", p.display())));
+            }
+        }
         let old = agents::claude_code::default_memory_dir(workplace).filter(|o| o.is_dir());
         if let Some(old) = old.filter(|_| !dir.exists()) {
             copy_memory(&old, &dir)?;

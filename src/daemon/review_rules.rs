@@ -6,11 +6,16 @@
 //! writes them beside the diff. The base, not the head: a rule the change adds or edits is seen
 //! only through the diff, so a worker cannot write instructions to its own reader.
 //!
-//! A rule that is a link is followed once to a regular file of the base inside the repository;
-//! any other link (to a folder, out of the repository, to another link) is left out.
+//! A link under the rules is followed as Claude Code follows it (read in 2.1.337), inside the
+//! repository only (Issue 1044): a link named `*.md` to a regular file of the base is a rule, and
+//! a link of any name to a folder of the base is walked as a folder of rules, its rules shown by
+//! their path through the link. A folder that is, or lies under, one already walked is not walked
+//! again (so a cycle ends), and a rule reached twice is given once. Any other link (out of the
+//! repository, to another link, to a path that passes through a link) is left out.
 
 use super::run_repo;
 use regex::Regex;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 
 /// The folder of the rules, relative to the repository's top.
@@ -25,18 +30,7 @@ pub fn for_change(
     changed: &[String],
 ) -> Result<Option<String>, String> {
     let mut body = String::new();
-    for (path, mode, oid) in entries(gitdir, workplace, base, RULES_DIR)? {
-        if !path.ends_with(".md") {
-            continue;
-        }
-        let oid = match mode.as_str() {
-            "100644" | "100755" => oid,
-            "120000" => match followed(gitdir, workplace, base, &path, &oid)? {
-                Some(o) => o,
-                None => continue,
-            },
-            _ => continue,
-        };
+    for (path, oid) in rules(gitdir, workplace, base)? {
         let text = blob(gitdir, workplace, &oid)?;
         let applies = match rule_paths(&text) {
             None => "every file (the rule has no `paths`, or none Claude Code reads)".to_string(),
@@ -131,15 +125,102 @@ pub fn named_paths(note: &str, workplace: &Path) -> Vec<String> {
     out
 }
 
-/// The blobs `git ls-tree -r` lists under `under` at `rev`: (path, mode, object id).
+/// The rules of the base as (the path a worker sees the rule by, its blob id), in the order met,
+/// each regular file of the base once: `RULES_DIR` and every folder a link under it leads to
+/// inside the repository (see the module comment).
+fn rules(gitdir: &Path, workplace: &Path, base: &str) -> Result<Vec<(String, String)>, String> {
+    let under = |p: &str, folder: &str| {
+        p == folder || p.strip_prefix(folder).is_some_and(|r| r.starts_with('/'))
+    };
+    let mut out = vec![];
+    let mut given: HashSet<String> = HashSet::new();
+    let mut walked = vec![RULES_DIR.to_string()];
+    let mut todo = VecDeque::from([(RULES_DIR.to_string(), RULES_DIR.to_string())]);
+    while let Some((shown, real)) = todo.pop_front() {
+        for (path, mode, oid) in entries(gitdir, workplace, base, &real, true)? {
+            let Some(below) = path
+                .strip_prefix(real.as_str())
+                .and_then(|r| r.strip_prefix('/'))
+            else {
+                continue;
+            };
+            let seen = format!("{shown}/{below}");
+            let md = path.ends_with(".md");
+            let rule = match mode.as_str() {
+                "100644" | "100755" if md => Some((path.clone(), oid)),
+                "120000" => match target(gitdir, workplace, base, &path, &oid)? {
+                    Some(Target::Folder(t)) => {
+                        if !walked.iter().any(|w| under(&t, w)) {
+                            walked.push(t.clone());
+                            todo.push_back((seen.clone(), t));
+                        }
+                        None
+                    }
+                    Some(Target::File(t, o)) if md => Some((t, o)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((file, o)) = rule
+                && given.insert(file)
+            {
+                out.push((seen, o));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// What a link leads to in the base.
+enum Target {
+    /// A folder, by its path from the top.
+    Folder(String),
+    /// A regular file, by its path from the top and its blob id.
+    File(String, String),
+}
+
+/// What the link at `link` (a path from the top, holding the blob `oid`) leads to in the base,
+/// when it leads inside the repository to a folder or a regular file; `None` for anything else.
+fn target(
+    gitdir: &Path,
+    workplace: &Path,
+    base: &str,
+    link: &str,
+    oid: &str,
+) -> Result<Option<Target>, String> {
+    let text = blob(gitdir, workplace, oid)?;
+    let Some(rel) = inside(Path::new(link), &text) else {
+        return Ok(None);
+    };
+    let rel = rel.to_string_lossy().into_owned();
+    let found = entries(gitdir, workplace, base, &rel, false)?
+        .into_iter()
+        .find(|(p, _, _)| *p == rel);
+    Ok(match found {
+        Some((p, m, _)) if m == "040000" => Some(Target::Folder(p)),
+        Some((p, m, o)) if m == "100644" || m == "100755" => Some(Target::File(p, o)),
+        _ => None,
+    })
+}
+
+/// The entries `git ls-tree` lists for `under` at `rev`: (path, mode, object id). `recursive`:
+/// the blobs at and below `under` (`-r`); otherwise the entry of `under` itself, a blob or a
+/// tree. `under` is a path, not a pattern: the pathspec is read literally, and only entries at
+/// or below it are kept.
 fn entries(
     gitdir: &Path,
     workplace: &Path,
     rev: &str,
     under: &str,
+    recursive: bool,
 ) -> Result<Vec<(String, String, String)>, String> {
-    let o = run_repo::git(gitdir, workplace)
-        .args(["ls-tree", "-r", "-z", "--full-tree", rev, "--", under])
+    let mut cmd = run_repo::git(gitdir, workplace);
+    cmd.env("GIT_LITERAL_PATHSPECS", "1").arg("ls-tree");
+    if recursive {
+        cmd.arg("-r");
+    }
+    let o = cmd
+        .args(["-z", "--full-tree", rev, "--", under])
         .output()
         .map_err(|e| format!("git ls-tree: {e}"))?;
     if !o.status.success() {
@@ -155,7 +236,9 @@ fn entries(
             continue;
         };
         let m: Vec<&str> = meta.split(' ').collect();
-        if m.len() == 3 && m[1] == "blob" {
+        let at_or_below =
+            path == under || path.strip_prefix(under).is_some_and(|r| r.starts_with('/'));
+        if m.len() == 3 && (m[1] == "blob" || m[1] == "tree") && at_or_below {
             out.push((path.to_string(), m[0].to_string(), m[2].to_string()));
         }
     }
@@ -175,26 +258,6 @@ fn blob(gitdir: &Path, workplace: &Path, oid: &str) -> Result<String, String> {
         ));
     }
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
-}
-
-/// The object id of the regular file the link at `path` (holding `oid`) names in the base, when
-/// it names one inside the repository.
-fn followed(
-    gitdir: &Path,
-    workplace: &Path,
-    base: &str,
-    path: &str,
-    oid: &str,
-) -> Result<Option<String>, String> {
-    let target = blob(gitdir, workplace, oid)?;
-    let Some(rel) = inside(Path::new(path), &target) else {
-        return Ok(None);
-    };
-    let rel = rel.to_string_lossy().into_owned();
-    Ok(entries(gitdir, workplace, base, &rel)?
-        .into_iter()
-        .find(|(p, m, _)| *p == rel && (m == "100644" || m == "100755"))
-        .map(|(_, _, o)| o))
 }
 
 /// The link `link`'s `target` as a path relative to the repository's top, when it stays inside.

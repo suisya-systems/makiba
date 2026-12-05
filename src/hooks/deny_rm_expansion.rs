@@ -1,8 +1,9 @@
 //! `makiba hook deny-rm-expansion` (Issue 750): a `PreToolUse` hook on Bash, in the worker's
 //! settings, that refuses at once a recursive `rm` (`-r`, `-R`, a bundle such as `-rf`, or
 //! `--recursive`) whose path holds a variable (`$X`, `${X}`), a command substitution (`$(...)`,
-//! backticks), a glob (`*`, `?`, `[`), a brace expansion (`{a,b}`, `{1..3}`) or a leading `~`
-//! (`~`, `~/x`, `~user/x`; Issue 788). Claude Code's own check stops such a command on a
+//! backticks), a glob (`*`, `?`, `[`), a brace expansion (`{a,b}`, `{1..3}`) or a `~` that bash
+//! expands: leading (`~`, `~/x`, `~user/x`; Issue 788), or after the `=` or a later `:` of a
+//! `NAME=` word (`a=~/x`, `a=b:~/x`; Issue 879). Claude Code's own check stops such a command on a
 //! permission prompt, and the worker waits there until the prompt is refused; a refusal by this
 //! hook comes before that check and tells the worker what to do instead (line S-21).
 //!
@@ -47,10 +48,11 @@ struct Word {
     /// Where in `text` each unquoted character that is no other kind of expansion stands, in
     /// order: the only characters that can delimit a brace expansion.
     plain: Vec<usize>,
-    /// The word starts with an unquoted `~` and its tilde prefix, up to the first unquoted `/`,
-    /// is still open and holds no quoted character.
+    /// The word has an open tilde prefix that holds no quoted character: an unquoted `~` at its
+    /// start, or right after the `=` or a later `:` of an assignment-shaped word (Issue 879).
     tilde: bool,
-    /// The word's tilde prefix was closed by an unquoted `/`: it expands.
+    /// A tilde prefix of the word was closed by an unquoted `/` (or `:` in an assignment-shaped
+    /// word's value): it expands.
     tilde_done: bool,
     /// 0 for a word the shell cut; for a word of an `env -S` string, how deep that string was
     /// read (1 for a string among the shell's words). It ends a find clause only when it is no
@@ -60,6 +62,14 @@ struct Word {
     /// The word holds an unquoted parameter, substitution, glob or brace expansion: the shell
     /// may cut it into several words.
     splits: bool,
+    /// A quote or escape has stood in the word.
+    quoted: bool,
+    /// The word's `NAME=` or `NAME+=`, all unquoted, has been read: bash reads it as an
+    /// assignment also as a command's argument.
+    value: bool,
+    /// Where in `text` a tilde prefix may start besides the word's first character: right after
+    /// the `=` of `value`, or right after a later unquoted `:`.
+    tilde_at: Option<usize>,
     /// Once expanded, the word may give a word that starts with `-`: it starts with a parameter
     /// or a substitution (also in double quotes) or a brace expansion, or it holds an unquoted
     /// one anywhere, whose value the shell splits into words.
@@ -168,22 +178,44 @@ impl Word {
     /// A quoted or escaped character joins the word: a tilde prefix holding it stays literal.
     fn quoted(&mut self) {
         self.tilde = false;
+        self.quoted = true;
+        self.tilde_at = None;
     }
 
     /// An unquoted character `c` that is no other kind of expansion joins the word; `first` when
     /// it is the word's first character as written.
     fn plain(&mut self, c: char, first: bool) {
+        let mut opens = false;
         match c {
-            '~' if first => self.tilde = true,
+            '~' if first || self.tilde_at == Some(self.text.len()) => self.tilde = true,
             '/' if self.tilde => {
                 self.tilde = false;
                 self.tilde_done = true;
                 self.expands = true;
             }
+            ':' if self.value => {
+                if self.tilde {
+                    self.tilde = false;
+                    self.tilde_done = true;
+                    self.expands = true;
+                }
+                opens = true;
+            }
+            '=' if !self.value
+                && !self.quoted
+                && self.plain.len() == self.text.chars().count()
+                && name(self.text.strip_suffix('+').unwrap_or(&self.text)) =>
+            {
+                self.value = true;
+                opens = true;
+            }
             _ => {}
         }
         self.plain.push(self.text.len());
         self.text.push(c);
+        if opens {
+            self.tilde_at = Some(self.text.len());
+        }
     }
 
     /// Where in `text` each of the word's brace expansions opens, found as bash finds one: from
@@ -218,6 +250,12 @@ impl Word {
         }
         opens
     }
+}
+
+/// Whether `text` is a shell name: a letter or `_`, then letters, digits and `_`.
+fn name(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Whether a brace body is a sequence the shell expands: `x..y` or `x..y..n`, with `x` and `y`
@@ -910,8 +948,10 @@ fn walk(c: &[Word], from: usize, wrappers: &mut Vec<usize>) -> usize {
 }
 
 /// Where the commands of `c` start, and whether each is a find clause, which a `;` or `+` word
-/// ends: the command's name, and the name after each `-exec`, `-execdir`, `-ok` and `-okdir` of a
-/// find, a clause's own words passed over to its end.
+/// ends: the command's name, and the name after every `-exec`, `-execdir`, `-ok` and `-okdir` word
+/// of a find. Any such word may start a clause (Issue 856): the hook does not know every
+/// predicate's operands (GNU find's `-D`, bfs's `-xattrname`), so neither an operand nor a
+/// clause's own word is passed over.
 fn starts(c: &[Word]) -> Vec<(usize, bool)> {
     starts_walk(c, &mut Vec::new())
 }
@@ -921,39 +961,13 @@ fn starts_walk(c: &[Word], wrappers: &mut Vec<usize>) -> Vec<(usize, bool)> {
     let first = walk(c, 0, wrappers);
     let mut found = vec![(first, false)];
     if c.get(first).is_some_and(|w| basename(&w.text) == "find") {
-        let level = c[first].level;
-        let mut j = first + 1;
-        while let Some(w) = c.get(j) {
-            j += 1;
-            // A predicate's operand is not a clause, even when it reads `-exec`.
-            j += find_operands(&w.text);
+        for (j, w) in c.iter().enumerate().skip(first + 1) {
             if matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
-                found.push((walk(c, j, wrappers), true));
-                while j < c.len() {
-                    j += 1;
-                    if clause_end(c, j - 1, level) {
-                        break;
-                    }
-                }
+                found.push((walk(c, j + 1, wrappers), true));
             }
         }
     }
     found
-}
-
-/// How many words after find's predicate `p` are its operands (GNU find's).
-fn find_operands(p: &str) -> usize {
-    match p {
-        "-fprintf" => 2,
-        "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-iwholename" | "-regex"
-        | "-iregex" | "-lname" | "-ilname" | "-type" | "-xtype" | "-user" | "-group" | "-uid"
-        | "-gid" | "-perm" | "-size" | "-atime" | "-ctime" | "-mtime" | "-amin" | "-cmin"
-        | "-mmin" | "-used" | "-inum" | "-links" | "-samefile" | "-fstype" | "-context"
-        | "-maxdepth" | "-mindepth" | "-fprint" | "-fprint0" | "-fls" | "-printf"
-        | "-regextype" | "-files0-from" => 1,
-        _ if p.starts_with("-newer") || p == "-anewer" || p == "-cnewer" => 1,
-        _ => 0,
-    }
 }
 
 /// Whether word `j` of `c` ends a find clause of a find whose word is at `level`: a `;`, or a

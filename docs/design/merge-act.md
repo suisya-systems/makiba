@@ -182,7 +182,10 @@ A new pass, `src/daemon/merge.rs`, run by makibad's loop beside `push.pass`
 
 An attempt is **open** while it has none of `merge_done`, `merge_enqueued`, `merge_failed` and
 `merge_unknown`. For each open attempt the pass either runs it (once) or reconciles it (section
-4.4). The thread runs gh outside any transaction and touches no database, as push's threads do:
+4.4). Before an attempt is run, the pass judges the newest good read of the default branch's
+required checks again on the loop's thread (`required_checks::refusal`, Issue 900): while an
+expected check is missing, no thread is made and the outcome is `merge_failed` with `sent` false.
+The thread runs gh outside any transaction and touches no database, as push's threads do:
 
 1. Read the pull request with one GraphQL query through gh: its node id, `state`, `headRefOid`,
    whether its base branch requires the merge queue, and whether it is in the queue

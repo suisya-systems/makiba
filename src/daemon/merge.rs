@@ -13,7 +13,9 @@
 //!   requires the merge queue the `enqueuePullRequest` mutation bound to it (`expectedHeadOid`).
 //!   A readable success is `merge_done` or `merge_enqueued`; a definitive rejection is
 //!   `merge_failed`; anything else is read again and recorded `merge_unknown` with what GitHub
-//!   shows, never `merge_done`.
+//!   shows, never `merge_done`. Just before its thread is made, the newest good read of the
+//!   required checks is judged again (`required_checks::refusal`, Issue 900): while an expected
+//!   check is missing, nothing is read or sent and the outcome is `merge_failed` with `sent` false.
 //! - Every other open attempt (one of an earlier start, or one whose run could not read the pull
 //!   request after sending) is only **read**, and recorded `merge_unknown` with the actor unknown.
 //!   A read that fails writes nothing and is tried again on a later tick, for up to 300 s from its
@@ -254,6 +256,24 @@ impl Merge {
                 continue;
             }
             let run = a.boot == boot() && !self.started.contains(&a.id);
+            // Issue 900: the newest good read of the required checks, read again on the loop's
+            // thread just before the act's thread is made: an attempt the door accepted before a
+            // read that finds an expected check missing is not sent.
+            if run && let Some(reason) = super::required_checks::refusal(w.conn(), &a.repo)? {
+                self.started.insert(a.id);
+                self.running.insert(a.id);
+                self.busy.insert(pair);
+                let o = Outcome::Failed {
+                    sent: false,
+                    exit: None,
+                    http_status: None,
+                    stderr: String::new(),
+                    state: Value::Null,
+                    why: reason,
+                };
+                let _ = self.tx.send((a, o, None));
+                continue;
+            }
             if run {
                 self.started.insert(a.id);
             }

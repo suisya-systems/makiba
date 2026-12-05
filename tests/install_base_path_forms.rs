@@ -34,7 +34,8 @@ fn sha256(file: &Path) -> String {
 /// A scratch folder holding a release (every target pointing at one tar.gz whose `herdr-core`
 /// prints "new"). Returns (folder, releases url).
 fn release(name: &str) -> (PathBuf, String) {
-    let dir = std::env::temp_dir().join(format!("makiba-382f-{}-{name}", std::process::id()));
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("makiba-382f-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     let version_dir = dir.join("releases/core").join(base_version::PINNED);
     let src = dir.join("src");
