@@ -1,8 +1,7 @@
 //! Issue 539: the design reader checks the cut. A design round's prompt asks whether the design
-//! carries more than one concern of the signals of a split (docs/design/task-cut.md section 5.3)
-//! without saying why they stay together, as a Major, and carries those signals itself, since the
-//! tree under review may be another project's that has no such document (as the stand-in project
-//! here has none). A diff round's prompt does not ask it.
+//! carries more than one concern of the signals of a split without saying why they stay together,
+//! as a Major, and carries those signals itself, since the tree under review may be another
+//! project's. A diff round's prompt does not ask it.
 //!
 //! Built like `tests/review_diff_note.rs`: the door runs in this process on the stand-in base and
 //! is called as a tool, the readers are stand-in scripts named to the door with
@@ -22,9 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
-/// What names the cut in the prompt: the document, its section, and one signal's own words.
-const DOC: &str = "docs/design/task-cut.md";
-const SECTION: &str = "5.3";
+/// What names the cut in the prompt: one signal's own words, and what the reader is asked.
 const SIGNAL: &str = "could each land and be useful alone";
 const ASK: &str = "without saying why they stay together";
 
@@ -254,20 +251,15 @@ impl Org {
 
 /// Whether `prompt` asks the reader to check the cut as a Major, with the signals in it.
 fn names_the_cut(prompt: &str) -> bool {
-    prompt.contains(DOC)
-        && prompt.contains(SECTION)
-        && prompt.contains(SIGNAL)
-        && prompt.contains(ASK)
-        && prompt.contains("[Major]")
+    prompt.contains(SIGNAL) && prompt.contains(ASK) && prompt.contains("[Major]")
 }
 
 /// 1. A design round's prompt to the other reader names the cut, with the signals carried in it
-///    (the stand-in project has no task-cut.md); a diff round's prompt on the same task does not.
+///    (the tree under review does not hold them); a diff round's prompt on the same task does not.
 #[test]
 fn the_design_prompt_names_the_cut_and_the_diff_prompt_does_not() {
     let o = org("dc1");
     o.commit("a.txt");
-    assert!(!o.worktree.join(DOC).exists());
     let v = o
         .review(json!({"kind": "design", "note": format!("# Design\nOne change.\n\n{REST}")}))
         .unwrap();
@@ -287,10 +279,6 @@ fn the_design_prompt_names_the_cut_and_the_diff_prompt_does_not() {
     assert_eq!(o.started("diff"), 1);
     let p = last_prompt(&o.other);
     assert!(p.contains("MAKIBA_REVIEW.diff"), "{p}");
-    assert!(
-        !p.contains("task-cut"),
-        "the diff prompt names the cut: {p}"
-    );
     assert!(!p.contains(SIGNAL), "the diff prompt names the cut: {p}");
 }
 
