@@ -263,21 +263,25 @@ impl Word {
     }
 }
 
-/// Whether the expansion `e`, in double quotes, gives a word for each element: `$@`, `${@...}`,
-/// or `${NAME[@]...}` (also `${!NAME[@]}`). A length (`${#a[@]}`) is one word, and so is a
-/// `[@]` that is not the subscript (`${v:-[@]}`).
+/// Whether the expansion `e`, in double quotes, may give a word for each element: it holds,
+/// also nested in another's body (`${v:-$@}`), `$@`, `${@...}`, or `${NAME[@]...}` (also
+/// `${!NAME[@]}`). A length (`${#a[@]}`) is one word, and so is a `[@]` that is no subscript
+/// (`${v:-[@]}`).
 fn multiword(e: &str) -> bool {
-    if e == "$@" || e.starts_with("${@") {
-        return true;
-    }
-    let Some(body) = e.strip_prefix("${") else {
-        return false;
-    };
-    let body = body.strip_prefix('!').unwrap_or(body);
-    let end = body
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .unwrap_or(body.len());
-    end > 0 && body[end..].starts_with("[@]")
+    e.match_indices('$').any(|(k, _)| {
+        let at = &e[k..];
+        if at.starts_with("$@") || at.starts_with("${@") {
+            return true;
+        }
+        let Some(body) = at.strip_prefix("${") else {
+            return false;
+        };
+        let body = body.strip_prefix('!').unwrap_or(body);
+        let end = body
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(body.len());
+        end > 0 && body[end..].starts_with("[@]")
+    })
 }
 
 /// Whether `text` is a shell name: a letter or `_`, then letters, digits and `_`.
