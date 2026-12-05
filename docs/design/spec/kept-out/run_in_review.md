@@ -1,0 +1,3 @@
+Part of [spec.md](../../spec.md) section 10: event kinds kept out of the folder [spec/events/](../events/) (Issue 822). A section named here is a section of spec.md.
+
+The door's `report` writes one more kind, kept out of the folder spec/events/ for the same reason (Issue 414): `run_in_review`, by the reporter, in the transaction of a `done` report that moves the run into `review` (from `queued`, `in_use` or `suspended`: the first done, a done after a rework `start`, a done after `makiba down`; not a done while the run is in review already), with the `occurred_at` of the report's `message_sent` (`task_id`, `message_id`: the done report, `from`: the status it left).

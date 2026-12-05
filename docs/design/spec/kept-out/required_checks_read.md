@@ -1,0 +1,3 @@
+Part of [spec.md](../../spec.md) section 10: event kinds kept out of the folder [spec/events/](../events/) (Issue 822). A section named here is a section of spec.md.
+
+The required checks' watch (Issue 621, section 5.8) writes one kind of its own, by `makibad`, kept out of the folder spec/events/ as `build_behind` is: `required_checks_read` (`project`, `repo`, `branch`, `ok`; a good read also `read`, `expected` (null when unset), `missing`, `extra`, `protection`, `rulesets`, `noticed` (`differs`, `whole` or null) and `suppressed` when the notice gate held it; a failed one `error`), with no run, once per read.
