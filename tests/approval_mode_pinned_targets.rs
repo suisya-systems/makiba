@@ -162,6 +162,7 @@ targets!(
     gate_unit_test_edits,
     gate_without_test,
     language_check_gate,
+    language_check_pass,
     merge_order,
     merge_order_other_base,
     merge_order_person,
