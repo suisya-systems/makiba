@@ -30,7 +30,7 @@ When the test transport is on, the place of a socket may hold a regular file ins
 makiba-test-endpoint tcp 127.0.0.1:<port> <token>
 ```
 
-`<token>` is 32 random hex digits the listener chose; a client sends nothing for it, but a listener judging staleness (section 3.1.1) asks the port for it, so a port reused by another listener is not taken for the endpoint's own.
+`<token>` is 32 random hex digits the listener chose. It never crosses a connection: every connection opens with a mutual challenge over it (section 3.1.2), and a listener judging staleness (section 3.1.1) asks the port to prove it, so a port reused by another listener is not taken for the endpoint's own.
 
 Only `127.0.0.1` and `[::1]` are read; any other address, or any other content, makes the file not an endpoint, and the connection is attempted as today (and fails, since the file is not a socket). A reader opens the path without following a symbolic link and takes it as an endpoint only when it is a regular file of the process's own user id with mode 0600.
 
@@ -47,6 +47,18 @@ The side that listens (`transport::listen`, used by the door and by the test sta
 A Unix bind refuses a second binder by itself; a file does not, so the check and the publication are serialized: the listener takes an exclusive `flock` on a lock file beside the path (`<path>.lock`, created 0600 without following links) and holds it from the check above until the publication is done. Of two listeners started at once, the second sees the first's live endpoint and is refused. Under the lock, publication is atomic: the line is written to a new file beside the path, named `<path>.<pid>.<random>.tmp` (created exclusively, 0600, not following links; it does not end in `.sock`, so `sessions_in` does not list it, and it is removed when the publication fails) and renamed over the path, so a reader sees either no file or a whole one, and a rename replaces a stale file instead of writing through it.
 
 Cleanup follows the socket's: `Running::drop` (src/daemon/door.rs) removes the socket at an orderly stop, and removes the endpoint file the same way, under the same `<path>.lock`, only when the file still names its own port and token. `Running` gains a field for that endpoint (its `addr` is the HTTP entrance's address). A door that is killed leaves the file; the next start finds it stale and replaces it. Each of these cases is a case of B1's declared test (section 6).
+
+### 3.1.2 The challenge (Issue 968)
+
+Every connection to an endpoint, by `transport::connect` and by `Listener::serve`'s screen, opens with three lines of fixed length before any byte of its own protocol, all within one deadline of 2 s on each side (the time left is set before every partial read and write):
+
+1. the client: `makiba-test-endpoint-probe <nonce>`, 32 random hex digits;
+2. the listener: `makiba-test-endpoint <proof>`, the first 16 bytes, in hex, of SHA-256 of `makiba-test-endpoint server <token> <nonce>`;
+3. the client, only when that proof holds for the token of the file it read: `makiba-test-endpoint-proof <proof>`, the same with `client` for `server`.
+
+A client whose listener's proof does not hold fails with "the endpoint at <path> did not prove its token" and has sent nothing but line 1, so no key reaches a port another user took after a door was killed. The listener hands a connection on only when line 3 holds, so only a process that read the 0600 endpoint file is served: this stands in for the socket's user id check (section 3.4). The staleness probe is lines 1 and 2: live when the proof holds, stale when the port refuses or proves another token, unclear otherwise.
+
+The listener sends no nonce of its own, so a recorded line 3 would be accepted again for the same nonce; recording one means reading another process's loopback traffic, which needs root, and root reads the file anyway.
 
 ### 3.2 When it is on
 
@@ -70,7 +82,7 @@ One module, `src/transport.rs`, holds the endpoint file's reading and writing, a
 
 ### 3.4 The door's person entrance on TCP
 
-The door's socket refuses another user id before it reads (`peer_uid`, by `SO_PEERCRED`); on TCP there is no such check. Every request is still judged by its key (`Door::handle`: no valid key is refused), as on the agents' entrance on the same loopback. So with the transport on, the person's entrance is reachable by any local process that holds the person key, of any user id; without it, nothing changes. This is the one weakening, and it exists only in a process that turned the transport on.
+The door's socket refuses another user id before it reads (`peer_uid`, by `SO_PEERCRED`); on TCP there is no such check. In its place, a connection reaches the door only after its client proved the endpoint file's token (section 3.1.2), which only a reader of that 0600 file can, and every request is still judged by its key (`Door::handle`: no valid key is refused). Without the transport, nothing changes.
 
 ## 4. Which tests stay on Unix sockets (CI only)
 
@@ -95,7 +107,7 @@ A Unix-only test checks the length of the socket path it makes and fails with a 
 - The worker's sandbox is unchanged: no `allowAllUnixSockets`, no new read or write surface, no line of docs/design/lines.md touched. The tests at tests/task_settings_shape.rs and tests/secretary_surface.rs that pin closed sockets stand.
 - Production code gains a second transport. It is off unless the process turns it on (section 3.2). An agent that sets the variable affects only the processes it starts itself, which reach only loopback endpoints named by files it can write; the person's makibad and the person's command are not started with it.
 - An endpoint file left at a real socket's place by a test does not redirect a process without the transport on: such a process connects to it as a Unix socket and fails, as for any non-socket file. No endpoint file is written outside a test's own folder, because only a process with the transport on writes one, at the path it was given.
-- With the transport on, the door's person entrance has no user id check (section 3.4); the key check remains.
+- With the transport on, the door's person entrance has no user id check; the challenge over the 0600 endpoint file stands in for it, and the key check remains (sections 3.1.2 and 3.4).
 - The Unix-only tests of section 4 are seen only in CI. A worker changing those paths still compares with the base, as today.
 
 ## 6. Build Issues
