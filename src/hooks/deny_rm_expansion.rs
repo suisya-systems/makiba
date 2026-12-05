@@ -7,6 +7,10 @@
 //! permission prompt, and the worker waits there until the prompt is refused; a refusal by this
 //! hook comes before that check and tells the worker what to do instead (line S-21).
 //!
+//! An option word that may expand to `-r` (Issue 846: `$FLAGS`, `-$F`, `{-r,-f}`, or an unquoted
+//! expansion that word splitting may cut into a word of its own, before `--`) makes the rm
+//! possibly recursive: it is refused when another of its words expands as a path.
+//!
 //! It reads only the command's own words (Issue 1097, Issue 697 option D): the shared reader
 //! `words` cuts the command into simple commands, with the commands of every substitution the
 //! shell runs among them, and never reads a heredoc body (but an unquoted one's substitutions)
@@ -56,6 +60,10 @@ struct Word {
     /// Where in `text` a tilde prefix may start besides the word's first character: right after
     /// the `=` of `value`, or right after a later unquoted `:`.
     tilde_at: Option<usize>,
+    /// Once expanded, the word may give a word that starts with `-`: it starts with a parameter
+    /// or a substitution (also in double quotes) or a brace expansion, or it holds an unquoted
+    /// one anywhere, whose value the shell splits into words.
+    lead: bool,
 }
 
 impl Word {
@@ -100,6 +108,7 @@ impl Word {
                             }
                             '$' | '`' => {
                                 let next = expansion(&chars, i);
+                                w.lead |= w.text.is_empty() && (next > i + 1 || chars[i] == '`');
                                 w.expands |= next > i + 1 || chars[i] == '`';
                                 w.text.extend(&chars[i..next]);
                                 i = next;
@@ -114,6 +123,7 @@ impl Word {
                 }
                 '$' | '`' => {
                     let next = expansion(&chars, i);
+                    w.lead |= next > i + 1 || c == '`';
                     w.expands |= next > i + 1 || c == '`';
                     w.text.extend(&chars[i..next]);
                     i = next;
@@ -130,9 +140,11 @@ impl Word {
             }
         }
         w.raw = raw.to_string();
-        if w.tilde || w.tilde_done || !w.braces().is_empty() {
+        let braces = w.braces();
+        if w.tilde || w.tilde_done || !braces.is_empty() {
             w.expands = true;
         }
+        w.lead |= braces.first() == Some(&0);
         w
     }
 
@@ -456,44 +468,21 @@ fn name_at(c: &[Word], from: usize) -> usize {
 }
 
 /// Where the commands of `c` start, and whether each is a find clause, which a `;` or `+` word
-/// ends: the command's name, and the name after each `-exec`, `-execdir`, `-ok` and `-okdir` of a
-/// find, a clause's own words passed over to its end.
+/// ends: the command's name, and the name after every `-exec`, `-execdir`, `-ok` and `-okdir` word
+/// of a find. Any such word may start a clause (Issue 856): the hook does not know every
+/// predicate's operands (GNU find's `-D`, bfs's `-xattrname`), so neither an operand nor a
+/// clause's own word is passed over.
 fn starts(c: &[Word]) -> Vec<(usize, bool)> {
     let first = name_at(c, 0);
     let mut found = vec![(first, false)];
     if c.get(first).is_some_and(|w| basename(&w.text) == "find") {
-        let mut j = first + 1;
-        while let Some(w) = c.get(j) {
-            j += 1;
-            // A predicate's operand is not a clause, even when it reads `-exec`.
-            j += find_operands(&w.text);
+        for (j, w) in c.iter().enumerate().skip(first + 1) {
             if matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
-                found.push((name_at(c, j), true));
-                while j < c.len() {
-                    j += 1;
-                    if clause_end(c, j - 1) {
-                        break;
-                    }
-                }
+                found.push((name_at(c, j + 1), true));
             }
         }
     }
     found
-}
-
-/// How many words after find's predicate `p` are its operands (GNU find's).
-fn find_operands(p: &str) -> usize {
-    match p {
-        "-fprintf" => 2,
-        "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-iwholename" | "-regex"
-        | "-iregex" | "-lname" | "-ilname" | "-type" | "-xtype" | "-user" | "-group" | "-uid"
-        | "-gid" | "-perm" | "-size" | "-atime" | "-ctime" | "-mtime" | "-amin" | "-cmin"
-        | "-mmin" | "-used" | "-inum" | "-links" | "-samefile" | "-fstype" | "-context"
-        | "-maxdepth" | "-mindepth" | "-fprint" | "-fprint0" | "-fls" | "-printf"
-        | "-regextype" | "-files0-from" => 1,
-        _ if p.starts_with("-newer") || p == "-anewer" || p == "-cnewer" => 1,
-        _ => 0,
-    }
 }
 
 /// Whether word `j` of `c` ends a find clause: a `;`, or a `+` right after `{}`; neither
@@ -515,6 +504,8 @@ fn expanding_rm(c: &[Word]) -> Option<(String, String)> {
         let mut recursive = false;
         let mut options = true;
         let mut expanding = None;
+        let mut option = Vec::new();
+        let mut paths = Vec::new();
         let mut end = c.len();
         for (j, w) in c.iter().enumerate().skip(s + 1) {
             if clause && clause_end(c, j) {
@@ -525,11 +516,29 @@ fn expanding_rm(c: &[Word]) -> Option<(String, String)> {
                 options = false;
             } else if options && w.text.starts_with("--") {
                 recursive |= w.text == "--recursive";
+                if w.expands {
+                    option.push(j);
+                }
             } else if options && w.text.starts_with('-') && w.text.len() > 1 {
                 recursive |= w.text[1..].chars().any(|ch| ch == 'r' || ch == 'R');
-            } else if w.expands && expanding.is_none() {
-                expanding = Some(w.raw.clone());
+                if w.expands {
+                    option.push(j);
+                }
+            } else if w.expands {
+                if options && w.lead {
+                    option.push(j);
+                }
+                paths.push(j);
+                if expanding.is_none() {
+                    expanding = Some(w.raw.clone());
+                }
             }
+        }
+        // Issue 846: an option word that expands may be `-r`; with another word that expands
+        // as a path, the rm is refused as a recursive one.
+        if !recursive && let Some(&p) = paths.iter().find(|&&p| option.iter().any(|&o| o != p)) {
+            expanding = Some(c[p].raw.clone());
+            recursive = true;
         }
         if recursive && let Some(path) = expanding {
             let shown: Vec<&str> = c[s..end].iter().map(|w| w.raw.as_str()).collect();
