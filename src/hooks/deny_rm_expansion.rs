@@ -418,44 +418,21 @@ fn name_at(c: &[Word], from: usize) -> usize {
 }
 
 /// Where the commands of `c` start, and whether each is a find clause, which a `;` or `+` word
-/// ends: the command's name, and the name after each `-exec`, `-execdir`, `-ok` and `-okdir` of a
-/// find, a clause's own words passed over to its end.
+/// ends: the command's name, and the name after every `-exec`, `-execdir`, `-ok` and `-okdir` word
+/// of a find. Any such word may start a clause (Issue 856): the hook does not know every
+/// predicate's operands (GNU find's `-D`, bfs's `-xattrname`), so neither an operand nor a
+/// clause's own word is passed over.
 fn starts(c: &[Word]) -> Vec<(usize, bool)> {
     let first = name_at(c, 0);
     let mut found = vec![(first, false)];
     if c.get(first).is_some_and(|w| basename(&w.text) == "find") {
-        let mut j = first + 1;
-        while let Some(w) = c.get(j) {
-            j += 1;
-            // A predicate's operand is not a clause, even when it reads `-exec`.
-            j += find_operands(&w.text);
+        for (j, w) in c.iter().enumerate().skip(first + 1) {
             if matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
-                found.push((name_at(c, j), true));
-                while j < c.len() {
-                    j += 1;
-                    if clause_end(c, j - 1) {
-                        break;
-                    }
-                }
+                found.push((name_at(c, j + 1), true));
             }
         }
     }
     found
-}
-
-/// How many words after find's predicate `p` are its operands (GNU find's).
-fn find_operands(p: &str) -> usize {
-    match p {
-        "-fprintf" => 2,
-        "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-iwholename" | "-regex"
-        | "-iregex" | "-lname" | "-ilname" | "-type" | "-xtype" | "-user" | "-group" | "-uid"
-        | "-gid" | "-perm" | "-size" | "-atime" | "-ctime" | "-mtime" | "-amin" | "-cmin"
-        | "-mmin" | "-used" | "-inum" | "-links" | "-samefile" | "-fstype" | "-context"
-        | "-maxdepth" | "-mindepth" | "-fprint" | "-fprint0" | "-fls" | "-printf"
-        | "-regextype" | "-files0-from" => 1,
-        _ if p.starts_with("-newer") || p == "-anewer" || p == "-cnewer" => 1,
-        _ => 0,
-    }
 }
 
 /// Whether word `j` of `c` ends a find clause: a `;`, or a `+` right after `{}`; neither
