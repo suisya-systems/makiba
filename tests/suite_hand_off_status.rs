@@ -100,7 +100,8 @@ fn org(name: &str) -> Org {
             Some(&secretary),
             "dispatch",
             json!({"kind": "code", "task_id": task, "title": format!("the task {task}"),
-                   "brief": "run the full suite once", "project": "p", "branch": branch}),
+                   "brief": "CI at your final head runs the whole suite; ask for the suite grant only for a reason of your own",
+                   "project": "p", "branch": branch}),
             None,
             true,
         );
