@@ -3706,8 +3706,8 @@ const NOTE_HEADINGS: [&str; 4] = [
 ];
 
 /// `note` (spec section 12, Issue 189): the secretary's raw note, saved by `makibad` as
-/// `<knowledge>/raw/<date>-<topic>[-n].md` with `Task: <task_id>` first. The same idem returns
-/// the first file through the door's replay.
+/// `<knowledge>/raw/<date>-<topic>[-n].md`: `Task: <task_id>` first, then `Issue: <owner/name>#<n>`
+/// if the run has an Issue on a GitHub project. The same idem returns the first file by replay.
 // ponytail: makibad dying between the file's publication and the commit leaves the note without
 // its record, so a retry of the same idem saves a second copy (never a lost note). A stored
 // intent reconciled at start would close it.
