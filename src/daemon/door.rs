@@ -84,13 +84,14 @@ pub fn issue_key(
     spawn_id: Option<&str>,
 ) -> Result<String, String> {
     let key = random_key().map_err(|e| format!("cannot make a key: {e}"))?;
-    w.conn()
-        .execute(
+    w.write(|| {
+        w.conn().execute(
             "INSERT INTO agents (agent_id, role, run_id, key_sha256, spawn_id)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![agent_id, role.as_str(), run_id, sha256_hex(&key), spawn_id],
         )
-        .map_err(|e| format!("cannot store the key's hash: {e}"))?;
+    })
+    .map_err(|e| format!("cannot store the key's hash: {e}"))?;
     Ok(key)
 }
 
@@ -703,7 +704,8 @@ impl Door {
         };
         let r = super::delivery::send_typed(w, &*self.base, actor, to, "message", text);
         if matches!(r, Err(super::delivery::TypedError::Parked)) {
-            if let Err(e) = w.conn().execute("DELETE FROM commands WHERE id = ?1", [id]) {
+            if let Err(e) = w.write(|| w.conn().execute("DELETE FROM commands WHERE id = ?1", [id]))
+            {
                 eprintln!("makibad: cannot remove command {id}: {e}");
                 return Some(Err(internal(e)));
             }
@@ -723,7 +725,7 @@ impl Door {
                 }
             })
             .and_then(|id| after(w, id));
-        let done = match status_of(&r) {
+        let done = w.write(|| match status_of(&r) {
             None => w
                 .conn()
                 .execute("DELETE FROM commands WHERE id = ?1", [id])
@@ -741,7 +743,7 @@ impl Door {
                     ],
                 )
                 .map(|_| ()),
-        };
+        });
         if let Err(e) = done {
             eprintln!("makibad: cannot finish command {id}: {e}");
         }
@@ -873,7 +875,7 @@ fn insert_command(
         })?;
         Ok(id)
     };
-    run()
+    w.write(run)
         .map_err(|e| eprintln!("makibad: cannot record a {verb} request of {actor}: {e}"))
         .ok()
 }

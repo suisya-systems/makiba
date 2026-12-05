@@ -209,13 +209,15 @@ impl Close {
         for j in jobs {
             match self.finish(w, base, &j) {
                 Ok(true) => {
-                    w.conn().execute(
-                        &format!(
-                            "UPDATE commands SET status = 'done', finished_at = {NOW}
-                             WHERE id = ?1 AND status = 'accepted'"
-                        ),
-                        [j.command],
-                    )?;
+                    w.write(|| {
+                        w.conn().execute(
+                            &format!(
+                                "UPDATE commands SET status = 'done', finished_at = {NOW}
+                                 WHERE id = ?1 AND status = 'accepted'"
+                            ),
+                            [j.command],
+                        )
+                    })?;
                 }
                 Ok(false) => {}
                 Err(why) => fail(w, &j, &why)?,
@@ -251,8 +253,8 @@ impl Close {
         if !ended {
             return Ok(false);
         }
-        w.conn()
-            .execute(
+        w.write(|| {
+            w.conn().execute(
                 &format!(
                     "UPDATE agents SET revoked_at = {NOW}
                      WHERE role = 'worker' AND revoked_at IS NULL
@@ -261,7 +263,8 @@ impl Close {
                 ),
                 [j.run],
             )
-            .map_err(db)?;
+        })
+        .map_err(db)?;
         super::crash::point("close_ended");
 
         let mut done: Vec<&str> = Vec::new();

@@ -496,12 +496,13 @@ impl Prepare {
             }
             super::crash::hold("worktree_ready");
             let n = w
-                .conn()
-                .execute(
-                    "UPDATE run_launch SET stage = 'worktree_ready'
-                     WHERE id = ?1 AND stage = 'planned'",
-                    [l.id],
-                )
+                .write(|| {
+                    w.conn().execute(
+                        "UPDATE run_launch SET stage = 'worktree_ready'
+                         WHERE id = ?1 AND stage = 'planned'",
+                        [l.id],
+                    )
+                })
                 .map_err(|e| db(e.into()))?;
             if n == 0 {
                 return Ok(false);
@@ -638,12 +639,13 @@ impl Prepare {
         }
         super::crash::hold("settings_ready");
         let n = w
-            .conn()
-            .execute(
-                "UPDATE run_launch SET stage = 'settings_ready'
-                 WHERE id = ?1 AND stage = 'worktree_ready'",
-                [l.id],
-            )
+            .write(|| {
+                w.conn().execute(
+                    "UPDATE run_launch SET stage = 'settings_ready'
+                     WHERE id = ?1 AND stage = 'worktree_ready'",
+                    [l.id],
+                )
+            })
             .map_err(|e| db(e.into()))?;
         if n == 0 {
             return Ok(false);
