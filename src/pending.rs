@@ -28,6 +28,7 @@ impl PendingContext {
         "pass",
         "pr",
         "range_id",
+        "reason",
         "recommend",
         "repo",
         "requested_by",
@@ -120,6 +121,11 @@ impl PendingContext {
     /// The SHA-256 of a merge entry's `text`.
     pub fn text_sum(&self) -> Option<&str> {
         self.str("text_sum")
+    }
+
+    /// The gate's reason a merge entry shows (its text's `Gate:` line).
+    pub fn reason(&self) -> Option<&str> {
+        self.str("reason")
     }
 
     /// The acceptance approval text a merge entry asks the person to sign.
