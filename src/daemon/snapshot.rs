@@ -110,7 +110,7 @@ fn run(mut cmd: Command, what: &str, limit: Limit) -> Result<Output, String> {
         .map_err(|e| format!("{what}: cannot run git: {e}"))?;
     // Read both pipes off this thread, so a git that writes much is never held on a full pipe.
     let drain = |p: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
+        std::thread::Builder::new().spawn(move || {
             let mut buf = Vec::new();
             if let Some(mut p) = p {
                 let _ = p.read_to_end(&mut buf);
@@ -118,18 +118,30 @@ fn run(mut cmd: Command, what: &str, limit: Limit) -> Result<Output, String> {
             buf
         })
     };
-    let out = drain(
+    let readers = drain(
         child
             .stdout
             .take()
             .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
-    let err = drain(
-        child
-            .stderr
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
+    )
+    .and_then(|out| {
+        drain(
+            child
+                .stderr
+                .take()
+                .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        )
+        .map(|err| (out, err))
+    });
+    // A reader that cannot be started: the git is killed and reaped, never left running.
+    let (out, err) = match readers {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{what}: cannot read git's output: {e}"));
+        }
+    };
     let until = Instant::now() + limit.time;
     let status = loop {
         match child.try_wait() {
@@ -298,6 +310,21 @@ pub fn take_with(
     }
     let store = store(&places.settings, task);
     make(&store, &places.repos.join(project), limit)?;
+    // A git killed at its limit or at a stop leaves its lock. This thread is the store's one
+    // writer and runs one git at a time, so a lock found here is such a leftover.
+    for lock in [
+        "index.lock",
+        "HEAD.lock",
+        "packed-refs.lock",
+        "refs/snapshots/worktree.lock",
+    ] {
+        match std::fs::remove_file(store.join(lock)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("{}: {e}", store.join(lock).display()));
+            }
+            _ => {}
+        }
+    }
     let mut add = git(&store, Some(workplace));
     add.args(["add", "-A", "--ignore-errors", "--", "."]);
     // A file git cannot read is said and left out; the rest is taken.

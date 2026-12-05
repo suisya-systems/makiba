@@ -151,6 +151,41 @@ fn a_named_pipe_in_the_worktree_holds_a_snapshot_no_longer_than_its_limit() {
     assert!(why.contains("did not finish within 500 ms"), "{why}");
 }
 
+/// Diff review round 2: a git killed at its limit leaves its lock in the store; the next snapshot,
+/// once the pipe is gone, still takes the worktree as it is.
+#[test]
+fn a_snapshot_after_one_killed_at_its_limit_takes_the_worktree_again() {
+    let places = org();
+    let wt = code_run(&places, "again");
+    std::fs::write(wt.join("before.txt"), "before\n").unwrap();
+    assert_eq!(snapshot::take(&places, "p", "again", &wt), Ok(true));
+    mkfifo(&wt.join(".gitattributes"));
+    std::fs::write(wt.join("after.txt"), "after\n").unwrap();
+    let (p, w) = (places.clone(), wt.clone());
+    let killed = within("a snapshot held by a named pipe", move || {
+        let never = AtomicBool::new(false);
+        snapshot::take_with(
+            &p,
+            "p",
+            "again",
+            &w,
+            Limit {
+                cancel: &never,
+                time: Duration::from_millis(500),
+            },
+        )
+    });
+    assert!(killed.is_err(), "{killed:?}");
+    std::fs::remove_file(wt.join(".gitattributes")).unwrap();
+    assert_eq!(snapshot::take(&places, "p", "again", &wt), Ok(true));
+    let out = places.repos.with_file_name("restored-again");
+    restore(&snapshot::store(&places.settings, "again"), &out);
+    assert_eq!(
+        std::fs::read_to_string(out.join("after.txt")).unwrap(),
+        "after\n"
+    );
+}
+
 #[test]
 fn a_stop_ends_a_snapshot_held_by_a_named_pipe() {
     let places = org();
