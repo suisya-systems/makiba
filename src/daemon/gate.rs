@@ -1990,7 +1990,7 @@ fn test_items(text: &str) -> Vec<(usize, usize)> {
 /// tokens (inside a macro's body, on an expression) lies outside every item found: no part of the
 /// file is read by the parser then.
 fn parsed_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
-    use proc_macro2::{Delimiter, LineColumn, Span, TokenStream, TokenTree};
+    use proc_macro2::{LineColumn, Span, TokenStream, TokenTree};
     use syn::spanned::Spanned;
     use syn::visit::{self, Visit};
 
@@ -2001,14 +2001,13 @@ fn parsed_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
             .is_some_and(|at| at.starts_with('#') && test_attribute(at))
     }
     /// Where each outer test attribute among `stream`'s tokens begins (its line and column), at
-    /// any depth: a `#` directly followed by a bracket group (an inner one has a `!` between).
+    /// any depth: every `#` whose text `test_attribute` reads as one, whatever token follows it
+    /// (a doc comment between the `#` and its `[` is tokens of an attribute of its own, which
+    /// `test_attribute` skips as a comment).
     fn attribute_places(body: &str, stream: TokenStream, out: &mut Vec<LineColumn>) {
-        let t: Vec<TokenTree> = stream.into_iter().collect();
-        for (k, tt) in t.iter().enumerate() {
-            if let TokenTree::Punct(p) = tt
+        for tt in stream {
+            if let TokenTree::Punct(p) = &tt
                 && p.as_char() == '#'
-                && let Some(TokenTree::Group(g)) = t.get(k + 1)
-                && g.delimiter() == Delimiter::Bracket
                 && test_at(body, p.span())
             {
                 out.push(p.span().start());
