@@ -158,7 +158,7 @@ Every other rule of the gate stays. CI must pass at the final head. A code pull 
 
 Limits:
 
-- A change of only `#[cfg(test)]` items in a Rust source file outside `tests/` is a code change, not test-only. It can land as refactor-only, or by the person.
+- A change of only `#[cfg(test)]` items in a Rust source file outside `tests/` is a code change, not test-only, and it needs the person: an added or changed test item is a change CI can observe, which the reader of a refactor-only claim lists as a Blocker, so the refactor-only route does not open for it (Issue 1328). A new test that needs no change of the source goes in a new file under `tests/`, which is test-only.
 - Whether a refactor changes behaviour is the reader's judgment, bounded by CI's suite at the head; no test shows it.
 
 ## Merge order
