@@ -1060,7 +1060,9 @@ fn walk(
 /// over here: `env_readings` reads it, and the plain reading takes it for the program.
 fn takes_value(wrapper: &str) -> (&'static str, &'static str) {
     match wrapper {
-        "sudo" => ("aCcDgpRrTtUu", "h"),
+        // sudo's `-h` is optional in its getopt string, but sudo takes a following word that is
+        // not an option as the host (`sudo -h host cmd`).
+        "sudo" => ("aCcDghpRrTtUu", ""),
         "doas" => ("aCu", ""),
         "env" => ("Cu", "S"),
         "xargs" => ("aEILnsPd", "eil"),
