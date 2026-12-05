@@ -32,7 +32,9 @@
 //! is refused when another of its words before a `--` is rm's recursive option written out and a
 //! third word expands, or when its arguments, read as env would read them (Issue 852's reading of
 //! env's options and `-S` strings, nested ones too), run a recursive rm on a path that expands or
-//! are ones Issue 852 refuses as unreadable. Ordinary commands whose program word expands pass (`${PAGER:-less} "$f"`,
+//! are ones Issue 852 refuses as unreadable; since such a word may be a wrapper whose options
+//! this hook does not know, a later word that may start its command (after a `--`, or a wrapper,
+//! `xargs`, `find` or rm word) is read as a command too. Ordinary commands whose program word expands pass (`${PAGER:-less} "$f"`,
 //! `"$TMPDIR/run.sh" "$A" "$B"`), by the person's decision on Issue 852: so a recursive option
 //! that itself expands (`$CMD $FLAGS "$X"`), or one carried in the program word's own value
 //! (`$P/rm "$X"` with `P='rm -rf '`, a lone `$CMD`), is not seen. A non-rm tool given `-r` with
@@ -1192,13 +1194,62 @@ fn split_option(w: &Word) -> bool {
     }
 }
 
+/// Rule (a) of Issue 1383 on the opaque program words of `c`: the command from an opaque word
+/// `s` to `end` (the clause end in a find clause), when another of its words before a `--` is
+/// rm's recursive option written out and a third word expands.
+fn opaque_recursive(c: &[Word]) -> Option<(usize, usize)> {
+    let level = starts(c)
+        .first()
+        .and_then(|(f, _)| c.get(*f))
+        .map_or(0, |w| w.level);
+    opaque_starts(c).into_iter().find_map(|(s, clause)| {
+        let end = if clause {
+            (s + 1..c.len())
+                .find(|&j| clause_end(c, j, level))
+                .unwrap_or(c.len())
+        } else {
+            c.len()
+        };
+        let words = &c[s + 1..end];
+        let recursive = words
+            .iter()
+            .take_while(|w| w.text != "--")
+            .any(recursive_option);
+        (recursive && words.iter().any(|w| w.expands)).then_some((s, end))
+    })
+}
+
+/// Whether `c`, read as a command of its own, runs a recursive rm on a path that expands: by
+/// `expanding_rm`, by rule (a) on an opaque program word (`opaque_recursive`), or through the
+/// env it runs (Issue 852's readings: a recursive rm in one of them, a reading's opaque program
+/// word, or a form Issue 852 refuses as unreadable).
+fn command_runs_rm(c: &[Word]) -> bool {
+    let mut readings = Vec::new();
+    let mut uncut = Vec::new();
+    env_readings(c, 0, &mut readings, &mut uncut);
+    std::iter::once(c)
+        .chain(readings.iter().map(Vec::as_slice))
+        .any(|r| expanding_rm(r).is_some() || opaque_recursive(r).is_some())
+        || uncut
+            .iter()
+            .any(|Uncut(text, always)| *always || may_name_rm(text))
+}
+
 /// Issue 1383: the command of `c` whose program word expands and may be rm or a wrapper of it,
-/// if there is one: the command as written from that word, and the word. Refused when another
-/// word is rm's recursive option written out (before a `--`, or after one where a command may
-/// start) and a third word expands, when a later rm word starts a recursive rm whose path
-/// expands, or when its arguments, read as env reads them, run a recursive rm on a path that
-/// expands (`runs_rm_as_env`); `depth` counts the env readings this one is inside.
+/// if there is one: the command as written from that word, and the word. Refused when rule (a)
+/// holds (`opaque_recursive`); when a later word may start the command a wrapper's options this
+/// hook does not know hide (the word after a `--`, or a word that is a wrapper, `xargs`, `find`
+/// or rm) and the command from there runs a recursive rm on a path that expands
+/// (`command_runs_rm`: `${E:-nice} -n 5 -- env "$CMD" -rf "$X"`); or when its arguments, read as
+/// env reads them, do (`runs_rm_as_env`). `depth` counts the env readings this one is inside.
 fn opaque_program(c: &[Word], depth: usize) -> Option<(String, String)> {
+    let shown = |s: usize, end: usize| {
+        let shown: Vec<&str> = c[s..end].iter().map(|w| w.raw.as_str()).collect();
+        Some((shown.join(" "), c[s].raw.clone()))
+    };
+    if let Some((s, end)) = opaque_recursive(c) {
+        return shown(s, end);
+    }
     let level = starts(c)
         .first()
         .and_then(|(f, _)| c.get(*f))
@@ -1212,27 +1263,20 @@ fn opaque_program(c: &[Word], depth: usize) -> Option<(String, String)> {
             c.len()
         };
         let words = &c[s + 1..end];
-        // rm's recursive option: before a `--`, or after a `--` where a command may start (an
-        // expanding word or rm comes next: a wrapper's own `--`, `${E:-nice} -n 5 -- $CMD -rf`).
-        let mut open = true;
-        let mut recursive = false;
-        for (j, w) in words.iter().enumerate() {
-            if w.text == "--" {
-                open = words
-                    .get(j + 1)
-                    .is_some_and(|n| opaque_word(n) || basename(&n.text) == "rm");
+        let later = (0..words.len()).any(|k| {
+            let w = &words[k];
+            let base = basename(&w.text);
+            let from = if w.text == "--" {
+                k + 1
+            } else if SKIPPED.contains(&base) || matches!(base, "xargs" | "find" | "rm") {
+                k
             } else {
-                recursive |= open && recursive_option(w);
-            }
-        }
-        let expanding = words.iter().any(|w| w.expands);
-        // A wrapper's options this hook does not know may hide where its command starts: any
-        // later rm word is read as the start of a command (`${E:-nice} -n 5 -- rm -rf "$X"`).
-        let rm_later = (0..words.len())
-            .any(|k| basename(&words[k].text) == "rm" && expanding_rm(&words[k..]).is_some());
-        if (recursive && expanding) || rm_later || runs_rm_as_env(words, depth) {
-            let shown: Vec<&str> = c[s..end].iter().map(|w| w.raw.as_str()).collect();
-            return Some((shown.join(" "), c[s].raw.clone()));
+                return false;
+            };
+            from < words.len() && command_runs_rm(&words[from..])
+        });
+        if later || runs_rm_as_env(words, depth) {
+            return shown(s, end);
         }
     }
     None
