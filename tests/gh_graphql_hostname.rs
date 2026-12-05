@@ -210,7 +210,8 @@ fn ends_list(p: &[Piece], k: usize) -> bool {
 /// `pieces[k]`) ends there as a top-level operand of `assert_eq!` or `assert_ne!`. The code before
 /// `"api"`, cut after its last `;`, `{` or `}`, must open the macro and then the list after a
 /// comma, with every `()` and `[]` between them balanced (the list is not an argument of a call
-/// inside the assertion); the code after `"graphql"` must close the list and the macro.
+/// inside the assertion) and no comma outside them (the list is the second argument, not a
+/// message's); the code after `"graphql"` must close the list and the macro.
 fn assertion_operand(p: &[Piece], k: usize) -> bool {
     let squeeze = |c: &str| -> String { c.chars().filter(|c| !c.is_whitespace()).collect() };
     let Some(Piece::Code(before)) = k.checked_sub(3).and_then(|i| p.get(i)) else {
@@ -242,6 +243,8 @@ fn assertion_operand(p: &[Piece], k: usize) -> bool {
             ')' => paren -= 1,
             '[' => square += 1,
             ']' => square -= 1,
+            // A comma outside every bracket: the list is not the second argument.
+            ',' if paren == 0 && square == 0 => return false,
             _ => {}
         }
         if paren < 0 || square < 0 {
@@ -381,6 +384,11 @@ fn the_reader_fails_arguments_added_later() {
         let (n, b) = read_file(Path::new("n.rs"), src);
         assert_eq!((n, b.len()), (0, 1), "{src}: {b:?}");
     }
+
+    // A list after the second argument (a message's format arguments) is not a compared operand.
+    let src = r#"assert_eq!(a, b, message!(), ["api", "graphql"]);"#;
+    let (n, b) = read_file(Path::new("f.rs"), src);
+    assert_eq!((n, b.len()), (0, 1), "{src}: {b:?}");
 
     // A top-level operand of assert_eq! or assert_ne! is an assertion, not a call.
     for src in [
