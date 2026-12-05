@@ -43,8 +43,9 @@ verdict (`hold`) to the event that already records the judgement, and one input 
 
 How Issues 567 and 575 fit the same owner: no design note of either is on origin/main or on a
 local branch, so this is read from the brief. Issue 567 changes the judgement's rule (PR 534
-changed `scripts/acceptance-check.sh`, which `ready.rs` `CHECKED_PATHS` does not list): that is the
-path rule of `ready.rs` section 4 of queue-ready.md. Issue 575 picks up a queue entry the queue
+changed `scripts/acceptance-check.sh`, which `ready.rs`'s own list `CHECKED_PATHS` did not hold;
+since Issue 585 `ready::checked` is `landing::is_check_path`, which accepts the checker, and
+`CHECKED_PATHS` is gone): that is the path rule of `ready.rs` section 4 of queue-ready.md. Issue 575 picks up a queue entry the queue
 dropped as `UNMERGEABLE`: that is an input from the PR watch's queue reader (`merge_dequeued`) to
 the same `decide`. All three write `queue_readiness` through `decide` and none adds a second
 judge. With this change a followed pull request is no longer told ready behind a conflicting one,
