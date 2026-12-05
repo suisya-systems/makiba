@@ -432,7 +432,7 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
 /// path by path: a start one reading finds does not end the span another reading passes over.
 fn hides(c: &[Word], unknown: impl Fn(&Word) -> bool) -> bool {
     let mut wrappers = Vec::new();
-    let found = starts_walk(c, &mut wrappers, &mut Vec::new(), false);
+    let found = starts_walk(c, &mut wrappers, &mut Covered::default(), false);
     let today = (0..c.len()).any(|j| {
         unknown(&c[j])
             && (found.iter().any(|(s, _)| *s == j)
@@ -440,11 +440,28 @@ fn hides(c: &[Word], unknown: impl Fn(&Word) -> bool) -> bool {
                     .iter()
                     .any(|&k| k < j && !found.iter().any(|(s, _)| (k..j).contains(s))))
     });
-    let mut covered = Vec::new();
+    let mut covered = Covered::default();
     let found = starts_walk(c, &mut Vec::new(), &mut covered, true);
     today
-        || (0..c.len())
-            .any(|j| unknown(&c[j]) && (found.iter().any(|(s, _)| *s == j) || covered.contains(&j)))
+        || (0..c.len()).any(|j| {
+            unknown(&c[j])
+                && (found.iter().any(|(s, _)| *s == j)
+                    || covered.words.contains(&j)
+                    || covered
+                        .tails
+                        .iter()
+                        .any(|&t| t <= j && !found.iter().any(|(s, _)| (t..j).contains(s))))
+        })
+}
+
+/// The words the readings of a walk pass over after a wrapper, path by path (see `walk`).
+#[derive(Default)]
+struct Covered {
+    /// Each word some reading passes over after a wrapper and before the name it reaches.
+    words: Vec<usize>,
+    /// Where the quoted body of an eval stands: the words from there on are passed over up to
+    /// the next command start, as today's reading has it.
+    tails: Vec<usize>,
 }
 
 /// An `env -S` string this hook cannot cut as env does, or env strings nested too deep: the
@@ -462,7 +479,7 @@ const ENV_DEPTH: usize = 8;
 /// that cannot be cut goes to `uncut`, and the other readings are still made.
 fn env_readings(c: &[Word], depth: usize, out: &mut Vec<Vec<Word>>, uncut: &mut Vec<Uncut>) {
     let mut wrappers = Vec::new();
-    starts_walk(c, &mut wrappers, &mut Vec::new(), true);
+    starts_walk(c, &mut wrappers, &mut Covered::default(), true);
     for k in wrappers {
         if basename(&c[k].text) != "env" {
             continue;
@@ -667,7 +684,7 @@ fn unbraced(text: &str) -> String {
 /// nested env passed over as a wrapper, or a find where a command starts.
 fn unmodelled(c: &[Word]) -> bool {
     let mut wrappers = Vec::new();
-    let found = starts_walk(c, &mut wrappers, &mut Vec::new(), true);
+    let found = starts_walk(c, &mut wrappers, &mut Covered::default(), true);
     wrappers.iter().any(|&k| basename(&c[k].text) == "env")
         || found
             .iter()
@@ -951,12 +968,13 @@ fn assignment(w: &Word) -> bool {
 ///
 /// It notes in `covered` each word that some reading passes over after a wrapper and before the
 /// name it reaches (the wrapper's options, their values, and assignments and wrappers after it),
-/// read path by path, so that a name one reading finds never ends another reading's span.
+/// read path by path, so that a name one reading finds never ends another reading's span; and
+/// where an eval's quoted body stands.
 fn walk(
     c: &[Word],
     from: usize,
     wrappers: &mut Vec<usize>,
-    covered: &mut Vec<usize>,
+    covered: &mut Covered,
     bundles: bool,
 ) -> Vec<usize> {
     // A state: the word the walk stands at, the wrapper whose options it reads there (none where
@@ -965,9 +983,9 @@ fn walk(
     let mut stack: Vec<(usize, Option<usize>, bool)> = vec![(from, None, false)];
     let mut seen = Vec::new();
     let mut found = Vec::new();
-    let cover = |j: usize, covered: &mut Vec<usize>| {
-        if j < c.len() && !covered.contains(&j) {
-            covered.push(j);
+    let cover = |j: usize, covered: &mut Covered| {
+        if j < c.len() && !covered.words.contains(&j) {
+            covered.words.push(j);
         }
     };
     while let Some(state) = stack.pop() {
@@ -1022,8 +1040,8 @@ fn walk(
             // A word holding a blank after eval is a quoted body, which eval cuts again: it
             // names no program here (`eval "echo /bin/rm" -rf $X` does not run rm).
             Some(o) if base == "eval" && o.text.chars().any(char::is_whitespace) => {
-                for j in i..c.len() {
-                    cover(j, covered);
+                if !covered.tails.contains(&i) {
+                    covered.tails.push(i);
                 }
                 if !found.contains(&c.len()) {
                     found.push(c.len());
@@ -1074,7 +1092,7 @@ fn bundle(base: &str, text: &str) -> usize {
 /// predicate's operands (GNU find's `-D`, bfs's `-xattrname`), so neither an operand nor a
 /// clause's own word is passed over.
 fn starts(c: &[Word]) -> Vec<(usize, bool)> {
-    starts_walk(c, &mut Vec::new(), &mut Vec::new(), true)
+    starts_walk(c, &mut Vec::new(), &mut Covered::default(), true)
 }
 
 /// `starts`, noting in `wrappers` each wrapper word its walks pass over and in `covered` each
@@ -1084,7 +1102,7 @@ fn starts(c: &[Word]) -> Vec<(usize, bool)> {
 fn starts_walk(
     c: &[Word],
     wrappers: &mut Vec<usize>,
-    covered: &mut Vec<usize>,
+    covered: &mut Covered,
     bundles: bool,
 ) -> Vec<(usize, bool)> {
     let mut found: Vec<(usize, bool)> = walk(c, 0, wrappers, covered, bundles)
