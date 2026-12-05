@@ -8509,8 +8509,9 @@ fn unseen_path(
     };
     let top = std::fs::canonicalize(workplace).unwrap_or_else(|_| workplace.to_path_buf());
     let path_char = |c: char| c.is_alphanumeric() || "._/-~+@%".contains(c);
-    // The path a token names, when it is in the worktree but not recorded at the head.
-    let unseen = |t: &str| -> Option<String> {
+    // What a token names: `Some(Ok(rel))` a path in the worktree not recorded at the head,
+    // `Some(Err(()))` a path the head records (or a folder holding one), `None` nothing.
+    let lookup = |t: &str| -> Option<Result<String, ()>> {
         // A bare word names a path only as a file in the worktree's top (`DESIGN`), so that a
         // word such as an untracked build folder's name stays prose.
         if !t.contains('/')
@@ -8522,35 +8523,56 @@ fn unseen_path(
         {
             return None;
         }
+        // Issue 912: `..` is resolved as text first; a path that leaves the worktree (or the
+        // root) names nothing in it.
         let p = Path::new(t);
+        let mut resolved = PathBuf::new();
+        for c in p.components() {
+            match c {
+                std::path::Component::Normal(s) => resolved.push(s),
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    if !resolved.pop() {
+                        return None;
+                    }
+                }
+                other => resolved.push(other),
+            }
+        }
         let rel = if p.is_absolute() {
-            p.strip_prefix(workplace)
-                .or_else(|_| p.strip_prefix(&top))
+            resolved
+                .strip_prefix(workplace)
+                .or_else(|_| resolved.strip_prefix(&top))
                 .ok()?
         } else {
-            p
+            resolved.as_path()
         };
         let mut parts = vec![];
         for c in rel.components() {
             match c {
                 std::path::Component::Normal(s) => parts.push(s.to_str()?),
-                std::path::Component::CurDir => {}
                 _ => return None,
             }
         }
         let rel = parts.join("/");
-        (!rel.is_empty() && workplace.join(&rel).symlink_metadata().is_ok() && !in_head(&rel))
-            .then_some(rel)
+        if rel.is_empty() || workplace.join(&rel).symlink_metadata().is_err() {
+            return None;
+        }
+        Some(if in_head(&rel) { Err(()) } else { Ok(rel) })
     };
-    // A code span as a whole first (it may hold a space), then each token as written, else
-    // without the Markdown emphasis and strike marks around it (`_p_`, `__p__`, `~~p~~`),
-    // which are path characters too.
+    let unseen = |t: &str| lookup(t).and_then(Result::ok);
+    // A code span as a whole first (it may hold a space), then each token as written, else,
+    // when the token as written names no recorded path (Issue 912), without the Markdown
+    // emphasis and strike marks around it (`_p_`, `__p__`, `~~p~~`), which are path
+    // characters too.
     let spans = note.split('`').skip(1).step_by(2).map(str::trim);
     spans.clone().find_map(unseen).or_else(|| {
         note.split(|c: char| !path_char(c))
             .map(|t| t.trim_end_matches('.'))
-            .find_map(|t| {
-                unseen(t).or_else(|| unseen(t.trim_matches(['_', '~']).trim_end_matches('.')))
+            .find_map(|t| match lookup(t) {
+                Some(Ok(rel)) => Some(rel),
+                Some(Err(())) => None,
+                None => unseen(t.trim_matches(['_', '~']).trim_end_matches('.')),
             })
     })
 }
