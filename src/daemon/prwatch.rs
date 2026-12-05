@@ -3515,12 +3515,15 @@ pub(super) fn newest_head(c: &Connection, task: &str) -> Result<Option<String>> 
 }
 
 /// A `queue_readiness` as recorded: its event id, verdict and reason, and, for reason
-/// `unmergeable` (Issue 575), whether it is the wait for the entries ahead.
+/// `unmergeable` (Issue 575), whether it is the wait for the entries ahead; its base tip, and the
+/// mark of the rule that wrote it (Issue 914; none on a record of a rule before, or not an integer).
 pub(super) struct Recorded {
     pub id: i64,
     pub verdict: String,
     pub reason: Option<String>,
     pub waiting: bool,
+    pub base_tip: Option<String>,
+    pub rule: Option<i64>,
 }
 
 /// The newest `queue_readiness` of `repo#pr` at `head`.
@@ -3532,7 +3535,11 @@ pub(super) fn newest_readiness(
 ) -> Result<Option<Recorded>> {
     Ok(c.query_row(
         "SELECT id, json_extract(payload_json, '$.verdict'), json_extract(payload_json, '$.reason'),
-                coalesce(json_extract(payload_json, '$.waiting'), 0)
+                coalesce(json_extract(payload_json, '$.waiting'), 0),
+                CASE WHEN json_type(payload_json, '$.base_tip') = 'text'
+                     THEN json_extract(payload_json, '$.base_tip') END,
+                CASE WHEN json_type(payload_json, '$.rule') = 'integer'
+                     THEN json_extract(payload_json, '$.rule') END
          FROM events WHERE kind = 'queue_readiness'
            AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
            AND json_extract(payload_json, '$.pr') = ?2
@@ -3545,6 +3552,8 @@ pub(super) fn newest_readiness(
                 verdict: q.get(1)?,
                 reason: q.get(2)?,
                 waiting: q.get::<_, i64>(3)? != 0,
+                base_tip: q.get(4)?,
+                rule: q.get(5)?,
             })
         },
     )
@@ -3851,12 +3860,16 @@ fn ready_candidates(c: &Connection, repos: &Path, task: Option<&str>) -> Result<
         }
         let (ready, ready_id, held) = match newest_readiness(c, &f.repo, f.pr, &head)? {
             None => (None, None, None),
-            // A record covers no base tip: it may have been judged by a rule before today's (Issue
-            // 567: the head's own checks; Issue 585: a landing of the acceptance checker), so the
-            // first reading of this process reads the landings since the base the head holds
-            // whole, by the rule of today. What a reading of this process covers is kept in
+            // A `ready` record of today's rule (Issue 914: its mark is `ready::RULE`) covers its
+            // base tip. Any other covers none: it may have been judged by a rule before today's
+            // (Issue 567: the head's own checks; Issue 585: a landing of the acceptance checker),
+            // so the first reading of this process reads the landings since the base the head
+            // holds whole, by the rule of today. What a reading of this process covers is kept in
             // memory (`covered`).
-            Some(r) if r.verdict == "ready" => (Some(None), Some(r.id), None),
+            Some(r) if r.verdict == "ready" => {
+                let tip = r.base_tip.filter(|_| r.rule == Some(super::ready::RULE));
+                (Some(tip), Some(r.id), None)
+            }
             Some(r) if r.verdict == "hold" => (None, None, Some(held_of(c, r.id, None)?)),
             // Issue 575: the end of a wait for the entries ahead, released by the secretary's
             // update that merged nothing, or by the same head recorded again: judged again, as a
@@ -4615,7 +4628,7 @@ fn decide_with(
             "repo": repo, "pr": pr, "head_oid": c.head, "task_id": task, "base": base,
             "base_tip": base_tip, "ci_base": ci_base, "merge_state": class, "verdict": verdict,
             "reason": reason, "landings": listed, "watched": watched, "command": Value::Null,
-            "own_checks": own_checks,
+            "own_checks": own_checks, "rule": super::ready::RULE,
         });
         // Issue 573: the pull requests a hold names, each with the files of the conflict.
         let holding: Vec<(&super::ready::Peer, &Vec<String>)> = match d {
@@ -5136,7 +5149,7 @@ fn scouted_runs(c: &Connection, follows: &[Followed]) -> Result<Vec<(i64, String
 
 /// The candidates (`Candidate`), read from the ledger: the scan of every pass and the check in
 /// the transaction that takes one up. The row is that of the head recorded last for the pull
-/// request of a scouted run (`scouted_runs`), and of that run.
+/// request of a scouted run (`scouted_runs`), when that run recorded the head last (Issue 817).
 fn scout_candidates(c: &Connection) -> Result<Vec<Candidate>> {
     scout_candidates_of(c, &followed(c, None)?)
 }
@@ -5145,33 +5158,38 @@ fn scout_candidates(c: &Connection) -> Result<Vec<Candidate>> {
 fn scout_candidates_of(c: &Connection, follows: &[Followed]) -> Result<Vec<Candidate>> {
     let mut out: Vec<Candidate> = Vec::new();
     for (run, task, f_repo, f_pr) in scouted_runs(c, follows)? {
-        // The head recorded last; its row whatever the case of the repository, as `rerun`.
-        let current: Option<(Option<String>, Option<String>)> = c
+        // The head recorded last; its row whatever the case of the repository, as `rerun`. The
+        // run that recorded it is the one the head is scouted for (Issue 817), whichever run the
+        // row was first made for.
+        let current: Option<(Option<String>, Option<String>, Option<i64>)> = c
             .query_row(
-                "SELECT json_extract(payload_json, '$.repo'), json_extract(payload_json, '$.head_oid')
+                "SELECT json_extract(payload_json, '$.repo'), json_extract(payload_json, '$.head_oid'),
+                        run_id
                  FROM events
                  WHERE kind IN ('pr_opened', 'fix_pushed')
                    AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
                    AND json_extract(payload_json, '$.pr') = ?2
                  ORDER BY id DESC LIMIT 1",
                 params![f_repo, f_pr],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let Some((Some(repo), Some(head))) = current else {
+        let Some((Some(repo), Some(head), Some(by))) = current else {
             continue;
         };
-        // The newest row of the head first, then whether it is this run's and ended: an older
-        // row of another case (written before Issue 584) is not taken up while a newer watches.
+        if by != run {
+            continue;
+        }
+        // The newest row of the head first, then whether it ended: an older row of another case
+        // (written before Issue 584) is not taken up while a newer watches.
         let row: Option<(i64, String)> = c
             .query_row(
                 "SELECT id, finished_at FROM
-                   (SELECT id, run_id, status, finished_at FROM pr_watches
+                   (SELECT id, status, finished_at FROM pr_watches
                     WHERE lower(repo) = lower(?1) AND pr = ?2 AND head_oid = ?3
                     ORDER BY id DESC LIMIT 1)
-                 WHERE run_id = ?4 AND status IN ('completed', 'failed')
-                   AND finished_at IS NOT NULL",
-                params![repo, f_pr, head, run],
+                 WHERE status IN ('completed', 'failed') AND finished_at IS NOT NULL",
+                params![repo, f_pr, head],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;

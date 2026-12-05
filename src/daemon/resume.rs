@@ -15,11 +15,13 @@ use crate::spec::TAG_SPAWN;
 
 /// Revoke every live key issued for the launch `spawn`.
 pub(super) fn revoke_keys(w: &StateWriter, spawn: &str) -> Result<()> {
-    w.conn().execute(
-        "UPDATE agents SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-         WHERE spawn_id = ?1 AND revoked_at IS NULL",
-        [spawn],
-    )?;
+    w.write(|| {
+        w.conn().execute(
+            "UPDATE agents SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+             WHERE spawn_id = ?1 AND revoked_at IS NULL",
+            [spawn],
+        )
+    })?;
     Ok(())
 }
 

@@ -58,8 +58,9 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 
 /// The commit the checkout's HEAD names (Issue 735), as `MAKIBA_BUILD_COMMIT` for
 /// `crate::build::commit`; empty when the package is not built from a git checkout. The script runs
-/// again when HEAD, its reflog, the branch it names or the packed refs change (those that exist), so a new commit is
-/// a new value.
+/// again when HEAD, its reflog, the branch it names (or, when the branch is packed, the folder its
+/// file would be written in) or the packed refs change (those that exist), so a new commit is a
+/// new value.
 fn build_commit(dir: &Path) {
     let commit = git(dir, &["rev-parse", "--verify", "HEAD^{commit}"]).unwrap_or_default();
     println!("cargo:rustc-env=MAKIBA_BUILD_COMMIT={commit}");
@@ -74,7 +75,13 @@ fn build_commit(dir: &Path) {
     if let Some(common) = git(dir, &["rev-parse", "--git-common-dir"]).map(abs) {
         watch(&common.join("packed-refs"));
         if let Some(r) = git(dir, &["symbolic-ref", "-q", "HEAD"]) {
-            watch(&common.join(r));
+            // A branch only in the packed refs has no file: a commit writes one, so the nearest
+            // folder above it that is there is watched instead (Issue 807). Not the whole of
+            // `refs/heads`, which every other worktree's commit changes.
+            let f = common.join(r);
+            if let Some(there) = f.ancestors().find(|p| p.exists()) {
+                watch(there);
+            }
         }
     }
 }
