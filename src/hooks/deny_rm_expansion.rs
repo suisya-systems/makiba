@@ -441,6 +441,11 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
         if w.level == 0 && w.expands && may_name_rm(&whole) {
             return Err(Uncut(whole, false));
         }
+        // A word env expands there may give options, a string or the program
+        // (`env -S '${OPT}'` with `OPT='-Srm -rf ${X}'`): refused whatever it names.
+        if w.level > 0 && w.expands {
+            return Err(Uncut(whole, true));
+        }
         if t == "--" {
             i += 1;
             break;
@@ -478,7 +483,7 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
                 }
             } else if value.is_none() && (prefix("unset") || prefix("chdir")) {
                 if unread_value(&args, i + 1, &whole) {
-                    return Err(Uncut(whole, false));
+                    return Err(Uncut(whole, true));
                 }
                 i += 2;
                 continue;
@@ -495,7 +500,7 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
                     'u' | 'C' => {
                         if rest.is_empty() {
                             if unread_value(&args, i + 1, &whole) {
-                                return Err(Uncut(whole, false));
+                                return Err(Uncut(whole, true));
                             }
                             skip = 2;
                         }
@@ -552,11 +557,9 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
     {
         i += 1;
     }
-    // A program word env expands (`${CMD}`) may be rm: with another word that expands, the argv
-    // is one the hook cannot read, whatever it names.
-    if args.get(i).is_some_and(|w| w.level > 0 && w.expands)
-        && args.iter().skip(i + 1).any(|w| w.expands)
-    {
+    // A program word env expands (`${CMD}`) may be rm, or anything: the argv is one the hook
+    // cannot read, whatever it names.
+    if args.get(i).is_some_and(|w| w.level > 0 && w.expands) {
         return Err(Uncut(whole, true));
     }
     // A `${NAME}` env expands before the last rm, or in an option word, may decide what runs or
@@ -618,12 +621,12 @@ fn unmodelled(text: &str, pieces: &[Word]) -> bool {
 }
 
 /// Whether word `j` of env's argv, the value an option takes as a word of its own (`-u`, `-C`,
-/// `--unset`, `--chdir`), is one the shell expands while the argv `whole` may name rm: split, it
-/// may give further options (`env -u $OPT ...` with `OPT='FOO -S'`), so the argv is one the hook
-/// cannot read.
+/// `--unset`, `--chdir`), is one env expands, or one the shell expands while the argv `whole` may
+/// name rm: split, it may give further options (`env -u $OPT ...` with `OPT='FOO -S'`), so the
+/// argv is one the hook cannot read.
 fn unread_value(args: &[Word], j: usize, whole: &str) -> bool {
     args.get(j)
-        .is_some_and(|v| v.level == 0 && v.expands && may_name_rm(whole))
+        .is_some_and(|v| v.expands && (v.level > 0 || may_name_rm(whole)))
 }
 
 /// The words of an `env -S` string as GNU env (coreutils 9.4) splits it: blanks separate;
