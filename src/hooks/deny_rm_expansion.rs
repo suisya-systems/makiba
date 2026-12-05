@@ -269,6 +269,10 @@ impl Word {
 /// (`${v:-[@]}`).
 fn multiword(e: &str) -> bool {
     e.match_indices('$').any(|(k, _)| {
+        // An escaped `$` is a character (`${v:-\$@}`).
+        if e[..k].ends_with('\\') {
+            return false;
+        }
         let at = &e[k..];
         if at.starts_with("$@") || at.starts_with("${@") {
             return true;
@@ -618,9 +622,6 @@ fn env_program(args: &[Word], level: usize) -> Result<Option<Vec<Word>>, Uncut> 
             let Ok(pieces) = env_string(&text, outer, level) else {
                 return Err(unread());
             };
-            if unmodelled(&format!("{text} {whole}"), &pieces) {
-                return Err(unread());
-            }
             args.splice(i..(i + taken).min(args.len()), pieces);
         }
     }
@@ -643,6 +644,13 @@ fn env_program(args: &[Word], level: usize) -> Result<Option<Vec<Word>>, Uncut> 
     if hides(&program, |w| w.level > 0 && w.expands) {
         return Err(Uncut(whole, true));
     }
+    // A string split here that names rm and runs a nested env or a find, which this reader does
+    // not follow to the end: refused as one the hook cannot read (a false refusal is accepted
+    // there, a miss is not).
+    let shown = unbraced(&whole.replace("\\_", " "));
+    if program.iter().any(|w| w.level == level) && names_rm(&shown) && unmodelled(&program) {
+        return Err(Uncut(shown, false));
+    }
     Ok(Some(program))
 }
 
@@ -664,15 +672,15 @@ fn unbraced(text: &str) -> String {
     out
 }
 
-/// Whether an `env -S` string `text`, split into `pieces`, names rm and holds a form this reader
-/// does not follow to the end: a nested env, or a find or a word of its clauses. Such a string
-/// is refused as one the hook cannot read: a false refusal is accepted there, a miss is not.
-fn unmodelled(text: &str, pieces: &[Word]) -> bool {
-    names_rm(&unbraced(&text.replace("\\_", " ")))
-        && pieces.iter().any(|w| {
-            matches!(basename(&w.text), "env" | "find")
-                || matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
-        })
+/// Whether the program env runs, `c`, holds a form this reader does not follow to the end: a
+/// nested env passed over as a wrapper, or a find where a command starts.
+fn unmodelled(c: &[Word]) -> bool {
+    let mut wrappers = Vec::new();
+    let found = starts_walk(c, &mut wrappers);
+    wrappers.iter().any(|&k| basename(&c[k].text) == "env")
+        || found
+            .iter()
+            .any(|(s, _)| c.get(*s).is_some_and(|w| basename(&w.text) == "find"))
 }
 
 /// The words of an `env -S` string as GNU env (coreutils 9.4) splits it: blanks separate;
