@@ -544,7 +544,7 @@ fn a_failed_wake_line_is_not_counted_and_nothing_is_marked_delivered() {
     let id = s.message("secretary", "w-t7", "message", "x");
     let mut d = s.delivery(&[]);
     *s.base.fail_send.lock().unwrap() = Some(BaseError::Unavailable(Detail {
-        kind: "timeout".into(),
+        kind: "read".into(),
         message: "no answer".into(),
         hint: None,
     }));
