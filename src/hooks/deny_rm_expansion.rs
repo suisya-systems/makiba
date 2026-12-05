@@ -31,8 +31,9 @@
 //! string) may be rm or any wrapper of it (Issue 1383), whose option grammar the hook cannot
 //! know. So no grammar is read: beside the reading above, such a command is refused when a token
 //! of its arguments (cut at blanks, inside quoted strings too, two ways: at every backslash
-//! escape, as env's `\_` and `\c` end a token, and as eval reads it: backslashes taken out
-//! (`-\rf`) and the shell's operators ending a word (`-rf>/dev/null`)) is rm's recursive
+//! escape, as env's `\_` and `\c` end a token, and as eval reads it: a backslash-newline pair
+//! taken out (`-\<newline>rf`, Issue 1396), backslashes taken out (`-\rf`) and the shell's
+//! operators ending a word (`-rf>/dev/null`)) is rm's recursive
 //! option and an argument expands, by the shell or as env's `${NAME}`. Ordinary commands whose
 //! program word expands pass (`${PAGER:-less} "$f"`, `"$TMPDIR/run.sh" "$A" "$B"`), by the
 //! person's decision on Issue 852: so a recursive option that itself expands
@@ -1160,12 +1161,36 @@ fn escapes_cut(text: &str) -> String {
     out
 }
 
+/// `text` with each backslash-newline pair whose backslash is not itself escaped taken out, as
+/// eval's parser does before it cuts words (Issue 1396): `-\<newline>rf` is `-rf`, while
+/// `\\<newline>` keeps its escaped backslash and its newline.
+fn line_joined(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\n') => {}
+                Some(n) => {
+                    out.push('\\');
+                    out.push(n);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Issue 1383: the command of `c` whose program word expands and may be rm or a wrapper of it,
 /// if there is one: the command as written from that word, and the word. No wrapper's or env's
 /// grammar is read, since an expanding word may be any of them: the command is refused when a
 /// token of its arguments is rm's recursive option (each argument cut at blanks, inside quoted
-/// strings too, its quotes taken out, and either at every backslash escape or with backslashes
-/// taken out and at the shell's operators) and an argument expands, by
+/// strings too, its quotes taken out, and either at every backslash escape or with a
+/// backslash-newline pair and then backslashes taken out and at the shell's operators) and an
+/// argument expands, by
 /// the shell or as env's `${NAME}`.
 fn opaque_program(c: &[Word]) -> Option<(String, String)> {
     let level = starts(c)
@@ -1182,10 +1207,12 @@ fn opaque_program(c: &[Word]) -> Option<(String, String)> {
         };
         let words = &c[s + 1..end];
         // Two cuts, since the program may be env (an escape ends a token: `\c`, `\_`) or a shell
-        // such as eval (a backslash goes and its character stays: `-\rf` is `-rf`; its operators
-        // end a word: `-rf>/dev/null` gives `-rf`).
+        // such as eval (a backslash-newline pair goes: `-\<newline>rf` is `-rf`; a backslash
+        // goes and its character stays: `-\rf` is `-rf`; its operators end a word:
+        // `-rf>/dev/null` gives `-rf`).
         let shell = |t: &str| {
-            t.replace('\\', "")
+            line_joined(t)
+                .replace('\\', "")
                 .replace(|c: char| "`;|&()<>".contains(c), " ")
         };
         let recursive = words.iter().any(|w| {
