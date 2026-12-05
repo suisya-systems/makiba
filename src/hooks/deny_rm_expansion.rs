@@ -1191,10 +1191,11 @@ fn clause_end(c: &[Word], j: usize, level: usize) -> bool {
 /// The recursive rm of command `c` whose path expands, if there is one: the rm as written, and
 /// the path that expands.
 ///
-/// An rm that a literal eval runs has its arguments read with eval's backslash-newline pairs
-/// taken out (Issue 1400): an eval wrapper in the command's own walk runs every word after it
-/// (`eval rm ...`, `eval find . -exec rm ...`), and one in a find clause's walk runs the words up
-/// to that clause's end.
+/// An rm that a literal eval runs has its arguments also read with eval's backslash-newline
+/// pairs taken out and cut at blanks (Issue 1400), a reading that may only add a recursive
+/// option: an eval wrapper in the command's own walk runs every word after it (`eval rm ...`,
+/// `eval find . -exec rm ...`), and one in a find clause's walk runs the words up to that
+/// clause's end.
 fn expanding_rm(c: &[Word]) -> Option<(String, String)> {
     let mut wrappers = Vec::new();
     let found = starts_walk(c, &mut wrappers, &mut Covered::default(), true);
@@ -1225,22 +1226,33 @@ fn expanding_rm(c: &[Word]) -> Option<(String, String)> {
                 end = j;
                 break;
             }
-            let text = if eval {
-                line_joined(&w.text)
-            } else {
-                w.text.clone()
-            };
-            if options && text == "--" {
+            // The joined reading only adds a recursive option, cut at blanks as eval cuts it: it
+            // never ends the options (a joined `--` may stand inside a quote that eval reads
+            // across words), so it passes nothing the word as the shell cut it refuses.
+            if options
+                && eval
+                && let joined = line_joined(&w.text)
+                && joined != w.text
+            {
+                recursive |= joined.split_whitespace().any(|t| {
+                    if t.starts_with("--") {
+                        t.len() >= 3 && "--recursive".starts_with(t)
+                    } else {
+                        t.len() > 1 && t.starts_with('-') && t[1..].contains(['r', 'R'])
+                    }
+                });
+            }
+            if options && w.text == "--" {
                 options = false;
-            } else if options && text.starts_with("--") {
+            } else if options && w.text.starts_with("--") {
                 // GNU rm takes any prefix of `--recursive` from `--r` on (no other long option
                 // of rm starts with `r`).
-                recursive |= text.len() >= 3 && "--recursive".starts_with(text.as_str());
+                recursive |= w.text.len() >= 3 && "--recursive".starts_with(w.text.as_str());
                 if w.expands {
                     option.push(j);
                 }
-            } else if options && text.starts_with('-') && text.len() > 1 {
-                recursive |= text[1..].chars().any(|ch| ch == 'r' || ch == 'R');
+            } else if options && w.text.starts_with('-') && w.text.len() > 1 {
+                recursive |= w.text[1..].chars().any(|ch| ch == 'r' || ch == 'R');
                 if w.expands {
                     option.push(j);
                 }
