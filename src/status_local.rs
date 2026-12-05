@@ -296,6 +296,7 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
         };
     }
     v["ranges"] = Value::Array(ranges);
+    v["task_states"] = json!(task_states(&conn, &v).map_err(sql)?);
     v["belt"] = Value::Array(crate::daemon::belt::read_belt(&conn).map_err(sql)?);
     v["next_work"] = next_work(&conn).map_err(sql)?;
     let (build, behind) = build_behind(&conn);
@@ -476,6 +477,77 @@ fn rows(conn: &Connection, sql: &str, p: impl rusqlite::Params) -> rusqlite::Res
         Ok(Value::Object(m))
     })?
     .collect()
+}
+
+/// The state key one event of a task's history changes it to (Issue 1406), from the events
+/// `makiba screen history` names: a start is in progress, a pull request opened in review, a
+/// stop for the person needs you, a failed launch, an anomaly or failed checks failed, a merge
+/// merged. Any other event changes nothing.
+fn state_of(kind: &str, payload: &Value) -> Option<&'static str> {
+    match kind {
+        "delegate_sent" | "belt_dispatched" => Some("in_progress"),
+        "pr_opened" => Some("in_review"),
+        "belt_stopped" => Some("needs_you"),
+        "worker_spawn_failed" | "anomaly_raised" => Some("failed"),
+        "ci_completed" if payload["status"] == "failed" => Some("failed"),
+        "pr_merged" => Some("merged"),
+        _ => None,
+    }
+}
+
+/// Issue 1406: the changes of state of each task this read lists (in `runs[]` or in
+/// `ranges[].items[]`), oldest first, one key per change (equal keys in a row are one), as
+/// `[{"task_id", "states"}]` by task id; a task with no such event has no entry. Ordered by
+/// `occurred_at`, then `id`: the monitor writes anomalies late, so ids are not the order of
+/// what happened.
+fn task_states(conn: &Connection, read: &Value) -> rusqlite::Result<Vec<Value>> {
+    let listed = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e["task_id"].as_str().map(String::from))
+            .collect()
+    };
+    let mut tasks = listed(&read["runs"]);
+    for r in read["ranges"].as_array().into_iter().flatten() {
+        tasks.extend(listed(&r["items"]));
+    }
+    tasks.sort();
+    tasks.dedup();
+    if tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let events = rows(
+        conn,
+        "SELECT r.task_id, e.kind, e.payload_json AS payload FROM events e
+         JOIN runs r ON r.id = e.run_id
+         WHERE r.task_id IN (SELECT value FROM json_each(?1))
+           AND e.kind IN ('delegate_sent', 'belt_dispatched', 'pr_opened', 'belt_stopped',
+                          'worker_spawn_failed', 'anomaly_raised', 'ci_completed', 'pr_merged')
+         ORDER BY e.occurred_at, e.id",
+        [json!(tasks).to_string()],
+    )?;
+    let mut by_task: std::collections::BTreeMap<String, Vec<&'static str>> = Default::default();
+    for e in &events {
+        let (Some(task), Some(kind)) = (e["task_id"].as_str(), e["kind"].as_str()) else {
+            continue;
+        };
+        let payload: Value = e["payload"]
+            .as_str()
+            .and_then(|p| serde_json::from_str(p).ok())
+            .unwrap_or(Value::Null);
+        let Some(state) = state_of(kind, &payload) else {
+            continue;
+        };
+        let states = by_task.entry(task.to_string()).or_default();
+        if states.last() != Some(&state) {
+            states.push(state);
+        }
+    }
+    Ok(by_task
+        .into_iter()
+        .map(|(task, states)| json!({"task_id": task, "states": states}))
+        .collect())
 }
 
 /// The runs not closed (Issue 168): a `failed` run stays until it is closed. A run waiting for

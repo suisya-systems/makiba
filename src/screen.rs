@@ -29,6 +29,8 @@ const JA: &str = include_str!("../roles/locale/screen/ja.tsv");
 /// 2 (Issue 721): `band` and `conv`, and `failures` holds the task failures only.
 /// 2, added (Issue 1262): each entry's `row` (title, detail, state key, state words, bar), the
 /// left column's `line`, `headings`, and `top.tiles` and `top.updated_words`, beside the words.
+/// 2, added (Issue 1406): a task entry's `row.bar` from the status read's `task_states`, and its
+/// `row.bar_more_words`.
 pub const INTERFACE: i64 = 2;
 
 /// The places of a range's items, in the order the band and the counts show them (screen.md 3.3).
@@ -203,6 +205,41 @@ fn row(title: Value, detail: Value, state: Option<&str>, state_words: Value, bar
     };
     json!({"title": title, "detail": detail, "state": state, "state_words": state_words,
            "age_words": null, "bar": bar})
+}
+
+/// The most cells of a task's history bar (Issue 1406); the newest are kept.
+const BAR_CELLS: usize = 16;
+
+/// Issue 1406: a task entry's history bar on its row: the task's changes of state the status
+/// read lists (`task_states`), then the row's own state when it differs from the last change, so
+/// the last cell is the state the row shows. At most `BAR_CELLS`, the newest kept, with the
+/// model's words for the cells left out in `bar_more_words`. Null when nothing is recorded.
+fn task_bar(c: &Ctx, row: &mut Value, task: Option<&str>) {
+    let states = task.and_then(|t| {
+        arr(&c.st["task_states"])
+            .iter()
+            .find(|e| e["task_id"] == t)
+            .map(|e| arr(&e["states"]))
+            .filter(|s| !s.is_empty())
+    });
+    let (bar, more) = match states {
+        None => (Value::Null, Value::Null),
+        Some(states) => {
+            let mut cells: Vec<Value> = states.to_vec();
+            if !row["state"].is_null() && cells.last() != Some(&row["state"]) {
+                cells.push(row["state"].clone());
+            }
+            let left_out = cells.len().saturating_sub(BAR_CELLS);
+            let more = if left_out > 0 {
+                json!(c.w.fill("list.more", &[n(left_out)]))
+            } else {
+                Value::Null
+            };
+            (json!(cells.split_off(left_out)), more)
+        }
+    };
+    row["bar"] = bar;
+    row["bar_more_words"] = more;
 }
 
 /// Issue 1262: a left-column line: its name, the count it shows, and its state.
@@ -1195,7 +1232,7 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
             let number = i["issue"]
                 .as_i64()
                 .map_or(Value::Null, |nr| json!(format!("#{nr}")));
-            let three = row(
+            let mut three = row(
                 title_of(&[&i["title"], &reference, &number]),
                 joined(&[reference.clone(), item_detail.clone()]),
                 if shows_anomaly {
@@ -1206,6 +1243,7 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
                 json!(words),
                 Value::Null,
             );
+            task_bar(c, &mut three, task);
             items.push((
                 rank,
                 c.ms(at).unwrap_or(0),
@@ -1716,13 +1754,14 @@ fn one_off(c: &Ctx) -> Value {
                 _ => "in_progress",
             };
             let task_v = json!(task);
-            let three = row(
+            let mut three = row(
                 title_of(&[&r["title"], &task_v]),
                 joined(&[title_of(&[&reference, &task_v]), kind_words.clone()]),
                 Some(row_state),
                 json!(words),
                 Value::Null,
             );
+            task_bar(c, &mut three, Some(task));
             let row = json!({
                 "task_id": task, "project": r["project"], "title": r["title"],
                 "ref": reference,
