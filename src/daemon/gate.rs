@@ -33,9 +33,10 @@
 //! under `human` the person is asked. Issue 694: a Rust source file outside a folder `tests` is
 //! an edited test, named by its path, when the pull request's own diff removes or rewrites a line
 //! inside a test item of the file at the merge base (Issue 928: a `#[cfg(test)]` module or item,
-//! or an item under `#[test]`); production lines alone, and added lines alone, are not. Not seen:
-//! a test module in a file of its own, an item under another test attribute (`#[tokio::test]`),
-//! and a test of another language kept outside a folder
+//! or an item under `#[test]`; Issue 965: or under an attribute whose path ends in `test`, such as
+//! `#[tokio::test]`, or a `cfg` or `cfg_attr` whose condition holds `test` outside `not(..)`);
+//! production lines alone, and added lines alone, are not. Not seen: a test module in a file of
+//! its own, an inner `#![cfg(test)]`, and a test of another language kept outside a folder
 //! `tests`.
 //!
 //! Test helpers (Issue 513, docs/design/helper-fix.md option D): no rule tells a helper repaired
@@ -1754,14 +1755,187 @@ fn unit_tests_edited(
     Ok(false)
 }
 
-/// The start of a test item's line: the attributes Issue 928 names.
-fn test_attribute(line: &str) -> bool {
-    let t = line.trim_start();
-    t.starts_with("#[cfg(test)]") || t.starts_with("#[test]")
+/// The start of a test item: the outer attribute that begins `text` (after blanks; it may go on
+/// over several lines) is a test attribute. Issue 928: `#[cfg(test)]` and `#[test]`. Issue 965:
+/// also an attribute whose path's last segment ends in `test` (`#[tokio::test]`, `#[rstest]`),
+/// a `#[cfg(..)]` whose predicate holds the identifier `test` (`all(test, ..)`, `any(test, ..)`),
+/// and a `#[cfg_attr(..)]` whose condition (its first argument) holds it. The predicate is read
+/// token by token (`AttrTokens`): an identifier whole, Unicode letters included (`test_utils`
+/// is not `test`), a string literal skipped, raw and prefixed ones too (`feature = "test"`), a
+/// comment skipped, and a `test` inside `not(..)` not counted (production-only code). Text it
+/// cannot read is no test attribute. An inner attribute (`#![..]`) is not one.
+fn test_attribute(text: &str) -> bool {
+    use AttrToken::{Punct, Word};
+    let mut tokens = AttrTokens { s: text, i: 0 };
+    if tokens.next() != Some(Punct('#')) || tokens.next() != Some(Punct('[')) {
+        return false;
+    }
+    // The path: identifiers joined by `::`, with an optional leading `::`.
+    let mut segments: Vec<&str> = Vec::new();
+    let mut tok = tokens.next();
+    while let Some(Word(_) | Punct(':')) = tok {
+        if let Some(Word(w)) = tok {
+            segments.push(w);
+        }
+        tok = tokens.next();
+    }
+    let Some(last) = segments.last() else {
+        return false;
+    };
+    if last.ends_with("test") {
+        return true;
+    }
+    let first_argument_only = match segments.as_slice() {
+        ["cfg"] => false,
+        ["cfg_attr"] => true,
+        _ => return false,
+    };
+    if tok != Some(Punct('(')) {
+        return false;
+    }
+    // The predicate: each open `(` with whether it is a `not(`.
+    let mut parens = vec![false];
+    let mut last_word = "";
+    for tok in tokens {
+        match tok {
+            Word(w) => {
+                if w == "test" && !parens.contains(&true) {
+                    return true;
+                }
+                last_word = w;
+                continue;
+            }
+            Punct('(') => parens.push(last_word == "not"),
+            Punct(')') => {
+                parens.pop();
+                if parens.is_empty() {
+                    return false;
+                }
+            }
+            Punct(',') if first_argument_only && parens.len() == 1 => return false,
+            Punct(']') => return false,
+            _ => {}
+        }
+        last_word = "";
+    }
+    false
+}
+
+/// A token of an attribute, as `AttrTokens` reads it.
+#[derive(Debug, PartialEq)]
+enum AttrToken<'a> {
+    /// An identifier (or a number), every non-ASCII character that is not whitespace included
+    /// (a Unicode letter or combining mark), a raw one without its `r#`.
+    Word(&'a str),
+    /// A string literal: plain, byte, C or raw.
+    Literal,
+    /// Any other character.
+    Punct(char),
+}
+
+/// The tokens of `s` from byte `i` on, for `test_attribute`: blanks and comments (line ones and
+/// nested block ones) are skipped. It ends at the end of the text, or inside a comment or a
+/// string that does not close.
+struct AttrTokens<'a> {
+    s: &'a str,
+    i: usize,
+}
+
+impl<'a> Iterator for AttrTokens<'a> {
+    type Item = AttrToken<'a>;
+
+    fn next(&mut self) -> Option<AttrToken<'a>> {
+        // Rust's whitespace: `char::is_whitespace` and the two direction marks.
+        let blank = |c: char| c.is_whitespace() || c == '\u{200E}' || c == '\u{200F}';
+        // Rust's punctuation is all ASCII, so outside strings and comments any other character
+        // that is not whitespace belongs to an identifier (a combining mark among them).
+        let word = |c: char| c.is_alphanumeric() || c == '_' || (!c.is_ascii() && !blank(c));
+        loop {
+            let rest = &self.s[self.i..];
+            let c = rest.chars().next()?;
+            if blank(c) {
+                self.i += c.len_utf8();
+                continue;
+            }
+            if rest.starts_with("//") {
+                self.i += rest.find('\n').unwrap_or(rest.len());
+                continue;
+            }
+            if rest.starts_with("/*") {
+                let (mut nest, mut j) = (0usize, 0usize);
+                loop {
+                    let r = &rest[j..];
+                    if r.starts_with("/*") {
+                        nest += 1;
+                        j += 2;
+                    } else if r.starts_with("*/") {
+                        nest -= 1;
+                        j += 2;
+                        if nest == 0 {
+                            break;
+                        }
+                    } else {
+                        j += r.chars().next()?.len_utf8();
+                    }
+                }
+                self.i += j;
+                continue;
+            }
+            if word(c) {
+                let len = rest.find(|c: char| !word(c)).unwrap_or(rest.len());
+                let (w, after) = rest.split_at(len);
+                // A raw identifier: `r#` and a word, read as that word (`r#test` is `test`).
+                if w == "r"
+                    && let Some(id) = after.strip_prefix('#')
+                {
+                    let n = id.find(|c: char| !word(c)).unwrap_or(id.len());
+                    if n > 0 {
+                        self.i += len + 1 + n;
+                        return Some(AttrToken::Word(&id[..n]));
+                    }
+                }
+                // A raw string: `r`, `br` or `cr`, then `#`s, then `"`, closed by `"` and as
+                // many `#`s; nothing in it is an escape.
+                if matches!(w, "r" | "br" | "cr") {
+                    let hashes = after.len() - after.trim_start_matches('#').len();
+                    if after[hashes..].starts_with('"') {
+                        let close = format!("\"{}", "#".repeat(hashes));
+                        let end = after[hashes + 1..].find(&close)?;
+                        self.i += len + hashes + 1 + end + close.len();
+                        return Some(AttrToken::Literal);
+                    }
+                }
+                self.i += len;
+                // `b"..."` and `c"..."`: the prefix of the string read next.
+                if matches!(w, "b" | "c") && after.starts_with('"') {
+                    continue;
+                }
+                return Some(AttrToken::Word(w));
+            }
+            if c == '"' {
+                let mut j = 1;
+                loop {
+                    let ch = rest[j..].chars().next()?;
+                    j += ch.len_utf8();
+                    if ch == '"' {
+                        break;
+                    }
+                    if ch == '\\' {
+                        j += rest[j..].chars().next()?.len_utf8();
+                    }
+                }
+                self.i += j;
+                return Some(AttrToken::Literal);
+            }
+            self.i += c.len_utf8();
+            return Some(AttrToken::Punct(c));
+        }
+    }
 }
 
 /// Issue 928: the test items of the Rust source `text`, each as its first and last line (1-based,
-/// inclusive): an item whose outer attribute `#[cfg(test)]` or `#[test]` begins a line of code,
+/// inclusive): an item whose outer test attribute (`test_attribute`: `#[cfg(test)]`, `#[test]`,
+/// and since Issue 965 `#[tokio::test]`, `#[cfg(all(test, ..))]` and the like) begins a line of code,
 /// from that line to its last token before what ends it: its `;` at the attribute's nesting
 /// depth, a line at that depth that begins another item (an attribute, or `pub`, `fn`, `mod`,
 /// `impl` and the like) while the item's last token so far is a `}` at that depth (Issue 971: a
@@ -1776,11 +1950,17 @@ fn test_attribute(line: &str) -> bool {
 fn test_items(text: &str) -> Vec<(usize, usize)> {
     let lines: Vec<&str> = text.lines().collect();
     let Some(items) = lex_test_items(text) else {
-        return lines
-            .iter()
-            .position(|l| test_attribute(l))
-            .map(|i| vec![(i + 1, usize::MAX)])
-            .unwrap_or_default();
+        // Issue 965: a line whose first non-blank is `#`, read with the text after it, so an
+        // attribute over several lines is seen and a blank line above it is no start.
+        let mut offset = 0;
+        for (n, l) in text.split_inclusive('\n').enumerate() {
+            let blank = l.len() - l.trim_start().len();
+            if l.trim_start().starts_with('#') && test_attribute(&text[offset + blank..]) {
+                return vec![(n + 1, usize::MAX)];
+            }
+            offset += l.len();
+        }
+        return Vec::new();
     };
     items
         .into_iter()
@@ -2037,8 +2217,9 @@ fn lex_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
 /// Issue 694: a Rust source file outside `tests/` that those filters keep is an edited test, named
 /// by its path, when the pull request's own diff of it removes or rewrites a line inside a test
 /// item of the file at the merge base (`unit_tests_edited`, Issue 928: `test_items`). Known
-/// limits: a test module in a file of its own, and an item under another test attribute (such as
-/// `#[cfg(all(test, ...))]` or `#[tokio::test]`), are not seen.
+/// limits: a test module in a file of its own, an inner `#![cfg(test)]`, and an item under a test
+/// attribute `test_attribute` does not read (Issue 965: such as `#[cfg(not(not(test)))]`), are
+/// not seen.
 /// Issue 1233 (design-tests-approval.md section 8): with a test commit, a declared path that `P`
 /// holds, whose entry the test commit changes, and that `head` does not hold as `base` does, is
 /// an edited test too, as a whole file; a declared file the test commit adds is not.
