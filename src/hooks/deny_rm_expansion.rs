@@ -1028,7 +1028,7 @@ fn walk(
                 for j in i..next.max(if bundles { read } else { next }) {
                     cover(j, covered);
                 }
-                if bundles && !listed && read != next {
+                if bundles && read != next {
                     stack.push((read, Some(k), true));
                 }
                 stack.push((next, Some(k), true));
@@ -1056,12 +1056,13 @@ fn walk(
 /// The short options of a wrapper that take a value, as the wrapper's getopt string has them: the
 /// letters whose value is required, then those whose value is optional (taken only from the rest
 /// of their own word). sudo 1.9, doas (OpenBSD), GNU env (coreutils 9.4), GNU xargs (findutils
-/// 4.9), nice, GNU time and bash's exec.
+/// 4.9), nice, GNU time and bash's exec. env's `-S` ends the bundle but its string is not passed
+/// over here: `env_readings` reads it, and the plain reading takes it for the program.
 fn takes_value(wrapper: &str) -> (&'static str, &'static str) {
     match wrapper {
         "sudo" => ("aCcDgpRrTtUu", "h"),
         "doas" => ("aCu", ""),
-        "env" => ("CSu", ""),
+        "env" => ("Cu", "S"),
         "xargs" => ("aEILnsPd", "eil"),
         "nice" => ("n", ""),
         "time" => ("fo", ""),
