@@ -461,6 +461,15 @@ fn propose(w: &StateWriter, actor: &str, args: &Value) -> Response {
             .as_bool()
             .ok_or_else(|| usage("design_first is true or false"))?,
     };
+    // Issue 1258: the Claude Code model every task of the range runs on; none: its default.
+    let model = match args.get("model") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(m)) => {
+            super::door::plain_name("model", m)?;
+            Some(m.clone())
+        }
+        Some(_) => return Err(usage("model is a model name")),
+    };
     let head = str_arg(args, "brief_head")?;
     if head.trim().is_empty() {
         return Err(usage("the brief head is not empty"));
@@ -506,14 +515,13 @@ fn propose(w: &StateWriter, actor: &str, args: &Value) -> Response {
             ],
         )?;
         let id = w.conn().last_insert_rowid();
-        event(
-            w,
-            "range_proposed",
-            actor,
-            None,
-            json!({"range_id": id, "project": slug, "replaces": replaces.as_ref().map(|g| g.id),
-                   "replaces_ignored": ignored, "design_first": design_first}),
-        )?;
+        let mut proposed = json!({"range_id": id, "project": slug,
+                                  "replaces": replaces.as_ref().map(|g| g.id),
+                                  "replaces_ignored": ignored, "design_first": design_first});
+        if let Some(m) = &model {
+            proposed["model"] = json!(m);
+        }
+        event(w, "range_proposed", actor, None, proposed)?;
         // A draft replaced by a newer draft ends now; an active or paused one at the approval.
         if let Some(old) = replaces.as_ref().filter(|g| g.status == "proposed") {
             end_range(w, old.id, "replaced", actor)?;
@@ -2456,9 +2464,16 @@ fn dispatch(
         params![task, id],
     )?;
     w.conn().execute(
-        "INSERT INTO run_launch (run_id, spawn_id, kind, agent, brief, worktree)
-         VALUES ((SELECT id FROM runs WHERE task_id = ?1), ?2, 'code', ?3, ?4, ?5)",
-        params![task, spawn, agent, brief(head, n), worktree],
+        "INSERT INTO run_launch (run_id, spawn_id, kind, agent, model, brief, worktree)
+         VALUES ((SELECT id FROM runs WHERE task_id = ?1), ?2, 'code', ?3, ?4, ?5, ?6)",
+        params![
+            task,
+            spawn,
+            agent,
+            model(w.conn(), id)?,
+            brief(head, n),
+            worktree
+        ],
     )?;
     let mut sent = json!({"task_id": task, "spawn_id": spawn, "kind": "code"});
     if design_first(w.conn(), id)? {
@@ -2485,6 +2500,19 @@ fn dispatch(
     }
     event(w, "belt_dispatched", "makibad", Some(&task), payload)?;
     Ok(task)
+}
+
+/// The model the range `id` was proposed with (Issue 1258): its `range_proposed`'s `model`, none
+/// when it names none.
+fn model(c: &Connection, id: i64) -> rusqlite::Result<Option<String>> {
+    c.query_row(
+        "SELECT json_extract(payload_json, '$.model') FROM events WHERE kind = 'range_proposed'
+           AND json_extract(payload_json, '$.range_id') = ?1 ORDER BY id LIMIT 1",
+        [id],
+        |r| r.get(0),
+    )
+    .optional()
+    .map(Option::flatten)
 }
 
 /// Whether the range `id` was proposed `design_first` (Issue 337): its `range_proposed` says so.
@@ -4293,6 +4321,7 @@ fn one_range(c: &Connection, id: i64) -> rusqlite::Result<Value> {
         },
     )?;
     v["design_first"] = json!(design_first(c, id)?);
+    v["model"] = json!(model(c, id)?);
     let read: Option<(i64, String, bool)> = c
         .query_row(
             "SELECT id, occurred_at, coalesce(json_extract(payload_json, '$.complete'), 0) = 1
