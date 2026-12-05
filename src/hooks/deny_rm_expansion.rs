@@ -17,7 +17,9 @@
 //! options, or after find's `-exec`. A path that `rm` reads from elsewhere (`xargs rm -rf` with
 //! no path, a `find -delete`) is not seen, and is passed by the person's decision on Issue 788:
 //! the sandbox limits where it can write. A command the reader cannot cut is refused only when
-//! it names `rm`.
+//! it names `rm`. The string of `env -S` (`--split-string`) is env's own arguments, not a shell
+//! body: beside the command's words, it is read as GNU env splits it, its `${NAME}` as
+//! expanding (Issue 852); a string it cannot cut is refused only when it names `rm`.
 
 use super::Refusal;
 use super::words;
@@ -280,16 +282,293 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
     };
     for c in &simple {
         let c: Vec<Word> = c.iter().map(|w| Word::read(&w.raw)).collect();
-        if let Some((rm, word)) = expanding_rm(&c) {
+        // The command's own words, then each reading of an `env -S` string beside them (Issue
+        // 852): the first that shows the act is refused.
+        let readings = env_readings(&c, 0);
+        let split = readings.as_ref().map(Vec::as_slice).unwrap_or(&[]);
+        for r in std::iter::once(&c).chain(split) {
+            if let Some((rm, word)) = expanding_rm(r) {
+                return Err(Refusal::new(
+                    LINE,
+                    rm,
+                    format!("a recursive rm whose path holds a variable, a command substitution, a glob, a brace expansion or a ~ can delete more than you made, and stops on a permission prompt; {INSTEAD}"),
+                )
+                .at(word));
+            }
+        }
+        if let Err(Uncut(text)) = readings
+            && names_rm(&text)
+        {
             return Err(Refusal::new(
                 LINE,
-                rm,
-                format!("a recursive rm whose path holds a variable, a command substitution, a glob, a brace expansion or a ~ can delete more than you made, and stops on a permission prompt; {INSTEAD}"),
-            )
-            .at(word));
+                text,
+                format!(
+                    "the command cannot be read as the shell cuts it, and it names rm; {INSTEAD}"
+                ),
+            ));
         }
     }
     Ok(())
+}
+
+/// An `env -S` string this hook cannot cut as env does, or env strings nested too deep: the
+/// text it could not read.
+struct Uncut(String);
+
+/// How deep `env -S` strings are read inside each other.
+const ENV_DEPTH: usize = 8;
+
+/// The readings of command `c` through each `env` at a place where a command starts whose
+/// options carry an `-S` (`--split-string`) string: the words before that env, then the
+/// program env runs with its arguments, the string's words among them as env splits them.
+/// Each reading is read again for an env -S inside it.
+fn env_readings(c: &[Word], depth: usize) -> Result<Vec<Vec<Word>>, Uncut> {
+    let found: Vec<usize> = starts(c).into_iter().map(|(s, _)| s).collect();
+    let mut out = Vec::new();
+    for k in 0..c.len() {
+        // An env on a chain of wrappers walks on exactly as a walk from env itself.
+        if basename(&c[k].text) != "env" || !found.contains(&name_at(c, k)) {
+            continue;
+        }
+        let Some(program) = env_program(&c[k + 1..])? else {
+            continue;
+        };
+        if depth >= ENV_DEPTH {
+            let shown: Vec<&str> = c.iter().map(|w| w.raw.as_str()).collect();
+            return Err(Uncut(shown.join(" ")));
+        }
+        let mut reading = c[..k].to_vec();
+        reading.extend(program);
+        let deeper = env_readings(&reading, depth + 1)?;
+        out.push(reading);
+        out.extend(deeper);
+    }
+    Ok(out)
+}
+
+/// The program word of env and the words after it, walking env's arguments `args` as GNU env's
+/// getopt does (the first word that is no option ends the options, then assignments), with each
+/// `-S` string put in its place as env splits it; `None` when no `-S` was met or env runs no
+/// program.
+fn env_program(args: &[Word]) -> Result<Option<Vec<Word>>, Uncut> {
+    let mut args = args.to_vec();
+    let mut split = false;
+    let mut i = 0;
+    while let Some(w) = args.get(i) {
+        let t = w.text.clone();
+        if t == "--" {
+            i += 1;
+            break;
+        }
+        // The string an `-S` here takes: the rest of this word, or the next word.
+        let mut string: Option<(String, bool, usize)> = None;
+        if let Some(long) = t.strip_prefix("--") {
+            let (name, value) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (long, None),
+            };
+            let prefix = |full: &str| !name.is_empty() && full.starts_with(name);
+            if prefix("split-string") {
+                string = match value {
+                    Some(v) => Some((v.to_string(), w.expands, 1)),
+                    None => args.get(i + 1).map(|n| (n.text.clone(), n.expands, 2)),
+                };
+                if string.is_none() {
+                    return Ok(None);
+                }
+            } else if value.is_none() && (prefix("unset") || prefix("chdir")) {
+                i += 2;
+                continue;
+            } else {
+                i += 1;
+                continue;
+            }
+        } else if t.starts_with('-') {
+            let letters: Vec<char> = t.chars().skip(1).collect();
+            let mut skip = 1;
+            for (at, ch) in letters.iter().enumerate() {
+                let rest: String = letters[at + 1..].iter().collect();
+                match ch {
+                    'u' | 'C' => {
+                        if rest.is_empty() {
+                            skip = 2;
+                        }
+                        break;
+                    }
+                    'S' => {
+                        string = if rest.is_empty() {
+                            args.get(i + 1).map(|n| (n.text.clone(), n.expands, 2))
+                        } else {
+                            Some((rest, w.expands, 1))
+                        };
+                        if string.is_none() {
+                            return Ok(None);
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if string.is_none() {
+                i += skip;
+                continue;
+            }
+        } else {
+            break;
+        }
+        if let Some((text, outer, taken)) = string {
+            let pieces = env_string(&text, outer)?;
+            args.splice(i..(i + taken).min(args.len()), pieces);
+            split = true;
+        }
+    }
+    while args.get(i).is_some_and(|w| w.text.contains('=')) {
+        i += 1;
+    }
+    if !split || i >= args.len() {
+        return Ok(None);
+    }
+    Ok(Some(args.split_off(i)))
+}
+
+/// The words of an `env -S` string as GNU env (coreutils 9.4) splits it: blanks separate;
+/// `'...'` is literal but for `\'` and `\\`; outside single quotes the escapes `\' \" \\ \# \$`
+/// and `\n \t \f \v \r` are their characters, `\_` is a blank in double quotes and separates
+/// outside them, `\c` ends the string outside double quotes, and `${NAME}` is env's variable;
+/// `#` at a word's start begins a comment. Every other form env refuses, running nothing, and
+/// so is `Uncut` here. A word expands when it holds a `${NAME}`, or when `outer`: the string
+/// word itself held an expansion of the shell's, whose place among the words is not known.
+fn env_string(s: &str, outer: bool) -> Result<Vec<Word>, Uncut> {
+    let lost = || Uncut(s.to_string());
+    let c: Vec<char> = s.chars().collect();
+    let mut out = Vec::new();
+    let mut cur: Option<(String, bool)> = None;
+    let end = |out: &mut Vec<Word>, cur: &mut Option<(String, bool)>| {
+        if let Some((text, expands)) = cur.take() {
+            out.push(Word {
+                raw: text.clone(),
+                text,
+                expands: expands || outer,
+                ..Word::default()
+            });
+        }
+    };
+    // The character an escape `\e` stands for, outside single quotes.
+    let escape = |e: char| match e {
+        '\'' | '"' | '\\' | '#' | '$' => Some(e),
+        'n' => Some('\n'),
+        't' => Some('\t'),
+        'f' => Some('\u{c}'),
+        'v' => Some('\u{b}'),
+        'r' => Some('\r'),
+        _ => None,
+    };
+    // `${NAME}` at `c[i]`, a `$`: the index after it.
+    let variable = |i: usize| -> Option<usize> {
+        if c.get(i + 1) != Some(&'{') {
+            return None;
+        }
+        let mut j = i + 2;
+        if !c
+            .get(j)
+            .is_some_and(|f| f.is_ascii_alphabetic() || *f == '_')
+        {
+            return None;
+        }
+        while c
+            .get(j)
+            .is_some_and(|f| f.is_ascii_alphanumeric() || *f == '_')
+        {
+            j += 1;
+        }
+        (c.get(j) == Some(&'}')).then_some(j + 1)
+    };
+    let mut i = 0;
+    while i < c.len() {
+        match c[i] {
+            ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}' => {
+                end(&mut out, &mut cur);
+                i += 1;
+            }
+            '#' if cur.is_none() => break,
+            '\'' => {
+                let w = cur.get_or_insert_with(Default::default);
+                i += 1;
+                loop {
+                    match c.get(i) {
+                        None => return Err(lost()),
+                        Some('\'') => break,
+                        Some('\\') if matches!(c.get(i + 1), Some('\'' | '\\')) => {
+                            w.0.push(c[i + 1]);
+                            i += 2;
+                        }
+                        Some(&x) => {
+                            w.0.push(x);
+                            i += 1;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            '"' => {
+                cur.get_or_insert_with(Default::default);
+                i += 1;
+                loop {
+                    let w = cur.as_mut().ok_or_else(lost)?;
+                    match c.get(i) {
+                        None => return Err(lost()),
+                        Some('"') => break,
+                        Some('\\') => {
+                            let e = *c.get(i + 1).ok_or_else(lost)?;
+                            let ch = if e == '_' {
+                                ' '
+                            } else {
+                                escape(e).ok_or_else(lost)?
+                            };
+                            w.0.push(ch);
+                            i += 2;
+                        }
+                        Some('$') => {
+                            let next = variable(i).ok_or_else(lost)?;
+                            w.0.extend(&c[i..next]);
+                            w.1 = true;
+                            i = next;
+                        }
+                        Some(&x) => {
+                            w.0.push(x);
+                            i += 1;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            '\\' => {
+                let e = *c.get(i + 1).ok_or_else(lost)?;
+                i += 2;
+                match e {
+                    '_' => end(&mut out, &mut cur),
+                    'c' => break,
+                    _ => cur
+                        .get_or_insert_with(Default::default)
+                        .0
+                        .push(escape(e).ok_or_else(lost)?),
+                }
+            }
+            '$' => {
+                let next = variable(i).ok_or_else(lost)?;
+                let w = cur.get_or_insert_with(Default::default);
+                w.0.extend(&c[i..next]);
+                w.1 = true;
+                i = next;
+            }
+            x => {
+                cur.get_or_insert_with(Default::default).0.push(x);
+                i += 1;
+            }
+        }
+    }
+    end(&mut out, &mut cur);
+    Ok(out)
 }
 
 /// Whether `text` holds a token whose name is `rm`: the text cut at blanks and the shell's
