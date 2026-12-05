@@ -142,13 +142,12 @@ impl Org {
         org
     }
 
-    /// The open Issues the stand-in answers, replaced.
+    /// The open Issues the stand-in answers, replaced whole by a rename, so that no reader sees
+    /// a part of the file.
     fn answer_open(&self, issues: &[Value]) {
-        std::fs::write(
-            self.answers.join("issue-open.json"),
-            Value::Array(issues.to_vec()).to_string(),
-        )
-        .unwrap();
+        let part = self.answers.join("issue-open.json.part");
+        std::fs::write(&part, Value::Array(issues.to_vec()).to_string()).unwrap();
+        std::fs::rename(&part, self.answers.join("issue-open.json")).unwrap();
     }
 
     fn conn(&self) -> Connection {
@@ -388,7 +387,11 @@ fn a_dispatched_candidate_whose_goal_clause_line_turned_unreadable_reads_dispatc
         std::thread::sleep(Duration::from_millis(20));
     }
 
+    // A read still under way would record the old line: the belt is dropped first (its reads are
+    // stopped, not recorded), and a new one reads the changed answer.
+    drop(belt);
     org.answer_open(&[issue(41, BARE)]);
+    let mut belt = Belt::from_env(clones.path().to_path_buf());
     let since = org.newest();
     let read = org.read(&mut belt, id, since);
     let body: String = org
