@@ -3963,15 +3963,18 @@ fn admit(
                 .filter(|(_, open)| *open == Some(true))
                 .map(|(r, _)| r.as_str())
                 .collect();
+            // An open dependency a merged pull request built is met, as the triage scan takes it
+            // out (Issue 835): the range leaves it out as `built_by_merged_pr` above.
             let waiting: Vec<i64> = deps
                 .into_iter()
-                .filter(|d| {
-                    open.contains_key(d)
-                        || f.views
-                            .get(d)
-                            .cloned()
-                            .flatten()
-                            .is_none_or(|v| v["state"].as_str() != Some("CLOSED"))
+                .filter(|d| match open.get(d) {
+                    Some(i) => i[BUILT_KEY].as_i64().is_none(),
+                    None => f
+                        .views
+                        .get(d)
+                        .cloned()
+                        .flatten()
+                        .is_none_or(|v| v["state"].as_str() != Some("CLOSED")),
                 })
                 .collect();
             // With `design_ahead`, a candidate whose every open dependency is a task of the range

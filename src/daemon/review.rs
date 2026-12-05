@@ -357,7 +357,15 @@ pub fn snapshot(
         .filter(|n| !n.is_empty())
         .map(|n| String::from_utf8_lossy(n).into_owned())
         .collect();
-    let rules = super::review_rules::for_change(&gitdir, workplace, &snap.base, &snap.changed)?;
+    // Issue 1045: a design round reads a note, not a diff, so its rules are those of the files
+    // the note names as well as of any the committed change touches.
+    let mut touched = snap.changed.clone();
+    if let Some(n) = note {
+        touched.extend(super::review_rules::named_paths(n, workplace));
+        touched.sort();
+        touched.dedup();
+    }
+    let rules = super::review_rules::for_change(&gitdir, workplace, &snap.base, &touched)?;
     // The tree is the worker's: a path of these names there (a link out of the folder, say) is
     // removed, and the file is made new, never written through what was there.
     let write = |name: &str, bytes: &[u8]| -> Result<(), String> {
@@ -885,11 +893,20 @@ pub fn findings(text: &str) -> Option<[i64; 3]> {
 
 /// The reader's prompt. A diff round's `question` (the review call's note, Issue 551) is shown to
 /// the reader as the question of the worker or the secretary who asked for the round, and the
-/// answer is asked to address it. A diff round with `rules` names the rules file (Issue 1010).
+/// answer is asked to address it. A round with `rules` names the rules file (Issue 1010; a design
+/// round too, Issue 1045).
 fn prompt(design: bool, question: Option<&str>, rules: bool, refactor: Option<&str>) -> String {
     if design {
+        // Issue 1045: the rules of the files the design names, as a diff round gets them.
+        let rules = if rules {
+            format!(
+                " The repository's path rules that apply to the files this design names or its committed change touches (the rules an agent reading or editing those files is given) are in {RULES_FILE} here: read it, and list as a finding any part of the design that breaks one."
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "The file {NOTE_FILE} in this folder is a design for a change to the repository whose tree is this folder. Verify it against the repository: check that every file, function, flag, path and behaviour it relies on exists and works as the design assumes, and that the design reaches its stated goal without gaps. {CUT} {FORM}"
+            "The file {NOTE_FILE} in this folder is a design for a change to the repository whose tree is this folder. Verify it against the repository: check that every file, function, flag, path and behaviour it relies on exists and works as the design assumes, and that the design reaches its stated goal without gaps.{rules} {CUT} {FORM}"
         )
     } else {
         let asked = match question {
