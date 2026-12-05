@@ -289,9 +289,9 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
         return Ok(());
     }
     let Ok(simple) = words::simple_commands(&command) else {
-        // Also an rm as an env -S string spells it: words parted by `\_`, a name assembled from
-        // `${NAME}` (`r${E}m`, Issue 852).
-        if names_rm(&command) || names_rm(&unbraced(&command.replace("\\_", " "))) {
+        // Also an rm as an env -S string may spell it (Issue 852): such a command is refused
+        // when rm is a word of it in any of those spellings.
+        if names_rm(&command) || spells_rm(&command) {
             return Err(Refusal::new(
                 LINE,
                 command.clone(),
@@ -718,6 +718,28 @@ fn names_rm(text: &str) -> bool {
         .split(|c: char| c.is_whitespace() || "`;|&()<>".contains(c))
         .map(|t| t.replace(['\\', '\'', '"'], ""))
         .any(|t| basename(&t) == "rm")
+}
+
+/// Whether `text`, which the reader could not cut, holds rm as a word once env's `\_` is a
+/// blank, `${...}` are left out (`r${E}m`), quotes and backslashes are taken out, and the text
+/// is split at every character that is no letter, digit or `_` (`--split-string=rm`, `/bin/rm`);
+/// the value glued to a short `-S` counts as a word too (`-S'rm`, `-iSrm`). It refuses more
+/// than `names_rm` (a mere mention of rm beside an unread heredoc), on purpose: a form the
+/// hook cannot read falls to the refusing side.
+fn spells_rm(text: &str) -> bool {
+    let plain =
+        unbraced(&text.replace("\\\n", "").replace("\\_", " ")).replace(['\\', '\'', '"'], "");
+    let names = |t: &str| {
+        t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|p| p == "rm")
+    };
+    plain.split_whitespace().any(|w| {
+        let glued = w
+            .strip_prefix('-')
+            .filter(|r| !r.starts_with('-'))
+            .and_then(|r| r.find('S').map(|k| &r[k + 1..]));
+        names(w) || glued.is_some_and(names)
+    })
 }
 
 /// The index after the expansion that starts at `chars[i]` (`$` or a backtick); `i + 1` for a
