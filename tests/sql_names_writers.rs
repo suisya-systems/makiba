@@ -5,8 +5,9 @@
 //! reaches the ledger without being SQL text:
 //!
 //! - the `kind` of each `NewEvent { .. }` (a Rust writer);
-//! - the value bound to `kind = ?N` in an SQL string: the element N-1 of the first parameter list
-//!   (`params![..]`, or `[..]` as an argument) after the string.
+//! - the value bound to `kind = ?N` in an SQL string: the element N-1 of the parameter list
+//!   (`params![..]`, or `[..]` as an argument) of the call that holds the string, or of the first
+//!   call of the statement prepared from it (`let st = c.prepare(..)?; st.query_map([..], ..)`).
 //!
 //! A value is resolved to kinds through what fills it: a string literal; each branch of an `if` or
 //! a `match` (every branch must resolve); a `const` (by its module, else its own file, else the
@@ -14,7 +15,8 @@
 //! fn or closure (the argument at its position in each call of that definition); a name bound by a
 //! `for` over an array or by a `let` (a tuple `let` takes the element at the name's position of
 //! each branch); a field `x.kind` (each `kind` of the struct literals of the same file whose struct
-//! has a `kind: &str` field). A value it cannot resolve is reported and fails the test, as a kind
+//! has a `kind: &str` field). A `mut` binding or parameter is not followed: it may be assigned
+//! again. A value it cannot resolve is reported and fails the test, as a kind
 //! that is not an event kind of `src/spec.rs` does.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,6 +51,8 @@ struct Def {
     /// The byte of `fn` or of `let`.
     start: usize,
     params: Vec<String>,
+    /// Whether each parameter is `mut`: it may be assigned again in the body.
+    mutable: Vec<bool>,
     /// The body: a block's braces, or a closure's expression.
     body: (usize, usize),
     closure: bool,
@@ -256,6 +260,12 @@ fn bound_name(s: &str) -> String {
     s.to_string()
 }
 
+/// Whether a parameter or a pattern element binds its name `mut`.
+fn is_mut(s: &str) -> bool {
+    let s = s.split(':').next().unwrap_or("").trim();
+    s.trim_start_matches('&').trim().starts_with("mut ")
+}
+
 fn line_of(text: &str, pos: usize) -> usize {
     text[..pos].matches('\n').count() + 1
 }
@@ -339,19 +349,17 @@ fn defs_of(mask: &str) -> Vec<Def> {
         let Some(body) = first_brace(mask, close + 1, mask.len()) else {
             continue;
         };
-        let mut params: Vec<String> = split_top(mask, open + 1, close, b',')
-            .into_iter()
-            .map(|(a, b)| bound_name(&mask[a..b]))
-            .filter(|p| !p.is_empty())
-            .collect();
+        let (mut params, mut mutable) = params_of(mask, open + 1, close);
         let method = params.first().is_some_and(|p| p == "self");
         if method {
             params.remove(0);
+            mutable.remove(0);
         }
         out.push(Def {
             name: m[1].to_string(),
             start: m.get(0).unwrap().start(),
             params,
+            mutable,
             body: (body, close_of(mask, body)),
             closure: false,
             scope_end: mask.len(),
@@ -364,11 +372,7 @@ fn defs_of(mask: &str) -> Vec<Def> {
         let Some(close) = mask[open + 1..].find('|').map(|e| open + 1 + e) else {
             continue;
         };
-        let params = split_top(mask, open + 1, close, b',')
-            .into_iter()
-            .map(|(a, b)| bound_name(&mask[a..b]))
-            .filter(|p| !p.is_empty())
-            .collect();
+        let (params, mutable) = params_of(mask, open + 1, close);
         let after = trim(mask, close + 1, mask.len()).0;
         let body = if mask[after..].starts_with("->") {
             let brace = first_brace(mask, after, mask.len()).unwrap_or(after);
@@ -383,6 +387,7 @@ fn defs_of(mask: &str) -> Vec<Def> {
             name: m[1].to_string(),
             start,
             params,
+            mutable,
             body,
             closure: true,
             scope_end: enclosing_block(mask, start).1,
@@ -392,8 +397,19 @@ fn defs_of(mask: &str) -> Vec<Def> {
     out
 }
 
+/// The names of the parameters of `mask[a..b]`, and whether each is `mut`.
+fn params_of(mask: &str, a: usize, b: usize) -> (Vec<String>, Vec<bool>) {
+    split_top(mask, a, b, b',')
+        .into_iter()
+        .map(|(x, y)| (bound_name(&mask[x..y]), is_mut(&mask[x..y])))
+        .filter(|(p, _)| !p.is_empty())
+        .unzip()
+}
+
 /// Where a name is bound for a place: what fills it.
 enum Binding {
+    /// A `mut` binding: it may be assigned again, so its first value is not its only one.
+    Mutable,
     /// Parameter `index` of the definition `def` of file `file`.
     Param {
         file: usize,
@@ -413,16 +429,16 @@ enum Binding {
     },
 }
 
-/// The position of `name` in a pattern: `None` when the pattern is the name itself.
-fn in_pattern(pat: &str, name: &str) -> Option<Option<usize>> {
+/// The position of `name` in a pattern (`None` when the pattern is the name itself), and whether
+/// it is bound `mut`.
+fn in_pattern(pat: &str, name: &str) -> Option<(Option<usize>, bool)> {
     let p = pat.trim();
     if let Some(inner) = p.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
-        return inner
-            .split(',')
-            .position(|e| bound_name(e) == name)
-            .map(Some);
+        let elems: Vec<&str> = inner.split(',').collect();
+        let i = elems.iter().position(|e| bound_name(e) == name)?;
+        return Some((Some(i), is_mut(elems[i])));
     }
-    (bound_name(p) == name).then_some(None)
+    (bound_name(p) == name).then(|| (None, is_mut(p)))
 }
 
 impl Src {
@@ -447,15 +463,16 @@ impl Src {
                 && pos < d.body.1
                 && let Some(index) = d.params.iter().position(|p| p == name)
             {
-                take(
-                    d.start,
+                let b = if d.mutable[index] {
+                    Binding::Mutable
+                } else {
                     Binding::Param {
                         file: fi,
                         def: di,
                         index,
-                    },
-                    &mut best,
-                );
+                    }
+                };
+                take(d.start, b, &mut best);
             }
         }
         let fr = Regex::new(r"\bfor\s+(\w+|\([^)]*\))\s+in\s").unwrap();
@@ -464,7 +481,7 @@ impl Src {
             if at.start() >= pos {
                 break;
             }
-            let Some(index) = in_pattern(&m[1], name) else {
+            let Some((index, _)) = in_pattern(&m[1], name) else {
                 continue;
             };
             let Some(brace) = first_brace(mask, at.end(), mask.len()) else {
@@ -475,27 +492,29 @@ impl Src {
                 take(at.start(), Binding::For { iter, index }, &mut best);
             }
         }
-        let lr = Regex::new(r"\blet\s+(?:mut\s+)?(\w+|\([^=;]*?\))\s*(?::[^=;]*)?=[^=>]").unwrap();
+        let lr =
+            Regex::new(r"\blet\s+((?:mut\s+)?(?:\w+|\([^=;]*?\)))\s*(?::[^=;]*)?=[^=>]").unwrap();
         for m in lr.captures_iter(mask) {
             let at = m.get(0).unwrap();
             if at.start() >= pos {
                 break;
             }
-            let Some(index) = in_pattern(&m[1], name) else {
+            let Some((index, mutable)) = in_pattern(&m[1], name) else {
                 continue;
             };
             let from = at.end() - 1;
             let end = statement_end(mask, from);
             let (ba, bb) = enclosing_block(mask, at.start());
             if end < pos && ba <= pos && pos < bb {
-                take(
-                    at.start(),
+                let b = if mutable {
+                    Binding::Mutable
+                } else {
                     Binding::Let {
                         value: (from, end),
                         index,
-                    },
-                    &mut best,
-                );
+                    }
+                };
+                take(at.start(), b, &mut best);
             }
         }
         best.map(|(_, b)| b)
@@ -620,8 +639,13 @@ impl Src {
             "todo!",
         ]
         .iter()
-        .any(|w| s.starts_with(w))
-            || a == b
+        .any(|w| {
+            if w.ends_with('!') {
+                s.starts_with(w)
+            } else {
+                word(w)
+            }
+        }) || a == b
         {
             return;
         }
@@ -753,6 +777,10 @@ impl Src {
         let f = &self.files[fi];
         match self.binding(fi, pos, name) {
             None => fail(into, format!("{name:?} is bound nowhere this reader reads")),
+            Some(Binding::Mutable) => fail(
+                into,
+                format!("{name:?} is a mutable binding: it may be assigned another kind"),
+            ),
             Some(Binding::Param { file, def, index }) => {
                 let calls = self.calls(file, def);
                 let d = &self.files[file].defs[def];
@@ -940,7 +968,6 @@ impl Src {
         let mut found = Found::default();
         let writer = Regex::new(r"\bNewEvent\s*\{").unwrap();
         let bound = Regex::new(r"(?i)\bkind\s*=\s*\?(\d+)").unwrap();
-        let list = Regex::new(r"params!\s*\[|[(,]\s*\[").unwrap();
         for (fi, f) in self.files.iter().enumerate() {
             let mask = &f.mask;
             for m in writer.find_iter(mask) {
@@ -963,14 +990,12 @@ impl Src {
                     let n: usize = cap[1].parse().unwrap();
                     let site = f.place(o);
                     found.bound.push(site.clone());
-                    let (_, end) = enclosing_block(mask, o);
-                    let Some(l) = list.find(&mask[c..end]) else {
+                    let Some(open) = params_list(mask, o) else {
                         found
                             .unresolved
                             .push(format!("{site}: no parameter list follows kind = ?{n}"));
                         continue;
                     };
-                    let open = c + l.end() - 1;
                     let close = close_of(mask, open);
                     match split_top(mask, open + 1, close, b',').get(n - 1) {
                         Some((a, b)) => self.resolve(fi, *a, *b, 0, &site, &mut found),
@@ -983,6 +1008,74 @@ impl Src {
         }
         found
     }
+}
+
+/// The `(` or `[` that holds `at`, or, when none does inside its statement, where the statement
+/// starts.
+fn holder(mask: &str, at: usize) -> Result<usize, usize> {
+    let bytes = mask.as_bytes();
+    let mut depth = 0;
+    let mut i = at;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b')' | b']' | b'}' => depth += 1,
+            b'(' | b'[' if depth == 0 => return Ok(i),
+            b'{' | b';' if depth == 0 => return Err(i + 1),
+            b'(' | b'[' | b'{' => depth -= 1,
+            _ => {}
+        }
+    }
+    Err(0)
+}
+
+/// The `[` of the parameter list `mask[a..b]` is (`[..]`, or `params![..]` with any path).
+fn list_open(mask: &str, a: usize, b: usize) -> Option<usize> {
+    let (a, b) = trim(mask, a, b);
+    let s = &mask[a..b];
+    if s.starts_with('[') {
+        return Some(a);
+    }
+    let m = Regex::new(r"^(?:\w+::)*params!\s*\[").unwrap().find(s)?;
+    Some(a + m.end() - 1)
+}
+
+/// The `[` of the parameter list bound to the SQL string at `o`: a later argument of the call that
+/// holds the string, or of a call that holds that call (the string of a `format!`); else, when the
+/// string's statement is `let NAME = ..` (a prepared statement), a list argument of the first
+/// `NAME.method(..)` call after that statement in its block. Another query's list is never taken.
+fn params_list(mask: &str, o: usize) -> Option<usize> {
+    let mut at = o;
+    let start = loop {
+        match holder(mask, at) {
+            Ok(p) => {
+                let args = split_top(mask, p + 1, close_of(mask, p), b',');
+                let k = args.iter().position(|(x, y)| *x <= at && at < *y)?;
+                if let Some(l) = args[k + 1..]
+                    .iter()
+                    .find_map(|(x, y)| list_open(mask, *x, *y))
+                {
+                    return Some(l);
+                }
+                at = p;
+            }
+            Err(s) => break s,
+        }
+    };
+    let stmt = trim(mask, start, mask.len()).0;
+    let name = Regex::new(r"^let\s+(?:mut\s+)?(\w+)\s*(?::[^=;]*)?=")
+        .unwrap()
+        .captures(&mask[stmt..])?[1]
+        .to_string();
+    let end = statement_end(mask, stmt);
+    let block_end = enclosing_block(mask, stmt).1;
+    let call = Regex::new(&format!(r"\b{name}\s*\.\s*\w+\s*\("))
+        .unwrap()
+        .find(&mask[end..block_end])?;
+    let p = end + call.end() - 1;
+    split_top(mask, p + 1, close_of(mask, p), b',')
+        .into_iter()
+        .find_map(|(x, y)| list_open(mask, x, y))
 }
 
 /// The value of the top-level `kind` field of the struct literal whose braces are at `open` and
@@ -1270,6 +1363,7 @@ mod tests {
 #[test]
 fn a_misspelt_or_unresolved_kind_is_reported() {
     let bad = |files: &[(&str, &str)]| failures(&Src::of(files).read());
+    let mut missed = Vec::new();
     let listed = bad(&[(
         "src/a.rs",
         r#"fn f(w: &W) { w.append_event(&NewEvent { kind: "run_closed", ..Default::default() }); }"#,
@@ -1309,11 +1403,31 @@ fn g(w: &W, r: &R) { ev(w, r.name()); }"#,
             r#"fn ev(w: &W, kind: &str) { w.append_event(&NewEvent { kind, ..Default::default() }); }"#,
             "ev has no call",
         ),
+        // A `let mut` may be assigned again: it is not followed (diff review round 1).
+        (
+            r#"fn f(w: &W) { let mut kind = "run_closed"; kind = "run_closd"; w.append_event(&NewEvent { kind, ..Default::default() }); }"#,
+            "is a mutable binding",
+        ),
+        // A name that starts with `return` is a name, not a branch that leaves.
+        (
+            r#"fn f(w: &W, flag: bool, return_kind: &str) { w.append_event(&NewEvent { kind: if flag { "run_closed" } else { return_kind }, ..Default::default() }); }"#,
+            "f has no call",
+        ),
+        // The list bound is the one of the statement prepared from the string, not the next list
+        // of the block.
+        (
+            r#"fn f(c: &C) { let mut a = c.prepare("SELECT 1 FROM events WHERE kind = ?1")?; c.query_row("SELECT 2", ["run_closed"], g); a.query_map(["run_closd"], g); }"#,
+            "\"run_closd\" is no event kind",
+        ),
+        (
+            r#"fn f(c: &C) { c.query_row("SELECT 1 FROM events WHERE kind = ?1", x, g); c.query_row("SELECT 2", ["run_closed"], g); }"#,
+            "no parameter list follows kind = ?1",
+        ),
     ] {
         let out = bad(&[("src/a.rs", text)]);
-        assert!(
-            out.iter().any(|l| l.contains(why)),
-            "{text}\nexpected {why:?} in {out:?}"
-        );
+        if !out.iter().any(|l| l.contains(why)) {
+            missed.push(format!("{text}\nexpected {why:?} in {out:?}"));
+        }
     }
+    assert!(missed.is_empty(), "{}", missed.join("\n\n"));
 }
