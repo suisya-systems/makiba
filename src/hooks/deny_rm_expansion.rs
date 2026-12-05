@@ -48,8 +48,11 @@ struct Word {
     tilde: bool,
     /// The word's tilde prefix was closed by an unquoted `/`: it expands.
     tilde_done: bool,
-    /// A word of an `env -S` string, not one the shell cut: never a find clause's end.
-    env_piece: bool,
+    /// 0 for a word the shell cut; for a word of an `env -S` string, how deep that string was
+    /// read (1 for a string among the shell's words). It ends a find clause only when it is no
+    /// deeper than the find's own word: a `;` an env splits inside a clause is that clause's
+    /// argument.
+    level: usize,
     /// A word of an `env -S` string made only of unquoted `${NAME}`: env drops it when the
     /// variables are unset.
     vanish: bool,
@@ -338,7 +341,7 @@ fn env_readings(c: &[Word], depth: usize, out: &mut Vec<Vec<Word>>, uncut: &mut 
         // variables are unset left out before the program.
         let mut first: Option<Vec<String>> = None;
         for vanish in [false, true] {
-            let program = match env_program(&c[k + 1..], vanish) {
+            let program = match env_program(&c[k + 1..], vanish, depth + 1) {
                 Ok(Some(program)) => program,
                 Ok(None) => continue,
                 Err(e) => {
@@ -368,7 +371,7 @@ fn env_readings(c: &[Word], depth: usize, out: &mut Vec<Vec<Word>>, uncut: &mut 
 /// getopt does (the first word that is no option ends the options, then assignments), with each
 /// `-S` string put in its place as env splits it; `None` when no `-S` was met or env runs no
 /// program.
-fn env_program(args: &[Word], vanish: bool) -> Result<Option<Vec<Word>>, Uncut> {
+fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<Word>>, Uncut> {
     let mut args = args.to_vec();
     let mut split = false;
     let mut i = 0;
@@ -386,6 +389,13 @@ fn env_program(args: &[Word], vanish: bool) -> Result<Option<Vec<Word>>, Uncut> 
             args.remove(i);
             continue;
         }
+        // Before the program every vanishing word is gone, an option's value among them.
+        if vanish && t.starts_with('-') {
+            while args.get(i + 1).is_some_and(|n| n.vanish) {
+                args.remove(i + 1);
+            }
+        }
+        let w = &args[i];
         // The string an `-S` here takes: the rest of this word, or the next word.
         let mut string: Option<(String, bool, usize)> = None;
         if let Some(long) = t.strip_prefix("--") {
@@ -443,7 +453,7 @@ fn env_program(args: &[Word], vanish: bool) -> Result<Option<Vec<Word>>, Uncut> 
             break;
         }
         if let Some((text, outer, taken)) = string {
-            let pieces = env_string(&text, outer)?;
+            let pieces = env_string(&text, outer, level)?;
             args.splice(i..(i + taken).min(args.len()), pieces);
             split = true;
         }
@@ -471,7 +481,7 @@ fn env_program(args: &[Word], vanish: bool) -> Result<Option<Vec<Word>>, Uncut> 
 /// `#` at a word's start begins a comment. Every other form env refuses, running nothing, and
 /// so is `Uncut` here. A word expands when it holds a `${NAME}`, or when `outer`: the string
 /// word itself held an expansion of the shell's, whose place among the words is not known.
-fn env_string(s: &str, outer: bool) -> Result<Vec<Word>, Uncut> {
+fn env_string(s: &str, outer: bool, level: usize) -> Result<Vec<Word>, Uncut> {
     // The text kept for `names_rm`, with env's word separator `\_` as a blank.
     let lost = || Uncut(s.replace("\\_", " "));
     let c: Vec<char> = s.chars().collect();
@@ -485,7 +495,7 @@ fn env_string(s: &str, outer: bool) -> Result<Vec<Word>, Uncut> {
                 raw: text.clone(),
                 text,
                 expands: expands || outer,
-                env_piece: true,
+                level,
                 vanish: !fixed,
                 ..Word::default()
             });
@@ -753,6 +763,7 @@ fn starts_walk(c: &[Word], wrappers: &mut Vec<usize>) -> Vec<(usize, bool)> {
     let first = walk(c, 0, wrappers);
     let mut found = vec![(first, false)];
     if c.get(first).is_some_and(|w| basename(&w.text) == "find") {
+        let level = c[first].level;
         let mut j = first + 1;
         while let Some(w) = c.get(j) {
             j += 1;
@@ -762,7 +773,7 @@ fn starts_walk(c: &[Word], wrappers: &mut Vec<usize>) -> Vec<(usize, bool)> {
                 found.push((walk(c, j, wrappers), true));
                 while j < c.len() {
                     j += 1;
-                    if clause_end(c, j - 1) {
+                    if clause_end(c, j - 1, level) {
                         break;
                     }
                 }
@@ -787,19 +798,24 @@ fn find_operands(p: &str) -> usize {
     }
 }
 
-/// Whether word `j` of `c` ends a find clause: a `;`, or a `+` right after `{}`; neither
-/// expanding.
-fn clause_end(c: &[Word], j: usize) -> bool {
+/// Whether word `j` of `c` ends a find clause of a find whose word is at `level`: a `;`, or a
+/// `+` right after `{}`; neither expanding, nor split by an env deeper than the find.
+fn clause_end(c: &[Word], j: usize, level: usize) -> bool {
     let w = &c[j];
     !w.expands
-        && !w.env_piece
+        && w.level <= level
         && (w.text == ";" || (w.text == "+" && j > 0 && c[j - 1].text == "{}" && !c[j - 1].expands))
 }
 
 /// The recursive rm of command `c` whose path expands, if there is one: the rm as written, and
 /// the path that expands.
 fn expanding_rm(c: &[Word]) -> Option<(String, String)> {
-    for (s, clause) in starts(c) {
+    let found = starts(c);
+    let level = found
+        .first()
+        .and_then(|(f, _)| c.get(*f))
+        .map_or(0, |w| w.level);
+    for (s, clause) in found {
         let Some(name) = c.get(s) else { continue };
         if basename(&name.text) != "rm" {
             continue;
@@ -809,7 +825,7 @@ fn expanding_rm(c: &[Word]) -> Option<(String, String)> {
         let mut expanding = None;
         let mut end = c.len();
         for (j, w) in c.iter().enumerate().skip(s + 1) {
-            if clause && clause_end(c, j) {
+            if clause && clause_end(c, j, level) {
                 end = j;
                 break;
             }
