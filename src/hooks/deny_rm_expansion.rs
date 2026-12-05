@@ -22,7 +22,9 @@
 //! options, or after find's `-exec`. A path that `rm` reads from elsewhere (`xargs rm -rf` with
 //! no path, a `find -delete`) is not seen, and is passed by the person's decision on Issue 788:
 //! the sandbox limits where it can write. A command the reader cannot cut is refused only when
-//! it names `rm`.
+//! it names `rm`. The string of `env -S` (`--split-string`) is env's own arguments, not a shell
+//! body: beside the command's words, it is read as GNU env splits it, its `${NAME}` as
+//! expanding (Issue 852); a string it cannot cut is refused only when it names `rm`.
 
 use super::Refusal;
 use super::words;
@@ -52,6 +54,14 @@ struct Word {
     /// A tilde prefix of the word was closed by an unquoted `/` (or `:` in an assignment-shaped
     /// word's value): it expands.
     tilde_done: bool,
+    /// 0 for a word the shell cut; for a word of an `env -S` string, how deep that string was
+    /// read (1 for a string among the shell's words). It ends a find clause only when it is no
+    /// deeper than the find's own word: a `;` an env splits inside a clause is that clause's
+    /// argument.
+    level: usize,
+    /// The word holds an unquoted parameter, substitution, glob or brace expansion: the shell
+    /// may cut it into several words.
+    splits: bool,
     /// A quote or escape has stood in the word.
     quoted: bool,
     /// The word's `NAME=` or `NAME+=`, all unquoted, has been read: bash reads it as an
@@ -64,6 +74,9 @@ struct Word {
     /// or a substitution (also in double quotes) or a brace expansion, or it holds an unquoted
     /// one anywhere, whose value the shell splits into words.
     lead: bool,
+    /// The word holds an unquoted ANSI-C quote `$'...'`, which this reader does not decode: it
+    /// counts as expanding, as a possible option and as a possible rm name (Issue 852).
+    ansi: bool,
 }
 
 impl Word {
@@ -110,6 +123,13 @@ impl Word {
                                 let next = expansion(&chars, i);
                                 w.lead |= w.text.is_empty() && (next > i + 1 || chars[i] == '`');
                                 w.expands |= next > i + 1 || chars[i] == '`';
+                                // `"$@"` and `"${a[@]}"` give a word for each element, and any
+                                // but the first may start with `-` (`"x$@"`).
+                                let e: String = chars[i..next].iter().collect();
+                                let many = multiword(&e);
+                                w.splits |= many;
+                                w.lead |= many;
+                                w.inner_ansi(&e);
                                 w.text.extend(&chars[i..next]);
                                 i = next;
                             }
@@ -123,13 +143,21 @@ impl Word {
                 }
                 '$' | '`' => {
                     let next = expansion(&chars, i);
+                    if c == '$' && chars.get(i + 1) == Some(&'\'') {
+                        w.ansi = true;
+                        w.lead = true;
+                        w.expands = true;
+                    }
                     w.lead |= next > i + 1 || c == '`';
+                    w.splits |= next > i + 1 || c == '`';
                     w.expands |= next > i + 1 || c == '`';
+                    w.inner_ansi(&chars[i..next].iter().collect::<String>());
                     w.text.extend(&chars[i..next]);
                     i = next;
                 }
                 '*' | '?' | '[' => {
                     w.expands = true;
+                    w.splits = true;
                     w.text.push(c);
                     i += 1;
                 }
@@ -145,7 +173,17 @@ impl Word {
             w.expands = true;
         }
         w.lead |= braces.first() == Some(&0);
+        w.splits |= !braces.is_empty();
         w
+    }
+
+    /// An ANSI-C quote inside the parameter expansion `e` (`${E:-$'env'}`) counts as one of the
+    /// word's own.
+    fn inner_ansi(&mut self, e: &str) {
+        if e.starts_with("${") && e.contains("$'") {
+            self.ansi = true;
+            self.lead = true;
+        }
     }
 
     /// A quoted or escaped character joins the word: a tilde prefix holding it stays literal.
@@ -223,6 +261,15 @@ impl Word {
         }
         opens
     }
+}
+
+/// Whether the expansion `e`, in double quotes, may give a word for each element: it holds `$@`,
+/// or a `${...}` body holds `@` anywhere (`"${@}"`, `"${@:1}"`, `"${a[@]}"`, `"${v:-$@}"`). The
+/// text is not read further: a length (`"${#a[@]}"`), a transformation (`"${v@Q}"`) or a literal
+/// `@` in a default counts too, a false refusal accepted where quoting inside a parameter's body
+/// cannot be read for sure.
+fn multiword(e: &str) -> bool {
+    e.contains("$@") || e.find("${").is_some_and(|k| e[k..].contains('@'))
 }
 
 /// Whether `text` is a shell name: a letter or `_`, then letters, digits and `_`.
@@ -317,7 +364,9 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
         return Ok(());
     }
     let Ok(simple) = words::simple_commands(&command) else {
-        if names_rm(&command) {
+        // Also an rm as an env -S string may spell it (Issue 852): such a command is refused
+        // when rm is a word of it in any of those spellings.
+        if may_name_rm(&command) {
             return Err(Refusal::new(
                 LINE,
                 command.clone(),
@@ -330,16 +379,440 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
     };
     for c in &simple {
         let c: Vec<Word> = c.iter().map(|w| Word::read(&w.raw)).collect();
-        if let Some((rm, word)) = expanding_rm(&c) {
+        // An ANSI-C quote, which this reader does not decode, may hide the program where a
+        // command starts (`$'\x72m' -rf "$X"`, `env $'-S...'`), or an option of a wrapper before
+        // its program (`env --$'split-string=...'`): such a command is one the hook cannot read
+        // (Issue 852). An ANSI-C quote among a program's arguments is a literal word.
+        let raw: Vec<&str> = c.iter().map(|w| w.raw.as_str()).collect();
+        let raw = raw.join(" ");
+        if hides(&c, |w| w.ansi) {
             return Err(Refusal::new(
                 LINE,
-                rm,
-                format!("a recursive rm whose path holds a variable, a command substitution, a glob, a brace expansion or a ~ can delete more than you made, and stops on a permission prompt; {INSTEAD}"),
-            )
-            .at(word));
+                raw,
+                format!(
+                    "the command cannot be read as the shell cuts it, and it names rm; {INSTEAD}"
+                ),
+            ));
+        }
+        // The command's own words, then each reading of an `env -S` string beside them (Issue
+        // 852): the first that shows the act is refused.
+        let mut readings = Vec::new();
+        let mut uncut = Vec::new();
+        env_readings(&c, 0, &mut readings, &mut uncut);
+        for r in std::iter::once(&c).chain(&readings) {
+            if let Some((rm, word)) = expanding_rm(r) {
+                return Err(Refusal::new(
+                    LINE,
+                    rm,
+                    format!("a recursive rm whose path holds a variable, a command substitution, a glob, a brace expansion or a ~ can delete more than you made, and stops on a permission prompt; {INSTEAD}"),
+                )
+                .at(word));
+            }
+        }
+        if let Some(Uncut(text, _)) = uncut
+            .into_iter()
+            .find(|Uncut(t, always)| *always || may_name_rm(t))
+        {
+            return Err(Refusal::new(
+                LINE,
+                text,
+                format!(
+                    "the command cannot be read as the shell cuts it, and it names rm; {INSTEAD}"
+                ),
+            ));
         }
     }
     Ok(())
+}
+
+/// Whether a word of `c` for which `unknown` holds stands where it may hide what runs: where a
+/// command starts, or after a wrapper and before the program the wrapper runs (one of its options
+/// or their values). Among a program's arguments such a word is only an argument.
+fn hides(c: &[Word], unknown: impl Fn(&Word) -> bool) -> bool {
+    let mut wrappers = Vec::new();
+    let found = starts_walk(c, &mut wrappers);
+    (0..c.len()).any(|j| {
+        unknown(&c[j])
+            && (found.iter().any(|(s, _)| *s == j)
+                || wrappers
+                    .iter()
+                    .any(|&k| k < j && !found.iter().any(|(s, _)| (k..j).contains(s))))
+    })
+}
+
+/// An `env -S` string this hook cannot cut as env does, or env strings nested too deep: the
+/// text it could not read.
+/// The second field: refused whatever the text names.
+struct Uncut(String, bool);
+
+/// How deep `env -S` strings are read inside each other.
+const ENV_DEPTH: usize = 8;
+
+/// The readings of command `c` through each `env` that a walk to a command start passes over as
+/// a wrapper, added to `out`: the words before that env, then the program env runs with its
+/// arguments as env's own option grammar finds it, the words of an `-S` (`--split-string`)
+/// string among them as env splits them. Each reading is read again for an env -S inside it. A string
+/// that cannot be cut goes to `uncut`, and the other readings are still made.
+fn env_readings(c: &[Word], depth: usize, out: &mut Vec<Vec<Word>>, uncut: &mut Vec<Uncut>) {
+    let mut wrappers = Vec::new();
+    starts_walk(c, &mut wrappers);
+    for k in wrappers {
+        if basename(&c[k].text) != "env" {
+            continue;
+        }
+        let program = match env_program(&c[k + 1..], depth + 1) {
+            Ok(Some(program)) => program,
+            Ok(None) => continue,
+            Err(e) => {
+                uncut.push(e);
+                continue;
+            }
+        };
+        if depth >= ENV_DEPTH {
+            let shown: Vec<&str> = c.iter().map(|w| w.raw.as_str()).collect();
+            uncut.push(Uncut(shown.join(" "), false));
+            continue;
+        }
+        let mut reading = c[..k].to_vec();
+        reading.extend(program);
+        env_readings(&reading, depth + 1, out, uncut);
+        out.push(reading);
+    }
+}
+
+/// The program word of env and the words after it, walking env's arguments `args` as GNU env's
+/// getopt does (the first word that is no option ends the options, then assignments), with each
+/// `-S` string put in its place as env splits it; `None` when env runs no program.
+fn env_program(args: &[Word], level: usize) -> Result<Option<Vec<Word>>, Uncut> {
+    // env's whole argv as written: a string the hook cannot read is judged with it, since the
+    // rm may stand outside the string.
+    let whole: Vec<&str> = args.iter().map(|w| w.raw.as_str()).collect();
+    let whole = whole.join(" ");
+    let ansi = args.iter().any(|w| w.ansi);
+    // A word in env's option place whose expansion may decide env's options: an option word
+    // that may start with `-` (`env "${S:--S}" 'rm ...'`, `env -S '${OPT}'`), or the value of
+    // `-u` or `-C` that the shell may split (`env -u $OPT ...`, `OPT='FOO -S'`) or env may drop
+    // (`-u ${V}`). One that env expands is refused whatever the argv names; one the shell
+    // expands, when the argv may name rm.
+    let unread = |w: &Word, value: bool| {
+        let unsure = if value || w.level > 0 {
+            w.level > 0 || w.splits
+        } else if let Some(o) = w.text.strip_prefix('-') {
+            // An expansion among the option letters or in a long option's name may give any
+            // option; one in the value glued to `-u`, `-C`, `-S` or `--name=` only by splitting.
+            let name = match o.strip_prefix('-') {
+                Some(long) => long.split('=').next().unwrap_or(long),
+                None => o.find(['u', 'C', 'S']).map_or(o, |k| &o[..k]),
+            };
+            name.contains(['$', '`']) || w.splits
+        } else {
+            w.lead
+        };
+        let refused = w.level > 0 || may_name_rm(&whole);
+        (w.expands && unsure && refused).then(|| Uncut(whole.clone(), w.level > 0))
+    };
+    let mut args = args.to_vec();
+    let mut i = 0;
+    while let Some(w) = args.get(i) {
+        let t = w.text.clone();
+        // An assignment ends env's options.
+        if assignment(w) {
+            break;
+        }
+        if let Some(e) = unread(w, false) {
+            return Err(e);
+        }
+        if t == "--" {
+            i += 1;
+            break;
+        }
+        // A lone `-` is no option to getopt: it ends the options.
+        if t == "-" {
+            break;
+        }
+        // The string an `-S` here takes: the rest of this word, or the next word.
+        let mut string: Option<(String, bool, usize)> = None;
+        if let Some(long) = t.strip_prefix("--") {
+            let (name, value) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (long, None),
+            };
+            let prefix = |full: &str| !name.is_empty() && full.starts_with(name);
+            if prefix("split-string") {
+                string = match value {
+                    Some(v) => Some((v.to_string(), w.expands, 1)),
+                    None => args.get(i + 1).map(|n| (n.text.clone(), n.expands, 2)),
+                };
+                if string.is_none() {
+                    return Ok(None);
+                }
+            } else if value.is_none() && (prefix("unset") || prefix("chdir")) {
+                if let Some(e) = args.get(i + 1).and_then(|v| unread(v, true)) {
+                    return Err(e);
+                }
+                i += 2;
+                continue;
+            } else {
+                i += 1;
+                continue;
+            }
+        } else if t.starts_with('-') {
+            let letters: Vec<char> = t.chars().skip(1).collect();
+            let mut skip = 1;
+            for (at, ch) in letters.iter().enumerate() {
+                let rest: String = letters[at + 1..].iter().collect();
+                match ch {
+                    'u' | 'C' => {
+                        if rest.is_empty() {
+                            if let Some(e) = args.get(i + 1).and_then(|v| unread(v, true)) {
+                                return Err(e);
+                            }
+                            skip = 2;
+                        }
+                        break;
+                    }
+                    'S' => {
+                        string = if rest.is_empty() {
+                            args.get(i + 1).map(|n| (n.text.clone(), n.expands, 2))
+                        } else {
+                            Some((rest, w.expands, 1))
+                        };
+                        if string.is_none() {
+                            return Ok(None);
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if string.is_none() {
+                i += skip;
+                continue;
+            }
+        } else {
+            break;
+        }
+        if let Some((text, outer, taken)) = string {
+            let unread = || {
+                Uncut(
+                    unbraced(&format!("{} {whole}", text.replace("\\_", " "))),
+                    false,
+                )
+            };
+            // An ANSI-C quote in env's argv is not decoded here: the string cannot be read.
+            if ansi {
+                return Err(unread());
+            }
+            let Ok(pieces) = env_string(&text, outer, level) else {
+                return Err(unread());
+            };
+            args.splice(i..(i + taken).min(args.len()), pieces);
+        }
+    }
+    // After the options, env takes one lone `-` as `-i`.
+    if args.get(i).is_some_and(|w| w.text == "-") {
+        i += 1;
+    }
+    while args.get(i).is_some_and(|w| w.text.contains('=')) {
+        i += 1;
+    }
+    // A reading also with no split: env's own option grammar (`--un FOO`, `-iu FOO`) finds a
+    // program the shell-level walk may miss.
+    let program = args.split_off(i);
+    if program.is_empty() {
+        return Ok(None);
+    }
+    // A word env expands where a command starts or a wrapper reads its options (`${CMD} -rf`,
+    // `nice ${CMD} -rf`, `sudo ${U} rm`) may be rm or anything, and one that is empty leaves the
+    // next word in its place: the argv is one the hook cannot read, whatever it names.
+    if hides(&program, |w| w.level > 0 && w.expands) {
+        return Err(Uncut(whole, true));
+    }
+    // A string split here that names rm and runs a nested env or a find, which this reader does
+    // not follow to the end: refused as one the hook cannot read (a false refusal is accepted
+    // there, a miss is not).
+    let shown = unbraced(&whole.replace("\\_", " "));
+    if program.iter().any(|w| w.level == level) && names_rm(&shown) && unmodelled(&program) {
+        return Err(Uncut(shown, false));
+    }
+    Ok(Some(program))
+}
+
+/// `text` with every `${...}` left out: the name env may make of it when the variables are empty.
+fn unbraced(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(open) = rest.find("${") {
+        out.push_str(&rest[..open]);
+        match rest[open..].find('}') {
+            Some(close) => rest = &rest[open + close + 1..],
+            None => {
+                rest = &rest[open..];
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether the program env runs, `c`, holds a form this reader does not follow to the end: a
+/// nested env passed over as a wrapper, or a find where a command starts.
+fn unmodelled(c: &[Word]) -> bool {
+    let mut wrappers = Vec::new();
+    let found = starts_walk(c, &mut wrappers);
+    wrappers.iter().any(|&k| basename(&c[k].text) == "env")
+        || found
+            .iter()
+            .any(|(s, _)| c.get(*s).is_some_and(|w| basename(&w.text) == "find"))
+}
+
+/// The words of an `env -S` string as GNU env (coreutils 9.4) splits it: blanks separate;
+/// `'...'` is literal but for `\'` and `\\`; outside single quotes the escapes `\' \" \\ \# \$`
+/// and `\n \t \f \v \r` are their characters, `\_` is a blank in double quotes and separates
+/// outside them, `\c` ends the string outside double quotes, and `${NAME}` is env's variable;
+/// `#` at a word's start begins a comment. Every other form env refuses, running nothing, and
+/// so is `Uncut` here. A word expands when it holds a `${NAME}`, or when `outer`: the string
+/// word itself held an expansion of the shell's, whose place among the words is not known.
+fn env_string(s: &str, outer: bool, level: usize) -> Result<Vec<Word>, Uncut> {
+    // The text kept for `names_rm`, with env's word separator `\_` as a blank.
+    let lost = || Uncut(unbraced(&s.replace("\\_", " ")), false);
+    let c: Vec<char> = s.chars().collect();
+    let mut out = Vec::new();
+    // The word so far: its text, and whether it holds a `${NAME}`.
+    let mut cur: Option<(String, bool)> = None;
+    let end = |out: &mut Vec<Word>, cur: &mut Option<(String, bool)>| {
+        if let Some((text, expands)) = cur.take() {
+            // Issue 846's mark: the word may start with `-` once expanded, when it starts with
+            // env's `${NAME}` (in or out of double quotes; env splits no value), or when the
+            // shell expanded something in the string at a place not known.
+            let lead = outer || (expands && text.starts_with("${"));
+            out.push(Word {
+                raw: text.clone(),
+                text,
+                expands: expands || outer,
+                level,
+                lead,
+                ..Word::default()
+            });
+        }
+    };
+    // The character an escape `\e` stands for, outside single quotes.
+    let escape = |e: char| match e {
+        '\'' | '"' | '\\' | '#' | '$' => Some(e),
+        'n' => Some('\n'),
+        't' => Some('\t'),
+        'f' => Some('\u{c}'),
+        'v' => Some('\u{b}'),
+        'r' => Some('\r'),
+        _ => None,
+    };
+    // `${NAME}` at `c[i]`, a `$`: the index after it.
+    let variable = |i: usize| -> Option<usize> {
+        if c.get(i + 1) != Some(&'{') {
+            return None;
+        }
+        let mut j = i + 2;
+        if !c
+            .get(j)
+            .is_some_and(|f| f.is_ascii_alphabetic() || *f == '_')
+        {
+            return None;
+        }
+        while c
+            .get(j)
+            .is_some_and(|f| f.is_ascii_alphanumeric() || *f == '_')
+        {
+            j += 1;
+        }
+        (c.get(j) == Some(&'}')).then_some(j + 1)
+    };
+    let mut i = 0;
+    while i < c.len() {
+        match c[i] {
+            ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}' => {
+                end(&mut out, &mut cur);
+                i += 1;
+            }
+            '#' if cur.is_none() => break,
+            '\'' => {
+                let w = cur.get_or_insert_with(Default::default);
+                i += 1;
+                loop {
+                    match c.get(i) {
+                        None => return Err(lost()),
+                        Some('\'') => break,
+                        Some('\\') if matches!(c.get(i + 1), Some('\'' | '\\')) => {
+                            w.0.push(c[i + 1]);
+                            i += 2;
+                        }
+                        Some(&x) => {
+                            w.0.push(x);
+                            i += 1;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            '"' => {
+                cur.get_or_insert_with(Default::default);
+                i += 1;
+                loop {
+                    let w = cur.as_mut().ok_or_else(lost)?;
+                    match c.get(i) {
+                        None => return Err(lost()),
+                        Some('"') => break,
+                        Some('\\') => {
+                            let e = *c.get(i + 1).ok_or_else(lost)?;
+                            let ch = if e == '_' {
+                                ' '
+                            } else {
+                                escape(e).ok_or_else(lost)?
+                            };
+                            w.0.push(ch);
+                            i += 2;
+                        }
+                        Some('$') => {
+                            let next = variable(i).ok_or_else(lost)?;
+                            w.0.extend(&c[i..next]);
+                            w.1 = true;
+                            i = next;
+                        }
+                        Some(&x) => {
+                            w.0.push(x);
+                            i += 1;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            '\\' => {
+                let e = *c.get(i + 1).ok_or_else(lost)?;
+                i += 2;
+                match e {
+                    '_' => end(&mut out, &mut cur),
+                    'c' => break,
+                    _ => {
+                        let w = cur.get_or_insert_with(Default::default);
+                        w.0.push(escape(e).ok_or_else(lost)?);
+                    }
+                }
+            }
+            '$' => {
+                let next = variable(i).ok_or_else(lost)?;
+                let w = cur.get_or_insert_with(Default::default);
+                w.0.extend(&c[i..next]);
+                w.1 = true;
+                i = next;
+            }
+            x => {
+                cur.get_or_insert_with(Default::default).0.push(x);
+                i += 1;
+            }
+        }
+    }
+    end(&mut out, &mut cur);
+    Ok(out)
 }
 
 /// Whether `text` holds a token whose name is `rm`: the text cut at blanks and the shell's
@@ -350,6 +823,34 @@ fn names_rm(text: &str) -> bool {
         .split(|c: char| c.is_whitespace() || "`;|&()<>".contains(c))
         .map(|t| t.replace(['\\', '\'', '"'], ""))
         .any(|t| basename(&t) == "rm")
+}
+
+/// Whether `text`, which the hook could not read, may name rm: `names_rm`, `spells_rm`, or an
+/// ANSI-C quote `$'...'`, which the hook does not decode (`$'\x72m'`).
+fn may_name_rm(text: &str) -> bool {
+    names_rm(text) || spells_rm(text) || text.contains("$'")
+}
+
+/// Whether `text`, which the reader could not cut, holds rm as a word once env's `\_` is a
+/// blank, `${...}` are left out (`r${E}m`), quotes and backslashes are taken out, and the text
+/// is split at every character that is no letter, digit or `_` (`--split-string=rm`, `/bin/rm`);
+/// the value glued to a short `-S` counts as a word too (`-S'rm`, `-iSrm`). It refuses more
+/// than `names_rm` (a mere mention of rm beside an unread heredoc), on purpose: a form the
+/// hook cannot read falls to the refusing side.
+fn spells_rm(text: &str) -> bool {
+    let plain =
+        unbraced(&text.replace("\\\n", "").replace("\\_", " ")).replace(['\\', '\'', '"'], "");
+    let names = |t: &str| {
+        t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|p| p == "rm")
+    };
+    plain.split_whitespace().any(|w| {
+        let glued = w
+            .strip_prefix('-')
+            .filter(|r| !r.starts_with('-'))
+            .and_then(|r| r.find('S').map(|k| &r[k + 1..]));
+        names(w) || glued.is_some_and(names)
+    })
 }
 
 /// The index after the expansion that starts at `chars[i]` (`$` or a backtick); `i + 1` for a
@@ -431,14 +932,17 @@ fn assignment(w: &Word) -> bool {
 }
 
 /// The index of the command's name in `c`, from `from`: past assignments, the words of
-/// `SKIPPED` with their options, and `xargs` with its options.
-fn name_at(c: &[Word], from: usize) -> usize {
+/// `SKIPPED` with their options, and `xargs` with its options. It notes in `wrappers` the index
+/// of each word it passes over as a wrapper (a word of `SKIPPED` or `xargs`), not its options
+/// or their values.
+fn walk(c: &[Word], from: usize, wrappers: &mut Vec<usize>) -> usize {
     let mut i = from;
     while let Some(w) = c.get(i) {
         let base = basename(&w.text);
         if assignment(w) {
             i += 1;
         } else if SKIPPED.contains(&base) || base == "xargs" {
+            wrappers.push(i);
             i += 1;
             while let Some(o) = c.get(i) {
                 if o.text.starts_with('-') && o.text.len() > 1 {
@@ -473,32 +977,48 @@ fn name_at(c: &[Word], from: usize) -> usize {
 /// predicate's operands (GNU find's `-D`, bfs's `-xattrname`), so neither an operand nor a
 /// clause's own word is passed over.
 fn starts(c: &[Word]) -> Vec<(usize, bool)> {
-    let first = name_at(c, 0);
+    starts_walk(c, &mut Vec::new())
+}
+
+/// `starts`, noting in `wrappers` each wrapper word its walks pass over (see `walk`).
+fn starts_walk(c: &[Word], wrappers: &mut Vec<usize>) -> Vec<(usize, bool)> {
+    let first = walk(c, 0, wrappers);
     let mut found = vec![(first, false)];
     if c.get(first).is_some_and(|w| basename(&w.text) == "find") {
         for (j, w) in c.iter().enumerate().skip(first + 1) {
             if matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
-                found.push((name_at(c, j + 1), true));
+                found.push((walk(c, j + 1, wrappers), true));
             }
         }
     }
     found
 }
 
-/// Whether word `j` of `c` ends a find clause: a `;`, or a `+` right after `{}`; neither
-/// expanding.
-fn clause_end(c: &[Word], j: usize) -> bool {
+/// Whether word `j` of `c` ends a find clause of a find whose word is at `level`: a `;`, or a
+/// `+` right after `{}`; neither expanding, nor split by an env deeper than the find.
+fn clause_end(c: &[Word], j: usize, level: usize) -> bool {
     let w = &c[j];
     !w.expands
-        && (w.text == ";" || (w.text == "+" && j > 0 && c[j - 1].text == "{}" && !c[j - 1].expands))
+        && w.level <= level
+        && (w.text == ";"
+            || (w.text == "+"
+                && j > 0
+                && c[j - 1].text == "{}"
+                && !c[j - 1].expands
+                && c[j - 1].level <= level))
 }
 
 /// The recursive rm of command `c` whose path expands, if there is one: the rm as written, and
 /// the path that expands.
 fn expanding_rm(c: &[Word]) -> Option<(String, String)> {
-    for (s, clause) in starts(c) {
+    let found = starts(c);
+    let level = found
+        .first()
+        .and_then(|(f, _)| c.get(*f))
+        .map_or(0, |w| w.level);
+    for (s, clause) in found {
         let Some(name) = c.get(s) else { continue };
-        if basename(&name.text) != "rm" {
+        if basename(&name.text) != "rm" && !name.ansi {
             continue;
         }
         let mut recursive = false;
@@ -508,14 +1028,16 @@ fn expanding_rm(c: &[Word]) -> Option<(String, String)> {
         let mut paths = Vec::new();
         let mut end = c.len();
         for (j, w) in c.iter().enumerate().skip(s + 1) {
-            if clause && clause_end(c, j) {
+            if clause && clause_end(c, j, level) {
                 end = j;
                 break;
             }
             if options && w.text == "--" {
                 options = false;
             } else if options && w.text.starts_with("--") {
-                recursive |= w.text == "--recursive";
+                // GNU rm takes any prefix of `--recursive` from `--r` on (no other long option
+                // of rm starts with `r`).
+                recursive |= w.text.len() >= 3 && "--recursive".starts_with(w.text.as_str());
                 if w.expands {
                     option.push(j);
                 }
