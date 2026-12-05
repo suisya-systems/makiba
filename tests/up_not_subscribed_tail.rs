@@ -9,7 +9,8 @@
 //! `terminal.list` and refuses every other method. makibad is kept alive and not subscribed by
 //! the debug build's hold point `tick` (`makibad.hold-at`, src/daemon/crash.rs), which stops its
 //! loop before the first receive. Before that, an `approval-key.log` that is a folder makes it
-//! write one known line. The 20 s bound of `up` has no seam to shorten it, so this test waits it.
+//! write one known line. `up`'s bound is shortened to 1 s by `MAKIBA_UP_SUBSCRIBE_SECS` (Issue
+//! 1061), so this test does not wait 20 s.
 
 mod common;
 
@@ -117,6 +118,7 @@ impl Setup {
             .env("MAKIBA_PORT", "0")
             .env("MAKIBA_SHARE_DIR", self.path("share"))
             .env("MAKIBA_PERSON_KEY", self.path("config/person.key"))
+            .env("MAKIBA_UP_SUBSCRIBE_SECS", "1")
             .env("MAKIBA_DOCS_DIR", self.path("docs"))
             .env("MAKIBA_WORKERS_DIR", self.path("workers"))
             .env("MAKIBA_REPOS_DIR", self.path("repos"))
@@ -143,7 +145,7 @@ fn up_whose_makibad_is_not_subscribed_prints_the_log_tail() {
     );
     let ctx = || format!("up said:\n{said}\nmakibad.log:\n{}", s.log());
     assert!(!out.status.success(), "up succeeded: {}", ctx());
-    let Some(at) = said.find("not subscribed to the base after 20 s") else {
+    let Some(at) = said.find("not subscribed to the base after 1 s") else {
         panic!("up did not say makibad is not subscribed: {}", ctx());
     };
     let after = &said[at..];

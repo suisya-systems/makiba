@@ -216,6 +216,20 @@ pub(crate) fn daemon_running(dir: &Path) -> Result<bool, Failure> {
     }
 }
 
+/// The test seam (Issue 1061, spec section 2): how long, in whole seconds, `up` waits for the
+/// `makibad` it started to be subscribed to the base. Nothing in makiba sets it.
+pub const SUBSCRIBE_SECS_ENV: &str = "MAKIBA_UP_SUBSCRIBE_SECS";
+
+/// The bound `up` waits for makibad's subscription: `SUBSCRIBE_SECS_ENV` when it is a whole
+/// number from 1 to 20 (the seam only shortens it), else 20.
+fn subscribe_bound() -> u64 {
+    std::env::var(SUBSCRIBE_SECS_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| (1..=20).contains(s))
+        .unwrap_or(20)
+}
+
 /// Start `makiba daemon` detached, with the variables of section 6.4 removed, and wait until it
 /// has subscribed to the base. With `secretary` it launches the secretary unless one runs.
 fn start_daemon(dir: &Path, secretary: bool) -> Result<(), Failure> {
@@ -261,7 +275,8 @@ fn start_daemon(dir: &Path, secretary: bool) -> Result<(), Failure> {
         })
         .is_ok_and(|s| s == 1)
     };
-    let until = Instant::now() + Duration::from_secs(20);
+    let secs = subscribe_bound();
+    let until = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < until {
         if let Some(status) = child.try_wait().map_err(unavailable("makibad"))? {
             return Err((
@@ -281,7 +296,7 @@ fn start_daemon(dir: &Path, secretary: bool) -> Result<(), Failure> {
     Err((
         ErrorKind::Unavailable,
         format!(
-            "makibad is not subscribed to the base after 20 s; see {}{}",
+            "makibad is not subscribed to the base after {secs} s; see {}{}",
             dir.join("makibad.log").display(),
             log_tail(&dir.join("makibad.log"), start)
         ),
