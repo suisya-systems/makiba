@@ -48,6 +48,11 @@ struct Word {
     tilde: bool,
     /// The word's tilde prefix was closed by an unquoted `/`: it expands.
     tilde_done: bool,
+    /// A word of an `env -S` string, not one the shell cut: never a find clause's end.
+    env_piece: bool,
+    /// A word of an `env -S` string made only of unquoted `${NAME}`: env drops it when the
+    /// variables are unset.
+    vanish: bool,
 }
 
 impl Word {
@@ -329,23 +334,33 @@ fn env_readings(c: &[Word], depth: usize, out: &mut Vec<Vec<Word>>, uncut: &mut 
         if basename(&c[k].text) != "env" {
             continue;
         }
-        let program = match env_program(&c[k + 1..]) {
-            Ok(Some(program)) => program,
-            Ok(None) => continue,
-            Err(e) => {
-                uncut.push(e);
+        // Read once with every word as written, and once with the words that vanish when their
+        // variables are unset left out before the program.
+        let mut first: Option<Vec<String>> = None;
+        for vanish in [false, true] {
+            let program = match env_program(&c[k + 1..], vanish) {
+                Ok(Some(program)) => program,
+                Ok(None) => continue,
+                Err(e) => {
+                    uncut.push(e);
+                    break;
+                }
+            };
+            if depth >= ENV_DEPTH {
+                let shown: Vec<&str> = c.iter().map(|w| w.raw.as_str()).collect();
+                uncut.push(Uncut(shown.join(" ")));
+                break;
+            }
+            let texts: Vec<String> = program.iter().map(|w| w.text.clone()).collect();
+            if first.as_ref() == Some(&texts) {
                 continue;
             }
-        };
-        if depth >= ENV_DEPTH {
-            let shown: Vec<&str> = c.iter().map(|w| w.raw.as_str()).collect();
-            uncut.push(Uncut(shown.join(" ")));
-            continue;
+            first = Some(texts);
+            let mut reading = c[..k].to_vec();
+            reading.extend(program);
+            env_readings(&reading, depth + 1, out, uncut);
+            out.push(reading);
         }
-        let mut reading = c[..k].to_vec();
-        reading.extend(program);
-        env_readings(&reading, depth + 1, out, uncut);
-        out.push(reading);
     }
 }
 
@@ -353,7 +368,7 @@ fn env_readings(c: &[Word], depth: usize, out: &mut Vec<Vec<Word>>, uncut: &mut 
 /// getopt does (the first word that is no option ends the options, then assignments), with each
 /// `-S` string put in its place as env splits it; `None` when no `-S` was met or env runs no
 /// program.
-fn env_program(args: &[Word]) -> Result<Option<Vec<Word>>, Uncut> {
+fn env_program(args: &[Word], vanish: bool) -> Result<Option<Vec<Word>>, Uncut> {
     let mut args = args.to_vec();
     let mut split = false;
     let mut i = 0;
@@ -366,6 +381,10 @@ fn env_program(args: &[Word]) -> Result<Option<Vec<Word>>, Uncut> {
         // A lone `-` is no option to getopt: it ends the options.
         if t == "-" {
             break;
+        }
+        if vanish && w.vanish {
+            args.remove(i);
+            continue;
         }
         // The string an `-S` here takes: the rest of this word, or the next word.
         let mut string: Option<(String, bool, usize)> = None;
@@ -433,7 +452,10 @@ fn env_program(args: &[Word]) -> Result<Option<Vec<Word>>, Uncut> {
     if args.get(i).is_some_and(|w| w.text == "-") {
         i += 1;
     }
-    while args.get(i).is_some_and(|w| w.text.contains('=')) {
+    while args
+        .get(i)
+        .is_some_and(|w| w.text.contains('=') || (vanish && w.vanish))
+    {
         i += 1;
     }
     if !split || i >= args.len() {
@@ -454,13 +476,17 @@ fn env_string(s: &str, outer: bool) -> Result<Vec<Word>, Uncut> {
     let lost = || Uncut(s.replace("\\_", " "));
     let c: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
-    let mut cur: Option<(String, bool)> = None;
-    let end = |out: &mut Vec<Word>, cur: &mut Option<(String, bool)>| {
-        if let Some((text, expands)) = cur.take() {
+    // The word so far: its text, whether it holds a `${NAME}`, and whether it holds anything
+    // but unquoted `${NAME}`.
+    let mut cur: Option<(String, bool, bool)> = None;
+    let end = |out: &mut Vec<Word>, cur: &mut Option<(String, bool, bool)>| {
+        if let Some((text, expands, fixed)) = cur.take() {
             out.push(Word {
                 raw: text.clone(),
                 text,
                 expands: expands || outer,
+                env_piece: true,
+                vanish: !fixed,
                 ..Word::default()
             });
         }
@@ -505,6 +531,7 @@ fn env_string(s: &str, outer: bool) -> Result<Vec<Word>, Uncut> {
             '#' if cur.is_none() => break,
             '\'' => {
                 let w = cur.get_or_insert_with(Default::default);
+                w.2 = true;
                 i += 1;
                 loop {
                     match c.get(i) {
@@ -523,7 +550,7 @@ fn env_string(s: &str, outer: bool) -> Result<Vec<Word>, Uncut> {
                 i += 1;
             }
             '"' => {
-                cur.get_or_insert_with(Default::default);
+                cur.get_or_insert_with(Default::default).2 = true;
                 i += 1;
                 loop {
                     let w = cur.as_mut().ok_or_else(lost)?;
@@ -560,10 +587,11 @@ fn env_string(s: &str, outer: bool) -> Result<Vec<Word>, Uncut> {
                 match e {
                     '_' => end(&mut out, &mut cur),
                     'c' => break,
-                    _ => cur
-                        .get_or_insert_with(Default::default)
-                        .0
-                        .push(escape(e).ok_or_else(lost)?),
+                    _ => {
+                        let w = cur.get_or_insert_with(Default::default);
+                        w.0.push(escape(e).ok_or_else(lost)?);
+                        w.2 = true;
+                    }
                 }
             }
             '$' => {
@@ -574,7 +602,9 @@ fn env_string(s: &str, outer: bool) -> Result<Vec<Word>, Uncut> {
                 i = next;
             }
             x => {
-                cur.get_or_insert_with(Default::default).0.push(x);
+                let w = cur.get_or_insert_with(Default::default);
+                w.0.push(x);
+                w.2 = true;
                 i += 1;
             }
         }
@@ -762,6 +792,7 @@ fn find_operands(p: &str) -> usize {
 fn clause_end(c: &[Word], j: usize) -> bool {
     let w = &c[j];
     !w.expands
+        && !w.env_piece
         && (w.text == ";" || (w.text == "+" && j > 0 && c[j - 1].text == "{}" && !c[j - 1].expands))
 }
 
