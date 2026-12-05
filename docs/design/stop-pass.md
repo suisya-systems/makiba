@@ -246,6 +246,60 @@ No hook asks the door today. The secretary's merge gate hook reads no key and as
 (`src/hooks/merge_gate.rs`). So a hook's request needs a new key of its own, and that design goes
 to the owner.
 
+**Re-checked for Issue 950 (2026-12-05, on origin/main 0014b18).** Issue 950 asked for a pass for
+one worker hook line. Every worker Bash hook was read again, asking two questions: does another
+holder stand behind the hook, and does a spelling of the same act already pass it? No line has a
+case that the person needs to let past. The owner approved this result on 2026-12-05, and the
+decision above stands.
+
+| Hook (line) | Why the person needs no pass |
+| --- | --- |
+| `deny-push` (L-K2) | Another holder: no credential, and GitHub's hosts are off the network list. |
+| `deny-base` (L-N2) | Another holder: the sandbox denies the base's socket and folders. |
+| `deny-workers-delete` (L-K6) | The sandbox stops it outside the worker's worktree. Inside the worktree, a relative literal path is not refused. |
+| `deny-rm-expansion` (S-21) | The same paths written literally pass. |
+| `full-suite` (S-1, S-2) | The grant and its queue are this holder's way. |
+| `deny-no-verify-code-run` (L-K12, L-K3) | A pass would turn off the git hooks that hold L-K12 (the token scan) and L-K9 (the test-commit checks). What they read (staged blobs, the message) is not in the command text. A broken repository hook is fixed, not passed. |
+| `deny-dangerous-git` (L-K3) | By class, below. |
+
+The refusals of `deny-dangerous-git` fall into three classes:
+
+- **The same act passes in another spelling.** `checkout -- <path>` restores the worktree from the
+  index. `git restore <path>`, `git restore --worktree <path>` and `git checkout <path>` do the
+  same, and the hook lets them through.
+- **A way that keeps the work, named in the refusal, passes.** For `reset --hard` and `stash`:
+  commit with `git add -u`, then undo with `git reset --soft HEAD~1`. For `add -A`, `--all` or
+  `.`: `git add -u`, and new files by path. For `clean -f`: delete each file by name. For
+  `branch -D`: `branch -d`.
+- **The act is outside a worker's work.** This covers `tag -d`, `update-ref -d` or `--stdin`, a
+  `reflog expire` of everything, and a force push (which the missing credential also holds).
+
+These are measured with the debug build's `makiba hook deny-dangerous-git`, fed one Bash payload
+each:
+
+- `git checkout -- src/a.rs` exits 2.
+- `git restore src/a.rs`, `git checkout src/a.rs` and `git restore --worktree src/a.rs` exit 0.
+- `git checkout HEAD src/a.rs` exits 0. It also drops staged changes, so it is not the same act.
+- `git add -u`, `git reset --soft HEAD~1` and `git branch -d x` exit 0.
+
+The restore spellings that pass are filed as their own follow-up of Issue 950. The owner chooses
+between narrowing L-K3's wording and refusing those spellings too.
+
+docs/design/text-hook-refusals.md classes the 13 kind-(f) tasks as an act and does not record how
+they ended. None of the notes it counts records the person being asked to let a refused act
+through. That is the absence of a record, not proof that no case exists.
+
+Take a hook pass up again only for a refused act of a worker hook line that meets all three of
+these:
+
+- no other holder stands behind the hook;
+- no spelling of the same act passes;
+- no way named in the refusal keeps the work.
+
+That line's own build Issue then designs the hook's key and `pass_claim`, in the order above. Its
+case binds the effect, not only the command text. For a worktree act, that means the diff the act
+would drop.
+
 ### 5.4 Read back by the person
 
 - `makiba events` (with `--task` for a task's) shows `stop_passed` and `stop_pass_used` among the
@@ -288,4 +342,5 @@ Moving them onto this record is a later Issue each. It is not needed for G2.
    - a failure after the claim leaves the pass spent and writes a new entry at the next `up`.
 No build Issue is proposed for the worker hook lines (section 5.3). A later Issue may propose a
 pass for one line when it shows a case that the text binds. That Issue also designs the hook's key
-and `pass_claim`, and that design goes to the owner.
+and `pass_claim`, and that design goes to the owner. Issue 950 re-checked every worker hook line
+and found no such case (section 5.3, "Re-checked for Issue 950").
