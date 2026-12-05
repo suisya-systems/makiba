@@ -547,12 +547,17 @@ fn env_string(s: &str, outer: bool, level: usize) -> Result<Vec<Word>, Uncut> {
     let mut cur: Option<(String, bool, bool)> = None;
     let end = |out: &mut Vec<Word>, cur: &mut Option<(String, bool, bool)>| {
         if let Some((text, expands, fixed)) = cur.take() {
+            // Issue 846's mark: the word may start with `-` once expanded, when it starts with
+            // env's `${NAME}` (in or out of double quotes; env splits no value), or when the
+            // shell expanded something in the string at a place not known.
+            let lead = outer || (expands && text.starts_with("${"));
             out.push(Word {
                 raw: text.clone(),
                 text,
                 expands: expands || outer,
                 level,
                 vanish: !fixed,
+                lead,
                 ..Word::default()
             });
         }
@@ -895,7 +900,9 @@ fn expanding_rm(c: &[Word]) -> Option<(String, String)> {
             if options && w.text == "--" {
                 options = false;
             } else if options && w.text.starts_with("--") {
-                recursive |= w.text == "--recursive";
+                // GNU rm takes any prefix of `--recursive` from `--r` on (no other long option
+                // of rm starts with `r`).
+                recursive |= w.text.len() >= 3 && "--recursive".starts_with(w.text.as_str());
                 if w.expands {
                     option.push(j);
                 }
