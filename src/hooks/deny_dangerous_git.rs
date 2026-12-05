@@ -353,8 +353,17 @@ fn restore_index_only(args: &str) -> bool {
                     words.next();
                 }
                 Some(_) => {}
-                // An option git would refuse, or one this reader does not know.
-                None => worktree = true,
+                // A negated option, as git takes `--no-<name>`; any other option git would
+                // refuse, or one this reader does not know, is read as writing the worktree.
+                None => match w
+                    .strip_prefix("--no-")
+                    .and_then(|n| long_option(&format!("--{n}"), &names))
+                {
+                    Some(("staged", false)) => staged = false,
+                    Some(("worktree", false)) => worktree = false,
+                    Some((_, false)) => {}
+                    _ => worktree = true,
+                },
             }
         } else if let Some(letters) = w.strip_prefix('-') {
             for (i, l) in letters.char_indices() {
@@ -420,6 +429,9 @@ fn checkout_of_paths(args: &str) -> bool {
                 }
                 _ => {}
             }
+        } else if w == "-" {
+            // The previous branch: a revision, so `checkout - <path>` names paths.
+            positional.push(w);
         } else if let Some(letters) = w.strip_prefix('-') {
             if let Some(i) = letters.find(['b', 'B'])
                 && i + 1 == letters.len()
