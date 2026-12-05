@@ -1,0 +1,3 @@
+Part of [spec.md](../../spec.md) section 10: event kinds kept out of the folder [spec/events/](../events/) (Issue 822). A section named here is a section of spec.md.
+
+The open test commits' scan (Issue 461, section 5.8) writes one kind of its own, by `makibad`, kept out of the folder spec/events/ as `landed_in_clone` is: `landing_scanned` (`repo`, `pr`, `merge_commit` and `landed_event` of the merge scanned, `base`, `base_head`, `from`, `matched` (at most 50) and `matched_count`, `tasks` (each `task_id`, `repo`, `pr`, `head`, `test_commit`, `declared`) and `not_read` (each `task_id`, `why`)), once per merge scanned, on that merge's run.
