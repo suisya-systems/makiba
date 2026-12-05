@@ -464,6 +464,8 @@ fn propose(w: &StateWriter, actor: &str, args: &Value) -> Response {
     // Issue 1258: the Claude Code model every task of the range runs on; none: its default.
     let model = match args.get("model") {
         None | Some(Value::Null) => None,
+        // Issue 1405: the word is the default's name, not a model's.
+        Some(Value::String(m)) if m == "none" => None,
         Some(Value::String(m)) => {
             super::door::plain_name("model", m)?;
             Some(m.clone())
