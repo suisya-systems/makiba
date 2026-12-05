@@ -159,6 +159,16 @@ Two rules follow, applied by the curator and put to the owner as candidates:
 
 ACE's context collapse (section 2.2) is a risk for the curator's rule 6, which lets it restructure a curated note freely. A curated note becomes a list of entries, each with a short id, its sources and its date; a cycle appends entries, edits one in place, marks the note `held:` or moves an entry to `## Withdrawn` (5.1), and never rewrites the note whole. Rule 6's "nothing of substance goes silently" stays.
 
+### 5.6 A cycle cut short
+
+A base upgrade, or `down --stop-base`, can end a curator in the middle of a cycle (base-upgrade.md S2, Issue 553). Issue 956 asked whether that can leave a truncated note under `curated/`, and how the next cycle treats it.
+
+- **Who writes `curated/`.** Only the curator, with its own tools. `makibad` never writes there: `src/daemon/curator.rs` counts `raw/` and names the index's path for briefs, the verb `note` writes `raw/` and the verb `candidate` writes `skill-candidates.md`. No makiba code writes a curated note, so none can be made atomic in makiba.
+- **How the curator's tools write.** Read in the Claude Code binaries 2.1.334 to 2.1.337 and observed on 2.1.337 (2026-12-05, in a worker's worktree): the Write and Edit tools write the new content to `.tmp.<pid>.<hex>` beside the file (opened with `O_EXCL`), fsync it, then rename it over the file and log "written atomically". Each Write and each Edit of one file gave it a new inode (745131, then 745208 after a Write, then 745184 after an Edit), and no temporary file was left. A rename is whole against a killed process: a later reader sees the old file or the new one. When the rename fails with certain errors, the same code falls back to writing the file in place (truncate, write; logged "written via in-place fallback"), and a stop in that window can cut the file. A shell redirect from the curator's Bash (`cat > curated/x.md`) also writes in place. Versions from 2.1.326 (`LOWEST` in `src/agents/version.rs`) to 2.1.333, and later ones, were not read.
+- **The rule.** The curator writes `curated/` only with the Write and Edit tools (its rules, "Your tools and your folder"). A note that still stops in the middle of an entry or a sentence (the fallback, a shell write) is rebuilt for its cut part from the raw notes it rests on, keeping its entry ids, and named in the curator's report (its rules, "A curated note"). Every cycle reads the whole pile and writes the index again, so the next cycle has what it needs to rebuild.
+- **What a cut cycle leaves besides.** Whole files, with some of the cycle's changes not made: an index that lags the notes until the next cycle writes it again, raw notes still in `raw/` that the next cycle reads again (the accepted cost of base-upgrade.md S2). Moving a raw note to `raw/archive/` with `mv` is a rename and is whole.
+- **Observed.** On 2026-12-05 every one of the 70 files under `curated/` of the owner's knowledge folder ended in a whole sentence or a `## Withdrawn` heading: no truncated note has been seen.
+
 ## 6. The curator's threshold and gate
 
 - **Launch at 5 raw notes** (`RAW_THRESHOLD`): kept. Notes arrive at about 25 a day (125 in five days), so a cycle runs several times a day; the threshold bounds cost, not delivery, since the delivery of 5.2 reads what is already curated.
