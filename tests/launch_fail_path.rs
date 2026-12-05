@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 /// One scratch root for the places of spec section 2, kept for the life of the process.
 fn setup() -> PathBuf {
     static ONCE: Once = Once::new();
-    let root = std::env::temp_dir().join(format!("makiba-124-{}", std::process::id()));
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("makiba-124-{}", std::process::id()));
     ONCE.call_once(|| {
         std::fs::create_dir_all(root.join("repos")).unwrap();
         // SAFETY: every test calls this before it starts a thread; the first sets them, once.
