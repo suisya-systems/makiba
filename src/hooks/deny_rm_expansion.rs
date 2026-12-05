@@ -319,11 +319,15 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
         let raw: Vec<&str> = c.iter().map(|w| w.raw.as_str()).collect();
         let raw = raw.join(" ");
         let ansi = c.iter().filter(|w| w.ansi).count();
-        // Where a command starts, an undecoded quote is the program itself (`env $'-S\x72m ...'`).
-        let at_start = starts(&c)
+        // Where a command starts, an undecoded quote is the program itself (`env $'-S\x72m ...'`);
+        // after a wrapper it may be one of the wrapper's options (`env --$'split-string=...'`).
+        let mut wrappers = Vec::new();
+        let at_start = starts_walk(&c, &mut wrappers)
             .iter()
             .any(|(s, _)| c.get(*s).is_some_and(|w| w.ansi));
-        if ansi > 0 && (names_rm(&raw) || spells_rm(&raw) || ansi > 1 || at_start) {
+        if ansi > 0
+            && (names_rm(&raw) || spells_rm(&raw) || ansi > 1 || at_start || !wrappers.is_empty())
+        {
             return Err(Refusal::new(
                 LINE,
                 raw,
