@@ -6177,6 +6177,86 @@ esac"#,
         assert_eq!(verdicts_of_5(&w), vec!["unknown".to_string()]);
     }
 
+    /// Issue 1064 (of Issue 631): a failure read against the head's peers after they changed
+    /// starts the reading budget again, with the new peers; a further failure against those same
+    /// peers leaves it as it was.
+    #[test]
+    fn the_reading_budget_starts_again_when_the_peers_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let (w, repos, head, c) = with_a_peer(dir.path());
+        let mut p = PrWatch::from_env();
+        p.repos = repos.clone();
+        p.budget = Duration::from_secs(3600);
+        p.merges
+            .insert("t".into(), merge_read(&c.f, &head, "CLEAN"));
+        let failed = ReadDone {
+            key: c.key(),
+            task: "t".into(),
+            repo: "o/r".into(),
+            pr: 5,
+            head: head.clone(),
+            watch: false,
+            result: Err("fetch failed".into()),
+        };
+        p.ready_done_against(&w, &failed, Some(&c.peers)).unwrap();
+        let started = p.read_failing.values().next().cloned().unwrap();
+        assert_eq!(started.1.as_deref(), Some(c.peers.as_slice()));
+
+        // A second peer, `v` (pull request 6), is told ready: the head's peers change.
+        let other = "d".repeat(40);
+        w.upsert_run(&crate::db::writer::RunUpsert {
+            task_id: "v",
+            project_slug: "p",
+            status: Some("review"),
+            ..Default::default()
+        })
+        .unwrap();
+        register(&w, "pr_opened", "v", "o/r", 6, &other).unwrap();
+        for (kind, payload) in [
+            (
+                "ci_completed",
+                json!({"repo": "o/r", "pr": 6, "head_oid": other, "status": "passed"}),
+            ),
+            (
+                "queue_readiness",
+                json!({"repo": "o/r", "pr": 6, "head_oid": other, "verdict": "ready"}),
+            ),
+        ] {
+            w.append_event(&NewEvent {
+                kind,
+                actor: Some("makibad"),
+                payload: Some(&payload),
+                run_task_id: Some("v"),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let now = ready_candidates(w.conn(), &repos, Some("t"))
+            .unwrap()
+            .remove(0);
+        assert_eq!(now.key(), c.key());
+        assert_eq!(
+            now.peers.iter().map(|q| q.pr).collect::<Vec<_>>(),
+            vec![4, 6]
+        );
+
+        // The clock has moved past the first start, so a start again is told from a kept one.
+        while Instant::now() <= started.0 {
+            std::hint::spin_loop();
+        }
+        p.ready_done_against(&w, &failed, Some(&now.peers)).unwrap();
+        assert_eq!(p.read_failing.len(), 1);
+        let again = p.read_failing.values().next().cloned().unwrap();
+        assert_eq!(again.1.as_deref(), Some(now.peers.as_slice()));
+        assert!(again.0 > started.0, "{again:?} {started:?}");
+        assert!(verdicts_of_5(&w).is_empty(), "{:?}", verdicts_of_5(&w));
+
+        // Another failure against the same peers counts against the budget it started.
+        p.ready_done_against(&w, &failed, Some(&now.peers)).unwrap();
+        assert_eq!(p.read_failing.values().next(), Some(&again));
+        assert!(verdicts_of_5(&w).is_empty(), "{:?}", verdicts_of_5(&w));
+    }
+
     /// Issue 573: a held head is never made `unknown`, neither by a failing reading past the
     /// budget nor by a decision written for it, and once a pull request it names has landed a
     /// late reading tells it neither ready nor held again, so its update on that landing is never

@@ -89,8 +89,9 @@ fn requested(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<bool> {
     )?)
 }
 
-/// Section 2's rule for `head` of `repo#pr`, the set time aside: `Some` while it waits. Run by the
-/// pass, and again by the door's final transaction of makibad's request.
+/// Section 2's rule for `head` of `repo#pr`, the set time aside: `Some` while it waits; never while
+/// an update of its task runs (Issue 893). Run by the pass, and again by the door's final
+/// transaction of makibad's request.
 pub(super) fn waiting(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<Option<Waiting>> {
     waiting_in(c, &super::prwatch::followed(c, None)?, repo, pr, head)
 }
@@ -123,6 +124,9 @@ fn waiting_in(
         || door::act_awaiting(c, &f.repo, pr)?.is_some()
         || requested(c, &f.repo, pr, head)?
         || standing_hold(c, &f.task, &f.repo, pr, head)?.is_some()
+        // Issue 893: a head under a running update is not ready for the queue (the door's
+        // `merge_check`), so it does not wait: the pass starts no request the door would refuse.
+        || super::prwatch::update_running(c, &f.task)?.is_some()
     {
         return Ok(None);
     }

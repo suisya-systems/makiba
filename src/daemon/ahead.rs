@@ -466,28 +466,65 @@ fn withdraw(w: &StateWriter, task: &str, issue: Option<i64>) -> Result<()> {
 }
 
 /// The newest complete range read holding the waiting Issue `issue` of a run of the project
-/// `project` (its `design_waits`, Issue 542): the read's `through`, or `None` when its range is
-/// no longer read (paused or ended: no read will follow a landing), and its payload.
+/// `project` (its `design_waits`, Issue 542): the read's `through`, or `None` when no range is
+/// read for the run (paused or ended: no read will follow a landing), and its payload.
 type Held = (Option<i64>, Value);
 
-fn read_of(c: &Connection, project: i64, issue: i64) -> rusqlite::Result<Option<Held>> {
-    let p: Option<(String, bool)> = c
+/// The range read for a run of range `range` of the project `project` (Issue 1021): `range`
+/// itself while it is read (`proposed` or `active`), else the `active` range whose replacement
+/// chain (`belt::CHAIN`) holds it: the range whose approval replaced it, not a draft that also
+/// names it in `replaces` and stays `proposed`; `None` when no range is read for it.
+fn read_range(c: &Connection, project: i64, range: i64) -> rusqlite::Result<Option<i64>> {
+    let read: Vec<i64> = c
+        .prepare(
+            "SELECT id FROM ranges WHERE project_id = ?1
+               AND (id = ?2 AND status IN ('proposed', 'active') OR status = 'active')
+             ORDER BY id = ?2 DESC, id DESC",
+        )?
+        .query_map([project, range], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for g in read {
+        let holds: bool = c.query_row(
+            &format!(
+                "{} SELECT EXISTS (SELECT 1 FROM chain WHERE id = ?2)",
+                super::belt::CHAIN
+            ),
+            [g, range],
+            |r| r.get(0),
+        )?;
+        if holds {
+            return Ok(Some(g));
+        }
+    }
+    Ok(None)
+}
+
+/// The read of `read_of`: of the range `range` read for the run (`read_range`) when there is one,
+/// with its `through`; else of any range of the project, with none.
+fn read_of(
+    c: &Connection,
+    project: i64,
+    range: Option<i64>,
+    issue: i64,
+) -> rusqlite::Result<Option<Held>> {
+    let p: Option<String> = c
         .query_row(
-            "SELECT e.payload_json, g.status IN ('proposed', 'active') FROM events e
+            "SELECT e.payload_json FROM events e
              JOIN ranges g ON g.id = json_extract(e.payload_json, '$.range_id')
              WHERE e.kind = 'range_read' AND g.project_id = ?1
+               AND (?3 IS NULL OR g.id = ?3)
                AND json_extract(e.payload_json, '$.complete') = 1
                AND EXISTS (SELECT 1 FROM json_each(e.payload_json, '$.design_waits') j
                            WHERE j.key = CAST(?2 AS TEXT))
              ORDER BY e.id DESC LIMIT 1",
-            rusqlite::params![project, issue],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            rusqlite::params![project, issue, range],
+            |r| r.get(0),
         )
         .optional()?;
-    Ok(p.and_then(|(p, read)| {
+    Ok(p.and_then(|p| {
         serde_json::from_str::<Value>(&p)
             .ok()
-            .map(|v| (read.then(|| v["through"].as_i64().unwrap_or(0)), v))
+            .map(|v| (range.map(|_| v["through"].as_i64().unwrap_or(0)), v))
     }))
 }
 
@@ -600,8 +637,14 @@ pub fn settle(w: &StateWriter) -> Result<()> {
         // The waiting Issue's current dependency lines, as the newest read holding it has them
         // (Issue 542): a re-cut after the pull request exists is followed before any landing.
         let issue = serde_json::from_str::<Value>(&payload).unwrap_or_default()["issue"].as_i64();
+        // Only a range still read counts, through the replacement chain (Issue 1021): once the
+        // run's range is replaced, the reads of the range that replaced it.
+        let reading = match issue {
+            Some(_) => read_range(w.conn(), project, range)?,
+            None => None,
+        };
         let read = match issue {
-            Some(i) => read_of(w.conn(), project, i)?,
+            Some(i) => read_of(w.conn(), project, reading, i)?,
             None => None,
         };
         // The waiting Issue and the Issues its wait is extended to in this pass.
@@ -696,7 +739,10 @@ pub fn settle(w: &StateWriter) -> Result<()> {
                     whole && newest.is_none_or(|n| *through >= n)
                 }
                 (None, _) | (_, Some((None, _))) => true,
-                (Some(_), None) => !reads_waits(w.conn(), range)?,
+                (Some(_), None) => match reading {
+                    Some(g) => !reads_waits(w.conn(), g)?,
+                    None => true,
+                },
             };
             if !fresh {
                 continue;

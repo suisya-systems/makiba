@@ -372,6 +372,37 @@ fn confirm_gives_the_line_only_for_the_id_typed() {
     assert_eq!(v["line"], "makiba range approve 4 --read 12 --mode human");
 }
 
+/// Issue 980: a frame passes `--lang` with every call, so `confirm` takes it and ignores it: the
+/// answer is the one the same call gives without it, in every language, known or not.
+#[test]
+fn confirm_takes_lang_and_ignores_it() {
+    let (org, _w) = Org::new();
+    let approve = json!({"key": "act.approve", "line": null,
+                         "confirm": {"act": "approve", "id": "4", "read_id": 12, "mode": "human"}});
+    let c = approve.to_string();
+    for typed in ["4", "5"] {
+        let without = org.screen(&["confirm", "--control", &c, "--typed", typed]);
+        for lang in ["ja", "en", "fr"] {
+            let with = org.screen(&["confirm", "--control", &c, "--typed", typed, "--lang", lang]);
+            assert_eq!(with, without, "typed {typed:?} with --lang {lang}");
+        }
+    }
+    assert_eq!(
+        org.screen(&["confirm", "--control", &c, "--typed", "4", "--lang", "ja"])["line"],
+        "makiba range approve 4 --read 12 --mode human"
+    );
+    // `--lang` does not stand in for the flags a confirmation needs.
+    for args in [
+        vec!["screen", "confirm", "--lang", "ja"],
+        vec!["screen", "confirm", "--control", &c, "--lang", "ja"],
+        vec!["screen", "confirm", "--typed", "4", "--lang", "ja"],
+    ] {
+        let out = org.cli(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{args:?} printed {out:?}");
+    }
+}
+
 #[test]
 fn a_wrong_call_is_usage_and_an_unreadable_state_db_is_a_failure() {
     let (org, w) = Org::new();
@@ -404,16 +435,6 @@ fn a_wrong_call_is_usage_and_an_unreadable_state_db_is_a_failure() {
             "t-a",
             "--task",
             "t-a",
-        ],
-        vec![
-            "screen",
-            "confirm",
-            "--control",
-            &c,
-            "--typed",
-            "t-a",
-            "--lang",
-            "ja",
         ],
     ] {
         let out = org.cli(&args);

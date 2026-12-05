@@ -902,7 +902,7 @@
         "status": "candidates_found",
         "through_close_id": 932,
         "candidate_refs": "example-org/harbor#31,example-org/loom#60,example-org/loom#64,example-org/loom#67,example-org/loom#68,example-org/loom#71,example-org/loom#73,example-org/quill#27,example-org/quill#30",
-        "diagnostics": "norepo:atlas",
+        "diagnostics": "dependency_unreadable:example-org/loom#70,goal_clause_unreadable:example-org/loom#72,norepo:atlas",
         "candidate_count": 3,
         "truncated_count": 6,
         "free_workers": 1,
@@ -1046,6 +1046,13 @@
             "issue": 70,
             "kind": "dependency_unreadable",
             "reason": "a dependency line names no Issue number: \"after the parser work\"; write it as Depends on #<n>, or remove it"
+          },
+          {
+            "project": "loom",
+            "repo": "example-org/loom",
+            "issue": 72,
+            "kind": "goal_clause_unreadable",
+            "reason": "goal clause not in the form `- G<number> ...`: \"- Inputs from other tools\"; write it as one list line - G<number> <heading>, from the project's goal ledger"
           },
           {
             "project": "harbor",

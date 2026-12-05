@@ -42,9 +42,10 @@ counts). The set of counted records (`prwatch::ReadyCounted`, given to the pass 
 `AutoMerge::counting`) is kept in memory with the requests in flight, and a restart starts it
 empty: a `ready` record of the process before may be stale for a landing made while makibad was
 down, and the PR watch re-judges the head only at its first reading in the new process. The
-door's final check (section 3) reads the ledger only; it does not check that the readiness record
-is the one the pass counted (a newer `ready` written while the gate runs passes it once its set
-time has run). A pass built with `AutoMerge::new` alone (the tests that write `ready` records by
+door's final check (section 3) also compares the head's newest readiness id with the one the pass
+counted (`args.auto.readiness`, Issue 924): a newer `ready` written while the gate runs ends the
+request with nothing recorded, and a later pass asks on that record once it is counted and its set
+time has run. Args with no readiness id (a test's direct call) are not compared. A pass built with `AutoMerge::new` alone (the tests that write `ready` records by
 hand) counts every record.
 
 ## 3. The request
@@ -66,7 +67,8 @@ reads GitHub; with `auto`, its final transaction (after `merge_check` is run aga
 attempt or the entry is written, and before a refusal is recorded) checks section 2's rule again
 for the head, the set time aside (`auto_merge::waiting`, the same function the pass lists with).
 A head no longer waiting (a hold, a merge request, a new head or a new readiness committed while
-the gate ran): the transaction is rolled back and nothing is recorded, no command, no gate row, no
+the gate ran), or waiting on a readiness id other than the one the pass counted (Issue 924): the
+transaction is rolled back and nothing is recorded, no command, no gate row, no
 event, no notice; the next pass finds the head not waiting. So a hold committed while the gate
 runs stops the request. Issue 872: this check runs before `merge_check`, and it also measures the
 set time from the wait's start as it is now (`Waiting.since`, against the pass's `after_ms`), so a
