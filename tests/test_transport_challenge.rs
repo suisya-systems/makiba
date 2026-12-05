@@ -146,7 +146,17 @@ fn the_door_serves_no_client_that_did_not_prove_the_token() {
 
     let e = transport::read_endpoint(&door).unwrap();
     let mut plain = TcpStream::connect(e.addr).unwrap();
-    writeln!(plain, "{request}").unwrap();
+    // The door refuses this client after the first 60 bytes and closes with the rest of the request
+    // unread, which resets the connection: a reset or broken pipe on this write is that refusal.
+    if let Err(err) = writeln!(plain, "{request}") {
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ),
+            "{err}"
+        );
+    }
     let got = read_answer(&mut plain);
     assert!(
         !String::from_utf8_lossy(&got).contains("\"ok\""),
@@ -308,7 +318,16 @@ fn the_listener_serves_only_a_client_that_proved_the_token() {
         .unwrap();
     s.write_all(format!("makiba-test-endpoint-proof {}\n", "c".repeat(32)).as_bytes())
         .unwrap();
-    s.write_all(b"{\"v\":1}\n").unwrap();
+    // The listener closes on the wrong proof; a reset on this write is that refusal.
+    if let Err(err) = s.write_all(b"{\"v\":1}\n") {
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ),
+            "{err}"
+        );
+    }
     let got = String::from_utf8_lossy(&read_answer(&mut s)).into_owned();
     assert!(!got.contains("echo"), "{got:?}");
     assert_eq!(served.load(Ordering::SeqCst), 0);
