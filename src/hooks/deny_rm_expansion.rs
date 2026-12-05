@@ -378,9 +378,9 @@ struct Uncut(String);
 const ENV_DEPTH: usize = 8;
 
 /// The readings of command `c` through each `env` that a walk to a command start passes over as
-/// a wrapper and whose options carry an `-S` (`--split-string`) string, added to `out`: the
-/// words before that env, then the program env runs with its arguments, the string's words
-/// among them as env splits them. Each reading is read again for an env -S inside it. A string
+/// a wrapper, added to `out`: the words before that env, then the program env runs with its
+/// arguments as env's own option grammar finds it, the words of an `-S` (`--split-string`)
+/// string among them as env splits them. Each reading is read again for an env -S inside it. A string
 /// that cannot be cut goes to `uncut`, and the other readings are still made.
 fn env_readings(c: &[Word], depth: usize, out: &mut Vec<Vec<Word>>, uncut: &mut Vec<Uncut>) {
     let mut wrappers = Vec::new();
@@ -421,17 +421,13 @@ fn env_readings(c: &[Word], depth: usize, out: &mut Vec<Vec<Word>>, uncut: &mut 
 
 /// The program word of env and the words after it, walking env's arguments `args` as GNU env's
 /// getopt does (the first word that is no option ends the options, then assignments), with each
-/// `-S` string put in its place as env splits it; `None` when no `-S` was met or env runs no
-/// program.
+/// `-S` string put in its place as env splits it; `None` when env runs no program.
 fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<Word>>, Uncut> {
     // env's whole argv as written: a string the hook cannot read is judged with it, since the
     // rm may stand outside the string.
     let whole: Vec<&str> = args.iter().map(|w| w.raw.as_str()).collect();
     let whole = whole.join(" ");
     let mut args = args.to_vec();
-    let mut split = false;
-    // Whether a word that vanishes was left out: a reading of its own, also with no new split.
-    let mut vanished = false;
     let mut i = 0;
     while let Some(w) = args.get(i) {
         let t = w.text.clone();
@@ -451,14 +447,12 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
         }
         if vanish && w.vanish {
             args.remove(i);
-            vanished = true;
             continue;
         }
         // Before the program every vanishing word is gone, an option's value among them.
         if vanish && t.starts_with('-') {
             while args.get(i + 1).is_some_and(|n| n.vanish) {
                 args.remove(i + 1);
-                vanished = true;
             }
         }
         let w = &args[i];
@@ -537,7 +531,6 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
                 return Err(unread());
             }
             args.splice(i..(i + taken).min(args.len()), pieces);
-            split = true;
         }
     }
     // After the options, env takes one lone `-` as `-i`.
@@ -548,7 +541,6 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
         if w.text.contains('=') {
             i += 1;
         } else if vanish && w.vanish {
-            vanished = true;
             i += 1;
         } else {
             break;
@@ -566,7 +558,9 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
         let shown: Vec<&str> = args.iter().map(|w| w.raw.as_str()).collect();
         return Err(Uncut(unbraced(&shown.join(" "))));
     }
-    if !(split || vanished) || i >= args.len() {
+    // A reading also with no split: env's own option grammar (`--un FOO`, `-iu FOO`) finds a
+    // program the shell-level walk may miss.
+    if i >= args.len() {
         return Ok(None);
     }
     Ok(Some(args.split_off(i)))
