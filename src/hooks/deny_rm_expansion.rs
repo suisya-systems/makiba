@@ -126,9 +126,7 @@ impl Word {
                                 // `"$@"` and `"${a[@]}"` give a word for each element, and any
                                 // but the first may start with `-` (`"x$@"`).
                                 let e: String = chars[i..next].iter().collect();
-                                // A length (`${#a[@]}`) is one word.
-                                let many = !e.starts_with("${#")
-                                    && (e == "$@" || e.starts_with("${@") || e.contains("[@]"));
+                                let many = multiword(&e);
                                 w.splits |= many;
                                 w.lead |= many;
                                 w.inner_ansi(&e);
@@ -263,6 +261,23 @@ impl Word {
         }
         opens
     }
+}
+
+/// Whether the expansion `e`, in double quotes, gives a word for each element: `$@`, `${@...}`,
+/// or `${NAME[@]...}` (also `${!NAME[@]}`). A length (`${#a[@]}`) is one word, and so is a
+/// `[@]` that is not the subscript (`${v:-[@]}`).
+fn multiword(e: &str) -> bool {
+    if e == "$@" || e.starts_with("${@") {
+        return true;
+    }
+    let Some(body) = e.strip_prefix("${") else {
+        return false;
+    };
+    let body = body.strip_prefix('!').unwrap_or(body);
+    let end = body
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(body.len());
+    end > 0 && body[end..].starts_with("[@]")
 }
 
 /// Whether `text` is a shell name: a letter or `_`, then letters, digits and `_`.
