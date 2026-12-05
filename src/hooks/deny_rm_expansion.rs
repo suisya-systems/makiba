@@ -30,8 +30,9 @@
 //! expansion; also one a walk passes over as a wrapper, `$P/env`, and one env expands in an `-S`
 //! string) may be rm or a wrapper of it (Issue 1383). Beside the reading above, such a command
 //! is refused when another of its words is rm's recursive option written out and a third word
-//! expands, or when an env split-string option takes a string that names rm with its recursive
-//! option and a `${`. Ordinary commands whose program word expands pass (`${PAGER:-less} "$f"`,
+//! expands, or when an env split-string option takes a string that, cut as env cuts it, runs rm
+//! with its recursive option and a word of it or after it expands (a string env cannot cut is
+//! refused when it may name rm). Ordinary commands whose program word expands pass (`${PAGER:-less} "$f"`,
 //! `"$TMPDIR/run.sh" "$A" "$B"`), by the person's decision on Issue 852: so a recursive option
 //! that itself expands (`$CMD $FLAGS "$X"`), or one carried in the program word's own value
 //! (`$P/rm "$X"` with `P='rm -rf '`, a lone `$CMD`), is not seen. A non-rm tool given `-r` with
@@ -1147,8 +1148,10 @@ fn opaque_starts(c: &[Word]) -> Vec<(usize, bool)> {
 }
 
 /// The string an env split-string option at word `j` of `c` takes, with the words after it:
-/// `None` when word `j` is no such option (a short bundle holding `S`, or `--s...`).
-fn split_string(c: &[Word], j: usize) -> Option<String> {
+/// `None` when word `j` is no such option (a short bundle holding `S`, or `--s...`) or takes no
+/// string; else the string (the value glued to the option, or the next word) and the index of
+/// the first word after it.
+fn split_string(c: &[Word], j: usize) -> Option<(String, usize)> {
     let t = &c[j].text;
     let value = if let Some(long) = t.strip_prefix("--") {
         if !long.starts_with('s') {
@@ -1160,15 +1163,32 @@ fn split_string(c: &[Word], j: usize) -> Option<String> {
         let at = o.find('S')?;
         Some(o[at + 1..].to_string()).filter(|v| !v.is_empty())
     };
-    let mut parts: Vec<&str> = value.as_deref().into_iter().collect();
-    parts.extend(c[j + 1..].iter().map(|w| w.text.as_str()));
-    Some(parts.join(" "))
+    match value {
+        Some(v) => Some((v, j + 1)),
+        None => c.get(j + 1).map(|n| (n.text.clone(), j + 2)),
+    }
+}
+
+/// Whether the env split-string `string`, with the words `after` it, may run a recursive rm on
+/// a path that expands: cut as env cuts it (`env_string`), a word of it is rm, another is rm's
+/// recursive option, and a word of it or after it expands. A string env's grammar cannot cut is
+/// read as one the hook cannot read: refused when it may name rm (as Issue 852 does).
+fn split_runs_rm(string: &str, after: &[Word]) -> bool {
+    match env_string(string, false, 1) {
+        Err(_) => may_name_rm(string),
+        Ok(ws) => {
+            ws.iter().any(|w| basename(&w.text) == "rm")
+                && ws.iter().any(|w| recursive_text(&w.text))
+                && ws.iter().chain(after).any(|w| w.expands)
+        }
+    }
 }
 
 /// Issue 1383: the command of `c` whose program word expands and may be rm or a wrapper of it,
 /// if there is one: the command as written from that word, and the word. Refused when another
 /// word is rm's recursive option written out and a third word expands, or when an env
-/// split-string option takes a string that names rm with its recursive option and a `${`.
+/// split-string option takes a string that may run a recursive rm on a path that expands
+/// (`split_runs_rm`).
 fn opaque_program(c: &[Word]) -> Option<(String, String)> {
     let level = starts(c)
         .first()
@@ -1187,7 +1207,7 @@ fn opaque_program(c: &[Word]) -> Option<(String, String)> {
         let expanding = words.iter().any(|w| w.expands);
         let split = (s + 1..end)
             .filter_map(|j| split_string(&c[..end], j))
-            .any(|t| names_rm(&t) && t.contains("${") && t.split_whitespace().any(recursive_text));
+            .any(|(t, after)| split_runs_rm(&t, &c[after.min(end)..end]));
         if (recursive && expanding) || split {
             let shown: Vec<&str> = c[s..end].iter().map(|w| w.raw.as_str()).collect();
             return Some((shown.join(" "), c[s].raw.clone()));
