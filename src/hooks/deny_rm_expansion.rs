@@ -1024,7 +1024,7 @@ fn walk(
             Some(o) if o.text.starts_with('-') && o.text.len() > 1 => {
                 let listed = valued(base).contains(&o.text.as_str());
                 let next = if listed { i + 2 } else { i + 1 };
-                let read = i + bundle(base, &o.text);
+                let read = i + bundle(base, &o.text, c.get(i + 1));
                 for j in i..next.max(if bundles { read } else { next }) {
                     cover(j, covered);
                 }
@@ -1061,7 +1061,7 @@ fn walk(
 fn takes_value(wrapper: &str) -> (&'static str, &'static str) {
     match wrapper {
         // sudo's `-h` is optional in its getopt string, but sudo takes a following word that is
-        // not an option as the host (`sudo -h host cmd`).
+        // not an option as the host (`sudo -h host cmd`); see `bundle`.
         "sudo" => ("aCcDghpRrTtUu", ""),
         "doas" => ("aCu", ""),
         "env" => ("Cu", "S"),
@@ -1076,8 +1076,9 @@ fn takes_value(wrapper: &str) -> (&'static str, &'static str) {
 /// How many words a wrapper's option word `text` takes, itself included, read as getopt reads a
 /// short-option bundle: the first letter that takes a value (`takes_value`) takes the rest of the
 /// word as its value, or the next word when it ends the word and its value is required (`sudo -nu
-/// root`). A word starting `--` is a long option and takes one.
-fn bundle(base: &str, text: &str) -> usize {
+/// root`). sudo's `-h` takes the next word only when it is not an option. A word starting `--` is
+/// a long option and takes one.
+fn bundle(base: &str, text: &str, next: Option<&Word>) -> usize {
     let Some(letters) = text.strip_prefix('-').filter(|l| !l.starts_with('-')) else {
         return 1;
     };
@@ -1087,7 +1088,10 @@ fn bundle(base: &str, text: &str) -> usize {
             return 1;
         }
         if required.contains(letter) {
-            return if letters[at + letter.len_utf8()..].is_empty() {
+            let host = base == "sudo" && letter == 'h';
+            return if letters[at + letter.len_utf8()..].is_empty()
+                && !(host && next.is_none_or(|w| w.text.starts_with('-')))
+            {
                 2
             } else {
                 1
