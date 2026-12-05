@@ -284,9 +284,10 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
         let c: Vec<Word> = c.iter().map(|w| Word::read(&w.raw)).collect();
         // The command's own words, then each reading of an `env -S` string beside them (Issue
         // 852): the first that shows the act is refused.
-        let readings = env_readings(&c, 0);
-        let split = readings.as_ref().map(Vec::as_slice).unwrap_or(&[]);
-        for r in std::iter::once(&c).chain(split) {
+        let mut readings = Vec::new();
+        let mut uncut = Vec::new();
+        env_readings(&c, 0, &mut readings, &mut uncut);
+        for r in std::iter::once(&c).chain(&readings) {
             if let Some((rm, word)) = expanding_rm(r) {
                 return Err(Refusal::new(
                     LINE,
@@ -296,9 +297,7 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
                 .at(word));
             }
         }
-        if let Err(Uncut(text)) = readings
-            && names_rm(&text)
-        {
+        if let Some(Uncut(text)) = uncut.into_iter().find(|Uncut(t)| names_rm(t)) {
             return Err(Refusal::new(
                 LINE,
                 text,
@@ -318,32 +317,36 @@ struct Uncut(String);
 /// How deep `env -S` strings are read inside each other.
 const ENV_DEPTH: usize = 8;
 
-/// The readings of command `c` through each `env` at a place where a command starts whose
-/// options carry an `-S` (`--split-string`) string: the words before that env, then the
-/// program env runs with its arguments, the string's words among them as env splits them.
-/// Each reading is read again for an env -S inside it.
-fn env_readings(c: &[Word], depth: usize) -> Result<Vec<Vec<Word>>, Uncut> {
-    let found: Vec<usize> = starts(c).into_iter().map(|(s, _)| s).collect();
-    let mut out = Vec::new();
-    for k in 0..c.len() {
-        // An env on a chain of wrappers walks on exactly as a walk from env itself.
-        if basename(&c[k].text) != "env" || !found.contains(&name_at(c, k)) {
+/// The readings of command `c` through each `env` that a walk to a command start passes over as
+/// a wrapper and whose options carry an `-S` (`--split-string`) string, added to `out`: the
+/// words before that env, then the program env runs with its arguments, the string's words
+/// among them as env splits them. Each reading is read again for an env -S inside it. A string
+/// that cannot be cut goes to `uncut`, and the other readings are still made.
+fn env_readings(c: &[Word], depth: usize, out: &mut Vec<Vec<Word>>, uncut: &mut Vec<Uncut>) {
+    let mut wrappers = Vec::new();
+    starts_walk(c, &mut wrappers);
+    for k in wrappers {
+        if basename(&c[k].text) != "env" {
             continue;
         }
-        let Some(program) = env_program(&c[k + 1..])? else {
-            continue;
+        let program = match env_program(&c[k + 1..]) {
+            Ok(Some(program)) => program,
+            Ok(None) => continue,
+            Err(e) => {
+                uncut.push(e);
+                continue;
+            }
         };
         if depth >= ENV_DEPTH {
             let shown: Vec<&str> = c.iter().map(|w| w.raw.as_str()).collect();
-            return Err(Uncut(shown.join(" ")));
+            uncut.push(Uncut(shown.join(" ")));
+            continue;
         }
         let mut reading = c[..k].to_vec();
         reading.extend(program);
-        let deeper = env_readings(&reading, depth + 1)?;
+        env_readings(&reading, depth + 1, out, uncut);
         out.push(reading);
-        out.extend(deeper);
     }
-    Ok(out)
 }
 
 /// The program word of env and the words after it, walking env's arguments `args` as GNU env's
@@ -358,6 +361,10 @@ fn env_program(args: &[Word]) -> Result<Option<Vec<Word>>, Uncut> {
         let t = w.text.clone();
         if t == "--" {
             i += 1;
+            break;
+        }
+        // A lone `-` is no option to getopt: it ends the options.
+        if t == "-" {
             break;
         }
         // The string an `-S` here takes: the rest of this word, or the next word.
@@ -422,6 +429,10 @@ fn env_program(args: &[Word]) -> Result<Option<Vec<Word>>, Uncut> {
             split = true;
         }
     }
+    // After the options, env takes one lone `-` as `-i`.
+    if args.get(i).is_some_and(|w| w.text == "-") {
+        i += 1;
+    }
     while args.get(i).is_some_and(|w| w.text.contains('=')) {
         i += 1;
     }
@@ -439,7 +450,8 @@ fn env_program(args: &[Word]) -> Result<Option<Vec<Word>>, Uncut> {
 /// so is `Uncut` here. A word expands when it holds a `${NAME}`, or when `outer`: the string
 /// word itself held an expansion of the shell's, whose place among the words is not known.
 fn env_string(s: &str, outer: bool) -> Result<Vec<Word>, Uncut> {
-    let lost = || Uncut(s.to_string());
+    // The text kept for `names_rm`, with env's word separator `\_` as a blank.
+    let lost = || Uncut(s.replace("\\_", " "));
     let c: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
     let mut cur: Option<(String, bool)> = None;
@@ -660,14 +672,17 @@ fn assignment(w: &Word) -> bool {
 }
 
 /// The index of the command's name in `c`, from `from`: past assignments, the words of
-/// `SKIPPED` with their options, and `xargs` with its options.
-fn name_at(c: &[Word], from: usize) -> usize {
+/// `SKIPPED` with their options, and `xargs` with its options. It notes in `wrappers` the index
+/// of each word it passes over as a wrapper (a word of `SKIPPED` or `xargs`), not its options
+/// or their values.
+fn walk(c: &[Word], from: usize, wrappers: &mut Vec<usize>) -> usize {
     let mut i = from;
     while let Some(w) = c.get(i) {
         let base = basename(&w.text);
         if assignment(w) {
             i += 1;
         } else if SKIPPED.contains(&base) || base == "xargs" {
+            wrappers.push(i);
             i += 1;
             while let Some(o) = c.get(i) {
                 if o.text.starts_with('-') && o.text.len() > 1 {
@@ -700,7 +715,12 @@ fn name_at(c: &[Word], from: usize) -> usize {
 /// ends: the command's name, and the name after each `-exec`, `-execdir`, `-ok` and `-okdir` of a
 /// find, a clause's own words passed over to its end.
 fn starts(c: &[Word]) -> Vec<(usize, bool)> {
-    let first = name_at(c, 0);
+    starts_walk(c, &mut Vec::new())
+}
+
+/// `starts`, noting in `wrappers` each wrapper word its walks pass over (see `walk`).
+fn starts_walk(c: &[Word], wrappers: &mut Vec<usize>) -> Vec<(usize, bool)> {
+    let first = walk(c, 0, wrappers);
     let mut found = vec![(first, false)];
     if c.get(first).is_some_and(|w| basename(&w.text) == "find") {
         let mut j = first + 1;
@@ -709,7 +729,7 @@ fn starts(c: &[Word]) -> Vec<(usize, bool)> {
             // A predicate's operand is not a clause, even when it reads `-exec`.
             j += find_operands(&w.text);
             if matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
-                found.push((name_at(c, j), true));
+                found.push((walk(c, j, wrappers), true));
                 while j < c.len() {
                     j += 1;
                     if clause_end(c, j - 1) {
