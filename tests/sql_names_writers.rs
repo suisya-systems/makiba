@@ -15,8 +15,8 @@
 //! fn or closure (the argument at its position in each call of that definition); a name bound by a
 //! `for` over an array or by a `let` (a tuple `let` takes the element at the name's position of
 //! each branch); a field `x.kind` (each `kind` of the struct literals of the same file whose struct
-//! has a `kind: &str` field). A `mut` binding or parameter is not followed: it may be assigned
-//! again. A value it cannot resolve is reported and fails the test, as a kind
+//! has a `kind: &str` field). A `mut` binding or parameter, and a field of a file that assigns a
+//! `.kind` field, are not followed: they may be assigned again. A value it cannot resolve is reported and fails the test, as a kind
 //! that is not an event kind of `src/spec.rs` does.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -481,7 +481,7 @@ impl Src {
             if at.start() >= pos {
                 break;
             }
-            let Some((index, _)) = in_pattern(&m[1], name) else {
+            let Some((index, mutable)) = in_pattern(&m[1], name) else {
                 continue;
             };
             let Some(brace) = first_brace(mask, at.end(), mask.len()) else {
@@ -489,7 +489,12 @@ impl Src {
             };
             if brace < pos && pos < close_of(mask, brace) {
                 let iter = trim(mask, at.end(), brace);
-                take(at.start(), Binding::For { iter, index }, &mut best);
+                let b = if mutable {
+                    Binding::Mutable
+                } else {
+                    Binding::For { iter, index }
+                };
+                take(at.start(), b, &mut best);
             }
         }
         let lr =
@@ -863,7 +868,7 @@ impl Src {
     }
 
     /// A field `x.kind`: each `kind` of the struct literals of the same file whose struct has a
-    /// `kind: &str` field.
+    /// `kind: &str` field. A file that assigns a `.kind` field after its literal is not followed.
     #[allow(clippy::too_many_arguments)]
     fn resolve_field(
         &self,
@@ -879,6 +884,15 @@ impl Src {
         let mask = &f.mask;
         let st = Regex::new(r"\bstruct\s+(\w+)\s*(?:<[^{]*>)?\s*\{").unwrap();
         let field = Regex::new(r"\bkind\s*:\s*&").unwrap();
+        if let Some(m) = Regex::new(r"\.\s*kind\s*=[^=]").unwrap().find(mask) {
+            return fail(
+                into,
+                format!(
+                    "{expr:?}: a kind field is assigned at {}, after its struct literal",
+                    f.place(m.start())
+                ),
+            );
+        }
         let mut n = 0;
         for m in st.captures_iter(mask) {
             let open = m.get(0).unwrap().end() - 1;
@@ -1412,6 +1426,17 @@ fn g(w: &W, r: &R) { ev(w, r.name()); }"#,
         (
             r#"fn f(w: &W, flag: bool, return_kind: &str) { w.append_event(&NewEvent { kind: if flag { "run_closed" } else { return_kind }, ..Default::default() }); }"#,
             "f has no call",
+        ),
+        // A `mut` element of a for's pattern, and a field assigned after its literal (diff review
+        // round 2).
+        (
+            r#"fn f(w: &W) { for (mut kind, n) in [("run_closed", 0)] { kind = "run_closd"; w.append_event(&NewEvent { kind, ..Default::default() }); } }"#,
+            "is a mutable binding",
+        ),
+        (
+            r#"struct Done { kind: &'static str }
+fn f(w: &W) { let mut d = Done { kind: "run_closed" }; d.kind = "run_closd"; w.append_event(&NewEvent { kind: d.kind, ..Default::default() }); }"#,
+            "a kind field is assigned at src/a.rs:2",
         ),
         // The list bound is the one of the statement prepared from the string, not the next list
         // of the block.
