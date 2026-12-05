@@ -531,11 +531,13 @@ impl Launch {
         match base.launch(&self.spec(row, agent_role, &*agent, token)) {
             Ok(_) => {
                 // The child carries this key: the ones a dead process left are dead keys.
-                let _ = w.conn().execute(
-                    "UPDATE agents SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-                     WHERE spawn_id = ?1 AND key_sha256 != ?2 AND revoked_at IS NULL",
-                    [&row.spawn, &hash],
-                );
+                let _ = w.write(|| {
+                    w.conn().execute(
+                        "UPDATE agents SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                         WHERE spawn_id = ?1 AND key_sha256 != ?2 AND revoked_at IS NULL",
+                        [&row.spawn, &hash],
+                    )
+                });
                 super::crash::point("launch_returned");
                 Outcome::Up
             }
@@ -567,11 +569,13 @@ fn settle(w: &StateWriter, base: &dyn Base, row: &Row, hash: String, refused: St
 /// every other key of the launch. No tag, no key is revoked.
 fn adopt(w: &StateWriter, row: &Row, t: &Terminal) -> Outcome {
     if let Some(carried) = t.tags.get(TAG_KEY) {
-        let _ = w.conn().execute(
-            "UPDATE agents SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-             WHERE spawn_id = ?1 AND key_sha256 != ?2 AND revoked_at IS NULL",
-            [&row.spawn, carried],
-        );
+        let _ = w.write(|| {
+            w.conn().execute(
+                "UPDATE agents SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                 WHERE spawn_id = ?1 AND key_sha256 != ?2 AND revoked_at IS NULL",
+                [&row.spawn, carried],
+            )
+        });
     }
     Outcome::Up
 }

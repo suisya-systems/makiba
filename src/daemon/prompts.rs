@@ -154,12 +154,14 @@ impl Prompts {
                 )
                 .optional()?;
             if any.is_some() {
-                w.conn().execute(
-                    &format!(
-                        "UPDATE pending SET status = 'withdrawn' WHERE id IN (SELECT p.id {over})"
-                    ),
-                    params![s.run, s.blocked_since],
-                )?;
+                w.write(|| {
+                    w.conn().execute(
+                        &format!(
+                            "UPDATE pending SET status = 'withdrawn' WHERE id IN (SELECT p.id {over})"
+                        ),
+                        params![s.run, s.blocked_since],
+                    )
+                })?;
             }
             let Some(since) = &s.blocked_since else {
                 continue;

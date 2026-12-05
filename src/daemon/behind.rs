@@ -14,8 +14,8 @@
 //!   fetch that fails writes nothing.
 //! - Read past the build: the tip, the landings (`--first-parent` commits) and those of them that
 //!   change `src/`, and the newest of these.
-//! - `build_behind` is written when the project or the tip differs from the last one this start
-//!   wrote (with `project` null once no single project holds the build); one notice to the
+//! - `build_behind` is written when the project, the branch or the tip differs from the last one
+//!   this start wrote (with `project` null once no single project holds the build); one notice to the
 //!   secretary when a landing that changes `src/` is newer than the last one told (not it, and not
 //!   one of its ancestors, so a rewind tells nothing). A landing that changes only other paths
 //!   tells nothing. Kept in memory: a new start tells again.
@@ -68,8 +68,8 @@ pub struct Behind {
     build: Option<String>,
     next: Instant,
     job: Option<Job>,
-    /// The project and tip last written by this start, `None` before the first write.
-    written: Option<Option<(String, String)>>,
+    /// The project, branch and tip last written by this start, `None` before the first write.
+    written: Option<Option<(String, String, String)>>,
     /// The project and the newest landing that changes `src/` told by this start.
     told: Option<(String, String)>,
 }
@@ -143,8 +143,11 @@ impl Behind {
 
     /// The event and the notice of a completed scan, in one transaction.
     fn write(&mut self, w: &StateWriter, build: &str, past: Option<Past>) -> Result<()> {
-        let key = past.as_ref().map(|p| (p.project.clone(), p.tip.clone()));
-        // Nothing new: the same project and tip, or still no project (none was ever written).
+        let key = past
+            .as_ref()
+            .map(|p| (p.project.clone(), p.branch.clone(), p.tip.clone()));
+        // Nothing new: the same project, branch and tip (Issue 807), or still no project (none was
+        // ever written).
         if self.written.as_ref() == Some(&key) || (self.written.is_none() && key.is_none()) {
             return Ok(());
         }

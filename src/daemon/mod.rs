@@ -197,12 +197,14 @@ fn restart_asked(w: &StateWriter) -> Option<i64> {
 /// Mark every `restart` still `accepted` done: the stop for it is recorded, or this start is the
 /// restart (an image that died between the request and its stop).
 fn restart_done(w: &StateWriter) -> crate::db::Result<()> {
-    w.conn().execute(
-        "UPDATE commands SET status = 'done',
-           finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-         WHERE status = 'accepted' AND verb = 'restart'",
-        [],
-    )?;
+    w.write(|| {
+        w.conn().execute(
+            "UPDATE commands SET status = 'done',
+               finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+             WHERE status = 'accepted' AND verb = 'restart'",
+            [],
+        )
+    })?;
     Ok(())
 }
 
@@ -210,12 +212,14 @@ fn restart_done(w: &StateWriter) -> crate::db::Result<()> {
 /// kill) before its loop took the restart up, so nothing restarts; the person's command, waiting
 /// on the row, says so.
 fn restart_failed(w: &StateWriter) -> crate::db::Result<()> {
-    w.conn().execute(
-        "UPDATE commands SET status = 'failed', error_kind = 'unavailable',
-           finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-         WHERE status = 'accepted' AND verb = 'restart'",
-        [],
-    )?;
+    w.write(|| {
+        w.conn().execute(
+            "UPDATE commands SET status = 'failed', error_kind = 'unavailable',
+               finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+             WHERE status = 'accepted' AND verb = 'restart'",
+            [],
+        )
+    })?;
     Ok(())
 }
 
@@ -267,7 +271,7 @@ fn take_lock(dir: &Path) -> Result<File, String> {
 
 /// The heartbeat, a timed autocommit write (Issue 625): one of 1 s or more is logged with this site.
 fn beat(w: &StateWriter) -> Result<(), String> {
-    w.write(|| {
+    w.write(|| -> crate::db::Result<()> {
         w.conn().execute(
             "UPDATE dispatcher SET heartbeat_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = 1",
             [],
@@ -876,9 +880,11 @@ fn serve_until(
     drop(required_checks);
     drop(projects);
     event(&w, "dispatcher_stopped", &info.name, &info.version).map_err(|e| e.to_string())?;
-    w.conn()
-        .execute("UPDATE dispatcher SET subscribed = 0 WHERE id = 1", [])
-        .map_err(|e| e.to_string())?;
+    w.write(|| {
+        w.conn()
+            .execute("UPDATE dispatcher SET subscribed = 0 WHERE id = 1", [])
+    })
+    .map_err(|e| e.to_string())?;
     // Issue 1228: after `dispatcher_stopped`, so a `dispatcher_started` newer than it is the
     // restarted image's.
     // A restart accepted after the loop's last look, while a signal stopped it, is not carried out.

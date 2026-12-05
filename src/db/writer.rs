@@ -62,9 +62,11 @@ impl Drop for RollbackOnDrop<'_> {
 
 impl Drop for StateWriter {
     /// A transaction still open is rolled back (as closing the connection would), and its hold
-    /// ends here.
+    /// ends here. A ROLLBACK that fails leaves the transaction open (SQLite rolled nothing back),
+    /// so the connection closed after this ends it: its hold ends here too (Issue 904).
     fn drop(&mut self) {
         let _ = self.rollback();
+        self.log_hold();
     }
 }
 
@@ -220,8 +222,12 @@ impl StateWriter {
     /// write lock included (Issue 625): one of `SLOW_HOLD` or more, failed or not, is logged as
     /// `state.db: a write took {secs:.1} s at {file}:{line}`, the caller's site. Inside a
     /// transaction, or inside a write already timed, `f` only runs: that time is already counted.
+    /// The error is `f`'s own, so a bare statement on `conn()` keeps its error (Issue 904).
     #[track_caller]
-    pub(crate) fn write<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub(crate) fn write<T, E>(
+        &self,
+        f: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
         if !self.conn.is_autocommit() || self.timing.get() {
             return f();
         }
@@ -298,6 +304,11 @@ impl StateWriter {
         if !self.conn.is_autocommit() {
             return;
         }
+        self.log_hold();
+    }
+
+    /// End the hold, whatever the connection's state, logging a slow one.
+    fn log_hold(&self) {
         if let Some(h) = self.hold.take() {
             let held = h.since.elapsed();
             if held >= SLOW_HOLD {
