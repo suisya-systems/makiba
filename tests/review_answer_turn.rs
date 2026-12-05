@@ -32,6 +32,9 @@ const NOTE: &str = "Does the reader's answer to this question reach the worker?"
 const ANSWER: &str = "QUESTION: yes, the answer is kept in the first message";
 /// The findings line, in the reader's last message.
 const FINDINGS: &str = "FINDINGS: blocker=0 major=0 minor=0";
+/// Issue 909: the rest of a design note, so that a short one clears the floor of 200 bytes; it
+/// names no file (no slash, no dot), so the door's path check finds nothing in it.
+const REST: &str = "The reasons, the tests that check it and what is left out are all in this note, so that the reader needs nothing but the committed head and the note itself to judge the design; no other file holds any part of it";
 /// The bound of an answer's text.
 const ANSWER_MAX: usize = 64 * 1024;
 
@@ -317,11 +320,12 @@ fn a_diff_round_records_its_notes_hash() {
         "{rounds:?}"
     );
     assert!(rounds[1].get("note_sha256").is_none(), "{rounds:?}");
-    let design = "# Design\nthe design";
+    let design = format!("# Design\nthe design\n\n{REST}");
     // The round is recorded whatever its verdict (this stand-in reads no design file).
-    o.review(json!({"kind": "design", "note": design})).unwrap();
+    o.review(json!({"kind": "design", "note": design.as_str()}))
+        .unwrap();
     let d = o.started("design");
-    assert_eq!(d[0]["note_sha256"], json!(sha256_hex(design)), "{d:?}");
+    assert_eq!(d[0]["note_sha256"], json!(sha256_hex(&design)), "{d:?}");
 }
 
 /// 4. An answer longer than its bound keeps its end: the text, its cut notice included, is at most

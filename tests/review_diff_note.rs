@@ -26,6 +26,9 @@ use std::sync::{Arc, OnceLock};
 const QUESTION: &str = "Can the outermost node_modules folder now given to the reader hold anything of makiba's or the person's?";
 /// The marker the prompt puts the question under.
 const MARK: &str = "--- the question ---";
+/// Issue 909: the rest of a design note, so that a short one clears the floor of 200 bytes; it
+/// names no file (no slash, no dot), so the door's path check finds nothing in it.
+const REST: &str = "The reasons, the tests that check it and what is left out are all in this note, so that the reader needs nothing but the committed head and the note itself to judge the design; no other file holds any part of it";
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -297,7 +300,7 @@ fn without_a_note_and_for_a_design_no_question_is_put() {
         assert!(p.contains("MAKIBA_REVIEW.diff"), "{p}");
     }
     let v = o
-        .review(json!({"kind": "design", "note": format!("# Design\n{QUESTION}")}))
+        .review(json!({"kind": "design", "note": format!("# Design\n{QUESTION}\n\n{REST}")}))
         .unwrap();
     assert_eq!(v["verdict"], "passed", "{v}");
     let p = last_prompt(&o.other);

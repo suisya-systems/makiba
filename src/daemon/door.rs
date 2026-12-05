@@ -8498,8 +8498,8 @@ fn review_run(w: &StateWriter, task: &str) -> Result<ReviewRun, DoorError> {
 struct Reviewing<'a>(&'a Mutex<std::collections::HashSet<String>>, String);
 
 /// The fewest bytes a design note holds, trimmed (Issue 527): a placeholder such as `SEE_BELOW`
-/// is below it.
-const DESIGN_NOTE_MIN: usize = 16;
+/// is below it, and so is a short note that is not a design (Issue 909).
+const DESIGN_NOTE_MIN: usize = 200;
 
 /// What a refused design note is told (Issue 527).
 const SEES_ONLY: &str = "the reader sees only the committed head plus the note, so the whole design text must be the note; no round was spent";

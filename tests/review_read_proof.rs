@@ -177,7 +177,7 @@ fn org(task: &str) -> Org {
 impl Org {
     fn call(&self, kind: &str) -> Value {
         let args = if kind == "design" {
-            json!({"kind": "design", "note": "# Design\nChange a.txt."})
+            json!({"kind": "design", "note": format!("# Design\nChange a.txt.\n\n{REST}")})
         } else {
             json!({"kind": kind})
         };
@@ -195,6 +195,10 @@ impl Org {
 }
 
 const FINDINGS: &str = "FINDINGS: blocker=0 major=0 minor=0";
+
+/// Issue 909: the rest of a design note, so that a short one clears the floor of 200 bytes; it
+/// names no file (no slash, no dot), so the door's path check finds nothing in it.
+const REST: &str = "The reasons, the tests that check it and what is left out are all in this note, so that the reader needs nothing but the committed head and the note itself to judge the design; no other file holds any part of it";
 
 /// The stream of the other reader: each command run (exit 0), then its answer.
 fn codex(commands: &[&str]) -> String {

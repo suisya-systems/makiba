@@ -30,10 +30,17 @@ const DOCS_RULE: &str =
     "---\npaths: \"docs/**\"\n---\n\n# docs\n\nMARK-DOCS: a page names its Issue.\n";
 
 /// A design note naming a file under the db rule's `paths` that does not exist yet, among prose.
-const NOTE_DB: &str = "# Design\n\nThe change adds `src/db/new_table.rs` with a migration, and a case to the existing tests. It touches nothing else, e.g. no screen.\n";
+/// Each note ends in a tail that names no file (no slash, no dot), so that it clears the design
+/// note floor of 200 bytes (Issue 909).
+const NOTE_DB: &str = "# Design\n\nThe change adds `src/db/new_table.rs` with a migration, and a case to the existing tests. It touches nothing else, e.g. no screen.\n\n\
+The reasons, the tests that check it and what is left out are all in this note, so that the \
+reader needs nothing but the committed head and the note itself to judge the design; no other \
+file holds any part of it\n";
 /// A design note naming only files that no rule's `paths` match.
-const NOTE_OTHER: &str =
-    "# Design\n\nThe change edits `src/other.rs` and file.txt only, and adds no migration.\n";
+const NOTE_OTHER: &str = "# Design\n\nThe change edits `src/other.rs` and file.txt only, and adds no migration.\n\n\
+The reasons, the tests that check it and what is left out are all in this note, so that the \
+reader needs nothing but the committed head and the note itself to judge the design; no other \
+file holds any part of it\n";
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
