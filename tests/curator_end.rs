@@ -37,6 +37,8 @@ type Daemon = (Arc<AtomicBool>, JoinHandle<Result<(), String>>);
 
 struct Org {
     dir: PathBuf,
+    /// The curator pass mark (`MAKIBA_CURATOR_PASS_MARK`, Issue 848): one line per pass.
+    mark: PathBuf,
     base: Local,
     daemon: Option<Daemon>,
     closes: i64,
@@ -77,15 +79,18 @@ fn org(limit_ms: u64) -> Org {
     drop(StateWriter::open(&dir.join("state.db")).unwrap());
     let agent = json!([AGENT, "record", "steps:steps.json"]).to_string();
     let held_knowledge = makibad::use_knowledge(&knowledge);
+    let mark = root.join("curator-pass.mark");
     // SAFETY: the lock above is held for the whole test; no daemon of an earlier test is running.
     unsafe {
         std::env::set_var("MAKIBA_FAKE_AGENT", agent);
         std::env::set_var("MAKIBA_LAUNCH_AGENT", "fake");
         std::env::set_var("MAKIBA_CURATOR_TIMEOUT_MS", limit_ms.to_string());
         std::env::set_var("MAKIBA_VERIFY_TIMEOUT_MS", "20000");
+        std::env::set_var("MAKIBA_CURATOR_PASS_MARK", &mark);
     }
     Org {
         dir,
+        mark,
         base: Local::new(),
         daemon: None,
         closes: 0,
@@ -193,6 +198,20 @@ impl Org {
         }
         panic!("timed out waiting for: {what}");
     }
+
+    /// The complete lines of the curator pass mark (a line still being written is left out).
+    fn passes(&self) -> usize {
+        let text = std::fs::read_to_string(&self.mark).unwrap_or_default();
+        text.matches('\n').count()
+    }
+
+    /// Until a curator pass that began after now has run (Issue 848): passes run one after
+    /// another and each marks its end, so of the lines that follow the ones read now, the first may
+    /// be a pass begun before now, and the second began after the first was written.
+    fn after_a_pass(&self, what: &str) {
+        let k = self.passes();
+        self.until(what, |o| o.passes() >= k + 2);
+    }
 }
 
 const LAUNCHES: &str = "SELECT count(*) FROM run_launch WHERE role = 'curator'";
@@ -228,7 +247,7 @@ fn a_curator_that_reported_is_ended_and_another_launches_at_the_next_close() {
     assert_eq!(org.curators(), 0);
     assert_eq!(org.count(LIVE_KEYS), 0);
     assert_eq!(org.count(TIME_LIMIT_NOTICES), 0);
-    std::thread::sleep(Duration::from_millis(2500));
+    org.after_a_pass("a curator pass after the end");
     assert_eq!(org.curators(), 0);
     assert_eq!(org.count(TIME_LIMIT_NOTICES), 0);
     // The report itself is kept for the secretary.
@@ -262,7 +281,7 @@ fn a_curator_that_never_reports_is_ended_at_its_time_limit_with_the_notice() {
 
     org.until("the curator ended", |o| o.curators() == 0);
     org.until("the notice", |o| o.count(TIME_LIMIT_NOTICES) >= 1);
-    std::thread::sleep(Duration::from_millis(2500));
+    org.after_a_pass("a curator pass after the notice");
     assert_eq!(org.count(TIME_LIMIT_NOTICES), 1);
     assert_eq!(org.count(LIVE_KEYS), 0);
     assert_eq!(org.count(REPORTS), 0);
