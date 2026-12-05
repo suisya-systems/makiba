@@ -123,6 +123,10 @@ impl Word {
                                 let next = expansion(&chars, i);
                                 w.lead |= w.text.is_empty() && (next > i + 1 || chars[i] == '`');
                                 w.expands |= next > i + 1 || chars[i] == '`';
+                                // `"$@"` and `"${a[@]}"` give a word for each element.
+                                let e: String = chars[i..next].iter().collect();
+                                w.splits |= e == "$@" || e.starts_with("${@") || e.contains("[@]");
+                                w.inner_ansi(&e);
                                 w.text.extend(&chars[i..next]);
                                 i = next;
                             }
@@ -144,6 +148,7 @@ impl Word {
                     w.lead |= next > i + 1 || c == '`';
                     w.splits |= next > i + 1 || c == '`';
                     w.expands |= next > i + 1 || c == '`';
+                    w.inner_ansi(&chars[i..next].iter().collect::<String>());
                     w.text.extend(&chars[i..next]);
                     i = next;
                 }
@@ -160,12 +165,6 @@ impl Word {
             }
         }
         w.raw = raw.to_string();
-        // An ANSI-C quote anywhere in the word, also inside `${...}` (`${E:-$'env'}`).
-        if raw.contains("$'") {
-            w.ansi = true;
-            w.lead = true;
-            w.expands = true;
-        }
         let braces = w.braces();
         if w.tilde || w.tilde_done || !braces.is_empty() {
             w.expands = true;
@@ -173,6 +172,15 @@ impl Word {
         w.lead |= braces.first() == Some(&0);
         w.splits |= !braces.is_empty();
         w
+    }
+
+    /// An ANSI-C quote inside the parameter expansion `e` (`${E:-$'env'}`) counts as one of the
+    /// word's own.
+    fn inner_ansi(&mut self, e: &str) {
+        if e.starts_with("${") && e.contains("$'") {
+            self.ansi = true;
+            self.lead = true;
+        }
     }
 
     /// A quoted or escaped character joins the word: a tilde prefix holding it stays literal.
@@ -365,15 +373,7 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
         // (Issue 852). An ANSI-C quote among a program's arguments is a literal word.
         let raw: Vec<&str> = c.iter().map(|w| w.raw.as_str()).collect();
         let raw = raw.join(" ");
-        let mut wrappers = Vec::new();
-        let found = starts_walk(&c, &mut wrappers);
-        let hidden = |j: usize| {
-            found.iter().any(|(s, _)| *s == j)
-                || wrappers
-                    .iter()
-                    .any(|&k| k < j && !found.iter().any(|(s, _)| (k..j).contains(s)))
-        };
-        if (0..c.len()).any(|j| c[j].ansi && hidden(j)) {
+        if hides(&c, |w| w.ansi) {
             return Err(Refusal::new(
                 LINE,
                 raw,
@@ -411,6 +411,21 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
         }
     }
     Ok(())
+}
+
+/// Whether a word of `c` for which `unknown` holds stands where it may hide what runs: where a
+/// command starts, or after a wrapper and before the program the wrapper runs (one of its options
+/// or their values). Among a program's arguments such a word is only an argument.
+fn hides(c: &[Word], unknown: impl Fn(&Word) -> bool) -> bool {
+    let mut wrappers = Vec::new();
+    let found = starts_walk(c, &mut wrappers);
+    (0..c.len()).any(|j| {
+        unknown(&c[j])
+            && (found.iter().any(|(s, _)| *s == j)
+                || wrappers
+                    .iter()
+                    .any(|&k| k < j && !found.iter().any(|(s, _)| (k..j).contains(s))))
+    })
 }
 
 /// An `env -S` string this hook cannot cut as env does, or env strings nested too deep: the
@@ -467,10 +482,18 @@ fn env_program(args: &[Word], level: usize) -> Result<Option<Vec<Word>>, Uncut> 
     // (`-u ${V}`). One that env expands is refused whatever the argv names; one the shell
     // expands, when the argv may name rm.
     let unread = |w: &Word, value: bool| {
-        let unsure = if value {
+        let unsure = if value || w.level > 0 {
             w.level > 0 || w.splits
+        } else if let Some(o) = w.text.strip_prefix('-') {
+            // An expansion among the option letters or in a long option's name may give any
+            // option; one in the value glued to `-u`, `-C`, `-S` or `--name=` only by splitting.
+            let name = match o.strip_prefix('-') {
+                Some(long) => long.split('=').next().unwrap_or(long),
+                None => o.find(['u', 'C', 'S']).map_or(o, |k| &o[..k]),
+            };
+            name.contains(['$', '`']) || w.splits
         } else {
-            w.lead || w.text.starts_with('-')
+            w.lead
         };
         let refused = w.level > 0 || may_name_rm(&whole);
         (w.expands && unsure && refused).then(|| Uncut(whole.clone(), w.level > 0))
@@ -583,29 +606,19 @@ fn env_program(args: &[Word], level: usize) -> Result<Option<Vec<Word>>, Uncut> 
     while args.get(i).is_some_and(|w| w.text.contains('=')) {
         i += 1;
     }
-    // A program word env expands (`${CMD}`) may be rm, or anything, and one that is empty leaves
-    // the next word as the program: the argv is one the hook cannot read, whatever it names.
-    if args.get(i).is_some_and(|w| w.level > 0 && w.expands) {
-        return Err(Uncut(whole, true));
-    }
-    // A `${NAME}` env expands before the last rm, or in an option word, may decide what runs or
-    // how: such an argv that names rm is one the hook cannot read.
-    let last_rm = args.iter().rposition(env_rm);
-    if let Some(r) = last_rm
-        && args
-            .iter()
-            .enumerate()
-            .any(|(j, w)| w.level > 0 && w.expands && (j <= r || w.text.starts_with('-')))
-    {
-        let shown: Vec<&str> = args.iter().map(|w| w.raw.as_str()).collect();
-        return Err(Uncut(unbraced(&shown.join(" ")), false));
-    }
     // A reading also with no split: env's own option grammar (`--un FOO`, `-iu FOO`) finds a
     // program the shell-level walk may miss.
-    if i >= args.len() {
+    let program = args.split_off(i);
+    if program.is_empty() {
         return Ok(None);
     }
-    Ok(Some(args.split_off(i)))
+    // A word env expands where a command starts or a wrapper reads its options (`${CMD} -rf`,
+    // `nice ${CMD} -rf`, `sudo ${U} rm`) may be rm or anything, and one that is empty leaves the
+    // next word in its place: the argv is one the hook cannot read, whatever it names.
+    if hides(&program, |w| w.level > 0 && w.expands) {
+        return Err(Uncut(whole, true));
+    }
+    Ok(Some(program))
 }
 
 /// `text` with every `${...}` left out: the name env may make of it when the variables are empty.
@@ -624,12 +637,6 @@ fn unbraced(text: &str) -> String {
     }
     out.push_str(rest);
     out
-}
-
-/// Whether word `w` may name rm: its name is `rm`, or, for a word of an `env -S` string, it is
-/// `rm` once env's `${NAME}` in it are empty (`${E}rm`, `r${E}m`).
-fn env_rm(w: &Word) -> bool {
-    basename(&w.text) == "rm" || (w.level > 0 && basename(&unbraced(&w.text)) == "rm")
 }
 
 /// Whether an `env -S` string `text`, split into `pieces`, names rm and holds a form this reader
