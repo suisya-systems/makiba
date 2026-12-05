@@ -139,6 +139,7 @@ targets!(
     belt_tests_carry,
     belt_tests_helper_land,
     belt_tests_land,
+    belt_tests_land_other_refusals,
     dependency_of_another_repository,
     dependency_refs_by_space,
     gate_base_helper_refusals,
