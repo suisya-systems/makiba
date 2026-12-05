@@ -8516,6 +8516,7 @@ fn unseen_path(
         // word such as an untracked build folder's name stays prose.
         if !t.contains('/')
             && !t.contains('.')
+            && !recorded.contains(t)
             && !workplace
                 .join(t)
                 .symlink_metadata()
@@ -8555,10 +8556,18 @@ fn unseen_path(
             }
         }
         let rel = parts.join("/");
-        if rel.is_empty() || workplace.join(&rel).symlink_metadata().is_err() {
-            return None;
+        // A recorded path is the reader's, whether or not the worktree still holds it.
+        if rel.is_empty() {
+            None
+        } else if in_head(&rel) {
+            Some(Err(()))
+        } else {
+            workplace
+                .join(&rel)
+                .symlink_metadata()
+                .is_ok()
+                .then_some(Ok(rel))
         }
-        Some(if in_head(&rel) { Err(()) } else { Ok(rel) })
     };
     let unseen = |t: &str| lookup(t).and_then(Result::ok);
     // A code span as a whole first (it may hold a space), then each token as written, else,
