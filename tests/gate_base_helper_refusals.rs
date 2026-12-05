@@ -534,9 +534,10 @@ fn two_runs_of_the_acceptance_check_at_head_still_ask() {
     still_asks(&c, &head, &["tests/common/helper.py"]);
 }
 
-/// A change of the head's own under `.github/workflows/` after the test commit is refused before
-/// (protected paths), so the workflows differ here by the base: it lands a change of the workflow
-/// with the helper's, and the head keeps the workflow of the test commit.
+/// A change of the head's own under `.github/workflows/` after the test commit rejects the gate
+/// on its own (protected paths), which would hide the passed-with-warning answer this case
+/// asserts; so the workflows differ here by the base: it lands a change of the workflow with the
+/// helper's, and the head keeps the workflow of the test commit.
 #[test]
 fn workflows_at_head_other_than_the_bases_still_ask() {
     if !in_mode(
