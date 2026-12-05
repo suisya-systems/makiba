@@ -15,7 +15,8 @@ const PAGE: u32 = 1000;
 /// The events of `from..=to`, oldest first, through `status_local::events`.
 pub fn span(path: &Path, from: i64, to: i64) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
-    let mut after = from - 1;
+    // Issue 829: at i64::MIN there is no `from - 1`; every event is after i64::MIN.
+    let mut after = from.saturating_sub(1);
     loop {
         let page = crate::status_local::events(path, after, Some(PAGE), None)?;
         let events = page["events"].as_array().cloned().unwrap_or_default();
