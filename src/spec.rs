@@ -224,6 +224,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.candidate_refs",
     "$.case_sum",
     "$.command",
+    "$.command_id",
     "$.complete",
     "$.design_first",
     "$.design_only",

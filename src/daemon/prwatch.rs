@@ -3262,7 +3262,9 @@ fn end_wait(w: &StateWriter, wait: &Wait, left: &[(i64, &str)], pr_base: &str) -
 /// Whether the end of a wait (`end_wait`'s record `record` of `head`) is released for a judgement
 /// again (Issue 575, queue-ready.md rule 5): after the record, an `update` of `task` with the
 /// record's `pr_base` ended `done` and no `branch_updated` of the task followed the record (the
-/// update merged nothing), or the same head was recorded again (`fix_pushed`, `pr pushed`).
+/// update merged nothing), or the same head was recorded again (`fix_pushed`, `pr pushed`). An
+/// update is after the record when its time reads so, or when the door recorded it after the
+/// record (its `command_received`, Issue 925: the wall clock can step back between the two).
 fn wait_released(c: &Connection, task: &str, record: i64, head: &str) -> Result<bool> {
     Ok(c.query_row(
         "SELECT
@@ -3270,7 +3272,10 @@ fn wait_released(c: &Connection, task: &str, record: i64, head: &str) -> Result<
                     WHERE c.verb = 'update' AND c.status = 'done'
                       AND json_extract(c.args_json, '$.task') = ?1
                       AND json_extract(c.args_json, '$.base') = json_extract(e.payload_json, '$.pr_base')
-                      AND c.received_at >= e.occurred_at)
+                      AND (c.received_at >= e.occurred_at
+                           OR EXISTS (SELECT 1 FROM events r
+                                       WHERE r.kind = 'command_received' AND r.id > e.id
+                                         AND json_extract(r.payload_json, '$.command_id') = c.id)))
            AND NOT EXISTS (SELECT 1 FROM events b
                             WHERE b.kind = 'branch_updated' AND b.id > e.id
                               AND json_extract(b.payload_json, '$.task_id') = ?1)
