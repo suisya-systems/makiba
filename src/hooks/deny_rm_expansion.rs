@@ -374,6 +374,8 @@ fn env_readings(c: &[Word], depth: usize, out: &mut Vec<Vec<Word>>, uncut: &mut 
 fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<Word>>, Uncut> {
     let mut args = args.to_vec();
     let mut split = false;
+    // Whether a word that vanishes was left out: a reading of its own, also with no new split.
+    let mut vanished = false;
     let mut i = 0;
     while let Some(w) = args.get(i) {
         let t = w.text.clone();
@@ -387,12 +389,14 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
         }
         if vanish && w.vanish {
             args.remove(i);
+            vanished = true;
             continue;
         }
         // Before the program every vanishing word is gone, an option's value among them.
         if vanish && t.starts_with('-') {
             while args.get(i + 1).is_some_and(|n| n.vanish) {
                 args.remove(i + 1);
+                vanished = true;
             }
         }
         let w = &args[i];
@@ -454,6 +458,9 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
         }
         if let Some((text, outer, taken)) = string {
             let pieces = env_string(&text, outer, level)?;
+            if unmodelled(&text, &pieces) {
+                return Err(Uncut(text.replace("\\_", " ")));
+            }
             args.splice(i..(i + taken).min(args.len()), pieces);
             split = true;
         }
@@ -462,16 +469,34 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
     if args.get(i).is_some_and(|w| w.text == "-") {
         i += 1;
     }
-    while args
-        .get(i)
-        .is_some_and(|w| w.text.contains('=') || (vanish && w.vanish))
-    {
-        i += 1;
+    while let Some(w) = args.get(i) {
+        if w.text.contains('=') {
+            i += 1;
+        } else if vanish && w.vanish {
+            vanished = true;
+            i += 1;
+        } else {
+            break;
+        }
     }
-    if !split || i >= args.len() {
+    if !(split || vanished) || i >= args.len() {
         return Ok(None);
     }
     Ok(Some(args.split_off(i)))
+}
+
+/// Whether an `env -S` string `text`, split into `pieces`, names rm and holds a form this reader
+/// does not follow to the end: a nested env, a find or a word of its clauses, or a word that
+/// vanishes when its variables are unset standing before the first rm. Such a string is refused
+/// as one the hook cannot read: a false refusal is accepted there, a miss is not.
+fn unmodelled(text: &str, pieces: &[Word]) -> bool {
+    let first_rm = pieces.iter().position(|w| basename(&w.text) == "rm");
+    names_rm(&text.replace("\\_", " "))
+        && pieces.iter().enumerate().any(|(j, w)| {
+            matches!(basename(&w.text), "env" | "find")
+                || matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
+                || (w.vanish && first_rm.is_none_or(|r| j < r))
+        })
 }
 
 /// The words of an `env -S` string as GNU env (coreutils 9.4) splits it: blanks separate;
@@ -804,7 +829,12 @@ fn clause_end(c: &[Word], j: usize, level: usize) -> bool {
     let w = &c[j];
     !w.expands
         && w.level <= level
-        && (w.text == ";" || (w.text == "+" && j > 0 && c[j - 1].text == "{}" && !c[j - 1].expands))
+        && (w.text == ";"
+            || (w.text == "+"
+                && j > 0
+                && c[j - 1].text == "{}"
+                && !c[j - 1].expands
+                && c[j - 1].level <= level))
 }
 
 /// The recursive rm of command `c` whose path expands, if there is one: the rm as written, and
