@@ -1999,8 +1999,9 @@ fn take_kept_or_none(w: &StateWriter, dir: &Path) -> Result<Taken, Failure> {
 /// line when a stalled `makibad` holds the lock. In the ledger when it can be written (not beside
 /// a stalled `makibad`, the write lock waited for `FAILURE_WAIT`), with the records kept beside
 /// it first; otherwise kept beside it (`keep_beside`). Never inside an agent or a terminal of the
-/// base: from there any agent could put an entry before the person.
-fn record_failure(printed: String) {
+/// base: from there any agent could put an entry before the person. `base upgrade` calls it too,
+/// for a failure of its own call of `run` (Issue 816).
+pub(crate) fn record_failure(printed: String) {
     if agent_variable().is_some() {
         return;
     }
@@ -2063,11 +2064,12 @@ pub fn main(args: &[String]) -> ExitCode {
 }
 
 /// How `up` ends on `failure`: its line on stderr, and for an `unavailable` one, a failure the
-/// person acts on, its record for the next secretary (Issue 695, `record_failure`).
+/// person acts on, or an `internal` one (Issue 816), its record for the next secretary (Issue
+/// 695, `record_failure`).
 fn failed((kind, message): Failure) -> ExitCode {
     let line = format!("makiba: {}: {message}", kind.as_str());
     eprintln!("{line}");
-    if kind == ErrorKind::Unavailable {
+    if matches!(kind, ErrorKind::Unavailable | ErrorKind::Internal) {
         record_failure(line);
     }
     ExitCode::from(kind.exit_code() as u8)

@@ -898,6 +898,7 @@ fn run(secretary: bool) -> Result<(), Failure> {
         );
         return Ok(());
     }
+    let up_failed = started.is_err();
     let mut text = match started {
         Err((_, e)) => e,
         Ok(()) => "makiba up returned".into(),
@@ -907,6 +908,14 @@ fn run(secretary: bool) -> Result<(), Failure> {
         answers(&session),
         t.file.display()
     ));
+    // A failure of `up` here reaches the next secretary as one of `makiba up` does (Issue 816),
+    // with the line `main` prints next.
+    if up_failed {
+        crate::up::record_failure(format!(
+            "makiba: {}: {text}",
+            ErrorKind::Unavailable.as_str()
+        ));
+    }
     Err((ErrorKind::Unavailable, text))
 }
 
