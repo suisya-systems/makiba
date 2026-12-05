@@ -16,9 +16,12 @@
 //! The git run here is `makibad`'s, unsandboxed, on a folder the worker writes (as
 //! `run_repo` requires): the git folder, index and work tree are given, never found from the
 //! workplace; no hook, no fsmonitor, no submodule recursion, no system or global configuration;
-//! and the store's own `info/attributes`, above any the worktree holds, turns every conversion
-//! off, so a file's bytes are kept and given back as they were. The objects borrow the project
-//! clone's (read only to the worker), never the run's own repository.
+//! and the store's own `info/attributes`, above any the worktree holds and written again before
+//! every snapshot, turns every conversion off, so a file's bytes are kept and given back as they
+//! were. The store holds every object it needs itself (no alternate: a clone's prune would take a
+//! borrowed object away). Each git is killed when it runs longer than `MAKIBA_SNAPSHOT_TIMEOUT_MS`
+//! (read at start, default 300000) or when `makibad` stops: a worker can make git wait for ever
+//! (a named pipe where git reads an attributes or ignore file).
 //!
 //! Restoring is a read the worker, the secretary or the person makes with git and an index of
 //! their own, which writes nothing in the store:
@@ -27,8 +30,9 @@
 
 use super::prepare::Places;
 use super::run_repo;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -38,6 +42,12 @@ pub const INTERVAL_ENV: &str = "MAKIBA_SNAPSHOT_INTERVAL_MS";
 
 /// The interval when `INTERVAL_ENV` is not set (the owner's choice for Issue 1100).
 pub const INTERVAL_DEFAULT_MS: u64 = 30_000;
+
+/// How long one git of a snapshot may run, in milliseconds, read when `makibad` starts.
+pub const TIMEOUT_ENV: &str = "MAKIBA_SNAPSHOT_TIMEOUT_MS";
+
+/// The limit when `TIMEOUT_ENV` is not set.
+pub const TIMEOUT_DEFAULT_MS: u64 = 300_000;
 
 /// The one ref of a store.
 pub const REF: &str = "refs/snapshots/worktree";
@@ -64,14 +74,107 @@ pub fn store(settings: &Path, task: &str) -> PathBuf {
     root(settings).join(format!("{task}.git"))
 }
 
-/// The interval `INTERVAL_ENV` names, else the default.
-pub fn interval_from_env() -> Duration {
-    let ms = std::env::var(INTERVAL_ENV)
+/// A number of milliseconds from `var`, else `default`.
+fn ms_from_env(var: &str, default: u64) -> Duration {
+    let ms = std::env::var(var)
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|ms| *ms > 0)
-        .unwrap_or(INTERVAL_DEFAULT_MS);
+        .unwrap_or(default);
     Duration::from_millis(ms)
+}
+
+/// The interval `INTERVAL_ENV` names, else the default.
+pub fn interval_from_env() -> Duration {
+    ms_from_env(INTERVAL_ENV, INTERVAL_DEFAULT_MS)
+}
+
+/// The limit `TIMEOUT_ENV` names, else the default.
+pub fn timeout_from_env() -> Duration {
+    ms_from_env(TIMEOUT_ENV, TIMEOUT_DEFAULT_MS)
+}
+
+/// When a git of a snapshot must give up: `makibad`'s stop, or its time limit.
+#[derive(Clone, Copy)]
+pub struct Limit<'a> {
+    pub cancel: &'a AtomicBool,
+    pub time: Duration,
+}
+
+/// Run `cmd`, killing it when `limit` says so; its output, or why it has none.
+fn run(mut cmd: Command, what: &str, limit: Limit) -> Result<Output, String> {
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{what}: cannot run git: {e}"))?;
+    // Read both pipes off this thread, so a git that writes much is never held on a full pipe.
+    let drain = |p: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = p {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let err = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let until = Instant::now() + limit.time;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{what}: {e}"));
+            }
+        }
+        let stopped = limit.cancel.load(Ordering::SeqCst);
+        if stopped || Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = (out.join(), err.join());
+            return Err(if stopped {
+                format!("{what}: stopped with makibad")
+            } else {
+                format!(
+                    "{what}: did not finish within {} ms",
+                    limit.time.as_millis()
+                )
+            });
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    Ok(Output {
+        status,
+        stdout: out.join().unwrap_or_default(),
+        stderr: err.join().unwrap_or_default(),
+    })
+}
+
+/// Run `cmd`: its trimmed output, or git's message after `what`.
+fn out(cmd: Command, what: &str, limit: Limit) -> Result<String, String> {
+    let o = run(cmd, what, limit)?;
+    if o.status.success() {
+        Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
+    } else {
+        Err(format!(
+            "{what}: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ))
+    }
 }
 
 /// git on the store, reading no configuration but the store's own, running no hook.
@@ -116,69 +219,89 @@ fn git(store: &Path, work: Option<&Path>) -> Command {
     c
 }
 
-/// Make the store of a run whose project clone is `clone`, when it is not there: bare, with the
-/// clone's object format, its objects borrowed from the clone's, and the attributes above.
-fn make(store: &Path, clone: &Path) -> Result<(), String> {
-    if store.join("HEAD").is_file() {
-        return Ok(());
-    }
-    let format = {
+/// Make the store of a run whose project clone is `clone` when it is not there (bare, with the
+/// clone's object format), and write its attributes and exclude file again, so a store a stop or
+/// a crash left half made is mended before it is used.
+fn make(store: &Path, clone: &Path, limit: Limit) -> Result<(), String> {
+    if !store.join("HEAD").is_file() {
+        let format = {
+            let mut c = Command::new("git");
+            c.arg("-C")
+                .arg(clone)
+                .args(["-c", run_repo::HOOKS_OFF])
+                .args(["rev-parse", "--show-object-format"])
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .stdin(Stdio::null());
+            out(c, "the clone's object format", limit)?
+        };
+        let parent = store
+            .parent()
+            .ok_or_else(|| format!("{} has no parent", store.display()))?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         let mut c = Command::new("git");
-        c.arg("-C")
-            .arg(clone)
-            .args(["-c", run_repo::HOOKS_OFF])
-            .args(["rev-parse", "--show-object-format"])
+        c.args(["-c", run_repo::HOOKS_OFF, "init", "-q", "--bare"])
+            .arg(format!("--object-format={format}"))
+            .arg(store)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .stdin(Stdio::null());
-        run_repo::out(c, "the clone's object format")?
-    };
-    let parent = store
-        .parent()
-        .ok_or_else(|| format!("{} has no parent", store.display()))?;
-    std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    let mut c = Command::new("git");
-    c.args(["-c", run_repo::HOOKS_OFF, "init", "-q", "--bare"])
-        .arg(format!("--object-format={format}"))
-        .arg(store)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .stdin(Stdio::null());
-    run_repo::out(c, "git init of the snapshot store")?;
+        out(c, "git init of the snapshot store", limit)?;
+    }
     let info = store.join("info");
     std::fs::create_dir_all(&info).map_err(|e| format!("{}: {e}", info.display()))?;
-    std::fs::write(info.join("attributes"), ATTRIBUTES)
-        .map_err(|e| format!("{}: {e}", info.display()))?;
+    let attributes = info.join("attributes");
+    if std::fs::read(&attributes).ok().as_deref() != Some(ATTRIBUTES.as_bytes()) {
+        std::fs::write(&attributes, ATTRIBUTES)
+            .map_err(|e| format!("{}: {e}", attributes.display()))?;
+    }
     // No exclude of the store's own: the worktree's ignore files alone decide.
-    std::fs::write(info.join("exclude"), "").map_err(|e| format!("{}: {e}", info.display()))?;
-    let objects = clone.join(".git").join("objects");
-    if objects.is_dir() {
-        let alt = store.join("objects").join("info");
-        std::fs::create_dir_all(&alt).map_err(|e| format!("{}: {e}", alt.display()))?;
-        let objects = std::path::absolute(&objects).unwrap_or(objects);
-        std::fs::write(
-            alt.join("alternates"),
-            format!("{}\n", objects.to_string_lossy()),
-        )
-        .map_err(|e| format!("{}: {e}", alt.display()))?;
+    let exclude = info.join("exclude");
+    if std::fs::read(&exclude)
+        .map(|t| !t.is_empty())
+        .unwrap_or(true)
+    {
+        std::fs::write(&exclude, "").map_err(|e| format!("{}: {e}", exclude.display()))?;
     }
     Ok(())
 }
 
 /// One snapshot of `workplace`, the worktree of `task` in `project`: `Ok(true)` when a commit was
-/// made, `Ok(false)` when the content is the last snapshot's.
+/// made, `Ok(false)` when the content is the last snapshot's. Each git may run for as long as
+/// `TIMEOUT_ENV` says.
 pub fn take(places: &Places, project: &str, task: &str, workplace: &Path) -> Result<bool, String> {
+    let never = AtomicBool::new(false);
+    take_with(
+        places,
+        project,
+        task,
+        workplace,
+        Limit {
+            cancel: &never,
+            time: timeout_from_env(),
+        },
+    )
+}
+
+/// `take`, each git killed as `limit` says.
+pub fn take_with(
+    places: &Places,
+    project: &str,
+    task: &str,
+    workplace: &Path,
+    limit: Limit,
+) -> Result<bool, String> {
     if !workplace.is_dir() {
         return Err(format!("the worktree {} is not there", workplace.display()));
     }
     let store = store(&places.settings, task);
-    make(&store, &places.repos.join(project))?;
+    make(&store, &places.repos.join(project), limit)?;
     let mut add = git(&store, Some(workplace));
     add.args(["add", "-A", "--ignore-errors", "--", "."]);
     // A file git cannot read is said and left out; the rest is taken.
-    let o = add.output().map_err(|e| format!("cannot run git: {e}"))?;
+    let o = run(add, "git add", limit)?;
     if !o.status.success() {
         eprintln!(
             "makibad: snapshot of {task}: git add: {}",
@@ -187,11 +310,11 @@ pub fn take(places: &Places, project: &str, task: &str, workplace: &Path) -> Res
     }
     let mut write = git(&store, Some(workplace));
     write.arg("write-tree");
-    let tree = run_repo::out(write, "git write-tree")?;
+    let tree = out(write, "git write-tree", limit)?;
     let last = {
         let mut c = git(&store, None);
         c.args(["rev-parse", "--verify", "-q", &format!("{REF}^{{commit}}")]);
-        c.output()
+        run(c, "the last snapshot", limit)
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -200,7 +323,7 @@ pub fn take(places: &Places, project: &str, task: &str, workplace: &Path) -> Res
     if let Some(last) = &last {
         let mut c = git(&store, None);
         c.args(["rev-parse", &format!("{last}^{{tree}}")]);
-        if run_repo::out(c, "the last snapshot's tree")? == tree {
+        if out(c, "the last snapshot's tree", limit)? == tree {
             return Ok(false);
         }
     }
@@ -209,14 +332,14 @@ pub fn take(places: &Places, project: &str, task: &str, workplace: &Path) -> Res
     if let Some(last) = &last {
         commit.args(["-p", last]);
     }
-    let new = run_repo::out(commit, "git commit-tree")?;
+    let new = out(commit, "git commit-tree", limit)?;
     let mut update = git(&store, None);
     update.args(["update-ref", REF, &new]);
     match &last {
         Some(last) => update.arg(last),
         None => update.arg(""),
     };
-    run_repo::out(update, "git update-ref")?;
+    out(update, "git update-ref", limit)?;
     Ok(true)
 }
 
@@ -251,8 +374,23 @@ fn plain(s: &str) -> bool {
 /// One round: a snapshot of each open code run whose worktree is there, then the store of every
 /// run no longer open removed. Each failure is said in `makibad.log` and the round goes on.
 pub fn round(places: &Places) -> Result<(), String> {
+    let never = AtomicBool::new(false);
+    round_with(
+        places,
+        Limit {
+            cancel: &never,
+            time: timeout_from_env(),
+        },
+    )
+}
+
+/// `round`, each git killed as `limit` says; a stop ends it early.
+pub fn round_with(places: &Places, limit: Limit) -> Result<(), String> {
     let runs = open_code_runs(&places.state_db)?;
     for (task, project) in &runs {
+        if limit.cancel.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         if !plain(task) || !plain(project) {
             continue;
         }
@@ -260,7 +398,7 @@ pub fn round(places: &Places) -> Result<(), String> {
         if !workplace.is_dir() {
             continue;
         }
-        if let Err(why) = take(places, project, task, &workplace) {
+        if let Err(why) = take_with(places, project, task, &workplace, limit) {
             eprintln!("makibad: snapshot of {task}: {why}");
         }
     }
@@ -283,22 +421,26 @@ pub fn round(places: &Places) -> Result<(), String> {
     Ok(())
 }
 
-/// The thread of `makibad` that runs a round every `every` until `stop` is set; joined at the
-/// stop.
+/// The thread of `makibad` that runs a round every `every` until it is dropped; the drop stops
+/// the git under way and joins the thread.
 pub struct Snapshots {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Snapshots {
-    pub fn start(places: Places, every: Duration) -> Snapshots {
+    pub fn start(places: Places, every: Duration, time: Duration) -> Snapshots {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
             .name("snapshots".into())
             .spawn(move || {
+                let limit = Limit {
+                    cancel: &flag,
+                    time,
+                };
                 while !flag.load(Ordering::SeqCst) {
-                    if let Err(why) = round(&places) {
+                    if let Err(why) = round_with(&places, limit) {
                         eprintln!("makibad: snapshot round: {why}");
                     }
                     let until = Instant::now() + every;
@@ -306,8 +448,16 @@ impl Snapshots {
                         std::thread::sleep(Duration::from_millis(50).min(every));
                     }
                 }
-            })
-            .ok();
+            });
+        let thread = match thread {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!(
+                    "makibad: the snapshot thread did not start ({e}): no worktree is kept until the next start"
+                );
+                None
+            }
+        };
         Snapshots { stop, thread }
     }
 }

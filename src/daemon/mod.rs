@@ -521,8 +521,11 @@ fn serve_until(
     };
     // Issue 1100: the snapshot of each open code run's worktree, off the tick; stopped and joined
     // at the stop, before the lock is released.
-    let snapshots =
-        snapshot::Snapshots::start(Places::from_env(dir), snapshot::interval_from_env());
+    let snapshots = snapshot::Snapshots::start(
+        Places::from_env(dir),
+        snapshot::interval_from_env(),
+        snapshot::timeout_from_env(),
+    );
     let launch =
         launch::Launch::new(dir, door_addr).with_priority(launch::WorkerPriority::from_env());
     let mut curator = curator::Curator::from_env(dir);
