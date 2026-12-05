@@ -123,9 +123,12 @@ impl Word {
                                 let next = expansion(&chars, i);
                                 w.lead |= w.text.is_empty() && (next > i + 1 || chars[i] == '`');
                                 w.expands |= next > i + 1 || chars[i] == '`';
-                                // `"$@"` and `"${a[@]}"` give a word for each element.
+                                // `"$@"` and `"${a[@]}"` give a word for each element, and any
+                                // but the first may start with `-` (`"x$@"`).
                                 let e: String = chars[i..next].iter().collect();
-                                w.splits |= e == "$@" || e.starts_with("${@") || e.contains("[@]");
+                                let many = e == "$@" || e.starts_with("${@") || e.contains("[@]");
+                                w.splits |= many;
+                                w.lead |= many;
                                 w.inner_ansi(&e);
                                 w.text.extend(&chars[i..next]);
                                 i = next;
@@ -476,6 +479,7 @@ fn env_program(args: &[Word], level: usize) -> Result<Option<Vec<Word>>, Uncut> 
     // rm may stand outside the string.
     let whole: Vec<&str> = args.iter().map(|w| w.raw.as_str()).collect();
     let whole = whole.join(" ");
+    let ansi = args.iter().any(|w| w.ansi);
     // A word in env's option place whose expansion may decide env's options: an option word
     // that may start with `-` (`env "${S:--S}" 'rm ...'`, `env -S '${OPT}'`), or the value of
     // `-u` or `-C` that the shell may split (`env -u $OPT ...`, `OPT='FOO -S'`) or env may drop
@@ -587,7 +591,7 @@ fn env_program(args: &[Word], level: usize) -> Result<Option<Vec<Word>>, Uncut> 
                 )
             };
             // An ANSI-C quote in env's argv is not decoded here: the string cannot be read.
-            if whole.contains("$'") {
+            if ansi {
                 return Err(unread());
             }
             let Ok(pieces) = env_string(&text, outer, level) else {
