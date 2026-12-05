@@ -170,6 +170,77 @@ fn rust_strings(text: &str) -> Vec<(usize, String)> {
     out
 }
 
+/// A Rust text with its `//` and `/* */` comments left out. String and char literals are kept
+/// whole, so a comment mark inside one is not read as a comment.
+fn without_comments(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < b.len() {
+        let start = i;
+        match b[i] {
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(b.len());
+                continue;
+            }
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i = (i + 1).min(b.len());
+            }
+            b'r' if (b.get(i + 1) == Some(&b'"') || b.get(i + 1) == Some(&b'#'))
+                && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) =>
+            {
+                let mut j = i + 1;
+                while b.get(j) == Some(&b'#') {
+                    j += 1;
+                }
+                if b.get(j) != Some(&b'"') {
+                    i += 1;
+                } else {
+                    let close = format!("\"{}", "#".repeat(j - i - 1));
+                    i = text[j + 1..]
+                        .find(&close)
+                        .map_or(b.len(), |e| j + 1 + e + close.len());
+                }
+            }
+            b'\'' => {
+                // A char literal ('x', '\'', '"'), else a lifetime.
+                if b.get(i + 1) == Some(&b'\\') {
+                    i += 2;
+                    while i < b.len() && b[i] != b'\'' {
+                        i += 1;
+                    }
+                    i = (i + 1).min(b.len());
+                } else {
+                    let c = text[i + 1..].chars().next().map_or(0, char::len_utf8);
+                    i += if c > 0 && b.get(i + 1 + c) == Some(&b'\'') {
+                        c + 2
+                    } else {
+                        1
+                    };
+                }
+            }
+            _ => i += text[i..].chars().next().unwrap().len_utf8(),
+        }
+        i = i.min(b.len());
+        out.push_str(&text[start..i]);
+    }
+    out
+}
+
 /// The `const NAME: &str = "...";` items of every text, by name.
 fn consts_of(texts: &[(String, String)]) -> BTreeMap<String, String> {
     let c = re(r#"\bconst\s+([A-Z_][A-Z0-9_]*)\s*:\s*&\s*(?:'static\s+)?str\s*=\s*"([^"]*)"\s*;"#);
@@ -440,9 +511,12 @@ fn read_statement(stmt: &str, place: &str, func: Option<&str>, into: &mut Found)
     }
     // A list or a literal put into the comparison with `format!` (`status IN {from}`): read from
     // the `let` that binds it; a placeholder whose values cannot be read fails.
+    // A quoted literal is read whole (`''` is an escaped quote in it), so text beside the
+    // placeholder inside the quotes is part of the value.
     let hole = re(
-        r"(?i)\b(?:([a-z_][a-z0-9_]*)\.)?(status|kind)\s*(?:==|=|<>|!=|NOT\s+IN|IN)\s*\(?\s*('?)\{([A-Za-z0-9_]*)\}",
+        r"(?i)\b(?:([a-z_][a-z0-9_]*)\.)?(status|kind)\s*(?:==|=|<>|!=|NOT\s+IN|IN)\s*\(?\s*(?:'((?:[^']|'')*)'|\{([A-Za-z0-9_]*)\})",
     );
+    let placeholder = re(r"\{([A-Za-z0-9_]*)\}");
     let list = re(r"^\s*\(?\s*'[^']*'(?:\s*,\s*'[^']*')*\s*\)?\s*$");
     for c in hole.captures_iter(stmt) {
         let of_pending = match c.get(1) {
@@ -452,18 +526,38 @@ fn read_statement(stmt: &str, place: &str, func: Option<&str>, into: &mut Found)
         if !of_pending {
             continue;
         }
-        let quoted = !c[3].is_empty();
-        let name = &c[4];
+        // Quoted: (text before the placeholder, its name, text after it, whether the rest of
+        // the literal can be read); a literal with no placeholder was read above.
+        let (quoted, name, readable) = match (c.get(3), c.get(4)) {
+            (Some(lit), _) => {
+                let lit = lit.as_str();
+                let Some(p) = placeholder.captures(lit) else {
+                    continue;
+                };
+                let whole = p.get(0).unwrap();
+                let (before, after) = (&lit[..whole.start()], &lit[whole.end()..]);
+                let readable = !lit.contains('\'') && !before.contains('{') && !after.contains('{');
+                (
+                    Some((before.to_string(), after.to_string())),
+                    p[1].to_string(),
+                    readable,
+                )
+            }
+            (None, Some(n)) => (None, n.as_str().to_string(), true),
+            (None, None) => continue,
+        };
+        let name = name.as_str();
         let values = match func {
-            Some(f) if !name.is_empty() => let_values(f, name),
+            Some(f) if readable && !name.is_empty() => let_values(f, name),
             _ => None,
         };
-        // Inside quotes a value is the name itself; bare, it is a quoted literal or list.
+        // Inside quotes a value is the name itself, with the text beside it; bare, it is a
+        // quoted literal or list.
         let names: Option<Vec<String>> = values.and_then(|vs| {
             vs.iter()
                 .map(|v| {
-                    if quoted {
-                        (!v.contains('\'')).then(|| vec![v.clone()])
+                    if let Some((before, after)) = &quoted {
+                        (!v.contains('\'')).then(|| vec![format!("{before}{v}{after}")])
                     } else if list.is_match(v) {
                         Some(lit.captures_iter(v).map(|l| l[1].to_string()).collect())
                     } else {
@@ -560,8 +654,7 @@ fn bare_context_column(stmt: &str) -> Option<usize> {
 /// `get::<_, PendingContext>(column)`, or with `PendingContext::parse` or `lossy` and no other
 /// `from_str`.
 fn reads_through_accessor(after: &str, column: usize) -> bool {
-    let code = re(r"//[^\n]*").replace_all(after, "");
-    let code: String = code.split_whitespace().collect();
+    let code: String = without_comments(after).split_whitespace().collect();
     if code.contains(&format!("get::<_,PendingContext>({column})")) {
         return true;
     }
@@ -919,6 +1012,40 @@ fn a_misspelt_name_fails_and_a_listed_one_passes() {
     );
     assert_eq!(keys(&scalar.states), vec!["answered", "open"]);
     assert!(scalar.unresolved.is_empty(), "{:?}", scalar.unresolved);
+    // Text beside the name inside the quotes is part of the value.
+    let suffix = read_alone(
+        r#"fn a() {
+    let state = "open";
+    c.execute(&format!("UPDATE pending SET status = 'answered' WHERE status = '{state}x'"), []);
+}"#,
+    );
+    assert_eq!(keys(&suffix.states), vec!["answered", "openx"]);
+    assert!(suffix.unresolved.is_empty(), "{:?}", suffix.unresolved);
+    assert_eq!(unlisted(&suffix).len(), 1, "{:?}", unlisted(&suffix));
+    let prefix = read_alone(
+        r#"fn a() {
+    let state = "open";
+    c.execute(&format!("UPDATE pending SET status = 'answered' WHERE status = 'x{state}'"), []);
+}"#,
+    );
+    assert_eq!(keys(&prefix.states), vec!["answered", "xopen"]);
+    assert!(prefix.unresolved.is_empty(), "{:?}", prefix.unresolved);
+    // A second placeholder, or an escaped quote, in the literal: its value is not read.
+    let two = read_alone(
+        r#"fn a() {
+    let a = "op";
+    let b = "en";
+    c.execute(&format!("UPDATE pending SET status = 'answered' WHERE status = '{a}{b}'"), []);
+}"#,
+    );
+    assert_eq!(two.unresolved.len(), 1, "{:?}", two.unresolved);
+    let escaped = read_alone(
+        r#"fn a() {
+    let state = "open";
+    c.execute(&format!("UPDATE pending SET status = 'answered' WHERE status = '{state}''x'"), []);
+}"#,
+    );
+    assert_eq!(escaped.unresolved.len(), 1, "{:?}", escaped.unresolved);
     let lost = read_alone(
         r#"fn a(from: &str) { c.execute(&format!("UPDATE pending SET status = 'open' WHERE status IN {from}"), []); }"#,
     );
@@ -945,6 +1072,26 @@ fn b() {}"#,
 }"#,
     );
     assert_eq!(mentioned.unaccessed.len(), 1, "{:?}", mentioned.unaccessed);
+    // A typed read inside a block comment is not a read.
+    let blocked = read_alone(
+        r#"fn a() {
+    let s: String = c.query_row("SELECT kind, context_json FROM pending", [], |r| r.get(1));
+    /* r.get::<_, PendingContext>(1) */
+    /* PendingContext::parse( */
+}"#,
+    );
+    assert_eq!(blocked.unaccessed.len(), 1, "{:?}", blocked.unaccessed);
+    // Comment marks inside strings do not hide the code between them.
+    let marks = read_alone(
+        r#"fn a() {
+    let s: String = c.query_row("SELECT kind, context_json FROM pending", [], |r| r.get(1));
+    let open = "/*";
+    let v: Value = serde_json::from_str(&s).unwrap();
+    let close = "*/";
+    let _ = PendingContext::lossy("{}");
+}"#,
+    );
+    assert_eq!(marks.unaccessed.len(), 1, "{:?}", marks.unaccessed);
     // The accessor named and the text still parsed raw.
     let mixed = read_alone(
         r#"fn a() {
