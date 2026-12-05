@@ -39,7 +39,7 @@ pub fn for_change(
         };
         let text = blob(gitdir, workplace, &oid)?;
         let applies = match rule_paths(&text) {
-            None => "every file (the rule has no `paths`)".to_string(),
+            None => "every file (the rule has no `paths`, or none Claude Code reads)".to_string(),
             Some(globs) => {
                 let res: Vec<Regex> = globs.iter().filter_map(|g| glob_regex(g)).collect();
                 let hit: Vec<&str> = changed
@@ -159,80 +159,303 @@ fn inside(link: &Path, target: &str) -> Option<PathBuf> {
     (!out.as_os_str().is_empty()).then_some(out)
 }
 
-/// The globs of a rule's frontmatter `paths`, or `None` when the rule has no frontmatter or no
-/// `paths` key. `paths` is a block list (`- glob`), an inline list (`[a, b]`) or a scalar; each
-/// item may hold several globs separated by commas outside braces; quotes are taken off.
+/// The globs of a rule's frontmatter `paths` as Claude Code reads them, or `None` when the rule
+/// applies to every file. Claude Code (read in 2.1.337) parses the frontmatter as YAML and loads a
+/// rule for every file when there is no frontmatter (no closing `---`), when it does not parse,
+/// and when `paths` is missing, empty or names only `**`; each string of `paths` (a scalar or a
+/// list) is split at the commas outside braces. makibad reads a strict form of that YAML: one
+/// line per top-level key, a value that is a plain or quoted scalar, a one-line flow list or block
+/// items `- value`. Anything else is taken as unreadable, so the rule is given for every file:
+/// the reader may get a rule of the base it would not need, never miss one a worker gets.
 pub fn rule_paths(text: &str) -> Option<Vec<String>> {
-    let mut lines = text.lines();
-    if lines.next()?.trim_end() != "---" {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
+    if !fence(lines.next()?) {
         return None;
     }
-    let (mut globs, mut found, mut block) = (vec![], false, false);
-    for l in lines {
-        if l.trim_end() == "---" {
+    let mut block = vec![];
+    loop {
+        let l = lines.next()?;
+        if fence(l) {
             break;
         }
-        if block {
-            let t = l.trim_start();
-            if let Some(item) = t.strip_prefix('-') {
-                globs.extend(split(unquote(uncomment(item))));
-                continue;
-            }
-            if t.is_empty() || t.starts_with('#') {
-                continue;
-            }
-            block = false;
+        block.push(l);
+    }
+    let globs = paths_of(&block, text.contains('\r'))?;
+    // Claude Code drops a trailing `/**` and reads a rule whose globs are all `**` as unscoped.
+    let every = globs
+        .iter()
+        .all(|g| matches!(g.strip_suffix("/**").unwrap_or(g), "" | "**"));
+    (!every).then_some(globs)
+}
+
+fn fence(l: &str) -> bool {
+    l.trim_end_matches([' ', '\t']) == "---"
+}
+
+/// A YAML value of the strict form.
+enum Val {
+    Null,
+    Str(String),
+    List(Vec<Val>),
+}
+
+/// The globs of the block's `paths`, or `None` when it has none or is not of the strict form.
+/// `cr`: the file holds a carriage return.
+fn paths_of(block: &[&str], cr: bool) -> Option<Vec<String>> {
+    // A `---` inside closes Claude Code's frontmatter early; a control character (a tab among
+    // them) is not plain YAML.
+    if block.iter().any(|l| {
+        l.contains("---")
+            || l.chars()
+                .any(|c| c.is_control() || matches!(c, '\u{feff}' | '\u{fffe}' | '\u{ffff}'))
+    }) {
+        return None;
+    }
+    let (mut keys, mut paths, mut star, mut rewritten) = (vec![], None, false, false);
+    let mut i = 0;
+    while i < block.len() {
+        let l = block[i];
+        i += 1;
+        if blank_or_comment(l) {
+            continue;
         }
-        if let Some(v) = l.strip_prefix("paths:") {
-            found = true;
-            let v = uncomment(v);
-            if v.is_empty() {
-                block = true;
-            } else if let Some(inner) = v.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
-                for item in split(inner) {
-                    globs.extend(split(unquote(&item)));
+        let (key, rest) = key_line(l)?;
+        if keys.contains(&key) {
+            return None;
+        }
+        keys.push(key);
+        let is_paths = key == "paths";
+        let rest = rest.trim_start_matches(' ');
+        let value = if blank_or_comment(rest) {
+            let (mut items, mut indent) = (vec![], None);
+            while let Some(l) = block.get(i) {
+                if blank_or_comment(l) {
+                    i += 1;
+                    continue;
                 }
+                let t = l.trim_start_matches(' ');
+                let item = match t.strip_prefix('-') {
+                    Some(r) if r.is_empty() || r.starts_with(' ') => r.trim_start_matches(' '),
+                    _ => break,
+                };
+                if *indent.get_or_insert(l.len() - t.len()) != l.len() - t.len() {
+                    return None;
+                }
+                i += 1;
+                items.push(if blank_or_comment(item) {
+                    Val::Null
+                } else {
+                    block_scalar(item, is_paths)?
+                });
+            }
+            if items.is_empty() {
+                Val::Null
             } else {
-                globs.extend(split(unquote(v)));
+                Val::List(items)
+            }
+        } else if let Some(r) = rest.strip_prefix('[') {
+            flow_list(r, is_paths)?
+        } else if is_paths && rest.starts_with('*') {
+            // A YAML alias that names no anchor: Claude Code's retry quotes the line and reads it
+            // as a string, unless it looks like an alias or holds a comment.
+            let v = rest.trim_end_matches(' ');
+            // `^\*[\w-]+(?=$|[\s,])`, as the retry's own check.
+            let name =
+                v[1..].trim_start_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '-');
+            let alias = name.len() < v.len() - 1
+                && (name.is_empty() || name.starts_with(|c: char| c.is_whitespace() || c == ','));
+            if v.contains('#') || alias {
+                return None;
+            }
+            star = true;
+            Val::Str(v.to_string())
+        } else {
+            rewritten |= !is_paths && retry_rewrites(rest);
+            block_scalar(rest, is_paths)?
+        };
+        if is_paths {
+            paths = Some(value);
+        }
+    }
+    // The retry quotes every such line at once and gives up when that changes another value.
+    if star && (rewritten || cr) {
+        return None;
+    }
+    let mut globs = vec![];
+    match paths? {
+        Val::Null => {}
+        Val::Str(s) => globs.extend(split(&s)),
+        Val::List(items) => {
+            for item in items {
+                if let Val::Str(s) = item {
+                    globs.extend(split(&s));
+                }
             }
         }
     }
-    found.then_some(globs)
+    Some(globs)
 }
 
-/// `s` without a YAML comment (a `#` at the start or after a space, outside quotes), trimmed.
-fn uncomment(s: &str) -> &str {
-    let (mut quote, mut prev) = (None, ' ');
-    for (i, c) in s.char_indices() {
-        match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (None, '"' | '\'') => quote = Some(c),
-            (None, '#') if prev.is_whitespace() => return s[..i].trim(),
-            _ => {}
-        }
-        prev = c;
+fn blank_or_comment(l: &str) -> bool {
+    let t = l.trim_start_matches(' ');
+    t.is_empty() || t.starts_with('#')
+}
+
+/// A top-level `key:` line: its key and what follows the colon (a space first, or nothing).
+fn key_line(l: &str) -> Option<(&str, &str)> {
+    let end = l
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .unwrap_or(l.len());
+    let rest = l[end..].strip_prefix(':')?;
+    (end > 0 && (rest.is_empty() || rest.starts_with(' '))).then_some((&l[..end], rest))
+}
+
+/// Whether Claude Code's retry would quote this top-level value (it holds a YAML mark and is not
+/// already quoted or a list).
+fn retry_rewrites(v: &str) -> bool {
+    let v = v.trim_end_matches(' ');
+    let quoted = ['"', '\'']
+        .iter()
+        .any(|q| v.len() > 1 && v.starts_with(*q) && v.ends_with(*q));
+    !(quoted || v.starts_with('[') && v.ends_with(']'))
+        && (v.contains(": ") || v.contains(|c| "{}[]*&#!|>%@`".contains(c)))
+}
+
+/// A scalar in block context, with only spaces and a comment after it.
+fn block_scalar(s: &str, is_paths: bool) -> Option<Val> {
+    if s.starts_with(['"', '\'']) {
+        let (v, rest) = quoted(s)?;
+        return end_of_value(rest).then_some(Val::Str(v));
     }
-    s.trim()
+    plain(strip_comment(s), false, is_paths)
 }
 
-fn unquote(s: &str) -> &str {
-    let s = s.trim();
-    for q in ['"', '\''] {
-        if let Some(i) = s.strip_prefix(q).and_then(|s| s.strip_suffix(q)) {
-            return i;
-        }
+/// Whether `rest`, after a value, holds only spaces and a comment.
+fn end_of_value(rest: &str) -> bool {
+    let t = rest.trim_start_matches(' ');
+    t.is_empty() || (t.len() < rest.len() && t.starts_with('#'))
+}
+
+/// `s` up to a comment (a `#` after a space), spaces at the end taken off.
+fn strip_comment(s: &str) -> &str {
+    let cut = s.find(" #").unwrap_or(s.len());
+    s[..cut].trim_end_matches(' ')
+}
+
+/// A plain scalar of the strict form: no indicator first, no `: `, no ending `:`, and in a flow
+/// list no bracket or brace. A `paths` value YAML would read as null, a bool or a number is not of
+/// the form.
+fn plain(p: &str, in_flow: bool, is_paths: bool) -> Option<Val> {
+    let first = p.chars().next()?;
+    if "-?:,[]{}#&*!|>'\"%@`".contains(first)
+        || p.contains(": ")
+        || p.ends_with(':')
+        || (in_flow && p.contains(['[', ']', '{', '}', '#']))
+    {
+        return None;
     }
-    s
+    let other = Regex::new(
+        r"^(?:~|null|Null|NULL|true|True|TRUE|false|False|FALSE|y|Y|yes|Yes|YES|n|N|no|No|NO|on|On|ON|off|Off|OFF|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN)|[-+]?(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9][0-9_]*)(?:[eE][-+]?[0-9]+)?|[-+]?0x[0-9a-fA-F_]+|[-+]?0o[0-7_]+|[-+]?0b[01_]+|[-+]?[0-9]+(?::[0-5]?[0-9])+(?:\.[0-9_]*)?|[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}.*)$",
+    )
+    .ok()?;
+    if is_paths && other.is_match(p) {
+        return None;
+    }
+    Some(Val::Str(p.to_string()))
 }
 
-/// `s` split at the commas outside braces and brackets, each part trimmed, empty parts left out.
+/// A one-line flow list, `r` following its `[`: its items, with only a comment after the `]`.
+fn flow_list(mut r: &str, is_paths: bool) -> Option<Val> {
+    let mut items = vec![];
+    r = r.trim_start_matches(' ');
+    if let Some(rest) = r.strip_prefix(']') {
+        return end_of_value(rest).then_some(Val::List(items));
+    }
+    loop {
+        r = r.trim_start_matches(' ');
+        if r.starts_with(['"', '\'']) {
+            let (v, rest) = quoted(r)?;
+            items.push(Val::Str(v));
+            r = rest;
+        } else {
+            let end = r.find([',', ']'])?;
+            items.push(plain(r[..end].trim_end_matches(' '), true, is_paths)?);
+            r = &r[end..];
+        }
+        r = r.trim_start_matches(' ');
+        if let Some(rest) = r.strip_prefix(']') {
+            return end_of_value(rest).then_some(Val::List(items));
+        }
+        r = r.strip_prefix(',')?;
+    }
+}
+
+/// A quoted scalar at the start of `s` (double-quoted with YAML's escapes, or single-quoted with
+/// `''`) and what follows it; `None` for an unknown escape or no closing quote.
+fn quoted(s: &str) -> Option<(String, &str)> {
+    let mut chars = s.char_indices();
+    let (_, q) = chars.next()?;
+    let mut out = String::new();
+    while let Some((i, c)) = chars.next() {
+        if c == q {
+            if q == '\'' && s[i + 1..].starts_with('\'') {
+                chars.next();
+                out.push('\'');
+                continue;
+            }
+            return Some((out, &s[i + 1..]));
+        }
+        if q == '"' && c == '\\' {
+            let (_, e) = chars.next()?;
+            let hex = |n: usize, chars: &mut std::str::CharIndices| -> Option<char> {
+                let h: String = (0..n)
+                    .map(|_| chars.next().map(|(_, c)| c))
+                    .collect::<Option<_>>()?;
+                if !h.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return None;
+                }
+                char::from_u32(u32::from_str_radix(&h, 16).ok()?)
+            };
+            out.push(match e {
+                '0' => '\0',
+                'a' => '\u{7}',
+                'b' => '\u{8}',
+                't' | '\t' => '\t',
+                'n' => '\n',
+                'v' => '\u{b}',
+                'f' => '\u{c}',
+                'r' => '\r',
+                'e' => '\u{1b}',
+                ' ' => ' ',
+                '"' => '"',
+                '/' => '/',
+                '\\' => '\\',
+                'N' => '\u{85}',
+                '_' => '\u{a0}',
+                'L' => '\u{2028}',
+                'P' => '\u{2029}',
+                'x' => hex(2, &mut chars)?,
+                'u' => hex(4, &mut chars)?,
+                'U' => hex(8, &mut chars)?,
+                _ => return None,
+            });
+            continue;
+        }
+        out.push(c);
+    }
+    None
+}
+
+/// `s` split as Claude Code splits a `paths` string: at the commas outside braces, each part
+/// trimmed, empty parts left out.
 fn split(s: &str) -> Vec<String> {
     let (mut out, mut cur, mut depth) = (vec![], String::new(), 0i32);
     for c in s.chars() {
         match c {
-            '{' | '[' => depth += 1,
-            '}' | ']' => depth -= 1,
-            ',' if depth <= 0 => {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            ',' if depth == 0 => {
                 out.push(std::mem::take(&mut cur));
                 continue;
             }
@@ -242,7 +465,7 @@ fn split(s: &str) -> Vec<String> {
     }
     out.push(cur);
     out.into_iter()
-        .map(|p| unquote(&p).to_string())
+        .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty())
         .collect()
 }
