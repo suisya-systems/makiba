@@ -18,8 +18,9 @@
 //! `bash -c` (`sh -c`, `zsh -c`, `dash -c`, also after find's `-exec`) and a quoted `eval` body
 //! are text, not commands; such an rm is left to Claude Code's own check. An `rm` counts only
 //! where a command starts: after assignments, after the wrappers and reserved words in
-//! `SKIPPED` (an unquoted `eval` among them, so its words are read), after `xargs` and its
-//! options, or after find's `-exec`. A path that `rm` reads from elsewhere (`xargs rm -rf` with
+//! `SKIPPED` (an unquoted `eval` among them, so its words are read, with eval's
+//! backslash-newline pairs taken out of the arguments of its program; Issue 1400), after `xargs`
+//! and its options, or after find's `-exec`. A path that `rm` reads from elsewhere (`xargs rm -rf` with
 //! no path, a `find -delete`) is not seen, and is passed by the person's decision on Issue 788:
 //! the sandbox limits where it can write. A command the reader cannot cut is refused only when
 //! it names `rm`. The string of `env -S` (`--split-string`) is env's own arguments, not a shell
@@ -1189,8 +1190,16 @@ fn clause_end(c: &[Word], j: usize, level: usize) -> bool {
 
 /// The recursive rm of command `c` whose path expands, if there is one: the rm as written, and
 /// the path that expands.
+///
+/// An rm that a literal eval runs has its arguments read with eval's backslash-newline pairs
+/// taken out (Issue 1400): an eval wrapper in the command's own walk runs every word after it
+/// (`eval rm ...`, `eval find . -exec rm ...`), and one in a find clause's walk runs the words up
+/// to that clause's end.
 fn expanding_rm(c: &[Word]) -> Option<(String, String)> {
-    let found = starts(c);
+    let mut wrappers = Vec::new();
+    let found = starts_walk(c, &mut wrappers, &mut Covered::default(), true);
+    let mut own = Vec::new();
+    walk(c, 0, &mut own, &mut Covered::default(), true);
     let level = found
         .first()
         .and_then(|(f, _)| c.get(*f))
@@ -1200,6 +1209,11 @@ fn expanding_rm(c: &[Word]) -> Option<(String, String)> {
         if basename(&name.text) != "rm" && !name.ansi {
             continue;
         }
+        let eval = wrappers.iter().any(|&k| {
+            k < s
+                && basename(&c[k].text) == "eval"
+                && (own.contains(&k) || !(k + 1..s).any(|j| clause_end(c, j, level)))
+        });
         let mut recursive = false;
         let mut options = true;
         let mut expanding = None;
@@ -1211,17 +1225,22 @@ fn expanding_rm(c: &[Word]) -> Option<(String, String)> {
                 end = j;
                 break;
             }
-            if options && w.text == "--" {
+            let text = if eval {
+                line_joined(&w.text)
+            } else {
+                w.text.clone()
+            };
+            if options && text == "--" {
                 options = false;
-            } else if options && w.text.starts_with("--") {
+            } else if options && text.starts_with("--") {
                 // GNU rm takes any prefix of `--recursive` from `--r` on (no other long option
                 // of rm starts with `r`).
-                recursive |= w.text.len() >= 3 && "--recursive".starts_with(w.text.as_str());
+                recursive |= text.len() >= 3 && "--recursive".starts_with(text.as_str());
                 if w.expands {
                     option.push(j);
                 }
-            } else if options && w.text.starts_with('-') && w.text.len() > 1 {
-                recursive |= w.text[1..].chars().any(|ch| ch == 'r' || ch == 'R');
+            } else if options && text.starts_with('-') && text.len() > 1 {
+                recursive |= text[1..].chars().any(|ch| ch == 'r' || ch == 'R');
                 if w.expands {
                     option.push(j);
                 }
