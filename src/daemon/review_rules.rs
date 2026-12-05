@@ -302,13 +302,29 @@ fn blank_or_comment(l: &str) -> bool {
     t.is_empty() || t.starts_with('#')
 }
 
-/// A top-level `key:` line: its key and what follows the colon (a space first, or nothing).
+/// A top-level `key:` line: its key and what follows the colon (a space first, or nothing). A key
+/// YAML would read as null, a bool or a number is not of the strict form: two such keys written
+/// apart (`true`, `True`) may be one key to YAML.
 fn key_line(l: &str) -> Option<(&str, &str)> {
     let end = l
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
         .unwrap_or(l.len());
     let rest = l[end..].strip_prefix(':')?;
-    (end > 0 && (rest.is_empty() || rest.starts_with(' '))).then_some((&l[..end], rest))
+    (end > 0 && (rest.is_empty() || rest.starts_with(' ')) && !not_a_string(&l[..end]))
+        .then_some((&l[..end], rest))
+}
+
+/// Whether YAML may read the plain scalar `p` as null, a bool, a number or a date.
+fn not_a_string(p: &str) -> bool {
+    static RE: std::sync::OnceLock<Option<Regex>> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^(?:~|null|Null|NULL|true|True|TRUE|false|False|FALSE|y|Y|yes|Yes|YES|n|N|no|No|NO|on|On|ON|off|Off|OFF|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN)|[-+]?(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9][0-9_]*)(?:[eE][-+]?[0-9]+)?|[-+]?0x[0-9a-fA-F_]+|[-+]?0o[0-7_]+|[-+]?0b[01_]+|[-+]?[0-9]+(?::[0-5]?[0-9])+(?:\.[0-9_]*)?|[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}.*)$",
+        )
+        .ok()
+    })
+    .as_ref()
+    .is_none_or(|r| r.is_match(p))
 }
 
 /// Whether Claude Code's retry would quote this top-level value (it holds a YAML mark and is not
@@ -355,11 +371,7 @@ fn plain(p: &str, in_flow: bool, is_paths: bool) -> Option<Val> {
     {
         return None;
     }
-    let other = Regex::new(
-        r"^(?:~|null|Null|NULL|true|True|TRUE|false|False|FALSE|y|Y|yes|Yes|YES|n|N|no|No|NO|on|On|ON|off|Off|OFF|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN)|[-+]?(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9][0-9_]*)(?:[eE][-+]?[0-9]+)?|[-+]?0x[0-9a-fA-F_]+|[-+]?0o[0-7_]+|[-+]?0b[01_]+|[-+]?[0-9]+(?::[0-5]?[0-9])+(?:\.[0-9_]*)?|[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}.*)$",
-    )
-    .ok()?;
-    if is_paths && other.is_match(p) {
+    if is_paths && not_a_string(p) {
         return None;
     }
     Some(Val::Str(p.to_string()))
