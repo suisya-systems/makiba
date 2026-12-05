@@ -27,7 +27,8 @@
 //!   nothing again.
 //! - The merge verb (`refusal`): the expected set minus the newest good read's set, read in the
 //!   transaction that records the request; with something left the request is refused. No good
-//!   read yet, or no expected set: not refused here.
+//!   read yet, or no expected set: not refused here. The merge act judges it again just before it
+//!   runs an attempt (Issue 900), so an attempt accepted before such a read is not sent.
 
 use super::gh::{GhError, run_gh};
 use crate::db::Result;
