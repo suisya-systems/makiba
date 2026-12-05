@@ -66,6 +66,8 @@ Test seam of the monitor (Issue 181): `MAKIBA_WRITE_RETRY_MS`, read by `makibad`
 
 Test seam of `makiba up` (Issue 608): with `MAKIBA_LEDGER_BUSY_MARK` naming a file, read by `makiba up` at each try for the ledger's write lock, `up` appends to it one JSON line, `{"waited_ms": N}`, each time a try is refused busy and tried again, N being how long that wait has lasted so far: a test that holds the lock reads it to know `up` met the lock and waited. Unset, nothing is marked; nothing in the role files, `makiba up` itself or any launch sets the variable.
 
+Test seam of `makiba up` (Issue 1061): `MAKIBA_UP_SUBSCRIBE_SECS`, read by `makiba up` when it has started `makibad`, is how long, in whole seconds, it waits for that `makibad` to be subscribed to the base (default 20; unset, or not a whole number from 1 to 20, means 20); the line of its failure names that bound. Nothing in the role files, `makiba up` itself or any launch sets the variable.
+
 Test seam of the merge gate (Issue 512): `MAKIBA_GATE_READ_WAIT_MS`, read by `makibad` at each read of GitHub the gate makes, is the wait in milliseconds between two tries of a read that failed (default 5000). A read is tried at most 3 times, and no new try starts 60 seconds after its first began; nothing in the role files, `makiba up` or any launch sets it.
 
 Test seam of the curator (Issue 39): `MAKIBA_CURATOR_TIMEOUT_MS`, read by `makibad` at start, is the curator's time limit in milliseconds (section 5.3; default 30 minutes); nothing in the role files, `makiba up` or any launch sets it.
