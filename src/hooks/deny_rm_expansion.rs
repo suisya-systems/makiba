@@ -372,6 +372,10 @@ fn env_readings(c: &[Word], depth: usize, out: &mut Vec<Vec<Word>>, uncut: &mut 
 /// `-S` string put in its place as env splits it; `None` when no `-S` was met or env runs no
 /// program.
 fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<Word>>, Uncut> {
+    // env's whole argv as written: a string the hook cannot read is judged with it, since the
+    // rm may stand outside the string.
+    let whole: Vec<&str> = args.iter().map(|w| w.raw.as_str()).collect();
+    let whole = whole.join(" ");
     let mut args = args.to_vec();
     let mut split = false;
     // Whether a word that vanishes was left out: a reading of its own, also with no new split.
@@ -457,9 +461,12 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
             break;
         }
         if let Some((text, outer, taken)) = string {
-            let pieces = env_string(&text, outer, level)?;
-            if unmodelled(&text, &pieces) {
-                return Err(Uncut(text.replace("\\_", " ")));
+            let unread = || Uncut(format!("{} {whole}", text.replace("\\_", " ")));
+            let Ok(pieces) = env_string(&text, outer, level) else {
+                return Err(unread());
+            };
+            if unmodelled(&format!("{text} {whole}"), &pieces) {
+                return Err(unread());
             }
             args.splice(i..(i + taken).min(args.len()), pieces);
             split = true;
@@ -479,10 +486,10 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
             break;
         }
     }
-    // A `${NAME}` env expands before the first rm, or in an option word, decides what runs or how:
-    // such an argv that names rm is one the hook cannot read.
-    let first_rm = args.iter().position(|w| basename(&w.text) == "rm");
-    if let Some(r) = first_rm
+    // A `${NAME}` env expands before the last rm, or in an option word, may decide what runs or
+    // how: such an argv that names rm is one the hook cannot read.
+    let last_rm = args.iter().rposition(|w| basename(&w.text) == "rm");
+    if let Some(r) = last_rm
         && args
             .iter()
             .enumerate()
@@ -499,15 +506,15 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
 
 /// Whether an `env -S` string `text`, split into `pieces`, names rm and holds a form this reader
 /// does not follow to the end: a nested env, a find or a word of its clauses, or a word that
-/// vanishes when its variables are unset standing before the first rm. Such a string is refused
+/// vanishes when its variables are unset standing before the last rm. Such a string is refused
 /// as one the hook cannot read: a false refusal is accepted there, a miss is not.
 fn unmodelled(text: &str, pieces: &[Word]) -> bool {
-    let first_rm = pieces.iter().position(|w| basename(&w.text) == "rm");
+    let last_rm = pieces.iter().rposition(|w| basename(&w.text) == "rm");
     names_rm(&text.replace("\\_", " "))
         && pieces.iter().enumerate().any(|(j, w)| {
             matches!(basename(&w.text), "env" | "find")
                 || matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
-                || (w.vanish && first_rm.is_none_or(|r| j < r))
+                || (w.vanish && last_rm.is_none_or(|r| j < r))
         })
 }
 
