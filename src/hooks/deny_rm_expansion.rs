@@ -1267,24 +1267,26 @@ fn recursive_text(t: &str) -> bool {
 
 /// Every opaque word that a walk to a command start tests as the program word (the start
 /// itself, or a word it passes over as a wrapper), with whether it stands in a find clause: the
-/// command's own walk and the walk after each `-exec`-like word of a find, as in `starts_walk`.
+/// command's own walk and the walk after each `-exec`-like word of a find, as in `starts_walk`,
+/// with every reading of wrapper bundles (Issue 1393).
 fn opaque_starts(c: &[Word]) -> Vec<(usize, bool)> {
     let mut out = Vec::new();
     let tested = |from: usize, clause: bool, out: &mut Vec<(usize, bool)>| {
         let mut wrappers = Vec::new();
-        let start = walk(c, from, &mut wrappers);
-        for k in wrappers.into_iter().chain([start]) {
-            if c.get(k).is_some_and(opaque_word) {
+        let found = walk(c, from, &mut wrappers, &mut Covered::default(), true);
+        for k in wrappers.into_iter().chain(found.iter().copied()) {
+            if c.get(k).is_some_and(opaque_word) && !out.contains(&(k, clause)) {
                 out.push((k, clause));
             }
         }
-        start
+        found
     };
-    let first = tested(0, false, &mut out);
-    if c.get(first).is_some_and(|w| basename(&w.text) == "find") {
-        for (j, w) in c.iter().enumerate().skip(first + 1) {
-            if matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
-                tested(j + 1, true, &mut out);
+    for first in tested(0, false, &mut out) {
+        if c.get(first).is_some_and(|w| basename(&w.text) == "find") {
+            for (j, w) in c.iter().enumerate().skip(first + 1) {
+                if matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                    tested(j + 1, true, &mut out);
+                }
             }
         }
     }
