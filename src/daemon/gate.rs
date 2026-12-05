@@ -1767,8 +1767,10 @@ fn test_attribute(line: &str) -> bool {
 /// `impl` and the like) while the item's last token so far is a `}` at that depth (Issue 971: a
 /// `{ }` inside its header or initializer followed by more tokens does not count), the bracket
 /// that closes the block holding it, or the end of the file. A `}` alone ends nothing
-/// (`const X: i32 = { 1 }` may go on with `+ 1;`). It is widened upward over the attribute and comment
-/// lines (`#[`, `//`) right above it (a `#[should_panic]` over a `#[test]`). Comments, string
+/// (`const X: i32 = { 1 }` may go on with `+ 1;`). It starts at the first line of the run of outer
+/// attributes it closes, one split over several lines too (Issue 972: a `#[should_panic(` whose
+/// `expected = ...` sits on a line of its own), and is widened upward over the attribute and
+/// comment lines (`#[`, `//`) right above that (a `#[should_panic]` over a `#[test]`). Comments, string
 /// literals (raw, byte and C ones too) and character literals are skipped, so a bracket inside
 /// them moves nothing. The text is lexed, not parsed: when the lexing ends inside a comment or a
 /// string, or its brackets do not pair, the file is read as before Issue 928, every line from its
@@ -1852,6 +1854,9 @@ fn lex_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
     let mut stack: Vec<u8> = Vec::new();
     let mut attr: Option<usize> = None;
     let mut hash = false;
+    // Issue 972: the line of the first `#[` of the run of outer attributes just read, when that
+    // `#[` begins a line of code.
+    let mut run: Option<usize> = None;
     let (mut i, mut line, mut code_on_line) = (0usize, 1usize, false);
     while i < b.len() {
         let c = b[i];
@@ -1895,6 +1900,14 @@ fn lex_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
             continue;
         }
         let depth = stack.len();
+        // Issue 972: a token of an outer attribute (its `#[`, or any token inside its brackets)
+        // keeps the run of attributes; any other token ends it.
+        let opens_attr = c == b'#' && b.get(i + 1) == Some(&b'[');
+        if !(attr.is_some() || opens_attr || (c == b'[' && hash)) {
+            run = None;
+        } else if opens_attr && attr.is_none() && run.is_none() && !code_on_line {
+            run = Some(line);
+        }
         if !code_on_line {
             if let Some(item) = &open
                 && item.closed
@@ -1906,7 +1919,7 @@ fn lex_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
             }
             if open.is_none() && test_attribute(&text[i..]) {
                 open = Some(TestItem {
-                    start: line,
+                    start: run.unwrap_or(line),
                     depth,
                     closed: false,
                     last: line,
