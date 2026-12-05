@@ -1824,9 +1824,8 @@ fn test_attribute(text: &str) -> bool {
 /// A token of an attribute, as `AttrTokens` reads it.
 #[derive(Debug, PartialEq)]
 enum AttrToken<'a> {
-    /// An identifier (or a number), Unicode letters included, a raw one without its `r#`.
-    /// Unicode combining marks are not read as part of it (a known limit: `test` followed by
-    /// one reads as `test`, which opens more test items, never fewer).
+    /// An identifier (or a number), every non-ASCII character that is not whitespace included
+    /// (a Unicode letter or combining mark), a raw one without its `r#`.
     Word(&'a str),
     /// A string literal: plain, byte, C or raw.
     Literal,
@@ -1846,11 +1845,15 @@ impl<'a> Iterator for AttrTokens<'a> {
     type Item = AttrToken<'a>;
 
     fn next(&mut self) -> Option<AttrToken<'a>> {
-        let word = |c: char| c.is_alphanumeric() || c == '_';
+        // Rust's whitespace: `char::is_whitespace` and the two direction marks.
+        let blank = |c: char| c.is_whitespace() || c == '\u{200E}' || c == '\u{200F}';
+        // Rust's punctuation is all ASCII, so outside strings and comments any other character
+        // that is not whitespace belongs to an identifier (a combining mark among them).
+        let word = |c: char| c.is_alphanumeric() || c == '_' || (!c.is_ascii() && !blank(c));
         loop {
             let rest = &self.s[self.i..];
             let c = rest.chars().next()?;
-            if c.is_whitespace() {
+            if blank(c) {
                 self.i += c.len_utf8();
                 continue;
             }
