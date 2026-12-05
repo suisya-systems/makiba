@@ -56,3 +56,15 @@ It would also change the 19 lines of `docs/design/lines.md` that name their hold
 ## 5. Left open
 
 B (one binary for every integration test) is the larger lever now that nextest runs one process per test (#643), which removes the cross-file `set_var` races that made one process unsafe under plain `cargo test`. It is a separate question and was not measured. It would change the form of every open and future declared test.
+
+## 6. Debug builds only (Issue 1062)
+
+The integration tests are built and run in the debug (test) profile only: `cargo test` and `cargo nextest run` without `--release`, as CI and a worker's narrowed runs do. No job runs them with `--release` today; the release workflow only builds the binary.
+
+The reason is makibad's hold and die points (`src/daemon/crash.rs`): a debug build of makibad reads `<state>/makibad.hold-at` and `<state>/makibad.die-at` and writes `<state>/makibad.held`, and a release build has none of this, because it exists only where `debug_assertions` is on (docs/design/spec.md, the test seams of a restart and of a race). A test that writes one of the two files waits for a hold or a stop that a release build never makes, and fails at its wait's cap. These tests are the files that name either file:
+
+```
+grep -rlE 'makibad\.(hold-at|die-at)' tests
+```
+
+They are not gated on `debug_assertions`: a gated test would pass with nothing run under `--release` and hide that it did not run. `debug_assertions` stays off in every release profile of this repository (`crash::tests::no_release_profile_turns_debug_assertions_on`), so a job that is to run the tests with `--release` needs those tests gated first, which is a change of existing tests.
