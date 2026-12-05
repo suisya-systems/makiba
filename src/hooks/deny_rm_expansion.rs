@@ -289,7 +289,8 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
         return Ok(());
     }
     let Ok(simple) = words::simple_commands(&command) else {
-        if names_rm(&command) {
+        // Also an rm whose name env assembles from `${NAME}` (`r${E}m`, Issue 852).
+        if names_rm(&command) || names_rm(&unbraced(&command)) {
             return Err(Refusal::new(
                 LINE,
                 command.clone(),
