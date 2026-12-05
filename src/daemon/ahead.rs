@@ -471,12 +471,14 @@ fn withdraw(w: &StateWriter, task: &str, issue: Option<i64>) -> Result<()> {
 type Held = (Option<i64>, Value);
 
 /// The range read for a run of range `range` of the project `project` (Issue 1021): `range`
-/// itself while it is read (`proposed` or `active`), else the read range whose replacement chain
-/// (`belt::CHAIN`) holds it, the newest first; `None` when no range is read for it.
+/// itself while it is read (`proposed` or `active`), else the `active` range whose replacement
+/// chain (`belt::CHAIN`) holds it: the range whose approval replaced it, not a draft that also
+/// names it in `replaces` and stays `proposed`; `None` when no range is read for it.
 fn read_range(c: &Connection, project: i64, range: i64) -> rusqlite::Result<Option<i64>> {
     let read: Vec<i64> = c
         .prepare(
-            "SELECT id FROM ranges WHERE project_id = ?1 AND status IN ('proposed', 'active')
+            "SELECT id FROM ranges WHERE project_id = ?1
+               AND (id = ?2 AND status IN ('proposed', 'active') OR status = 'active')
              ORDER BY id = ?2 DESC, id DESC",
         )?
         .query_map([project, range], |r| r.get(0))?
