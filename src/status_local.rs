@@ -276,6 +276,8 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
         })
         .collect();
     let sql = |e: rusqlite::Error| format!("cannot read {}: {e}", path.display());
+    let prs = pull_requests(&conn).map_err(sql)?;
+    let pr_history = pull_request_history(&conn, &prs).map_err(sql)?;
     let mut v = json!({"makibad": {"pid": pid, "heartbeat_at": beat, "subscribed": subscribed == 1,
                           "running": running}, "merge_approval_mode": mode,
         "merge_approval_mode_here": here, "organization": organization,
@@ -284,7 +286,8 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
         "runs": runs(&conn).map_err(sql)?, "terminals": terminals(&conn).map_err(sql)?,
         "anomalies": anomalies(&conn).map_err(sql)?, "pending": pending(&conn).map_err(sql)?,
         "pr_watches": pr_watches(&conn).map_err(sql)?,
-        "pull_requests": pull_requests(&conn).map_err(sql)?});
+        "pull_requests": prs,
+        "pull_request_history": pr_history});
     let mut ranges = crate::daemon::belt::read_ranges(&conn).map_err(sql)?;
     // Issue 326: a draft shows the mode approving it now would fix, the one this reader knows as
     // `makibad`'s (the same value as `merge_approval_mode`); every other range shows none.
@@ -971,6 +974,55 @@ fn pull_request(conn: &Connection, row: &Value, repo: &str, pr: i64) -> rusqlite
               "merged_by": of_merge("merged_by"), "merge_state": merge_state,
               "merge_order": merge_order, "at_test_commit": at_test_commit}),
     )
+}
+
+/// Issue 1407: for each entry of `prs` (`pull_requests[]`, in its order), `repo`, `pr` and
+/// `changes`: what the ledger recorded of its checks and state, oldest first by `occurred_at`
+/// (then id, the order of one writer): `running` (a `ci_watch_started`), `passed` or `failed` (a
+/// `ci_completed` of that status; any other status is left out), `merged` (`pr_merged`), `closed`
+/// (`pr_closed`) and `open` (`pr_reopened`). Null when none is recorded.
+fn pull_request_history(conn: &Connection, prs: &[Value]) -> rusqlite::Result<Vec<Value>> {
+    let mut stmt = conn.prepare(
+        "SELECT kind,
+                CASE WHEN json_type(payload_json, '$.status') = 'text'
+                     THEN json_extract(payload_json, '$.status') END
+         FROM events
+         WHERE kind IN ('ci_watch_started', 'ci_completed', 'pr_merged', 'pr_closed',
+                        'pr_reopened')
+           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+           AND json_extract(payload_json, '$.pr') = ?2
+         ORDER BY julianday(occurred_at), id",
+    )?;
+    let mut out = Vec::new();
+    for p in prs {
+        let (Some(repo), Some(pr)) = (p["repo"].as_str(), p["pr"].as_i64()) else {
+            continue;
+        };
+        let rows = stmt.query_map(params![repo, pr], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        let mut changes = Vec::new();
+        for row in rows {
+            let (kind, status) = row?;
+            let change = match (kind.as_str(), status.as_deref()) {
+                ("ci_watch_started", _) => "running",
+                ("ci_completed", Some("passed")) => "passed",
+                ("ci_completed", Some("failed")) => "failed",
+                ("pr_merged", _) => "merged",
+                ("pr_closed", _) => "closed",
+                ("pr_reopened", _) => "open",
+                _ => continue,
+            };
+            changes.push(change);
+        }
+        let changes = if changes.is_empty() {
+            Value::Null
+        } else {
+            json!(changes)
+        };
+        out.push(json!({"repo": repo, "pr": pr, "changes": changes}));
+    }
+    Ok(out)
 }
 
 /// The newest triage scan (Issue 256), null before the first: what the secretary would propose

@@ -1822,24 +1822,33 @@ fn pull_requests(c: &Ctx) -> Value {
                 (_, Some("passed")) => "checks_passed",
                 _ => "in_review",
             };
-            let bar = if rank < 3 {
+            // Issue 1407: from a status that carries `pull_request_history`, the bar is its
+            // changes; a status without it (written before) keeps the one cell of checks.
+            let (bar, left_out) = if c.st.get("pull_request_history").is_some() {
+                pr_bar(c, repo, &p["pr"], pr_state)
+            } else if rank < 3 {
                 let cell = match ci {
                     Some("failed") => Some("checks_failed"),
                     Some("running") => Some("in_progress"),
                     Some("passed") => Some("checks_passed"),
                     _ => None,
                 };
-                json!([cell])
+                (json!([cell]), 0)
             } else {
-                Value::Null
+                (Value::Null, 0)
             };
-            let three = row(
+            let mut three = row(
                 title_of(&[&p["title"], &reference]),
                 joined(&[reference.clone(), merge_state_words.clone()]),
                 Some(pr_state),
                 json!(c.w.get(key)),
                 bar,
             );
+            three["bar_more_words"] = if left_out > 0 {
+                json!(c.w.fill("list.more", &[n(left_out)]))
+            } else {
+                Value::Null
+            };
             let row = json!({
                 "row": three,
                 "ref": reference, "repo": repo, "pr": p["pr"], "title": p["title"],
@@ -1853,6 +1862,43 @@ fn pull_requests(c: &Ctx) -> Value {
         .collect();
     rows.sort_by_key(|(k, i, _)| (*k, *i));
     json!(rows.into_iter().map(|(_, _, v)| v).collect::<Vec<_>>())
+}
+
+/// Issue 1407: the most cells a pull request's bar shows, the newest kept.
+const PR_BAR_CELLS: usize = 16;
+
+/// Issue 1407: a pull request's bar from its `pull_request_history` changes, oldest first: one
+/// state key per change (a change to the key it already shows is none), its last cell `state`
+/// (the row's own, appended when the newest change is not it), at most `PR_BAR_CELLS` of them;
+/// with the count of the older cells left out. Null when no change is recorded.
+fn pr_bar(c: &Ctx, repo: &str, pr: &Value, state: &str) -> (Value, usize) {
+    let changes = arr(&c.st["pull_request_history"])
+        .iter()
+        .find(|h| str_of(&h["repo"]).is_some_and(|r| eq_repo(r, repo)) && h["pr"] == *pr)
+        .map_or(&[][..], |h| arr(&h["changes"]));
+    let mut cells: Vec<&str> = Vec::new();
+    for change in changes {
+        let key = match str_of(change) {
+            Some("running") => "in_progress",
+            Some("passed") => "checks_passed",
+            Some("failed") => "checks_failed",
+            Some("merged") => "merged",
+            Some("closed") => "ended",
+            Some("open") => "in_review",
+            _ => continue,
+        };
+        if cells.last() != Some(&key) {
+            cells.push(key);
+        }
+    }
+    if cells.is_empty() {
+        return (Value::Null, 0);
+    }
+    if cells.last() != Some(&state) {
+        cells.push(state);
+    }
+    let left_out = cells.len().saturating_sub(PR_BAR_CELLS);
+    (json!(cells[left_out..]), left_out)
 }
 
 /// A view's mark: `failed` in the words of `failed_key`, else the rows waiting for the person.
