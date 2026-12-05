@@ -12,7 +12,8 @@
 //! The language of `model` and `history` is `--lang`, the frame's switch, passed with each call
 //! and read as makibad reads its environment's language (`ja_JP.UTF-8`, `JA` and `ja-JP` are `ja`);
 //! without it, the `conversation_language` the status read resolves (screen.md section 6, row F).
-//! It reads `state.db` read-only through `status_local`, writes nothing, needs no key, works when
+//! `confirm` takes `--lang` and ignores it (a confirmation has no words), so a frame may pass it
+//! with every call (Issue 980). It reads `state.db` read-only through `status_local`, writes nothing, needs no key, works when
 //! `makibad` is down, and acts on nothing: no line carries `--via` (P17 outcome B).
 
 use crate::screen::{self, INTERFACE, Words};
@@ -63,9 +64,6 @@ pub fn ask(
         "confirm" => {
             if task.is_some() {
                 return Err(not_for("--task"));
-            }
-            if lang.is_some() {
-                return Err(not_for("--lang (a confirmation has no words)"));
             }
             let control = control.ok_or("confirm names the control shown with --control")?;
             let typed = typed.ok_or("confirm names the text typed with --typed")?;
