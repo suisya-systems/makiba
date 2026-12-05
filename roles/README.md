@@ -4,6 +4,8 @@ Every role's `settings.json` denies the base's command and folders, the person k
 
 These files are static, so they name the person key, the approval key and the base's configuration folder (`~/.config/makiba/base`, spec section 2) at their default places and leave out the base's socket folder; a key moved by `MAKIBA_PERSON_KEY`, `MAKIBA_APPROVAL_KEY` or `XDG_CONFIG_HOME`, a configuration folder moved by `XDG_CONFIG_HOME`, and the socket folder, are denied by the per-task settings written at launch (Issues 32 and 133).
 
+The worker's and the curator's `settings.json` set `promptSuggestionEnabled` to false, so Claude Code draws no suggested next input on an idle input line, where a peek could take it for typed text (Issue 1226).
+
 Each role also has a rules file, `rules.md`, carried from paddock's templates with the mailbox replaced by the door's tools and the two wrapper sentences of spec section 8 added. Its settings name the hooks of the binary (`makiba hook <name>`, spec section 14), ported from claude-org-ja's hooks with the cases of their tests (M4-3):
 
 | Hook | Tool | Roles | Refuses |
