@@ -1760,100 +1760,162 @@ fn unit_tests_edited(
 /// also an attribute whose path's last segment ends in `test` (`#[tokio::test]`, `#[rstest]`),
 /// a `#[cfg(..)]` whose predicate holds the identifier `test` (`all(test, ..)`, `any(test, ..)`),
 /// and a `#[cfg_attr(..)]` whose condition (its first argument) holds it. The predicate is read
-/// token by token: an identifier whole (`test_utils` is not `test`), a string literal skipped
-/// (`feature = "test"`), and a `test` inside `not(..)` not counted (production-only code). Text
-/// it cannot read is no test attribute. An inner attribute (`#![..]`) is not one.
+/// token by token (`AttrTokens`): an identifier whole, Unicode letters included (`test_utils`
+/// is not `test`), a string literal skipped, raw and prefixed ones too (`feature = "test"`), a
+/// comment skipped, and a `test` inside `not(..)` not counted (production-only code). Text it
+/// cannot read is no test attribute. An inner attribute (`#![..]`) is not one.
 fn test_attribute(text: &str) -> bool {
-    let b = text.trim_start().as_bytes();
-    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    let skip = |mut i: usize| {
-        while i < b.len() && b[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        i
-    };
-    if b.first() != Some(&b'#') {
+    use AttrToken::{Punct, Word};
+    let mut tokens = AttrTokens { s: text, i: 0 };
+    if tokens.next() != Some(Punct('#')) || tokens.next() != Some(Punct('[')) {
         return false;
     }
-    let mut i = skip(1);
-    if b.get(i) != Some(&b'[') {
-        return false;
-    }
-    i = skip(i + 1);
     // The path: identifiers joined by `::`, with an optional leading `::`.
-    let mut segments: Vec<&[u8]> = Vec::new();
-    loop {
-        if b[i..].starts_with(b"::") {
-            i = skip(i + 2);
-            continue;
+    let mut segments: Vec<&str> = Vec::new();
+    let mut tok = tokens.next();
+    while let Some(Word(_) | Punct(':')) = tok {
+        if let Some(Word(w)) = tok {
+            segments.push(w);
         }
-        let start = i;
-        while i < b.len() && ident(b[i]) {
-            i += 1;
-        }
-        if i == start {
-            break;
-        }
-        segments.push(&b[start..i]);
-        i = skip(i);
-        if !b[i..].starts_with(b"::") {
-            break;
-        }
+        tok = tokens.next();
     }
     let Some(last) = segments.last() else {
         return false;
     };
-    if last.ends_with(b"test") {
+    if last.ends_with("test") {
         return true;
     }
-    let first_argument_only = match (segments.len(), segments[0]) {
-        (1, b"cfg") => false,
-        (1, b"cfg_attr") => true,
+    let first_argument_only = match segments.as_slice() {
+        ["cfg"] => false,
+        ["cfg_attr"] => true,
         _ => return false,
     };
-    if b.get(i) != Some(&b'(') {
+    if tok != Some(Punct('(')) {
         return false;
     }
     // The predicate: each open `(` with whether it is a `not(`.
-    let mut parens: Vec<bool> = Vec::new();
-    let mut last_word: &[u8] = b"";
-    while i < b.len() {
-        let c = b[i];
-        if ident(c) {
-            let start = i;
-            while i < b.len() && ident(b[i]) {
-                i += 1;
-            }
-            last_word = &b[start..i];
-            if last_word == b"test" && !parens.iter().any(|&not| not) {
-                return true;
-            }
-            continue;
-        }
-        match c {
-            b'"' => {
-                i += 1;
-                while i < b.len() && b[i] != b'"' {
-                    i += if b[i] == b'\\' { 2 } else { 1 };
+    let mut parens = vec![false];
+    let mut last_word = "";
+    for tok in tokens {
+        match tok {
+            Word(w) => {
+                if w == "test" && !parens.contains(&true) {
+                    return true;
                 }
+                last_word = w;
+                continue;
             }
-            b'(' => parens.push(last_word == b"not"),
-            b')' => {
+            Punct('(') => parens.push(last_word == "not"),
+            Punct(')') => {
                 parens.pop();
                 if parens.is_empty() {
                     return false;
                 }
             }
-            b',' if first_argument_only && parens.len() == 1 => return false,
-            b']' => return false,
+            Punct(',') if first_argument_only && parens.len() == 1 => return false,
+            Punct(']') => return false,
             _ => {}
         }
-        if !c.is_ascii_whitespace() {
-            last_word = b"";
-        }
-        i += 1;
+        last_word = "";
     }
     false
+}
+
+/// A token of an attribute, as `AttrTokens` reads it.
+#[derive(Debug, PartialEq)]
+enum AttrToken<'a> {
+    /// An identifier (or a number), Unicode letters included.
+    Word(&'a str),
+    /// A string literal: plain, byte, C or raw.
+    Literal,
+    /// Any other character.
+    Punct(char),
+}
+
+/// The tokens of `s` from byte `i` on, for `test_attribute`: blanks and comments (line ones and
+/// nested block ones) are skipped. It ends at the end of the text, or inside a comment or a
+/// string that does not close.
+struct AttrTokens<'a> {
+    s: &'a str,
+    i: usize,
+}
+
+impl<'a> Iterator for AttrTokens<'a> {
+    type Item = AttrToken<'a>;
+
+    fn next(&mut self) -> Option<AttrToken<'a>> {
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        loop {
+            let rest = &self.s[self.i..];
+            let c = rest.chars().next()?;
+            if c.is_whitespace() {
+                self.i += c.len_utf8();
+                continue;
+            }
+            if rest.starts_with("//") {
+                self.i += rest.find('\n').unwrap_or(rest.len());
+                continue;
+            }
+            if rest.starts_with("/*") {
+                let (mut nest, mut j) = (0usize, 0usize);
+                loop {
+                    let r = &rest[j..];
+                    if r.starts_with("/*") {
+                        nest += 1;
+                        j += 2;
+                    } else if r.starts_with("*/") {
+                        nest -= 1;
+                        j += 2;
+                        if nest == 0 {
+                            break;
+                        }
+                    } else {
+                        j += r.chars().next()?.len_utf8();
+                    }
+                }
+                self.i += j;
+                continue;
+            }
+            if word(c) {
+                let len = rest.find(|c: char| !word(c)).unwrap_or(rest.len());
+                let (w, after) = rest.split_at(len);
+                // A raw string: `r`, `br` or `cr`, then `#`s, then `"`, closed by `"` and as
+                // many `#`s; nothing in it is an escape.
+                if matches!(w, "r" | "br" | "cr") {
+                    let hashes = after.len() - after.trim_start_matches('#').len();
+                    if after[hashes..].starts_with('"') {
+                        let close = format!("\"{}", "#".repeat(hashes));
+                        let end = after[hashes + 1..].find(&close)?;
+                        self.i += len + hashes + 1 + end + close.len();
+                        return Some(AttrToken::Literal);
+                    }
+                }
+                self.i += len;
+                // `b"..."` and `c"..."`: the prefix of the string read next.
+                if matches!(w, "b" | "c") && after.starts_with('"') {
+                    continue;
+                }
+                return Some(AttrToken::Word(w));
+            }
+            if c == '"' {
+                let mut j = 1;
+                loop {
+                    let ch = rest[j..].chars().next()?;
+                    j += ch.len_utf8();
+                    if ch == '"' {
+                        break;
+                    }
+                    if ch == '\\' {
+                        j += rest[j..].chars().next()?.len_utf8();
+                    }
+                }
+                self.i += j;
+                return Some(AttrToken::Literal);
+            }
+            self.i += c.len_utf8();
+            return Some(AttrToken::Punct(c));
+        }
+    }
 }
 
 /// Issue 928: the test items of the Rust source `text`, each as its first and last line (1-based,
