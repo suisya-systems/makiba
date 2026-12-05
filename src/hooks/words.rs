@@ -379,7 +379,8 @@ fn resolve(
 }
 
 /// When `words` is an `env` whose `-S` (`--split-string`) gives the command line: that string
-/// split at blanks, then the words after it, as env runs them.
+/// split at blanks, then the words after it, as env runs them. A long option is read by any
+/// prefix of its name (`--spl=STR`, `--un FOO`), as GNU env's getopt_long reads it.
 fn env_split_string(words: &[Word]) -> Option<Vec<Word>> {
     if base(&words[0].value) != "env" {
         return None;
@@ -388,10 +389,18 @@ fn env_split_string(words: &[Word]) -> Option<Vec<Word>> {
     let mut j = 1;
     while j < words.len() {
         let v = words[j].value.as_str();
-        let (string, next) = if v == "--split-string" {
-            (words.get(j + 1)?.value.clone(), j + 2)
-        } else if let Some(s) = v.strip_prefix("--split-string=") {
-            (s.to_string(), j + 1)
+        // A long option: its name, and the value glued to it after `=`.
+        let long = v.strip_prefix("--").map(|l| match l.split_once('=') {
+            Some((n, s)) => (n, Some(s)),
+            None => (l, None),
+        });
+        let names =
+            |full: &str| matches!(long, Some((n, _)) if !n.is_empty() && full.starts_with(n));
+        let (string, next) = if names("split-string") {
+            match long.and_then(|(_, s)| s) {
+                Some(s) => (s.to_string(), j + 1),
+                None => (words.get(j + 1)?.value.clone(), j + 2),
+            }
         } else if v.starts_with('-') && !v.starts_with("--") && v.contains('S') {
             let after = &v[v.find('S')? + 1..];
             if after.is_empty() {
@@ -400,11 +409,9 @@ fn env_split_string(words: &[Word]) -> Option<Vec<Word>> {
                 (after.to_string(), j + 1)
             }
         } else if v.starts_with('-') && v.len() > 1 {
-            j += if matches!(v, "-u" | "--unset" | "-C" | "--chdir") {
-                2
-            } else {
-                1
-            };
+            let valued = matches!(v, "-u" | "-C")
+                || (long.is_some_and(|(_, s)| s.is_none()) && (names("unset") || names("chdir")));
+            j += if valued { 2 } else { 1 };
             continue;
         } else if is_assignment(&words[j]) {
             j += 1;
