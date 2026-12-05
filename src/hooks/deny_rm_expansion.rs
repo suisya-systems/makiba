@@ -148,6 +148,12 @@ impl Word {
             }
         }
         w.raw = raw.to_string();
+        // An ANSI-C quote anywhere in the word, also inside `${...}` (`${E:-$'env'}`).
+        if raw.contains("$'") {
+            w.ansi = true;
+            w.lead = true;
+            w.expands = true;
+        }
         let braces = w.braces();
         if w.tilde || w.tilde_done || !braces.is_empty() {
             w.expands = true;
