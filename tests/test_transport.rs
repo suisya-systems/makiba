@@ -563,7 +563,13 @@ fn an_unclear_answer_refuses_within_the_deadline_and_keeps_the_file() {
         });
         let e = match rx.recv_timeout(DEADLINE + Duration::from_secs(3)) {
             Ok(r) => r.unwrap_err(),
-            Err(_) => panic!("{name}: the probe did not end within its deadline"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("{name}: the probe did not end within its deadline")
+            }
+            // The sender is dropped unsent only when the probe thread panicked.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("{name}: the probe thread panicked before it answered")
+            }
         };
         let took = started.elapsed();
         assert!(e.contains("cannot tell whether"), "{name}: {e}");
