@@ -537,14 +537,11 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
     if args.get(i).is_some_and(|w| w.text == "-") {
         i += 1;
     }
-    while let Some(w) = args.get(i) {
-        if w.text.contains('=') {
-            i += 1;
-        } else if vanish && w.vanish {
-            i += 1;
-        } else {
-            break;
-        }
+    while args
+        .get(i)
+        .is_some_and(|w| w.text.contains('=') || (vanish && w.vanish))
+    {
+        i += 1;
     }
     // A `${NAME}` env expands before the last rm, or in an option word, may decide what runs or
     // how: such an argv that names rm is one the hook cannot read.
