@@ -40,6 +40,18 @@ const MERGE_FIELDS: &[&str] = &["repo", "pr", "head", "text_sum"];
 /// The texts of the merge holder's case, in the order they are shown.
 const MERGE_TEXTS: &[&str] = &["text"];
 
+/// The holder of a known limit the person accepted for a close (Issue 1372, stop-pass.md section
+/// 6). Its pass is written and claimed in the transaction of `run_closed`; no entry carries it.
+pub const HOLDER_LIMIT: &str = "limit";
+
+/// The fields of the limit holder's case, in the order they are shown.
+const LIMIT_FIELDS: &[&str] = &["task", "limit_sum", "reason_sum", "pending_id"];
+/// The texts of the limit holder's case, in the order they are shown.
+const LIMIT_TEXTS: &[&str] = &["limit", "reason"];
+/// The fields of the limit holder's case that may be null (shown as `null`): a close by the
+/// person's own key names no pending entry.
+const LIMIT_NULLABLE: &[&str] = &["pending_id"];
+
 /// The SHA-256 of `text`, in hex.
 pub fn sha256_hex(text: &str) -> String {
     Sha256::digest(text.as_bytes())
@@ -54,7 +66,16 @@ fn order(holder: &str) -> Option<(&'static [&'static str], &'static [&'static st
         HOLDER_UP => Some((UP_FIELDS, UP_TEXTS)),
         HOLDER_LANGUAGE => Some((LANGUAGE_FIELDS, LANGUAGE_TEXTS)),
         HOLDER_MERGE => Some((MERGE_FIELDS, MERGE_TEXTS)),
+        HOLDER_LIMIT => Some((LIMIT_FIELDS, LIMIT_TEXTS)),
         _ => None,
+    }
+}
+
+/// The fields of `holder`'s case that may be null.
+fn nullable(holder: &str) -> &'static [&'static str] {
+    match holder {
+        HOLDER_LIMIT => LIMIT_NULLABLE,
+        _ => &[],
     }
 }
 
@@ -71,7 +92,8 @@ pub fn up_case(key: &str, scan: &str) -> Value {
 
 /// The lines shown for `case` and `texts` of `holder`: one `name: value` line per field in the
 /// holder's order (a string as it is, a number as its digits), then each text as a line `name:`
-/// followed by the text and a line end. `None` for another holder, or a field or text missing.
+/// followed by the text and a line end. `None` for another holder, or a field or text missing; a
+/// null is shown as `null` only for a field the holder names as nullable.
 pub fn case_text(holder: &str, case: &Value, texts: &Value) -> Option<String> {
     let (fields, names) = order(holder)?;
     let mut out = String::new();
@@ -79,6 +101,7 @@ pub fn case_text(holder: &str, case: &Value, texts: &Value) -> Option<String> {
         let v = match &case[*f] {
             Value::String(s) => s.clone(),
             Value::Number(n) => n.to_string(),
+            Value::Null if nullable(holder).contains(f) => "null".to_string(),
             _ => return None,
         };
         out.push_str(&format!("{f}: {v}\n"));
@@ -124,6 +147,20 @@ pub fn merge_case(repo: &str, pr: i64, head: &str, text: &str) -> Value {
     let texts = json!({"text": text});
     let shown = case_text(HOLDER_MERGE, &case, &texts).unwrap_or_default();
     json!({"holder": HOLDER_MERGE, "case": case, "texts": texts, "case_sum": sha256_hex(&shown),
+           "case_text": shown})
+}
+
+/// The case of a known limit `limit` of `task` the person accepted for `reason`, by the pending
+/// entry `pending` or by the person's own key (Issue 1372): holder `limit`, its case, texts, case
+/// text and sum.
+pub fn limit_case(task: &str, limit: &str, reason: &str, pending: Option<i64>) -> Value {
+    let case = json!({
+        "task": task, "limit_sum": sha256_hex(limit), "reason_sum": sha256_hex(reason),
+        "pending_id": pending,
+    });
+    let texts = json!({"limit": limit, "reason": reason});
+    let shown = case_text(HOLDER_LIMIT, &case, &texts).unwrap_or_default();
+    json!({"holder": HOLDER_LIMIT, "case": case, "texts": texts, "case_sum": sha256_hex(&shown),
            "case_text": shown})
 }
 
