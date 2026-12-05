@@ -427,16 +427,20 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
 
 /// Whether a word of `c` for which `unknown` holds stands where it may hide what runs: where a
 /// command starts, or after a wrapper and before the program the wrapper runs (one of its options
-/// or their values). Among a program's arguments such a word is only an argument.
+/// or their values). Among a program's arguments such a word is only an argument. It asks with
+/// today's reading of wrapper options and with every reading of their bundles (Issue 1393): a
+/// start that only a bundle reading finds must not end today's answer for a word.
 fn hides(c: &[Word], unknown: impl Fn(&Word) -> bool) -> bool {
-    let mut wrappers = Vec::new();
-    let found = starts_walk(c, &mut wrappers);
-    (0..c.len()).any(|j| {
-        unknown(&c[j])
-            && (found.iter().any(|(s, _)| *s == j)
-                || wrappers
-                    .iter()
-                    .any(|&k| k < j && !found.iter().any(|(s, _)| (k..j).contains(s))))
+    [false, true].into_iter().any(|bundles| {
+        let mut wrappers = Vec::new();
+        let found = starts_walk(c, &mut wrappers, bundles);
+        (0..c.len()).any(|j| {
+            unknown(&c[j])
+                && (found.iter().any(|(s, _)| *s == j)
+                    || wrappers
+                        .iter()
+                        .any(|&k| k < j && !found.iter().any(|(s, _)| (k..j).contains(s))))
+        })
     })
 }
 
@@ -455,7 +459,7 @@ const ENV_DEPTH: usize = 8;
 /// that cannot be cut goes to `uncut`, and the other readings are still made.
 fn env_readings(c: &[Word], depth: usize, out: &mut Vec<Vec<Word>>, uncut: &mut Vec<Uncut>) {
     let mut wrappers = Vec::new();
-    starts_walk(c, &mut wrappers);
+    starts_walk(c, &mut wrappers, true);
     for k in wrappers {
         if basename(&c[k].text) != "env" {
             continue;
@@ -660,7 +664,7 @@ fn unbraced(text: &str) -> String {
 /// nested env passed over as a wrapper, or a find where a command starts.
 fn unmodelled(c: &[Word]) -> bool {
     let mut wrappers = Vec::new();
-    let found = starts_walk(c, &mut wrappers);
+    let found = starts_walk(c, &mut wrappers, true);
     wrappers.iter().any(|&k| basename(&c[k].text) == "env")
         || found
             .iter()
@@ -931,44 +935,87 @@ fn assignment(w: &Word) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// The index of the command's name in `c`, from `from`: past assignments, the words of
+/// The indexes of the command's name in `c`, from `from`: past assignments, the words of
 /// `SKIPPED` with their options, and `xargs` with its options. It notes in `wrappers` the index
 /// of each word it passes over as a wrapper (a word of `SKIPPED` or `xargs`), not its options
 /// or their values.
-fn walk(c: &[Word], from: usize, wrappers: &mut Vec<usize>) -> usize {
-    let mut i = from;
-    while let Some(w) = c.get(i) {
-        let base = basename(&w.text);
-        if assignment(w) {
-            i += 1;
-        } else if SKIPPED.contains(&base) || base == "xargs" {
-            wrappers.push(i);
-            i += 1;
-            while let Some(o) = c.get(i) {
-                if o.text.starts_with('-') && o.text.len() > 1 {
-                    i += 1;
-                    if valued(base).contains(&o.text.as_str()) {
-                        i += 1;
+///
+/// An option word of a wrapper is passed over, with the next word as its value when the whole
+/// word is in `valued`. With `bundles`, each such word is also read, beside that reading, as a
+/// short-option bundle (Issue 1393, see `bundle`), and the walk follows both readings wrapper by
+/// wrapper: it returns every name either reaches. The first is the name of the walk without
+/// `bundles`, which returns that one alone.
+fn walk(c: &[Word], from: usize, wrappers: &mut Vec<usize>, bundles: bool) -> Vec<usize> {
+    // A state: the word the walk stands at, and the wrapper whose options it reads there (none
+    // where a command may start). Today's reading is pushed last, so it is followed first.
+    let mut stack: Vec<(usize, Option<usize>)> = vec![(from, None)];
+    let mut seen = Vec::new();
+    let mut found = Vec::new();
+    while let Some(state) = stack.pop() {
+        if seen.contains(&state) {
+            continue;
+        }
+        seen.push(state);
+        let (i, wrapper) = state;
+        let Some(k) = wrapper else {
+            match c.get(i) {
+                Some(w) if assignment(w) => stack.push((i + 1, None)),
+                Some(w) if SKIPPED.contains(&basename(&w.text)) || basename(&w.text) == "xargs" => {
+                    if !wrappers.contains(&i) {
+                        wrappers.push(i);
                     }
-                } else if base == "env" && assignment(o) {
-                    i += 1;
-                } else {
-                    break;
+                    stack.push((i + 1, Some(i)));
+                }
+                _ => {
+                    if !found.contains(&i) {
+                        found.push(i);
+                    }
                 }
             }
+            continue;
+        };
+        let base = basename(&c[k].text);
+        match c.get(i) {
+            Some(o) if o.text.starts_with('-') && o.text.len() > 1 => {
+                let listed = valued(base).contains(&o.text.as_str());
+                let next = if listed { i + 2 } else { i + 1 };
+                if bundles && !listed && i + bundle(base, &o.text) != next {
+                    stack.push((i + bundle(base, &o.text), Some(k)));
+                }
+                stack.push((next, Some(k)));
+            }
+            Some(o) if base == "env" && assignment(o) => stack.push((i + 1, Some(k))),
             // A word holding a blank after eval is a quoted body, which eval cuts again: it
             // names no program here (`eval "echo /bin/rm" -rf $X` does not run rm).
-            if base == "eval"
-                && c.get(i)
-                    .is_some_and(|w| w.text.chars().any(char::is_whitespace))
-            {
-                return c.len();
+            Some(o) if base == "eval" && o.text.chars().any(char::is_whitespace) => {
+                if !found.contains(&c.len()) {
+                    found.push(c.len());
+                }
             }
-        } else {
-            return i;
+            _ => stack.push((i, None)),
         }
     }
-    i
+    found
+}
+
+/// How many words a wrapper's option word `text` takes, itself included, read as getopt reads a
+/// short-option bundle: the first letter whose option is in `valued(base)` takes the rest of the
+/// word as its value, or the next word when it ends the word (`sudo -nu root`). A word starting
+/// `--` is a long option and takes one.
+fn bundle(base: &str, text: &str) -> usize {
+    let Some(letters) = text.strip_prefix('-').filter(|l| !l.starts_with('-')) else {
+        return 1;
+    };
+    for (at, letter) in letters.char_indices() {
+        if valued(base).contains(&format!("-{letter}").as_str()) {
+            return if letters[at + letter.len_utf8()..].is_empty() {
+                2
+            } else {
+                1
+            };
+        }
+    }
+    1
 }
 
 /// Where the commands of `c` start, and whether each is a find clause, which a `;` or `+` word
@@ -977,17 +1024,28 @@ fn walk(c: &[Word], from: usize, wrappers: &mut Vec<usize>) -> usize {
 /// predicate's operands (GNU find's `-D`, bfs's `-xattrname`), so neither an operand nor a
 /// clause's own word is passed over.
 fn starts(c: &[Word]) -> Vec<(usize, bool)> {
-    starts_walk(c, &mut Vec::new())
+    starts_walk(c, &mut Vec::new(), true)
 }
 
-/// `starts`, noting in `wrappers` each wrapper word its walks pass over (see `walk`).
-fn starts_walk(c: &[Word], wrappers: &mut Vec<usize>) -> Vec<(usize, bool)> {
-    let first = walk(c, 0, wrappers);
-    let mut found = vec![(first, false)];
-    if c.get(first).is_some_and(|w| basename(&w.text) == "find") {
-        for (j, w) in c.iter().enumerate().skip(first + 1) {
-            if matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
-                found.push((walk(c, j + 1, wrappers), true));
+/// `starts`, noting in `wrappers` each wrapper word its walks pass over (see `walk`, which reads
+/// bundles of wrapper options beside today's reading when `bundles` holds). The first start is
+/// the command's name as today's reading finds it.
+fn starts_walk(c: &[Word], wrappers: &mut Vec<usize>, bundles: bool) -> Vec<(usize, bool)> {
+    let mut found: Vec<(usize, bool)> = walk(c, 0, wrappers, bundles)
+        .into_iter()
+        .map(|s| (s, false))
+        .collect();
+    let names: Vec<usize> = found.iter().map(|(s, _)| *s).collect();
+    for first in names {
+        if c.get(first).is_some_and(|w| basename(&w.text) == "find") {
+            for (j, w) in c.iter().enumerate().skip(first + 1) {
+                if matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                    for s in walk(c, j + 1, wrappers, bundles) {
+                        if !found.contains(&(s, true)) {
+                            found.push((s, true));
+                        }
+                    }
+                }
             }
         }
     }
