@@ -10,6 +10,11 @@
 //! The base is the truth for "one at a time": a curator terminal of this organization, or a
 //! curator launch not yet verified, means no second launch, so a restarted `makibad` needs no
 //! stored flag. The count is made once after every start of `makibad` and once per new close.
+//!
+//! Test seam (Issue 848): with `MAKIBA_CURATOR_PASS_MARK` naming a file, every pass that ran past
+//! its once-a-second throttle and the base list without a database error appends one JSON line
+//! `{"seen": <id>}` to it, the newest `run_closed` event id answered. A test reads it to know a pass
+//! ran after a point, which the ledger cannot show when the pass decided to do nothing.
 
 use crate::base::{Base, Terminal};
 use crate::db::Result;
@@ -31,6 +36,8 @@ pub const TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const TIMEOUT_ENV: &str = "MAKIBA_CURATOR_TIMEOUT_MS";
 /// Where the knowledge notes live (spec section 2).
 pub const KNOWLEDGE_ENV: &str = "MAKIBA_KNOWLEDGE_DIR";
+/// The test seam that names the file each pass is marked in (spec section 2).
+pub const PASS_MARK_ENV: &str = "MAKIBA_CURATOR_PASS_MARK";
 /// How often a pass runs at most.
 const EVERY: Duration = Duration::from_secs(1);
 
@@ -172,6 +179,8 @@ pub struct Curator {
     /// Ended curator terminals whose revoke (and notice) the database refused: `(spawn, why)`,
     /// written by the next pass, as the base no longer lists them.
     unsettled: Vec<(String, End)>,
+    /// The file each pass is marked in (`PASS_MARK_ENV`), if set.
+    mark: Option<PathBuf>,
 }
 
 impl Curator {
@@ -182,12 +191,16 @@ impl Curator {
             .ok()
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "claude_code".into());
-        Curator::new(
+        let mut curator = Curator::new(
             &org.to_string_lossy(),
             knowledge_dir(),
             timeout_from_env(),
             agent,
-        )
+        );
+        curator.mark = std::env::var_os(PASS_MARK_ENV)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        curator
     }
 
     pub fn new(org: &str, knowledge: PathBuf, timeout: Duration, agent: String) -> Curator {
@@ -199,6 +212,7 @@ impl Curator {
             seen: -1,
             next: Instant::now(),
             unsettled: Vec::new(),
+            mark: None,
         }
     }
 
@@ -221,6 +235,14 @@ impl Curator {
         let Ok(terminals) = base.list() else {
             return Ok(());
         };
+        self.decide(w, base, &terminals)?;
+        self.mark_pass();
+        Ok(())
+    }
+
+    /// The rest of a pass, once the base listed: settles the curator terminals and answers the
+    /// newest close.
+    fn decide(&mut self, w: &StateWriter, base: &dyn Base, terminals: &[Terminal]) -> Result<()> {
         let mut running = false;
         let ours: Vec<&Terminal> = terminals.iter().filter(|t| self.is_ours(t)).collect();
         for t in ours {
@@ -294,6 +316,26 @@ impl Curator {
             self.seen = before;
         }
         Ok(())
+    }
+
+    /// The test seam: one line for this pass in the mark file, if one is named. A mark that cannot
+    /// be written is said in the log; the curator goes on.
+    fn mark_pass(&self) {
+        let Some(path) = &self.mark else {
+            return;
+        };
+        let line = format!("{}\n", json!({"seen": self.seen}));
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut f| io::Write::write_all(&mut f, line.as_bytes()));
+        if let Err(e) = written {
+            eprintln!(
+                "makibad: cannot mark the curator pass in {}: {e}",
+                path.display()
+            );
+        }
     }
 
     /// The knowledge folder as the snapshots name it: absolute, as the launch's folder is.
