@@ -9,7 +9,8 @@
 //! - `confirm --control <json> --typed <text>`: `{"interface", "line"}`, `screen::confirmed` of
 //!   the control the frame showed and the text typed: the line, or null. It reads no file.
 //!
-//! The language of `model` and `history` is `--lang`, the frame's switch, passed with each call;
+//! The language of `model` and `history` is `--lang`, the frame's switch, passed with each call
+//! and read as makibad reads its environment's language (`ja_JP.UTF-8`, `JA` and `ja-JP` are `ja`);
 //! without it, the `conversation_language` the status read resolves (screen.md section 6, row F).
 //! It reads `state.db` read-only through `status_local`, writes nothing, needs no key, works when
 //! `makibad` is down, and acts on nothing: no line carries `--via` (P17 outcome B).
@@ -40,6 +41,8 @@ pub fn ask(
     lang: Option<String>,
 ) -> Result<Ask, String> {
     let not_for = |flag: &str| format!("{part} takes no {flag}");
+    // Read as makibad reads its environment's language, a tag's `-` cut as well (Issue 986).
+    let lang = lang.map(|l| crate::daemon::language::code(l.split('-').next().unwrap_or("")));
     match part {
         "model" => {
             if task.is_some() {
