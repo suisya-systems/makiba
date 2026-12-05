@@ -357,7 +357,10 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
                 .at(word));
             }
         }
-        if let Some(Uncut(text)) = uncut.into_iter().find(|Uncut(t)| may_name_rm(t)) {
+        if let Some(Uncut(text, _)) = uncut
+            .into_iter()
+            .find(|Uncut(t, always)| *always || may_name_rm(t))
+        {
             return Err(Refusal::new(
                 LINE,
                 text,
@@ -372,7 +375,8 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
 
 /// An `env -S` string this hook cannot cut as env does, or env strings nested too deep: the
 /// text it could not read.
-struct Uncut(String);
+/// The second field: refused whatever the text names.
+struct Uncut(String, bool);
 
 /// How deep `env -S` strings are read inside each other.
 const ENV_DEPTH: usize = 8;
@@ -403,7 +407,7 @@ fn env_readings(c: &[Word], depth: usize, out: &mut Vec<Vec<Word>>, uncut: &mut 
             };
             if depth >= ENV_DEPTH {
                 let shown: Vec<&str> = c.iter().map(|w| w.raw.as_str()).collect();
-                uncut.push(Uncut(shown.join(" ")));
+                uncut.push(Uncut(shown.join(" "), false));
                 break;
             }
             let texts: Vec<String> = program.iter().map(|w| w.text.clone()).collect();
@@ -435,7 +439,7 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
         // `-S` with its string (`env "${S:--S}" 'rm ...'`): with an argv that may name rm, the
         // argv is one the hook cannot read.
         if w.level == 0 && w.expands && may_name_rm(&whole) {
-            return Err(Uncut(whole));
+            return Err(Uncut(whole, false));
         }
         if t == "--" {
             i += 1;
@@ -474,7 +478,7 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
                 }
             } else if value.is_none() && (prefix("unset") || prefix("chdir")) {
                 if unread_value(&args, i + 1, &whole) {
-                    return Err(Uncut(whole));
+                    return Err(Uncut(whole, false));
                 }
                 i += 2;
                 continue;
@@ -491,7 +495,7 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
                     'u' | 'C' => {
                         if rest.is_empty() {
                             if unread_value(&args, i + 1, &whole) {
-                                return Err(Uncut(whole));
+                                return Err(Uncut(whole, false));
                             }
                             skip = 2;
                         }
@@ -519,7 +523,12 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
             break;
         }
         if let Some((text, outer, taken)) = string {
-            let unread = || Uncut(unbraced(&format!("{} {whole}", text.replace("\\_", " "))));
+            let unread = || {
+                Uncut(
+                    unbraced(&format!("{} {whole}", text.replace("\\_", " "))),
+                    false,
+                )
+            };
             // An ANSI-C quote in env's argv is not decoded here: the string cannot be read.
             if whole.contains("$'") {
                 return Err(unread());
@@ -543,6 +552,13 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
     {
         i += 1;
     }
+    // A program word env expands (`${CMD}`) may be rm: with another word that expands, the argv
+    // is one the hook cannot read, whatever it names.
+    if args.get(i).is_some_and(|w| w.level > 0 && w.expands)
+        && args.iter().skip(i + 1).any(|w| w.expands)
+    {
+        return Err(Uncut(whole, true));
+    }
     // A `${NAME}` env expands before the last rm, or in an option word, may decide what runs or
     // how: such an argv that names rm is one the hook cannot read.
     let last_rm = args.iter().rposition(env_rm);
@@ -553,7 +569,7 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
             .any(|(j, w)| w.level > 0 && w.expands && (j <= r || w.text.starts_with('-')))
     {
         let shown: Vec<&str> = args.iter().map(|w| w.raw.as_str()).collect();
-        return Err(Uncut(unbraced(&shown.join(" "))));
+        return Err(Uncut(unbraced(&shown.join(" ")), false));
     }
     // A reading also with no split: env's own option grammar (`--un FOO`, `-iu FOO`) finds a
     // program the shell-level walk may miss.
@@ -619,7 +635,7 @@ fn unread_value(args: &[Word], j: usize, whole: &str) -> bool {
 /// word itself held an expansion of the shell's, whose place among the words is not known.
 fn env_string(s: &str, outer: bool, level: usize) -> Result<Vec<Word>, Uncut> {
     // The text kept for `names_rm`, with env's word separator `\_` as a blank.
-    let lost = || Uncut(unbraced(&s.replace("\\_", " ")));
+    let lost = || Uncut(unbraced(&s.replace("\\_", " ")), false);
     let c: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
     // The word so far: its text, whether it holds a `${NAME}`, and whether it holds anything
