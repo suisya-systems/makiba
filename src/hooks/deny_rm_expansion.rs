@@ -473,7 +473,7 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
             break;
         }
         if let Some((text, outer, taken)) = string {
-            let unread = || Uncut(format!("{} {whole}", text.replace("\\_", " ")));
+            let unread = || Uncut(unbraced(&format!("{} {whole}", text.replace("\\_", " "))));
             let Ok(pieces) = env_string(&text, outer, level) else {
                 return Err(unread());
             };
@@ -500,15 +500,15 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
     }
     // A `${NAME}` env expands before the last rm, or in an option word, may decide what runs or
     // how: such an argv that names rm is one the hook cannot read.
-    let last_rm = args.iter().rposition(|w| basename(&w.text) == "rm");
+    let last_rm = args.iter().rposition(env_rm);
     if let Some(r) = last_rm
         && args
             .iter()
             .enumerate()
-            .any(|(j, w)| w.level > 0 && w.expands && (j < r || w.text.starts_with('-')))
+            .any(|(j, w)| w.level > 0 && w.expands && (j <= r || w.text.starts_with('-')))
     {
         let shown: Vec<&str> = args.iter().map(|w| w.raw.as_str()).collect();
-        return Err(Uncut(shown.join(" ")));
+        return Err(Uncut(unbraced(&shown.join(" "))));
     }
     if !(split || vanished) || i >= args.len() {
         return Ok(None);
@@ -516,13 +516,37 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
     Ok(Some(args.split_off(i)))
 }
 
+/// `text` with every `${...}` left out: the name env may make of it when the variables are empty.
+fn unbraced(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(open) = rest.find("${") {
+        out.push_str(&rest[..open]);
+        match rest[open..].find('}') {
+            Some(close) => rest = &rest[open + close + 1..],
+            None => {
+                rest = &rest[open..];
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether word `w` may name rm: its name is `rm`, or, for a word of an `env -S` string, it is
+/// `rm` once env's `${NAME}` in it are empty (`${E}rm`, `r${E}m`).
+fn env_rm(w: &Word) -> bool {
+    basename(&w.text) == "rm" || (w.level > 0 && basename(&unbraced(&w.text)) == "rm")
+}
+
 /// Whether an `env -S` string `text`, split into `pieces`, names rm and holds a form this reader
 /// does not follow to the end: a nested env, a find or a word of its clauses, or a word that
 /// vanishes when its variables are unset standing before the last rm. Such a string is refused
 /// as one the hook cannot read: a false refusal is accepted there, a miss is not.
 fn unmodelled(text: &str, pieces: &[Word]) -> bool {
-    let last_rm = pieces.iter().rposition(|w| basename(&w.text) == "rm");
-    names_rm(&text.replace("\\_", " "))
+    let last_rm = pieces.iter().rposition(env_rm);
+    names_rm(&unbraced(&text.replace("\\_", " ")))
         && pieces.iter().enumerate().any(|(j, w)| {
             matches!(basename(&w.text), "env" | "find")
                 || matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
@@ -539,7 +563,7 @@ fn unmodelled(text: &str, pieces: &[Word]) -> bool {
 /// word itself held an expansion of the shell's, whose place among the words is not known.
 fn env_string(s: &str, outer: bool, level: usize) -> Result<Vec<Word>, Uncut> {
     // The text kept for `names_rm`, with env's word separator `\_` as a blank.
-    let lost = || Uncut(s.replace("\\_", " "));
+    let lost = || Uncut(unbraced(&s.replace("\\_", " ")));
     let c: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
     // The word so far: its text, whether it holds a `${NAME}`, and whether it holds anything
