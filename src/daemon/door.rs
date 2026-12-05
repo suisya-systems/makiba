@@ -7160,8 +7160,9 @@ fn merge_refusal(verdict: &str) -> (&'static str, &'static str) {
 }
 
 /// Whether `head` of `repo#pr` still waits for a merge request and has waited the set time
-/// (`args.auto.after_ms`, the pass's) since the wait's start (Issues 844 and 872): run in the
-/// final transaction of makibad's own request.
+/// (`args.auto.after_ms`, the pass's) since the wait's start (Issues 844 and 872), on the
+/// readiness record the pass counted (`args.auto.readiness`, Issue 924; not compared when the
+/// args carry none): run in the final transaction of makibad's own request.
 fn auto_still_waits(
     w: &StateWriter,
     args: &Value,
@@ -7178,6 +7179,19 @@ fn auto_still_waits(
             "",
         ));
     };
+    // Issue 924: a newer `ready` written while the gate ran is not the record the pass counted.
+    if let Some(counted) = args["auto"]["readiness"].as_i64()
+        && counted != wt.readiness
+    {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "{repo}#{pr} at {head} waits on queue_readiness {}, not the counted {counted}; nothing was recorded",
+                wt.readiness
+            ),
+            "",
+        ));
+    }
     let after_ms = args["auto"]["after_ms"].as_i64().unwrap_or(0);
     let waited: f64 = w
         .conn()
