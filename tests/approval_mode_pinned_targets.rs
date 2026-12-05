@@ -123,6 +123,7 @@ targets!(
     belt_dependency_words,
     belt_draft_read_first,
     belt_follow_up_backlog,
+    belt_follow_up_line_on_own_issue,
     belt_gate,
     belt_goal_clause_unreadable,
     belt_issues_order,
