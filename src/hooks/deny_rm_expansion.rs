@@ -435,6 +435,12 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
     let mut i = 0;
     while let Some(w) = args.get(i) {
         let t = w.text.clone();
+        // A word the shell expands where env still reads its options or its program may be an
+        // `-S` with its string (`env "${S:--S}" 'rm ...'`): with an argv that may name rm, the
+        // argv is one the hook cannot read.
+        if w.level == 0 && w.expands && may_name_rm(&whole) {
+            return Err(Uncut(whole));
+        }
         if t == "--" {
             i += 1;
             break;
