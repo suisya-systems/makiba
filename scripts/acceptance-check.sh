@@ -14,7 +14,10 @@
 #     not a target: protected, not run); at least one is a test target; every target fails at that commit and passes at HEAD. A Cargo
 #     target is tests/<name>.rs or tests/<name>/ holding main.rs (or that main.rs), run as
 #     `cargo test --locked --test <name>`; a Python test is tests/**/test_*.py (a directory: every
-#     test_*.py under it), run as `python3 -m pytest <path>`. See docs/acceptance-check.md;
+#     test_*.py under it), run as `python3 -m pytest <path>`. A declared path with a `..` segment,
+#     or one that leads outside the tree through a symbolic link (at the test commit, at HEAD or in
+#     the base-helpers tree; at HEAD also a Python test that is no longer a file), fails, not
+#     approvably, and is not run (Issue 995). See docs/acceptance-check.md;
 #   - the test commit is not a merge, and the branch's own commits after it leave the declared
 #     paths, every path the test commit changed, the test infrastructure by file name wherever it
 #     is (gate.rs INFRA_NAMES, INFRA_PREFIXES; Issue 576), every file under tests/ that is not a
@@ -92,6 +95,22 @@ refused_in_test_commit() { # refused_in_test_commit <sha>; fails when git cannot
 # The refused paths of <sha> in $refused, kept whole: the trailing "x" stops the command
 # substitution from dropping a name made only of newlines. Fails as refused_in_test_commit does.
 read_refused() { refused=$(refused_in_test_commit "$1" && printf x) || return 2; refused=${refused%x}; }
+# inside <root> <path>: the existing path <root>/<path>, its symbolic links followed (at most 40),
+# lies in <root>'s physical folder.
+inside() {
+  local r t d n i=0
+  r=$(cd -P "$1" && pwd -P) || return 1
+  t=$1/$2
+  while [ -L "$t" ]; do
+    i=$((i + 1)); [ "$i" -le 40 ] || return 1
+    d=$(cd -P "$(dirname "$t")" && pwd -P) && n=$(readlink "$t") || return 1
+    case $n in /*) t=$n ;; *) t=$d/$n ;; esac
+  done
+  if [ -d "$t" ]; then d=$(cd -P "$t" && pwd -P) || return 1
+  else d=$(cd -P "$(dirname "$t")" && pwd -P)/${t##*/} || return 1
+  fi
+  under "$d" "$r"
+}
 # Rule 3's classification of the declared paths ($paths) as they are in the tree <root>, one line
 # per result: "rs <path> <target name>", "py <path>", "helper <path>" or "bad <reason>". The main
 # mode (in the test commit's tree) and --scope (in HEAD's) both read it, so they cannot disagree on
@@ -100,7 +119,11 @@ classify() { # classify <root>
   local p n found
   while IFS= read -r p; do
     p=${p%/}
-    if [ -f "$1/$p" ]; then
+    if case /$p/ in */../*) true ;; *) false ;; esac; then
+      echo "bad declared path $p has a .. segment"
+    elif [ -e "$1/$p" ] && ! inside "$1" "$p"; then
+      echo "bad declared path $p leads outside the tree"
+    elif [ -f "$1/$p" ]; then
       if n=$(rs_name "$p"); then echo "rs $p $n"
       elif is_py "$p"; then echo "py $p"
       elif is_test_file "$p"; then echo "helper $p"
@@ -108,7 +131,10 @@ classify() { # classify <root>
       fi
     elif [ -d "$1/$p" ]; then
       found=
-      n=$(rs_name "$p/main.rs") && [ -f "$1/$p/main.rs" ] && found+="rs $p $n"$'\n'
+      if n=$(rs_name "$p/main.rs") && [ -f "$1/$p/main.rs" ]; then
+        inside "$1" "$p/main.rs" || { echo "bad declared path $p/main.rs leads outside the tree"; continue; }
+        found+="rs $p $n"$'\n'
+      fi
       found+=$(cd "$1" && find "$p" -type f -name 'test_*.py' | sort | while IFS= read -r f; do is_py "$f" && echo "py $f"; done)
       if [ -n "$(printf '%s' "$found" | sed '/^$/d')" ]; then printf '%s\n' "$found" | sed '/^$/d'
       elif is_test_file "$p"; then echo "helper $p"
@@ -457,6 +483,31 @@ run_py() { # run_py <tree> <test path> <config file or empty>: output in $work/o
   fi
 }
 cannot_ask() { no "cannot ask pytest which config file $1 uses at $2: $(tail -1 "$work/py-err")"; }
+# leaves <tree>: each declared test of $tests (classified at the test commit) that, in <tree>, is
+# handed to its runner from outside the tree, one line "<path> <reason>": a Python test that leads
+# outside it or is no longer a regular file (pytest would collect a folder through its links), a
+# Cargo target whose source (tests/<name>.rs or tests/<name>/main.rs, whichever exists) leads
+# outside it. Nothing is run in a tree where one does.
+leaves() {
+  local kind t n f
+  while read -r kind t n; do
+    [ -n "$kind" ] || continue
+    if [ "$kind" = py ]; then
+      if [ -e "$1/$t" ] && ! inside "$1" "$t"; then echo "$t leads outside the tree"
+      elif [ -e "$1/$t" ] && [ ! -f "$1/$t" ]; then echo "$t is not a file"
+      fi
+      continue
+    fi
+    for f in "tests/$n.rs" "tests/$n/main.rs"; do
+      if [ -e "$1/$f" ] && ! inside "$1" "$f"; then echo "$f leads outside the tree"; fi
+    done
+  done <<<"$tests"
+}
+left=$(leaves "$work/h")
+if [ -n "$left" ]; then
+  while IFS= read -r f; do no "declared path $f at head $head"; done <<<"$left"
+  finish
+fi
 ran() { sed -n 's/^running \([0-9][0-9]*\) tests\{0,1\}$/\1/p' "$work/out" | head -1; }
 while read -r kind t n; do
   [ -n "$kind" ] || continue
@@ -569,7 +620,7 @@ if [ -n "$tests" ] && based_list=$(mktemp); then
             shown=0
           fi
         done
-        [ "$shown" -eq 1 ] && fails_at_m "$work/b" || shown=0
+        [ "$shown" -eq 1 ] && [ -z "$(leaves "$work/b")" ] && fails_at_m "$work/b" || shown=0
       else
         shown=0
       fi
