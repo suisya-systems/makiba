@@ -6992,7 +6992,9 @@ fn merge_finish(
 }
 
 /// The attempt (`merge_attempted`, merge-act.md section 4.1) with its command `accepted`, in the
-/// open transaction; the answer. `pending_id`: the entry the person approved.
+/// open transaction; the answer. `pending_id`: the entry the person approved. `approved_now`: the
+/// merge entry the person's `merge approve` consumed in this transaction, with its printed text;
+/// its pass (holder `merge`, Issue 951) is written before the attempt and claimed after it.
 #[allow(clippy::too_many_arguments)]
 fn merge_attempt(
     w: &StateWriter,
@@ -7004,10 +7006,31 @@ fn merge_attempt(
     task: &str,
     approved_by: Option<&str>,
     pending_id: Option<i64>,
+    approved_now: Option<(i64, &str)>,
 ) -> Result<Value, String> {
     let provisional: Response = Err(internal("the attempt was not recorded"));
     let command = insert_command(w, actor, "merge", args, idem, "accepted", &provisional)
         .ok_or("the command could not be recorded")?;
+    // Issue 951: the person's approval of the entry is a pass of holder `merge`, claimed at once.
+    let merge_pass = match approved_now {
+        Some((entry, text)) => {
+            let p = crate::stop_pass::merge_case(repo, pr, head, text);
+            let event = w
+                .append_event(&NewEvent {
+                    kind: "stop_passed",
+                    actor: Some("person"),
+                    payload: Some(&json!({
+                        "pending_id": entry, "holder": crate::stop_pass::HOLDER_MERGE,
+                        "case": p["case"], "case_sum": p["case_sum"], "note": null,
+                    })),
+                    run_task_id: Some(task),
+                    ..Default::default()
+                })
+                .map_err(|e| e.to_string())?;
+            Some((event, p["case_sum"].clone()))
+        }
+        None => None,
+    };
     let mut payload = json!({
         "repo": repo, "pr": pr, "head": head, "method": method,
         "gate_event": j.event, "command": command, "approved_by": approved_by,
@@ -7089,6 +7112,19 @@ fn merge_attempt(
             })
             .map_err(|e| e.to_string())?;
         }
+    }
+    if let Some((event, sum)) = &merge_pass {
+        w.append_event(&NewEvent {
+            kind: "stop_pass_used",
+            actor: Some("makibad"),
+            payload: Some(&json!({
+                "pass_event": event, "holder": crate::stop_pass::HOLDER_MERGE, "case_sum": sum,
+                "where": {"merge_attempted": attempt},
+            })),
+            run_task_id: Some(task),
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
     }
     let mut answer = json!({"status": "accepted", "attempt": attempt, "repo": repo, "pr": pr,
                             "head": head, "method": method, "mode": j.mode});
@@ -7583,6 +7619,7 @@ impl Door {
                 &task,
                 approved_by,
                 authorized,
+                None,
             )
         });
         let answer = match attempted {
@@ -7690,6 +7727,8 @@ impl Door {
             return fail(&w, Err(no_signature(id)));
         }
         let c = &entry.context;
+        // The text the person was shown: its sum is `shown`, which the final update checks again.
+        let printed = c.text().unwrap_or_default().to_string();
         let (Some(repo), Some(pr), Some(head), Some(method)) = (
             c.repo().map(String::from),
             c.pr(),
@@ -7921,6 +7960,7 @@ impl Door {
             &task,
             Some("person"),
             Some(id),
+            Some((id, &printed)),
         );
         let answer = match attempted {
             Ok(a) => a,

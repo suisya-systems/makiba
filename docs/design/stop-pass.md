@@ -10,6 +10,8 @@ lists the build Issues, one per holder.
 
 - **Per-holder ways exist, each with its own record.**
   - A merge under `human` is approved with `makiba merge approve <id>` (merge-act.md section 5).
+    Since Issue 951 an accepted approve without a signature also writes this note's record
+    (section 6).
   - A `tests` stop answered yes by the person carries to later heads that only merge the base
     (Issues 663, 686, 728; spec/verbs/gate.md).
   - A change to the language check is approved by a question worded exactly as the gate expects
@@ -322,6 +324,21 @@ Not first: the per-holder ways of section 1 that already record the person's key
 (`merge approve`, the `tests` carry, `edits_tests`, the language check question, `close --limit`).
 Moving them onto this record is a later Issue each. It is not needed for G2. The language check
 question writes this record since Issue 1371 (holder `language`, section 4).
+
+Issue 951 moved them onto the record and nothing else: each way keeps its verb, its checks and
+its own record. No entry of these ways gets a `pass` object, so `makiba pass` never stands for
+one of them.
+
+- `merge approve` without a signature (Issue 951): the approve that consumes the entry writes, in
+  the attempt's transaction, `stop_passed` (actor `person`, holder `merge`, `pending_id` the
+  entry; `case` `repo` in lower case, `pr`, `head`, `text_sum`, the entry's; `case_sum` the
+  SHA-256 of the case text, whose text is `text`, the entry's printed text) before
+  `merge_attempted`, and `stop_pass_used` (`where` `{"merge_attempted": <id>}`) after it.
+- `close --limit` and the signed acceptance approval of Issue 592 each move in an Issue of their
+  own (follow-ups of Issue 951); the language check question moved in Issue 1371.
+- The `tests` carry and `edits_tests` stay off this record, by the owner's decision on Issue 951.
+  Each approves a class (later heads that only merge the base; named test files at any later
+  head), and section 4 says a pass is never a class.
 
 ## 7. Build Issues (one per holder that gets a way; not filed by this note)
 
