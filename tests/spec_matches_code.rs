@@ -343,10 +343,10 @@ fn every_kind_of_name_is_read_from_the_document() {
     check_document_reading(&doc_facts(&Doc::load()));
 }
 
-/// The checks that the document was read whole: every kind of name is present, and the tables
-/// that have no independent list on the code side hold the rows they hold today. The event kinds
-/// are not counted: the code lists them on its own, so the set comparison catches a half-read
-/// table, and a new kind needs no edit here (Issue 732).
+/// The check that the document was read whole: every kind of name is present. No table is
+/// counted: the code lists each on its own (`ErrorKind::ALL`, `TAG_KEYS`, `Role::ALL`, the event
+/// kinds), so the set comparison catches a half-read table, and a new row needs no edit here
+/// (Issues 732, 775).
 fn check_document_reading(doc: &Facts) {
     for prefix in [
         "error:",
@@ -366,11 +366,6 @@ fn check_document_reading(doc: &Facts) {
             "no {prefix} fact in spec.md"
         );
     }
-    // The counts the tables hold today; a parser that reads half a table would miss them.
-    let count = |p: &str| doc.iter().filter(|x| x.starts_with(p)).count();
-    assert_eq!(count("error:"), 8);
-    assert_eq!(count("tag:"), 5);
-    assert_eq!(count("agent-id:"), 4);
 }
 
 /// A new event kind written in both the event folder and the code passes every check with no edit
@@ -399,6 +394,56 @@ fn an_event_kind_on_both_sides_passes_and_on_one_side_fails() {
     assert_eq!(
         differences(&doc, &code_more),
         vec!["only in src/spec.rs: event:example_new_kind".to_string()]
+    );
+}
+
+/// A new error kind and a new tag key, each written as a row of its spec.md table and in the code,
+/// pass every check with no edit of this file; written on one side only, they are reported on that
+/// side (Issue 775).
+#[test]
+fn an_error_kind_and_a_tag_key_on_both_sides_pass_and_on_one_side_fail() {
+    let loaded = Doc::load();
+    let rows: &[(&str, &str)] = &[
+        (
+            "| `internal` | 70 |",
+            "| `example_error` | 71 | An example. |\n| `internal` | 70 |",
+        ),
+        (
+            "| `makiba.key` |",
+            "| `makiba.example` | x | an example |\n| `makiba.key` |",
+        ),
+    ];
+    let mut edited = loaded.clone();
+    for (from, to) in rows {
+        assert!(
+            edited.contains(from),
+            "spec.md and its folders no longer contain {from:?}; update this test"
+        );
+        edited = edited.replacen(from, to);
+    }
+    let doc_more = doc_facts(&edited);
+    check_document_reading(&doc_more);
+
+    let doc = doc_facts(&loaded);
+    let code = code_facts();
+    let mut code_more = code.clone();
+    code_more.insert("error:example_error=71".into());
+    code_more.insert("tag:makiba.example".into());
+
+    assert_eq!(differences(&doc_more, &code_more), Vec::<String>::new());
+    assert_eq!(
+        differences(&doc_more, &code),
+        vec![
+            "only in spec.md: error:example_error=71".to_string(),
+            "only in spec.md: tag:makiba.example".to_string(),
+        ]
+    );
+    assert_eq!(
+        differences(&doc, &code_more),
+        vec![
+            "only in src/spec.rs: error:example_error=71".to_string(),
+            "only in src/spec.rs: tag:makiba.example".to_string(),
+        ]
     );
 }
 
