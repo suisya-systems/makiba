@@ -481,10 +481,12 @@ fn renewal(w: &StateWriter) -> Result<Option<Renewal>> {
 fn progress(w: &StateWriter, id: i64, result: &Value) -> Result<()> {
     let mut result = result.clone();
     result["renewal"] = "accepted".into();
-    w.conn().execute(
-        "UPDATE commands SET result_json = ?1 WHERE id = ?2",
-        params![json!({"ok": true, "result": result}).to_string(), id],
-    )?;
+    w.write(|| {
+        w.conn().execute(
+            "UPDATE commands SET result_json = ?1 WHERE id = ?2",
+            params![json!({"ok": true, "result": result}).to_string(), id],
+        )
+    })?;
     Ok(())
 }
 
@@ -507,11 +509,13 @@ fn finish(
             ("failed", line, Some("internal"))
         }
     };
-    w.conn().execute(
-        "UPDATE commands SET status = ?1, result_json = ?2, error_kind = ?3,
-           finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?4",
-        params![status, line.to_string(), kind, id],
-    )?;
+    w.write(|| {
+        w.conn().execute(
+            "UPDATE commands SET status = ?1, result_json = ?2, error_kind = ?3,
+               finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?4",
+            params![status, line.to_string(), kind, id],
+        )
+    })?;
     Ok(())
 }
 
@@ -530,13 +534,15 @@ fn insert(
         ),
     };
     // One statement, so a renewal the door accepted meanwhile is seen: one at a time.
-    w.conn().execute(
-        "INSERT INTO commands (actor, verb, args_json, status, result_json, error_kind, finished_at)
-         SELECT 'makibad', 'renew', ?1, ?2, ?3, ?4,
-                CASE WHEN ?2 != 'accepted' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') END
-         WHERE NOT EXISTS (SELECT 1 FROM commands WHERE verb = 'renew' AND status = 'accepted')",
-        params![args.to_string(), status, line.to_string(), kind],
-    )?;
+    w.write(|| {
+        w.conn().execute(
+            "INSERT INTO commands (actor, verb, args_json, status, result_json, error_kind, finished_at)
+             SELECT 'makibad', 'renew', ?1, ?2, ?3, ?4,
+                    CASE WHEN ?2 != 'accepted' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') END
+             WHERE NOT EXISTS (SELECT 1 FROM commands WHERE verb = 'renew' AND status = 'accepted')",
+            params![args.to_string(), status, line.to_string(), kind],
+        )
+    })?;
     Ok(())
 }
 
@@ -805,11 +811,13 @@ fn resume_brief(text: &str) -> String {
 
 /// Revoke every secretary key not yet revoked.
 fn revoke_all(w: &StateWriter) -> Result<()> {
-    w.conn().execute(
-        "UPDATE agents SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-         WHERE role = 'secretary' AND revoked_at IS NULL",
-        [],
-    )?;
+    w.write(|| {
+        w.conn().execute(
+            "UPDATE agents SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+             WHERE role = 'secretary' AND revoked_at IS NULL",
+            [],
+        )
+    })?;
     Ok(())
 }
 

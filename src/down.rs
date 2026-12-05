@@ -109,15 +109,16 @@ pub fn run(dir: &Path, base: &dyn Base, opts: Options) -> std::result::Result<Su
     let w = StateWriter::open(&dir.join("state.db")).map_err(|e| e.to_string())?;
     let suspended = suspend(&w).map_err(|e| e.to_string())?;
     if opts.secretary {
-        w.conn()
-            .execute(
+        w.write(|| {
+            w.conn().execute(
                 &format!(
                     "UPDATE agents SET revoked_at = {NOW}
                      WHERE role = 'secretary' AND revoked_at IS NULL"
                 ),
                 [],
             )
-            .map_err(|e| e.to_string())?;
+        })
+        .map_err(|e| e.to_string())?;
     }
     let terminals = base
         .list()

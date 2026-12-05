@@ -379,10 +379,12 @@ impl Dialogs {
 /// Stage `dialog_passed`, only over `launched` (Issue 163): `false` when the launch was moved.
 fn passed(w: &StateWriter, id: i64) -> Result<bool> {
     super::crash::hold("dialog_passed");
-    let n = w.conn().execute(
-        "UPDATE run_launch SET stage = 'dialog_passed' WHERE id = ?1 AND stage = 'launched'",
-        [id],
-    )?;
+    let n = w.write(|| {
+        w.conn().execute(
+            "UPDATE run_launch SET stage = 'dialog_passed' WHERE id = ?1 AND stage = 'launched'",
+            [id],
+        )
+    })?;
     Ok(n > 0)
 }
 
