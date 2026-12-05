@@ -3286,7 +3286,31 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
                 "the run was closed before its launch was verified",
             )),
         )?;
-        w.append_event(&NewEvent {
+        // Issue 1372: the limit the person accepted is a pass of holder `limit`, claimed at once
+        // (a retry returned above: only the close that writes `run_closed` writes it).
+        let limit_pass = match &limit {
+            Some(finding) => {
+                let p = crate::stop_pass::limit_case(
+                    task,
+                    finding,
+                    reason.as_deref().unwrap_or_default(),
+                    pending,
+                );
+                let event = w.append_event(&NewEvent {
+                    kind: "stop_passed",
+                    actor: Some(crate::spec::AGENT_PERSON),
+                    payload: Some(&json!({
+                        "pending_id": pending, "holder": crate::stop_pass::HOLDER_LIMIT,
+                        "case": p["case"], "case_sum": p["case_sum"], "note": null,
+                    })),
+                    run_task_id: Some(task),
+                    ..Default::default()
+                })?;
+                Some((event, p["case_sum"].clone()))
+            }
+            None => None,
+        };
+        let closed_event = w.append_event(&NewEvent {
             kind: KIND_RUN_CLOSED,
             actor: Some(actor),
             payload: Some(&json!({
@@ -3295,6 +3319,18 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
             run_task_id: Some(task),
             ..Default::default()
         })?;
+        if let Some((event, sum)) = &limit_pass {
+            w.append_event(&NewEvent {
+                kind: "stop_pass_used",
+                actor: Some("makibad"),
+                payload: Some(&json!({
+                    "pass_event": event, "holder": crate::stop_pass::HOLDER_LIMIT,
+                    "case_sum": sum, "where": {"run_closed": closed_event},
+                })),
+                run_task_id: Some(task),
+                ..Default::default()
+            })?;
+        }
         // Issue 727: the closed run's grant ends with this transaction; its marker goes once the
         // door has committed it (`Door::handle`, Issue 1104), before makibad's next pass.
         Ok(())

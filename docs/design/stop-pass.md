@@ -335,6 +335,13 @@ one of them.
   entry; `case` `repo` in lower case, `pr`, `head`, `text_sum`, the entry's; `case_sum` the
   SHA-256 of the case text, whose text is `text`, the entry's printed text) before
   `merge_attempted`, and `stop_pass_used` (`where` `{"merge_attempted": <id>}`) after it.
+- `close --limit` (Issue 1372): the close that writes `run_closed` with a limit the person
+  accepted, by the person's own key or by a secretary close naming the person's yes (`pending`),
+  writes in its transaction `stop_passed` (actor `person`, holder `limit`, `pending_id` the entry
+  or null; `case` `task`, `limit_sum`, `reason_sum`, `pending_id`, a null shown as `null`;
+  `case_sum` the SHA-256 of the case text, whose texts are `limit` and `reason`) before
+  `run_closed`, and `stop_pass_used` (`where` `{"run_closed": <id>}`) after it. A close without
+  a limit, a refused close and a retry of a failed teardown write neither.
 - `merge approve` with a signature, the signed acceptance approval of Issue 592 (Issue 1373):
   the approve that consumes the entry writes, in its transaction, `stop_passed` (actor `person`,
   holder `acceptance`, `pending_id` the entry; `case` `repo` in lower case, `pr`, `head`,
@@ -343,8 +350,7 @@ one of them.
   that approval authorizes writes `stop_pass_used` (`where` `{"merge_attempted": <id>}`) after
   its `merge_attempted`, when an unclaimed pass of that entry exists; an approval recorded before
   Issue 1373 still lands, with no claim.
-- `close --limit` moves in an Issue of its own (a follow-up of Issue 951); the language check
-  question moved in Issue 1371.
+- The language check question moved in Issue 1371.
 - The `tests` carry and `edits_tests` stay off this record, by the owner's decision on Issue 951.
   Each approves a class (later heads that only merge the base; named test files at any later
   head), and section 4 says a pass is never a class.
