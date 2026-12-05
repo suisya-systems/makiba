@@ -126,7 +126,9 @@ impl Word {
                                 // `"$@"` and `"${a[@]}"` give a word for each element, and any
                                 // but the first may start with `-` (`"x$@"`).
                                 let e: String = chars[i..next].iter().collect();
-                                let many = e == "$@" || e.starts_with("${@") || e.contains("[@]");
+                                // A length (`${#a[@]}`) is one word.
+                                let many = !e.starts_with("${#")
+                                    && (e == "$@" || e.starts_with("${@") || e.contains("[@]"));
                                 w.splits |= many;
                                 w.lead |= many;
                                 w.inner_ansi(&e);
