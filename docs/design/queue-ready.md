@@ -104,8 +104,9 @@ is:
 4. The result: `B`, `C`, the landings that count (sha and the paths that count), or git's message.
 
 A **first-judgement** reader reads once and sends its result. A **watching** reader (a `ready`
-head) holds `covered`, the base tip its verdict covers (none at first in a process, Issue 585;
-then each tip it found nothing in), and each interval of the PR watch fetches the base again: an unchanged `B`
+head) holds `covered`, the base tip its verdict covers (at first the `base_tip` of a `ready`
+record of today's rule, none for a record of another rule, Issue 585 and section 15; then each
+tip it found nothing in), and each interval of the PR watch fetches the base again: an unchanged `B`
 sends nothing; a moved `B` is read whole (`C..B`, step 3) and sent, counting or not. So every move
 of the base is seen, whoever landed it (a pull request makiba never followed, a push by hand), and
 a landing that comes after a fetch is seen by the next one: nothing depends on the order of the
@@ -469,8 +470,8 @@ with an act is not. The reasons:
 
 Nothing is lost when the stay ends without a landing (`merge_dequeued`: `left the queue`, `head
 moved`, `closed`): the pull request is a candidate again with its newest record. A `ready` head's
-watching reader covers no tip (section 14), so a landing made during the stay is read then and
-counts as it would have; a `hold` is watched again; a head with no record is a first judgement.
+watching reader covers at most the tip its record judged (sections 14 and 15), so a landing made
+during the stay moves the base past it, is read then and counts as it would have; a `hold` is watched again; a head with no record is a first judgement.
 A stay that ends in `pr_merged` needs nothing.
 
 **The code.** `ready_candidates` skips a followed pull request with `Followed.act` (a queue act of
@@ -519,3 +520,31 @@ base older than a landing of the checker alone, is updated (`checks_changed`, na
 and its new head is told ready; a ready head is revoked when the checker lands; a `ready` record
 with `own_checks` whose base tip lies past such a landing is judged again after a start, the base
 unmoved.
+
+## 15. Issue 914: a mark of the rule on each record
+
+Follow-up of section 14.
+
+**What the code did.** Since section 14 a `ready` record covered no tip, since nothing in it said
+which rule wrote it. So each watching reader's first reading read every landing since `C` once:
+after each start of makibad, after a hand stay in the queue ended, and also right after the first
+judgement that wrote the `ready`, since `covered` is set in memory only by a watched reading. A few
+git calls more, never a miss.
+
+**The mark.** `ready::RULE` is the version of the readiness rule `ready.rs` holds. Every
+`queue_readiness` the readers decide (`decide_with`) carries it as `rule`; the records of a wait
+for the entries ahead (Issue 575) are not written by this rule and carry none. It is raised with
+any change that could make a head the rule before told ready not ready now: what makes a landing
+count, a head's own checks, `landing::CHECKS`.
+
+**The restore.** A head's newest `ready` record whose `rule` is `ready::RULE` gives its `base_tip`
+as the tip its watching reader covers; a record with no mark, or another, covers none, as in
+section 14. A covered tip only stops a reading of that exact tip (`Unchanged`), and a reading of
+any other tip reads `C..B` whole, so the mark changes no verdict: a `ready` record of today's
+rule says nothing counts up to its tip. The first `Unchanged` of a watching reader still reaches
+the loop, which counts the `ready` record then (Issue 919). A `hold` restores nothing: a held
+head's first reading reads its peers, which reads the base whole whatever is covered.
+
+**The declared test.** `tests/queue_ready_rule_mark.rs`: a `ready` record makibad wrote carries
+the mark, and after a restart, the base unmoved, the watching reader fetches the base and runs no
+`git merge-base` of the head; a `ready` record whose mark is one less is read whole after a restart.

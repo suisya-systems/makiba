@@ -26,6 +26,14 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+/// The version of the readiness rule this file holds (Issue 914): every `queue_readiness` the
+/// readiness readers decide carries it (`rule`), and a `ready` record of this version restores its
+/// `base_tip` as the tip its watching reader covers. Raise it with any change that could make a
+/// head the rule before told ready not ready now (what makes a landing count, a head's own checks,
+/// `landing::CHECKS`): a record with no mark, or another, covers no tip, and its head's base is
+/// read whole once (Issue 585).
+pub const RULE: i64 = 1;
+
 /// Where a test lies (Issue 567): any file under it, of any language, fixtures included.
 pub const TESTS: &str = "tests/";
 
