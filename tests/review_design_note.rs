@@ -26,6 +26,10 @@ use std::sync::{Arc, OnceLock};
 const FULL: &str = "# Design\n\nChange file.txt and a.txt: each gets a second line. Add the new file \
 docs/design/new-plan.md with the reasons. Nothing else changes; the tests read file.txt.\n";
 
+/// Issue 909: the rest of a design note, so that a short one clears the floor of 200 bytes; it
+/// names no file (no slash, no dot), so the door's path check finds nothing in it.
+const REST: &str = "The reasons, the tests that check it and what is left out are all in this note, so that the reader needs nothing but the committed head and the note itself to judge the design; no other file holds any part of it";
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .arg("-C")
@@ -268,6 +272,7 @@ fn a_note_naming_an_untracked_file_is_refused_without_the_round() {
         "Summary of the design; see **docs/design/plan.md** for the rest.".to_string(),
         "Summary of the design; see ./docs/design/plan.md:12 for the rest.".to_string(),
     ] {
+        let note = format!("{note}\n\n{REST}");
         let m = refused(o.review(json!({"kind": "design", "note": note})), &note);
         assert!(
             m.contains("docs/design/plan.md"),
@@ -276,7 +281,9 @@ fn a_note_naming_an_untracked_file_is_refused_without_the_round() {
     }
     assert_eq!(o.started("design"), 0, "a refused note used the round");
     assert!(reviews(&o.other).is_empty(), "a reader ran");
-    let v = o.review(json!({"kind": "design", "note": FULL})).unwrap();
+    let v = o
+        .review(json!({"kind": "design", "note": format!("{FULL}\n{REST}")}))
+        .unwrap();
     assert_eq!(v["verdict"], "passed", "{v}");
     assert_eq!(v["round"], 1, "{v}");
     assert_eq!(o.started("design"), 1);
@@ -305,12 +312,12 @@ fn only_files_outside_the_committed_head_are_refused() {
     o.commit("a.txt");
     std::fs::write(o.worktree.join("MAKIBA_DESIGN.md"), "the whole design\n").unwrap();
     refused(
-        o.review(json!({"kind": "design", "note": "The complete design is in MAKIBA_DESIGN.md, read it."})),
+        o.review(json!({"kind": "design", "note": format!("The complete design is in MAKIBA_DESIGN.md, read it.\n\n{REST}")})),
         "MAKIBA_DESIGN.md",
     );
     assert_eq!(o.started("design"), 0, "a refused note used the round");
     let v = o
-        .review(json!({"kind": "design", "note": "# Design\nChange `a.txt` (see a.txt:1) and file.txt; add docs/design/new-plan.md."}))
+        .review(json!({"kind": "design", "note": format!("# Design\nChange `a.txt` (see a.txt:1) and file.txt; add docs/design/new-plan.md.\n\n{REST}")}))
         .unwrap();
     assert_eq!(v["verdict"], "passed", "{v}");
     assert_eq!(o.started("design"), 1);

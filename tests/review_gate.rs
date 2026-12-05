@@ -72,6 +72,10 @@ fn root() -> &'static Path {
     })
 }
 
+/// Issue 909: the rest of a design note, so that a short one clears the floor of 200 bytes; it
+/// names no file (no slash, no dot), so the door's path check finds nothing in it.
+const REST: &str = "The reasons, the tests that check it and what is left out are all in this note, so that the reader needs nothing but the committed head and the note itself to judge the design; no other file holds any part of it";
+
 /// What the "other" stand-in does when asked to review.
 const OTHER_OK: &str = r#"printf '%s\n' '{"type":"item.completed","item":{"type":"command_execution","command":"cat MAKIBA_REVIEW.diff","exit_code":0,"status":"completed"}}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"command_execution","command":"cat MAKIBA_DESIGN.md","exit_code":0,"status":"completed"}}'
@@ -239,7 +243,7 @@ impl Org {
         self.call(
             &self.worker,
             "review",
-            json!({"kind": "design", "note": "# Design\nChange file.txt."}),
+            json!({"kind": "design", "note": format!("# Design\nChange file.txt.\n\n{REST}")}),
         )
     }
 

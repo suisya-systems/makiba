@@ -28,6 +28,10 @@ const SECTION: &str = "5.3";
 const SIGNAL: &str = "could each land and be useful alone";
 const ASK: &str = "without saying why they stay together";
 
+/// Issue 909: the rest of a design note, so that a short one clears the floor of 200 bytes; it
+/// names no file (no slash, no dot), so the door's path check finds nothing in it.
+const REST: &str = "The reasons, the tests that check it and what is left out are all in this note, so that the reader needs nothing but the committed head and the note itself to judge the design; no other file holds any part of it";
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .arg("-C")
@@ -265,7 +269,7 @@ fn the_design_prompt_names_the_cut_and_the_diff_prompt_does_not() {
     o.commit("a.txt");
     assert!(!o.worktree.join(DOC).exists());
     let v = o
-        .review(json!({"kind": "design", "note": "# Design\nOne change."}))
+        .review(json!({"kind": "design", "note": format!("# Design\nOne change.\n\n{REST}")}))
         .unwrap();
     assert_eq!(v["verdict"], "passed", "{v}");
     assert_eq!(v["reader"], "codex", "{v}");
@@ -298,7 +302,7 @@ fn the_fresh_sessions_design_prompt_names_the_cut() {
     stand_in(&o.other, 1, OTHER_OK);
     stand_in(&o.same, 0, SAME_DESIGN);
     let v = o
-        .review(json!({"kind": "design", "note": "# Design\nOne change."}))
+        .review(json!({"kind": "design", "note": format!("# Design\nOne change.\n\n{REST}")}))
         .unwrap();
     assert_eq!(v["verdict"], "passed", "{v}");
     assert_eq!(v["reader"], "fresh-session", "{v}");

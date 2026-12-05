@@ -73,6 +73,10 @@ fn root() -> &'static Path {
     })
 }
 
+/// Issue 909: the rest of a design note, so that a short one clears the floor of 200 bytes; it
+/// names no file (no slash, no dot), so the door's path check finds nothing in it.
+const REST: &str = "The reasons, the tests that check it and what is left out are all in this note, so that the reader needs nothing but the committed head and the note itself to judge the design; no other file holds any part of it";
+
 /// What the "other" stand-in does when asked to review: it reads the diff and the design note
 /// and answers with the findings line.
 const OTHER_OK: &str = r#"printf '%s\n' '{"type":"item.completed","item":{"type":"command_execution","command":"cat MAKIBA_REVIEW.diff","exit_code":0,"status":"completed"}}'
@@ -264,6 +268,7 @@ fn a_note_naming_an_untracked_file_through_dot_dot_is_refused_without_the_round(
         "Summary of the design; read `./docs/design/../design/plan.md` for the rest.".to_string(),
         format!("Summary of the design; the full design is in {abs}"),
     ] {
+        let note = format!("{note}\n\n{REST}");
         let m = refused(o.review(json!({"kind": "design", "note": note})), &note);
         assert!(
             m.contains("names docs/design/plan.md,"),
@@ -275,7 +280,7 @@ fn a_note_naming_an_untracked_file_through_dot_dot_is_refused_without_the_round(
     // A file beside the worktree, not in it: `..` that leaves the worktree is not looked up.
     std::fs::write(o.worktree.parent().unwrap().join("outside.md"), "x\n").unwrap();
     let v = o
-        .review(json!({"kind": "design", "note": "# Design\nChange a.txt: it gets a second line. The notes ../outside.md and docs/../../outside.md are not part of it."}))
+        .review(json!({"kind": "design", "note": format!("# Design\nChange a.txt: it gets a second line. The notes ../outside.md and docs/../../outside.md are not part of it.\n\n{REST}")}))
         .unwrap();
     assert_eq!(v["verdict"], "passed", "{v}");
     assert_eq!(v["round"], 1, "{v}");
@@ -293,13 +298,13 @@ fn a_committed_marked_name_is_not_refused_for_an_untracked_bare_name() {
     std::fs::create_dir_all(plan.parent().unwrap()).unwrap();
     std::fs::write(&plan, "the untracked design\n").unwrap();
     let m = refused(
-        o.review(json!({"kind": "design", "note": "Summary of the design; see _docs/design/plan.md_ for the rest."})),
+        o.review(json!({"kind": "design", "note": format!("Summary of the design; see _docs/design/plan.md_ for the rest.\n\n{REST}")})),
         "_docs/design/plan.md_",
     );
     assert!(m.contains("names docs/design/plan.md,"), "{m}");
     assert_eq!(o.started("design"), 0, "a refused note used the round");
     let v = o
-        .review(json!({"kind": "design", "note": "# Design\nChange _plan.md: it gets a second line. Nothing else changes."}))
+        .review(json!({"kind": "design", "note": format!("# Design\nChange _plan.md: it gets a second line. Nothing else changes.\n\n{REST}")}))
         .unwrap();
     assert_eq!(v["verdict"], "passed", "{v}");
     assert_eq!(v["round"], 1, "{v}");

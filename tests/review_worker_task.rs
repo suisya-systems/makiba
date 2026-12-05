@@ -73,6 +73,10 @@ fn root() -> &'static Path {
     })
 }
 
+/// Issue 909: the rest of a design note, so that a short one clears the floor of 200 bytes; it
+/// names no file (no slash, no dot), so the door's path check finds nothing in it.
+const REST: &str = "The reasons, the tests that check it and what is left out are all in this note, so that the reader needs nothing but the committed head and the note itself to judge the design; no other file holds any part of it";
+
 /// What the "other" stand-in does when asked to review: it reads the diff and the design note
 /// and answers with the findings line.
 const OTHER_OK: &str = r#"printf '%s\n' '{"type":"item.completed","item":{"type":"command_execution","command":"cat MAKIBA_REVIEW.diff","exit_code":0,"status":"completed"}}'
@@ -232,7 +236,7 @@ fn a_design_call_with_its_own_task_runs() {
     let o = org("wt1");
     o.commit("a.txt");
     let v = o
-        .review(json!({"task": o.task, "kind": "design", "note": "# Design\nthe plan"}))
+        .review(json!({"task": o.task, "kind": "design", "note": format!("# Design\nthe plan\n\n{REST}")}))
         .unwrap();
     assert_eq!(v["verdict"], "passed", "{v}");
     assert_eq!(v["kind"], "design", "{v}");
@@ -240,7 +244,7 @@ fn a_design_call_with_its_own_task_runs() {
     let o = org("wt1n");
     o.commit("a.txt");
     let v = o
-        .review(json!({"task": null, "kind": "design", "note": "# Design\nthe plan"}))
+        .review(json!({"task": null, "kind": "design", "note": format!("# Design\nthe plan\n\n{REST}")}))
         .unwrap();
     assert_eq!(v["verdict"], "passed", "{v}");
     assert_eq!(o.started("design"), 1);
