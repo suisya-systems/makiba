@@ -289,8 +289,9 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
         return Ok(());
     }
     let Ok(simple) = words::simple_commands(&command) else {
-        // Also an rm whose name env assembles from `${NAME}` (`r${E}m`, Issue 852).
-        if names_rm(&command) || names_rm(&unbraced(&command)) {
+        // Also an rm as an env -S string spells it: words parted by `\_`, a name assembled from
+        // `${NAME}` (`r${E}m`, Issue 852).
+        if names_rm(&command) || names_rm(&unbraced(&command.replace("\\_", " "))) {
             return Err(Refusal::new(
                 LINE,
                 command.clone(),
