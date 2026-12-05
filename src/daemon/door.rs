@@ -9007,7 +9007,9 @@ pub fn start(cfg: &Config, db: &Path, base: Arc<dyn Base>, hub: Hub) -> Result<R
 }
 
 /// The person's socket: refuse another user id before reading, then one line in, one out. A test
-/// endpoint's connection (Issue 944) has no user id to check; the key check of `handle` remains.
+/// endpoint's connection (Issue 944) has no user id to check: it reaches here only after its
+/// client proved the endpoint file's token (Issue 968, `transport::Listener::serve`), which only
+/// a reader of that 0600 file can; the key check of `handle` remains.
 fn serve_socket(door: &Door, mut s: Stream) {
     if matches!(s, Stream::Unix(_)) && s.peer_uid() != Some(euid()) {
         return;

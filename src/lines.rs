@@ -355,6 +355,17 @@ pub const ENTRIES: &[Entry] = &[
                     "a_code_run_has_a_repository_of_its_own_and_its_commit_still_reaches_the_remote",
                 ),
             },
+            // Issue 1100: a worker's own uncommitted work, held without reading the command.
+            Holder::Test {
+                file: "tests/worktree_snapshot.rs",
+                func: Some(
+                    "a_wrapped_checkout_and_delete_in_the_worktree_lose_nothing_the_snapshot_holds",
+                ),
+            },
+            Holder::Test {
+                file: "tests/worktree_snapshot.rs",
+                func: Some("makibad_takes_snapshots_on_its_own_and_stops_its_thread"),
+            },
             Holder::Test {
                 file: "tests/git_lines_held.rs",
                 func: Some("a_code_launchs_settings_deny_writing_the_clones_git_config"),
@@ -494,6 +505,17 @@ pub const ENTRIES: &[Entry] = &[
                 ),
             },
             Holder::Open(Some(243)),
+            // Issue 1100: the worker's own worktree, held without reading the command.
+            Holder::Test {
+                file: "tests/worktree_snapshot.rs",
+                func: Some(
+                    "a_wrapped_checkout_and_delete_in_the_worktree_lose_nothing_the_snapshot_holds",
+                ),
+            },
+            Holder::Test {
+                file: "tests/worktree_snapshot.rs",
+                func: Some("the_snapshot_store_is_outside_the_workers_write_surface"),
+            },
         ],
     },
     Entry {
