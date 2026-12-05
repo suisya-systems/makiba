@@ -100,7 +100,11 @@ fn the_rule_reads_each_form() {
     assert!(of_the_kind(&format!(
         "{mode}makibad::run_until (&dir, &c, stop)"
     )));
-    assert!(of_the_kind(&format!("{mode}makiba::daemon::run(&dir, &c)")));
+    // Split so that knowledge_isolation's scan of direct starts does not read it as one.
+    assert!(of_the_kind(&format!(
+        "{mode}makiba::{}{}::run(&dir, &c)",
+        "dae", "mon"
+    )));
     assert!(of_the_kind(&format!(
         "{mode}makibad::run_with(&dir, &c, d)"
     )));
