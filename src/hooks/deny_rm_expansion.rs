@@ -1,8 +1,9 @@
 //! `makiba hook deny-rm-expansion` (Issue 750): a `PreToolUse` hook on Bash, in the worker's
 //! settings, that refuses at once a recursive `rm` (`-r`, `-R`, a bundle such as `-rf`, or
 //! `--recursive`) whose path holds a variable (`$X`, `${X}`), a command substitution (`$(...)`,
-//! backticks), a glob (`*`, `?`, `[`), a brace expansion (`{a,b}`, `{1..3}`) or a leading `~`
-//! (`~`, `~/x`, `~user/x`; Issue 788). Claude Code's own check stops such a command on a
+//! backticks), a glob (`*`, `?`, `[`), a brace expansion (`{a,b}`, `{1..3}`) or a `~` that bash
+//! expands: leading (`~`, `~/x`, `~user/x`; Issue 788), or after the `=` or a later `:` of a
+//! `NAME=` word (`a=~/x`, `a=b:~/x`; Issue 879). Claude Code's own check stops such a command on a
 //! permission prompt, and the worker waits there until the prompt is refused; a refusal by this
 //! hook comes before that check and tells the worker what to do instead (line S-21).
 //!
@@ -41,11 +42,20 @@ struct Word {
     /// Where in `text` each unquoted character that is no other kind of expansion stands, in
     /// order: the only characters that can delimit a brace expansion.
     plain: Vec<usize>,
-    /// The word starts with an unquoted `~` and its tilde prefix, up to the first unquoted `/`,
-    /// is still open and holds no quoted character.
+    /// The word has an open tilde prefix that holds no quoted character: an unquoted `~` at its
+    /// start, or right after the `=` or a later `:` of an assignment-shaped word (Issue 879).
     tilde: bool,
-    /// The word's tilde prefix was closed by an unquoted `/`: it expands.
+    /// A tilde prefix of the word was closed by an unquoted `/` (or `:` in an assignment-shaped
+    /// word's value): it expands.
     tilde_done: bool,
+    /// A quote or escape has stood in the word.
+    quoted: bool,
+    /// The word's `NAME=` or `NAME+=`, all unquoted, has been read: bash reads it as an
+    /// assignment also as a command's argument.
+    value: bool,
+    /// Where in `text` a tilde prefix may start besides the word's first character: right after
+    /// the `=` of `value`, or right after a later unquoted `:`.
+    tilde_at: Option<usize>,
 }
 
 impl Word {
@@ -129,22 +139,44 @@ impl Word {
     /// A quoted or escaped character joins the word: a tilde prefix holding it stays literal.
     fn quoted(&mut self) {
         self.tilde = false;
+        self.quoted = true;
+        self.tilde_at = None;
     }
 
     /// An unquoted character `c` that is no other kind of expansion joins the word; `first` when
     /// it is the word's first character as written.
     fn plain(&mut self, c: char, first: bool) {
+        let mut opens = false;
         match c {
-            '~' if first => self.tilde = true,
+            '~' if first || self.tilde_at == Some(self.text.len()) => self.tilde = true,
             '/' if self.tilde => {
                 self.tilde = false;
                 self.tilde_done = true;
                 self.expands = true;
             }
+            ':' if self.value => {
+                if self.tilde {
+                    self.tilde = false;
+                    self.tilde_done = true;
+                    self.expands = true;
+                }
+                opens = true;
+            }
+            '=' if !self.value
+                && !self.quoted
+                && self.plain.len() == self.text.chars().count()
+                && name(self.text.strip_suffix('+').unwrap_or(&self.text)) =>
+            {
+                self.value = true;
+                opens = true;
+            }
             _ => {}
         }
         self.plain.push(self.text.len());
         self.text.push(c);
+        if opens {
+            self.tilde_at = Some(self.text.len());
+        }
     }
 
     /// Where in `text` each of the word's brace expansions opens, found as bash finds one: from
@@ -179,6 +211,12 @@ impl Word {
         }
         opens
     }
+}
+
+/// Whether `text` is a shell name: a letter or `_`, then letters, digits and `_`.
+fn name(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Whether a brace body is a sequence the shell expands: `x..y` or `x..y..n`, with `x` and `y`
