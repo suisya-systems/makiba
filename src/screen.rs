@@ -815,9 +815,11 @@ fn answers(c: &Ctx) -> Value {
             })
         })
         .collect();
+    // Issue 1417: an open merge entry waits for the person, not the secretary (spec.md section
+    // 11, `secretary_still`).
     let open = arr(&c.st["pending"])
         .iter()
-        .filter(|p| p["status"] == "open")
+        .filter(|p| p["status"] == "open" && p["kind"] != "merge")
         .count();
     // The card's "Discuss it first" and its mark "Discussing" (screen.md 3.4), the same on
     // every card.
