@@ -281,15 +281,38 @@ fn a_lock_that_outlasts_the_retry_records_the_loss() {
 
 /// The cause: a transaction of the writer that reads before it writes waits for a held lock (the
 /// busy timeout) instead of failing at once.
+///
+/// Issue 809: the lock is not released after a fixed time, which a slow start of the transaction
+/// can outwait (it then never meets the lock). The writer's busy handler stands in for its busy
+/// timeout and says when it is first called, that is when the transaction waits for the lock;
+/// only then is the lock released. The time caps are hang watchdogs.
 #[test]
 fn a_transaction_that_reads_then_writes_waits_for_a_held_lock() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("state.db");
-    let w = StateWriter::open(&path).unwrap();
+    let mut w = StateWriter::open(&path).unwrap();
+    let waited = Arc::new(AtomicBool::new(false));
+    let mark = Arc::clone(&waited);
+    let mut first: Option<Instant> = None;
+    w.conn_mut()
+        .busy_handler(Some(move |_count: i32| {
+            mark.store(true, Ordering::SeqCst);
+            let since = *first.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_secs(20) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            true
+        }))
+        .unwrap();
     let lock = makiba::db::open(&path).unwrap();
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let seen = Arc::clone(&waited);
     let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(300));
+        let until = Instant::now() + Duration::from_secs(30);
+        while !seen.load(Ordering::SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         lock.execute_batch("COMMIT").unwrap();
     });
     let r = w.transaction(|w| {
@@ -302,5 +325,9 @@ fn a_transaction_that_reads_then_writes_waits_for_a_held_lock() {
         })
     });
     release.join().unwrap();
+    assert!(
+        waited.load(Ordering::SeqCst),
+        "the transaction never waited for the held lock"
+    );
     assert!(r.is_ok(), "the transaction failed: {:?}", r.err());
 }
