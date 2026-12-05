@@ -312,6 +312,22 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
     };
     for c in &simple {
         let c: Vec<Word> = c.iter().map(|w| Word::read(&w.raw)).collect();
+        // An ANSI-C quote, which this reader does not decode, may hide the program, a wrapper or
+        // its options (`$'env' -S ...`, `env $'-S' ...`): such a command that names rm, or holds
+        // two of them (one may hide the program, the other an rm), is one the hook cannot read
+        // (Issue 852).
+        let raw: Vec<&str> = c.iter().map(|w| w.raw.as_str()).collect();
+        let raw = raw.join(" ");
+        let ansi = c.iter().filter(|w| w.ansi).count();
+        if ansi > 0 && (names_rm(&raw) || spells_rm(&raw) || ansi > 1) {
+            return Err(Refusal::new(
+                LINE,
+                raw,
+                format!(
+                    "the command cannot be read as the shell cuts it, and it names rm; {INSTEAD}"
+                ),
+            ));
+        }
         // The command's own words, then each reading of an `env -S` string beside them (Issue
         // 852): the first that shows the act is refused.
         let mut readings = Vec::new();
