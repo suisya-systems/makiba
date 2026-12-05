@@ -3,9 +3,10 @@
 //!
 //! `merge approve` with a signature records `acceptance_approved`, and the next request at that
 //! head and method lands on it with `merge_attempted` approved by the person and naming the entry.
-//! Neither writes a `stop_passed` of holder `merge` nor a `stop_pass_used`: only an accepted
-//! approve of an entry without a signature does (tests/merge_approve_pass.rs). The signed approval
-//! keeps its own record until its own Issue moves it.
+//! Neither writes a `stop_passed` of holder `merge` nor a `stop_pass_used` of holder `merge`: only
+//! an accepted approve of an entry without a signature does (tests/merge_approve_pass.rs). The
+//! signed approval writes the record of its own holder, `acceptance` (Issue 1373,
+//! tests/acceptance_approval_pass.rs).
 //!
 //! The fixture is a copy of that of tests/acceptance_approved.rs (a local origin, the project's
 //! clone, the door in process, a stand-in `gh` made through tests/common/exe.rs). The body runs
@@ -630,7 +631,7 @@ fn a_signed_approval_and_the_request_it_authorizes_write_no_merge_pass() {
         let c = Case::new(name, true);
         let n = c.approved();
         assert_eq!(c.count("acceptance_approved"), 1);
-        assert_eq!(c.count("stop_passed"), 0);
+        assert_eq!(merge_holder(&c, "stop_passed"), 0);
         c.rerun_passed();
         let v = c
             .request("squash")
@@ -640,7 +641,20 @@ fn a_signed_approval_and_the_request_it_authorizes_write_no_merge_pass() {
         assert_eq!(attempts.len(), 1, "{attempts:?}");
         assert_eq!(attempts[0].1["approved_by"], json!("person"));
         assert_eq!(attempts[0].1["pending_id"], json!(n));
-        assert_eq!(c.count("stop_passed"), 0, "{:?}", c.events("stop_passed"));
-        assert_eq!(c.count("stop_pass_used"), 0);
+        assert_eq!(
+            merge_holder(&c, "stop_passed"),
+            0,
+            "{:?}",
+            c.events("stop_passed")
+        );
+        assert_eq!(merge_holder(&c, "stop_pass_used"), 0);
     });
+}
+
+/// The events of `kind` whose holder is `merge`.
+fn merge_holder(c: &Case, kind: &str) -> usize {
+    c.events(kind)
+        .iter()
+        .filter(|(_, p)| p["holder"] == json!("merge"))
+        .count()
 }

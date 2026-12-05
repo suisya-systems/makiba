@@ -6966,6 +6966,24 @@ fn gate_pass(c: &Connection, case_sum: &str) -> rusqlite::Result<Option<(i64, i6
     .optional()
 }
 
+/// Issue 1373: the unclaimed pass that the person's signed acceptance approval of entry `pending`
+/// wrote, in the caller's transaction: the newest `stop_passed` of the person, holder
+/// `acceptance`, of that entry, that no `stop_pass_used` names; with its case sum.
+fn acceptance_pass(c: &Connection, pending: i64) -> rusqlite::Result<Option<(i64, String)>> {
+    c.query_row(
+        "SELECT p.id, json_extract(p.payload_json, '$.case_sum') FROM events p
+         WHERE p.kind = 'stop_passed' AND p.actor = 'person'
+           AND json_extract(p.payload_json, '$.holder') = ?1
+           AND json_extract(p.payload_json, '$.pending_id') = ?2
+           AND NOT EXISTS (SELECT 1 FROM events u WHERE u.kind = 'stop_pass_used'
+                             AND json_extract(u.payload_json, '$.pass_event') = p.id)
+         ORDER BY p.id DESC LIMIT 1",
+        params![crate::stop_pass::HOLDER_ACCEPTANCE, pending],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+}
+
 /// Commit the open transaction with the `merge` command of `status` and its answer `r`.
 #[allow(clippy::too_many_arguments)]
 fn merge_finish(
@@ -6995,6 +7013,8 @@ fn merge_finish(
 /// open transaction; the answer. `pending_id`: the entry the person approved. `approved_now`: the
 /// merge entry the person's `merge approve` consumed in this transaction, with its printed text;
 /// its pass (holder `merge`, Issue 951) is written before the attempt and claimed after it.
+/// `authorized_pass`: the pass (event, case sum) of the signed acceptance approval that authorizes
+/// this request (holder `acceptance`, Issue 1373), claimed after the attempt.
 #[allow(clippy::too_many_arguments)]
 fn merge_attempt(
     w: &StateWriter,
@@ -7007,6 +7027,7 @@ fn merge_attempt(
     approved_by: Option<&str>,
     pending_id: Option<i64>,
     approved_now: Option<(i64, &str)>,
+    authorized_pass: Option<(i64, String)>,
 ) -> Result<Value, String> {
     let provisional: Response = Err(internal("the attempt was not recorded"));
     let command = insert_command(w, actor, "merge", args, idem, "accepted", &provisional)
@@ -7126,6 +7147,19 @@ fn merge_attempt(
         })
         .map_err(|e| e.to_string())?;
     }
+    if let Some((event, sum)) = &authorized_pass {
+        w.append_event(&NewEvent {
+            kind: "stop_pass_used",
+            actor: Some("makibad"),
+            payload: Some(&json!({
+                "pass_event": event, "holder": crate::stop_pass::HOLDER_ACCEPTANCE,
+                "case_sum": sum, "where": {"merge_attempted": attempt},
+            })),
+            run_task_id: Some(task),
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+    }
     let mut answer = json!({"status": "accepted", "attempt": attempt, "repo": repo, "pr": pr,
                             "head": head, "method": method, "mode": j.mode});
     if let Some(id) = pending_id {
@@ -7188,6 +7222,19 @@ fn acceptance_approved(
     );
     let ask_line = super::gate::acceptance_warning(&j.failures);
     let warnings: Vec<&String> = shown_warnings.iter().filter(|x| **x != ask_line).collect();
+    // Issue 1373: the person's signature of the approval text is a pass of holder `acceptance`,
+    // claimed by the request this approval authorizes.
+    let p = crate::stop_pass::acceptance_case(repo, pr, head, method, text);
+    w.append_event(&NewEvent {
+        kind: "stop_passed",
+        actor: Some("person"),
+        payload: Some(&json!({
+            "pending_id": id, "holder": crate::stop_pass::HOLDER_ACCEPTANCE,
+            "case": p["case"], "case_sum": p["case_sum"], "note": null,
+        })),
+        run_task_id: Some(task),
+        ..Default::default()
+    })?;
     let event = w.append_event(&NewEvent {
         kind: "acceptance_approved",
         actor: Some(actor),
@@ -7514,6 +7561,17 @@ impl Door {
                 return Err(internal(e));
             }
         };
+        // Issue 1373: the pass that approval wrote, claimed by the attempt below. Read only after
+        // the landing was decided: a missing pass (an approval older than the record) refuses
+        // nothing.
+        let authorized_pass = match authorized.map(|p| acceptance_pass(w.conn(), p)) {
+            None => None,
+            Some(Ok(p)) => p,
+            Some(Err(e)) => {
+                let _ = w.rollback();
+                return Err(internal(e));
+            }
+        };
         if authorized.is_none() && (j.warn || (j.mode != "acceptance" && role != Role::Person)) {
             // Issue 432: the person's key decides. The same request again is the same entry; one
             // at another head or with another method replaces it.
@@ -7620,6 +7678,7 @@ impl Door {
                 approved_by,
                 authorized,
                 None,
+                authorized_pass,
             )
         });
         let answer = match attempted {
@@ -7961,6 +8020,7 @@ impl Door {
             Some("person"),
             Some(id),
             Some((id, &printed)),
+            None,
         );
         let answer = match attempted {
             Ok(a) => a,

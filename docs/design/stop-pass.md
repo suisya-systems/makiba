@@ -148,6 +148,7 @@ has two effects:
 | `gate` (the merge gate on a range task's pull request) | `repo` (lower case), `pr`, `head` (40 hex), `verdict`, `reason_sum` (the SHA-256 of the verdict's whole reason text) | The transaction of the `merge` verb (or of makibad's own auto-merge) that writes `merge_attempted`. |
 | `up` (the approval key step) | `subject` `approval_key`, `key` (the resolved path), `scan_sum` (the SHA-256 of the scan snapshot, section 5.2) | `up`'s ledger transaction, committed before `ssh-keygen` runs. |
 | `language` (the language check question of Issue 339; Issue 1371) | `repo` (lower case) and `pr`, read back from the question; `head` (the head recorded for the pull request when the person answered); `question_sum` (the SHA-256 of the question) | The transaction of the `merge` or `merge approve` attempt whose verdict that yes approved. The pass is written by the person's own `answer yes`, not by `makiba pass`, and the verdict still reads the answer. |
+| `acceptance` (`merge approve` with a signature, Issue 592; Issue 1373, section 6) | `repo` (lower case), `pr`, `head`, `method`, `text_sum` (the SHA-256 of the signed approval text) | Written with `acceptance_approved`; claimed in the transaction of the `merge` request that approval authorizes, which writes `merge_attempted`. |
 | `hook` (a worker hook line; none now, section 5.3) | `task`, `line` (the lines.md id), `hook` (its name), `cwd` (the resolved working folder), `command_sum`, and whatever the line's own build Issue shows binds the effect | The door's `pass_claim` request (section 5.3). |
 
 A pass is never a class:
@@ -334,8 +335,16 @@ one of them.
   entry; `case` `repo` in lower case, `pr`, `head`, `text_sum`, the entry's; `case_sum` the
   SHA-256 of the case text, whose text is `text`, the entry's printed text) before
   `merge_attempted`, and `stop_pass_used` (`where` `{"merge_attempted": <id>}`) after it.
-- `close --limit` and the signed acceptance approval of Issue 592 each move in an Issue of their
-  own (follow-ups of Issue 951); the language check question moved in Issue 1371.
+- `merge approve` with a signature, the signed acceptance approval of Issue 592 (Issue 1373):
+  the approve that consumes the entry writes, in its transaction, `stop_passed` (actor `person`,
+  holder `acceptance`, `pending_id` the entry; `case` `repo` in lower case, `pr`, `head`,
+  `method`, `text_sum`, the SHA-256 of the signed approval text; `case_sum` the SHA-256 of the
+  case text, whose text is `text`, that approval text) before `acceptance_approved`. The request
+  that approval authorizes writes `stop_pass_used` (`where` `{"merge_attempted": <id>}`) after
+  its `merge_attempted`, when an unclaimed pass of that entry exists; an approval recorded before
+  Issue 1373 still lands, with no claim.
+- `close --limit` moves in an Issue of its own (a follow-up of Issue 951); the language check
+  question moved in Issue 1371.
 - The `tests` carry and `edits_tests` stay off this record, by the owner's decision on Issue 951.
   Each approves a class (later heads that only merge the base; named test files at any later
   head), and section 4 says a pass is never a class.
