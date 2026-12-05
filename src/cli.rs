@@ -635,6 +635,9 @@ pub enum Command {
         /// Each task's test commit waits for the person's yes to its design (Issue 337).
         #[arg(long)]
         design_first: bool,
+        /// The Claude Code model every task of the range runs on (Issue 1258); none: its default.
+        #[arg(long)]
+        model: Option<String>,
         /// Read here; its content travels over the door.
         #[arg(long)]
         brief_head_file: Option<PathBuf>,
@@ -769,6 +772,7 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
             follow_ups,
             design_ahead,
             design_first,
+            model,
             brief_head_file,
             replaces,
             reason,
@@ -805,6 +809,7 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
                 ("takes", takes),
                 ("reason", reason),
                 ("follow_ups", follow_ups),
+                ("model", model),
                 ("approval_mode", shown_mode),
             ] {
                 if let Some(v) = v {
@@ -1171,6 +1176,8 @@ fn approve_preview(id: i64, yes: bool) -> Result<(i64, Result<String, &'static s
             "no"
         }
     );
+    // Issue 1258: the model every task of the range runs on, which the approval fixes.
+    println!("Model: {}", range["model"].as_str().unwrap_or("default"));
     println!("On approval: {}", on_approval(&status, range, id));
     // Issue 383: makibad's mode, the one the gate reads; this shell's only beside it. Issue 326:
     // the mode approving this draft fixes, as status shows it for the range.

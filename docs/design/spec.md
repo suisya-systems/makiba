@@ -903,6 +903,7 @@ The ranges of `status --json` (Issue 257, section 5.8). `tests/belt.rs` compares
 | `ranges[].follow_ups` | `ranges.follow_ups`: `inside` or `ask` |
 | `ranges[].design_ahead` | `ranges.design_ahead`, as true or false |
 | `ranges[].design_first` | the range's `range_proposed` has `design_first` (Issue 337), as true or false |
+| `ranges[].model` | the `model` of the range's `range_proposed` (Issue 1258): the Claude Code model each task it dispatches runs on; null when it names none (Claude Code's default) |
 | `ranges[].budget.tasks` | `ranges.budget_tasks` |
 | `ranges[].budget.hours` | `ranges.budget_hours`, null when the range has none |
 | `ranges[].budget.fixes` | `ranges.budget_fixes` |
