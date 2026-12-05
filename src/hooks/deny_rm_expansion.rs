@@ -64,6 +64,9 @@ struct Word {
     /// or a substitution (also in double quotes) or a brace expansion, or it holds an unquoted
     /// one anywhere, whose value the shell splits into words.
     lead: bool,
+    /// The word holds an unquoted ANSI-C quote `$'...'`, which this reader does not decode: it
+    /// counts as expanding, as a possible option and as a possible rm name (Issue 852).
+    ansi: bool,
 }
 
 impl Word {
@@ -123,6 +126,11 @@ impl Word {
                 }
                 '$' | '`' => {
                     let next = expansion(&chars, i);
+                    if c == '$' && chars.get(i + 1) == Some(&'\'') {
+                        w.ansi = true;
+                        w.lead = true;
+                        w.expands = true;
+                    }
                     w.lead |= next > i + 1 || c == '`';
                     w.expands |= next > i + 1 || c == '`';
                     w.text.extend(&chars[i..next]);
@@ -291,7 +299,7 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
     let Ok(simple) = words::simple_commands(&command) else {
         // Also an rm as an env -S string may spell it (Issue 852): such a command is refused
         // when rm is a word of it in any of those spellings.
-        if names_rm(&command) || spells_rm(&command) {
+        if may_name_rm(&command) {
             return Err(Refusal::new(
                 LINE,
                 command.clone(),
@@ -319,7 +327,7 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
                 .at(word));
             }
         }
-        if let Some(Uncut(text)) = uncut.into_iter().find(|Uncut(t)| names_rm(t)) {
+        if let Some(Uncut(text)) = uncut.into_iter().find(|Uncut(t)| may_name_rm(t)) {
             return Err(Refusal::new(
                 LINE,
                 text,
@@ -476,6 +484,10 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
         }
         if let Some((text, outer, taken)) = string {
             let unread = || Uncut(unbraced(&format!("{} {whole}", text.replace("\\_", " "))));
+            // An ANSI-C quote in env's argv is not decoded here: the string cannot be read.
+            if whole.contains("$'") {
+                return Err(unread());
+            }
             let Ok(pieces) = env_string(&text, outer, level) else {
                 return Err(unread());
             };
@@ -720,6 +732,12 @@ fn names_rm(text: &str) -> bool {
         .any(|t| basename(&t) == "rm")
 }
 
+/// Whether `text`, which the hook could not read, may name rm: `names_rm`, `spells_rm`, or an
+/// ANSI-C quote `$'...'`, which the hook does not decode (`$'\x72m'`).
+fn may_name_rm(text: &str) -> bool {
+    names_rm(text) || spells_rm(text) || text.contains("$'")
+}
+
 /// Whether `text`, which the reader could not cut, holds rm as a word once env's `\_` is a
 /// blank, `${...}` are left out (`r${E}m`), quotes and backslashes are taken out, and the text
 /// is split at every character that is no letter, digit or `_` (`--split-string=rm`, `/bin/rm`);
@@ -931,7 +949,7 @@ fn expanding_rm(c: &[Word]) -> Option<(String, String)> {
         .map_or(0, |w| w.level);
     for (s, clause) in found {
         let Some(name) = c.get(s) else { continue };
-        if basename(&name.text) != "rm" {
+        if basename(&name.text) != "rm" && !name.ansi {
             continue;
         }
         let mut recursive = false;
