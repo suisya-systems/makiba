@@ -156,7 +156,7 @@ pub const FIX_DUE: &str = "(r.status = 'review'
 /// another range replaced that one, and its runs count in that range's chain. A draft named is
 /// one this range's own proposal ended, and stays. Skips are not read through the chain (Issue
 /// 1179): a skip is the range's own, and a range that replaces it reads the Issue afresh.
-const CHAIN: &str = "WITH RECURSIVE chain(id) AS (
+pub(super) const CHAIN: &str = "WITH RECURSIVE chain(id) AS (
     SELECT ?1
     UNION SELECT g.replaces FROM ranges g JOIN chain c ON g.id = c.id
           JOIN ranges o ON o.id = g.replaces
