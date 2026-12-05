@@ -95,19 +95,27 @@ refused_in_test_commit() { # refused_in_test_commit <sha>; fails when git cannot
 # The refused paths of <sha> in $refused, kept whole: the trailing "x" stops the command
 # substitution from dropping a name made only of newlines. Fails as refused_in_test_commit does.
 read_refused() { refused=$(refused_in_test_commit "$1" && printf x) || return 2; refused=${refused%x}; }
+# phys <dir>: the physical path of the folder <dir> in $REPLY, every byte kept: a command
+# substitution alone would drop the trailing newlines of a name (diff review of Issue 995).
+phys() { REPLY=$(cd -P "$1" && pwd -P && printf x) || return 1; REPLY=${REPLY%x}; REPLY=${REPLY%$'\n'}; }
 # inside <root> <path>: the existing path <root>/<path>, its symbolic links followed (at most 40),
-# lies in <root>'s physical folder.
+# lies in <root>'s physical folder. Link targets and folder names are read with every byte (no
+# dirname, no bare command substitution), so a name ending in a newline is the name followed.
 inside() {
   local r t d n i=0
-  r=$(cd -P "$1" && pwd -P) || return 1
+  phys "$1" || return 1; r=$REPLY
   t=$1/$2
-  while [ -L "$t" ]; do
+  while :; do
+    while [ "$t" != / ] && [ "${t%/}" != "$t" ]; do t=${t%/}; done
+    d=${t%/*}; [ -n "$d" ] || d=/
+    [ -L "$t" ] || break
     i=$((i + 1)); [ "$i" -le 40 ] || return 1
-    d=$(cd -P "$(dirname "$t")" && pwd -P) && n=$(readlink "$t") || return 1
+    phys "$d" || return 1; d=$REPLY
+    n=$(readlink "$t" && printf x) || return 1; n=${n%x}; n=${n%$'\n'}
     case $n in /*) t=$n ;; *) t=$d/$n ;; esac
   done
-  if [ -d "$t" ]; then d=$(cd -P "$t" && pwd -P) || return 1
-  else d=$(cd -P "$(dirname "$t")" && pwd -P)/${t##*/} || return 1
+  if [ -d "$t" ]; then phys "$t" || return 1; d=$REPLY
+  else phys "$d" || return 1; d=$REPLY/${t##*/}
   fi
   under "$d" "$r"
 }
