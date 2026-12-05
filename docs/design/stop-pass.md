@@ -145,6 +145,7 @@ has two effects:
 | --- | --- | --- |
 | `gate` (the merge gate on a range task's pull request) | `repo` (lower case), `pr`, `head` (40 hex), `verdict`, `reason_sum` (the SHA-256 of the verdict's whole reason text) | The transaction of the `merge` verb (or of makibad's own auto-merge) that writes `merge_attempted`. |
 | `up` (the approval key step) | `subject` `approval_key`, `key` (the resolved path), `scan_sum` (the SHA-256 of the scan snapshot, section 5.2) | `up`'s ledger transaction, committed before `ssh-keygen` runs. |
+| `language` (the language check question of Issue 339; Issue 1371) | `repo` (lower case) and `pr`, read back from the question; `head` (the head recorded for the pull request when the person answered); `question_sum` (the SHA-256 of the question) | The transaction of the `merge` or `merge approve` attempt whose verdict that yes approved. The pass is written by the person's own `answer yes`, not by `makiba pass`, and the verdict still reads the answer. |
 | `hook` (a worker hook line; none now, section 5.3) | `task`, `line` (the lines.md id), `hook` (its name), `cwd` (the resolved working folder), `command_sum`, and whatever the line's own build Issue shows binds the effect | The door's `pass_claim` request (section 5.3). |
 
 A pass is never a class:
@@ -319,7 +320,8 @@ would drop.
 
 Not first: the per-holder ways of section 1 that already record the person's key
 (`merge approve`, the `tests` carry, `edits_tests`, the language check question, `close --limit`).
-Moving them onto this record is a later Issue each. It is not needed for G2.
+Moving them onto this record is a later Issue each. It is not needed for G2. The language check
+question writes this record since Issue 1371 (holder `language`, section 4).
 
 ## 7. Build Issues (one per holder that gets a way; not filed by this note)
 
