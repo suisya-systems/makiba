@@ -8516,7 +8516,7 @@ fn unseen_path(
         // word such as an untracked build folder's name stays prose.
         if !t.contains('/')
             && !t.contains('.')
-            && !recorded.contains(t)
+            && !in_head(t)
             && !workplace
                 .join(t)
                 .symlink_metadata()
