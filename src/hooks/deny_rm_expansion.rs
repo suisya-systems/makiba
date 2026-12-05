@@ -479,6 +479,9 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
                     return Ok(None);
                 }
             } else if value.is_none() && (prefix("unset") || prefix("chdir")) {
+                if unread_value(&args, i + 1, &whole) {
+                    return Err(Uncut(whole));
+                }
                 i += 2;
                 continue;
             } else {
@@ -493,6 +496,9 @@ fn env_program(args: &[Word], vanish: bool, level: usize) -> Result<Option<Vec<W
                 match ch {
                     'u' | 'C' => {
                         if rest.is_empty() {
+                            if unread_value(&args, i + 1, &whole) {
+                                return Err(Uncut(whole));
+                            }
                             skip = 2;
                         }
                         break;
@@ -602,6 +608,15 @@ fn unmodelled(text: &str, pieces: &[Word]) -> bool {
                 || matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
                 || (w.vanish && last_rm.is_none_or(|r| j < r))
         })
+}
+
+/// Whether word `j` of env's argv, the value an option takes as a word of its own (`-u`, `-C`,
+/// `--unset`, `--chdir`), is one the shell expands while the argv `whole` may name rm: split, it
+/// may give further options (`env -u $OPT ...` with `OPT='FOO -S'`), so the argv is one the hook
+/// cannot read.
+fn unread_value(args: &[Word], j: usize, whole: &str) -> bool {
+    args.get(j)
+        .is_some_and(|v| v.level == 0 && v.expands && may_name_rm(whole))
 }
 
 /// The words of an `env -S` string as GNU env (coreutils 9.4) splits it: blanks separate;
