@@ -1364,6 +1364,13 @@
         "reason": "a dependency line names no Issue number: \"after the parser work\"; write it as Depends on #<n>, or remove it"
       },
       {
+        "project": "loom",
+        "repo": "example-org/loom",
+        "issue": 72,
+        "kind": "goal_clause_unreadable",
+        "reason": "goal clause not in the form `- G<number> ...`: \"- Inputs from other tools\"; write it as one list line - G<number> <heading>, from the project's goal ledger"
+      },
+      {
         "project": "harbor",
         "repo": "example-org/harbor",
         "issue": 33,

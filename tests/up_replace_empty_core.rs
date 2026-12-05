@@ -59,15 +59,23 @@ fn ended(pid: u32) -> bool {
     }
 }
 
+/// Whether every thread of the process `pid` has ended, so that its descriptors are closed: it
+/// has `ended` and `/proc/<pid>/task` lists no thread but its zombie main thread. A main thread
+/// reads as a zombie while the process's other threads still exit and hold its descriptors, its
+/// listener among them (Issue 1289).
+fn all_threads_ended(pid: u32) -> bool {
+    ended(pid) && fs::read_dir(format!("/proc/{pid}/task")).map_or(true, |tasks| tasks.count() <= 1)
+}
+
 /// The stand-in core, when this binary runs as it (`STANDIN_CORE_SOCKET` and `STANDIN_CORE_DIR`
 /// set); otherwise nothing. `STANDIN_HOLDS`: `none` (no terminal listed, every count 0),
 /// `listed` (one terminal listed, `live: 1`) or `holder` (none listed, a holder that runs one).
 /// `STANDIN_ON_STOP`: `exit` (remove its endpoint file and exit) or `successor` (start another
 /// stand-in in its place with its own environment, in `STANDIN_CORE_DIR/succ`, then exit).
 /// `STANDIN_PID_FLIP=1`: `server.status` that is not the first request of its connection names
-/// another pid. `STANDIN_WAIT_PID`: listen only once that process has ended. It answers
-/// `events.subscribe` with an empty snapshot and keeps the stream; anything it does not know
-/// with an error. It exits after 120 s.
+/// another pid. `STANDIN_WAIT_PID`: listen only once every thread of that process has ended. It
+/// answers `events.subscribe` with an empty snapshot and keeps the stream; anything it does not
+/// know with an error. It exits after 120 s.
 #[test]
 #[ignore = "run only as the stand-in core of the other tests"]
 fn stand_in_core() {
@@ -87,7 +95,7 @@ fn stand_in_core() {
     let flip = var("STANDIN_PID_FLIP") == "1";
     if let Ok(p) = var("STANDIN_WAIT_PID").parse::<u32>() {
         let until = Instant::now() + WATCHDOG;
-        while !ended(p) && Instant::now() < until {
+        while !all_threads_ended(p) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));
         }
     }

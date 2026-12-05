@@ -408,32 +408,52 @@ impl Prepare {
         let holders = super::suite::granted(w.conn()).map_err(|e| format!("the grants: {e}"))?;
         let dir = self.hooks_dir()?.join(super::suite::SUITE_GRANT);
         let at = |e: std::io::Error, p: &Path| format!("{}: {e}", p.display());
+        // Issue 1253: the strays go first, and every marker is tried: a write that fails (a full
+        // disk, a non-file at a holder's path) leaves no ended grant allowed, nor another
+        // holder's marker unwritten. Every failure is returned, for the caller to log.
+        let mut failed = Vec::new();
+        match std::fs::read_dir(&dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        Err(e) => {
+                            failed.push(at(e, &dir));
+                            continue;
+                        }
+                    };
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if holders.iter().any(|h| h.task == name) {
+                        continue;
+                    }
+                    let path = entry.path();
+                    match std::fs::remove_file(&path) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                            failed.push(at(e, &path));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => failed.push(at(e, &dir)),
+        }
         for h in &holders {
             let marker = dir.join(&h.task);
             let want = format!("{}\n", h.event);
             if std::fs::read_to_string(&marker).ok().as_deref() != Some(want.as_str()) {
-                std::fs::create_dir_all(&dir).map_err(|e| at(e, &dir))?;
-                std::fs::write(&marker, &want).map_err(|e| at(e, &marker))?;
+                let written = std::fs::create_dir_all(&dir)
+                    .map_err(|e| at(e, &dir))
+                    .and_then(|()| std::fs::write(&marker, &want).map_err(|e| at(e, &marker)));
+                if let Err(e) = written {
+                    failed.push(e);
+                }
             }
         }
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(at(e, &dir)),
-        };
-        for entry in entries {
-            let entry = entry.map_err(|e| at(e, &dir))?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if holders.iter().any(|h| h.task == name) {
-                continue;
-            }
-            let path = entry.path();
-            match std::fs::remove_file(&path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(at(e, &path)),
-                _ => {}
-            }
+        match failed.is_empty() {
+            true => Ok(()),
+            false => Err(failed.join("; ")),
         }
-        Ok(())
     }
 
     /// The marker of `task` made to agree with the ledger (`design_markers`).
