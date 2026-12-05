@@ -30,7 +30,8 @@
 //! expansion; also one a walk passes over as a wrapper, `$P/env`, and one env expands in an `-S`
 //! string) may be rm or any wrapper of it (Issue 1383), whose option grammar the hook cannot
 //! know. So no grammar is read: beside the reading above, such a command is refused when a token
-//! of its arguments (cut at blanks and env's `\_`, inside quoted strings too) is rm's recursive
+//! of its arguments (cut at blanks and at every backslash escape, such as env's `\_` and `\c`,
+//! inside quoted strings too) is rm's recursive
 //! option and an argument expands, by the shell or as env's `${NAME}`. Ordinary commands whose
 //! program word expands pass (`${PAGER:-less} "$f"`, `"$TMPDIR/run.sh" "$A" "$B"`), by the
 //! person's decision on Issue 852: so a recursive option that itself expands
@@ -1142,11 +1143,27 @@ fn opaque_starts(c: &[Word]) -> Vec<(usize, bool)> {
     out
 }
 
+/// `text` with every backslash escape (a backslash and the character after it) read as a blank:
+/// a splitter that may run may end a token there (env's `\_` separates, `\c` ends its string).
+fn escapes_cut(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            chars.next();
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Issue 1383: the command of `c` whose program word expands and may be rm or a wrapper of it,
 /// if there is one: the command as written from that word, and the word. No wrapper's or env's
 /// grammar is read, since an expanding word may be any of them: the command is refused when a
-/// token of its arguments is rm's recursive option (each argument cut at blanks and env's `\_`,
-/// inside quoted strings too, its quotes and backslashes taken out) and an argument expands, by
+/// token of its arguments is rm's recursive option (each argument cut at blanks and at every
+/// backslash escape, inside quoted strings too, its quotes taken out) and an argument expands, by
 /// the shell or as env's `${NAME}`.
 fn opaque_program(c: &[Word]) -> Option<(String, String)> {
     let level = starts(c)
@@ -1163,10 +1180,9 @@ fn opaque_program(c: &[Word]) -> Option<(String, String)> {
         };
         let words = &c[s + 1..end];
         let recursive = words.iter().any(|w| {
-            w.text
-                .replace("\\_", " ")
+            escapes_cut(&w.text)
                 .split_whitespace()
-                .any(|t| recursive_text(&t.replace(['\\', '\'', '"'], "")))
+                .any(|t| recursive_text(&t.replace(['\'', '"'], "")))
         });
         let expanding = words.iter().any(|w| w.expands || w.text.contains("${"));
         if recursive && expanding {
