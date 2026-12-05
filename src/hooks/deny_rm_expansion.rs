@@ -263,12 +263,13 @@ impl Word {
     }
 }
 
-/// Whether the expansion `e`, in double quotes, may give a word for each element: it holds `$@`
-/// or `[@]` anywhere (`"$@"`, `"${a[@]}"`, `"${v:-$@}"`). The text is not read further: a length
-/// (`"${#a[@]}"`) or a literal `[@]` counts too, a false refusal accepted where quoting inside a
-/// parameter's body cannot be read for sure.
+/// Whether the expansion `e`, in double quotes, may give a word for each element: it holds `$@`,
+/// or a `${...}` body holds `@` anywhere (`"${@}"`, `"${@:1}"`, `"${a[@]}"`, `"${v:-$@}"`). The
+/// text is not read further: a length (`"${#a[@]}"`), a transformation (`"${v@Q}"`) or a literal
+/// `@` in a default counts too, a false refusal accepted where quoting inside a parameter's body
+/// cannot be read for sure.
 fn multiword(e: &str) -> bool {
-    e.contains("$@") || e.contains("[@]")
+    e.contains("$@") || e.find("${").is_some_and(|k| e[k..].contains('@'))
 }
 
 /// Whether `text` is a shell name: a letter or `_`, then letters, digits and `_`.
