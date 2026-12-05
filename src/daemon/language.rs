@@ -86,11 +86,16 @@ pub fn environment_language() -> Option<String> {
     let v = ["LC_ALL", "LC_MESSAGES", "LANG"]
         .iter()
         .find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty()))?;
-    let code = v.split(['_', '.', '@']).next().unwrap_or("");
-    Some(match code {
+    Some(code(&v))
+}
+
+/// The language code of a locale name: up to `_`, `.` or `@`, lower-cased; `C` and `POSIX` are
+/// English.
+pub fn code(v: &str) -> String {
+    match v.split(['_', '.', '@']).next().unwrap_or("") {
         "C" | "POSIX" => "en".into(),
         c => c.to_ascii_lowercase(),
-    })
+    }
 }
 
 /// The projects whose artifact language is set to something other than `en`, with it.
