@@ -451,9 +451,10 @@ Steps, in a worker's worktree (`<wt>`), each probe rule a new file with a marker
 4. A rule with two `paths` entries, a glob and an exact file; Read the file of the second entry. Expected: loaded.
 5. A copy of the real rule with its `paths` moved to probe folders (`probe-i/**`, `probe-j/anomalies.rs`); Read a file two levels under `probe-i/`. Expected: its whole body loaded.
 6. A rule written with the Write tool rather than Bash; Read a matching file. Measures whether a rule the session wrote itself is shown again.
-7. Remove the probe rules and files by their literal paths.
+7. Added by Issue 1015. With Bash, write a rule for `probe-w/**`, then create `probe-w/new.txt` with the Write tool only (a new file, never read and not touched by any other tool). As a control in the same session, write a second rule for `probe-r/**` with Bash and Read a file under `probe-r/` made with Bash. Measures whether a change made with the Write tool alone loads the rule; the control shows that rules load at all in that session.
+8. Remove the probe rules and files by their literal paths.
 
-Pass: steps 1, 2, 4 and 5 load the rule, and step 2's Read of an unmatched file does not. Steps 3 and 6 are measurements: they say what the rule does not reach.
+Pass: steps 1, 2, 4 and 5 load the rule, and step 2's Read of an unmatched file does not. Steps 3, 6 and 7 are measurements: steps 3 and 6 say what the rule does not reach, and step 7 whether the Write tool alone reaches it.
 
 If it fails: a path rule does not reach a worker, and the form `rule` of lessons.md section 5.1 falls back to a role item in `roles/worker/rules.md` naming the files ("when you change src/db/ ..."); its first case is `sqlite-state-db-changes`.
 
