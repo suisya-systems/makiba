@@ -22,6 +22,15 @@ const UP_FIELDS: &[&str] = &["subject", "key", "scan_sum"];
 /// The texts of `up`'s case, in the order they are shown.
 const UP_TEXTS: &[&str] = &["scan"];
 
+/// The holder of the person's `merge approve` of a pending merge entry (Issue 951, stop-pass.md
+/// section 6). Its pass is written and claimed in the attempt's transaction; no entry carries it.
+pub const HOLDER_MERGE: &str = "merge";
+
+/// The fields of the merge holder's case, in the order they are shown.
+const MERGE_FIELDS: &[&str] = &["repo", "pr", "head", "text_sum"];
+/// The texts of the merge holder's case, in the order they are shown.
+const MERGE_TEXTS: &[&str] = &["text"];
+
 /// The SHA-256 of `text`, in hex.
 pub fn sha256_hex(text: &str) -> String {
     Sha256::digest(text.as_bytes())
@@ -34,6 +43,7 @@ fn order(holder: &str) -> Option<(&'static [&'static str], &'static [&'static st
     match holder {
         HOLDER_GATE => Some((GATE_FIELDS, GATE_TEXTS)),
         HOLDER_UP => Some((UP_FIELDS, UP_TEXTS)),
+        HOLDER_MERGE => Some((MERGE_FIELDS, MERGE_TEXTS)),
         _ => None,
     }
 }
@@ -80,6 +90,18 @@ pub fn gate_case(repo: &str, pr: i64, head: &str, verdict: &str, reason: &str) -
     let text = case_text(HOLDER_GATE, &case, &texts).unwrap_or_default();
     json!({"holder": HOLDER_GATE, "case": case, "texts": texts, "case_sum": sha256_hex(&text),
            "case_text": text})
+}
+
+/// The case of the person's approval of the pending merge entry for `repo`#`pr` at `head` whose
+/// printed text is `text` (Issue 951): holder `merge`, its case, texts, case text and sum.
+pub fn merge_case(repo: &str, pr: i64, head: &str, text: &str) -> Value {
+    let case = json!({
+        "repo": repo.to_lowercase(), "pr": pr, "head": head, "text_sum": sha256_hex(text),
+    });
+    let texts = json!({"text": text});
+    let shown = case_text(HOLDER_MERGE, &case, &texts).unwrap_or_default();
+    json!({"holder": HOLDER_MERGE, "case": case, "texts": texts, "case_sum": sha256_hex(&shown),
+           "case_text": shown})
 }
 
 /// Whether a `pass` object's texts give its sums (section 3.1): each `<x>_sum` of the case is the
