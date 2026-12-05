@@ -1824,7 +1824,9 @@ fn test_attribute(text: &str) -> bool {
 /// A token of an attribute, as `AttrTokens` reads it.
 #[derive(Debug, PartialEq)]
 enum AttrToken<'a> {
-    /// An identifier (or a number), Unicode letters included.
+    /// An identifier (or a number), Unicode letters included, a raw one without its `r#`.
+    /// Unicode combining marks are not read as part of it (a known limit: `test` followed by
+    /// one reads as `test`, which opens more test items, never fewer).
     Word(&'a str),
     /// A string literal: plain, byte, C or raw.
     Literal,
@@ -1879,6 +1881,16 @@ impl<'a> Iterator for AttrTokens<'a> {
             if word(c) {
                 let len = rest.find(|c: char| !word(c)).unwrap_or(rest.len());
                 let (w, after) = rest.split_at(len);
+                // A raw identifier: `r#` and a word, read as that word (`r#test` is `test`).
+                if w == "r"
+                    && let Some(id) = after.strip_prefix('#')
+                {
+                    let n = id.find(|c: char| !word(c)).unwrap_or(id.len());
+                    if n > 0 {
+                        self.i += len + 1 + n;
+                        return Some(AttrToken::Word(&id[..n]));
+                    }
+                }
                 // A raw string: `r`, `br` or `cr`, then `#`s, then `"`, closed by `"` and as
                 // many `#`s; nothing in it is an escape.
                 if matches!(w, "r" | "br" | "cr") {
