@@ -429,6 +429,7 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
     let one_off = one_off(&c);
     let pull_requests = pull_requests(&c);
     let answers = answers(&c);
+    let merges = merges(&c);
     let conv = conv(&c, &answers);
     let all: Vec<Value> = arr(&band["rows"])
         .iter()
@@ -468,6 +469,7 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
         "headings": headings,
         "top": top,
         "answers": answers,
+        "merges": merges,
         "band": band,
         "failures": failures,
         "conv": conv,
@@ -824,6 +826,55 @@ fn answers(c: &Ctx) -> Value {
                      "discussing": c.w.get("answer.discussing")}})
 }
 
+/// Issue 1414: the pending merge entries the person can approve (`kind` `merge`, `status` `open`,
+/// as `makiba merge approve` reads them), oldest first. Each shows what the verb prints, copied
+/// from `pending[].merge` as the status read gave it, and its control waits for the typed id.
+fn merges(c: &Ctx) -> Value {
+    let mut entries: Vec<&Value> = arr(&c.st["pending"])
+        .iter()
+        .filter(|p| p["kind"] == "merge" && p["status"] == "open" && p["id"].is_i64())
+        .collect();
+    entries.sort_by_key(|p| {
+        (
+            c.ms(&p["created_at"]).unwrap_or(0),
+            p["id"].as_i64().unwrap_or(0),
+        )
+    });
+    let rows: Vec<Value> = entries
+        .iter()
+        .map(|p| {
+            let m = &p["merge"];
+            let project = c.project_of_pending(p);
+            let title = match (str_of(&m["repo"]), m["pr"].as_i64()) {
+                (Some(repo), Some(pr)) => json!(format!("{repo}#{pr}")),
+                _ => Value::Null,
+            };
+            let row = row(
+                title,
+                joined(&[json!(project), p["task_id"].clone()]),
+                Some("needs_you"),
+                json!(c.w.get("place.needs_you")),
+                Value::Null,
+            );
+            let id = p["id"].as_i64().unwrap_or_default();
+            let approve = typed_control(
+                c,
+                "range.approve",
+                json!({"act": "merge_approve", "id": id.to_string()}),
+            );
+            json!({
+                "row": row,
+                "id": p["id"], "task_id": p["task_id"], "project": project,
+                "repo": m["repo"], "pr": m["pr"], "head": m["head"], "method": m["method"],
+                "verdict": m["verdict"], "reason": m["reason"], "warnings": m["warnings"],
+                "approval": m["approval"], "age_s": c.age_s(&p["created_at"]),
+                "approve": approve,
+            })
+        })
+        .collect();
+    json!(rows)
+}
+
 fn control(c: &Ctx, key: &str, line: Value) -> Value {
     json!({"key": key, "words": c.w.get(key), "line": line, "confirm": null})
 }
@@ -840,7 +891,8 @@ fn typed_control(c: &Ctx, key: &str, mut confirm: Value) -> Value {
 
 /// The line of a control behind a typed confirmation (Issue 570), given only when `typed` equals
 /// the id the control shows, exactly: `makiba range approve <id> --read <read> --mode <mode>`
-/// (without `--yes`: the command prints the draft and asks) or `makiba close <task> --abandon`.
+/// (without `--yes`: the command prints the draft and asks), `makiba merge approve <id>` (Issue
+/// 1414, without `--yes` too: it prints the entry's text and asks) or `makiba close <task> --abandon`.
 /// It checks the syntax of what it builds from and nothing more: it cannot know that the control
 /// came from the model, so the caller passes the control it showed. Otherwise null.
 pub fn confirmed(control: &Value, typed: &str) -> Value {
@@ -861,6 +913,13 @@ pub fn confirmed(control: &Value, typed: &str) -> Value {
                         "makiba range approve {id} --read {read} --mode {m}"
                     ))
                 }
+                _ => Value::Null,
+            }
+        }
+        Some("merge_approve") => {
+            let digits = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+            match id.parse::<i64>() {
+                Ok(n) if digits => json!(format!("makiba merge approve {n}")),
                 _ => Value::Null,
             }
         }

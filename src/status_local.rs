@@ -783,10 +783,16 @@ fn anomalies(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
 /// The open and escalated entries. An entry made from a screen (`prompt_text`) shows the first
 /// line of its question only: the screen may hold a message between two agents.
 fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
+    // Issue 1414: a merge entry's gate verdict, from the `acceptance_gate` event its context names
+    // (`gate_event`); `context_json` has no CHECK, so it is read only when it is valid JSON.
     let mut out = rows(
         conn,
         "SELECT p.id, r.task_id, p.kind, p.question, p.status, p.created_at,
-                p.prompt_text IS NOT NULL AS screen, p.context_json
+                p.prompt_text IS NOT NULL AS screen, p.context_json,
+                CASE WHEN p.kind = 'merge' AND json_valid(p.context_json) THEN
+                  (SELECT json_extract(e.payload_json, '$.verdict') FROM events e
+                   WHERE e.id = json_extract(p.context_json, '$.gate_event'))
+                END AS gate_verdict
          FROM pending p LEFT JOIN runs r ON r.id = p.run_id
          WHERE p.status IN ('open', 'escalated') ORDER BY p.id",
         [],
@@ -799,8 +805,19 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
             m["question"] = json!(first.lines().next().unwrap_or_default());
         }
         let stored = m.remove("context_json").unwrap_or_default();
+        let verdict = m.remove("gate_verdict").unwrap_or_default();
         let parsed = PendingContext::lossy(stored.as_str().unwrap_or("{}"));
         m.insert("context".into(), context(&parsed, screen));
+        // Issue 1414: what `makiba merge approve` prints of a merge entry, read from its own
+        // context as the door stored it; null for every other kind.
+        let merge = if m["kind"] == "merge" {
+            json!({"repo": parsed.repo(), "pr": parsed.pr(), "head": parsed.head(),
+                   "method": parsed.method(), "verdict": verdict, "reason": parsed.reason(),
+                   "warnings": parsed.warnings(), "approval": parsed.approval()})
+        } else {
+            Value::Null
+        };
+        m.insert("merge".into(), merge);
         // The stop it is (belt.md 7): words `makibad` writes, never a screen's, so also printed
         // for an entry made from a screen.
         for key in ["stop_line", "range_id", "to"] {

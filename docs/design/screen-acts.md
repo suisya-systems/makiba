@@ -15,7 +15,7 @@ The line this note keeps: only the person's word counts, and nothing else acts a
 | 5 | Confirmation and undo | Abandon and approve need a typed confirmation, not a click. End is confirmed by a click. Nothing is undone from the screen, except that pause and resume undo each other. |
 | 6 | Where it runs | Measured by probe P17 on 2026-11-26: outcome B of section 3. The person decided on 2026-11-27 that the screen stays read-only (section 3, "The measured outcome"). |
 
-Excluded: `makiba merge approve` and `merge refuse` (spec.md section 12, the merge row). The person left them out of the subset for now (2026-11-27). They are added later by an Issue of their own, once P17 shows outcome A (section 3); until then the screen shows no control for them.
+Excluded: `makiba merge approve` and `merge refuse` (spec.md section 12, the merge row). The person left them out of the subset for now (2026-11-27). They are added later by an Issue of their own, once P17 shows outcome A (section 3); until then the screen shows no control for them. Issue 1414 adds the model side of `merge approve`: `makiba screen model` lists each open pending merge entry (`merges`) with what the verb prints, read from the entry's record (`pending[].merge` of `makiba status --json`), and its control is behind a typed confirmation of the entry's id; `confirmed` gives `makiba merge approve <id>` and nothing else. `merge refuse` stays out.
 
 ## 2. How an act is made
 
@@ -133,6 +133,6 @@ Already done, a prerequisite: `makiba range approve --read` (Issue 408).
 
 Under outcomes A', B, C and D only P1a is proposed. P1b and P1c wait, and the screen stays read-only.
 
-Later, by an Issue of its own once P17 shows outcome A: `merge approve` and `merge refuse` on the screen (section 1). The proposal to start from: a typed confirmation of the pull request's number for approve, a click for refuse, and no undo.
+Later, by an Issue of its own once P17 shows outcome A: `merge approve` and `merge refuse` on the screen (section 1). The proposal to start from: a typed confirmation of the pull request's number for approve, a click for refuse, and no undo. Issue 1414 built the model side of approve with a typed confirmation of the pending entry's id instead (the id the verb takes), with no `--yes` in the line; refuse is not built.
 
 Left to the person: under outcome B, the M4 paragraph decides whether the screen may act at all. P17 showed B, and the person decided (2026-11-27, section 3): only P1a is built, as Issue 570, and the screen stays read-only until it is shown that no agent can reach `herdr-app do`.
