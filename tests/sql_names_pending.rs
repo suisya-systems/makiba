@@ -103,13 +103,7 @@ fn rust_strings(text: &str) -> Vec<(usize, String)> {
                     i += 1;
                 }
             }
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                    i += 1;
-                }
-                i += 2;
-            }
+            b'/' if b.get(i + 1) == Some(&b'*') => i = block_comment_end(b, i),
             b'\'' => {
                 // A char literal ('x', '\'', '"'), else a lifetime.
                 if b.get(i + 1) == Some(&b'\\') {
@@ -170,6 +164,27 @@ fn rust_strings(text: &str) -> Vec<(usize, String)> {
     out
 }
 
+/// The byte after the block comment that opens at byte `at` of `b`, block comments nesting as
+/// in Rust; the text's end when it is not closed.
+fn block_comment_end(b: &[u8], at: usize) -> usize {
+    let (mut i, mut depth) = (at + 2, 1);
+    while i < b.len() {
+        if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+            depth += 1;
+            i += 2;
+        } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    b.len()
+}
+
 /// A Rust text with its `//` and `/* */` comments left out. String and char literals are kept
 /// whole, so a comment mark inside one is not read as a comment.
 fn without_comments(text: &str) -> String {
@@ -186,11 +201,7 @@ fn without_comments(text: &str) -> String {
                 continue;
             }
             b'/' if b.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(b.len());
+                i = block_comment_end(b, i);
                 continue;
             }
             b'"' => {
@@ -958,6 +969,7 @@ fn a() {
                        'ins_state')", []);
     c.query("SELECT kind FROM events WHERE kind = 'event_kind' AND status = 'other_state'", []);
     let s = '"'; // a char literal does not open a string
+    /* nested /* comments */ c.execute("UPDATE pending SET status = 'commented_state'", []); */
 }
 "#;
     let f = read_alone(text);
@@ -1081,6 +1093,14 @@ fn b() {}"#,
 }"#,
     );
     assert_eq!(blocked.unaccessed.len(), 1, "{:?}", blocked.unaccessed);
+    // Block comments nest: the read after an inner one's end is still inside the outer one.
+    let nested = read_alone(
+        r#"fn a() {
+    let s: String = c.query_row("SELECT kind, context_json FROM pending", [], |r| r.get(1));
+    /* outer /* inner */ r.get::<_, PendingContext>(1) */
+}"#,
+    );
+    assert_eq!(nested.unaccessed.len(), 1, "{:?}", nested.unaccessed);
     // Comment marks inside strings do not hide the code between them.
     let marks = read_alone(
         r#"fn a() {
