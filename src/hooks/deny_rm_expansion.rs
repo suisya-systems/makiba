@@ -6,6 +6,10 @@
 //! permission prompt, and the worker waits there until the prompt is refused; a refusal by this
 //! hook comes before that check and tells the worker what to do instead (line S-21).
 //!
+//! An option word that may expand to `-r` (Issue 846: `$FLAGS`, `-$F`, `{-r,-f}`, or an unquoted
+//! expansion that word splitting may cut into a word of its own, before `--`) makes the rm
+//! possibly recursive: it is refused when another of its words expands as a path.
+//!
 //! It reads only the command's own words (Issue 1097, Issue 697 option D): the shared reader
 //! `words` cuts the command into simple commands, with the commands of every substitution the
 //! shell runs among them, and never reads a heredoc body (but an unquoted one's substitutions)
@@ -46,6 +50,10 @@ struct Word {
     tilde: bool,
     /// The word's tilde prefix was closed by an unquoted `/`: it expands.
     tilde_done: bool,
+    /// Once expanded, the word may give a word that starts with `-`: it starts with a parameter
+    /// or a substitution (also in double quotes) or a brace expansion, or it holds an unquoted
+    /// one anywhere, whose value the shell splits into words.
+    lead: bool,
 }
 
 impl Word {
@@ -90,6 +98,7 @@ impl Word {
                             }
                             '$' | '`' => {
                                 let next = expansion(&chars, i);
+                                w.lead |= w.text.is_empty() && (next > i + 1 || chars[i] == '`');
                                 w.expands |= next > i + 1 || chars[i] == '`';
                                 w.text.extend(&chars[i..next]);
                                 i = next;
@@ -104,6 +113,7 @@ impl Word {
                 }
                 '$' | '`' => {
                     let next = expansion(&chars, i);
+                    w.lead |= next > i + 1 || c == '`';
                     w.expands |= next > i + 1 || c == '`';
                     w.text.extend(&chars[i..next]);
                     i = next;
@@ -120,9 +130,11 @@ impl Word {
             }
         }
         w.raw = raw.to_string();
-        if w.tilde || w.tilde_done || !w.braces().is_empty() {
+        let braces = w.braces();
+        if w.tilde || w.tilde_done || !braces.is_empty() {
             w.expands = true;
         }
+        w.lead |= braces.first() == Some(&0);
         w
     }
 
@@ -477,6 +489,8 @@ fn expanding_rm(c: &[Word]) -> Option<(String, String)> {
         let mut recursive = false;
         let mut options = true;
         let mut expanding = None;
+        let mut option = Vec::new();
+        let mut paths = Vec::new();
         let mut end = c.len();
         for (j, w) in c.iter().enumerate().skip(s + 1) {
             if clause && clause_end(c, j) {
@@ -487,11 +501,29 @@ fn expanding_rm(c: &[Word]) -> Option<(String, String)> {
                 options = false;
             } else if options && w.text.starts_with("--") {
                 recursive |= w.text == "--recursive";
+                if w.expands {
+                    option.push(j);
+                }
             } else if options && w.text.starts_with('-') && w.text.len() > 1 {
                 recursive |= w.text[1..].chars().any(|ch| ch == 'r' || ch == 'R');
-            } else if w.expands && expanding.is_none() {
-                expanding = Some(w.raw.clone());
+                if w.expands {
+                    option.push(j);
+                }
+            } else if w.expands {
+                if options && w.lead {
+                    option.push(j);
+                }
+                paths.push(j);
+                if expanding.is_none() {
+                    expanding = Some(w.raw.clone());
+                }
             }
+        }
+        // Issue 846: an option word that expands may be `-r`; with another word that expands
+        // as a path, the rm is refused as a recursive one.
+        if !recursive && let Some(&p) = paths.iter().find(|&&p| option.iter().any(|&o| o != p)) {
+            expanding = Some(c[p].raw.clone());
+            recursive = true;
         }
         if recursive && let Some(path) = expanding {
             let shown: Vec<&str> = c[s..end].iter().map(|w| w.raw.as_str()).collect();
