@@ -1148,33 +1148,41 @@ fn opaque_starts(c: &[Word]) -> Vec<(usize, bool)> {
 }
 
 /// The string an env split-string option at word `j` of `c` takes, with the words after it:
-/// `None` when word `j` is no such option (a short bundle holding `S`, or `--s...`) or takes no
-/// string; else the string (the value glued to the option, or the next word) and the index of
-/// the first word after it.
-fn split_string(c: &[Word], j: usize) -> Option<(String, usize)> {
-    let t = &c[j].text;
+/// `None` when word `j` is no such option (a short bundle holding `S`, or a long option whose
+/// name is a prefix of `split-string`, as GNU env takes it) or takes no string; else the string
+/// (the value glued to the option, or the next word), whether the shell expanded something in
+/// the word that holds it, and the index of the first word after it.
+fn split_string(c: &[Word], j: usize) -> Option<(String, bool, usize)> {
+    let w = &c[j];
+    let t = &w.text;
     let value = if let Some(long) = t.strip_prefix("--") {
-        if !long.starts_with('s') {
+        let (name, value) = match long.split_once('=') {
+            Some((n, v)) => (n, Some(v)),
+            None => (long, None),
+        };
+        if name.is_empty() || !"split-string".starts_with(name) {
             return None;
         }
-        long.split_once('=').map(|(_, v)| v.to_string())
+        value.map(str::to_string)
     } else {
         let o = t.strip_prefix('-')?;
         let at = o.find('S')?;
         Some(o[at + 1..].to_string()).filter(|v| !v.is_empty())
     };
     match value {
-        Some(v) => Some((v, j + 1)),
-        None => c.get(j + 1).map(|n| (n.text.clone(), j + 2)),
+        Some(v) => Some((v, w.expands, j + 1)),
+        None => c.get(j + 1).map(|n| (n.text.clone(), n.expands, j + 2)),
     }
 }
 
 /// Whether the env split-string `string`, with the words `after` it, may run a recursive rm on
-/// a path that expands: cut as env cuts it (`env_string`), a word of it is rm, another is rm's
-/// recursive option, and a word of it or after it expands. A string env's grammar cannot cut is
-/// read as one the hook cannot read: refused when it may name rm (as Issue 852 does).
-fn split_runs_rm(string: &str, after: &[Word]) -> bool {
-    match env_string(string, false, 1) {
+/// a path that expands: cut as env cuts it (`env_string`; `outer` when the shell expanded
+/// something in the word that holds the string, whose place among its words is not known), a
+/// word of it is rm, another is rm's recursive option, and a word of it or after it expands. A
+/// string env's grammar cannot cut is read as one the hook cannot read: refused when it may
+/// name rm (as Issue 852 does).
+fn split_runs_rm(string: &str, outer: bool, after: &[Word]) -> bool {
+    match env_string(string, outer, 1) {
         Err(_) => may_name_rm(string),
         Ok(ws) => {
             ws.iter().any(|w| basename(&w.text) == "rm")
@@ -1207,7 +1215,7 @@ fn opaque_program(c: &[Word]) -> Option<(String, String)> {
         let expanding = words.iter().any(|w| w.expands);
         let split = (s + 1..end)
             .filter_map(|j| split_string(&c[..end], j))
-            .any(|(t, after)| split_runs_rm(&t, &c[after.min(end)..end]));
+            .any(|(t, outer, after)| split_runs_rm(&t, outer, &c[after.min(end)..end]));
         if (recursive && expanding) || split {
             let shown: Vec<&str> = c[s..end].iter().map(|w| w.raw.as_str()).collect();
             return Some((shown.join(" "), c[s].raw.clone()));
