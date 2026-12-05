@@ -1,8 +1,9 @@
 //! Issue 344: the merge gate refuses a head the task's last diff review did not read, under both
 //! merge approval modes, and names the head the review read and the commits it did not. A review
-//! of an earlier head is carried only when every later commit is a clean merge of the base and
-//! the pull request's own changes stay byte-equal (Issue 263's rule): the #336 case, round-4 fixes
-//! no review read, is refused at the merge.
+//! of an earlier head is carried only when that head is an ancestor of the head and every commit
+//! after it that the base does not hold is a clean merge of the base; the pull request's own
+//! changes need not stay byte-equal (Issue 857's rule, which replaced Issue 263's): the #336
+//! case, round-4 fixes no review read, is refused at the merge.
 //!
 //! The helpers are those of `tests/gate_review_state.rs`, copied (that file keeps its own). The
 //! gate runs in the door on real git repositories, `gh` is a stand-in script, and the merge
