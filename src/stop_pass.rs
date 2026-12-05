@@ -52,6 +52,16 @@ const LIMIT_TEXTS: &[&str] = &["limit", "reason"];
 /// person's own key names no pending entry.
 const LIMIT_NULLABLE: &[&str] = &["pending_id"];
 
+/// The holder of the person's signed acceptance approval of a pending merge entry (Issue 1373,
+/// stop-pass.md section 6). Its pass is written with `acceptance_approved` and claimed by the
+/// request that approval authorizes; no entry carries it.
+pub const HOLDER_ACCEPTANCE: &str = "acceptance";
+
+/// The fields of the acceptance holder's case, in the order they are shown.
+const ACCEPTANCE_FIELDS: &[&str] = &["repo", "pr", "head", "method", "text_sum"];
+/// The texts of the acceptance holder's case, in the order they are shown.
+const ACCEPTANCE_TEXTS: &[&str] = &["text"];
+
 /// The SHA-256 of `text`, in hex.
 pub fn sha256_hex(text: &str) -> String {
     Sha256::digest(text.as_bytes())
@@ -67,6 +77,7 @@ fn order(holder: &str) -> Option<(&'static [&'static str], &'static [&'static st
         HOLDER_LANGUAGE => Some((LANGUAGE_FIELDS, LANGUAGE_TEXTS)),
         HOLDER_MERGE => Some((MERGE_FIELDS, MERGE_TEXTS)),
         HOLDER_LIMIT => Some((LIMIT_FIELDS, LIMIT_TEXTS)),
+        HOLDER_ACCEPTANCE => Some((ACCEPTANCE_FIELDS, ACCEPTANCE_TEXTS)),
         _ => None,
     }
 }
@@ -162,6 +173,20 @@ pub fn limit_case(task: &str, limit: &str, reason: &str, pending: Option<i64>) -
     let shown = case_text(HOLDER_LIMIT, &case, &texts).unwrap_or_default();
     json!({"holder": HOLDER_LIMIT, "case": case, "texts": texts, "case_sum": sha256_hex(&shown),
            "case_text": shown})
+}
+
+/// The case of the person's signed acceptance approval of the pending merge entry for
+/// `repo`#`pr` at `head` by `method`, whose signed approval text is `text` (Issue 1373): holder
+/// `acceptance`, its case, texts, case text and sum.
+pub fn acceptance_case(repo: &str, pr: i64, head: &str, method: &str, text: &str) -> Value {
+    let case = json!({
+        "repo": repo.to_lowercase(), "pr": pr, "head": head, "method": method,
+        "text_sum": sha256_hex(text),
+    });
+    let texts = json!({"text": text});
+    let shown = case_text(HOLDER_ACCEPTANCE, &case, &texts).unwrap_or_default();
+    json!({"holder": HOLDER_ACCEPTANCE, "case": case, "texts": texts,
+           "case_sum": sha256_hex(&shown), "case_text": shown})
 }
 
 /// Whether a `pass` object's texts give its sums (section 3.1): each `<x>_sum` of the case is the
