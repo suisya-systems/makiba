@@ -645,6 +645,10 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/test_commit_hook.rs",
                 func: Some("gits_own_scissors_block_from_the_editor_is_cut"),
             },
+            Holder::Test {
+                file: "tests/test_commit_hook_translated_verbose.rs",
+                func: Some("a_translated_gits_verbose_diff_is_not_counted"),
+            },
         ],
     },
     Entry {
