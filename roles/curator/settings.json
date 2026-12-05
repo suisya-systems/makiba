@@ -1,4 +1,5 @@
 {
+  "promptSuggestionEnabled": false,
   "permissions": {
     "deny": [
       "Bash(hc:*)",
