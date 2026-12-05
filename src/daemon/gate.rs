@@ -33,9 +33,10 @@
 //! under `human` the person is asked. Issue 694: a Rust source file outside a folder `tests` is
 //! an edited test, named by its path, when the pull request's own diff removes or rewrites a line
 //! inside a test item of the file at the merge base (Issue 928: a `#[cfg(test)]` module or item,
-//! or an item under `#[test]`); production lines alone, and added lines alone, are not. Not seen:
-//! a test module in a file of its own, an item under another test attribute (`#[tokio::test]`),
-//! and a test of another language kept outside a folder
+//! or an item under `#[test]`; Issue 965: or under an attribute whose path ends in `test`, such as
+//! `#[tokio::test]`, or a `cfg` or `cfg_attr` whose condition holds `test` outside `not(..)`);
+//! production lines alone, and added lines alone, are not. Not seen: a test module in a file of
+//! its own, an inner `#![cfg(test)]`, and a test of another language kept outside a folder
 //! `tests`.
 //!
 //! Test helpers (Issue 513, docs/design/helper-fix.md option D): no rule tells a helper repaired
@@ -1754,14 +1755,110 @@ fn unit_tests_edited(
     Ok(false)
 }
 
-/// The start of a test item's line: the attributes Issue 928 names.
-fn test_attribute(line: &str) -> bool {
-    let t = line.trim_start();
-    t.starts_with("#[cfg(test)]") || t.starts_with("#[test]")
+/// The start of a test item: the outer attribute that begins `text` (after blanks; it may go on
+/// over several lines) is a test attribute. Issue 928: `#[cfg(test)]` and `#[test]`. Issue 965:
+/// also an attribute whose path's last segment ends in `test` (`#[tokio::test]`, `#[rstest]`),
+/// a `#[cfg(..)]` whose predicate holds the identifier `test` (`all(test, ..)`, `any(test, ..)`),
+/// and a `#[cfg_attr(..)]` whose condition (its first argument) holds it. The predicate is read
+/// token by token: an identifier whole (`test_utils` is not `test`), a string literal skipped
+/// (`feature = "test"`), and a `test` inside `not(..)` not counted (production-only code). Text
+/// it cannot read is no test attribute. An inner attribute (`#![..]`) is not one.
+fn test_attribute(text: &str) -> bool {
+    let b = text.trim_start().as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let skip = |mut i: usize| {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    if b.first() != Some(&b'#') {
+        return false;
+    }
+    let mut i = skip(1);
+    if b.get(i) != Some(&b'[') {
+        return false;
+    }
+    i = skip(i + 1);
+    // The path: identifiers joined by `::`, with an optional leading `::`.
+    let mut segments: Vec<&[u8]> = Vec::new();
+    loop {
+        if b[i..].starts_with(b"::") {
+            i = skip(i + 2);
+            continue;
+        }
+        let start = i;
+        while i < b.len() && ident(b[i]) {
+            i += 1;
+        }
+        if i == start {
+            break;
+        }
+        segments.push(&b[start..i]);
+        i = skip(i);
+        if !b[i..].starts_with(b"::") {
+            break;
+        }
+    }
+    let Some(last) = segments.last() else {
+        return false;
+    };
+    if last.ends_with(b"test") {
+        return true;
+    }
+    let first_argument_only = match (segments.len(), segments[0]) {
+        (1, b"cfg") => false,
+        (1, b"cfg_attr") => true,
+        _ => return false,
+    };
+    if b.get(i) != Some(&b'(') {
+        return false;
+    }
+    // The predicate: each open `(` with whether it is a `not(`.
+    let mut parens: Vec<bool> = Vec::new();
+    let mut last_word: &[u8] = b"";
+    while i < b.len() {
+        let c = b[i];
+        if ident(c) {
+            let start = i;
+            while i < b.len() && ident(b[i]) {
+                i += 1;
+            }
+            last_word = &b[start..i];
+            if last_word == b"test" && !parens.iter().any(|&not| not) {
+                return true;
+            }
+            continue;
+        }
+        match c {
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'(' => parens.push(last_word == b"not"),
+            b')' => {
+                parens.pop();
+                if parens.is_empty() {
+                    return false;
+                }
+            }
+            b',' if first_argument_only && parens.len() == 1 => return false,
+            b']' => return false,
+            _ => {}
+        }
+        if !c.is_ascii_whitespace() {
+            last_word = b"";
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Issue 928: the test items of the Rust source `text`, each as its first and last line (1-based,
-/// inclusive): an item whose outer attribute `#[cfg(test)]` or `#[test]` begins a line of code,
+/// inclusive): an item whose outer test attribute (`test_attribute`: `#[cfg(test)]`, `#[test]`,
+/// and since Issue 965 `#[tokio::test]`, `#[cfg(all(test, ..))]` and the like) begins a line of code,
 /// from that line to its last token before what ends it: its `;` at the attribute's nesting
 /// depth, a line at that depth that begins another item (an attribute, or `pub`, `fn`, `mod`,
 /// `impl` and the like) while the item's last token so far is a `}` at that depth (Issue 971: a
@@ -1776,11 +1873,17 @@ fn test_attribute(line: &str) -> bool {
 fn test_items(text: &str) -> Vec<(usize, usize)> {
     let lines: Vec<&str> = text.lines().collect();
     let Some(items) = lex_test_items(text) else {
-        return lines
-            .iter()
-            .position(|l| test_attribute(l))
-            .map(|i| vec![(i + 1, usize::MAX)])
-            .unwrap_or_default();
+        // Issue 965: a line whose first non-blank is `#`, read with the text after it, so an
+        // attribute over several lines is seen and a blank line above it is no start.
+        let mut offset = 0;
+        for (n, l) in text.split_inclusive('\n').enumerate() {
+            let blank = l.len() - l.trim_start().len();
+            if l.trim_start().starts_with('#') && test_attribute(&text[offset + blank..]) {
+                return vec![(n + 1, usize::MAX)];
+            }
+            offset += l.len();
+        }
+        return Vec::new();
     };
     items
         .into_iter()
@@ -2037,8 +2140,9 @@ fn lex_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
 /// Issue 694: a Rust source file outside `tests/` that those filters keep is an edited test, named
 /// by its path, when the pull request's own diff of it removes or rewrites a line inside a test
 /// item of the file at the merge base (`unit_tests_edited`, Issue 928: `test_items`). Known
-/// limits: a test module in a file of its own, and an item under another test attribute (such as
-/// `#[cfg(all(test, ...))]` or `#[tokio::test]`), are not seen.
+/// limits: a test module in a file of its own, an inner `#![cfg(test)]`, and an item under a test
+/// attribute `test_attribute` does not read (Issue 965: such as `#[cfg(not(not(test)))]`), are
+/// not seen.
 /// Issue 1233 (design-tests-approval.md section 8): with a test commit, a declared path that `P`
 /// holds, whose entry the test commit changes, and that `head` does not hold as `base` does, is
 /// an edited test too, as a whole file; a declared file the test commit adds is not.
