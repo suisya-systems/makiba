@@ -30,8 +30,6 @@ const LONG_MS: u64 = 120_000;
 /// end its curator shows as the time limit's end and its notice; within the runner's 300 s cap
 /// (.config/nextest.toml).
 const WATCHDOG: Duration = Duration::from_secs(240);
-/// Past the pass that answers a close (one a second) and the first one after a start.
-const SETTLE: Duration = Duration::from_millis(2500);
 
 /// The environment is the process's: one test at a time holds it.
 static ENV: Mutex<()> = Mutex::new(());
@@ -41,6 +39,8 @@ type Daemon = (Arc<AtomicBool>, JoinHandle<Result<(), String>>);
 struct Org {
     dir: PathBuf,
     knowledge: PathBuf,
+    /// The curator pass mark (`MAKIBA_CURATOR_PASS_MARK`, Issue 848): one line per pass.
+    mark: PathBuf,
     base: Local,
     daemon: Option<Daemon>,
     closes: i64,
@@ -76,16 +76,19 @@ fn org(notes: usize, limit_ms: u64, script: &str, verify_ms: u64) -> Org {
     drop(StateWriter::open(&dir.join("state.db")).unwrap());
     let agent = json!([AGENT, "record", script]).to_string();
     let held_knowledge = makibad::use_knowledge(&knowledge);
+    let mark = root.join("curator-pass.mark");
     // SAFETY: the lock above is held for the whole test; no daemon of an earlier test is running.
     unsafe {
         std::env::set_var("MAKIBA_FAKE_AGENT", agent);
         std::env::set_var("MAKIBA_LAUNCH_AGENT", "fake");
         std::env::set_var("MAKIBA_CURATOR_TIMEOUT_MS", limit_ms.to_string());
         std::env::set_var("MAKIBA_VERIFY_TIMEOUT_MS", verify_ms.to_string());
+        std::env::set_var("MAKIBA_CURATOR_PASS_MARK", &mark);
     }
     let org = Org {
         dir,
         knowledge,
+        mark,
         base: Local::new(),
         daemon: None,
         closes: 0,
@@ -133,10 +136,11 @@ impl Org {
         }
     }
 
-    /// A close: the event the door writes when it accepts one.
-    fn close(&mut self) {
+    /// A close: the event the door writes when it accepts one; its event id.
+    fn close(&mut self) -> i64 {
         self.closes += 1;
         let task = format!("t{}", self.closes);
+        let id = std::cell::Cell::new(0);
         self.write("a close", |w| {
             w.upsert_run(&RunUpsert {
                 task_id: &task,
@@ -151,8 +155,9 @@ impl Org {
                 run_task_id: Some(&task),
                 ..Default::default()
             })
-            .map(|_| ())
+            .map(|e| id.set(e))
         });
+        id.get()
     }
 
     /// The curator's report: what the door writes for `send` from `curator` to `secretary`.
@@ -209,6 +214,38 @@ impl Org {
         }
         panic!("timed out waiting for: {what}");
     }
+
+    /// The `seen` of each complete line of the curator pass mark (a line still being written is
+    /// left out): the newest close each pass answered.
+    fn marks(&self) -> Vec<i64> {
+        let text = std::fs::read_to_string(&self.mark).unwrap_or_default();
+        let complete = text.rfind('\n').map_or("", |end| &text[..end]);
+        complete
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<serde_json::Value>(l).unwrap()["seen"]
+                    .as_i64()
+                    .unwrap_or_else(|| panic!("a mark line without an integer seen: {l}"))
+            })
+            .collect()
+    }
+
+    /// Until a curator pass that began after now has run (Issue 848): passes run one after
+    /// another and each marks its end, so of the lines that follow the ones read now, the first may
+    /// be a pass begun before now, and the second began after the first was written.
+    fn after_a_pass(&self, what: &str) {
+        let k = self.marks().len();
+        self.until(what, |o| o.marks().len() >= k + 2);
+    }
+
+    /// As `after_a_pass`, and until a pass answered the close `close`.
+    fn after_answered(&self, close: i64, what: &str) {
+        let k = self.marks().len();
+        self.until(what, |o| {
+            let seen = o.marks();
+            seen.len() >= k + 2 && seen.iter().any(|&s| s >= close)
+        });
+    }
 }
 
 const LAUNCHES: &str = "SELECT count(*) FROM run_launch WHERE role = 'curator'";
@@ -240,22 +277,22 @@ fn a_close_with_no_note_new_since_the_reported_cycle_launches_no_curator_and_fiv
     assert_eq!(org.count(TIME_LIMIT_NOTICES), 0);
 
     // Nine notes in raw/, two of them new since the reported cycle: no curator.
-    org.close();
-    std::thread::sleep(SETTLE);
+    let close = org.close();
+    org.after_answered(close, "a curator pass that answered the close");
     assert_eq!(org.count(LAUNCHES), 1);
     assert_eq!(org.curators(), 0);
 
     // Four new: still none.
     org.note("new-2");
     org.note("new-3");
-    org.close();
-    std::thread::sleep(SETTLE);
+    let close = org.close();
+    org.after_answered(close, "a curator pass that answered the close");
     assert_eq!(org.count(LAUNCHES), 1);
 
     // A restarted makibad counts once at its start: still four new, still none.
     org.stop();
     org.start();
-    std::thread::sleep(SETTLE);
+    org.after_a_pass("a curator pass after the restart");
     assert_eq!(org.count(LAUNCHES), 1);
     assert_eq!(org.curators(), 0);
 
