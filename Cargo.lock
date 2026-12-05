@@ -248,11 +248,13 @@ dependencies = [
  "clap",
  "httparse",
  "libc",
+ "proc-macro2",
  "regex",
  "rusqlite",
  "serde_json",
  "sha2",
  "signal-hook",
+ "syn",
  "tempfile",
 ]
 

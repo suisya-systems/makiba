@@ -6,9 +6,12 @@
 //! literal `"api"` followed by the literal `"graphql"` and then by a further literal (an argument
 //! list being built). Each one must go on with the literals `"--hostname"` and `"github.com"`.
 //!
-//! A `"graphql"` literal that does not follow `"api"`, or one that is followed by anything other
-//! than a further argument or the end of a list (`]`), is a form this reader does not know, and
-//! fails too: a new way of building the arguments must be taught here, not passed over.
+//! A `"graphql"` literal that does not follow `"api"`, or one that is not followed by a further
+//! argument, is a form this reader does not know, and fails too: a new way of building the
+//! arguments must be taught here, not passed over. The one exception (Issue 895) is a list that
+//! ends at `"graphql"` as a top-level operand of `assert_eq!` or `assert_ne!`, a unit test's
+//! assertion on the arguments; a list ending there anywhere else may get its arguments in a later
+//! step, which this reader does not follow, so it fails.
 //! Comments are dropped before the source is read.
 
 use std::path::{Path, PathBuf};
@@ -187,15 +190,68 @@ fn prev_arg(p: &[Piece], k: usize) -> Option<&str> {
     }
 }
 
-/// Whether the code after a list's last literal closes the list.
-fn closes_list(p: &[Piece], k: usize) -> bool {
+/// Whether the code after a list's last literal closes the list, after an optional conversion of
+/// that literal (only to name the problem).
+fn ends_list(p: &[Piece], k: usize) -> bool {
     match p.get(k) {
         Some(Piece::Code(c)) => {
             let s: String = c.chars().filter(|c| !c.is_whitespace()).collect();
+            let s = [".to_string()", ".into()", ".to_owned()", ")"]
+                .iter()
+                .find_map(|conv| s.strip_prefix(conv))
+                .unwrap_or(&s);
             s.starts_with(']') || s.starts_with(",]")
         }
         _ => false,
     }
+}
+
+/// Issue 895: whether the list holding `"api", "graphql"` (the `"graphql"` literal at
+/// `pieces[k]`) ends there as a top-level operand of `assert_eq!` or `assert_ne!`. The code before
+/// `"api"`, cut after its last `;`, `{` or `}`, must open the macro and then the list after a
+/// comma, with every `()` and `[]` between them balanced (the list is not an argument of a call
+/// inside the assertion) and no comma outside them (the list is the second argument, not a
+/// message's); the code after `"graphql"` must close the list and the macro.
+fn assertion_operand(p: &[Piece], k: usize) -> bool {
+    let squeeze = |c: &str| -> String { c.chars().filter(|c| !c.is_whitespace()).collect() };
+    let Some(Piece::Code(before)) = k.checked_sub(3).and_then(|i| p.get(i)) else {
+        return false;
+    };
+    let Some(Piece::Code(after)) = p.get(k + 1) else {
+        return false;
+    };
+    let after = squeeze(after);
+    if !(after.starts_with("])") || after.starts_with(",])")) {
+        return false;
+    }
+    let before = squeeze(before);
+    let stmt = match before.rfind([';', '{', '}']) {
+        Some(i) => &before[i + 1..],
+        None => &before[..],
+    };
+    let Some(inner) = ["assert_eq!(", "assert_ne!("]
+        .iter()
+        .find_map(|m| stmt.strip_prefix(m))
+        .and_then(|s| s.strip_suffix(",["))
+    else {
+        return false;
+    };
+    let (mut paren, mut square) = (0i32, 0i32);
+    for c in inner.chars() {
+        match c {
+            '(' => paren += 1,
+            ')' => paren -= 1,
+            '[' => square += 1,
+            ']' => square -= 1,
+            // A comma outside every bracket: the list is not the second argument.
+            ',' if paren == 0 && square == 0 => return false,
+            _ => {}
+        }
+        if paren < 0 || square < 0 {
+            return false;
+        }
+    }
+    paren == 0 && square == 0
 }
 
 /// What one file holds: (call sites seen, the problems found, each with its line).
@@ -218,7 +274,11 @@ fn read_file(path: &Path, src: &str) -> (usize, Vec<String>) {
             continue;
         }
         match next_arg(&p, k + 1) {
-            None if closes_list(&p, k + 1) => {}
+            None if assertion_operand(&p, k) => {}
+            None if ends_list(&p, k + 1) => bad.push(format!(
+                "{at}: `api graphql` with no argument after it outside an assertion: arguments \
+                 added in a later step are a form this test cannot read"
+            )),
             None => bad.push(format!(
                 "{at}: `api graphql` followed by code this test cannot read"
             )),
@@ -297,4 +357,48 @@ fn the_reader_knows_a_call_with_and_without_the_host() {
         "let c = '\"'; let s = r#\"say \"graphql\"\"#; call(&[\"api\", \"graphql\", \"-f\"]);";
     let (n, b) = read_file(Path::new("t.rs"), tricky);
     assert_eq!((n, b.len()), (1, 1), "{b:?}");
+}
+
+#[test]
+fn the_reader_fails_arguments_added_later() {
+    let later = "added in a later step";
+    // A list ending at "graphql" whose arguments are added afterwards fails, even when the later
+    // step adds the host: the reader does not follow it.
+    for src in [
+        r#"let mut args = vec!["api", "graphql"]; args.extend(["-f", q]);"#,
+        r#"let mut a = vec!["api".to_string(), "graphql".into()];
+           a.push("--hostname".into()); a.push("github.com".into());"#,
+        r#"call(p, &["api", "graphql"]);"#,
+    ] {
+        let (n, b) = read_file(Path::new("l.rs"), src);
+        assert_eq!((n, b.len()), (0, 1), "{src}: {b:?}");
+        assert!(b[0].contains(later), "{b:?}");
+    }
+
+    // A list inside a call nested in an assertion is not the assertion's operand.
+    for src in [
+        r#"assert_eq!(run(&["api", "graphql"]), 0);"#,
+        r#"assert_eq!(v, ["api", "graphql"].len());"#,
+        r#"assert!(v == ["api", "graphql"]);"#,
+    ] {
+        let (n, b) = read_file(Path::new("n.rs"), src);
+        assert_eq!((n, b.len()), (0, 1), "{src}: {b:?}");
+    }
+
+    // A list after the second argument (a message's format arguments) is not a compared operand.
+    let src = r#"assert_eq!(a, b, message!(), ["api", "graphql"]);"#;
+    let (n, b) = read_file(Path::new("f.rs"), src);
+    assert_eq!((n, b.len()), (0, 1), "{src}: {b:?}");
+
+    // A top-level operand of assert_eq! or assert_ne! is an assertion, not a call.
+    for src in [
+        r#"assert_eq!(&a[..2], ["api", "graphql"]);"#,
+        r#"let x = 1; assert_ne!(v, [
+            "api",
+            "graphql",
+        ]);"#,
+        r#"{ assert_eq!(f(&g[..2]), ["api", "graphql"]) }"#,
+    ] {
+        assert_eq!(read_file(Path::new("a.rs"), src), (0, vec![]), "{src}");
+    }
 }

@@ -6,8 +6,10 @@
 //!   that cannot be read (none, `HEAD`, a wildcard, `--all`, `--mirror`, `--tags`, a ref outside
 //!   `refs/heads/`);
 //! - `reset --hard`, `branch -D` (or `--delete --force`), `clean` with a force flag,
-//!   `checkout --`, `restore` from a source onto the worktree, `tag -d`, `update-ref -d` or
-//!   `--stdin`, `reflog expire` or `delete` of everything;
+//!   `checkout --` and checkout of paths (`<rev> <path>`, `.`, pathspec magic,
+//!   `--pathspec-from-file`; Issue 1374), every `restore` onto the worktree (only `--staged`
+//!   without `--worktree` passes; Issue 1374), `tag -d`, `update-ref -d` or `--stdin`,
+//!   `reflog expire` or `delete` of everything;
 //! - every `stash` that changes something (only `list` and `show` pass);
 //! - `add` of everything (`-A`, `--all`, `.`).
 //!
@@ -278,6 +280,174 @@ fn check_flat(flat: &str) -> Result<(), String> {
     })
 }
 
+/// The words after each `sub` call of `flat` that `args_of` gives (an alias naming it left out:
+/// its text is read on its own); when it gives none, the words after the first `sub` word of
+/// `flat`, so a call the reader could not cut is still judged.
+fn words_after(flat: &str, sub: &str, args_of: &dyn Fn(&str) -> Vec<String>) -> Vec<String> {
+    let found: Vec<String> = args_of(sub)
+        .into_iter()
+        .filter(|a| a != "__alias__")
+        .collect();
+    if !found.is_empty() {
+        return found;
+    }
+    let mut words = flat.split_whitespace().skip_while(|w| *w != sub);
+    words.next();
+    vec![words.collect::<Vec<_>>().join(" ")]
+}
+
+/// The long option of `word` (`--name` or `--name=value`) that `name` abbreviates, as git's option
+/// parser takes a prefix: `Some((full, has_value))`.
+fn long_option<'a>(word: &str, names: &[&'a str]) -> Option<(&'a str, bool)> {
+    let body = word.strip_prefix("--")?;
+    let (name, value) = match body.split_once('=') {
+        Some((n, _)) => (n, true),
+        None => (body, false),
+    };
+    if name.is_empty() {
+        return None;
+    }
+    let hits: Vec<&&str> = names.iter().filter(|n| n.starts_with(name)).collect();
+    match hits.as_slice() {
+        [one] => Some((one, value)),
+        _ => names.iter().find(|n| **n == name).map(|n| (*n, value)),
+    }
+}
+
+/// True when the words `args` after `restore` restore the index only: `--staged` (`-S`) without
+/// `--worktree` (`-W`), options read up to `--`, a short word as a bundle of letters and a long
+/// option by any prefix git takes (Issue 1374).
+fn restore_index_only(args: &str) -> bool {
+    let names = [
+        "staged",
+        "worktree",
+        "source",
+        "ours",
+        "theirs",
+        "merge",
+        "conflict",
+        "patch",
+        "quiet",
+        "progress",
+        "no-progress",
+        "overlay",
+        "no-overlay",
+        "ignore-unmerged",
+        "ignore-skip-worktree-bits",
+        "recurse-submodules",
+        "no-recurse-submodules",
+        "pathspec-from-file",
+        "pathspec-file-nul",
+    ];
+    let (mut staged, mut worktree) = (false, false);
+    let mut words = args.split_whitespace();
+    while let Some(w) = words.next() {
+        if w == "--" {
+            break;
+        }
+        if w.starts_with("--") {
+            match long_option(w, &names) {
+                Some(("staged", _)) => staged = true,
+                Some(("worktree", _)) => worktree = true,
+                Some(("source" | "conflict" | "pathspec-from-file", false)) => {
+                    words.next();
+                }
+                Some(_) => {}
+                // A negated option, as git takes `--no-<name>`; any other option git would
+                // refuse, or one this reader does not know, is read as writing the worktree.
+                None => match w
+                    .strip_prefix("--no-")
+                    .and_then(|n| long_option(&format!("--{n}"), &names))
+                {
+                    Some(("staged", false)) => staged = false,
+                    Some(("worktree", false)) => worktree = false,
+                    Some((_, false)) => {}
+                    _ => worktree = true,
+                },
+            }
+        } else if let Some(letters) = w.strip_prefix('-') {
+            for (i, l) in letters.char_indices() {
+                match l {
+                    'S' => staged = true,
+                    'W' => worktree = true,
+                    's' => {
+                        if i + 1 == letters.len() {
+                            words.next();
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    staged && !worktree
+}
+
+/// True when the words `args` after `checkout` name paths (Issue 1374): two or more words that
+/// are not options or their values (`<rev> <path>…`), one that is `.`, `./` or pathspec magic
+/// (`:…`), or `--pathspec-from-file`. Options are read up to `--`, which is refused on its own.
+fn checkout_of_paths(args: &str) -> bool {
+    let names = [
+        "orphan",
+        "conflict",
+        "pathspec-from-file",
+        "pathspec-file-nul",
+        "track",
+        "no-track",
+        "detach",
+        "force",
+        "merge",
+        "quiet",
+        "progress",
+        "no-progress",
+        "ours",
+        "theirs",
+        "patch",
+        "guess",
+        "no-guess",
+        "ignore-skip-worktree-bits",
+        "ignore-other-worktrees",
+        "overwrite-ignore",
+        "no-overwrite-ignore",
+        "recurse-submodules",
+        "no-recurse-submodules",
+        "overlay",
+        "no-overlay",
+    ];
+    let mut positional: Vec<&str> = Vec::new();
+    let mut words = args.split_whitespace();
+    while let Some(w) = words.next() {
+        if w == "--" {
+            break;
+        }
+        if w.starts_with("--") {
+            match long_option(w, &names) {
+                Some(("pathspec-from-file", _)) => return true,
+                Some(("orphan" | "conflict", false)) => {
+                    words.next();
+                }
+                _ => {}
+            }
+        } else if w == "-" {
+            // The previous branch: a revision, so `checkout - <path>` names paths.
+            positional.push(w);
+        } else if let Some(letters) = w.strip_prefix('-') {
+            if let Some(i) = letters.find(['b', 'B'])
+                && i + 1 == letters.len()
+            {
+                words.next();
+            }
+        } else {
+            positional.push(w);
+        }
+    }
+    positional.len() >= 2
+        || positional
+            .first()
+            .is_some_and(|p| *p == "." || *p == "./" || p.starts_with(':'))
+}
+
 /// The checks over the words of `flat`: `is(sub)` tells whether it runs git's `sub`, and
 /// `args_of(sub)` gives the words after each such subcommand (`__alias__` for an alias naming
 /// it).
@@ -329,24 +499,23 @@ fn check_with(
             "git clean with a force flag loses untracked files; look at them and delete each by name",
         );
     }
-    if is("checkout") && has(flat, r"(^|[[:space:]])--([[:space:]]|$)") {
+    if is("checkout")
+        && (has(flat, r"(^|[[:space:]])--([[:space:]]|$)")
+            || words_after(flat, "checkout", args_of)
+                .iter()
+                .any(|a| checkout_of_paths(a)))
+    {
         return refuse(
             "git checkout -- <path> loses uncommitted work; commit it to your branch first, and read the old content with git show HEAD:<path>",
         );
     }
-    let index_only = || {
-        let staged = has(flat, r"(^|[[:space:]])(--staged|-S)([[:space:]]|$)");
-        staged && !has(flat, r"(^|[[:space:]])(--worktree|-W)([[:space:]]|$)")
-    };
     if is("restore")
-        && has(
-            flat,
-            r"(^|[[:space:]])(--source([[:space:]=])|-s([[:space:]=]|$|[^[:space:]]))",
-        )
-        && !index_only()
+        && words_after(flat, "restore", args_of)
+            .iter()
+            .any(|a| !restore_index_only(a))
     {
         return refuse(
-            "git restore --source=<ref> overwrites uncommitted work; restore the index only with --staged alone",
+            "git restore onto the worktree overwrites uncommitted work; restore the index only with --staged alone",
         );
     }
     if is("tag")

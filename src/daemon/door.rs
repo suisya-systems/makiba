@@ -1458,6 +1458,9 @@ struct Question {
     to: String,
     task: Option<String>,
     body: String,
+    /// The entry's kind and its question, word for word.
+    kind: String,
+    question: String,
 }
 
 impl Question {
@@ -1480,6 +1483,9 @@ impl Question {
                 self.id
             )));
         }
+        // Issue 1371: the person's own yes to the language check question is a pass of holder
+        // `language`, recorded with the answer; the merge attempt that lands by it claims it.
+        self.language_passed(w, actor).map_err(internal)?;
         if role == Role::Person && self.to != crate::spec::AGENT_SECRETARY {
             let task = self.task.as_deref().unwrap_or("-");
             person_act(
@@ -1516,6 +1522,38 @@ impl Question {
             return Err(internal(e));
         }
         r
+    }
+
+    /// Issue 1371 (stop-pass.md section 3): when `actor` is the person and the answer is yes to a
+    /// question of a task in the language check's own form (`language_subject`), whose pull
+    /// request has a recorded head, the `stop_passed` of holder `language`, in the caller's
+    /// transaction. The judgment reads the answer as before (`language_approval`); this is its
+    /// record.
+    fn language_passed(&self, w: &StateWriter, actor: &str) -> crate::db::Result<()> {
+        if actor != crate::spec::AGENT_PERSON || self.answer != "yes" || self.kind != "question" {
+            return Ok(());
+        }
+        let Some(task) = self.task.as_deref() else {
+            return Ok(());
+        };
+        let Some((repo, pr)) = language_subject(&self.question) else {
+            return Ok(());
+        };
+        let Some(head) = super::belt::recorded_head(w, &repo, pr)? else {
+            return Ok(());
+        };
+        let pass = crate::stop_pass::language_case(&repo, pr, &head, &self.question);
+        w.append_event(&NewEvent {
+            kind: "stop_passed",
+            actor: Some(crate::spec::AGENT_PERSON),
+            payload: Some(&json!({
+                "pending_id": self.id, "holder": crate::stop_pass::HOLDER_LANGUAGE,
+                "case": pass["case"], "case_sum": pass["case_sum"], "note": null,
+            })),
+            run_task_id: Some(task),
+            ..Default::default()
+        })?;
+        Ok(())
     }
 }
 
@@ -1584,6 +1622,8 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
             to: crate::spec::AGENT_SECRETARY.to_string(),
             task,
             body,
+            kind,
+            question,
         }));
     }
     let Some(task) = task else {
@@ -1602,6 +1642,8 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
         to: worker_agent_id(&task),
         task: Some(task),
         body,
+        kind,
+        question,
     }))
 }
 
@@ -3244,7 +3286,31 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
                 "the run was closed before its launch was verified",
             )),
         )?;
-        w.append_event(&NewEvent {
+        // Issue 1372: the limit the person accepted is a pass of holder `limit`, claimed at once
+        // (a retry returned above: only the close that writes `run_closed` writes it).
+        let limit_pass = match &limit {
+            Some(finding) => {
+                let p = crate::stop_pass::limit_case(
+                    task,
+                    finding,
+                    reason.as_deref().unwrap_or_default(),
+                    pending,
+                );
+                let event = w.append_event(&NewEvent {
+                    kind: "stop_passed",
+                    actor: Some(crate::spec::AGENT_PERSON),
+                    payload: Some(&json!({
+                        "pending_id": pending, "holder": crate::stop_pass::HOLDER_LIMIT,
+                        "case": p["case"], "case_sum": p["case_sum"], "note": null,
+                    })),
+                    run_task_id: Some(task),
+                    ..Default::default()
+                })?;
+                Some((event, p["case_sum"].clone()))
+            }
+            None => None,
+        };
+        let closed_event = w.append_event(&NewEvent {
             kind: KIND_RUN_CLOSED,
             actor: Some(actor),
             payload: Some(&json!({
@@ -3253,6 +3319,18 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
             run_task_id: Some(task),
             ..Default::default()
         })?;
+        if let Some((event, sum)) = &limit_pass {
+            w.append_event(&NewEvent {
+                kind: "stop_pass_used",
+                actor: Some("makibad"),
+                payload: Some(&json!({
+                    "pass_event": event, "holder": crate::stop_pass::HOLDER_LIMIT,
+                    "case_sum": sum, "where": {"run_closed": closed_event},
+                })),
+                run_task_id: Some(task),
+                ..Default::default()
+            })?;
+        }
         // Issue 727: the closed run's grant ends with this transaction; its marker goes once the
         // door has committed it (`Door::handle`, Issue 1104), before makibad's next pass.
         Ok(())
@@ -6149,6 +6227,7 @@ impl Door {
             github_repo: event.as_ref().and_then(|v| v.github_repo.clone()),
             tests_approved: carried,
             pass,
+            language: language_ok,
         })
     }
 }
@@ -6160,10 +6239,28 @@ impl Door {
 fn language_question(repo: &str, pr: i64, language: &[super::gate::LanguageEntry]) -> String {
     let words: Vec<String> = language.iter().map(|e| e.words()).collect();
     format!(
-        "Approve the change to the language check of {}#{pr}: {}",
+        "{LANGUAGE_PREFIX}{}#{pr}: {}",
         repo.to_lowercase(),
         words.join(", ")
     )
+}
+
+/// The words `language_question` begins with.
+const LANGUAGE_PREFIX: &str = "Approve the change to the language check of ";
+
+/// The repository and pull request of a question `language_question` wrote, read back exactly
+/// (Issue 1371): the prefix, a lower-case repository, `#`, the number in its own digits, `: ` and
+/// a file list that is not empty. `None` for any other text.
+fn language_subject(question: &str) -> Option<(String, i64)> {
+    let rest = question.strip_prefix(LANGUAGE_PREFIX)?;
+    let (subject, files) = rest.split_once(": ")?;
+    let (repo, number) = subject.rsplit_once('#')?;
+    let pr: i64 = number.parse().ok()?;
+    let exact = !repo.is_empty()
+        && repo == repo.to_lowercase()
+        && pr.to_string() == number
+        && !files.is_empty();
+    exact.then(|| (repo.to_string(), pr))
 }
 
 /// The pending entry that approves `question` on the run of `task` (Issue 339): the newest
@@ -6225,6 +6322,9 @@ struct Judged {
     /// Issue 948: the person's pass (`stop_passed` event, its entry, the case's sum) that allowed
     /// this merge request; its attempt claims it.
     pass: Option<(i64, i64, String)>,
+    /// Issue 1371: the pending entry whose yes approved the change to the language check
+    /// (`acceptance_gate`'s `language_check.approved`); an attempt claims its pass.
+    language: Option<i64>,
 }
 
 // ---- merge (Issue 431, docs/design/merge-act.md) ------------------------------------------------
@@ -6902,6 +7002,24 @@ fn gate_pass(c: &Connection, case_sum: &str) -> rusqlite::Result<Option<(i64, i6
     .optional()
 }
 
+/// Issue 1373: the unclaimed pass that the person's signed acceptance approval of entry `pending`
+/// wrote, in the caller's transaction: the newest `stop_passed` of the person, holder
+/// `acceptance`, of that entry, that no `stop_pass_used` names; with its case sum.
+fn acceptance_pass(c: &Connection, pending: i64) -> rusqlite::Result<Option<(i64, String)>> {
+    c.query_row(
+        "SELECT p.id, json_extract(p.payload_json, '$.case_sum') FROM events p
+         WHERE p.kind = 'stop_passed' AND p.actor = 'person'
+           AND json_extract(p.payload_json, '$.holder') = ?1
+           AND json_extract(p.payload_json, '$.pending_id') = ?2
+           AND NOT EXISTS (SELECT 1 FROM events u WHERE u.kind = 'stop_pass_used'
+                             AND json_extract(u.payload_json, '$.pass_event') = p.id)
+         ORDER BY p.id DESC LIMIT 1",
+        params![crate::stop_pass::HOLDER_ACCEPTANCE, pending],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+}
+
 /// Commit the open transaction with the `merge` command of `status` and its answer `r`.
 #[allow(clippy::too_many_arguments)]
 fn merge_finish(
@@ -6928,7 +7046,11 @@ fn merge_finish(
 }
 
 /// The attempt (`merge_attempted`, merge-act.md section 4.1) with its command `accepted`, in the
-/// open transaction; the answer. `pending_id`: the entry the person approved.
+/// open transaction; the answer. `pending_id`: the entry the person approved. `approved_now`: the
+/// merge entry the person's `merge approve` consumed in this transaction, with its printed text;
+/// its pass (holder `merge`, Issue 951) is written before the attempt and claimed after it.
+/// `authorized_pass`: the pass (event, case sum) of the signed acceptance approval that authorizes
+/// this request (holder `acceptance`, Issue 1373), claimed after the attempt.
 #[allow(clippy::too_many_arguments)]
 fn merge_attempt(
     w: &StateWriter,
@@ -6940,10 +7062,32 @@ fn merge_attempt(
     task: &str,
     approved_by: Option<&str>,
     pending_id: Option<i64>,
+    approved_now: Option<(i64, &str)>,
+    authorized_pass: Option<(i64, String)>,
 ) -> Result<Value, String> {
     let provisional: Response = Err(internal("the attempt was not recorded"));
     let command = insert_command(w, actor, "merge", args, idem, "accepted", &provisional)
         .ok_or("the command could not be recorded")?;
+    // Issue 951: the person's approval of the entry is a pass of holder `merge`, claimed at once.
+    let merge_pass = match approved_now {
+        Some((entry, text)) => {
+            let p = crate::stop_pass::merge_case(repo, pr, head, text);
+            let event = w
+                .append_event(&NewEvent {
+                    kind: "stop_passed",
+                    actor: Some("person"),
+                    payload: Some(&json!({
+                        "pending_id": entry, "holder": crate::stop_pass::HOLDER_MERGE,
+                        "case": p["case"], "case_sum": p["case_sum"], "note": null,
+                    })),
+                    run_task_id: Some(task),
+                    ..Default::default()
+                })
+                .map_err(|e| e.to_string())?;
+            Some((event, p["case_sum"].clone()))
+        }
+        None => None,
+    };
     let mut payload = json!({
         "repo": repo, "pr": pr, "head": head, "method": method,
         "gate_event": j.event, "command": command, "approved_by": approved_by,
@@ -6987,6 +7131,65 @@ fn merge_attempt(
             payload: Some(&json!({
                 "pass_event": event, "holder": crate::stop_pass::HOLDER_GATE, "case_sum": sum,
                 "where": {"merge_attempted": attempt},
+            })),
+            run_task_id: Some(task),
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+    }
+    // Issue 1371: the person's yes that approved the change to the language check, recorded as
+    // a pass of holder `language`, is claimed by the first attempt that lands by it. The verdict
+    // read the answer itself: a pass missing or claimed already refuses nothing.
+    if let Some(entry) = j.language {
+        let unclaimed: Option<(i64, String)> = w
+            .conn()
+            .query_row(
+                "SELECT p.id, json_extract(p.payload_json, '$.case_sum') FROM events p
+                 WHERE p.kind = 'stop_passed' AND p.actor = 'person'
+                   AND json_extract(p.payload_json, '$.holder') = ?1
+                   AND json_extract(p.payload_json, '$.pending_id') = ?2
+                   AND NOT EXISTS (SELECT 1 FROM events u WHERE u.kind = 'stop_pass_used'
+                                     AND json_extract(u.payload_json, '$.pass_event') = p.id)
+                 ORDER BY p.id DESC LIMIT 1",
+                params![crate::stop_pass::HOLDER_LANGUAGE, entry],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some((event, sum)) = unclaimed {
+            w.append_event(&NewEvent {
+                kind: "stop_pass_used",
+                actor: Some("makibad"),
+                payload: Some(&json!({
+                    "pass_event": event, "holder": crate::stop_pass::HOLDER_LANGUAGE,
+                    "case_sum": sum, "where": {"merge_attempted": attempt},
+                })),
+                run_task_id: Some(task),
+                ..Default::default()
+            })
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    if let Some((event, sum)) = &merge_pass {
+        w.append_event(&NewEvent {
+            kind: "stop_pass_used",
+            actor: Some("makibad"),
+            payload: Some(&json!({
+                "pass_event": event, "holder": crate::stop_pass::HOLDER_MERGE, "case_sum": sum,
+                "where": {"merge_attempted": attempt},
+            })),
+            run_task_id: Some(task),
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+    }
+    if let Some((event, sum)) = &authorized_pass {
+        w.append_event(&NewEvent {
+            kind: "stop_pass_used",
+            actor: Some("makibad"),
+            payload: Some(&json!({
+                "pass_event": event, "holder": crate::stop_pass::HOLDER_ACCEPTANCE,
+                "case_sum": sum, "where": {"merge_attempted": attempt},
             })),
             run_task_id: Some(task),
             ..Default::default()
@@ -7055,6 +7258,19 @@ fn acceptance_approved(
     );
     let ask_line = super::gate::acceptance_warning(&j.failures);
     let warnings: Vec<&String> = shown_warnings.iter().filter(|x| **x != ask_line).collect();
+    // Issue 1373: the person's signature of the approval text is a pass of holder `acceptance`,
+    // claimed by the request this approval authorizes.
+    let p = crate::stop_pass::acceptance_case(repo, pr, head, method, text);
+    w.append_event(&NewEvent {
+        kind: "stop_passed",
+        actor: Some("person"),
+        payload: Some(&json!({
+            "pending_id": id, "holder": crate::stop_pass::HOLDER_ACCEPTANCE,
+            "case": p["case"], "case_sum": p["case_sum"], "note": null,
+        })),
+        run_task_id: Some(task),
+        ..Default::default()
+    })?;
     let event = w.append_event(&NewEvent {
         kind: "acceptance_approved",
         actor: Some(actor),
@@ -7381,6 +7597,17 @@ impl Door {
                 return Err(internal(e));
             }
         };
+        // Issue 1373: the pass that approval wrote, claimed by the attempt below. Read only after
+        // the landing was decided: a missing pass (an approval older than the record) refuses
+        // nothing.
+        let authorized_pass = match authorized.map(|p| acceptance_pass(w.conn(), p)) {
+            None => None,
+            Some(Ok(p)) => p,
+            Some(Err(e)) => {
+                let _ = w.rollback();
+                return Err(internal(e));
+            }
+        };
         if authorized.is_none() && (j.warn || (j.mode != "acceptance" && role != Role::Person)) {
             // Issue 432: the person's key decides. The same request again is the same entry; one
             // at another head or with another method replaces it.
@@ -7486,6 +7713,8 @@ impl Door {
                 &task,
                 approved_by,
                 authorized,
+                None,
+                authorized_pass,
             )
         });
         let answer = match attempted {
@@ -7593,6 +7822,8 @@ impl Door {
             return fail(&w, Err(no_signature(id)));
         }
         let c = &entry.context;
+        // The text the person was shown: its sum is `shown`, which the final update checks again.
+        let printed = c.text().unwrap_or_default().to_string();
         let (Some(repo), Some(pr), Some(head), Some(method)) = (
             c.repo().map(String::from),
             c.pr(),
@@ -7824,6 +8055,8 @@ impl Door {
             &task,
             Some("person"),
             Some(id),
+            Some((id, &printed)),
+            None,
         );
         let answer = match attempted {
             Ok(a) => a,
@@ -9007,7 +9240,9 @@ pub fn start(cfg: &Config, db: &Path, base: Arc<dyn Base>, hub: Hub) -> Result<R
 }
 
 /// The person's socket: refuse another user id before reading, then one line in, one out. A test
-/// endpoint's connection (Issue 944) has no user id to check; the key check of `handle` remains.
+/// endpoint's connection (Issue 944) has no user id to check: it reaches here only after its
+/// client proved the endpoint file's token (Issue 968, `transport::Listener::serve`), which only
+/// a reader of that 0600 file can; the key check of `handle` remains.
 fn serve_socket(door: &Door, mut s: Stream) {
     if matches!(s, Stream::Unix(_)) && s.peer_uid() != Some(euid()) {
         return;

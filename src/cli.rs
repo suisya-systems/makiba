@@ -600,7 +600,8 @@ pub enum Command {
         project: Option<String>,
     },
     /// A range of work approved once; makibad dispatches its next Issue when a slot frees.
-    /// approve shows the draft and makibad's newest read of it, and asks before it approves.
+    /// approve shows the draft and makibad's newest read of it, and asks before it approves;
+    /// resume shows what it will replace and asks before it resumes.
     Range {
         #[arg(value_parser = ["propose", "approve", "pause", "resume", "end", "skip"])]
         action: String,
@@ -645,7 +646,8 @@ pub enum Command {
         replaces: Option<i64>,
         #[arg(long)]
         reason: Option<String>,
-        /// approve without asking (the draft and its read are still printed).
+        /// approve or resume without asking (the draft and its read, or what a resume replaces,
+        /// are still printed).
         #[arg(long)]
         yes: bool,
         /// approve: the read the person looked at, sent instead of the newest read printed; a read
@@ -1278,10 +1280,7 @@ fn on_approval(status: &Value, range: &Value, id: i64) -> String {
         }
     }
     for old in &replaced {
-        said.push(format!(
-            "range {old} ({}) ends as replaced; its running tasks go on to their own end",
-            state(*old)
-        ));
+        said.push(ends_as_replaced(*old, state(*old)));
     }
     let drafts: Vec<String> = all
         .iter()
@@ -1300,6 +1299,63 @@ fn on_approval(status: &Value, range: &Value, id: i64) -> String {
     } else {
         said.join("; ")
     }
+}
+
+/// How the preview of an approval or a resume says that range `old`, now `state`, is replaced.
+fn ends_as_replaced(old: i64, state: &str) -> String {
+    format!("range {old} ({state}) ends as replaced; its running tasks go on to their own end")
+}
+
+/// Before `range resume` (Issue 840): print the range and what resuming it replaces, read from
+/// `state.db` as `status` reads it, and ask on the terminal unless `yes`. The door decides the
+/// replaced ranges again in the resume's transaction (Issues 794, 1081); this preview is not bound
+/// to it, as approve's "On approval" line is not. A `state.db` that cannot be opened or read is
+/// `unavailable`; no such range, or the person's no, is `conflict`, and nothing is sent.
+fn resume_preview(id: i64, yes: bool) -> Result<(), Refusal> {
+    let status = crate::status_local::read_here().map_err(|e| (ErrorKind::Unavailable, e))?;
+    let conflict = |e: String| (ErrorKind::Conflict, e);
+    let range = status["ranges"]
+        .as_array()
+        .and_then(|a| a.iter().find(|r| r["id"] == json!(id)))
+        .ok_or_else(|| conflict(format!("no range {id} in state.db")))?;
+    let text = |k: &str| range[k].as_str().unwrap_or("-").to_string();
+    println!("Range {id} of {} ({})", text("project"), text("status"));
+    println!("On resume: {}", on_resume(&status, range, id));
+    if yes {
+        return Ok(());
+    }
+    print!("Resume range {id}? [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| conflict(format!("cannot read the answer: {e}")))?;
+    if answer.trim().eq_ignore_ascii_case("y") {
+        Ok(())
+    } else {
+        Err(conflict("not resumed".into()))
+    }
+}
+
+/// What resuming range `id` does to the project's other ranges: its other active and paused
+/// ranges are replaced, active first and then by id, as the door's `others_live` orders them.
+fn on_resume(status: &Value, range: &Value, id: i64) -> String {
+    let mut live: Vec<(bool, i64)> = status["ranges"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["project"] == range["project"] && r["id"] != json!(id))
+        .filter(|r| r["status"] == "active" || r["status"] == "paused")
+        .filter_map(|r| r["id"].as_i64().map(|n| (r["status"] != "active", n)))
+        .collect();
+    live.sort();
+    if live.is_empty() {
+        return "no other range of the project changes".to_string();
+    }
+    live.iter()
+        .map(|(paused, n)| ends_as_replaced(*n, if *paused { "paused" } else { "active" }))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Before `merge approve` (Issue 432): print the pending merge entry's text as `makibad` wrote it,
@@ -1392,6 +1448,17 @@ pub fn main(c: Command) -> ExitCode {
         } if action == "approve" => Some((*pending_id, *yes)),
         _ => None,
     };
+    // Issue 840: a resume shows what it replaces first. Not for the operator, whose resume the
+    // door refuses (`denied`) as it always has; a resume with no id goes to the door as before.
+    let resume_preview_of = match &c {
+        Command::Range {
+            action,
+            range_id: Some(range_id),
+            yes,
+            ..
+        } if action == "resume" && !acting_operator().unwrap_or(false) => Some((*range_id, *yes)),
+        _ => None,
+    };
     let preview = match &c {
         Command::Range {
             action,
@@ -1416,6 +1483,12 @@ pub fn main(c: Command) -> ExitCode {
                 return exit(kind.exit_code());
             }
         }
+    }
+    if let Some((id, yes)) = resume_preview_of
+        && let Err((kind, e)) = resume_preview(id, yes)
+    {
+        eprintln!("makiba: {e}");
+        return exit(kind.exit_code());
     }
     if let Some((id, yes)) = merge_preview_of {
         match merge_preview(id, yes).and_then(|(text, shown)| {

@@ -164,7 +164,8 @@ fn release(name: &str, entries: &[&str], sha: Option<&str>) -> (String, PathBuf)
 
 /// As `release`, with the manifest and the archive under `version` instead of PINNED.
 fn release_at(name: &str, version: &str, entries: &[&str], sha: Option<&str>) -> (String, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("makiba-m0-2-{}-{name}", std::process::id()));
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("makiba-m0-2-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     let version_dir = dir.join("releases/core").join(version);
     let src = dir.join("src");
@@ -273,7 +274,8 @@ fn install_base_installs_nothing_and_fails_when_the_archive_lacks_herdr_core() {
 /// A copy of the install script alone, at <tmp>/makiba-419-<pid>-<name>/scripts/install-base.sh,
 /// with no src/base/version.rs beside it, as an installed makiba has no checkout.
 fn lone_script(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("makiba-419-{}-{name}", std::process::id()));
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("makiba-419-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("scripts")).unwrap();
     let script = dir.join("scripts/install-base.sh");

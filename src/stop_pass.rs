@@ -22,6 +22,46 @@ const UP_FIELDS: &[&str] = &["subject", "key", "scan_sum"];
 /// The texts of `up`'s case, in the order they are shown.
 const UP_TEXTS: &[&str] = &["scan"];
 
+/// The language check question's holder (Issue 1371): the person's yes to the question of
+/// Issue 339 writes its pass from `answer`, and the merge attempt that lands by that yes claims it.
+pub const HOLDER_LANGUAGE: &str = "language";
+
+/// The fields of the language check's case, in the order they are shown.
+const LANGUAGE_FIELDS: &[&str] = &["repo", "pr", "head", "question_sum"];
+/// The texts of the language check's case, in the order they are shown.
+const LANGUAGE_TEXTS: &[&str] = &["question"];
+
+/// The holder of the person's `merge approve` of a pending merge entry (Issue 951, stop-pass.md
+/// section 6). Its pass is written and claimed in the attempt's transaction; no entry carries it.
+pub const HOLDER_MERGE: &str = "merge";
+
+/// The fields of the merge holder's case, in the order they are shown.
+const MERGE_FIELDS: &[&str] = &["repo", "pr", "head", "text_sum"];
+/// The texts of the merge holder's case, in the order they are shown.
+const MERGE_TEXTS: &[&str] = &["text"];
+
+/// The holder of a known limit the person accepted for a close (Issue 1372, stop-pass.md section
+/// 6). Its pass is written and claimed in the transaction of `run_closed`; no entry carries it.
+pub const HOLDER_LIMIT: &str = "limit";
+
+/// The fields of the limit holder's case, in the order they are shown.
+const LIMIT_FIELDS: &[&str] = &["task", "limit_sum", "reason_sum", "pending_id"];
+/// The texts of the limit holder's case, in the order they are shown.
+const LIMIT_TEXTS: &[&str] = &["limit", "reason"];
+/// The fields of the limit holder's case that may be null (shown as `null`): a close by the
+/// person's own key names no pending entry.
+const LIMIT_NULLABLE: &[&str] = &["pending_id"];
+
+/// The holder of the person's signed acceptance approval of a pending merge entry (Issue 1373,
+/// stop-pass.md section 6). Its pass is written with `acceptance_approved` and claimed by the
+/// request that approval authorizes; no entry carries it.
+pub const HOLDER_ACCEPTANCE: &str = "acceptance";
+
+/// The fields of the acceptance holder's case, in the order they are shown.
+const ACCEPTANCE_FIELDS: &[&str] = &["repo", "pr", "head", "method", "text_sum"];
+/// The texts of the acceptance holder's case, in the order they are shown.
+const ACCEPTANCE_TEXTS: &[&str] = &["text"];
+
 /// The SHA-256 of `text`, in hex.
 pub fn sha256_hex(text: &str) -> String {
     Sha256::digest(text.as_bytes())
@@ -34,7 +74,19 @@ fn order(holder: &str) -> Option<(&'static [&'static str], &'static [&'static st
     match holder {
         HOLDER_GATE => Some((GATE_FIELDS, GATE_TEXTS)),
         HOLDER_UP => Some((UP_FIELDS, UP_TEXTS)),
+        HOLDER_LANGUAGE => Some((LANGUAGE_FIELDS, LANGUAGE_TEXTS)),
+        HOLDER_MERGE => Some((MERGE_FIELDS, MERGE_TEXTS)),
+        HOLDER_LIMIT => Some((LIMIT_FIELDS, LIMIT_TEXTS)),
+        HOLDER_ACCEPTANCE => Some((ACCEPTANCE_FIELDS, ACCEPTANCE_TEXTS)),
         _ => None,
+    }
+}
+
+/// The fields of `holder`'s case that may be null.
+fn nullable(holder: &str) -> &'static [&'static str] {
+    match holder {
+        HOLDER_LIMIT => LIMIT_NULLABLE,
+        _ => &[],
     }
 }
 
@@ -51,7 +103,8 @@ pub fn up_case(key: &str, scan: &str) -> Value {
 
 /// The lines shown for `case` and `texts` of `holder`: one `name: value` line per field in the
 /// holder's order (a string as it is, a number as its digits), then each text as a line `name:`
-/// followed by the text and a line end. `None` for another holder, or a field or text missing.
+/// followed by the text and a line end. `None` for another holder, or a field or text missing; a
+/// null is shown as `null` only for a field the holder names as nullable.
 pub fn case_text(holder: &str, case: &Value, texts: &Value) -> Option<String> {
     let (fields, names) = order(holder)?;
     let mut out = String::new();
@@ -59,6 +112,7 @@ pub fn case_text(holder: &str, case: &Value, texts: &Value) -> Option<String> {
         let v = match &case[*f] {
             Value::String(s) => s.clone(),
             Value::Number(n) => n.to_string(),
+            Value::Null if nullable(holder).contains(f) => "null".to_string(),
             _ => return None,
         };
         out.push_str(&format!("{f}: {v}\n"));
@@ -80,6 +134,59 @@ pub fn gate_case(repo: &str, pr: i64, head: &str, verdict: &str, reason: &str) -
     let text = case_text(HOLDER_GATE, &case, &texts).unwrap_or_default();
     json!({"holder": HOLDER_GATE, "case": case, "texts": texts, "case_sum": sha256_hex(&text),
            "case_text": text})
+}
+
+/// The pass object of the person's yes to the language check `question` of `repo`#`pr`, whose
+/// head recorded when they answered is `head` (Issue 1371).
+pub fn language_case(repo: &str, pr: i64, head: &str, question: &str) -> Value {
+    let case = json!({
+        "repo": repo.to_lowercase(), "pr": pr, "head": head,
+        "question_sum": sha256_hex(question),
+    });
+    let texts = json!({"question": question});
+    let text = case_text(HOLDER_LANGUAGE, &case, &texts).unwrap_or_default();
+    json!({"holder": HOLDER_LANGUAGE, "case": case, "texts": texts,
+           "case_sum": sha256_hex(&text), "case_text": text})
+}
+
+/// The case of the person's approval of the pending merge entry for `repo`#`pr` at `head` whose
+/// printed text is `text` (Issue 951): holder `merge`, its case, texts, case text and sum.
+pub fn merge_case(repo: &str, pr: i64, head: &str, text: &str) -> Value {
+    let case = json!({
+        "repo": repo.to_lowercase(), "pr": pr, "head": head, "text_sum": sha256_hex(text),
+    });
+    let texts = json!({"text": text});
+    let shown = case_text(HOLDER_MERGE, &case, &texts).unwrap_or_default();
+    json!({"holder": HOLDER_MERGE, "case": case, "texts": texts, "case_sum": sha256_hex(&shown),
+           "case_text": shown})
+}
+
+/// The case of a known limit `limit` of `task` the person accepted for `reason`, by the pending
+/// entry `pending` or by the person's own key (Issue 1372): holder `limit`, its case, texts, case
+/// text and sum.
+pub fn limit_case(task: &str, limit: &str, reason: &str, pending: Option<i64>) -> Value {
+    let case = json!({
+        "task": task, "limit_sum": sha256_hex(limit), "reason_sum": sha256_hex(reason),
+        "pending_id": pending,
+    });
+    let texts = json!({"limit": limit, "reason": reason});
+    let shown = case_text(HOLDER_LIMIT, &case, &texts).unwrap_or_default();
+    json!({"holder": HOLDER_LIMIT, "case": case, "texts": texts, "case_sum": sha256_hex(&shown),
+           "case_text": shown})
+}
+
+/// The case of the person's signed acceptance approval of the pending merge entry for
+/// `repo`#`pr` at `head` by `method`, whose signed approval text is `text` (Issue 1373): holder
+/// `acceptance`, its case, texts, case text and sum.
+pub fn acceptance_case(repo: &str, pr: i64, head: &str, method: &str, text: &str) -> Value {
+    let case = json!({
+        "repo": repo.to_lowercase(), "pr": pr, "head": head, "method": method,
+        "text_sum": sha256_hex(text),
+    });
+    let texts = json!({"text": text});
+    let shown = case_text(HOLDER_ACCEPTANCE, &case, &texts).unwrap_or_default();
+    json!({"holder": HOLDER_ACCEPTANCE, "case": case, "texts": texts,
+           "case_sum": sha256_hex(&shown), "case_text": shown})
 }
 
 /// Whether a `pass` object's texts give its sums (section 3.1): each `<x>_sum` of the case is the

@@ -464,6 +464,8 @@ fn propose(w: &StateWriter, actor: &str, args: &Value) -> Response {
     // Issue 1258: the Claude Code model every task of the range runs on; none: its default.
     let model = match args.get("model") {
         None | Some(Value::Null) => None,
+        // Issue 1405: the word is the default's name, not a model's.
+        Some(Value::String(m)) if m == "none" => None,
         Some(Value::String(m)) => {
             super::door::plain_name("model", m)?;
             Some(m.clone())
@@ -1284,7 +1286,7 @@ pub(super) fn approval_of(w: &StateWriter, task: &str) -> Result<Option<(i64, Op
 /// The head recorded last for a pull request: that of its newest `pr opened` or `pr pushed`
 /// (every registration writes its event, also one that returns to a head watched before, whose
 /// watch row is then left as it was). Without any such event, the newest watch's head.
-fn recorded_head(w: &StateWriter, repo: &str, pr: i64) -> Result<Option<String>> {
+pub(super) fn recorded_head(w: &StateWriter, repo: &str, pr: i64) -> Result<Option<String>> {
     let by_event: Option<String> = w
         .conn()
         .query_row(

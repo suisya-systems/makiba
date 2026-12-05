@@ -1941,15 +1941,18 @@ impl<'a> Iterator for AttrTokens<'a> {
 /// `impl` and the like) while the item's last token so far is a `}` at that depth (Issue 971: a
 /// `{ }` inside its header or initializer followed by more tokens does not count), the bracket
 /// that closes the block holding it, or the end of the file. A `}` alone ends nothing
-/// (`const X: i32 = { 1 }` may go on with `+ 1;`). It is widened upward over the attribute and comment
-/// lines (`#[`, `//`) right above it (a `#[should_panic]` over a `#[test]`). Comments, string
+/// (`const X: i32 = { 1 }` may go on with `+ 1;`). It starts at the first line of the run of outer
+/// attributes it closes, one split over several lines too (Issue 972: a `#[should_panic(` whose
+/// `expected = ...` sits on a line of its own), and is widened upward over the attribute and
+/// comment lines (`#[`, `//`) right above that (a `#[should_panic]` over a `#[test]`). Comments, string
 /// literals (raw, byte and C ones too) and character literals are skipped, so a bracket inside
-/// them moves nothing. The text is lexed, not parsed: when the lexing ends inside a comment or a
-/// string, or its brackets do not pair, the file is read as before Issue 928, every line from its
-/// first such attribute on.
+/// them moves nothing. When the lexing ends inside a comment or a string, or its brackets do not
+/// pair, the file is read as before Issue 928, every line from its first such attribute on.
+/// Issue 973: the file is first parsed (`parsed_test_items`); the lexing above is the rule only
+/// where the parsing gives no answer.
 fn test_items(text: &str) -> Vec<(usize, usize)> {
     let lines: Vec<&str> = text.lines().collect();
-    let Some(items) = lex_test_items(text) else {
+    let Some(items) = parsed_test_items(text).or_else(|| lex_test_items(text)) else {
         // Issue 965: a line whose first non-blank is `#`, read with the text after it, so an
         // attribute over several lines is seen and a blank line above it is no start.
         let mut offset = 0;
@@ -1975,6 +1978,188 @@ fn test_items(text: &str) -> Vec<(usize, usize)> {
             (s, e)
         })
         .collect()
+}
+
+/// Issue 973: the test items of the Rust source `text` read by a parser (syn), each as its first
+/// and last line: an item (at any depth: in a module, a block, an `impl`, a trait or an `extern`
+/// block), a field, a variant, a `let` statement, a statement macro or a match arm with an outer
+/// test attribute, from its first attribute to its last token. An attribute is a test attribute
+/// when `test_attribute` reads it so from its `#` on: the one predicate of the lexing, read on
+/// the attribute wherever it stands, so one after another on its line counts too. `None`, so
+/// that the lexing is the rule, when the text does not parse, or when a test attribute among its
+/// tokens (inside a macro's body, on an expression) lies outside every item found: no part of the
+/// file is read by the parser then.
+fn parsed_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
+    use proc_macro2::{LineColumn, Span, TokenStream, TokenTree};
+    use syn::spanned::Spanned;
+    use syn::visit::{self, Visit};
+
+    /// The attribute whose `#` begins at `span` is a test attribute. A doc comment is an
+    /// attribute whose span begins at the comment, not at a `#`: never a test attribute.
+    fn test_at(body: &str, span: Span) -> bool {
+        body.get(span.byte_range().start..)
+            .is_some_and(|at| at.starts_with('#') && test_attribute(at))
+    }
+    /// Where each outer test attribute among `stream`'s tokens begins (its line and column), at
+    /// any depth: every `#` whose text `test_attribute` reads as one, whatever token follows it
+    /// (a doc comment between the `#` and its `[` is tokens of an attribute of its own, which
+    /// `test_attribute` skips as a comment).
+    fn attribute_places(body: &str, stream: TokenStream, out: &mut Vec<LineColumn>) {
+        for tt in stream {
+            if let TokenTree::Punct(p) = &tt
+                && p.as_char() == '#'
+                && test_at(body, p.span())
+            {
+                out.push(p.span().start());
+            }
+            if let TokenTree::Group(g) = tt {
+                attribute_places(body, g.stream(), out);
+            }
+        }
+    }
+    /// The text read, and the test items found in it, each from its first token to its last
+    /// (line and column).
+    struct Walk<'b> {
+        body: &'b str,
+        items: Vec<(LineColumn, LineColumn)>,
+    }
+    impl Walk<'_> {
+        /// Record `node` when `attrs` hold an outer test attribute; else read on inside it.
+        fn take<T: Spanned>(&mut self, attrs: &[syn::Attribute], node: &T) -> bool {
+            if attrs
+                .iter()
+                .any(|a| matches!(a.style, syn::AttrStyle::Outer) && test_at(self.body, a.span()))
+            {
+                let s = node.span();
+                self.items.push((s.start(), s.end()));
+                return true;
+            }
+            false
+        }
+    }
+    impl<'a> Visit<'a> for Walk<'_> {
+        fn visit_item(&mut self, i: &'a syn::Item) {
+            use syn::Item as I;
+            let attrs: &[syn::Attribute] = match i {
+                I::Const(x) => &x.attrs,
+                I::Enum(x) => &x.attrs,
+                I::ExternCrate(x) => &x.attrs,
+                I::Fn(x) => &x.attrs,
+                I::ForeignMod(x) => &x.attrs,
+                I::Impl(x) => &x.attrs,
+                I::Macro(x) => &x.attrs,
+                I::Mod(x) => &x.attrs,
+                I::Static(x) => &x.attrs,
+                I::Struct(x) => &x.attrs,
+                I::Trait(x) => &x.attrs,
+                I::TraitAlias(x) => &x.attrs,
+                I::Type(x) => &x.attrs,
+                I::Union(x) => &x.attrs,
+                I::Use(x) => &x.attrs,
+                _ => &[],
+            };
+            if !self.take(attrs, i) {
+                visit::visit_item(self, i);
+            }
+        }
+        fn visit_impl_item(&mut self, i: &'a syn::ImplItem) {
+            use syn::ImplItem as I;
+            let attrs: &[syn::Attribute] = match i {
+                I::Const(x) => &x.attrs,
+                I::Fn(x) => &x.attrs,
+                I::Type(x) => &x.attrs,
+                I::Macro(x) => &x.attrs,
+                _ => &[],
+            };
+            if !self.take(attrs, i) {
+                visit::visit_impl_item(self, i);
+            }
+        }
+        fn visit_trait_item(&mut self, i: &'a syn::TraitItem) {
+            use syn::TraitItem as I;
+            let attrs: &[syn::Attribute] = match i {
+                I::Const(x) => &x.attrs,
+                I::Fn(x) => &x.attrs,
+                I::Type(x) => &x.attrs,
+                I::Macro(x) => &x.attrs,
+                _ => &[],
+            };
+            if !self.take(attrs, i) {
+                visit::visit_trait_item(self, i);
+            }
+        }
+        fn visit_foreign_item(&mut self, i: &'a syn::ForeignItem) {
+            use syn::ForeignItem as I;
+            let attrs: &[syn::Attribute] = match i {
+                I::Fn(x) => &x.attrs,
+                I::Static(x) => &x.attrs,
+                I::Type(x) => &x.attrs,
+                I::Macro(x) => &x.attrs,
+                _ => &[],
+            };
+            if !self.take(attrs, i) {
+                visit::visit_foreign_item(self, i);
+            }
+        }
+        fn visit_field(&mut self, i: &'a syn::Field) {
+            if !self.take(&i.attrs, i) {
+                visit::visit_field(self, i);
+            }
+        }
+        fn visit_variant(&mut self, i: &'a syn::Variant) {
+            if !self.take(&i.attrs, i) {
+                visit::visit_variant(self, i);
+            }
+        }
+        fn visit_local(&mut self, i: &'a syn::Local) {
+            if !self.take(&i.attrs, i) {
+                visit::visit_local(self, i);
+            }
+        }
+        fn visit_stmt_macro(&mut self, i: &'a syn::StmtMacro) {
+            if !self.take(&i.attrs, i) {
+                visit::visit_stmt_macro(self, i);
+            }
+        }
+        fn visit_arm(&mut self, i: &'a syn::Arm) {
+            if !self.take(&i.attrs, i) {
+                visit::visit_arm(self, i);
+            }
+        }
+    }
+
+    let read = || {
+        // A leading BOM, and a shebang line (`#!` not followed by `[`), are no tokens: blank them
+        // with as many bytes, so lines and byte offsets keep their places.
+        let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let shebang = body.starts_with("#!") && !body[2..].trim_start().starts_with('[');
+        let body = if shebang {
+            let end = body.find('\n').unwrap_or(body.len());
+            format!("{}{}", " ".repeat(end), &body[end..])
+        } else {
+            body.to_string()
+        };
+        let tokens: TokenStream = body.parse().ok()?;
+        let file: syn::File = syn::parse2(tokens.clone()).ok()?;
+        let mut walk = Walk {
+            body: &body,
+            items: Vec::new(),
+        };
+        walk.visit_file(&file);
+        // By line and column: an attribute on the line where a test item ends, but after it (a
+        // macro's body there), lies outside it.
+        let mut places = Vec::new();
+        attribute_places(&body, tokens, &mut places);
+        let items = walk.items;
+        places
+            .iter()
+            .all(|p| items.iter().any(|(s, e)| s <= p && p <= e))
+            .then(|| items.iter().map(|(s, e)| (s.line, e.line)).collect())
+    };
+    let out = read();
+    // The spans of each parse stay in a table of this thread until it is cleared.
+    proc_macro2::extra::invalidate_current_thread_spans();
+    out
 }
 
 /// The words that begin an item at the start of a line: while a test item's last token at its
@@ -2032,6 +2217,9 @@ fn lex_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
     let mut stack: Vec<u8> = Vec::new();
     let mut attr: Option<usize> = None;
     let mut hash = false;
+    // Issue 972: the line of the first `#[` of the run of outer attributes just read, when that
+    // `#[` begins a line of code.
+    let mut run: Option<usize> = None;
     let (mut i, mut line, mut code_on_line) = (0usize, 1usize, false);
     while i < b.len() {
         let c = b[i];
@@ -2075,6 +2263,14 @@ fn lex_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
             continue;
         }
         let depth = stack.len();
+        // Issue 972: a token of an outer attribute (its `#[`, or any token inside its brackets)
+        // keeps the run of attributes; any other token ends it.
+        let opens_attr = c == b'#' && b.get(i + 1) == Some(&b'[');
+        if !(attr.is_some() || opens_attr || (c == b'[' && hash)) {
+            run = None;
+        } else if opens_attr && attr.is_none() && run.is_none() && !code_on_line {
+            run = Some(line);
+        }
         if !code_on_line {
             if let Some(item) = &open
                 && item.closed
@@ -2086,7 +2282,7 @@ fn lex_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
             }
             if open.is_none() && test_attribute(&text[i..]) {
                 open = Some(TestItem {
-                    start: line,
+                    start: run.unwrap_or(line),
                     depth,
                     closed: false,
                     last: line,
