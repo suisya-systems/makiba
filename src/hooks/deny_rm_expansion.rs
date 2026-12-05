@@ -1028,7 +1028,7 @@ fn walk(
                 for j in i..next.max(if bundles { read } else { next }) {
                     cover(j, covered);
                 }
-                if bundles && read != next {
+                if bundles && !o.text.starts_with("--") && read != next {
                     stack.push((read, Some(k), true));
                 }
                 stack.push((next, Some(k), true));
