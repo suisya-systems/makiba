@@ -1446,6 +1446,10 @@ fn projects_text(conn: &Connection) -> String {
         if let Some(line) = crate::daemon::required_checks::surface_line(&checks) {
             text.push_str(&format!("    {line}\n"));
         }
+        // Issue 242: only while the default branch lacks a history rule of a ruleset.
+        if let Some(line) = crate::daemon::required_checks::history_line(conn, &slug) {
+            text.push_str(&format!("    {line}\n"));
+        }
     }
     text
 }
