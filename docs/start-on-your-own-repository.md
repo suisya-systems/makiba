@@ -11,6 +11,14 @@ Type every command in your own login shell, not inside Claude Code: `makiba up`,
 - git 2.38 or newer. `makiba up` refuses an older one.
 - The GitHub CLI, logged in: `gh auth status` must show your account. makiba reads GitHub and clones through it, and `makibad` pushes with your git credentials.
 - `curl`, `tar`, `sha256sum` (or `shasum`), and for the base's installer `bash` and `python3`.
+- `ssh-keygen` (on Debian and Ubuntu, the package `openssh-client`). Without it `makiba up` goes on, but makes no approval key and says so.
+- On Linux, `bubblewrap` and `socat`. Every agent runs in Claude Code's sandbox, which needs both, and does not start without it. The sign is the `secretary:` line of `makiba status`: first `gone; makibad relaunches it`, then `gone: relaunched twice in 10 minutes and stopped; run makiba up`. Install what is missing and run `makiba up`. bubblewrap must also be allowed to make namespaces, which a container may refuse: `bwrap --ro-bind / / --proc /proc --dev /dev --unshare-pid -- true` must exit 0. The review of a worker's change by a second reader runs in bubblewrap too, so on macOS it cannot start at 0.2.0: under the merge approval mode `human` each such merge comes to you with a warning, and under `acceptance` you merge it in the GitHub web UI.
+- `XDG_RUNTIME_DIR` set, to a folder only you can read. A systemd login on Linux sets it; a container and macOS usually do not. Without it `makiba up` fails with `makibad exited at once`, and `makibad.log` says `neither MAKIBA_DOOR nor XDG_RUNTIME_DIR is set`. To set it yourself, put these lines in your shell's profile, so that every shell has the same value:
+
+  ```sh
+  export XDG_RUNTIME_DIR="$HOME/.makiba-run"
+  mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+  ```
 - A GitHub repository with a default branch, which you can administer.
 
 ## 2. Install makiba and its base
@@ -60,7 +68,7 @@ What it cannot read is printed under `Questions for you (not guessed)`: another 
 
 `setup` leaves three things to you, on GitHub and in makiba.
 
-**Protect the default branch.** In the repository's settings, under Rules and then Rulesets, add a ruleset for the default branch. Give it the rules "Restrict deletions" and "Block force pushes", set its enforcement to Active, and leave its bypass list empty. The secretary works with your own GitHub login, so a ruleset your login may bypass does not protect the branch from it. `makibad` reads the branch's rules after registration. While a rule is missing it tells the secretary, and `makiba status` shows a line under the project: `history rules of <branch>: no active ruleset rule ...; the person adds a ruleset with ...`. It does not yet read whether your login may bypass the ruleset (Issue 703).
+**Protect the default branch.** In the repository's settings, under Rules and then Rulesets, add a ruleset for the default branch. Give it the rules "Restrict deletions" and "Block force pushes", set its enforcement to Active, and leave its bypass list empty. The secretary works with your own GitHub login, so a ruleset your login may bypass does not protect the branch from it. `makibad` reads the branch's rules when it registers the project. While a rule is missing it tells the secretary, and `makiba status` shows a line under the project: `history rules of <branch>: no active ruleset rule ...; the person adds a ruleset with ...`. Adding the ruleset does not clear that line at once: `makibad` reads the rules again when it starts, after a merge of one of its tasks, and every ten minutes only while it follows a pull request of the project. Before your first request, run `makiba down` and then `makiba up` to have them read again. It does not yet read whether your login may bypass the ruleset (Issue 703).
 
 **Name the checks you require.** If the default branch requires status checks, tell makiba which ones, comma-separated:
 
@@ -77,7 +85,10 @@ makiba config set required_checks "<checks>" --project <slug>
 `makibad` merges a pull request only when CI passed at its exact head, so a repository without CI has no passed run. Each of its pull requests is then merged by you in the GitHub web UI. So, before the first request:
 
 - Add a GitHub Actions workflow that runs the repository's tests `on: pull_request`, and on `merge_group` too if you use GitHub's merge queue.
-- Open a small pull request by hand and see its checks run and pass.
+- Open a pull request by hand that adds it, see its checks run and pass, and merge it into the default branch in the GitHub web UI.
+- Type `makiba project <slug> <OWNER/NAME>`, which brings makiba's clone up to date: a worker's branch starts from the default branch as that clone last fetched it.
+
+The workflow must be on the default branch before you approve a range. makiba does not check that for you, but a worker's pull request has no workflow to run without it, and the worker cannot add one first, since its first commit is the test alone.
 
 A code task is test-first: its first commit is the test alone, and `makibad` pushes that commit by itself first. It pushes the fix only after CI has failed there. The gate then lands the pull request when either of these holds:
 
