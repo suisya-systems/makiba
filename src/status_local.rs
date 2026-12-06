@@ -156,6 +156,10 @@ fn merge_entry_context(path: &Path, id: i64) -> Result<PendingContext, EntryErro
             "pending entry {id} is a {kind}, not a merge"
         )));
     }
+    let parsed = PendingContext::lossy(&context);
+    if parsed.hand() {
+        return Err(refused(parsed.hand_refusal(id)));
+    }
     if status != "open" {
         return Err(refused(format!(
             "pending merge entry {id} is {status}, not open"
@@ -810,13 +814,18 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         m.insert("context".into(), context(&parsed, screen));
         // Issue 1414: what `makiba merge approve` prints of a merge entry, read from its own
         // context as the door stored it; null for every other kind.
-        let merge = if m["kind"] == "merge" {
+        let mut merge = if m["kind"] == "merge" {
             json!({"repo": parsed.repo(), "pr": parsed.pr(), "head": parsed.head(),
                    "method": parsed.method(), "verdict": verdict, "reason": parsed.reason(),
                    "warnings": parsed.warnings(), "approval": parsed.approval()})
         } else {
             Value::Null
         };
+        // Issue 1447: a hand-merge request, and its cause.
+        if merge.is_object() && parsed.hand() {
+            merge["hand"] = json!(true);
+            merge["cause"] = json!(parsed.cause());
+        }
         m.insert("merge".into(), merge);
         // The stop it is (belt.md 7): words `makibad` writes, never a screen's, so also printed
         // for an entry made from a screen.

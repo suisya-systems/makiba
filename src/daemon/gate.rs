@@ -576,6 +576,9 @@ fn check_protected(
     .0)
 }
 
+/// How condition (a)'s refusal of changed protected paths starts.
+const PROTECTED_CHANGED: &str = "protected paths changed after the test commit";
+
 /// Condition (a) with its refusals for the paths of `held` held back (Issue 591: the `changed`
 /// records of a head whose acceptance failed by construction); every other path as before.
 /// Issue 1169: a changed path of `approved` (the paths the person's yes named in `edits_tests`)
@@ -678,7 +681,7 @@ fn check_protected_held(
     };
     if changed.iter().any(|p| !lifted(p)) {
         return reject(format!(
-            "protected paths changed after the test commit {short}: {changed:?} (rebase so the test commit sits on the new base if the change came from base)"
+            "{PROTECTED_CHANGED} {short}: {changed:?} (rebase so the test commit sits on the new base if the change came from base)"
         ));
     }
     Ok((merged, changed.into_iter().map(String::from).collect()))
@@ -1392,6 +1395,9 @@ pub struct Verdict {
     /// only the person merges it, in the GitHub web UI. The door records it on the
     /// `acceptance_gate` row, and the belt reads it there instead of the reason text.
     pub owner_lift: bool,
+    /// Issue 1447: the refusal is condition (a)'s protected paths changed after the test commit
+    /// (`evaluate_designed`); the door asks the person to merge the head by hand.
+    pub protected_path: bool,
     /// Issue 1103: a `no_manifest` pull request that lands under `acceptance` without a failing
     /// test: `test_only`, or `refactor_only` (declared and checked by the passed diff review of
     /// the head). Set by the door; `None` on every other path.
@@ -2898,7 +2904,8 @@ pub fn evaluate_designed(
         &manifest,
         &BTreeSet::new(),
         &approved,
-    )?;
+    )
+    .inspect_err(|e| v.protected_path = e.0.starts_with(PROTECTED_CHANGED))?;
     v.merged_tests = merged;
     if !lifted.is_empty() {
         let ids: Vec<i64> = designed

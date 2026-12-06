@@ -1652,6 +1652,11 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
     };
     // Issue 432: a pending merge lands only on the person's key, never on an answer.
     if kind == "merge" {
+        if let Some((e, _)) = merge_entry(w, id).map_err(internal)?
+            && e.context.hand()
+        {
+            return Err(hand_refusal(id, &e.context));
+        }
         return Err(refuse(
             ErrorKind::Denied,
             format!(
@@ -3332,6 +3337,12 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
              WHERE id = ?2",
             params![outcome, run],
         )?;
+        // Issue 1447: nobody merges the pull request of an abandoned run.
+        if outcome == "abandoned" {
+            withdraw_hand_merges(w, "the run was closed as abandoned", |e| {
+                e.run_task.as_deref() == Some(task)
+            })?;
+        }
         // A launch under way would start a worker for a closed run (as `down` fails them).
         w.conn().execute(
             "UPDATE run_launch SET stage = 'failed', failed_reason = 'makiba close'
@@ -6219,6 +6230,81 @@ impl Door {
         let mut pending_id = None;
         // Issue 843: edited tests the person approved at design are no stop of their own.
         let stop_edited: &[String] = if designed.is_some() { &[] } else { &edited };
+        // Issue 1447: the cause of a refusal only the person's own merge on GitHub passes, at the
+        // recorded head whose CI and diff review passed (`belt::WEB_UI_ONLY`'s test, and a
+        // protected path changed): it asks for that merge. A range's edited tests ask their own
+        // question, whose yes lands them.
+        let recorded = match super::belt::recorded_head(w, &repo, pr) {
+            Ok(h) => h.as_deref() == Some(head.as_str()),
+            Err(e) => {
+                let _ = w.rollback();
+                return Err(internal(e));
+            }
+        };
+        let cause = event.as_ref().and_then(|v| {
+            let clear = !allow
+                && recorded
+                && now.latest_ci.as_ref() == Some(&("passed".to_string(), head.clone()))
+                && review.as_ref().is_some_and(|rv| rv["state"] == "passed")
+                && payload["merge_order"].is_null()
+                && (language.is_empty() || language_ok.is_some())
+                && (failures.is_empty() || approved_in.is_some());
+            match (verdict.as_str(), v.result.as_str()) {
+                _ if !clear => None,
+                ("no_manifest", "no_manifest") => Some("no_test"),
+                ("tests_edited", "passed" | "no_manifest") if range.is_none() => {
+                    Some("tests_edited")
+                }
+                ("rejected", _) if v.owner_lift => Some("approved_changed"),
+                ("rejected", _) if v.protected_path => Some("protected_path"),
+                _ => None,
+            }
+        });
+        let hand = match (now.task.as_deref(), cause) {
+            (Some(task), Some(cause)) => Some(super::belt::HandMerge {
+                task,
+                repo: &repo,
+                pr,
+                head: &head,
+                cause,
+                reason: &reason,
+                by: "makibad",
+                gate_event: Some(event_id),
+            }),
+            _ => None,
+        };
+        // A request for this head goes once the gate allows it, and makibad's own when the gate
+        // refuses it for another cause (a read that failed says nothing).
+        let gone = if allow {
+            withdraw_hand_merges(w, "the gate allows that head", |e| {
+                e.of(&repo, pr) && e.context.head() == Some(head.as_str())
+            })
+        } else if hand.is_none() && verdict != "unavailable" {
+            withdraw_hand_merges(w, "the gate refuses that head for another cause", |e| {
+                e.of(&repo, pr)
+                    && e.context.head() == Some(head.as_str())
+                    && e.context.by() == Some("makibad")
+            })
+        } else {
+            Ok(())
+        };
+        if let Err(e) = gone {
+            let _ = w.rollback();
+            return Err(internal(format!(
+                "the hand-merge request could not be withdrawn: {e}"
+            )));
+        }
+        if let Some(h) = hand.as_ref().filter(|_| range.is_none()) {
+            match super::belt::hand_alone(w, h) {
+                Ok(id) => pending_id = Some(id),
+                Err(e) => {
+                    let _ = w.rollback();
+                    return Err(internal(format!(
+                        "the hand-merge request could not be recorded: {e}"
+                    )));
+                }
+            }
+        }
         if let Some(t) = now.task.as_deref().filter(|_| range.is_some())
             && (!allow || !stop_edited.is_empty() || !lists.is_empty())
         {
@@ -6236,21 +6322,19 @@ impl Door {
             };
             // A refusal for the language check asks the gate's own question (Issue 339), so the
             // person's answer to the stop is the approval.
+            let case = Some(verdict.as_str()).filter(|_| passable);
             let asked = match language_q
                 .as_deref()
                 .filter(|_| verdict == "language_check")
             {
                 Some(q) => super::belt::language_stop(w, &stop, q),
+                None if let Some(h) = &hand => super::belt::hand_refused(w, &stop, case, h),
                 // Issue 663: a `tests` stop the person already answered yes at an earlier head.
                 None => match &carried {
                     Some((id, _)) if !stop.refused && !stop.unavailable => {
                         super::belt::tests_carried(w, &stop, *id)
                     }
-                    _ => super::belt::refused_stop(
-                        w,
-                        &stop,
-                        Some(verdict.as_str()).filter(|_| passable),
-                    ),
+                    _ => super::belt::refused_stop(w, &stop, case),
                 },
             };
             let stopped = asked.and_then(|id| super::belt::fill(w, &self.agent).map(|_| id));
@@ -6821,6 +6905,99 @@ struct MergeEntry {
     context: PendingContext,
 }
 
+impl MergeEntry {
+    /// Whether it is about `repo#pr`.
+    fn of(&self, repo: &str, pr: i64) -> bool {
+        self.context.pr() == Some(pr)
+            && self
+                .context
+                .repo()
+                .is_some_and(|r| r.eq_ignore_ascii_case(repo))
+    }
+}
+
+/// The refusal of an answer or an approval of a hand-merge request (Issue 1447).
+fn hand_refusal(id: i64, c: &PendingContext) -> DoorError {
+    refuse(
+        ErrorKind::Denied,
+        c.hand_refusal(id),
+        "the merge closes it; the secretary withdraws it with merge, action withdraw and its id",
+    )
+}
+
+/// The hand-merge requests that wait for the person (Issue 1447), oldest first.
+fn hand_merges(w: &StateWriter) -> rusqlite::Result<Vec<MergeEntry>> {
+    let mut st = w.conn().prepare(
+        "SELECT p.id, r.task_id, p.context_json FROM pending p LEFT JOIN runs r ON r.id = p.run_id
+         WHERE p.kind = 'merge' AND p.status = 'escalated'
+           AND json_extract(p.context_json, '$.hand') = 1
+         ORDER BY p.id",
+    )?;
+    st.query_map([], |r| {
+        Ok(MergeEntry {
+            id: r.get(0)?,
+            run_task: r.get(1)?,
+            context: r.get::<_, PendingContext>(2)?,
+        })
+    })?
+    .collect()
+}
+
+/// makibad's withdrawal of the hand-merge requests `gone` picks, because `why` (Issue 1447), with
+/// a notice to the secretary for each, in the caller's transaction.
+fn withdraw_hand_merges(
+    w: &StateWriter,
+    why: &str,
+    gone: impl Fn(&MergeEntry) -> bool,
+) -> crate::db::Result<()> {
+    let mut any = false;
+    for e in hand_merges(w)?.into_iter().filter(gone) {
+        w.conn().execute(
+            "UPDATE pending SET status = 'withdrawn',
+               context_json = json_set(context_json, '$.withdrawn_by', 'makibad')
+             WHERE id = ?1",
+            [e.id],
+        )?;
+        any = true;
+        let c = &e.context;
+        let head = c.head().unwrap_or_default();
+        let again = if c.by() == Some("makibad") {
+            "when the pull request is ready again, ask again with merge"
+        } else {
+            "if it still needs the person, make it again with merge, action hand"
+        };
+        let body = format!(
+            "makibad withdrew hand-merge request {} ({}#{} at {}): {why}; {again}.",
+            e.id,
+            c.repo().unwrap_or_default(),
+            c.pr_text(),
+            &head[..head.len().min(12)]
+        );
+        match &e.run_task {
+            Some(task) => notice(w, crate::spec::AGENT_SECRETARY, task, &body)?,
+            None => notice_untasked(w, crate::spec::AGENT_SECRETARY, &body)?,
+        };
+    }
+    if any {
+        super::park::settle(w)?;
+    }
+    Ok(())
+}
+
+/// The pull request `repo#pr` was read merged, whatever merged it: its hand-merge requests are
+/// done (Issue 1447), in the caller's transaction.
+pub(super) fn hand_merged(w: &StateWriter, repo: &str, pr: i64) -> crate::db::Result<()> {
+    for e in hand_merges(w)?.into_iter().filter(|e| e.of(repo, pr)) {
+        w.conn().execute(
+            "UPDATE pending SET status = 'answered', answer = 'merged', answered_by = 'makibad',
+               answered_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+             WHERE id = ?1",
+            [e.id],
+        )?;
+    }
+    Ok(())
+}
+
 /// The pending entry `id` when it is of kind `merge`, whatever its status, and its status.
 fn merge_entry(w: &StateWriter, id: i64) -> rusqlite::Result<Option<(MergeEntry, String)>> {
     w.conn()
@@ -6905,6 +7082,10 @@ pub(super) fn withdraw_merge_entries(
             withdraw_merge_entry(w, &e, why)?;
         }
     }
+    // Issue 1447: the hand-merge requests of the same pull requests.
+    withdraw_hand_merges(w, why, |e| {
+        e.of(repo, pr) && keep_head.is_none_or(|h| e.context.head() != Some(h))
+    })?;
     if others {
         let mut st = w.conn().prepare(
             "SELECT p.id, r.task_id, p.context_json FROM pending p JOIN runs r ON r.id = p.run_id
@@ -6926,6 +7107,9 @@ pub(super) fn withdraw_merge_entries(
         for e in entries {
             withdraw_merge_entry(w, &e, &replaced)?;
         }
+        withdraw_hand_merges(w, &replaced, |e| {
+            e.run_task.as_deref() == Some(task) && !e.of(repo, pr)
+        })?;
     }
     Ok(())
 }
@@ -7555,13 +7739,14 @@ impl Door {
             None | Some(Value::Null) => "request",
             Some(a) => match a.as_str() {
                 Some(
-                    a @ ("request" | "order" | "approve" | "refuse" | "withdraw" | "hold" | "lift"),
+                    a @ ("request" | "order" | "approve" | "refuse" | "withdraw" | "hold" | "lift"
+                    | "hand"),
                 ) => a,
                 _ => {
                     return fail(
                         &w,
                         Err(usage(
-                            "action is request, order, approve, refuse, withdraw, hold or lift",
+                            "action is request, order, approve, refuse, withdraw, hold, lift or hand",
                         )),
                     );
                 }
@@ -7581,7 +7766,7 @@ impl Door {
             "approve" => return self.merge_approve(w, actor, args, idem),
             "refuse" | "withdraw" => return merge_end(&w, actor, role, action, args, idem),
             "order" => return merge_order_set(&w, actor, role, args, idem),
-            "hold" | "lift" => return merge_hold(&w, actor, role, action, args, idem),
+            "hold" | "lift" | "hand" => return merge_hold(&w, actor, role, action, args, idem),
             _ => {}
         }
         let parsed = (|| -> Result<_, DoorError> {
@@ -7896,6 +8081,9 @@ impl Door {
                 )),
             );
         };
+        if entry.context.hand() {
+            return fail(&w, Err(hand_refusal(id, &entry.context)));
+        }
         // A first check: it only saves a gate run; the final transaction decides.
         if status != "open" {
             return fail(&w, Err(merge_stale(id, &format!("is {status}"))));
@@ -8344,7 +8532,8 @@ fn merge_order_set(
 
 /// `merge hold` and `merge lift` (Issue 844, docs/design/auto-merge.md section 4), the secretary
 /// or the person: a hold keeps makibad from asking for the merge of the pull request's newest
-/// recorded head itself while it stands; a lift ends the hold that stands.
+/// recorded head itself while it stands; a lift ends the hold that stands. `merge hand` (Issue
+/// 1447): a hold, and a hand-merge request to the person at that head.
 fn merge_hold(
     w: &StateWriter,
     actor: &str,
@@ -8373,6 +8562,11 @@ fn merge_hold(
         if action == "hold" && reason.is_none() {
             return Err(usage(
                 "the argument reason (why the pull request is held) is missing",
+            ));
+        }
+        if action == "hand" && reason.as_ref().is_none_or(|r| r.lines().count() != 1) {
+            return Err(usage(
+                "the argument reason (one line: why the person must merge the pull request by hand) is missing",
             ));
         }
         Ok((repo.to_string(), pr, reason))
@@ -8404,7 +8598,19 @@ fn merge_hold(
         };
         let standing = super::auto_merge::standing_hold(w.conn(), &f.task, &repo, pr, &head)?;
         let short = &head[..head.len().min(7)];
-        if action == "hold" {
+        if action == "hand"
+            && let Some(a) = act_awaiting(w.conn(), &repo, pr)?
+        {
+            return Ok(Err(refuse(
+                ErrorKind::Conflict,
+                format!(
+                    "{repo}#{pr} has a merge act of makibad awaiting its landing (attempt {}); nothing was recorded",
+                    a.attempt
+                ),
+                "wait for its landing, or for the queue to drop it",
+            )));
+        }
+        if action != "lift" {
             let hold = match standing {
                 Some(id) => id,
                 None => {
@@ -8431,6 +8637,23 @@ fn merge_hold(
                     id
                 }
             };
+            if action == "hand" {
+                let h = super::belt::HandMerge {
+                    task: &f.task,
+                    repo: &repo,
+                    pr,
+                    head: &head,
+                    cause: "told",
+                    reason: reason.as_deref().unwrap_or_default(),
+                    by: actor,
+                    gate_event: None,
+                };
+                let (id, _) = super::belt::hand_merge(w, &h, json!({}))?;
+                return Ok(Ok(
+                    json!({"status": "asked", "pending_id": id, "hold": hold, "repo": repo,
+                           "pr": pr, "head": head}),
+                ));
+            }
             return Ok(Ok(
                 json!({"status": "held", "hold": hold, "repo": repo, "pr": pr, "head": head}),
             ));
@@ -8509,6 +8732,11 @@ fn merge_end(
                 "",
             )));
         };
+        // Issue 1447: a hand-merge request has no answer; withdrawn here, it waits escalated.
+        let hand = entry.context.hand();
+        if hand && action == "refuse" {
+            return Ok(Err(hand_refusal(id, &entry.context)));
+        }
         let (to, answer) = if action == "refuse" {
             ("answered", Some("refused"))
         } else {
@@ -8519,11 +8747,14 @@ fn merge_end(
                answered_by = CASE WHEN ?2 IS NULL THEN answered_by ELSE 'person' END,
                answered_at = CASE WHEN ?2 IS NULL THEN answered_at
                                   ELSE strftime('%Y-%m-%dT%H:%M:%fZ','now') END
-             WHERE id = ?3 AND kind = 'merge' AND status = 'open'",
-            params![to, answer, id],
+             WHERE id = ?3 AND kind = 'merge' AND status = ?4",
+            params![to, answer, id, if hand { "escalated" } else { "open" }],
         )?;
         if changed != 1 {
             return Ok(Err(merge_stale(id, "is no longer open")));
+        }
+        if hand {
+            super::park::settle(w)?;
         }
         let c = &entry.context;
         let head = c.head().unwrap_or_default();
@@ -9754,11 +9985,11 @@ fn tool(v: Verb) -> Value {
             &["state", "task"],
         ),
         Verb::Merge => (
-            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Nothing is retried: ask again once the cause is dealt with. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then tells you to post the signed comment exactly and rerun the failed acceptance job, and the next request at that head and method, once CI passed there, lands on that approval. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it. A head makibad told you can be queued and that no merge request named for the set time (MAKIBA_AUTO_MERGE_AFTER_MS, 15 minutes by default) is asked for by makibad itself, through the same gate, and you get a notice afterwards. makibad asks for a head only once: once a merge request that names the head is recorded, yours or its own, makibad does not ask for that head again. When its notice says the gate allowed its request, do not call merge for that head; every other outcome its notice names (pending, refused, unavailable, or a merge act's notice that says refused by GitHub or not known) is yours to act on, as the same answer to your own request would be: nothing asks again for that head unless you do. action hold with repo, pr and reason keeps makibad from asking for the merge of that pull request's newest head itself (for example, to land another one first); the hold ends at action lift (repo, pr, optional reason), at any head recorded after it, a close or a landing. A hold does not stop your own request.",
+            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Nothing is retried: ask again once the cause is dealt with. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then tells you to post the signed comment exactly and rerun the failed acceptance job, and the next request at that head and method, once CI passed there, lands on that approval. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it. A head makibad told you can be queued and that no merge request named for the set time (MAKIBA_AUTO_MERGE_AFTER_MS, 15 minutes by default) is asked for by makibad itself, through the same gate, and you get a notice afterwards. makibad asks for a head only once: once a merge request that names the head is recorded, yours or its own, makibad does not ask for that head again. When its notice says the gate allowed its request, do not call merge for that head; every other outcome its notice names (pending, refused, unavailable, or a merge act's notice that says refused by GitHub or not known) is yours to act on, as the same answer to your own request would be: nothing asks again for that head unless you do. action hold with repo, pr and reason keeps makibad from asking for the merge of that pull request's newest head itself (for example, to land another one first); the hold ends at action lift (repo, pr, optional reason), at any head recorded after it, a close or a landing. A hold does not stop your own request. A refusal only the person's own merge on GitHub passes (no declared test, an edited existing test outside a range, a protected path changed) at a head whose CI and review passed makes a hand-merge request for the person, which the merge closes; tell the person its link. action hand with repo, pr and reason (one line) makes one in any other case the person must merge by hand, at the newest recorded head, with a hold; action withdraw with its id withdraws it.",
             Map::from_iter([
                 (
                     "action".into(),
-                    json!({"type": "string", "enum": ["request", "order", "withdraw", "hold", "lift"]}),
+                    json!({"type": "string", "enum": ["request", "order", "withdraw", "hold", "lift", "hand"]}),
                 ),
                 ("after_pr".into(), json!({"type": "integer"})),
                 ("after_issue".into(), json!({"type": "integer"})),

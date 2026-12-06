@@ -1301,6 +1301,155 @@ pub(super) fn stop(w: &StateWriter, s: &Stop) -> Result<(i64, bool)> {
     Ok((id, true))
 }
 
+/// Issue 1447: a request that the person merge a pull request by hand in the GitHub web UI, because
+/// makibad cannot land it: a pending entry of kind `merge`, `escalated` at once, whose context
+/// holds `hand`. It has no yes or no; the merge closes it (`door::hand_merged`).
+pub(super) struct HandMerge<'a> {
+    pub(super) task: &'a str,
+    pub(super) repo: &'a str,
+    pub(super) pr: i64,
+    pub(super) head: &'a str,
+    /// `no_test`, `tests_edited`, `protected_path`, `approved_changed`, or `told` (the secretary's).
+    pub(super) cause: &'a str,
+    /// The gate's reason, or the secretary's one line.
+    pub(super) reason: &'a str,
+    /// `makibad`, or the actor that told it.
+    pub(super) by: &'a str,
+    pub(super) gate_event: Option<i64>,
+}
+
+impl HandMerge<'_> {
+    /// The line every view of the entry shows.
+    fn question(&self) -> String {
+        let why = if self.cause == "told" {
+            sentence(self.reason)
+        } else {
+            crate::screen::Words::new("en").get(&format!("hand.{}", self.cause))
+        };
+        format!(
+            "Merge {repo}#{pr} at {} yourself on GitHub: {why} https://github.com/{repo}/pull/{pr}",
+            &self.head[..self.head.len().min(12)],
+            repo = self.repo,
+            pr = self.pr,
+        )
+    }
+}
+
+/// Write the hand-merge request `h` in the caller's transaction, with the keys of `more` in its
+/// context; one for each pull request and head. One still escalated takes this reading in place.
+/// One the secretary or the person withdrew, one the pull request's merge closed and one whose
+/// case (`key`) the person passed stand: makibad makes no other. Returns the entry's id, and
+/// whether it is new.
+pub(super) fn hand_merge(w: &StateWriter, h: &HandMerge, more: Value) -> Result<(i64, bool)> {
+    let mut context = json!({
+        "hand": true, "by": h.by, "repo": h.repo, "pr": h.pr, "head": h.head, "cause": h.cause,
+        "reason": h.reason, "gate_event": h.gate_event,
+    });
+    if let (Value::Object(c), Value::Object(m)) = (&mut context, &more) {
+        c.extend(m.clone());
+    }
+    type Newest = (i64, String, Option<String>, Option<String>, Option<String>);
+    let newest: Option<Newest> = w
+        .conn()
+        .query_row(
+            "SELECT id, status, json_extract(context_json, '$.withdrawn_by'),
+                    json_extract(context_json, '$.key'), answer
+             FROM pending WHERE kind = 'merge' AND json_extract(context_json, '$.hand') = 1
+               AND lower(json_extract(context_json, '$.repo')) = lower(?1)
+               AND json_extract(context_json, '$.pr') = ?2
+               AND json_extract(context_json, '$.head') = ?3
+             ORDER BY id DESC LIMIT 1",
+            params![h.repo, h.pr, h.head],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    if let Some((id, status, withdrawn_by, key, answer)) = newest {
+        let stands = match status.as_str() {
+            "escalated" => {
+                // A null in the patch takes the key away (a case the gate gives no more).
+                w.conn().execute(
+                    "UPDATE pending SET question = ?1, context_json = json_patch(context_json, ?2)
+                     WHERE id = ?3",
+                    params![h.question(), context.to_string(), id],
+                )?;
+                true
+            }
+            "withdrawn" => h.by == "makibad" && withdrawn_by.as_deref() != Some("makibad"),
+            _ => {
+                h.by == "makibad"
+                    && (answer.as_deref() == Some("merged")
+                        || (key.is_some() && key.as_deref() == context["key"].as_str()))
+            }
+        };
+        if stands {
+            return Ok((id, false));
+        }
+    }
+    w.conn().execute(
+        "INSERT INTO pending (run_id, kind, question, context_json, status)
+         VALUES ((SELECT id FROM runs WHERE task_id = ?1), 'merge', ?2, json_patch('{}', ?3),
+                 'escalated')",
+        params![h.task, h.question(), context.to_string()],
+    )?;
+    Ok((w.conn().last_insert_rowid(), true))
+}
+
+/// The hand-merge request `h` outside a range: the entry, and a notice to the secretary.
+pub(super) fn hand_alone(w: &StateWriter, h: &HandMerge) -> Result<i64> {
+    let (id, new) = hand_merge(w, h, json!({}))?;
+    if new {
+        super::door::notice(
+            w,
+            crate::spec::AGENT_SECRETARY,
+            h.task,
+            &format!(
+                "A hand-merge request, pending entry {id}: {} Put it to the person with its link; the merge closes it.",
+                h.question()
+            ),
+        )?;
+    }
+    Ok(id)
+}
+
+/// The hand-merge request `h` in the place of the stop `s` of line `gate` (Issue 1447): its entry
+/// keeps the stop's range, key and case, and `belt_stopped` and the notice are the stop's.
+fn hand_stop(w: &StateWriter, s: &Stop, h: &HandMerge) -> Result<i64> {
+    let to: Option<String> = w.conn().query_row(
+        "SELECT approved_by FROM ranges WHERE id = ?1",
+        [s.range],
+        |r| r.get(0),
+    )?;
+    let to = to.unwrap_or_else(|| crate::spec::AGENT_PERSON.to_string());
+    let (id, new) = hand_merge(
+        w,
+        h,
+        json!({"range_id": s.range, "to": to, "stop_line": s.line, "key": s.key,
+               "pass": s.more["pass"]}),
+    )?;
+    if new {
+        event(
+            w,
+            "belt_stopped",
+            "makibad",
+            s.task,
+            json!({"range_id": s.range, "task_id": s.task, "line": s.line,
+                   "reason": h.question(), "pending_id": id}),
+        )?;
+        super::door::notice(
+            w,
+            crate::spec::AGENT_SECRETARY,
+            h.task,
+            &format!(
+                "A stop on the belt (range {}, line {}), a hand-merge request, pending entry {id}: {} Put it to the person with its link; the merge closes it.",
+                s.range,
+                s.line,
+                h.question()
+            ),
+        )?;
+    }
+    Ok(id)
+}
+
 /// The range a run's range answers to now: itself while it has not ended, else the range that
 /// replaced it (and so on). A run keeps the range it was dispatched under, and counts for the
 /// one that replaced it; a pause for what that run did pauses that one.
@@ -1513,6 +1662,17 @@ pub(super) fn refused_stop(
     gate_stop_asking(w, s, None, None, verdict)
 }
 
+/// Issue 1447: `refused_stop` of a refusal only the person's own merge passes: the hand-merge
+/// request `hand` is written in the place of the question.
+pub(super) fn hand_refused(
+    w: &StateWriter,
+    s: &GateStop,
+    verdict: Option<&str>,
+    hand: &HandMerge,
+) -> Result<Option<i64>> {
+    gate_stop_with(w, s, None, None, verdict, Some(hand))
+}
+
 /// The newest person's `stop_passed` of the gate with `case_sum` that a `stop_pass_used` claimed,
 /// in the caller's transaction (Issue 948).
 fn claimed_pass(w: &StateWriter, case_sum: &str) -> Result<Option<i64>> {
@@ -1554,6 +1714,17 @@ fn gate_stop_asking(
     language: Option<&str>,
     carried: Option<i64>,
     verdict: Option<&str>,
+) -> Result<Option<i64>> {
+    gate_stop_with(w, s, language, carried, verdict, None)
+}
+
+fn gate_stop_with(
+    w: &StateWriter,
+    s: &GateStop,
+    language: Option<&str>,
+    carried: Option<i64>,
+    verdict: Option<&str>,
+    hand: Option<&HandMerge>,
 ) -> Result<Option<i64>> {
     let Some(range) = range_of(w, s.task)? else {
         return Ok(None);
@@ -1785,8 +1956,12 @@ fn gate_stop_asking(
     };
     // Issue 948: a `gate` stop that carries a case is the one refusal of its head; one still
     // escalated for the same pull request and head under another `gate:` key asks about a reason
-    // the gate no longer gives, and is withdrawn.
-    if made.line == "gate" && made.key.starts_with("gate:") && made.key.contains('#') {
+    // the gate no longer gives, and is withdrawn. Issue 1447: a hand-merge request stands in the
+    // place of every question of its head (its own entry is none: its `pr` is a number).
+    if hand.is_some()
+        || (made.line == "gate" && made.key.starts_with("gate:") && made.key.contains('#'))
+    {
+        let keep = if hand.is_some() { "" } else { &made.key };
         w.conn().execute(
             "UPDATE pending SET status = 'withdrawn',
                context_json = json_set(context_json, '$.withdrawn_by', 'makibad')
@@ -1798,7 +1973,7 @@ fn gate_stop_asking(
                AND json_extract(context_json, '$.head') = ?3
                AND substr(json_extract(context_json, '$.key'), 1, 5) = 'gate:'
                AND json_extract(context_json, '$.key') != ?4",
-            params![range, subject, s.head, made.key],
+            params![range, subject, s.head, keep],
         )?;
     }
     if made.line == "tests" {
@@ -1815,9 +1990,10 @@ fn gate_stop_asking(
             params![range, subject, s.head, keep],
         )?;
     }
-    let id = match carried {
-        Some(approved) => approved,
-        None => stop(w, &made)?.0,
+    let id = match (carried, hand) {
+        (Some(approved), _) => approved,
+        (None, Some(h)) => hand_stop(w, &made, h)?,
+        (None, None) => stop(w, &made)?.0,
     };
     // The pause is for refusals: an answer that allows (edited tests under human) pauses nothing,
     // and neither does a read of GitHub that failed (Issue 512).
