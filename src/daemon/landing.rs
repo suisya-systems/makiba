@@ -44,13 +44,20 @@ pub const WATCHED: [&str; 3] = ["tools/", ".github/", "tests/common/"];
 /// The paths whose change in a pull request may add or tighten a check that test targets must
 /// pass (Issue 331, docs/design/merge-order.md): `WATCHED`'s folders and the acceptance checker,
 /// which CI takes from the base. A folder ends with `/`; any other entry is one file. The merge
-/// gate holds such a pull request while another open one has a test commit.
-pub const CHECKS: [&str; 4] = [
-    "tools/",
-    ".github/",
-    "tests/common/",
-    "scripts/acceptance-check.sh",
-];
+/// gate holds such a pull request while another open one has a test commit, unless its only check
+/// path is `CHECKER` (`holds_open_tests`, Issue 1419).
+pub const CHECKS: [&str; 4] = ["tools/", ".github/", "tests/common/", CHECKER];
+
+/// The acceptance checker, one of `CHECKS`.
+pub const CHECKER: &str = "scripts/acceptance-check.sh";
+
+/// Whether a pull request whose check paths (each one of `CHECKS` or under it) are `paths` waits
+/// for the other open pull requests' test commits at the merge (Issue 331): when some path is not
+/// the acceptance checker. A change of the checker alone does not wait (Issue 1419, the person's
+/// choice: a test commit it would refuse is rebuilt instead, docs/design/merge-order.md section 7).
+pub fn holds_open_tests(paths: &[String]) -> bool {
+    paths.iter().any(|p| p != CHECKER)
+}
 
 /// Whether `path` is one of `CHECKS` or under one of its folders.
 pub fn is_check_path(path: &str) -> bool {
