@@ -1,11 +1,14 @@
-//! The triage pass (Issue 40, spec section 10): after a close, and at most once per interval,
-//! `makibad` runs the work discovery scan (`crate::work_discovery`) over the active projects and
+//! The triage pass (Issue 40, spec section 10): after a close, and by itself when the newest scan
+//! is old enough (Issue 1451), `makibad` runs the work discovery scan (`crate::work_discovery`) over the active projects and
 //! queues a notice to the secretary when what it found differs from what was last sent.
 //!
-//! Both facts the pass is driven by are rows of `events`, so a restart keeps them: a scan is due
-//! when a `run_closed` is newer than the `through_close_id` of the newest scan that did not fail,
-//! and the newest scan of any status is at least the interval old. A close inside the interval
-//! waits for its end; a close during a scan, or behind a failed or cancelled one, stays due.
+//! The facts the pass is driven by are rows of `events`, so a restart keeps them. A close is
+//! pending when a `run_closed` is newer than the `through_close_id` of the newest scan that did not
+//! fail; its scan is due once the newest scan for a close, of any status, is at least
+//! `$MAKIBA_TRIAGE_INTERVAL_MS` old. A close inside that time waits for its end; a close during a
+//! scan, or behind a failed or cancelled one, stays due. With no close pending, a scan is due when
+//! the newest scan of any kind and status is at least the longer of `$MAKIBA_TRIAGE_EVERY_MS` and
+//! `$MAKIBA_TRIAGE_INTERVAL_MS` old, counted from the newest `dispatcher_started` before the first.
 //!
 //! The reads of GitHub take seconds, so the scan runs on a thread of its own (one at a time); the
 //! loop's thread writes the `work_discovery_scanned` event and the notice, in one transaction. No
@@ -27,6 +30,21 @@ use std::thread::JoinHandle;
 
 /// The default of `$MAKIBA_TRIAGE_INTERVAL_MS`: 30 minutes.
 const DEFAULT_INTERVAL_MS: i64 = 30 * 60 * 1000;
+
+/// The default of `$MAKIBA_TRIAGE_EVERY_MS` (Issue 1451): 30 minutes.
+const DEFAULT_EVERY_MS: i64 = 30 * 60 * 1000;
+
+/// What made a scan due: the `trigger` of its event.
+const CLOSE: &str = "close";
+const INTERVAL: &str = "interval";
+
+/// A scan that is due.
+struct Due {
+    /// `CLOSE` or `INTERVAL`.
+    trigger: &'static str,
+    /// The newest `run_closed`, none when no run was closed yet.
+    through: Option<i64>,
+}
 
 /// What a scan thread hands back.
 struct Outcome {
@@ -55,8 +73,8 @@ struct Built {
 }
 
 struct Job {
-    /// The newest `run_closed` when the scan started.
-    through: i64,
+    /// What made it due, with the newest `run_closed` when the scan started.
+    due: Due,
     free: usize,
     cancel: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -79,22 +97,27 @@ pub struct Triage {
     goals: PathBuf,
     repos_dir: PathBuf,
     interval_ms: i64,
+    every_ms: i64,
     capacity: usize,
     job: Option<Job>,
 }
 
 impl Triage {
-    /// `$MAKIBA_GH`, `$MAKIBA_GOALS_DIR`, `$MAKIBA_TRIAGE_INTERVAL_MS`; `repos_dir` is where a
-    /// project's clone is (its `origin` names the repository when the project has no URL).
+    /// `$MAKIBA_GH`, `$MAKIBA_GOALS_DIR`, `$MAKIBA_TRIAGE_INTERVAL_MS`,
+    /// `$MAKIBA_TRIAGE_EVERY_MS`; `repos_dir` is where a project's clone is (its `origin` names the repository when the project has no URL).
     pub fn from_env(repos_dir: PathBuf, capacity: usize) -> Triage {
+        let ms = |name: &str, default: i64| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(default)
+        };
         Triage {
             gh: super::gh::program(),
             goals: crate::cli::goals_dir(),
             repos_dir,
-            interval_ms: std::env::var("MAKIBA_TRIAGE_INTERVAL_MS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(DEFAULT_INTERVAL_MS),
+            interval_ms: ms("MAKIBA_TRIAGE_INTERVAL_MS", DEFAULT_INTERVAL_MS),
+            every_ms: ms("MAKIBA_TRIAGE_EVERY_MS", DEFAULT_EVERY_MS),
             capacity,
             job: None,
         }
@@ -106,18 +129,18 @@ impl Triage {
                 match job.rx.try_recv() {
                     Ok(o) => job.done = Some(o),
                     Err(TryRecvError::Empty) => return Ok(()),
-                    // Cancelled or crashed: nothing is written, the close stays due.
+                    // Cancelled or crashed: nothing is written, the scan stays due.
                     Err(TryRecvError::Disconnected) => {}
                 }
             }
             if let Some(o) = &job.done {
-                record(w, job.through, job.free, o, &self.goals, &self.repos_dir)?;
+                record(w, &job.due, job.free, o, &self.goals, &self.repos_dir)?;
             }
             if let Some(mut job) = self.job.take() {
                 job.stop();
             }
         }
-        let Some(through) = due(w, self.interval_ms)? else {
+        let Some(due) = due(w, self.interval_ms, self.every_ms)? else {
             return Ok(());
         };
         let free = self.capacity.saturating_sub(super::dispatch::busy(w)?);
@@ -133,16 +156,16 @@ impl Triage {
         let handle = {
             let (gh, goals, repos_dir) =
                 (self.gh.clone(), self.goals.clone(), self.repos_dir.clone());
-            let cancel = Arc::clone(&cancel);
+            let (cancel, trigger) = (Arc::clone(&cancel), due.trigger);
             std::thread::spawn(move || {
                 let mut f = GhFetch { gh, cancel };
-                if let Some(o) = scan(&mut f, &projects, &repos_dir, &goals, free) {
+                if let Some(o) = scan(&mut f, &projects, &repos_dir, &goals, free, trigger) {
                     let _ = tx.send(o);
                 }
             })
         };
         self.job = Some(Job {
-            through,
+            due,
             free,
             cancel,
             handle: Some(handle),
@@ -162,8 +185,9 @@ impl Drop for Triage {
     }
 }
 
-/// The newest `run_closed` id when a scan is due, else `None`.
-fn due(w: &StateWriter, interval_ms: i64) -> Result<Option<i64>> {
+/// The scan that is due, else `None`. A pending close alone decides: an interval scan does not
+/// delay it (Issue 1451).
+fn due(w: &StateWriter, interval_ms: i64, every_ms: i64) -> Result<Option<Due>> {
     let (close, through, age): (Option<i64>, Option<i64>, Option<f64>) = w.conn().query_row(
         "SELECT (SELECT max(id) FROM events WHERE kind = 'run_closed'),
                 (SELECT json_extract(payload_json, '$.through_close_id') FROM events
@@ -175,10 +199,42 @@ fn due(w: &StateWriter, interval_ms: i64) -> Result<Option<i64>> {
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let Some(close) = close.filter(|c| *c > through.unwrap_or(0)) else {
-        return Ok(None);
+    // Each of the two ages below is read only where it decides, not on every tick: the first walks
+    // back over the interval scans since the newest scan for a close.
+    if close.is_some_and(|c| c > through.unwrap_or(0)) {
+        let age: Option<f64> = w
+            .conn()
+            .query_row(
+                "SELECT (julianday('now') - julianday(occurred_at)) * 86400000.0 FROM events
+                  WHERE kind = 'work_discovery_scanned'
+                    AND json_extract(payload_json, '$.trigger') IS NOT 'interval'
+                  ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        return Ok(age.is_none_or(|a| a >= interval_ms as f64).then_some(Due {
+            trigger: CLOSE,
+            through: close,
+        }));
+    }
+    let age = match age {
+        Some(a) => Some(a),
+        None => w
+            .conn()
+            .query_row(
+                "SELECT (julianday('now') - julianday(occurred_at)) * 86400000.0 FROM events
+                  WHERE kind = 'dispatcher_started' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?,
     };
-    Ok(age.is_none_or(|a| a >= interval_ms as f64).then_some(close))
+    let wait = every_ms.max(interval_ms) as f64;
+    Ok(age.is_some_and(|a: f64| a >= wait).then_some(Due {
+        trigger: INTERVAL,
+        through: close,
+    }))
 }
 
 // ---- the scan thread -----------------------------------------------------------------------------
@@ -522,6 +578,7 @@ fn scan(
     repos_dir: &Path,
     goals: &Path,
     free: usize,
+    trigger: &str,
 ) -> Option<Outcome> {
     let (mut repos, mut norepo, mut of) = (Vec::<String>::new(), Vec::new(), Vec::new());
     for (slug, url) in projects {
@@ -578,7 +635,7 @@ fn scan(
         });
         let cfg = ScanConfig {
             free_slots: Some(free as i64),
-            trigger: "close".into(),
+            trigger: trigger.into(),
             ..ScanConfig::default()
         };
         // Ranked with no cut, for the record (Issue 256); the notice's cut is taken from that
@@ -903,7 +960,7 @@ fn ci_line(f: &Value) -> String {
 
 fn record(
     w: &StateWriter,
-    through: i64,
+    due: &Due,
     free: usize,
     o: &Outcome,
     goals: &Path,
@@ -952,7 +1009,7 @@ fn record(
         Err(e) => (json!("error"), json!(0), json!(0), json!(e)),
     };
     let mut payload = json!({
-        "trigger": "close", "status": status, "through_close_id": through,
+        "trigger": due.trigger, "status": status, "through_close_id": due.through,
         "candidate_refs": refs, "diagnostics": diagnostics,
         "candidate_count": count, "truncated_count": cut, "free_workers": free,
         "repos": o.repos, "notified": notify, "error": error,
@@ -975,7 +1032,7 @@ fn record(
                 .split(',')
                 .filter(|l| !l.is_empty())
                 .collect();
-            let mut body = notice(scan, free, o, &seen, goals, repos_dir);
+            let mut body = notice(scan, due.trigger, free, o, &seen, goals, repos_dir);
             for f in &ci_new {
                 body.push('\n');
                 body.push_str(&ci_line(f));
@@ -1157,6 +1214,7 @@ const RECORD_MAX: usize = 100;
 /// scan attached, and the diagnostics not in the last notice (`seen`).
 fn notice(
     scan: &Value,
+    trigger: &str,
     free: usize,
     o: &Outcome,
     seen: &BTreeSet<&str>,
@@ -1166,10 +1224,15 @@ fn notice(
     let arr = |v: &Value| v.as_array().cloned().unwrap_or_default();
     let s = |v: &Value| v.as_str().unwrap_or("").to_string();
     let candidates = arr(&scan["candidates"]);
+    let head = if trigger == INTERVAL {
+        "Triage at its interval"
+    } else {
+        "Triage after a close"
+    };
     let mut out = vec![match candidates.len() {
-        0 => format!("Triage after a close: no candidates (free workers: {free})."),
-        1 => format!("Triage after a close: 1 candidate (free workers: {free})."),
-        n => format!("Triage after a close: {n} candidates (free workers: {free})."),
+        0 => format!("{head}: no candidates (free workers: {free})."),
+        1 => format!("{head}: 1 candidate (free workers: {free})."),
+        n => format!("{head}: {n} candidates (free workers: {free})."),
     }];
     let mut listed: Vec<String> = Vec::new();
     for c in &candidates {
