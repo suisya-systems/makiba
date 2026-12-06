@@ -19,9 +19,9 @@ use crate::db::Result;
 use crate::db::writer::{NewEvent, StateWriter};
 use crate::spec::AGENT_SECRETARY;
 use crate::work_discovery::{self as wd, Fetch, Limits, ScanConfig, Truncation};
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -832,6 +832,132 @@ fn left_out_keys(scan: &Value, built: &[Built]) -> Vec<(String, String)> {
     out
 }
 
+// ---- the heads whose CI failed, then passed after a rerun (Issue 1453) ---------------------------
+
+/// What the key of such a head starts with in the scan's diagnostics.
+const CI_KEY: &str = "ci_passed_after_rerun:";
+
+/// How far back the failed and the passed result are looked for.
+const CI_WINDOW: &str = "-7 days";
+
+/// The heads of `repos` with a failed `ci_completed`, a `ci_rerun` after it and then a passed
+/// `ci_completed`, all in the last 7 days, in the order they passed, each with the newest failed
+/// result before the pass as its evidence. makibad writes these events itself, so their ids are
+/// their order. The failure an `acceptance_approved` of the head answers is not one: that check
+/// fails by construction until the owner approves it, and then passes.
+fn ci_passed_after_rerun(c: &Connection, repos: &[String]) -> rusqlite::Result<Vec<Value>> {
+    let mut st = c.prepare(
+        "SELECT kind, occurred_at, payload_json FROM events
+         WHERE kind IN ('ci_completed', 'ci_rerun', 'acceptance_approved')
+           AND julianday(occurred_at) >= julianday('now', ?1)
+         ORDER BY id",
+    )?;
+    let rows = st.query_map([CI_WINDOW], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    // By repository, pull request and head: the failed result, when, and whether it was rerun.
+    let mut failed = HashMap::<(String, i64, String), (Value, String, bool)>::new();
+    let mut out = Vec::new();
+    for row in rows {
+        let (kind, at, text) = row?;
+        let p: Value = serde_json::from_str(&text).unwrap_or_default();
+        let head = match kind.as_str() {
+            "acceptance_approved" => &p["head"],
+            _ => &p["head_oid"],
+        };
+        let (Some(repo), Some(pr), Some(head)) =
+            (p["repo"].as_str(), p["pr"].as_i64(), head.as_str())
+        else {
+            continue;
+        };
+        let repo = repo.to_lowercase();
+        if !repos.contains(&repo) {
+            continue;
+        }
+        let key = (repo, pr, head.to_string());
+        match (kind.as_str(), p["status"].as_str()) {
+            ("ci_rerun", _) => {
+                if let Some(f) = failed.get_mut(&key) {
+                    f.2 = true;
+                }
+            }
+            ("acceptance_approved", _) => {
+                failed.remove(&key);
+            }
+            (_, Some("failed")) => {
+                failed.insert(key, (p, at, false));
+            }
+            (_, Some("passed")) => {
+                if let Some((f, failed_at, true)) = failed.remove(&key) {
+                    let (repo, pr, head) = key;
+                    out.push(json!({
+                        "repo": repo, "pr": pr, "head_oid": head,
+                        "fail_count": f["fail_count"], "total_checks": f["total_checks"],
+                        "run_attempts": f["run_attempts"],
+                        "failed_at": failed_at, "passed_at": at,
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn ci_key(f: &Value) -> String {
+    let s = |k: &str| f[k].as_str().unwrap_or("");
+    format!("{CI_KEY}{}#{}@{}", s("repo"), f["pr"], s("head_oid"))
+}
+
+/// The keys of these heads already in a notice: every notice of the window, not the last one
+/// only, since a scan that could not find a repository lists none of its heads.
+fn ci_told(c: &Connection) -> rusqlite::Result<BTreeSet<String>> {
+    let mut st = c.prepare(
+        "SELECT json_extract(payload_json, '$.diagnostics') FROM events
+         WHERE kind = 'work_discovery_scanned' AND json_extract(payload_json, '$.notified') = 1
+           AND julianday(occurred_at) >= julianday('now', ?1)",
+    )?;
+    let rows = st.query_map([CI_WINDOW], |r| r.get::<_, Option<String>>(0))?;
+    let mut told = BTreeSet::new();
+    for row in rows {
+        let keys = row?.unwrap_or_default();
+        told.extend(
+            keys.split(',')
+                .filter(|k| k.starts_with(CI_KEY))
+                .map(str::to_string),
+        );
+    }
+    Ok(told)
+}
+
+/// The notice's line for such a head.
+fn ci_line(f: &Value) -> String {
+    let s = |k: &str| f[k].as_str().unwrap_or("");
+    let runs: Vec<String> = f["run_attempts"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(run, n)| format!("run {run} attempt {n}"))
+        .collect();
+    let runs = match runs.is_empty() {
+        true => String::new(),
+        false => format!("; {}", runs.join(", ")),
+    };
+    let head = s("head_oid");
+    format!(
+        "CI failed, then passed after a rerun at the same head: {}#{} at {} ({} of {} checks failed{runs}). File an Issue for it with the skill makiba:issue, with --label triage.",
+        s("repo"),
+        f["pr"],
+        &head[..head.len().min(7)],
+        f["fail_count"],
+        f["total_checks"]
+    )
+}
+
 fn record(
     w: &StateWriter,
     due: &Due,
@@ -840,8 +966,10 @@ fn record(
     goals: &Path,
     repos_dir: &Path,
 ) -> Result<()> {
-    let (refs, diag) = keys(o);
-    let diagnostics = diag.join(",");
+    let (refs, mut diag) = keys(o);
+    let ci = ci_passed_after_rerun(w.conn(), &o.repos)?;
+    let told = ci_told(w.conn())?;
+    let ci_new: Vec<&Value> = ci.iter().filter(|f| !told.contains(&ci_key(f))).collect();
     let last: Option<(Option<String>, Option<String>)> = w
         .conn()
         .query_row(
@@ -855,9 +983,22 @@ fn record(
         )
         .optional()?;
     let (last_refs, last_diag) = last.unwrap_or_default();
+    // The rest of the diagnostics is compared without the CI findings (Issue 1453): a new one
+    // notifies by itself, and one that leaves the list as its days pass does not.
+    let last_rest: Option<Vec<&str>> = last_diag.as_deref().map(|d| {
+        d.split(',')
+            .filter(|k| !k.is_empty() && !k.starts_with(CI_KEY))
+            .collect()
+    });
     let changed = last_refs.as_deref() != Some(refs.as_str())
-        || last_diag.as_deref() != Some(diagnostics.as_str());
-    let notify = o.scan.is_ok() && (!refs.is_empty() || !diag.is_empty()) && changed;
+        || last_rest != Some(diag.iter().map(String::as_str).collect());
+    let notify = o.scan.is_ok()
+        && (!ci_new.is_empty() || ((!refs.is_empty() || !diag.is_empty()) && changed));
+    if o.scan.is_ok() {
+        diag.extend(ci.iter().map(ci_key));
+        diag.sort();
+    }
+    let diagnostics = diag.join(",");
     let (status, count, cut, error) = match &o.scan {
         Ok(s) => (
             s["status"].clone(),
@@ -872,6 +1013,7 @@ fn record(
         "candidate_refs": refs, "diagnostics": diagnostics,
         "candidate_count": count, "truncated_count": cut, "free_workers": free,
         "repos": o.repos, "notified": notify, "error": error,
+        "ci_passed_after_rerun": ci,
     });
     if let (Value::Object(p), Value::Object(more)) = (&mut payload, shown(o, goals)) {
         p.extend(more);
@@ -890,7 +1032,11 @@ fn record(
                 .split(',')
                 .filter(|l| !l.is_empty())
                 .collect();
-            let body = notice(scan, due.trigger, free, o, &seen, goals, repos_dir);
+            let mut body = notice(scan, due.trigger, free, o, &seen, goals, repos_dir);
+            for f in &ci_new {
+                body.push('\n');
+                body.push_str(&ci_line(f));
+            }
             super::door::notice_untasked(w, AGENT_SECRETARY, &body)?;
         }
         Ok(())
