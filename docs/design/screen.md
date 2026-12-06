@@ -448,7 +448,7 @@ One point where the owner's words and the record differ: the owner lists "matchi
 | The entry: number, task, age, question | `pending[].id`, `.task_id`, `.created_at`, `.question`, `.status` | Today |
 | The card's one-line heading | The kind of entry and the task's title: for a range's stop, `ranges[].stops[].kind` ("A decision on design", "on scope", ...) and `ranges[].items[].title` by the entry's `task_id`; for another question, "A question" and the task id; for a permission prompt, "A permission prompt" and the task id. Never a cut copy of the question | Today (a title for a task outside a range is missing, section 6: `runs[].title`) |
 | Background, what each answer does, the recommendation and why | `pending[].context.background`, `.if_yes`, `.if_no`, `.recommend`, `.why` | Today |
-| Which answer is the recommended one (the highlighted box) | `ranges[].stops[].recommend_answer`, by the entry's id | Today for a range's stop; for other entries the recommendation is shown as text only |
+| Which answer is the recommended one (the highlighted box) | `ranges[].stops[].recommend_answer`, by the entry's id; for another entry its own `pending[].recommend_answer` (Issue 1416) | Today, for every entry that was added with one |
 | Its range and stop line | `pending[].stop_line`, `.range_id`, `.to` | Today (belt step 5, Issue 248) |
 | A permission prompt | `pending[].kind`; first line only, no context (the read surface shows no more) | Today; the row says "a permission prompt, no context recorded" |
 
