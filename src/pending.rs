@@ -30,6 +30,7 @@ impl PendingContext {
         "range_id",
         "reason",
         "recommend",
+        "recommend_answer",
         "repo",
         "requested_by",
         "stop_line",
