@@ -91,11 +91,11 @@ The owner's decision on the conversation region (screen.md section 3.4) adds act
 
 | Control | Vector | Before it is done | Undo from the screen |
 | --- | --- | --- | --- |
-| Open the conversation | None. The panel opens at half, and the input moves to the secretary's terminal. | A click, or Enter on the line. | Close the conversation. |
-| Close the conversation, or the herdr-app pane's own controls | None. The panel folds to its line, and the input goes back where it was. Escape does not close it: inside the panel it goes to the terminal as it is, and interrupts the secretary's turn. | A click. | Open the conversation. |
-| Half the column, Whole column | None. The panel changes between its two sizes. | A click. | The other size. |
-| Discuss it first | None. It opens the panel at half, moves the input to the terminal and marks the card "Discussing". It puts nothing into the input in the first build. | A click. | Close the conversation. |
-| Ask to change it | None. It works as "Discuss it first" does, without the card's mark: it opens the panel at half and moves the input to the terminal. It puts nothing into the input in the first build, and it sends no sentence (the owner, 2026-11-29). | A click. | Close the conversation. |
+| Open the conversation | None. The panel opens at a quarter, and the input moves to the secretary's terminal. | A click, or Enter on the line. | Close. |
+| Close, or the herdr-app pane's own controls | None. The panel folds to its line, and the input goes back where it was. Escape does not close it: inside the panel it goes to the terminal as it is, and interrupts the secretary's turn. | A click. | Open the conversation. |
+| Quarter, Half, Whole | None. The panel changes between its three sizes. | A click. | Another size. |
+| Discuss it first | None. It opens the panel at a quarter, moves the input to the terminal and marks the card "Discussing". It puts nothing into the input in the first build. | A click. | Close. |
+| Ask to change it | None. It works as "Discuss it first" does, without the card's mark: it opens the panel at a quarter and moves the input to the terminal. It puts nothing into the input in the first build, and it sends no sentence (the owner, 2026-11-29). | A click. | Close. |
 
 The screen types nothing into the secretary's terminal, as section 3, outcome C, requires (the person, 2026-11-29). Neither input herdr offers today could put "Question N: " or "About approved work #N: " safely. `terminal.send` presses Enter, so it would send the text. `terminal.keys` delivers after a few seconds of quiet and does not refuse a waiting dialog, so a permission prompt or the person's own typing could take the keys. When herdr has an input that does not press Enter and checks, as it delivers, that the terminal is at its text prompt with no draft, the number is put then (screen.md 3.4): built from the number only, and never followed by Enter.
 
