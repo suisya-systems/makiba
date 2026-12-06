@@ -177,7 +177,7 @@ fn assert_given_the_order(argv: &[String], brief: &str) {
         "is test-first, whether or not its brief says so, and whatever commit form the repository's own instructions ask for",
         "See the test fail without the change and pass with it",
         "The first commit of your branch is the test alone",
-        "`Acceptance-Test: <path>`",
+        "`Acceptance-Test: <path>` for each of these files (a helper or data file under `tests/common/` or `tests/fixtures/` needs none; a test there does)",
         "`report` `done` with \"test commit\", its full id",
         "Commit the change only once the secretary tells you that CI failed at the test commit",
         "never change the declared tests, a file the test commit changed, the test setup",
@@ -324,7 +324,7 @@ fn the_secretary_tells_the_person_what_is_left_of_a_branch_pushed_out_of_order()
         &[
             "unless the change is one the gate lets through without one: every changed file is Markdown or under `docs/`, or it is test-only, or refactor-only as its passed diff review was asked to check (Issue 1103)",
             "cannot be mended once pushed",
-            "land it without that proof (`makiba merge approve <id>` under `human`, the GitHub web UI under `acceptance`), or have it built again test-first as a new task",
+            "land it without that proof (under `human`, when they choose this, you call merge for it in spite of this line and they run `makiba merge approve <id>` for the entry it makes; under `acceptance`, they merge it in the GitHub web UI), or have it built again test-first as a new task",
         ],
     );
 }
