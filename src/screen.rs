@@ -602,7 +602,8 @@ fn project_rows(c: &Ctx, ranges: &Value, failures: &Value) -> Value {
 /// model gives its words (`sent_only`, `sent`) and those of a line sent or not sent
 /// (`sent_text`, `send_failed`, with `{text}` left for the frame to fill with the line); the
 /// frame decides when to show them. Both forms also give the panel's words (`open`, `close`,
-/// `size_half`, `size_whole`, and `in_terminal` where no terminal is beside the screen).
+/// `size_quarter`, `size_half`, `size_whole`, and `in_terminal` where no terminal is beside the
+/// screen).
 fn conv(c: &Ctx, answers: &Value) -> Value {
     let open = answers["with_secretary"].as_u64().unwrap_or(0);
     let with = if open > 0 {
@@ -666,6 +667,7 @@ fn conv_words(c: &Ctx, state: Value, with: Value, where_words: Value) -> Value {
            "sent_text": c.w.get("conv.sent_text"),
            "send_failed": c.w.get("conv.send_failed"),
            "open": c.w.get("conv.open"), "close": c.w.get("conv.close"),
+           "size_quarter": c.w.get("conv.size_quarter"),
            "size_half": c.w.get("conv.size_half"), "size_whole": c.w.get("conv.size_whole"),
            "in_terminal": c.w.get("conv.in_terminal")})
 }
