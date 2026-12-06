@@ -50,6 +50,7 @@ notready.goals_error	ゴールを読み取れない
 notready.no_repo	リポジトリが未登録
 notready.unreadable	待ち先の書き方が間違っている
 notready.goal_unreadable	ゴールの書き方が間違っている
+notready.built	完了済み（閉じ忘れ）
 issues.unchecked	未確認のプロジェクト {n} 件
 tab.failures	失敗
 tab.approved_items	承認済みの全件
