@@ -44,6 +44,7 @@ pub mod review;
 pub mod review_rules;
 pub mod run_repo;
 pub mod secretary;
+pub mod setup;
 pub mod snapshot;
 pub mod suite;
 mod tick;

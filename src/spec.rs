@@ -515,6 +515,7 @@ pub enum Verb {
     Screen,
     Pass,
     Restart,
+    Setup,
 }
 
 impl Verb {
@@ -553,6 +554,7 @@ impl Verb {
         Verb::Screen,
         Verb::Pass,
         Verb::Restart,
+        Verb::Setup,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -591,6 +593,7 @@ impl Verb {
             Verb::Screen => "screen",
             Verb::Pass => "pass",
             Verb::Restart => "restart",
+            Verb::Setup => "setup",
         }
     }
 }

@@ -56,6 +56,7 @@ fn main() -> ExitCode {
         Command::ApprovalKey { make: true, .. } => makiba::up::approval_key_make_main(),
         Command::ApprovalKey { make: false, .. } => makiba::cli::approval_key_main(),
         Command::Restart => makiba::restart::main(),
+        Command::Setup { repo, slug } => makiba::cli::setup_main(&repo, slug.as_deref()),
         other => makiba::cli::main(other),
     }
 }
