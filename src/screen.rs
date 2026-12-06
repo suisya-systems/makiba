@@ -1589,6 +1589,7 @@ fn notready_words(c: &Ctx, kind: &str) -> String {
         "no_repository" => "notready.no_repo",
         "dependency_unreadable" => "notready.unreadable",
         "goal_clause_unreadable" => "notready.goal_unreadable",
+        "built_by_merged_pr" => "notready.built",
         other => return other.to_string(),
     };
     c.w.get(key)
