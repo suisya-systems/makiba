@@ -215,6 +215,28 @@ pub fn on_path(name: &str) -> Option<PathBuf> {
         .and_then(|p| std::path::absolute(p).ok())
 }
 
+/// The line that names the programs Claude Code's sandbox needs on Linux and this process's `PATH`
+/// does not hold (Issue 1459): without them an agent's `failIfUnavailable` ends it at its start.
+/// `None` when both are found, and on another system, whose sandbox needs neither.
+pub fn sandbox_missing() -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let missing: Vec<String> = [("bwrap", "bubblewrap"), ("socat", "socat")]
+        .into_iter()
+        .filter(|(program, _)| on_path(program).is_none())
+        .map(|(program, package)| format!("{program} (package {package})"))
+        .collect();
+    (!missing.is_empty()).then(|| {
+        format!(
+            "sandbox: not found on this shell's PATH: {}. An agent's sandbox needs both bwrap and \
+             socat: the secretary and workers cannot start where one is missing. Install what is \
+             missing, then run makiba up",
+            missing.join(", ")
+        )
+    })
+}
+
 /// The conversation id makiba names for the launch `spawn` (Issue 41): a version 4 UUID made from
 /// the SHA-256 of the spawn id, so it needs no store until the launch is verified.
 pub fn session_id(spawn: &str) -> String {
