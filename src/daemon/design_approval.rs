@@ -104,18 +104,36 @@ fn overlaps(a: &str, b: &str) -> bool {
     a == b || (a.ends_with('/') && b.starts_with(a)) || (b.ends_with('/') && a.starts_with(b))
 }
 
-/// Whether `path` touches a trust boundary under `list`; `existing_test` says whether a path the
-/// gate counts as a test is held by the base.
+/// Whether `path` touches a trust boundary under `list`; `existing_test` says whether `path` is,
+/// or (a folder) holds, an existing test.
 fn touches(path: &str, list: &[String], existing_test: &dyn Fn(&str) -> bool) -> bool {
     BUILT_IN.iter().any(|b| overlaps(b, path))
         || list.iter().any(|e| overlaps(e, path))
-        || (gate::is_test(path) && existing_test(path))
+        || existing_test(path)
 }
 
-/// Whether `base` holds `path` (a file or a folder).
-fn held(repo: &Path, base: &str, path: &str) -> bool {
-    let p = path.strip_suffix('/').unwrap_or(path);
-    git(repo, &["cat-file", "-e", &format!("{base}:{p}")]).is_some()
+/// Whether `path` is a test the gate counts as one that `base` holds, or, for a folder (ending in
+/// `/`), whether `base` holds such a test under it. A tree that cannot be read counts as holding
+/// one (the person is asked).
+fn existing_test(repo: &Path, base: &str, path: &str) -> bool {
+    match path.strip_suffix('/') {
+        None => {
+            gate::is_test(path)
+                && git(repo, &["cat-file", "-e", &format!("{base}:{path}")]).is_some()
+        }
+        Some(dir) => {
+            match git(
+                repo,
+                &["ls-tree", "-r", "-z", "--name-only", base, "--", dir],
+            ) {
+                Some(out) => out
+                    .split(|b| *b == 0)
+                    .filter(|n| !n.is_empty())
+                    .any(|n| gate::is_test(&String::from_utf8_lossy(n))),
+                None => true,
+            }
+        }
+    }
 }
 
 /// Whether `task` was dispatched `design_first` (Issue 337).
@@ -195,7 +213,7 @@ pub fn decide(c: &Connection, repos: &Path, id: i64) -> rusqlite::Result<Option<
     let Some(list) = trust_list(&repo, base) else {
         return Ok(None);
     };
-    let existing = |p: &str| held(&repo, base, p);
+    let existing = |p: &str| existing_test(&repo, base, p);
     if files.iter().any(|f| touches(f, &list, &existing)) {
         return Ok(None);
     }
@@ -227,8 +245,9 @@ pub fn makibad_only(c: &Connection, task: &str) -> rusqlite::Result<bool> {
 }
 
 /// The push's check for a task whose one design approval is makibad's: why the branch at `sent`
-/// may not go to origin, or `None`. Every path it changes against `base` (renames at both ends),
-/// and every existing test the gate finds edited, is judged as `decide` judges a listed file.
+/// may not go to origin, or `None`. Every path it changes against `base` (renames at both ends) is
+/// judged as `decide` judges a listed file, an existing test included whatever the test commit
+/// declares; and every test the gate finds edited (unit tests in a source file) touches too.
 pub fn push_refusal(repo: &Path, base: &str, sent: &str) -> Option<String> {
     let nothing = "; nothing was pushed";
     let Some(list) = trust_list(repo, base) else {
@@ -256,7 +275,7 @@ pub fn push_refusal(repo: &Path, base: &str, sent: &str) -> Option<String> {
         .split(|b| *b == 0)
         .filter(|p| !p.is_empty())
         .map(|p| String::from_utf8_lossy(p).into_owned())
-        .filter(|p| touches(p, &list, &|_| false))
+        .filter(|p| touches(p, &list, &|p| existing_test(repo, base, p)))
         .collect();
     let manifest = match gate::find_manifest(repo, base, sent) {
         Ok(m) => m,

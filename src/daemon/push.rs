@@ -347,13 +347,7 @@ fn work(places: &Places, j: &Job) -> Outcome {
                 test_commit,
             })
         }
-        Some(base) => {
-            if j.before.makibad_approved {
-                let judged = judged_base(&repo, j)?;
-                approved_changes(&repo, j, &judged, &head)?;
-            }
-            update(&repo, j, base, &head).map(|d| judged_merge(&repo, j, base, d))
-        }
+        Some(base) => update(&repo, j, base, &head).map(|d| judged_merge(&repo, j, base, d)),
     }
 }
 
@@ -670,6 +664,9 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
     }
     let judged = judged_base(dir, j)?;
     before_ci(dir, j, &judged, &new)?;
+    // Issue 1422: the head that goes, the merge included (a base other than the default branch
+    // can bring changes of its own).
+    approved_changes(dir, j, &judged, &new)?;
     push_head(dir, &new, &j.branch).map_err(|e| {
         format!("the merged head {new} was not pushed: {e}; nothing changed at origin, update or push again")
     })?;

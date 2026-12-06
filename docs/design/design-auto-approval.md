@@ -30,7 +30,7 @@ The worker's claim is only the list; whether a listed path is a trust boundary i
 A listed path touches a trust boundary when any of these holds, read at the base of the design round (`codex_round_started.base`) in the project's clone (makibad's own repository under `repos/`, never the worker's folder):
 
 - it is under `.github/`, `.claude/`, or is `.mcp.json` (built in, for every project);
-- it is a test the gate counts as one (`gate::is_test`, made `pub(crate)`) that the base holds: an existing test (a new test file is not);
+- it is a test the gate counts as one (`gate::is_test`, made `pub(crate)`) that the base holds: an existing test (a new test file is not); a listed folder touches when the base holds such a test anywhere under it (diff review round 1);
 - it matches an entry of the project's trust list, the file `.github/trust-paths` at that base: one entry per line, a path or a folder ending in `/`, `#` lines and blank lines ignored; any other line makes the whole file unreadable.
 
 A project whose base has no `.github/trust-paths`, or one that cannot be read, gets no approval by makibad at all: every design goes to the person, as today (fail closed). The file is itself under `.github/`, so a design that changes it goes to the person.
@@ -55,6 +55,8 @@ The record's life: created only by `escalate` of a design entry (no other verb a
 ### 2.4 The check at the push (the binding)
 
 The push is the last point where an order can still be fixed (lesson guard-irreversible-order-at-the-last-repairable-point). In `push.rs` fn `work`, on both entry points that send a branch to origin (`push`, and `update` which merges the base and pushes), before anything is sent: when the task's design approvals are makibad's only (an entry answered `yes` by `makibad`, and no design entry answered `yes` by the person or the operator), the paths the branch changes against the judged base (`git diff --no-renames --name-only -z <judged base>...<head sent>`, read NUL by NUL, so a merge of the base brings nothing and a rename is reported at both its source and its destination, as `gate.rs` reads diffs; design review finding 2) are judged by the same rule as 2.2 (the trust list read at the judged base; an existing test is one the gate's `edited_tests` reports, as the gate reads it). Any path that touches a trust boundary refuses the push, nothing is sent, and the refusal names the paths and says: the design was approved by makibad on files that did not include them; add the design question with pending add, stop_kind design, escalate it, and the person answers yes. A project without a readable trust list refuses too (fail closed), for a task with a makibad approval only. (A push refusal is a `commands` row finished failed with this message, as every push refusal is; no new event.)
+
+As built (diff review round 1): `update` judges the head it pushes, the merge with its base included, right before the push (a base other than the default branch can bring changes of its own), not the worktree's head before the merge; and the push judges an existing test by the paths the branch changes, whatever the test commit declares, besides the gate's `edited_tests` (which leaves out the paths a test commit changes, and reads unit tests in a source file).
 
 ### 2.5 Files
 
