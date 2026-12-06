@@ -250,6 +250,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.knowledge",
     "$.landed",
     "$.landed_event",
+    "$.lane",
     "$.language_check",
     "$.language_check.approved",
     "$.limit",

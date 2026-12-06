@@ -446,3 +446,15 @@ Departures from section 7, decided with the secretary's answer of 2026-11-26:
 - The test is `tests/belt_read.rs` with a table of its own, not new rows of `tests/read_surface.rs`.
 
 Not changed: `ranges[].items[].why` of a waiting item still names the oldest escalated entry, while `belt[]` names the newest stop; `runs[].waiting.issues` and the stage `waits_landing #<n>` still name the whole set of the dispatch. The text of `makiba status` does not show the belt.
+
+## 12. The triage lane (Issue 1430, slice 1)
+
+The person asked for one worker of its own that picks work by itself and keeps implementing it, toward the goals they wrote, with no approval per task; a stop still stops. It is off unless the person turns it on: a triage lane is a range the person alone proposes (`makiba range propose --lane triage`, with their own key) and approves. The secretary never proposes, approves or resumes one; it may pause or end one, as any range.
+
+- Side by side: a project has at most one active ordinary range and one active lane; each approval or resume replaces only its own kind.
+- One worker on top: the lane's worker is outside `max_concurrent_workers` and the triage's free workers. It is held by the lane count of the project (every lane range of it, ended ones too, so a lane ended by hand leaves its task to finish before the next lane takes one).
+- A stop holds the task, not the lane: a task waiting for the person does not count, and the lane takes its next candidate. Every task, follow-ups too, spends `budget_tasks`. The automatic stops of a range are kept. An idle lane is not used up: it waits for a later read.
+- Toward the goal ledger, chosen by makibad's own read: only an Issue whose `Goal clause` names a clause of the project's ledger goes in, by the ledger's order. One with no clause is left out with its reason shown (the person asks the secretary to add the section). The ledger is read once per read; no model reads the open Issues or the ledger, and a worker gets only its one Issue. Nothing that waits for the owner (`Test only:`), is triaged backlog, or names a stop line or an unlisted host goes in unseen.
+- What the person sees: `ranges[].lane`, the left-out reasons `lane (...)`, and in the approval preview `lane: triage (beside the project's range; one worker on top of max_concurrent_workers <n>)` and `works toward: G1 <heading>; ...`.
+
+The mechanism is in spec section 5.8, paragraph "The triage lane". The later slices (the interval scan, dependencies, a check failed then passed, stalls, the screen) are Issues 1451 to 1455.

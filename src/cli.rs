@@ -673,6 +673,11 @@ pub enum Command {
         /// The Claude Code model every task of the range runs on (Issue 1258); none: its default.
         #[arg(long)]
         model: Option<String>,
+        /// triage (the one lane): a triage lane beside the project's range, one worker on top of
+        /// max_concurrent_workers, taking what serves the goal ledger (Issue 1430); the person's.
+        /// The door refuses any other value.
+        #[arg(long)]
+        lane: Option<String>,
         /// Read here; its content travels over the door.
         #[arg(long)]
         brief_head_file: Option<PathBuf>,
@@ -819,6 +824,7 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
             design_ahead,
             design_first,
             model,
+            lane,
             brief_head_file,
             replaces,
             reason,
@@ -856,6 +862,7 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
                 ("reason", reason),
                 ("follow_ups", follow_ups),
                 ("model", model),
+                ("lane", lane),
                 ("approval_mode", shown_mode),
             ] {
                 if let Some(v) = v {
@@ -1224,6 +1231,23 @@ fn approve_preview(id: i64, yes: bool) -> Result<(i64, Result<String, &'static s
     );
     // Issue 1258: the model every task of the range runs on, which the approval fixes.
     println!("Model: {}", range["model"].as_str().unwrap_or("default"));
+    // Issue 1430: a triage lane says so, and names the goals it works toward.
+    if range["lane"] == json!("triage") {
+        // makibad's recorded capacity; else this shell's setting, read as the dispatcher reads it
+        // (`MAKIBA_MAX_CONCURRENT_WORKERS`, default 4), without the dispatcher's database code.
+        let cap = range["slots"]["max_concurrent_workers"]
+            .as_i64()
+            .unwrap_or_else(|| {
+                std::env::var("MAKIBA_MAX_CONCURRENT_WORKERS")
+                    .ok()
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(4)
+            });
+        println!(
+            "lane: triage (beside the project's range; one worker on top of max_concurrent_workers {cap})"
+        );
+        println!("works toward: {}", works_toward(&status, range));
+    }
     println!("On approval: {}", on_approval(&status, range, id));
     // Issue 383: makibad's mode, the one the gate reads; this shell's only beside it. Issue 326:
     // the mode approving this draft fixes, as status shows it for the range.
@@ -1296,7 +1320,10 @@ fn approve_preview(id: i64, yes: bool) -> Result<(i64, Result<String, &'static s
 fn on_approval(status: &Value, range: &Value, id: i64) -> String {
     let all: Vec<&Value> = status["ranges"].as_array().into_iter().flatten().collect();
     let project = &range["project"];
-    let of_project = |r: &&&Value| r["project"] == *project && r["id"] != json!(id);
+    // Issue 1430: a lane and an ordinary range replace only their own kind.
+    let of_project = |r: &&&Value| {
+        r["project"] == *project && r["id"] != json!(id) && r["lane"] == range["lane"]
+    };
     let state = |n: i64| {
         all.iter()
             .find(|r| r["id"] == json!(n))
@@ -1345,6 +1372,35 @@ fn on_approval(status: &Value, range: &Value, id: i64) -> String {
     }
 }
 
+/// The goal ledger's clauses a triage lane works toward (Issue 1430), headings only, in the
+/// ledger's order: `G1 <heading>; G2 <heading>`; or why there are none.
+fn works_toward(status: &Value, range: &Value) -> String {
+    use crate::work_discovery::goals::{GoalStatus, load_goals};
+    let repo = status["projects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| p["slug"] == range["project"])
+        .and_then(|p| p["repo"].as_str());
+    let Some(repo) = repo else {
+        return "no goal ledger (the project has no GitHub repository)".into();
+    };
+    let g = load_goals(&goals_dir(), repo);
+    match g.status {
+        GoalStatus::Ok => g
+            .clauses
+            .iter()
+            .map(|c| format!("{} {}", c.id, c.heading))
+            .collect::<Vec<_>>()
+            .join("; "),
+        GoalStatus::Unset => "no goal ledger".into(),
+        GoalStatus::Error => format!(
+            "the goal ledger cannot be read: {}",
+            g.error.unwrap_or_default()
+        ),
+    }
+}
+
 /// How the preview of an approval or a resume says that range `old`, now `state`, is replaced.
 fn ends_as_replaced(old: i64, state: &str) -> String {
     format!("range {old} ({state}) ends as replaced; its running tasks go on to their own end")
@@ -1389,6 +1445,7 @@ fn on_resume(status: &Value, range: &Value, id: i64) -> String {
         .into_iter()
         .flatten()
         .filter(|r| r["project"] == range["project"] && r["id"] != json!(id))
+        .filter(|r| r["lane"] == range["lane"])
         .filter(|r| r["status"] == "active" || r["status"] == "paused")
         .filter_map(|r| r["id"].as_i64().map(|n| (r["status"] != "active", n)))
         .collect();
