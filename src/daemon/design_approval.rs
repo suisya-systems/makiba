@@ -1,0 +1,326 @@
+//! A design approved by makibad itself (Issue 1422, docs/design/design-auto-approval.md).
+//!
+//! At `pending escalate` of a design entry (`context_json.kind` `design`), makibad answers it
+//! `yes` itself, instead of escalating it to the person, only when all of these hold (`decide`):
+//! the entry names no `edits_tests` and carries no `owner` mark; its task was not dispatched
+//! `design_first`; the task has no design entry makibad answered already; the task's newest design
+//! review round passed with no blocker and no major; that round's note lists the design's files
+//! in the strict form `Files:` then `- <path>` lines (`files_of`); and none of those files touches
+//! a trust boundary (`touches`), read at the round's base in the project's clone. Anything else
+//! escalates as before.
+//!
+//! The worker's list is only a claim: the push of a task whose one design approval is makibad's
+//! judges the branch's real changes by the same rule (`push_refusal`), and refuses a change that
+//! touches a trust boundary, so the person is asked.
+//!
+//! A trust boundary is a path under `.github/` or `.claude/`, `.mcp.json`, an existing test, or an
+//! entry of the project's trust list `.github/trust-paths` at the base. A base without a readable
+//! trust list gives no approval by makibad (fail closed).
+
+use super::gate;
+use super::run_repo;
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+/// The project's trust list, read at a base.
+pub const TRUST_FILE: &str = ".github/trust-paths";
+/// Trust boundaries of every project, whatever its list says.
+const BUILT_IN: &[&str] = &[".github/", ".claude/", ".mcp.json"];
+/// Who answers a design entry it approves itself.
+pub const BY: &str = "makibad";
+
+/// `git -C <repo> <args>` with no hook and no prompt: its output, or `None` when it fails.
+fn git(repo: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["-c", run_repo::HOOKS_OFF])
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
+/// A repository-relative path of plain components, or a folder of them ending in `/`.
+fn plain(p: &str) -> bool {
+    let body = p.strip_suffix('/').unwrap_or(p);
+    !body.is_empty()
+        && !p.starts_with('/')
+        && !p
+            .chars()
+            .any(|c| c.is_whitespace() || "*?[`\\".contains(c) || c.is_control())
+        && body
+            .split('/')
+            .all(|s| !s.is_empty() && s != "." && s != "..")
+}
+
+/// The design's files from its note, in the strict accepted form: exactly one line that is
+/// `Files:` alone, then one or more lines `- <path>` up to the first blank line or the end. Any
+/// other shape is `None` (the person is asked).
+pub fn files_of(note: &str) -> Option<Vec<String>> {
+    let lines: Vec<&str> = note.lines().collect();
+    let heads: Vec<usize> = (0..lines.len()).filter(|i| lines[*i] == "Files:").collect();
+    let [head] = heads[..] else { return None };
+    let mut files = Vec::new();
+    for line in &lines[head + 1..] {
+        if line.is_empty() {
+            break;
+        }
+        let path = line.strip_prefix("- ")?;
+        if !plain(path) {
+            return None;
+        }
+        files.push(path.to_string());
+    }
+    (!files.is_empty()).then_some(files)
+}
+
+/// The trust list of the project at `base`: its entries, or `None` when the file is missing or
+/// holds a line that is neither a plain path, a `#` line nor blank.
+pub fn trust_list(repo: &Path, base: &str) -> Option<Vec<String>> {
+    let text = git(repo, &["show", &format!("{base}:{TRUST_FILE}")])?;
+    let text = String::from_utf8(text).ok()?;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if !plain(line) {
+            return None;
+        }
+        out.push(line.to_string());
+    }
+    Some(out)
+}
+
+/// Whether two entries (a path, or a folder ending in `/`) name a common path.
+fn overlaps(a: &str, b: &str) -> bool {
+    a == b || (a.ends_with('/') && b.starts_with(a)) || (b.ends_with('/') && a.starts_with(b))
+}
+
+/// Whether `path` touches a trust boundary under `list`; `existing_test` says whether `path` is,
+/// or (a folder) holds, an existing test.
+fn touches(path: &str, list: &[String], existing_test: &dyn Fn(&str) -> bool) -> bool {
+    BUILT_IN.iter().any(|b| overlaps(b, path))
+        || list.iter().any(|e| overlaps(e, path))
+        || existing_test(path)
+}
+
+/// Whether `path` is a test the gate counts as one that `base` holds, or, for a folder (ending in
+/// `/`), whether `base` holds such a test under it. A tree that cannot be read counts as holding
+/// one (the person is asked).
+fn existing_test(repo: &Path, base: &str, path: &str) -> bool {
+    match path.strip_suffix('/') {
+        None => {
+            gate::is_test(path)
+                && git(repo, &["cat-file", "-e", &format!("{base}:{path}")]).is_some()
+        }
+        Some(dir) => {
+            match git(
+                repo,
+                &["ls-tree", "-r", "-z", "--name-only", base, "--", dir],
+            ) {
+                Some(out) => out
+                    .split(|b| *b == 0)
+                    .filter(|n| !n.is_empty())
+                    .any(|n| gate::is_test(&String::from_utf8_lossy(n))),
+                None => true,
+            }
+        }
+    }
+}
+
+/// Whether `task` was dispatched `design_first` (Issue 337).
+fn design_first(c: &Connection, task: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events e JOIN runs r ON r.id = e.run_id
+                        WHERE r.task_id = ?1 AND e.kind = 'delegate_sent'
+                          AND json_extract(e.payload_json, '$.design_first') = 1)",
+        [task],
+        |r| r.get(0),
+    )
+}
+
+/// Whether makibad has answered a design entry of `task` already.
+fn approved_before(c: &Connection, task: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pending p JOIN runs r ON r.id = p.run_id
+                        WHERE r.task_id = ?1 AND p.kind = 'question'
+                          AND json_extract(p.context_json, '$.kind') = 'design'
+                          AND p.answered_by = ?2)",
+        rusqlite::params![task, BY],
+        |r| r.get(0),
+    )
+}
+
+/// What `decide` approves on: the review round, and the files read from its note.
+pub fn decide(c: &Connection, repos: &Path, id: i64) -> rusqlite::Result<Option<Value>> {
+    // A design entry with no `edits_tests` and no `owner` mark, still open.
+    let entry: Option<(String, String)> = c
+        .query_row(
+            "SELECT r.task_id, pr.slug FROM pending p
+             JOIN runs r ON r.id = p.run_id JOIN projects pr ON pr.id = r.project_id
+             WHERE p.id = ?1 AND p.kind = 'question' AND p.status = 'open'
+               AND json_extract(p.context_json, '$.kind') = 'design'
+               AND json_type(p.context_json, '$.edits_tests') IS NULL
+               AND coalesce(json_extract(p.context_json, '$.owner'), 0) = 0",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((task, project)) = entry else {
+        return Ok(None);
+    };
+    if design_first(c, &task)? || approved_before(c, &task)? {
+        return Ok(None);
+    }
+    let round: Option<(i64, String, String)> = c
+        .query_row(
+            "SELECT id, args_json, result_json FROM commands
+             WHERE verb = 'review' AND actor = ?1 AND status = 'done'
+               AND json_extract(result_json, '$.result.kind') = 'design'
+             ORDER BY id DESC LIMIT 1",
+            [crate::spec::worker_agent_id(&task)],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((command, args, result)) = round else {
+        return Ok(None);
+    };
+    let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
+    let result: Value = serde_json::from_str(&result).unwrap_or(Value::Null);
+    let r = &result["result"];
+    let zero = |k: &str| r["findings"][k].as_i64() == Some(0);
+    if r["verdict"] != json!("passed") || !zero("blocker") || !zero("major") {
+        return Ok(None);
+    }
+    let Some(note) = args["note"].as_str() else {
+        return Ok(None);
+    };
+    let Some(files) = files_of(note) else {
+        return Ok(None);
+    };
+    let Some(base) = r["base"].as_str().filter(|b| !b.is_empty()) else {
+        return Ok(None);
+    };
+    let repo = repos.join(&project);
+    let Some(list) = trust_list(&repo, base) else {
+        return Ok(None);
+    };
+    let existing = |p: &str| existing_test(&repo, base, p);
+    if files.iter().any(|f| touches(f, &list, &existing)) {
+        return Ok(None);
+    }
+    Ok(Some(json!({
+        "review_command": command,
+        "round": r["round"],
+        "reader": r["reader"],
+        "findings": r["findings"],
+        "head": r["head"],
+        "base": base,
+        "note_sha256": super::door::sha256_hex(note),
+        "files": files,
+    })))
+}
+
+/// Whether the one design approval of `task` is makibad's: an entry it answered yes, and none the
+/// person or the operator answered yes.
+pub fn makibad_only(c: &Connection, task: &str) -> rusqlite::Result<bool> {
+    let mut st = c.prepare(
+        "SELECT p.answered_by FROM pending p JOIN runs r ON r.id = p.run_id
+         WHERE r.task_id = ?1 AND p.kind = 'question' AND p.status = 'answered'
+           AND p.answer = 'yes' AND json_extract(p.context_json, '$.kind') = 'design'",
+    )?;
+    let by: Vec<Option<String>> = st
+        .query_map([task], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let by: Vec<&str> = by.iter().flatten().map(String::as_str).collect();
+    Ok(by.contains(&BY) && !by.iter().any(|b| crate::spec::approved_for_the_person(b)))
+}
+
+/// The push's check for a task whose one design approval is makibad's: why the branch at `sent`
+/// may not go to origin, or `None`. Every path it changes against `base` (renames at both ends) is
+/// judged as `decide` judges a listed file, an existing test included whatever the test commit
+/// declares; and every test the gate finds edited against the merge base, with no test commit
+/// left out (unit tests in a source file), touches too.
+pub fn push_refusal(repo: &Path, base: &str, sent: &str) -> Option<String> {
+    let nothing = "; nothing was pushed";
+    let Some(list) = trust_list(repo, base) else {
+        return Some(format!(
+            "the design of this task was approved by makibad, and the base has no readable \
+             {TRUST_FILE}, so its changes cannot be judged: add the design question with pending \
+             add, stop_kind design, escalate it, and the person answers yes{nothing}"
+        ));
+    };
+    let Some(diff) = git(
+        repo,
+        &[
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            &format!("{base}...{sent}"),
+        ],
+    ) else {
+        return Some(format!(
+            "the paths the branch changes against {base} cannot be read{nothing}"
+        ));
+    };
+    let mut found: Vec<String> = diff
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .filter(|p| touches(p, &list, &|p| existing_test(repo, base, p)))
+        .collect();
+    // Read against the merge base, with no test commit: what a test commit changes (its declared
+    // tests and helpers) is not left out, so it cannot hide an edited unit test.
+    match gate::edited_tests(repo, base, sent, None, &[]) {
+        Ok(t) => found.extend(t),
+        Err(e) => return Some(format!("{}{nothing}", e.0)),
+    }
+    found.sort();
+    found.dedup();
+    if found.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "the design of this task was approved by makibad on files that did not include {}, \
+         which touch a trust boundary: add the design question with pending add, stop_kind \
+         design, escalate it, and the person answers yes{nothing}",
+        found.join(", ")
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_strict_form() {
+        assert_eq!(
+            files_of("x\nFiles:\n- a/b.rs\n- c/\n\n- d"),
+            Some(vec!["a/b.rs".into(), "c/".into()])
+        );
+        assert_eq!(files_of("Files:\n"), None);
+        assert_eq!(files_of("Files:\n- a\nFiles:\n- b"), None);
+        assert_eq!(files_of("Files:\n- a b"), None);
+        assert_eq!(files_of("Files:\n- ../a"), None);
+        assert_eq!(files_of("Files:\n* a"), None);
+        assert_eq!(files_of("no list"), None);
+    }
+
+    #[test]
+    fn overlaps_of_paths_and_folders() {
+        assert!(overlaps("src/hooks/", "src/hooks/a.rs"));
+        assert!(overlaps("src/", "src/hooks/"));
+        assert!(overlaps("a.rs", "a.rs"));
+        assert!(!overlaps("src/hooks/", "src/hooksx.rs"));
+        assert!(!overlaps("a.rs", "a.rsx"));
+    }
+}

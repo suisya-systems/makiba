@@ -81,6 +81,9 @@ struct Before {
     failed: BTreeSet<String>,
     /// Issue 337: why the task's test commit may not go yet (`design_wait`), read at job start.
     design: Option<String>,
+    /// Issue 1422: the task's one design approval is makibad's (`design_approval::makibad_only`):
+    /// its branch's changes are judged before they go (`design_approval::push_refusal`).
+    makibad_approved: bool,
 }
 
 impl Before {
@@ -105,6 +108,7 @@ impl Before {
             default_branch,
             failed,
             design: design_wait(c, task)?,
+            makibad_approved: super::design_approval::makibad_only(c, task)?,
         })
     }
 }
@@ -330,6 +334,7 @@ fn work(places: &Places, j: &Job) -> Outcome {
                 }
             };
             before_ci(&repo, j, &base, &sent)?;
+            approved_changes(&repo, j, &base, &sent)?;
             // Issue 654: whether what is sent is the branch's test commit alone (with `head` or
             // not): the run's fix is then due, and it keeps counting (`belt::FIX_DUE`). A read
             // that fails says no; it never stops the push.
@@ -343,6 +348,23 @@ fn work(places: &Places, j: &Job) -> Outcome {
             })
         }
         Some(base) => update(&repo, j, base, &head).map(|d| judged_merge(&repo, j, base, d)),
+    }
+}
+
+/// Issue 1422: a branch of a task whose one design approval is makibad's goes to origin only when
+/// its changes against the judged base touch no trust boundary (`design_approval::push_refusal`).
+fn approved_changes(
+    dir: &Path,
+    j: &Job,
+    base: &str,
+    sent: &str,
+) -> std::result::Result<(), String> {
+    if !j.before.makibad_approved {
+        return Ok(());
+    }
+    match super::design_approval::push_refusal(dir, base, sent) {
+        Some(why) => Err(why),
+        None => Ok(()),
     }
 }
 
@@ -642,6 +664,9 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
     }
     let judged = judged_base(dir, j)?;
     before_ci(dir, j, &judged, &new)?;
+    // Issue 1422: the head that goes, the merge included (a base other than the default branch
+    // can bring changes of its own).
+    approved_changes(dir, j, &judged, &new)?;
     push_head(dir, &new, &j.branch).map_err(|e| {
         format!("the merged head {new} was not pushed: {e}; nothing changed at origin, update or push again")
     })?;

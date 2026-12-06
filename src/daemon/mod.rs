@@ -15,6 +15,7 @@ mod close;
 mod crash;
 pub mod curator;
 pub mod delivery;
+pub mod design_approval;
 mod dialogs;
 pub mod dispatch;
 pub mod door;

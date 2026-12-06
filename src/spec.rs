@@ -85,6 +85,7 @@ pub const EVENT_KINDS_NEW: &[&str] = &[
     "belt_stopped",
     "merge_order_set",
     "approval_key_made",
+    "design_approved",
 ];
 
 /// Event kinds spec section 10 names in its prose and keeps out of the folder `spec/events/`
@@ -171,6 +172,7 @@ pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
     "ahead_issue",
     "ahead_task",
     "approval",
+    "approved_on",
     "background",
     "by",
     "edits_tests",

@@ -1184,6 +1184,60 @@ fn id_arg(args: &Value) -> Result<i64, DoorError> {
 
 /// `pending` (spec section 12): the table of questions kept by hand, the logic of claude-org-ja's
 /// `pending_decisions.py` on the `pending` table.
+/// Issue 1422: the design entry `id` answered `yes` by makibad (`design_approval::decide`), with
+/// the review it rests on and `design_approved`, in the escalation's transaction; `None` when the
+/// entry goes to the person.
+fn design_approved(w: &StateWriter, id: i64) -> Result<Option<Value>, DoorError> {
+    let state_dir = w
+        .conn()
+        .path()
+        .and_then(|p| Path::new(p).parent().map(Path::to_path_buf))
+        .unwrap_or_default();
+    let places = super::prepare::Places::from_env(&state_dir);
+    let by = super::design_approval::BY;
+    let Some(on) = super::design_approval::decide(w.conn(), &places.repos, id).map_err(internal)?
+    else {
+        return Ok(None);
+    };
+    let changed = w
+        .conn()
+        .execute(
+            "UPDATE pending SET status = 'answered', answer = 'yes', answered_by = ?1,
+               answered_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+               context_json = json_set(context_json, '$.approved_on', json(?2))
+             WHERE id = ?3 AND status = 'open'",
+            params![by, on.to_string(), id],
+        )
+        .map_err(internal)?;
+    if changed != 1 {
+        return Ok(None);
+    }
+    let task: String = w
+        .conn()
+        .query_row(
+            "SELECT r.task_id FROM pending p JOIN runs r ON r.id = p.run_id WHERE p.id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    let mut payload = on.clone();
+    payload["pending_id"] = json!(id);
+    payload["task_id"] = json!(task);
+    w.append_event(&NewEvent {
+        kind: "design_approved",
+        actor: Some(by),
+        payload: Some(&payload),
+        run_task_id: Some(&task),
+        ..Default::default()
+    })
+    .map_err(internal)?;
+    // A parked run whose last question is answered waits for nobody (Issue 283).
+    super::park::settle(w).map_err(internal)?;
+    Ok(Some(
+        json!({"id": id, "status": "answered", "answered_by": by, "approved_on": on}),
+    ))
+}
+
 fn pending(w: &StateWriter, args: &Value) -> Response {
     let c = w.conn();
     match str_arg(args, "action")? {
@@ -1281,6 +1335,11 @@ fn pending(w: &StateWriter, args: &Value) -> Response {
                         ),
                         "add them with pending add (the same task and question): stop_kind is design, scope, order, naming or other; recommend_answer is yes, no or none",
                     ));
+                }
+                // Issue 1422: a design whose review passed and whose files touch no trust
+                // boundary is approved by makibad itself, on the review it rests on.
+                if let Some(on) = design_approved(w, id)? {
+                    return Ok(on);
                 }
             }
             let (to, from) = if action == "escalate" {
