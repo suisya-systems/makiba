@@ -288,6 +288,7 @@ pub fn has_tool(v: Verb) -> bool {
             | Verb::Screen
             | Verb::Pass
             | Verb::Restart
+            | Verb::Setup
     )
 }
 
@@ -2248,7 +2249,7 @@ fn answer_prompt(
 
 /// A name that becomes a path component and part of an agent id: `[A-Za-z0-9._-]`, not starting
 /// with `.` or `-`.
-pub(super) fn plain_name(what: &str, s: &str) -> Result<(), DoorError> {
+pub(crate) fn plain_name(what: &str, s: &str) -> Result<(), DoorError> {
     let ok = !s.is_empty()
         && !s.starts_with(['.', '-'])
         && s.chars()
@@ -4462,6 +4463,29 @@ fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
     Ok(shown(Some(value)))
 }
 
+/// A set's `expect` (Issue 1426): the value the caller read, `""` for unset. When given, a stored
+/// value that differs is refused (`conflict`) and nothing is set: the compare and the append are
+/// one transaction under the door's lock, so a set made in between is not replaced unseen.
+fn expected(w: &StateWriter, project: &str, key: &str, args: &Value) -> Result<(), DoorError> {
+    let Some(expect) = args.get("expect").filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    let expect = expect
+        .as_str()
+        .ok_or_else(|| usage("expect is the value read, as text"))?;
+    let now = super::language::get(w.conn(), project, key)
+        .map_err(internal)?
+        .unwrap_or_default();
+    if now == expect {
+        return Ok(());
+    }
+    Err(refuse(
+        ErrorKind::Conflict,
+        format!("{key} changed since it was read: {now:?}; nothing set"),
+        "",
+    ))
+}
+
 /// `config get|set allowed_repo_owners` (Issue 184): the organization's, a comma list of GitHub
 /// owners whose repositories the secretary may have fetched. Stored as `config_set`.
 fn allowed_owners(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {
@@ -4479,6 +4503,7 @@ fn allowed_owners(w: &StateWriter, actor: &str, action: &str, args: &Value) -> R
         return Ok(shown(v.as_deref()));
     }
     let value = str_arg(args, "value")?;
+    expected(w, "", key, args)?;
     let Some(value) = super::project::owners_value(value) else {
         return Err(usage(format!(
             "{key} is a comma list of GitHub owners, not {value:?}"
@@ -4545,6 +4570,7 @@ fn network_hosts(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Re
         return Ok(shown(v.as_deref()));
     }
     let value = super::project::hosts_value(str_arg(args, "value")?).map_err(usage)?;
+    expected(w, project, key, args)?;
     w.append_event(&NewEvent {
         kind: "config_set",
         actor: Some(actor),

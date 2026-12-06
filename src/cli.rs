@@ -211,6 +211,39 @@ pub fn approval_key_main() -> ExitCode {
     }
 }
 
+/// `makiba setup <OWNER/NAME> [--slug <slug>]` (Issue 1426): read in this process, the door
+/// called with the sender's key, the answer read from the terminal.
+pub fn setup_main(repo: &str, slug: Option<&str>) -> ExitCode {
+    if let Err(e) = sender_key() {
+        eprintln!("makiba: usage: {e}");
+        return exit(ErrorKind::Usage.exit_code());
+    }
+    let mut door = |verb: &str, args: Value| -> Result<Value, (ErrorKind, String)> {
+        let answer = ask(verb, args)?;
+        if answer["ok"] == json!(true) {
+            return Ok(answer["result"].clone());
+        }
+        let e = &answer["error"];
+        let kind = e["kind"].as_str().unwrap_or("internal");
+        let kind = ErrorKind::ALL
+            .iter()
+            .copied()
+            .find(|k| k.as_str() == kind)
+            .unwrap_or(ErrorKind::Internal);
+        Err((kind, e["message"].as_str().unwrap_or_default().to_string()))
+    };
+    let gh = crate::daemon::gh::program();
+    let mut input = std::io::stdin().lock();
+    let mut out = std::io::stdout().lock();
+    match crate::daemon::setup::run(repo, slug, &gh, &mut door, &mut input, &mut out) {
+        Ok(()) => exit(EXIT_OK),
+        Err((kind, e)) => {
+            eprintln!("makiba: {}: {e}", kind.as_str());
+            exit(kind.exit_code())
+        }
+    }
+}
+
 /// `$MAKIBA_GOALS_DIR`, default `${XDG_CONFIG_HOME:-~/.config}/makiba/goals`: the goal ledgers,
 /// `<owner>/<repo>.md` each (`docs/goals.md`).
 pub fn goals_dir() -> PathBuf {
@@ -281,6 +314,7 @@ pub fn operator_refused_local(c: &Command) -> Option<&'static str> {
         Command::Down { .. } => Some("down"),
         Command::Base { .. } => Some("base"),
         Command::ApprovalKey { .. } => Some("approval-key"),
+        Command::Setup { .. } => Some("setup"),
         _ => None,
     }
 }
@@ -659,6 +693,15 @@ pub enum Command {
         #[arg(long, value_parser = ["human", "acceptance"])]
         mode: Option<String>,
     },
+    /// Read a GitHub repository and propose the owner, project and network hosts makiba needs;
+    /// apply them on one answer (Issue 1426).
+    Setup {
+        /// OWNER/NAME of a GitHub repository.
+        repo: String,
+        /// The project's slug (default: the registered one, else the repository's name).
+        #[arg(long)]
+        slug: Option<String>,
+    },
     /// Print the approval key's line for `.github/acceptance-approvers`; changes nothing.
     ApprovalKey {
         /// Make the key even when `makiba up`'s scan would not, and record it (Issue 673).
@@ -731,6 +774,7 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
         | Command::Events { .. }
         | Command::HolderCost { .. }
         | Command::Screen { .. }
+        | Command::Setup { .. }
         | Command::ApprovalKey { .. } => {
             return Err("this verb runs locally, not over the door".into());
         }

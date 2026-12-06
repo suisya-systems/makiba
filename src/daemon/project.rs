@@ -52,7 +52,7 @@ fn owner_ok(s: &str) -> bool {
 }
 
 /// `OWNER/NAME`, nothing else: no URL, no path, no `.git`.
-fn parse_repo(s: &str) -> Option<(&str, &str)> {
+pub(super) fn parse_repo(s: &str) -> Option<(&str, &str)> {
     let (owner, name) = s.split_once('/')?;
     let name_ok = (1..=100).contains(&name.len())
         && !name.starts_with('-')
@@ -84,7 +84,7 @@ pub const HOSTS_KEY: &str = "network_hosts";
 /// One entry of `network_hosts`: a host name (lowercase), or `*.` and a name of two labels or
 /// more, whose subdomains Claude Code then allows (never the name itself). No scheme, path, port
 /// or IP address; GitHub's hosts never.
-fn host_ok(h: &str) -> std::result::Result<(), String> {
+pub(super) fn host_ok(h: &str) -> std::result::Result<(), String> {
     let name = h.strip_prefix("*.").unwrap_or(h);
     let labels: Vec<&str> = name.split('.').collect();
     let label_ok = |l: &&str| {
