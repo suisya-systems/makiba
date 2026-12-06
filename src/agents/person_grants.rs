@@ -127,15 +127,41 @@ fn may_meet(grant: &Path, own: &Path) -> bool {
         if g.contains("**") {
             return true;
         }
-        let same = match (g.find(WILD), g.rfind(WILD)) {
-            (Some(a), Some(b)) => g == o || o.starts_with(&g[..a]) && o.ends_with(&g[b + 1..]),
-            _ => g == o,
-        };
-        if !same {
+        if g != o && !may_name(&g, &o) {
             return false;
         }
     }
     true
+}
+
+/// Whether the pattern `g` of one name may match the name `o`: `*`, `?` and `[...]` as a shell
+/// reads them. One that cannot be read as that may match.
+fn may_name(g: &str, o: &str) -> bool {
+    let mut re = String::from("^");
+    let mut rest = g.chars();
+    while let Some(c) = rest.next() {
+        match c {
+            '*' => re.push_str(".*"),
+            '?' => re.push('.'),
+            '[' => {
+                let Some((class, after)) = rest.as_str().split_once(']') else {
+                    return true;
+                };
+                let (not, class) = match class.strip_prefix(['!', '^']) {
+                    Some(class) => ("^", class),
+                    None => ("", class),
+                };
+                // A hyphen keeps its meaning of a range.
+                re.push_str(&format!(
+                    "[{not}{}]",
+                    regex::escape(class).replace("\\-", "-")
+                ));
+                rest = after.chars();
+            }
+            c => re.push_str(&regex::escape(&c.to_string())),
+        }
+    }
+    regex::Regex::new(&format!("(?s){re}$")).map_or(true, |r| r.is_match(o))
 }
 
 #[cfg(test)]
@@ -179,5 +205,31 @@ mod tests {
         .map(|n| home.join(n))
         .collect();
         assert_eq!(got["sandbox"]["filesystem"]["denyWrite"], json!(want));
+    }
+
+    /// A pattern meets a folder only when every name of the two that stand together may be one.
+    #[test]
+    fn a_pattern_meets_only_what_it_may_match() {
+        let own = Path::new("/home/u/secretary");
+        for (grant, meets) in [
+            ("/home/u/[ab]", false),
+            ("/home/u/[!s]*", false),
+            ("/home/u/[a-r]ecretary", false),
+            ("/home/u/secretar?", true),
+            ("/home/u/secretar??", false),
+            ("/home/u/s?", false),
+            ("/home/u/[p-t]ecretary", true),
+            ("/home/u/[!a]*", true),
+            ("/home/u/*/x", true),
+            ("/home/*/other", false),
+            ("/home/u/a.b", false),
+            ("/home/u/[", true),
+            ("/home/u/[z-a]", true),
+            ("/home/u/**/x", true),
+            ("/home", true),
+            ("/home/u/secretary/in", true),
+        ] {
+            assert_eq!(may_meet(Path::new(grant), own), meets, "{grant}");
+        }
     }
 }
