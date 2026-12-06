@@ -224,14 +224,18 @@ fn stops(w: &StateWriter, run: i64, task: &str, range: Option<i64>) -> Result<()
         };
         let named = named.lines().next().unwrap_or_default();
         let named = named.trim_matches(|c: char| c.is_whitespace() || c == '`');
-        // Of the refusals before this report, the newest it names, else the newest; one that an
+        // Of the refusals before this report, the newest it names (whole, else in part), else the newest; one that an
         // earlier report took is not asked again.
         let mine: Vec<&Refusal> = refusals.iter().filter(|r| r.at <= at).collect();
         let is_named = |r: &&&Refusal| {
             let line = r.first_line();
             !named.is_empty() && (line.starts_with(named) || named.starts_with(line))
         };
-        let Some(r) = mine.iter().rev().find(is_named).or(mine.last()) else {
+        let exact = mine.iter().rev().find(|r| r.first_line() == named);
+        let Some(r) = exact
+            .or_else(|| mine.iter().rev().find(is_named))
+            .or(mine.last())
+        else {
             continue;
         };
         if taken.contains(&r.v["tool_use_id"]) {
