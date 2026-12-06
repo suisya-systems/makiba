@@ -774,11 +774,12 @@ fn answers(c: &Ctx) -> Value {
                 Some(t) => format!("{} \u{b7} {t}", c.w.get(kind)),
                 None => c.w.get(kind),
             };
+            // Issue 1416: a range's stop as before, else the entry's own stored answer.
             let recommended = stop
-                .map(|s| &s["recommend_answer"])
+                .map_or(&p["recommend_answer"], |s| &s["recommend_answer"])
+                .as_str()
                 .filter(|a| *a == "yes" || *a == "no")
-                .cloned()
-                .unwrap_or(Value::Null);
+                .map_or(Value::Null, |a| json!(a));
             let lines = match p["id"].as_i64() {
                 Some(id) => json!({"yes": format!("makiba answer {id} yes"),
                                    "no": format!("makiba answer {id} no")}),

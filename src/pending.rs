@@ -82,6 +82,13 @@ impl PendingContext {
         }
     }
 
+    /// The recommendation as an answer, as `pending add` stored it (Issue 257 for a range's stop,
+    /// Issue 1416 for every entry): `yes`, `no` or `none`; `None` when not set or another value.
+    pub fn recommend_answer(&self) -> Option<&str> {
+        self.str("recommend_answer")
+            .filter(|a| ["yes", "no", "none"].contains(a))
+    }
+
     /// A merge entry's repository (`owner/name`).
     pub fn repo(&self) -> Option<&str> {
         self.str("repo")

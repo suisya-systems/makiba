@@ -826,6 +826,12 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
                 parsed.shown(key).cloned().unwrap_or(Value::Null),
             );
         }
+        // Issue 1416: the recommendation as an answer, of any entry that holds one, not only a
+        // range's stop.
+        m.insert(
+            "recommend_answer".into(),
+            parsed.recommend_answer().map_or(Value::Null, |a| json!(a)),
+        );
     }
     Ok(out)
 }
