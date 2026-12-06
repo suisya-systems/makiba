@@ -799,7 +799,7 @@ impl Prepare {
         let start = start_of(&repo, &l.default_branch, l.landed.as_deref())?;
         std::fs::create_dir_all(&git_root).map_err(|e| format!("{}: {e}", git_root.display()))?;
         run_repo::take_out(&git_root, &gitdir)?;
-        run_repo::create(&repo, &gitdir, path, &branch, &start, &self.hooks_dir()?)
+        run_repo::create_for_worker(&repo, &gitdir, path, &branch, &start, &self.hooks_dir()?)
     }
 }
 
