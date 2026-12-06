@@ -33,6 +33,9 @@ src/main.rs
 src/up.rs
 src/restart.rs
 src/transport.rs
+src/status_local.rs
+src/stop_pass.rs
+src/holder_cost.rs
 
 # The merge gate, the acceptance checker, merges, the push and fetch path, the review, the person's
 # call, the belt, and this approval

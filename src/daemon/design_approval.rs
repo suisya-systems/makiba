@@ -247,7 +247,8 @@ pub fn makibad_only(c: &Connection, task: &str) -> rusqlite::Result<bool> {
 /// The push's check for a task whose one design approval is makibad's: why the branch at `sent`
 /// may not go to origin, or `None`. Every path it changes against `base` (renames at both ends) is
 /// judged as `decide` judges a listed file, an existing test included whatever the test commit
-/// declares; and every test the gate finds edited (unit tests in a source file) touches too.
+/// declares; and every test the gate finds edited against the merge base, with no test commit
+/// left out (unit tests in a source file), touches too.
 pub fn push_refusal(repo: &Path, base: &str, sent: &str) -> Option<String> {
     let nothing = "; nothing was pushed";
     let Some(list) = trust_list(repo, base) else {
@@ -277,15 +278,9 @@ pub fn push_refusal(repo: &Path, base: &str, sent: &str) -> Option<String> {
         .map(|p| String::from_utf8_lossy(p).into_owned())
         .filter(|p| touches(p, &list, &|p| existing_test(repo, base, p)))
         .collect();
-    let manifest = match gate::find_manifest(repo, base, sent) {
-        Ok(m) => m,
-        Err(e) => return Some(format!("{}{nothing}", e.0)),
-    };
-    let (msha, paths) = match &manifest {
-        Some((m, p)) => (Some(m.as_str()), p.clone()),
-        None => (None, Vec::new()),
-    };
-    match gate::edited_tests(repo, base, sent, msha, &paths) {
+    // Read against the merge base, with no test commit: what a test commit changes (its declared
+    // tests and helpers) is not left out, so it cannot hide an edited unit test.
+    match gate::edited_tests(repo, base, sent, None, &[]) {
         Ok(t) => found.extend(t),
         Err(e) => return Some(format!("{}{nothing}", e.0)),
     }
