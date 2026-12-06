@@ -6,6 +6,8 @@ some, 2 on a usage or git error. Each case builds a scratch repository as
 tests/test_acceptance_check.py does (a base with lib.py, src/lib.rs, a workflow and
 tests/conftest.py, then the branch feat/x)."""
 
+import os
+import shutil
 import subprocess
 
 import pytest
@@ -128,6 +130,53 @@ def test_bad_usage_exits_2(repo, args):
 def test_an_unknown_head_exits_2(repo):
     rc, out, err = after(repo, repo.base, "no-such-ref")
     assert rc == 2 and out == "", (out, err)
+
+
+def failing_git(tmp_path, words):
+    """A folder holding a `git` that fails (128) when its arguments hold `words` and runs the
+    real git otherwise."""
+    real = shutil.which("git")
+    folder = tmp_path / "failing-git"
+    folder.mkdir(parents=True)
+    stub = folder / "git"
+    stub.write_text(f'#!/bin/bash\ncase "$*" in *"{words}"*) exit 128 ;; esac\nexec "{real}" "$@"\n')
+    stub.chmod(0o755)
+    return folder
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        # declared(): its git log is piped into sed (diff review round 1 of Issue 1443)
+        "log -1 --format=%(trailers:key=Acceptance-Test",
+        # own_changes(): the parents of a commit after the test commit (same round)
+        "rev-list --parents -n 1",
+    ],
+)
+def test_a_failed_git_is_an_error_not_nothing(repo, tmp_path, words):
+    repo.declare("tests/test_new.py")
+    commit(repo, {".github/trust-paths": "src/\n"})
+    env = {**ENV, "PATH": f"{failing_git(tmp_path, words)}{os.pathsep}{ENV['PATH']}"}
+    r = subprocess.run(
+        ["bash", str(SCRIPT), "--after-test-commit", repo.base, repo.rev("HEAD")],
+        cwd=repo.path,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 2 and r.stdout == "", (r.returncode, r.stdout, r.stderr)
+    # The same stand-in, failing on words no call holds, lets the mode answer.
+    env["PATH"] = f"{failing_git(tmp_path / 'x', 'no call holds these words')}{os.pathsep}{ENV['PATH']}"
+    r = subprocess.run(
+        ["bash", str(SCRIPT), "--after-test-commit", repo.base, repo.rev("HEAD")],
+        cwd=repo.path,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert (r.returncode, r.stdout) == (1, "not-approvable .github/trust-paths\n"), r.stderr
 
 
 def test_names_holding_a_newline_are_judged_whole(repo):

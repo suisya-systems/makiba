@@ -240,7 +240,12 @@ merge_own() {
 own_changes() ( # the paths $commits after the first changed, NUL-delimited, sorted
   set -o pipefail
   for c in $(printf '%s\n' "$commits" | tail -n +2); do
-    read -r -a ps <<<"$(git rev-list --parents -n 1 "$c" | cut -d' ' -f2-)"
+    # The parents, read on their own: a failed git, or a commit with none, fails the function
+    # rather than reading as an octopus merge with nothing to list (diff review of Issue 1443).
+    pl=$(git rev-list --parents -n 1 "$c") || exit 2
+    read -r -a ps <<<"$pl"
+    ps=("${ps[@]:1}")
+    [ "${#ps[@]}" -ge 1 ] || exit 2
     if [ "${#ps[@]}" -eq 1 ]; then
       git diff --no-renames --name-only -z "$c^" "$c" || exit 2
     elif [ "${#ps[@]}" -eq 2 ]; then
@@ -297,7 +302,8 @@ if [ "${1:-}" = --after-test-commit ]; then
   commits=$(git rev-list --reverse --first-parent "$head" --not "$base") || { echo "acceptance-check: cannot list the commits of $3" >&2; exit 2; }
   first=$(printf '%s\n' "$commits" | head -1)
   [ -n "$first" ] || exit 0
-  paths=$(declared "$first")
+  # pipefail: a failed git log in declared() is an error here, not "nothing declared".
+  paths=$(set -o pipefail; declared "$first") || { echo "acceptance-check: cannot read the declarations of $first" >&2; exit 2; }
   [ -n "$paths" ] || exit 0
   declare -A in_test_commit=()
   read_in_test_commit "$first" || { echo "acceptance-check: cannot list the changes of the test commit $first" >&2; exit 2; }
