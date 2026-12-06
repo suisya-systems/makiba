@@ -65,7 +65,7 @@ What it cannot read is printed under `Questions for you (not guessed)`: another 
 **Name the checks you require.** If the default branch requires status checks, tell makiba which ones, comma-separated:
 
 ```sh
-makiba config set required_checks <checks> --project <slug>
+makiba config set required_checks "<checks>" --project <slug>
 ```
 
 `makibad` then refuses to merge while one of them is no longer required on GitHub, and tells the secretary.
@@ -81,10 +81,10 @@ makiba config set required_checks <checks> --project <slug>
 
 A code task is test-first: its first commit is the test alone, and `makibad` pushes that commit by itself first. It pushes the fix only after CI has failed there. The gate then lands the pull request when either of these holds:
 
-- the repository's own acceptance check passed at the head;
-- or the declared test failed in CI at the test commit and passes at the head.
+- The repository names its own acceptance check in `.github/acceptance-check`, the head leaves `.github/workflows/` as the base has it, and every run of that check at the head succeeded.
+- Or the same CI job (the same app, check name and workflow) concluded `failure` at the test commit and `success` at the head, and both runs were made against the same base.
 
-makiba's own repository runs its acceptance check as a job; how it works, and the signers file that takes the line `makiba up` printed, are in [acceptance-check.md](acceptance-check.md). A repository without that job is judged by the second rule.
+The second rule judges the CI job, not the test inside it: it does not prove that the declared test itself ran. So keep the tests in one job whose failure means a test failed. makiba's own repository runs an acceptance check as a job. How it works, and the signers file that takes the line `makiba up` printed, are in [acceptance-check.md](acceptance-check.md).
 
 ## 6. The goal ledger
 
@@ -114,7 +114,7 @@ Tell the secretary in plain words what you want done in `<OWNER/NAME>`. It write
 makiba range approve <id>
 ```
 
-It prints the range and `makibad`'s newest reading of it: each Issue, admitted or left out with the reason, in the order they would go in. It also prints the merge approval mode, then asks `Approve range <id>? [y/N]`. The mode is `human` unless `makibad` was started with `MAKIBA_MERGE_APPROVAL_MODE=acceptance`; under `human` you are asked before a merge the gate warns about.
+It prints the range and `makibad`'s newest reading of it: each Issue, admitted or left out with the reason, in the order they would go in. It also prints the merge approval mode, then asks `Approve range <id>? [y/N]`. It also prints whether the range was proposed with `--design-first` (section 8). The mode is `human` unless `makibad` was started with `MAKIBA_MERGE_APPROVAL_MODE=acceptance`; under `human` you are asked before a merge the gate warns about (section 8).
 
 From then on `makibad` starts a worker for each Issue as a slot frees. Each worker's pull request is reviewed, pushed and landed through the gate, and the secretary tells you what landed.
 
@@ -128,14 +128,21 @@ From then on `makibad` starts a worker for each Issue as a slot frees. Each work
   ```
 
 - **Ranges.** Every range, as in section 7.
-- **Designs.** In a range approved with `--design-first`, or when the range's brief tells a task to stop after its design, the task waits after its design for your yes to its entry. `makibad` approves a design by itself only when its review passed and it touches no trust boundary. A trust boundary is `.github/`, `.claude/`, `.mcp.json`, an existing test, or a path the repository lists in `.github/trust-paths`. A repository without that file gets no such approval, so every design comes to you.
-- **Merges** under `human`, when the gate warns.
+- **Designs.** A task stops after its design when its range was proposed with `--design-first`, or when the range's brief tells it to. It waits there for your yes to its entry. In a `--design-first` range every design comes to you. Otherwise `makibad` approves a design by itself only when its review passed and it touches no trust boundary. A trust boundary is `.github/`, `.claude/`, `.mcp.json`, an existing test, or a path the repository lists in `.github/trust-paths`. A repository without that file gets no such approval, so every design comes to you.
+- **Merges** under `human`, when the gate warns. Such an entry is not answered with `makiba answer`, which refuses it, but with:
+
+  ```sh
+  makiba merge approve <id>
+  makiba merge refuse <id> --reason "<why>"
+  ```
+
+  `approve` prints the pull request, its head, the gate's reason and each warning, and asks before your key lets it land.
 - **The goal ledger**, which is placed only on your word.
 
 To be called when something waits for you, name a command of yours that `makibad` runs then:
 
 ```sh
-makiba config set notify_command <absolute path of your command>
+makiba config set notify_command "<absolute path of your command>"
 ```
 
 ## 9. Stopping, starting and updating
