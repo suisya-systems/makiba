@@ -114,7 +114,7 @@ Tell the secretary in plain words what you want done in `<OWNER/NAME>`. It write
 makiba range approve <id>
 ```
 
-It prints the range and `makibad`'s newest reading of it: each Issue, admitted or left out with the reason, in the order they would go in. It also prints the merge approval mode, then asks `Approve range <id>? [y/N]`. It also prints whether the range was proposed with `--design-first` (section 8). The mode is `human` unless `makibad` was started with `MAKIBA_MERGE_APPROVAL_MODE=acceptance`; under `human` you are asked before a merge the gate warns about (section 8).
+It prints the range and `makibad`'s newest reading of it: each Issue, admitted or left out with the reason, in the order they would go in. It also prints the merge approval mode, then asks `Approve range <id>? [y/N]`. It also prints whether the range was proposed with `--design-first` (section 8). The mode is `human` unless `makibad` was started with `MAKIBA_MERGE_APPROVAL_MODE=acceptance`. Under `human` you approve every merge (section 8). Under `acceptance` a pull request the gate passes without a warning lands without you.
 
 From then on `makibad` starts a worker for each Issue as a slot frees. Each worker's pull request is reviewed, pushed and landed through the gate, and the secretary tells you what landed.
 
@@ -129,7 +129,7 @@ From then on `makibad` starts a worker for each Issue as a slot frees. Each work
 
 - **Ranges.** Every range, as in section 7.
 - **Designs.** A task stops after its design when its range was proposed with `--design-first`, or when the range's brief tells it to. It waits there for your yes to its entry. In a `--design-first` range every design comes to you. Otherwise `makibad` approves a design by itself only when its review passed and it touches no trust boundary. A trust boundary is `.github/`, `.claude/`, `.mcp.json`, an existing test, or a path the repository lists in `.github/trust-paths`. A repository without that file gets no such approval, so every design comes to you.
-- **Merges** under `human`, when the gate warns. Such an entry is not answered with `makiba answer`, which refuses it, but with:
+- **Merges.** Each merge the secretary or `makibad` asks for comes to you under `human`. Under `acceptance`, only those where the gate warns come to you. Such an entry is not answered with `makiba answer`, which refuses it, but with:
 
   ```sh
   makiba merge approve <id>

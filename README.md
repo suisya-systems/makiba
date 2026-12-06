@@ -13,7 +13,7 @@ To run it on your own repository, follow [Start on your own repository](docs/sta
 - You talk to the secretary in plain words. It writes the Issues, proposes a range of them to work on, and asks you what only you can decide.
 - `makibad` starts one worker per task, each a Claude Code session in a git worktree of its own. A code task is test-first: its first commit is a test that fails, and the fix comes after.
 - No agent pushes or merges by itself. `makibad` pushes a worker's branch, never forced, and lands a pull request only through its gate. The gate needs passed CI at the exact head and the test-first proof (see [docs/acceptance-check.md](docs/acceptance-check.md)).
-- You approve with your own key, from your own shell: a range, a design `makibad` does not approve by itself, and a merge when the gate warns.
+- You approve with your own key, from your own shell: a range, a design `makibad` does not approve by itself, and a merge. Under the default merge approval mode, `human`, that is every merge. Under `acceptance` it is only a merge the gate warns about.
 - `makiba setup OWNER/NAME` prepares a repository with one answer.
 
 ## What it is not for, at 0.2.0
