@@ -216,6 +216,93 @@ pub fn count_not(
         .map_err(|_| format!("git rev-list: {text:?}"))
 }
 
+/// The paths Claude Code's sandbox masks inside a worker's work tree (Issue 318). A session that
+/// ends badly can leave them on disk as empty regular files; those are not work. A new run's
+/// `info/exclude` hides them from the worker's git (`create_for_worker`, Issue 1428).
+pub const SANDBOX_MASKS: [&str; 23] = [
+    ".bash_profile",
+    ".bashrc",
+    ".gitconfig",
+    ".gitmodules",
+    ".profile",
+    ".ripgreprc",
+    ".zprofile",
+    ".zshrc",
+    ".mcp.json",
+    ".idea",
+    ".vscode",
+    ".claude/agents",
+    ".claude/commands",
+    ".claude/hooks",
+    ".claude/launch.json",
+    ".claude/loop.md",
+    ".claude/output-styles",
+    ".claude/routines",
+    ".claude/scheduled_tasks.json",
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".claude/skills",
+    ".claude/workflows",
+];
+
+/// The lines that hide `SANDBOX_MASKS` in a run's `info/exclude`: each path at the root only, and
+/// only when it is not a folder (a real folder there is work), unless an ignore file the run reads
+/// already (the project's, the person's, a git template's) hides a folder there: its rule stands.
+fn mask_lines(gitdir: &Path, workplace: &Path) -> Vec<String> {
+    // A file inside is asked about, so that git takes the path, not there yet, as a folder. Git
+    // fails when none is hidden, or on a path behind a link: every folder is then left visible.
+    let inside = SANDBOX_MASKS.map(|p| format!("{p}/makiba"));
+    let mut ask = vec!["check-ignore", "--"];
+    ask.extend(inside.iter().map(String::as_str));
+    let hidden = read(gitdir, workplace, &ask).unwrap_or_default();
+    let mut lines = Vec::new();
+    for (p, file) in SANDBOX_MASKS.iter().zip(&inside) {
+        lines.push(format!("/{p}"));
+        if !hidden.lines().any(|l| l == file) {
+            lines.push(format!("!/{p}/"));
+        }
+    }
+    lines
+}
+
+/// The untracked files at or under a path of `SANDBOX_MASKS` that the project's and the person's
+/// own ignore files do not hide: `info/exclude` is not read, so `mask_lines` hides nothing here.
+pub fn untracked_at_masks(gitdir: &Path, workplace: &Path) -> Result<Vec<String>, String> {
+    let absolute = |p: &Path| std::path::absolute(p).map_err(|e| format!("{}: {e}", p.display()));
+    let (gitdir, workplace) = (absolute(gitdir)?, absolute(workplace)?);
+    let mut c = git(&gitdir, &workplace);
+    // `ls-files --others` runs only inside the work tree.
+    c.current_dir(&workplace).args([
+        "ls-files",
+        "-z",
+        "--others",
+        "--exclude-per-directory=.gitignore",
+    ]);
+    if let Some(global) = global_ignore(&gitdir, &workplace).filter(|p| p.is_file()) {
+        c.arg("-X").arg(global);
+    }
+    c.arg("--").args(SANDBOX_MASKS);
+    Ok(out(c, "git ls-files")?
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(String::from)
+        .collect())
+}
+
+/// The person's own ignore file: `core.excludesFile`, or git's default place for it.
+fn global_ignore(gitdir: &Path, workplace: &Path) -> Option<PathBuf> {
+    let set = ["config", "--path", "--get", "core.excludesFile"];
+    if let Ok(p) = read(gitdir, workplace, &set) {
+        // A relative one is read from the work tree.
+        return Some(workplace.join(p));
+    }
+    let var = |k| std::env::var_os(k).filter(|v| !v.is_empty());
+    let config = var("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(var("HOME")?).join(".config")))?;
+    Some(config.join("git/ignore"))
+}
+
 /// The folder at the root of a run's work tree where the worker keeps an artifact for a later step
 /// of its task (Issue 1121): a design, a fix patch kept for the step after the test commit. The
 /// work tree survives `makiba down` and `makiba up`, the launch's `TMPDIR` does not; the run's
@@ -224,9 +311,10 @@ pub const KEEP: &str = ".makiba-keep";
 
 /// The kept folder `KEEP` of `workplace`, made with mode 0700, and ignored by the run's repository
 /// at `gitdir` through its `info/exclude`, so it is never committed and a close does not count it
-/// as unsaved. Called by `create` only, before the worker has either folder (no write into a run's
-/// repository afterwards, see the module's note).
-fn keep(gitdir: &Path, workplace: &Path) -> Result<(), String> {
+/// as unsaved; with `masks`, so are the sandbox's masks (`mask_lines`). Called by `make` only,
+/// before the worker has either folder (no write into a run's repository afterwards, see the
+/// module's note).
+fn keep(gitdir: &Path, workplace: &Path, masks: bool) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt;
     let info = gitdir.join("info");
     std::fs::create_dir_all(&info).map_err(|e| format!("{}: {e}", info.display()))?;
@@ -236,15 +324,20 @@ fn keep(gitdir: &Path, workplace: &Path) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("{}: {e}", exclude.display())),
     };
-    let line = format!("/{KEEP}/");
-    if !text.lines().any(|l| l == line) {
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&line);
+    if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
-        std::fs::write(&exclude, text).map_err(|e| format!("{}: {e}", exclude.display()))?;
     }
+    let mut lines = if masks {
+        mask_lines(gitdir, workplace)
+    } else {
+        Vec::new()
+    };
+    lines.push(format!("/{KEEP}/"));
+    for line in &lines {
+        text.push_str(line);
+        text.push('\n');
+    }
+    std::fs::write(&exclude, text).map_err(|e| format!("{}: {e}", exclude.display()))?;
     // The work tree was just checked out: anything already at the name (a link, a folder, a file)
     // is the project's own, tracked, and would put the kept artifacts elsewhere or into a commit.
     let dir = workplace.join(KEEP);
@@ -280,6 +373,32 @@ pub fn create(
     branch: &str,
     start: &str,
     hooks: &Path,
+) -> Result<(), String> {
+    make(repo, gitdir, workplace, branch, start, hooks, false)
+}
+
+/// `create`, with the sandbox's masks hidden from the run's git (`mask_lines`, Issue 1428): what
+/// a worker is given.
+pub fn create_for_worker(
+    repo: &Path,
+    gitdir: &Path,
+    workplace: &Path,
+    branch: &str,
+    start: &str,
+    hooks: &Path,
+) -> Result<(), String> {
+    make(repo, gitdir, workplace, branch, start, hooks, true)
+}
+
+/// `create`, with the sandbox's masks hidden when `masks`.
+fn make(
+    repo: &Path,
+    gitdir: &Path,
+    workplace: &Path,
+    branch: &str,
+    start: &str,
+    hooks: &Path,
+    masks: bool,
 ) -> Result<(), String> {
     let clone = |args: &[&str]| {
         let mut c = Command::new("git");
@@ -357,7 +476,7 @@ pub fn create(
         &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")],
     )?;
     read(gitdir, workplace, &["reset", "-q", "--hard"])?;
-    keep(gitdir, workplace)?;
+    keep(gitdir, workplace, masks)?;
     std::fs::write(
         workplace.join(".git"),
         format!("gitdir: {}\n", gitdir.display()),

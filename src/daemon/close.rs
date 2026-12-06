@@ -72,40 +72,12 @@ fn timed<T>(task: &str, step: &str, f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// The paths Claude Code's sandbox masks inside a worker's work tree (Issue 318). A session that
-/// ends badly can leave them on disk as empty regular files; those are not work.
-const SANDBOX_MASKS: [&str; 23] = [
-    ".bash_profile",
-    ".bashrc",
-    ".gitconfig",
-    ".gitmodules",
-    ".profile",
-    ".ripgreprc",
-    ".zprofile",
-    ".zshrc",
-    ".mcp.json",
-    ".idea",
-    ".vscode",
-    ".claude/agents",
-    ".claude/commands",
-    ".claude/hooks",
-    ".claude/launch.json",
-    ".claude/loop.md",
-    ".claude/output-styles",
-    ".claude/routines",
-    ".claude/scheduled_tasks.json",
-    ".claude/settings.json",
-    ".claude/settings.local.json",
-    ".claude/skills",
-    ".claude/workflows",
-];
-
 /// Whether a line of `git status --porcelain` is a sandbox mask placeholder left in the work tree
-/// `path`: untracked, at a path of `SANDBOX_MASKS` exactly, and an empty regular file (a symlink,
-/// a folder or a device is not one). Anything else is work.
+/// `path`: untracked, at a path of `run_repo::SANDBOX_MASKS` exactly, and an empty regular file (a
+/// symlink, a folder or a device is not one). Anything else is work.
 fn mask_leftover(path: &Path, line: &str) -> bool {
     line.strip_prefix("?? ")
-        .filter(|p| SANDBOX_MASKS.contains(p))
+        .filter(|p| run_repo::SANDBOX_MASKS.contains(p))
         .and_then(|p| std::fs::symlink_metadata(path.join(p)).ok())
         .is_some_and(|m| m.file_type().is_file() && m.len() == 0)
 }
@@ -114,7 +86,9 @@ fn mask_leftover(path: &Path, line: &str) -> bool {
 /// changes (untracked files included, whatever git's settings say, but not the sandbox's empty
 /// mask placeholders, Issue 318, which go with the work tree), a submodule checked out, or
 /// unpushed commits (`unpushed`). A work tree without a repository of its own, or
-/// one git cannot read, counts as unsaved. The run's repository is only read (`run_repo`).
+/// one git cannot read, counts as unsaved. The mask paths are read past the run's `info/exclude`,
+/// which hides them from `git status` (Issue 1428): a real file at one is still work. The run's
+/// repository is only read (`run_repo`).
 pub(super) fn unsaved(gitdir: &Path, path: &Path, repo: &Path, branch: &str) -> Option<String> {
     let shown = path.display();
     if !run_repo::is_run(gitdir, path) {
@@ -126,6 +100,17 @@ pub(super) fn unsaved(gitdir: &Path, path: &Path, repo: &Path, branch: &str) -> 
     match run_repo::status(gitdir, path, true) {
         Err(_) => return Some(format!("git cannot read the worktree {shown}")),
         Ok(s) if s.lines().any(|l| !mask_leftover(path, l)) => {
+            return Some(format!("worktree {shown} has uncommitted changes"));
+        }
+        Ok(_) => {}
+    }
+    match run_repo::untracked_at_masks(gitdir, path) {
+        Err(_) => return Some(format!("git cannot read the worktree {shown}")),
+        Ok(found)
+            if found
+                .iter()
+                .any(|p| !mask_leftover(path, &format!("?? {p}"))) =>
+        {
             return Some(format!("worktree {shown} has uncommitted changes"));
         }
         Ok(_) => {}
