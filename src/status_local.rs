@@ -811,15 +811,11 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         // Issue 1414: what `makiba merge approve` prints of a merge entry, read from its own
         // context as the door stored it; null for every other kind.
         let merge = if m["kind"] == "merge" {
-            let gate: Value = gate
-                .as_str()
-                .and_then(|t| serde_json::from_str(t).ok())
-                .unwrap_or_default();
             let mut merge = json!({"repo": parsed.repo(), "pr": parsed.pr(),
                    "head": parsed.head(), "method": parsed.method(),
-                   "verdict": gate["verdict"], "reason": parsed.reason(),
+                   "reason": parsed.reason(),
                    "warnings": parsed.warnings(), "approval": parsed.approval()});
-            merge_card(conn, &parsed, &gate, &mut merge)?;
+            merge_gate(conn, &parsed, &gate, &mut merge)?;
             merge
         } else {
             Value::Null
@@ -843,18 +839,24 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
     Ok(out)
 }
 
-/// Issue 1469: what a merge entry's card says, added to its `merge` object: `title` (the pull
-/// request's newest recorded one); `test_commit` and `review` (its `state` and `findings`) of the
-/// entry's own gate event, whose payload is `gate`; and the CI there and at the entry's head,
+/// What a merge entry's `merge` object holds beside its context: `verdict` (Issue 1414) of the
+/// entry's own gate event, whose payload's text is `gate`; and what its card says (Issue 1469):
+/// `title` (the pull request's newest recorded one); `test_commit` and `review` (its `state` and
+/// `findings`) of that event; and the CI there and at the entry's head,
 /// `ci_test_commit` (`failed` when a failed run is recorded, as the merge gate reads it) and
 /// `ci_head`. Each is null when not recorded.
-fn merge_card(
+fn merge_gate(
     conn: &Connection,
     entry: &PendingContext,
     gate: &Value,
     merge: &mut Value,
 ) -> rusqlite::Result<()> {
     use crate::daemon::{belt::pr_ci, door::failed_heads};
+    let gate: Value = gate
+        .as_str()
+        .and_then(|t| serde_json::from_str(t).ok())
+        .unwrap_or_default();
+    merge["verdict"] = gate["verdict"].clone();
     let test_commit = gate["manifest_commit"].as_str();
     let (mut title, mut at_test, mut at_head) = (Value::Null, None, None);
     if let (Some(repo), Some(pr)) = (entry.repo(), entry.pr()) {
