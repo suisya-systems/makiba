@@ -602,7 +602,8 @@ fn project_rows(c: &Ctx, ranges: &Value, failures: &Value) -> Value {
 /// model gives its words (`sent_only`, `sent`) and those of a line sent or not sent
 /// (`sent_text`, `send_failed`, with `{text}` left for the frame to fill with the line); the
 /// frame decides when to show them. Both forms also give the panel's words (`open`, `close`,
-/// `size_half`, `size_whole`, and `in_terminal` where no terminal is beside the screen).
+/// `size_quarter`, `size_half`, `size_whole`, and `in_terminal` where no terminal is beside the
+/// screen).
 fn conv(c: &Ctx, answers: &Value) -> Value {
     let open = answers["with_secretary"].as_u64().unwrap_or(0);
     let with = if open > 0 {
@@ -666,6 +667,7 @@ fn conv_words(c: &Ctx, state: Value, with: Value, where_words: Value) -> Value {
            "sent_text": c.w.get("conv.sent_text"),
            "send_failed": c.w.get("conv.send_failed"),
            "open": c.w.get("conv.open"), "close": c.w.get("conv.close"),
+           "size_quarter": c.w.get("conv.size_quarter"),
            "size_half": c.w.get("conv.size_half"), "size_whole": c.w.get("conv.size_whole"),
            "in_terminal": c.w.get("conv.in_terminal")})
 }
@@ -803,7 +805,7 @@ fn answers(c: &Ctx) -> Value {
                 json!(c.w.get("place.needs_you")),
                 Value::Null,
             );
-            json!({
+            let mut entry = json!({
                 "row": row,
                 "id": p["id"], "task_id": p["task_id"], "project": c.project_of_pending(p),
                 "heading": heading, "question": p["question"],
@@ -813,7 +815,9 @@ fn answers(c: &Ctx) -> Value {
                 "range_id": p["range_id"], "stop_line": p["stop_line"],
                 "stop_kind": stop.map_or(Value::Null, |s| s["kind"].clone()),
                 "lines": lines,
-            })
+            });
+            add_issue(&mut entry, p);
+            entry
         })
         .collect();
     // Issue 1417: an open merge entry waits for the person, not the secretary (spec.md section
@@ -867,7 +871,7 @@ fn merges(c: &Ctx) -> Value {
             );
             // Issue 1469: the words name the merge; the key stays, which the screen checks.
             approve["words"] = json!(c.w.get("merge.approve"));
-            json!({
+            let mut entry = json!({
                 "row": row,
                 "card": merge_card(c, m),
                 "id": p["id"], "task_id": p["task_id"], "project": project,
@@ -875,7 +879,9 @@ fn merges(c: &Ctx) -> Value {
                 "verdict": m["verdict"], "reason": m["reason"], "warnings": m["warnings"],
                 "approval": m["approval"], "age_s": c.age_s(&p["created_at"]),
                 "approve": approve,
-            })
+            });
+            add_issue(&mut entry, p);
+            entry
         })
         .collect();
     json!(rows)
@@ -943,6 +949,15 @@ fn merge_review(c: &Ctx, review: &Value) -> String {
         (Some("stale"), _) => c.w.get("merge.review.stale"),
         (Some(_), _) => c.w.get("merge.review.not_established"),
         (None, _) => c.w.get("merge.review.not_read"),
+    }
+}
+
+/// Issue 1437: the Issue of the task of the pending entry `p` (`repo`, `number`, `title`), as
+/// `pending[].issue` gave it, as `issue` of its row; a row without one has no such key.
+fn add_issue(row: &mut Value, p: &Value) {
+    let i = &p["issue"];
+    if i["number"].is_i64() {
+        row["issue"] = json!({"repo": i["repo"], "number": i["number"], "title": i["title"]});
     }
 }
 
@@ -1642,6 +1657,7 @@ fn notready_words(c: &Ctx, kind: &str) -> String {
         "no_repository" => "notready.no_repo",
         "dependency_unreadable" => "notready.unreadable",
         "goal_clause_unreadable" => "notready.goal_unreadable",
+        "built_by_merged_pr" => "notready.built",
         other => return other.to_string(),
     };
     c.w.get(key)

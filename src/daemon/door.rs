@@ -2270,8 +2270,14 @@ const DOCUMENTS_PROJECT: &str = "documents";
 /// waits for the door's answer.
 const ISSUE_READ_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// The Issue's text as the brief carries it, or why it could not be read (Issue 317).
-type IssueRead = Result<String, String>;
+/// An Issue as a dispatch read it: its title, and its text as the brief carries it.
+struct ReadIssue {
+    title: String,
+    text: String,
+}
+
+/// The Issue a dispatch names, or why it could not be read (Issue 317).
+type IssueRead = Result<ReadIssue, String>;
 
 /// The Issue a dispatch names, when it names a valid one.
 /// Only for a dispatch whose kind and project are valid: the project becomes a path in the read
@@ -2360,12 +2366,11 @@ fn read_issue(args: &Value, origin: Option<&str>, n: i64) -> IssueRead {
                 .collect()
         })
         .unwrap_or_default();
-    Ok(super::belt::issue_text(
-        n,
-        v["title"].as_str().unwrap_or(""),
-        v["body"].as_str().unwrap_or(""),
-        &comments,
-    ))
+    let title = v["title"].as_str().unwrap_or("");
+    Ok(ReadIssue {
+        title: title.to_string(),
+        text: super::belt::issue_text(n, title, v["body"].as_str().unwrap_or(""), &comments),
+    })
 }
 
 /// `dispatch` (spec section 12): a `queued` run, its first `run_launch` row and `delegate_sent`.
@@ -2426,8 +2431,13 @@ fn dispatch(
     };
     // The brief the worker starts from, and what the answer says of the Issue's text.
     let (brief, issue_text) = match (issue, issue_read) {
-        (Some(_), Some(Ok(text))) => (
-            format!("{}{text}{}", brief.trim_end(), super::belt::index_line()),
+        (Some(_), Some(Ok(read))) => (
+            format!(
+                "{}{}{}",
+                brief.trim_end(),
+                read.text,
+                super::belt::index_line()
+            ),
             Some("read".into()),
         ),
         (Some(n), read) => {
@@ -2478,6 +2488,12 @@ fn dispatch(
         let mut sent = json!({"task_id": task, "spawn_id": spawn, "kind": kind});
         if design_first {
             sent["design_first"] = json!(true);
+        }
+        // Issue 1437: the Issue's own title, which `title` (the task's) need not be.
+        if let (Some(_), Some(Ok(read))) = (issue, issue_read)
+            && !read.title.trim().is_empty()
+        {
+            sent["issue_title"] = json!(read.title);
         }
         w.append_event(&NewEvent {
             kind: "delegate_sent",
@@ -5529,7 +5545,8 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
             gate::split_base_helpers(&clone, &base, head, repo, &mut ci, &mut v);
             // Issue 1137: a base helper no declared test refers to is not asked. A scan that
             // fails keeps the list as it is.
-            gate::referred_helpers(&clone, &base, head, &v.paths, &mut v.base_helpers);
+            v.base_helpers_unread =
+                !gate::referred_helpers(&clone, &base, head, &v.paths, &mut v.base_helpers);
             let own: Vec<&gate::Change> = v
                 .helpers_changed
                 .iter()
@@ -5537,7 +5554,12 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
                 .collect();
             let based: Vec<&gate::Change> = v.base_helpers.iter().collect();
             let mut stats = gate::diff_stat(&clone, &m, head, &own)?;
-            stats.extend(gate::diff_stat(&clone, &format!("{m}^"), &base, &based)?);
+            let mut stat = gate::diff_stat(&clone, &format!("{m}^"), &base, &based)?;
+            // Issue 1445: the two commits and the sum alone, not a line a file.
+            if v.base_helpers_unread && stat.len() > 2 {
+                stat.drain(1..stat.len() - 1);
+            }
+            stats.extend(stat);
             Ok(stats)
         });
         match read {
@@ -6719,7 +6741,21 @@ fn helper_lines(v: &super::gate::Verdict) -> Vec<String> {
             list(&v.merged_tests, &["test commit", "base", "head"])
         ));
     }
-    if !v.base_helpers.is_empty() {
+    if !v.base_helpers.is_empty() && v.base_helpers_unread {
+        // Issue 1445: the number stands for the list; the sum over it binds an approval to the
+        // contents, as the object ids of a list do.
+        let n = v.base_helpers.len();
+        let all = list(&v.base_helpers, &["test commit's parent", "base"]);
+        let sum: String = Sha256::digest(all.as_bytes())
+            .iter()
+            .take(16)
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        lines.push(format!(
+            "test helpers the base changed after the test commit was made: the base moved since then and changed {n} test file{}, which the declared test may load and was never shown failing with (contents {sum})",
+            if n == 1 { "" } else { "s" }
+        ));
+    } else if !v.base_helpers.is_empty() {
         lines.push(format!(
             "test helpers the base changed after the test commit was made, with which the declared test was never shown failing: {}",
             list(&v.base_helpers, &["test commit's parent", "base"])

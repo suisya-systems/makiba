@@ -49,6 +49,7 @@ notready.goals_error	ゴールを読み取れない
 notready.no_repo	リポジトリが未登録
 notready.unreadable	待ち先の書き方が間違っている
 notready.goal_unreadable	ゴールの書き方が間違っている
+notready.built	完了済み（閉じ忘れ）
 issues.unchecked	未確認のプロジェクト {n} 件
 tab.failures	失敗
 tab.approved_items	承認済みの全件
@@ -187,10 +188,11 @@ range.open_tasks	未完了のタスク {n} 件
 act.abandon_confirm	このタスクを放棄します。作業はマージされず、あなたが放棄したと記録されます。
 answer.discuss_input	質問 {n}:
 band.whole	組織全体
-conv.close	会話を閉じる
+conv.close	閉じる
 conv.no_secretary	窓口の端末が記録されていない
-conv.size_half	列の半分
-conv.size_whole	列全体
+conv.size_quarter	クォーター
+conv.size_half	ハーフ
+conv.size_whole	全体
 conv.with_secretary	窓口が対応中の質問 {n} 件
 fail.stuck_permission	許可の確認画面で停止
 gap.missing	欠落: {x}

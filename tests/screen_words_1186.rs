@@ -19,16 +19,13 @@ const JA: [(&str, &str); 32] = [
     ),
     ("answer.discuss_input", "\u{8cea}\u{554f} {n}:"),
     ("band.whole", "\u{7d44}\u{7e54}\u{5168}\u{4f53}"),
-    (
-        "conv.close",
-        "\u{4f1a}\u{8a71}\u{3092}\u{9589}\u{3058}\u{308b}",
-    ),
+    ("conv.close", "\u{9589}\u{3058}\u{308b}"),
     (
         "conv.no_secretary",
         "\u{7a93}\u{53e3}\u{306e}\u{7aef}\u{672b}\u{304c}\u{8a18}\u{9332}\u{3055}\u{308c}\u{3066}\u{3044}\u{306a}\u{3044}",
     ),
-    ("conv.size_half", "\u{5217}\u{306e}\u{534a}\u{5206}"),
-    ("conv.size_whole", "\u{5217}\u{5168}\u{4f53}"),
+    ("conv.size_half", "\u{30cf}\u{30fc}\u{30d5}"),
+    ("conv.size_whole", "\u{5168}\u{4f53}"),
     (
         "conv.with_secretary",
         "\u{7a93}\u{53e3}\u{304c}\u{5bfe}\u{5fdc}\u{4e2d}\u{306e}\u{8cea}\u{554f} {n} \u{4ef6}",

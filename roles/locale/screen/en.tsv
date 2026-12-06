@@ -53,6 +53,7 @@ notready.no_repo	No repository recorded for this project
 issues.unchecked	projects not checked: {n}
 notready.unreadable	A line naming what it waits for names no Issue
 notready.goal_unreadable	Its goal line is not written in a form that can be read
+notready.built	Looks done, but left open
 tab.failures	Failures
 tab.approved_items	All approved items
 tab.issues	Issues to start
@@ -80,9 +81,10 @@ answer.discuss_input	Question {n}:
 conv.secretary	Secretary
 conv.with_secretary	{n} questions with the secretary
 conv.open	Open the conversation
-conv.close	Close the conversation
-conv.size_half	Half the column
-conv.size_whole	Whole column
+conv.close	Close
+conv.size_quarter	Quarter
+conv.size_half	Half
+conv.size_whole	Whole
 conv.waiting_input	The secretary is waiting for your input
 conv.sent_only	Sent
 conv.sent	Sent · the secretary is working
