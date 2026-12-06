@@ -14,6 +14,7 @@
 //! It runs off the loop, at most `PER_PASS` copies a pass, so a slow copy delays nothing else.
 
 use crate::base::Base;
+use crate::spec::TAG_ORG;
 use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
@@ -32,7 +33,7 @@ pub const MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// The most copies made in one pass.
 pub const PER_PASS: usize = 32;
 /// The name of the secretary's terminals.
-const SECRETARY: &str = "secretary";
+const SECRETARY: &str = crate::spec::AGENT_SECRETARY;
 /// Where a copy is written before it is renamed into place.
 const INCOMING: &str = ".incoming";
 
@@ -52,13 +53,14 @@ pub struct Attachments {
 impl Attachments {
     /// Start copying for the base session `session` into `dir(state)`. With no folder the base
     /// keeps attachments in (`base::attachments_root` is `None`), nothing is started.
-    pub fn start(state: &Path, session: &str, base: Arc<dyn Base>) -> Attachments {
+    pub fn start(state: &Path, org: &str, session: &str, base: Arc<dyn Base>) -> Attachments {
         let stop = Arc::new(AtomicBool::new(false));
         let Some(root) = crate::base::attachments_root(session) else {
             eprintln!("makibad: no folder of attachments for the session {session:?}");
             return Attachments { stop, thread: None };
         };
         let to = dir(state);
+        let org = org.to_string();
         let flag = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
             .name("attachments".into())
@@ -66,6 +68,7 @@ impl Attachments {
                 let mut copier = Copier {
                     root,
                     to,
+                    org,
                     logged: HashSet::new(),
                     next: 0,
                 };
@@ -105,6 +108,8 @@ struct Copier {
     root: PathBuf,
     /// `<state>/attachments`.
     to: PathBuf,
+    /// The organization's tag on its terminals.
+    org: String,
     /// The sources whose failure was logged, so each is logged once.
     logged: HashSet<PathBuf>,
     /// The next name under `.incoming`.
@@ -150,7 +155,8 @@ impl Copier {
         }
     }
 
-    /// One pass: the folder of each live secretary terminal.
+    /// One pass: the folder of each live secretary terminal of this organization (a terminal the
+    /// base keeps after its program ended is not alive, and is skipped).
     fn pass(&mut self, base: &dyn Base) {
         let Ok(terminals) = base.list() else {
             return;
@@ -159,7 +165,11 @@ impl Copier {
             return;
         }
         let mut left = PER_PASS;
-        for t in terminals.iter().filter(|t| t.name == SECRETARY) {
+        let org = self.org.clone();
+        let ours = terminals
+            .iter()
+            .filter(|t| t.alive && t.name == SECRETARY && t.tags.get(TAG_ORG) == Some(&org));
+        for t in ours {
             let id = &t.id.0;
             if !crate::base::is_plain_name(id) {
                 continue;
@@ -267,6 +277,62 @@ mod tests {
         assert_eq!(
             dir(Path::new("/s/state")),
             PathBuf::from("/s/state/attachments")
+        );
+    }
+
+    /// A secretary terminal is copied for only while its program runs and only when it is of this
+    /// organization: one the base keeps after its program ended, and another organization's, are
+    /// skipped.
+    #[test]
+    fn only_a_live_secretary_terminal_of_this_organization_is_copied_for() {
+        use crate::base::stub::Stub;
+        use crate::base::{LaunchSpec, TerminalRef};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("files");
+        let to = tmp.path().join("state").join("attachments");
+        std::fs::create_dir(tmp.path().join("state")).unwrap();
+        let launch = |base: &Stub, name: &str, org: &str| {
+            let spec = LaunchSpec {
+                argv: vec!["true".into()],
+                cwd: tmp.path().to_path_buf(),
+                name: name.into(),
+                tags: [(TAG_ORG.to_string(), org.to_string())].into(),
+                env: Default::default(),
+                unset: vec![],
+            };
+            let id = base.launch(&spec).unwrap();
+            std::fs::create_dir_all(root.join(&id.0)).unwrap();
+            std::fs::write(root.join(&id.0).join("shot.png"), b"bytes").unwrap();
+            id
+        };
+        let copied = |base: &Stub, id: &TerminalRef| {
+            let mut c = Copier {
+                root: root.clone(),
+                to: to.clone(),
+                org: "o".into(),
+                logged: HashSet::new(),
+                next: 0,
+            };
+            c.pass(base);
+            to.join(&id.0).join("shot.png").is_file()
+        };
+        let live = Stub::new();
+        let id = launch(&live, SECRETARY, "o");
+        assert!(
+            copied(&live, &id),
+            "the live secretary of this organization"
+        );
+        std::fs::remove_dir_all(&to).unwrap();
+        live.exit(&id, 0);
+        assert!(!copied(&live, &id), "a secretary whose program ended");
+        let other = Stub::new();
+        let id = launch(&other, SECRETARY, "another");
+        assert!(!copied(&other, &id), "another organization's secretary");
+        let worker = Stub::new();
+        let id = launch(&worker, "w-task", "o");
+        assert!(
+            !copied(&worker, &id),
+            "a terminal that is not the secretary"
         );
     }
 }

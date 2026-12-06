@@ -530,8 +530,12 @@ fn serve_until(
     );
     // Issue 1440: the files the person attaches for the secretary, copied off the tick; stopped
     // and joined at the stop.
-    let attachments =
-        attachments::Attachments::start(dir, &base_session(), Arc::clone(&events_base));
+    let attachments = attachments::Attachments::start(
+        dir,
+        &org.to_string_lossy(),
+        &base_session(),
+        Arc::clone(&events_base),
+    );
     let launch =
         launch::Launch::new(dir, door_addr).with_priority(launch::WorkerPriority::from_env());
     let mut curator = curator::Curator::from_env(dir);
