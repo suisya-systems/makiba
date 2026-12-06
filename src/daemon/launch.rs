@@ -77,6 +77,19 @@ pub const UNSET: &[&str] = &[
 /// the base's configuration folder its terminals inherit does not reach it (Issue 295).
 pub const PERSON_CONFIG: &[&str] = &["XDG_CONFIG_HOME", "GH_CONFIG_DIR"];
 
+/// `makibad`'s home folder, absolute, which the secretary is given too (Issue 1085): `HOME`, or
+/// the account's own when that is unset or empty.
+fn home() -> Option<PathBuf> {
+    let home = std::env::home_dir().filter(|h| !h.as_os_str().is_empty())?;
+    std::path::absolute(home).ok()
+}
+
+/// The `CLAUDE_CONFIG_DIR` the secretary is given: `makibad`'s, absolute, when it has one.
+fn claude_config() -> Option<PathBuf> {
+    let dir = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty())?;
+    std::path::absolute(dir).ok()
+}
+
 /// What a resumed worker is given in place of its brief (Issue 41): the conversation already holds
 /// the task, and the brief again reads as a second request.
 pub const RESUME_PROMPT: &str = "The organization was restarted. Go on with the task you were working on in this conversation. If it is already done and reported, do nothing and do not report again.";
@@ -442,6 +455,18 @@ impl Launch {
                 }
             }
             let abs = |p: PathBuf| std::path::absolute(&p).unwrap_or(p).display().to_string();
+            // The configuration folder whose write grants were denied to it (Issue 1085). The
+            // default is never named: Claude Code keeps its login elsewhere when the variable is
+            // set.
+            match claude_config() {
+                Some(v) => {
+                    env.insert("CLAUDE_CONFIG_DIR".to_string(), v.display().to_string());
+                }
+                None => unset.push("CLAUDE_CONFIG_DIR".to_string()),
+            }
+            if let Some(h) = home() {
+                env.insert("HOME".to_string(), h.display().to_string());
+            }
             if let Some(door) = crate::cli::door_path().filter(|_| !crate::cli::door_off()) {
                 env.insert("MAKIBA_DOOR".to_string(), abs(door));
             }
@@ -521,6 +546,23 @@ impl Launch {
             && let Err(e) = agents::place_skills()
         {
             return Outcome::Down(format!("the secretary's skills: {e}"));
+        }
+        // What the person's own settings open for writing is denied to the secretary (Issue 1085):
+        // here, not when the launch is prepared, so that the configuration folder read is the one
+        // `spec` gives it, also by a `makibad` started in between.
+        if agent_role == Role::Secretary {
+            let denied = match home() {
+                Some(home) => agents::person_grants::deny(
+                    &settings_file(&self.settings, None, &row.role, &row.spawn),
+                    &claude_config().unwrap_or_else(|| home.join(".claude")),
+                    &home,
+                    Path::new(&row.worktree),
+                ),
+                None => Err(std::io::Error::other("no home folder is known")),
+            };
+            if let Err(e) = denied {
+                return Outcome::Down(format!("the secretary's settings: {e}"));
+            }
         }
         let token = match super::door::issue_key(w, role, &row.name(), row.run_id, Some(&row.spawn))
         {
