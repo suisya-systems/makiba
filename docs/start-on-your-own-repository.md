@@ -1,0 +1,168 @@
+# Start on your own repository
+
+This page takes you from nothing to makiba working on a GitHub repository of yours: install, first launch, preparing the repository, its goals, your first request, and what you will be asked. It is written for makiba 0.2.0. Words in angle brackets are yours to fill in: `<OWNER/NAME>` is your repository, `<slug>` the short name makiba gives it.
+
+Type every command in your own login shell, not inside Claude Code: `makiba up`, `makiba down` and `makiba base upgrade` refuse to run when a `CLAUDE*` variable or a base terminal's `HC_*` variable is set.
+
+## 1. What you need
+
+- Linux (x86_64 or aarch64, glibc 2.35 or newer) or macOS (Apple silicon or Intel). Under Windows, use WSL.
+- Claude Code 2.1.326 or newer, logged in. `makiba up` refuses an older one.
+- git 2.38 or newer. `makiba up` refuses an older one.
+- The GitHub CLI, logged in: `gh auth status` must show your account. makiba reads GitHub and clones through it, and `makibad` pushes with your git credentials.
+- `curl`, `tar`, `sha256sum` (or `shasum`), and for the base's installer `bash` and `python3`.
+- `ssh-keygen` (on Debian and Ubuntu, the package `openssh-client`). Without it `makiba up` goes on, but makes no approval key and says so.
+- On Linux, `bubblewrap` and `socat`. Every agent runs in Claude Code's sandbox, which needs both, and does not start without it. The sign is the `secretary:` line of `makiba status`: first `gone; makibad relaunches it`, then `gone: relaunched twice in 10 minutes and stopped; run makiba up`. Install what is missing and run `makiba up`. bubblewrap must also be allowed to make namespaces, which a container may refuse: `bwrap --ro-bind / / --proc /proc --dev /dev --unshare-pid -- true` must exit 0. The review of a worker's change by a second reader runs in bubblewrap too, so on macOS it cannot start at 0.2.0: under the merge approval mode `human` each such merge comes to you with a warning, and under `acceptance` you merge it in the GitHub web UI.
+- `XDG_RUNTIME_DIR` set, to a folder only you can read. A systemd login on Linux sets it; a container and macOS usually do not. Without it `makiba up` fails with `makibad exited at once`, and `makibad.log` says `neither MAKIBA_DOOR nor XDG_RUNTIME_DIR is set`. To set it yourself, put these lines in your shell's profile, so that every shell has the same value:
+
+  ```sh
+  export XDG_RUNTIME_DIR="$HOME/.makiba-run"
+  mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+  ```
+- A GitHub repository with a default branch, which you can administer.
+
+## 2. Install makiba and its base
+
+makiba itself (see [installing.md](installing.md) for the options, updates and the checks):
+
+```sh
+curl -fsSL -o install.sh https://github.com/suisya-systems/makiba/releases/download/v0.2.0/install.sh && sh install.sh --version 0.2.0
+makiba --version
+```
+
+It installs `~/.local/bin/makiba`; the second line must print `makiba 0.2.0` or newer. If it says `~/.local/bin` is not in your `PATH`, add it.
+
+The base, herdr-core, runs the agents' terminals. makiba 0.2.0 runs only against herdr-core 0.1.22 and refuses any other version. The release archive does not carry the base's installer, so take it from the same tag:
+
+```sh
+curl -fsSL -o install-base.sh https://raw.githubusercontent.com/suisya-systems/makiba/v0.2.0/scripts/install-base.sh
+MAKIBA_BASE_PINNED=0.1.22 bash install-base.sh ~/.local
+```
+
+It installs `~/.local/bin/herdr-core` and `~/.local/bin/hc`, after checking the download's SHA-256 against herdr-core's manifest. It exits 3 if another `herdr-core` or `hc` comes first in your `PATH` (or in `HC_BIN`), and names it; remove that one or put `~/.local/bin` first. Later moves of the pin are in [upgrading-the-base.md](upgrading-the-base.md).
+
+## 3. First launch
+
+```sh
+makiba up
+makiba status
+```
+
+`makiba up` starts the base, `makibad` and the secretary. It also makes your person key and your approval key (`~/.config/makiba/`), and prints the approval key's line for `.github/acceptance-approvers`. You need that line only if you add makiba's own acceptance job to your repository (section 5).
+
+`makiba status` shows the organization. Its `secretary:` line ends with `attach with <command>`. Type that command to open the secretary's terminal. That terminal is where you talk to makiba from now on. Leave it running, and use another shell for the `makiba` commands below.
+
+## 4. Prepare and register your repository
+
+```sh
+makiba setup <OWNER/NAME>
+```
+
+`setup` reads the repository on GitHub with your `gh` login and changes nothing until you answer. It proposes, each with its reason:
+
+- adding the owner to `allowed_repo_owners`, so that the secretary may register and fetch the owner's repositories. This allows every repository of that owner.
+- registering the project `<slug>` (the repository's name in lower case, or `--slug <slug>`). `makibad` then clones it under `~/makiba-repos/<slug>`.
+- the network hosts the project's workers may reach (`network_hosts`), read from its npm and Cargo lockfiles and `rust-toolchain`, each with its source.
+
+What it cannot read is printed under `Questions for you (not guessed)`: another lockfile, a fetch no file shows. It then asks `Apply 1 to <n>? [y/N]` once. Only `y` or `yes` applies, and nothing is applied otherwise. Run it again at any time: it proposes only what is missing. To add a host it did not find, set the project's whole list again: `makiba config get network_hosts --project <slug>` prints the current list. Then type `makiba config set network_hosts --project <slug> <hosts>`, with `<hosts>` the current list plus the new host, comma-separated.
+
+`setup` leaves three things to you, on GitHub and in makiba.
+
+**Protect the default branch.** In the repository's settings, under Rules and then Rulesets, add a ruleset for the default branch. Give it the rules "Restrict deletions" and "Block force pushes", set its enforcement to Active, and leave its bypass list empty. The secretary works with your own GitHub login, so a ruleset your login may bypass does not protect the branch from it. `makibad` reads the branch's rules when it registers the project. While a rule is missing it tells the secretary, and `makiba status` shows a line under the project: `history rules of <branch>: no active ruleset rule ...; the person adds a ruleset with ...`. Adding the ruleset does not clear that line at once: `makibad` reads the rules again when it starts, after a merge of one of its tasks, and every ten minutes only while it follows a pull request of the project. Before your first request, run `makiba down` and then `makiba up` to have them read again. It does not yet read whether your login may bypass the ruleset (Issue 703).
+
+**Name the checks you require.** If the default branch requires status checks, tell makiba which ones, comma-separated:
+
+```sh
+makiba config set required_checks "<checks>" --project <slug>
+```
+
+`makibad` then refuses to merge while one of them is no longer required on GitHub, and tells the secretary.
+
+**Have CI.** See section 5.
+
+## 5. The CI your repository needs
+
+`makibad` merges a pull request only when CI passed at its exact head, so a repository without CI has no passed run. Each of its pull requests is then merged by you in the GitHub web UI. So, before the first request:
+
+- Add a GitHub Actions workflow that runs the repository's tests `on: pull_request`, and on `merge_group` too if you use GitHub's merge queue.
+- Open a pull request by hand that adds it, see its checks run and pass, and merge it into the default branch in the GitHub web UI.
+- Type `makiba project <slug> <OWNER/NAME>`, which brings makiba's clone up to date: a worker's branch starts from the default branch as that clone last fetched it.
+
+The workflow must be on the default branch before you approve a range. makiba does not check that for you, but a worker's pull request has no workflow to run without it, and the worker cannot add one first, since its first commit is the test alone.
+
+A code task is test-first: its first commit is the test alone, and `makibad` pushes that commit by itself first. It pushes the fix only after CI has failed there. The gate then lands the pull request when either of these holds:
+
+- The repository names its own acceptance check in `.github/acceptance-check`, the head leaves `.github/workflows/` as the base has it, and every run of that check at the head succeeded.
+- Or the same CI job (the same app, check name and workflow) concluded `failure` at the test commit and `success` at the head, and both runs were made against the same base.
+
+The second rule judges the CI job, not the test inside it: it does not prove that the declared test itself ran. So keep the tests in one job whose failure means a test failed. makiba's own repository runs an acceptance check as a job. How it works, and the signers file that takes the line `makiba up` printed, are in [acceptance-check.md](acceptance-check.md).
+
+## 6. The goal ledger
+
+The goal ledger says what the project aims at, as a few clauses `G1..Gn`, the first served first. makiba orders the work it picks by the clause each Issue names.
+
+In the secretary's terminal, ask: "Set up the goal ledger of `<OWNER/NAME>` with me."
+
+The secretary does the following:
+1. It tells you what it reads (the README and the open Issues) is sent to the model's provider, and waits for your yes.
+2. It proposes three to five clauses.
+3. It asks you, one clause at a time, what is aimed at and what would show it unmet.
+4. It checks the draft and shows it whole.
+
+It places the ledger only when you say so in your own words. To see what is placed:
+
+```sh
+makiba goal show <OWNER/NAME>
+```
+
+The format is in [goals.md](goals.md), which is makiba's own ledger.
+
+## 7. Your first request
+
+Tell the secretary in plain words what you want done in `<OWNER/NAME>`. It writes the Issues on GitHub and proposes a range of them: which Issues, how many at once, and a budget. The secretary records the proposal; nothing starts until you approve it, in your own shell:
+
+```sh
+makiba range approve <id>
+```
+
+It prints the range and `makibad`'s newest reading of it: each Issue, admitted or left out with the reason, in the order they would go in. It also prints the merge approval mode, then asks `Approve range <id>? [y/N]`. It also prints whether the range was proposed with `--design-first` (section 8). The mode is `human` unless `makibad` was started with `MAKIBA_MERGE_APPROVAL_MODE=acceptance`. Under `human` you approve every merge (section 8). Under `acceptance` a pull request the gate passes without a warning lands without you.
+
+From then on `makibad` starts a worker for each Issue as a slot frees. Each worker's pull request is reviewed, pushed and landed through the gate, and the secretary tells you what landed.
+
+A triage lane is off unless you turn it on. It is a second range beside the first, with one worker of its own, that takes only the Issues serving a clause of your goal ledger (section 6), in the ledger's order. Only you propose one, in your own shell: `makiba range propose --lane triage --project <slug> --at-once 1 --budget-tasks <n> --brief-head-file <file>`, then `makiba range approve <id>`. The secretary can write the brief head file for you; how the lane works is in [design/belt.md](design/belt.md), section 12.
+
+## 8. What you are asked
+
+- **Pending entries.** When the secretary or `makibad` needs your decision, it records a pending entry. The secretary tells you about it, and `makiba status` lists the entries. Answer in your own shell:
+
+  ```sh
+  makiba answer <id> yes
+  makiba answer <id> no --note "<why>"
+  ```
+
+- **Ranges.** Every range, as in section 7.
+- **Designs.** A task stops after its design when its range was proposed with `--design-first`, or when the range's brief tells it to. It waits there for your yes to its entry. In a `--design-first` range every design comes to you. Otherwise `makibad` approves a design by itself only when its review passed and it touches no trust boundary. A trust boundary is `.github/`, `.claude/`, `.mcp.json`, an existing test, or a path the repository lists in `.github/trust-paths`. A repository without that file gets no such approval, so every design comes to you.
+- **Merges.** Each merge the secretary or `makibad` asks for comes to you under `human`. Under `acceptance`, only those where the gate warns come to you. Such an entry is not answered with `makiba answer`, which refuses it, but with:
+
+  ```sh
+  makiba merge approve <id>
+  makiba merge refuse <id> --reason "<why>"
+  ```
+
+  `approve` prints the pull request, its head, the gate's reason and each warning, and asks before your key lets it land.
+- **The goal ledger**, which is placed only on your word.
+
+To be called when something waits for you, name a command of yours that `makibad` runs then:
+
+```sh
+makiba config set notify_command "<absolute path of your command>"
+```
+
+## 9. Stopping, starting and updating
+
+```sh
+makiba down
+makiba up
+```
+
+`makiba down` records the state and ends the workers' terminals; `makiba up` brings the work back. `makiba down --secretary` also ends the secretary, and `--stop-base` the base. To update makiba, run `makiba down`, the install command of section 2 again (`sh install.sh`), then `makiba up` ([installing.md](installing.md), "Update").

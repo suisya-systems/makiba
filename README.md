@@ -2,12 +2,34 @@
 
 makiba is an organization of Claude Code agents in which the person talks to one secretary and nothing else.
 The person asks the secretary, is asked by the secretary and gets results from the secretary; never from a worker.
-makiba is a single binary written in Rust, and its dispatcher is code; the secretary and the workers are interactive Claude Code sessions in terminals.
-makiba is under active development and is not usable yet; M0 and M1 are done and M2, the dispatcher, is in progress.
+makiba is a single binary written in Rust, and its dispatcher (`makibad`) is code; the secretary and the workers are interactive Claude Code sessions in terminals.
 The terminals run on herdr-core, behind one module so that it can be replaced.
-The plan is in [docs/design/plan.md](docs/design/plan.md); how a pull request proves it is test-first is in [docs/acceptance-check.md](docs/acceptance-check.md).
 
-Install it with the command in [docs/installing.md](docs/installing.md).
+To run it on your own repository, follow [Start on your own repository](docs/start-on-your-own-repository.md).
+
+## What 0.2.0 is for
+
+- One person, on their own Linux or macOS machine, working on their own GitHub repositories. Under Windows, the Linux build runs in WSL.
+- You talk to the secretary in plain words. It writes the Issues, proposes a range of them to work on, and asks you what only you can decide.
+- `makibad` starts one worker per task, each a Claude Code session in a git worktree of its own. A code task is test-first: its first commit is a test that fails, and the fix comes after.
+- No agent pushes or merges by itself. `makibad` pushes a worker's branch, never forced, and lands a pull request only through its gate. The gate needs passed CI at the exact head and the test-first proof (see [docs/acceptance-check.md](docs/acceptance-check.md)).
+- You approve with your own key, from your own shell: a range, a design `makibad` does not approve by itself, and a merge. Under the default merge approval mode, `human`, that is every merge. Under `acceptance` it is only a merge the gate warns about.
+- `makiba setup OWNER/NAME` prepares a repository with one answer.
+
+## What it is not for, at 0.2.0
+
+- Windows itself: the release targets are `linux-x86_64`, `linux-aarch64`, `macos-aarch64` and `macos-x86_64` ([docs/installing.md](docs/installing.md)).
+- Repositories outside GitHub: a project is always `OWNER/NAME` on github.com.
+- Agents other than Claude Code, or a machine without the GitHub CLI logged in.
+- Several people sharing one organization: there is one person, with one key.
+- A repository without CI: `makibad` merges nothing without passed CI at the head, so such pull requests are merged by you in the GitHub web UI.
+
+## Reading on
+
+- [docs/installing.md](docs/installing.md): install, update, and how a release is checked and made.
+- [docs/goals.md](docs/goals.md): makiba's own goal ledger, an example of the format.
+- [docs/acceptance-check.md](docs/acceptance-check.md): how a pull request proves it is test-first.
+- [docs/design/plan.md](docs/design/plan.md): the plan, and [docs/design/spec.md](docs/design/spec.md): the specification.
 
 ## License
 
