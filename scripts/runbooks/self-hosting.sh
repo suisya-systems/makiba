@@ -527,7 +527,7 @@ fd_real_binary() {
   exe=""; if [ -n "$pid" ]; then exe=$(readlink "/proc/$pid/exe" 2>/dev/null || true); fi
   if [ -n "$exe" ]; then
     when=$(ps -o lstart= -p "$pid" 2>/dev/null || true)
-    fd real-binary INFO "the real makibad (pid $pid) runs $exe, started $when; a binary carries no commit (its version is 0.0.0), so what it was built from cannot be read; this checkout is $COMMIT, committed $(git -C "$REPO" log -1 --format=%cI)"
+    fd real-binary INFO "the real makibad (pid $pid) runs $exe, started $when; a binary carries no commit (its version is Cargo.toml's, which names a release, not a commit), so what it was built from cannot be read; this checkout is $COMMIT, committed $(git -C "$REPO" log -1 --format=%cI)"
   else
     fd real-binary INFO "no real makibad could be read (makiba status shows no pid on the default places): nothing to compare, the real organization is not running on this build"
   fi
