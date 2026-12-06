@@ -187,6 +187,31 @@ pr.merge.unknown	not yet known whether it can merge
 pr.merge.draft	draft
 pr.order.issue	after Issue #{n}
 pr.order.pr	after pull request #{n}
+merge.ask	Merge #{n}?
+merge.approve	Approve the merge
+merge.reason	The gate's full text
+merge.warnings.one	{n} warning
+merge.warnings.many	{n} warnings
+merge.ci.test	CI {a} at the test commit, {b} at the head
+merge.ci.head	CI {b} at the head
+merge.ci.failed	failed
+merge.ci.passed	passed
+merge.ci.running	still running
+merge.ci.not_read	not read
+merge.review.passed	review passed: {a}, {b}, {c}
+merge.review.found	review found: {a}, {b}, {c}
+merge.review.passed_only	review passed
+merge.review.not_required	no review needed
+merge.review.none	no review
+merge.review.stale	review is of an older commit
+merge.review.not_established	review gave no result
+merge.review.not_read	review not read
+merge.blocker.one	{n} blocker
+merge.blocker.many	{n} blockers
+merge.major.one	{n} major
+merge.major.many	{n} majors
+merge.minor.one	{n} minor
+merge.minor.many	{n} minors
 issues.not_ready	not ready {n}
 projects.all	All repositories
 range.open_tasks	{n} tasks not closed

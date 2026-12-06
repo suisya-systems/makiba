@@ -4973,7 +4973,7 @@ fn ci_rows(c: &Connection, repo: &str, pr: i64) -> rusqlite::Result<Vec<(i64, Va
 
 /// The heads with a failed `ci_completed` for `repo#pr`: what the merge gate takes as the failed
 /// run at a test commit (`GateRows::failed`), and what Issue 307's check before CI reads.
-pub(super) fn failed_heads(
+pub(crate) fn failed_heads(
     c: &Connection,
     repo: &str,
     pr: i64,

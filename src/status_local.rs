@@ -783,16 +783,16 @@ fn anomalies(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
 /// The open and escalated entries. An entry made from a screen (`prompt_text`) shows the first
 /// line of its question only: the screen may hold a message between two agents.
 fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
-    // Issue 1414: a merge entry's gate verdict, from the `acceptance_gate` event its context names
+    // Issue 1414: the payload of the `acceptance_gate` event a merge entry's context names
     // (`gate_event`); `context_json` has no CHECK, so it is read only when it is valid JSON.
     let mut out = rows(
         conn,
         "SELECT p.id, r.task_id, p.kind, p.question, p.status, p.created_at,
                 p.prompt_text IS NOT NULL AS screen, p.context_json,
                 CASE WHEN p.kind = 'merge' AND json_valid(p.context_json) THEN
-                  (SELECT json_extract(e.payload_json, '$.verdict') FROM events e
+                  (SELECT e.payload_json FROM events e
                    WHERE e.id = json_extract(p.context_json, '$.gate_event'))
-                END AS gate_verdict
+                END AS gate
          FROM pending p LEFT JOIN runs r ON r.id = p.run_id
          WHERE p.status IN ('open', 'escalated') ORDER BY p.id",
         [],
@@ -805,15 +805,22 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
             m["question"] = json!(first.lines().next().unwrap_or_default());
         }
         let stored = m.remove("context_json").unwrap_or_default();
-        let verdict = m.remove("gate_verdict").unwrap_or_default();
+        let gate = m.remove("gate").unwrap_or_default();
         let parsed = PendingContext::lossy(stored.as_str().unwrap_or("{}"));
         m.insert("context".into(), context(&parsed, screen));
         // Issue 1414: what `makiba merge approve` prints of a merge entry, read from its own
         // context as the door stored it; null for every other kind.
         let merge = if m["kind"] == "merge" {
-            json!({"repo": parsed.repo(), "pr": parsed.pr(), "head": parsed.head(),
-                   "method": parsed.method(), "verdict": verdict, "reason": parsed.reason(),
-                   "warnings": parsed.warnings(), "approval": parsed.approval()})
+            let gate: Value = gate
+                .as_str()
+                .and_then(|t| serde_json::from_str(t).ok())
+                .unwrap_or_default();
+            let mut merge = json!({"repo": parsed.repo(), "pr": parsed.pr(),
+                   "head": parsed.head(), "method": parsed.method(),
+                   "verdict": gate["verdict"], "reason": parsed.reason(),
+                   "warnings": parsed.warnings(), "approval": parsed.approval()});
+            merge_card(conn, &parsed, &gate, &mut merge)?;
+            merge
         } else {
             Value::Null
         };
@@ -834,6 +841,61 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         );
     }
     Ok(out)
+}
+
+/// Issue 1469: what a merge entry's card says, added to its `merge` object: `title` (the pull
+/// request's newest recorded one); `test_commit` and `review` (its `state` and `findings`) of the
+/// entry's own gate event, whose payload is `gate`; and the CI there and at the entry's head,
+/// `ci_test_commit` (`failed` when a failed run is recorded, as the merge gate reads it) and
+/// `ci_head`. Each is null when not recorded.
+fn merge_card(
+    conn: &Connection,
+    entry: &PendingContext,
+    gate: &Value,
+    merge: &mut Value,
+) -> rusqlite::Result<()> {
+    use crate::daemon::{belt::pr_ci, door::failed_heads};
+    let test_commit = gate["manifest_commit"].as_str();
+    let (mut title, mut at_test, mut at_head) = (Value::Null, None, None);
+    if let (Some(repo), Some(pr)) = (entry.repo(), entry.pr()) {
+        title = pr_title(conn, repo, pr)?;
+        if let Some(t) = test_commit {
+            at_test = if failed_heads(conn, repo, pr)?.contains(t) {
+                Some("failed".to_string())
+            } else {
+                pr_ci(conn, repo, pr, t)?
+            };
+        }
+        if let Some(h) = entry.head() {
+            at_head = pr_ci(conn, repo, pr, h)?;
+        }
+    }
+    merge["title"] = title;
+    merge["test_commit"] = json!(test_commit);
+    merge["ci_test_commit"] = json!(at_test);
+    merge["ci_head"] = json!(at_head);
+    merge["review"] = match &gate["review"] {
+        r @ Value::Object(_) => json!({"state": r["state"], "findings": r["findings"]}),
+        _ => Value::Null,
+    };
+    Ok(())
+}
+
+/// The newest recorded title of `repo#pr`, null when none is.
+fn pr_title(conn: &Connection, repo: &str, pr: i64) -> rusqlite::Result<Value> {
+    let payload: Option<String> = conn
+        .query_row(
+            "SELECT payload_json FROM events WHERE kind IN ('pr_read', 'pr_closed', 'pr_merged')
+               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_extract(payload_json, '$.pr') = ?2
+             ORDER BY id DESC LIMIT 1",
+            params![repo, pr],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(payload
+        .and_then(|p| serde_json::from_str::<Value>(&p).ok())
+        .map_or(Value::Null, |p| p["title"].clone()))
 }
 
 /// The context of a pending entry (Issue 255): each of its five parts, null when not set, and
@@ -993,8 +1055,7 @@ fn pull_request(conn: &Connection, row: &Value, repo: &str, pr: i64) -> rusqlite
         )
         .optional()
     };
-    let title = newest("'pr_read', 'pr_closed', 'pr_merged'")?
-        .map_or(Value::Null, |(_, p)| p["title"].clone());
+    let title = pr_title(conn, repo, pr)?;
     let head: Option<String> = match merged.as_ref().and_then(|m| m["head_oid"].as_str()) {
         Some(h) => Some(h.to_string()),
         None => conn
