@@ -2602,6 +2602,8 @@ fn apply_state(w: &StateWriter, d: &StateDone) -> Result<bool> {
                 }
                 event("pr_merged", payload)?;
                 end_watches(w, repo, pr, "merged")?;
+                // Issue 1447: the merge closes the request for it.
+                super::door::hand_merged(w, repo, pr)?;
                 // Issue 432: a pending merge of a pull request that landed is nobody's to approve.
                 super::door::withdraw_merge_entries(w, task, repo, pr, None, false, "the pull request landed")?;
                 let at = v["mergedAt"].as_str().unwrap_or("an unknown time");

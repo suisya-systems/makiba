@@ -76,7 +76,9 @@ A head of a pull request `makibad` follows that it told you can be queued, and t
 The organization's merge approval mode is the person's setting. Read it with mcp__makiba__status (its `merge_approval_mode`) before every merge call: under `acceptance` a call the gate allows lands at once. When you cannot read it, do not call merge: tell the person.
 
 - **`human`:** once a queue-readiness notice says the head can be queued (for a pull request not followed, or one whose notice says makibad cannot judge it: your own read as above and the rule in docs/design/queue-ready.md section 1) and it hits none of the stop lines below, call merge; it answers `pending`, and only the person's key lets it land. A word in the conversation does not land it.
-- **`acceptance`:** call merge for a pull request whose CI passed and that hits none of the stop lines below, without asking. Hitting one, stop on that pull request and tell the person which line, with its link; the other work goes on.
+- **`acceptance`:** call merge for a pull request whose CI passed and that hits none of the stop lines below, without asking. Hitting one, stop on that pull request and tell the person which line, with its link; the other work goes on. For lines 1 and 6, unless a test looks weakened to pass, call merge all the same: the gate lands what the person approved, and where only the person's own merge on GitHub is left, its refusal makes a hand-merge request.
+
+A hand-merge request (a pending entry that says "Merge <repo>#<pr> ... yourself on GitHub") has no answer: give the person its link and do not ask yes or no. It closes when the pull request merges. When the person must merge a pull request by hand for any other reason, make one with mcp__makiba__merge `action` `hand`, `repo`, `pr` and `reason` (one line); it also holds that head, so `makibad` does not ask for its merge itself. One no longer needed: `action` `withdraw` with its `id`, and `lift` for the hold.
 
 Stop lines:
 

@@ -1,11 +1,14 @@
-//! The triage pass (Issue 40, spec section 10): after a close, and at most once per interval,
-//! `makibad` runs the work discovery scan (`crate::work_discovery`) over the active projects and
+//! The triage pass (Issue 40, spec section 10): after a close, and by itself when the newest scan
+//! is old enough (Issue 1451), `makibad` runs the work discovery scan (`crate::work_discovery`) over the active projects and
 //! queues a notice to the secretary when what it found differs from what was last sent.
 //!
-//! Both facts the pass is driven by are rows of `events`, so a restart keeps them: a scan is due
-//! when a `run_closed` is newer than the `through_close_id` of the newest scan that did not fail,
-//! and the newest scan of any status is at least the interval old. A close inside the interval
-//! waits for its end; a close during a scan, or behind a failed or cancelled one, stays due.
+//! The facts the pass is driven by are rows of `events`, so a restart keeps them. A close is
+//! pending when a `run_closed` is newer than the `through_close_id` of the newest scan that did not
+//! fail; its scan is due once the newest scan for a close, of any status, is at least
+//! `$MAKIBA_TRIAGE_INTERVAL_MS` old. A close inside that time waits for its end; a close during a
+//! scan, or behind a failed or cancelled one, stays due. With no close pending, a scan is due when
+//! the newest scan of any kind and status is at least the longer of `$MAKIBA_TRIAGE_EVERY_MS` and
+//! `$MAKIBA_TRIAGE_INTERVAL_MS` old, counted from the newest `dispatcher_started` before the first.
 //!
 //! The reads of GitHub take seconds, so the scan runs on a thread of its own (one at a time); the
 //! loop's thread writes the `work_discovery_scanned` event and the notice, in one transaction. No
@@ -16,9 +19,9 @@ use crate::db::Result;
 use crate::db::writer::{NewEvent, StateWriter};
 use crate::spec::AGENT_SECRETARY;
 use crate::work_discovery::{self as wd, Fetch, Limits, ScanConfig, Truncation};
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,11 +47,19 @@ struct StallAfter {
     run_ms: i64,
 }
 
-fn env_ms(name: &str, default: i64) -> i64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(default)
+/// The default of `$MAKIBA_TRIAGE_EVERY_MS` (Issue 1451): 30 minutes.
+const DEFAULT_EVERY_MS: i64 = 30 * 60 * 1000;
+
+/// What made a scan due: the `trigger` of its event.
+const CLOSE: &str = "close";
+const INTERVAL: &str = "interval";
+
+/// A scan that is due.
+struct Due {
+    /// `CLOSE` or `INTERVAL`.
+    trigger: &'static str,
+    /// The newest `run_closed`, none when no run was closed yet.
+    through: Option<i64>,
 }
 
 /// What a scan thread hands back.
@@ -94,8 +105,8 @@ struct Built {
 }
 
 struct Job {
-    /// The newest `run_closed` when the scan started.
-    through: i64,
+    /// What made it due, with the newest `run_closed` when the scan started.
+    due: Due,
     free: usize,
     cancel: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -118,6 +129,7 @@ pub struct Triage {
     goals: PathBuf,
     repos_dir: PathBuf,
     interval_ms: i64,
+    every_ms: i64,
     stall_after: StallAfter,
     capacity: usize,
     job: Option<Job>,
@@ -125,17 +137,25 @@ pub struct Triage {
 
 impl Triage {
     /// `$MAKIBA_GH`, `$MAKIBA_GOALS_DIR`, `$MAKIBA_TRIAGE_INTERVAL_MS`,
-    /// `$MAKIBA_TRIAGE_STALLED_ISSUE_MS`, `$MAKIBA_TRIAGE_STALLED_RUN_MS`; `repos_dir` is where a
-    /// project's clone is (its `origin` names the repository when the project has no URL).
+    /// `$MAKIBA_TRIAGE_EVERY_MS`, `$MAKIBA_TRIAGE_STALLED_ISSUE_MS`,
+    /// `$MAKIBA_TRIAGE_STALLED_RUN_MS`; `repos_dir` is where a project's clone is (its `origin`
+    /// names the repository when the project has no URL).
     pub fn from_env(repos_dir: PathBuf, capacity: usize) -> Triage {
+        let ms = |name: &str, default: i64| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(default)
+        };
         Triage {
             gh: super::gh::program(),
             goals: crate::cli::goals_dir(),
             repos_dir,
-            interval_ms: env_ms("MAKIBA_TRIAGE_INTERVAL_MS", DEFAULT_INTERVAL_MS),
+            interval_ms: ms("MAKIBA_TRIAGE_INTERVAL_MS", DEFAULT_INTERVAL_MS),
+            every_ms: ms("MAKIBA_TRIAGE_EVERY_MS", DEFAULT_EVERY_MS),
             stall_after: StallAfter {
-                issue_ms: env_ms("MAKIBA_TRIAGE_STALLED_ISSUE_MS", DEFAULT_STALLED_ISSUE_MS),
-                run_ms: env_ms("MAKIBA_TRIAGE_STALLED_RUN_MS", DEFAULT_STALLED_RUN_MS),
+                issue_ms: ms("MAKIBA_TRIAGE_STALLED_ISSUE_MS", DEFAULT_STALLED_ISSUE_MS),
+                run_ms: ms("MAKIBA_TRIAGE_STALLED_RUN_MS", DEFAULT_STALLED_RUN_MS),
             },
             capacity,
             job: None,
@@ -148,19 +168,19 @@ impl Triage {
                 match job.rx.try_recv() {
                     Ok(o) => job.done = Some(o),
                     Err(TryRecvError::Empty) => return Ok(()),
-                    // Cancelled or crashed: nothing is written, the close stays due.
+                    // Cancelled or crashed: nothing is written, the scan stays due.
                     Err(TryRecvError::Disconnected) => {}
                 }
             }
             if let Some(o) = &job.done {
                 let places = (self.goals.as_path(), self.repos_dir.as_path());
-                record(w, job.through, job.free, o, places, self.stall_after)?;
+                record(w, &job.due, job.free, o, places, self.stall_after)?;
             }
             if let Some(mut job) = self.job.take() {
                 job.stop();
             }
         }
-        let Some(through) = due(w, self.interval_ms)? else {
+        let Some(due) = due(w, self.interval_ms, self.every_ms)? else {
             return Ok(());
         };
         let free = self.capacity.saturating_sub(super::dispatch::busy(w)?);
@@ -176,16 +196,16 @@ impl Triage {
         let handle = {
             let (gh, goals, repos_dir) =
                 (self.gh.clone(), self.goals.clone(), self.repos_dir.clone());
-            let cancel = Arc::clone(&cancel);
+            let (cancel, trigger) = (Arc::clone(&cancel), due.trigger);
             std::thread::spawn(move || {
                 let mut f = GhFetch { gh, cancel };
-                if let Some(o) = scan(&mut f, &projects, &repos_dir, &goals, free) {
+                if let Some(o) = scan(&mut f, &projects, &repos_dir, &goals, free, trigger) {
                     let _ = tx.send(o);
                 }
             })
         };
         self.job = Some(Job {
-            through,
+            due,
             free,
             cancel,
             handle: Some(handle),
@@ -205,8 +225,9 @@ impl Drop for Triage {
     }
 }
 
-/// The newest `run_closed` id when a scan is due, else `None`.
-fn due(w: &StateWriter, interval_ms: i64) -> Result<Option<i64>> {
+/// The scan that is due, else `None`. A pending close alone decides: an interval scan does not
+/// delay it (Issue 1451).
+fn due(w: &StateWriter, interval_ms: i64, every_ms: i64) -> Result<Option<Due>> {
     let (close, through, age): (Option<i64>, Option<i64>, Option<f64>) = w.conn().query_row(
         "SELECT (SELECT max(id) FROM events WHERE kind = 'run_closed'),
                 (SELECT json_extract(payload_json, '$.through_close_id') FROM events
@@ -218,10 +239,42 @@ fn due(w: &StateWriter, interval_ms: i64) -> Result<Option<i64>> {
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let Some(close) = close.filter(|c| *c > through.unwrap_or(0)) else {
-        return Ok(None);
+    // Each of the two ages below is read only where it decides, not on every tick: the first walks
+    // back over the interval scans since the newest scan for a close.
+    if close.is_some_and(|c| c > through.unwrap_or(0)) {
+        let age: Option<f64> = w
+            .conn()
+            .query_row(
+                "SELECT (julianday('now') - julianday(occurred_at)) * 86400000.0 FROM events
+                  WHERE kind = 'work_discovery_scanned'
+                    AND json_extract(payload_json, '$.trigger') IS NOT 'interval'
+                  ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        return Ok(age.is_none_or(|a| a >= interval_ms as f64).then_some(Due {
+            trigger: CLOSE,
+            through: close,
+        }));
+    }
+    let age = match age {
+        Some(a) => Some(a),
+        None => w
+            .conn()
+            .query_row(
+                "SELECT (julianday('now') - julianday(occurred_at)) * 86400000.0 FROM events
+                  WHERE kind = 'dispatcher_started' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?,
     };
-    Ok(age.is_none_or(|a| a >= interval_ms as f64).then_some(close))
+    let wait = every_ms.max(interval_ms) as f64;
+    Ok(age.is_some_and(|a: f64| a >= wait).then_some(Due {
+        trigger: INTERVAL,
+        through: close,
+    }))
 }
 
 // ---- the scan thread -----------------------------------------------------------------------------
@@ -565,6 +618,7 @@ fn scan(
     repos_dir: &Path,
     goals: &Path,
     free: usize,
+    trigger: &str,
 ) -> Option<Outcome> {
     let (mut repos, mut norepo, mut of) = (Vec::<String>::new(), Vec::new(), Vec::new());
     for (slug, url) in projects {
@@ -625,7 +679,7 @@ fn scan(
         });
         let cfg = ScanConfig {
             free_slots: Some(free as i64),
-            trigger: "close".into(),
+            trigger: trigger.into(),
             ..ScanConfig::default()
         };
         // Ranked with no cut, for the record (Issue 256); the notice's cut is taken from that
@@ -978,16 +1032,144 @@ fn stall_notice(stalls: &mut [Value]) -> Option<String> {
     Some(out.join("\n"))
 }
 
+// ---- the heads whose CI failed, then passed after a rerun (Issue 1453) ---------------------------
+
+/// What the key of such a head starts with in the scan's diagnostics.
+const CI_KEY: &str = "ci_passed_after_rerun:";
+
+/// How far back the failed and the passed result are looked for.
+const CI_WINDOW: &str = "-7 days";
+
+/// The heads of `repos` with a failed `ci_completed`, a `ci_rerun` after it and then a passed
+/// `ci_completed`, all in the last 7 days, in the order they passed, each with the newest failed
+/// result before the pass as its evidence. makibad writes these events itself, so their ids are
+/// their order. The failure an `acceptance_approved` of the head answers is not one: that check
+/// fails by construction until the owner approves it, and then passes.
+fn ci_passed_after_rerun(c: &Connection, repos: &[String]) -> rusqlite::Result<Vec<Value>> {
+    let mut st = c.prepare(
+        "SELECT kind, occurred_at, payload_json FROM events
+         WHERE kind IN ('ci_completed', 'ci_rerun', 'acceptance_approved')
+           AND julianday(occurred_at) >= julianday('now', ?1)
+         ORDER BY id",
+    )?;
+    let rows = st.query_map([CI_WINDOW], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    // By repository, pull request and head: the failed result, when, and whether it was rerun.
+    let mut failed = HashMap::<(String, i64, String), (Value, String, bool)>::new();
+    let mut out = Vec::new();
+    for row in rows {
+        let (kind, at, text) = row?;
+        let p: Value = serde_json::from_str(&text).unwrap_or_default();
+        let head = match kind.as_str() {
+            "acceptance_approved" => &p["head"],
+            _ => &p["head_oid"],
+        };
+        let (Some(repo), Some(pr), Some(head)) =
+            (p["repo"].as_str(), p["pr"].as_i64(), head.as_str())
+        else {
+            continue;
+        };
+        let repo = repo.to_lowercase();
+        if !repos.contains(&repo) {
+            continue;
+        }
+        let key = (repo, pr, head.to_string());
+        match (kind.as_str(), p["status"].as_str()) {
+            ("ci_rerun", _) => {
+                if let Some(f) = failed.get_mut(&key) {
+                    f.2 = true;
+                }
+            }
+            ("acceptance_approved", _) => {
+                failed.remove(&key);
+            }
+            (_, Some("failed")) => {
+                failed.insert(key, (p, at, false));
+            }
+            (_, Some("passed")) => {
+                if let Some((f, failed_at, true)) = failed.remove(&key) {
+                    let (repo, pr, head) = key;
+                    out.push(json!({
+                        "repo": repo, "pr": pr, "head_oid": head,
+                        "fail_count": f["fail_count"], "total_checks": f["total_checks"],
+                        "run_attempts": f["run_attempts"],
+                        "failed_at": failed_at, "passed_at": at,
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn ci_key(f: &Value) -> String {
+    let s = |k: &str| f[k].as_str().unwrap_or("");
+    format!("{CI_KEY}{}#{}@{}", s("repo"), f["pr"], s("head_oid"))
+}
+
+/// The keys of these heads already in a notice: every notice of the window, not the last one
+/// only, since a scan that could not find a repository lists none of its heads.
+fn ci_told(c: &Connection) -> rusqlite::Result<BTreeSet<String>> {
+    let mut st = c.prepare(
+        "SELECT json_extract(payload_json, '$.diagnostics') FROM events
+         WHERE kind = 'work_discovery_scanned' AND json_extract(payload_json, '$.notified') = 1
+           AND julianday(occurred_at) >= julianday('now', ?1)",
+    )?;
+    let rows = st.query_map([CI_WINDOW], |r| r.get::<_, Option<String>>(0))?;
+    let mut told = BTreeSet::new();
+    for row in rows {
+        let keys = row?.unwrap_or_default();
+        told.extend(
+            keys.split(',')
+                .filter(|k| k.starts_with(CI_KEY))
+                .map(str::to_string),
+        );
+    }
+    Ok(told)
+}
+
+/// The notice's line for such a head.
+fn ci_line(f: &Value) -> String {
+    let s = |k: &str| f[k].as_str().unwrap_or("");
+    let runs: Vec<String> = f["run_attempts"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(run, n)| format!("run {run} attempt {n}"))
+        .collect();
+    let runs = match runs.is_empty() {
+        true => String::new(),
+        false => format!("; {}", runs.join(", ")),
+    };
+    let head = s("head_oid");
+    format!(
+        "CI failed, then passed after a rerun at the same head: {}#{} at {} ({} of {} checks failed{runs}). File an Issue for it with the skill makiba:issue, with --label triage.",
+        s("repo"),
+        f["pr"],
+        &head[..head.len().min(7)],
+        f["fail_count"],
+        f["total_checks"]
+    )
+}
+
 fn record(
     w: &StateWriter,
-    through: i64,
+    due: &Due,
     free: usize,
     o: &Outcome,
     (goals, repos_dir): (&Path, &Path),
     stall_after: StallAfter,
 ) -> Result<()> {
-    let (refs, diag) = keys(o);
-    let diagnostics = diag.join(",");
+    let (refs, mut diag) = keys(o);
+    let ci = ci_passed_after_rerun(w.conn(), &o.repos)?;
+    let told = ci_told(w.conn())?;
+    let ci_new: Vec<&Value> = ci.iter().filter(|f| !told.contains(&ci_key(f))).collect();
     let last: Option<(Option<String>, Option<String>)> = w
         .conn()
         .query_row(
@@ -1001,9 +1183,22 @@ fn record(
         )
         .optional()?;
     let (last_refs, last_diag) = last.unwrap_or_default();
+    // The rest of the diagnostics is compared without the CI findings (Issue 1453): a new one
+    // notifies by itself, and one that leaves the list as its days pass does not.
+    let last_rest: Option<Vec<&str>> = last_diag.as_deref().map(|d| {
+        d.split(',')
+            .filter(|k| !k.is_empty() && !k.starts_with(CI_KEY))
+            .collect()
+    });
     let changed = last_refs.as_deref() != Some(refs.as_str())
-        || last_diag.as_deref() != Some(diagnostics.as_str());
-    let notify = o.scan.is_ok() && (!refs.is_empty() || !diag.is_empty()) && changed;
+        || last_rest != Some(diag.iter().map(String::as_str).collect());
+    let notify = o.scan.is_ok()
+        && (!ci_new.is_empty() || ((!refs.is_empty() || !diag.is_empty()) && changed));
+    if o.scan.is_ok() {
+        diag.extend(ci.iter().map(ci_key));
+        diag.sort();
+    }
+    let diagnostics = diag.join(",");
     let (status, count, cut, error) = match &o.scan {
         Ok(s) => (
             s["status"].clone(),
@@ -1014,10 +1209,11 @@ fn record(
         Err(e) => (json!("error"), json!(0), json!(0), json!(e)),
     };
     let mut payload = json!({
-        "trigger": "close", "status": status, "through_close_id": through,
+        "trigger": due.trigger, "status": status, "through_close_id": due.through,
         "candidate_refs": refs, "diagnostics": diagnostics,
         "candidate_count": count, "truncated_count": cut, "free_workers": free,
         "repos": o.repos, "notified": notify, "error": error,
+        "ci_passed_after_rerun": ci,
     });
     if let (Value::Object(p), Value::Object(more)) = (&mut payload, shown(o, goals)) {
         p.extend(more);
@@ -1039,7 +1235,11 @@ fn record(
                 .split(',')
                 .filter(|l| !l.is_empty())
                 .collect();
-            let body = notice(scan, free, o, &seen, goals, repos_dir);
+            let mut body = notice(scan, due.trigger, free, o, &seen, goals, repos_dir);
+            for f in &ci_new {
+                body.push('\n');
+                body.push_str(&ci_line(f));
+            }
             super::door::notice_untasked(w, AGENT_SECRETARY, &body)?;
         }
         // Tied to no task: a notice tied to a silent run would be an event of it (Issue 1454).
@@ -1221,6 +1421,7 @@ const RECORD_MAX: usize = 100;
 /// scan attached, and the diagnostics not in the last notice (`seen`).
 fn notice(
     scan: &Value,
+    trigger: &str,
     free: usize,
     o: &Outcome,
     seen: &BTreeSet<&str>,
@@ -1230,10 +1431,15 @@ fn notice(
     let arr = |v: &Value| v.as_array().cloned().unwrap_or_default();
     let s = |v: &Value| v.as_str().unwrap_or("").to_string();
     let candidates = arr(&scan["candidates"]);
+    let head = if trigger == INTERVAL {
+        "Triage at its interval"
+    } else {
+        "Triage after a close"
+    };
     let mut out = vec![match candidates.len() {
-        0 => format!("Triage after a close: no candidates (free workers: {free})."),
-        1 => format!("Triage after a close: 1 candidate (free workers: {free})."),
-        n => format!("Triage after a close: {n} candidates (free workers: {free})."),
+        0 => format!("{head}: no candidates (free workers: {free})."),
+        1 => format!("{head}: 1 candidate (free workers: {free})."),
+        n => format!("{head}: {n} candidates (free workers: {free})."),
     }];
     let mut listed: Vec<String> = Vec::new();
     for c in &candidates {
