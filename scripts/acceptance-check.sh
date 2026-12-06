@@ -50,6 +50,11 @@
 # its declared paths are test targets and helpers with at least one target (rule 3's
 # classification, at HEAD); otherwise "full: <reason>". Exit 0 either way, 2 on usage or git error.
 # It runs no test. CI runs the base's copy to decide whether a head runs only its declared tests.
+#   bash scripts/acceptance-check.sh --after-test-commit BASE HEAD
+# prints rule 4's failures for HEAD's own commits after their test commit, as the main mode judges
+# them, one line per path, sorted: "not-approvable <path>" or "approvable <path>" (a test helper is
+# not a failure and is not printed). Exit 0 none (also when nothing is declared), 1 some, 2 on
+# usage or git error. It runs no test. makibad's push runs it before CI (Issues 1436, 1443).
 set -u
 # The declared paths, each trimmed and with empty and "." segments dropped, as the merge gate reads
 # them (src/daemon/gate.rs, find_manifest): "./tests/a.rs" and "tests//a.rs" declare tests/a.rs.
@@ -196,13 +201,135 @@ if [ "${1:-}" = --test-commit ]; then
   [ -n "$refused" ] || exit 0
   printf '%s' "$refused" | LC_ALL=C sort -u; exit 1
 fi
+# Rule 4's reading of the branch's own commits after the test commit, shared by the main mode and
+# --after-test-commit (Issue 1443). A merge (of the base) counts only for its own resolution
+# (merge_own). Names are read unquoted and kept NUL-delimited to the end (-z), so a non-ASCII
+# helper is still seen and a name holding a newline stays one name. A failed git fails the
+# function (pipefail), so it is not read as "nothing changed".
+# The gate's test-infrastructure names (src/daemon/gate.rs INFRA_NAMES, INFRA_PREFIXES): a file
+# whose name is one of them stays protected wherever it is (a root pytest.ini, a helper
+# tests/common/conftest.py; Issue 576). tests/test_acceptance_helper_change.py checks
+# that the two lists are equal.
+INFRA_NAMES='conftest.py pytest.ini .pytest.ini pytest.toml .pytest.toml pyproject.toml setup.cfg tox.ini package.json'
+INFRA_PREFIXES='vitest.config. vitest.workspace. vite.config.'
+is_infra() { # by file name at any depth, as gate.rs is_infra
+  local n=${1##*/} x
+  for x in $INFRA_NAMES; do [ "$n" = "$x" ] && return 0; done
+  for x in $INFRA_PREFIXES; do case $n in "$x"*) return 0 ;; esac; done
+  return 1
+}
+# merge_own <commit> <p1> <p2>: the paths a two-parent merge made itself, NUL-delimited. Against T,
+# the tree `git merge-tree --write-tree` makes of the parents (as the gate's clean merge, Issue
+# 344): a path it merged cleanly counts when the commit holds it otherwise than T (an own edit, or
+# a file set back to either parent); a conflicted path counts unless the commit holds it as p1
+# (the branch's own version kept). Returns 2 when git fails.
+merge_own() {
+  local tree f rc out
+  local -A conf=() own=()
+  out=$(mktemp) || return 2
+  git merge-tree --write-tree --name-only -z "$2" "$3" >"$out"; rc=$?
+  [ "$rc" -le 1 ] || { rm -f "$out"; return 2; }
+  { IFS= read -r -d '' tree; while IFS= read -r -d '' f && [ -n "$f" ]; do conf[$f]=1; done; } <"$out"
+  [ -n "$tree" ] && git diff --no-renames --name-only -z "$tree" "$1" >"$out" || { rm -f "$out"; return 2; }
+  while IFS= read -r -d '' f; do [ -z "$f" ] || [ -n "${conf[$f]+x}" ] || own[$f]=1; done <"$out"
+  git diff --no-renames --name-only -z "$2" "$1" >"$out" || { rm -f "$out"; return 2; }
+  while IFS= read -r -d '' f; do [ -z "$f" ] || [ -z "${conf[$f]+x}" ] || own[$f]=1; done <"$out"
+  rm -f "$out"
+  for f in "${!own[@]}"; do printf '%s\0' "$f"; done
+}
+own_changes() ( # the paths $commits after the first changed, NUL-delimited, sorted
+  set -o pipefail
+  for c in $(printf '%s\n' "$commits" | tail -n +2); do
+    # The parents, read on their own: a failed git, or a commit with none, fails the function
+    # rather than reading as an octopus merge with nothing to list (diff review of Issue 1443).
+    pl=$(git rev-list --parents -n 1 "$c") || exit 2
+    read -r -a ps <<<"$pl"
+    ps=("${ps[@]:1}")
+    [ "${#ps[@]}" -ge 1 ] || exit 2
+    if [ "${#ps[@]}" -eq 1 ]; then
+      git diff --no-renames --name-only -z "$c^" "$c" || exit 2
+    elif [ "${#ps[@]}" -eq 2 ]; then
+      merge_own "$c" "${ps[0]}" "${ps[1]}" || exit 2
+    else # an octopus merge: the files it leaves different from every parent
+      for p in "${ps[@]}"; do git diff --no-renames --name-only -z "$p" "$c" || exit 2; done | sort -z | uniq -zc |
+        while IFS= read -r -d '' l; do
+          l=${l#"${l%%[![:space:]]*}"}
+          [ "${l%% *}" -lt "${#ps[@]}" ] || printf '%s\0' "${l#* }"
+        done || exit 2
+    fi
+  done | sort -zu
+)
+# read_in_test_commit <sha>: every path the test commit changed, as keys of in_test_commit. Fails,
+# adding nothing, when git cannot list them.
+read_in_test_commit() {
+  local f l
+  l=$(mktemp) || return 2
+  git diff --no-renames --name-only -z "$1^" "$1" >"$l" || { rm -f "$l"; return 2; }
+  while IFS= read -r -d '' f; do [ -z "$f" ] || in_test_commit[$f]=1; done <"$l"
+  rm -f "$l"
+}
+# Rule 4 (Issue 514): protected are the declared paths ($paths), every path the test commit changed
+# (in_test_commit), .github/, this script, the test infrastructure by file name at any depth (Issue
+# 576) and every other file under tests/ that is not a test target; a test helper by place that the
+# test commit left alone may change, be added or be deleted, and is named before the last line
+# (the person accepts it at the merge). rule4_records reads own_changes' NUL-delimited paths on
+# stdin and writes one NUL-delimited pair "<tag>\0<path>\0" for each path rule 4 names, every byte
+# of the name kept: tag no (never approvable), approvable or helper. The precedence of
+# docs/design/acceptance-approval.md section 5: a path under .github/ or test infrastructure is
+# never approvable; a declared path, a path the test commit changed or this script is; any other
+# protected file under tests/ is not.
+rule4_records() {
+  local f
+  while IFS= read -r -d '' f; do
+    [ -n "$f" ] || continue
+    if under "$f" .github || is_infra "$f"; then
+      printf 'no\0%s\0' "$f"
+    elif is_declared "$f" || [ -n "${in_test_commit[$f]+x}" ] || [ "$f" = scripts/acceptance-check.sh ]; then
+      printf 'approvable\0%s\0' "$f"
+    elif is_test_file "$f" && ! is_helper "$f"; then
+      printf 'no\0%s\0' "$f"
+    elif is_helper "$f"; then
+      printf 'helper\0%s\0' "$f"
+    fi
+  done
+}
+plain() ( LC_ALL=C; case $1 in '' | *[!!-~]*) exit 1 ;; esac ) # every byte is 0x21..0x7e
+if [ "${1:-}" = --after-test-commit ]; then
+  [ $# -eq 3 ] || { echo "usage: acceptance-check.sh --after-test-commit BASE_SHA HEAD_SHA" >&2; exit 2; }
+  git rev-parse --git-dir >/dev/null 2>&1 || { echo "acceptance-check: not in a git repository" >&2; exit 2; }
+  base=$(git rev-parse --verify "$2^{commit}" 2>/dev/null) || { echo "acceptance-check: unknown base $2" >&2; exit 2; }
+  head=$(git rev-parse --verify "$3^{commit}" 2>/dev/null) || { echo "acceptance-check: unknown head $3" >&2; exit 2; }
+  commits=$(git rev-list --reverse --first-parent "$head" --not "$base") || { echo "acceptance-check: cannot list the commits of $3" >&2; exit 2; }
+  first=$(printf '%s\n' "$commits" | head -1)
+  [ -n "$first" ] || exit 0
+  # pipefail: a failed git log in declared() is an error here, not "nothing declared".
+  paths=$(set -o pipefail; declared "$first") || { echo "acceptance-check: cannot read the declarations of $first" >&2; exit 2; }
+  [ -n "$paths" ] || exit 0
+  declare -A in_test_commit=()
+  read_in_test_commit "$first" || { echo "acceptance-check: cannot list the changes of the test commit $first" >&2; exit 2; }
+  list=$(mktemp) && recs=$(mktemp) || exit 2
+  trap 'rm -f "$list" "$recs"' EXIT
+  own_changes >"$list" || { echo "acceptance-check: cannot list the changes of the commits after the test commit" >&2; exit 2; }
+  rule4_records <"$list" >"$recs"
+  # Sorted as whole records (NUL-delimited), so a name holding a newline prints whole.
+  : >"$list"
+  while IFS= read -r -d '' tag && IFS= read -r -d '' f; do
+    # The main mode's judgement: an approvable path whose name is not plain is not approvable.
+    case $tag in
+      no) printf 'not-approvable %s\0' "$f" ;;
+      approvable) if plain "$f"; then printf 'approvable %s\0' "$f"; else printf 'not-approvable %s\0' "$f"; fi ;;
+    esac
+  done <"$recs" >"$list"
+  [ -s "$list" ] || exit 0
+  LC_ALL=C sort -zu "$list" | tr '\0' '\n'; exit 1
+fi
 approvals=
 if [ "${1:-}" = --approvals ]; then
   [ $# -ge 2 ] && [ -d "$2" ] || { echo "usage: acceptance-check.sh --approvals DIR BASE_SHA HEAD_SHA (DIR a directory)" >&2; exit 2; }
   approvals=$(cd -P "$2" && pwd -P) || exit 2
   shift 2
 fi
-[ $# -eq 2 ] || { echo "usage: acceptance-check.sh [--approvals DIR] BASE_SHA HEAD_SHA | --test-commit SHA | --scope BASE_SHA HEAD_SHA" >&2; exit 2; }
+[ $# -eq 2 ] || { echo "usage: acceptance-check.sh [--approvals DIR] BASE_SHA HEAD_SHA | --test-commit SHA | --scope BASE_SHA HEAD_SHA | --after-test-commit BASE_SHA HEAD_SHA" >&2; exit 2; }
 git rev-parse --git-dir >/dev/null 2>&1 || { echo "acceptance-check: not in a git repository" >&2; exit 2; }
 head=$(git rev-parse --verify "$2^{commit}" 2>/dev/null) || { echo "acceptance-check: unknown head $2" >&2; exit 2; }
 mb=$(git merge-base "$1" "$head" 2>/dev/null) || { echo "acceptance-check: no merge base of $1 and $2" >&2; exit 2; }
@@ -213,7 +340,6 @@ bad=0
 other=0
 records=()
 no() { echo "acceptance-check: $*"; bad=1; other=1; }
-plain() ( LC_ALL=C; case $1 in '' | *[!!-~]*) exit 1 ;; esac ) # every byte is 0x21..0x7e
 approvable() { # approvable <record> <path> <text>: a failure the owner may approve for this head
   echo "acceptance-check: $3"; bad=1
   if plain "$2"; then records+=("$1"); else other=1; fi
@@ -297,59 +423,8 @@ else
   no "cannot list the changes of the test commit $first"
 fi
 
-# 2. protected paths unchanged by the branch's own commits after the test commit. A merge (of
-# the base) counts only for its own resolution (merge_own). Names are read unquoted and kept
-# NUL-delimited to the end (-z), so a non-ASCII helper is still seen and a name holding a newline
-# stays one name. A failed git fails the function (pipefail), so it is not read as "nothing changed".
-# The gate's test-infrastructure names (src/daemon/gate.rs INFRA_NAMES, INFRA_PREFIXES): a file
-# whose name is one of them stays protected wherever it is (a root pytest.ini, a helper
-# tests/common/conftest.py; Issue 576). tests/test_acceptance_helper_change.py checks
-# that the two lists are equal.
-INFRA_NAMES='conftest.py pytest.ini .pytest.ini pytest.toml .pytest.toml pyproject.toml setup.cfg tox.ini package.json'
-INFRA_PREFIXES='vitest.config. vitest.workspace. vite.config.'
-is_infra() { # by file name at any depth, as gate.rs is_infra
-  local n=${1##*/} x
-  for x in $INFRA_NAMES; do [ "$n" = "$x" ] && return 0; done
-  for x in $INFRA_PREFIXES; do case $n in "$x"*) return 0 ;; esac; done
-  return 1
-}
-# merge_own <commit> <p1> <p2>: the paths a two-parent merge made itself, NUL-delimited. Against T,
-# the tree `git merge-tree --write-tree` makes of the parents (as the gate's clean merge, Issue
-# 344): a path it merged cleanly counts when the commit holds it otherwise than T (an own edit, or
-# a file set back to either parent); a conflicted path counts unless the commit holds it as p1
-# (the branch's own version kept). Returns 2 when git fails.
-merge_own() {
-  local tree f rc out
-  local -A conf=() own=()
-  out=$(mktemp) || return 2
-  git merge-tree --write-tree --name-only -z "$2" "$3" >"$out"; rc=$?
-  [ "$rc" -le 1 ] || { rm -f "$out"; return 2; }
-  { IFS= read -r -d '' tree; while IFS= read -r -d '' f && [ -n "$f" ]; do conf[$f]=1; done; } <"$out"
-  [ -n "$tree" ] && git diff --no-renames --name-only -z "$tree" "$1" >"$out" || { rm -f "$out"; return 2; }
-  while IFS= read -r -d '' f; do [ -z "$f" ] || [ -n "${conf[$f]+x}" ] || own[$f]=1; done <"$out"
-  git diff --no-renames --name-only -z "$2" "$1" >"$out" || { rm -f "$out"; return 2; }
-  while IFS= read -r -d '' f; do [ -z "$f" ] || [ -z "${conf[$f]+x}" ] || own[$f]=1; done <"$out"
-  rm -f "$out"
-  for f in "${!own[@]}"; do printf '%s\0' "$f"; done
-}
-own_changes() (
-  set -o pipefail
-  for c in $(printf '%s\n' "$commits" | tail -n +2); do
-    read -r -a ps <<<"$(git rev-list --parents -n 1 "$c" | cut -d' ' -f2-)"
-    if [ "${#ps[@]}" -eq 1 ]; then
-      git diff --no-renames --name-only -z "$c^" "$c" || exit 2
-    elif [ "${#ps[@]}" -eq 2 ]; then
-      merge_own "$c" "${ps[0]}" "${ps[1]}" || exit 2
-    else # an octopus merge: the files it leaves different from every parent
-      for p in "${ps[@]}"; do git diff --no-renames --name-only -z "$p" "$c" || exit 2; done | sort -z | uniq -zc |
-        while IFS= read -r -d '' l; do
-          l=${l#"${l%%[![:space:]]*}"}
-          [ "${l%% *}" -lt "${#ps[@]}" ] || printf '%s\0' "${l#* }"
-        done || exit 2
-    fi
-  done | sort -zu
-)
-# A merge may bring in only the base: a side branch's own commits are off the first-parent line.
+# 2. protected paths unchanged by the branch's own commits after the test commit (own_changes and
+# rule4_records, above). A merge may bring in only the base: a side branch's own commits are off the first-parent line.
 for c in $(printf '%s\n' "$commits" | tail -n +2); do
   for p in $(git rev-list --parents -n 1 "$c" | cut -d' ' -f3-); do
     git merge-base --is-ancestor "$p" "$1" || no "merge $c brings in $p, which is not in the base"
@@ -362,30 +437,19 @@ done
 # accepts it at the merge).
 declare -A in_test_commit=()
 helpers_changed=()
-list=$(mktemp) || exit 2
-if git diff --no-renames --name-only -z "$first^" "$first" >"$list"; then
-  while IFS= read -r -d '' f; do [ -z "$f" ] || in_test_commit[$f]=1; done <"$list"
-else
-  no "cannot list the changes of the test commit $first"
-fi
+list=$(mktemp) && recs=$(mktemp) || exit 2
+read_in_test_commit "$first" || no "cannot list the changes of the test commit $first"
 own_changes >"$list" || no "cannot list the changes of the commits after the test commit"
-while IFS= read -r -d '' f; do
-  [ -n "$f" ] || continue
+rule4_records <"$list" >"$recs"
+while IFS= read -r -d '' tag && IFS= read -r -d '' f; do
   why="$f changed after the test commit (declared tests, paths the test commit changed, test infrastructure by file name anywhere, test files outside tests/common/ and tests/fixtures/, .github/ and this script are protected)"
-  # The precedence of docs/design/acceptance-approval.md section 5: a path under .github/ or test
-  # infrastructure is never approvable; a declared path, a path the test commit changed or this
-  # script is; any other protected file under tests/ is not.
-  if under "$f" .github || is_infra "$f"; then
-    no "$why"
-  elif is_declared "$f" || [ -n "${in_test_commit[$f]+x}" ] || [ "$f" = scripts/acceptance-check.sh ]; then
-    approvable "changed $f" "$f" "$why"
-  elif is_test_file "$f" && ! is_helper "$f"; then
-    no "$why"
-  elif is_helper "$f"; then
-    helpers_changed+=("$f")
-  fi
-done <"$list"
-rm -f "$list"
+  case $tag in
+    no) no "$why" ;;
+    approvable) approvable "changed $f" "$f" "$why" ;;
+    helper) helpers_changed+=("$f") ;;
+  esac
+done <"$recs"
+rm -f "$list" "$recs"
 
 # 3. declared tests fail at the test commit and pass at head
 # The work folder is under the repository's git folder, not the system's temporary folder: a
