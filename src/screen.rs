@@ -905,13 +905,16 @@ fn merges(c: &Ctx) -> Value {
                 Value::Null,
             );
             let id = p["id"].as_i64().unwrap_or_default();
-            let approve = typed_control(
+            let mut approve = typed_control(
                 c,
                 "range.approve",
                 json!({"act": "merge_approve", "id": id.to_string()}),
             );
+            // Issue 1469: the words name the merge; the key stays, which the screen checks.
+            approve["words"] = json!(c.w.get("merge.approve"));
             let mut entry = json!({
                 "row": row,
+                "card": merge_card(c, m),
                 "id": p["id"], "task_id": p["task_id"], "project": project,
                 "repo": m["repo"], "pr": m["pr"], "head": m["head"], "method": m["method"],
                 "verdict": m["verdict"], "reason": m["reason"], "warnings": m["warnings"],
@@ -923,6 +926,71 @@ fn merges(c: &Ctx) -> Value {
         })
         .collect();
     json!(rows)
+}
+
+/// Issue 1469: what a merge entry's card says, of `pending[].merge`: the pull request's `title`
+/// as recorded, and beside it only fixed phrases and numbers.
+fn merge_card(c: &Ctx, m: &Value) -> Value {
+    let warnings = arr(&m["warnings"]).len() as i64;
+    json!({
+        "title": m["title"],
+        "ask_words": m["pr"].as_i64().map(|pr| c.w.fill("merge.ask", &[n(pr)])),
+        "gate_words": joined(&[json!(merge_ci(c, m)), json!(merge_review(c, &m["review"]))]),
+        "warnings_words": (warnings > 0).then(|| counted(c, "merge.warnings", warnings)),
+        "reason_words": c.w.get("merge.reason"),
+    })
+}
+
+/// `count` in the words of `key`: its `.one` for 1, else its `.many`.
+fn counted(c: &Ctx, key: &str, count: i64) -> String {
+    let form = if count == 1 { "one" } else { "many" };
+    c.w.fill(&format!("{key}.{form}"), &[n(count)])
+}
+
+/// The CI of a merge entry: at its test commit, when it declares one, and at its head.
+fn merge_ci(c: &Ctx, m: &Value) -> String {
+    let result = |v: &Value| {
+        c.w.get(match str_of(v) {
+            Some("passed") => "merge.ci.passed",
+            Some("failed") => "merge.ci.failed",
+            Some("running") => "merge.ci.running",
+            _ => "merge.ci.not_read",
+        })
+    };
+    let head = ("b", result(&m["ci_head"]));
+    if m["test_commit"].is_string() {
+        let test = ("a", result(&m["ci_test_commit"]));
+        c.w.fill("merge.ci.test", &[test, head])
+    } else {
+        c.w.fill("merge.ci.head", &[head])
+    }
+}
+
+/// The diff review of a merge entry, as its gate event judged it.
+fn merge_review(c: &Ctx, review: &Value) -> String {
+    let f = &review["findings"];
+    let counts = match (
+        f["blocker"].as_i64(),
+        f["major"].as_i64(),
+        f["minor"].as_i64(),
+    ) {
+        (Some(b), Some(ma), Some(mi)) => Some([
+            ("a", counted(c, "merge.blocker", b)),
+            ("b", counted(c, "merge.major", ma)),
+            ("c", counted(c, "merge.minor", mi)),
+        ]),
+        _ => None,
+    };
+    match (str_of(&review["state"]), counts) {
+        (Some("passed"), Some(k)) => c.w.fill("merge.review.passed", &k),
+        (Some("passed"), None) => c.w.get("merge.review.passed_only"),
+        (Some("blockers"), Some(k)) => c.w.fill("merge.review.found", &k),
+        (Some("not-required"), _) => c.w.get("merge.review.not_required"),
+        (Some("none"), _) => c.w.get("merge.review.none"),
+        (Some("stale"), _) => c.w.get("merge.review.stale"),
+        (Some(_), _) => c.w.get("merge.review.not_established"),
+        (None, _) => c.w.get("merge.review.not_read"),
+    }
 }
 
 /// Issue 1447: an entry of `pending[]` that asks the person to merge a pull request by hand.
