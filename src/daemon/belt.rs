@@ -1342,6 +1342,9 @@ pub(super) fn hand_merge(w: &StateWriter, h: &HandMerge, more: Value) -> Result<
     let mut context = json!({
         "hand": true, "repo": h.repo, "pr": h.pr, "head": h.head, "cause": h.cause,
         "reason": h.reason, "gate_event": h.gate_event,
+        // Only the case this reading names: `more` gives it, else a rewritten entry loses its own,
+        // so that no `makiba pass` passes a case the text no longer shows.
+        "key": null, "pass": null,
     });
     if let (Value::Object(c), Value::Object(m)) = (&mut context, &more) {
         c.extend(m.clone());
