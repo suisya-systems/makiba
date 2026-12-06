@@ -489,10 +489,10 @@ impl Case {
     }
 }
 
-/// The text of a `base_helpers` line before its first object id, and the ids it names.
-fn path_and_ids(line: &str) -> (&str, &str) {
+/// The text of a `base_helpers` line before the sum of its contents, and that sum.
+fn words_and_sum(line: &str) -> (&str, &str) {
     line.split_once(" (")
-        .unwrap_or_else(|| panic!("a line with object ids: {line}"))
+        .unwrap_or_else(|| panic!("a line with a sum: {line}"))
 }
 
 #[test]
@@ -525,15 +525,13 @@ fn a_base_helper_whose_object_id_alone_changes_is_asked_again() {
         "{v}"
     );
     let s = stops[0].2;
-    // The one Issue 513 line asked is the base's helper, with the base's object id of it.
+    // The one Issue 513 line asked is the base's helper, counted, with the sum of its contents.
     let approved = c.helper_lines(s);
     let id1 = c.git(&["rev-parse", "main:tests/data.txt"]);
     assert_eq!(approved.len(), 1, "{approved:?}");
     assert!(
         approved[0].starts_with("test helpers the base changed after the test commit was made")
-            && approved[0].contains(&format!(
-                "tests/data.txt (test commit's parent none, base {id1})"
-            )),
+            && approved[0].contains("changed 1 test file,"),
         "{approved:?}"
     );
     c.answer_yes(s);
@@ -570,22 +568,17 @@ fn a_base_helper_whose_object_id_alone_changes_is_asked_again() {
     assert_eq!(c.context(stops[1].2)["head"], json!(h3));
     let e = c.gate_events().pop().unwrap();
     assert!(e["tests_approved"].is_null(), "{e}");
-    // What the new stop asks differs from what was approved in the object id alone.
+    // What the new stop asks differs from what was approved in the sum alone.
     let asked = c.helper_lines(stops[1].2);
     let id3 = c.git(&["rev-parse", "main:tests/data.txt"]);
     assert_ne!(id1, id3);
     assert_eq!(asked.len(), approved.len(), "{asked:?} {approved:?}");
     assert_eq!(
-        asked.iter().map(|l| path_and_ids(l).0).collect::<Vec<_>>(),
+        asked.iter().map(|l| words_and_sum(l).0).collect::<Vec<_>>(),
         approved
             .iter()
-            .map(|l| path_and_ids(l).0)
+            .map(|l| words_and_sum(l).0)
             .collect::<Vec<_>>(),
-    );
-    assert_eq!(
-        asked[0],
-        approved[0].replace(&id1, &id3),
-        "{asked:?} {approved:?}"
     );
     assert_ne!(asked, approved);
 }

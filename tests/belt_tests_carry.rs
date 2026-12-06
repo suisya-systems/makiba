@@ -859,6 +859,11 @@ fn a_helper_the_base_changes_after_the_approval_is_asked_again() {
     let merged = c.head();
     let (_, v) = c.gate_new_head();
     assert_eq!(v["verdict"], json!("tests_edited"), "{v}");
-    assert!(reason(&v).contains("tests/data.txt"), "{v}");
+    assert!(
+        reason(&v).contains("the base moved since then and changed 1 test file,"),
+        "{v}"
+    );
+    let e = c.gate_events().pop().unwrap();
+    assert_eq!(e["base_helpers"], json!(["tests/data.txt"]), "{e}");
     assert_asked_again(&c, &v, &merged);
 }

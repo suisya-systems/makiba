@@ -48,7 +48,8 @@
 //! infrastructure stays under condition (a). Issue 739: a base helper the repository's acceptance
 //! check showed the declared test still failing with, without the fix, is recorded as
 //! `base_helpers_shown` and not asked (`split_base_helpers`). Issue 1137: a base helper no
-//! declared test refers to is not asked either (`referred_helpers`).
+//! declared test refers to is not asked either (`referred_helpers`). Issue 1445: where that cannot
+//! be read, the person is shown how many helpers changed in place of their list.
 //!
 //! Merge order (Issue 331, docs/design/merge-order.md): a pull request whose own changes touch
 //! `landing::CHECKS` may add or tighten a check over `tests/`; `merge_order` reads, git only,
@@ -1357,6 +1358,9 @@ pub struct Verdict {
     pub helpers_changed: Vec<Change>,
     pub merged_tests: Vec<Change>,
     pub base_helpers: Vec<Change>,
+    /// Issue 1445: which of `base_helpers` the declared tests refer to could not be read
+    /// (`referred_helpers`), so the person is shown their number, not the list.
+    pub base_helpers_unread: bool,
     /// Issue 739: the base's helpers the repository's acceptance check showed the declared test
     /// still failing with, at the test commit (`split_base_helpers`): recorded, not asked.
     pub base_helpers_shown: Vec<Change>,
@@ -1489,19 +1493,20 @@ pub fn helper_changes(
 /// open, an inline or macro-built module, an attribute naming `path`, `include!`, `include_str!`, `include_bytes!`, `concat!`, a
 /// folder listed or globbed, a module in neither tree, any symlink in either tree) and a git that
 /// fails keep every helper: the list is then as before. A data file name built in code is not
-/// seen (the approved known limit).
+/// seen (the approved known limit). `false` when the references could not be read (Issue 1445:
+/// the person is then shown how many helpers changed).
 pub fn referred_helpers(
     repo: &Path,
     base: &str,
     head: &str,
     manifest: &[String],
     based: &mut Vec<Change>,
-) {
+) -> bool {
     if based.is_empty() {
-        return;
+        return true;
     }
     let Some((seen, texts)) = module_walk(repo, base, head, manifest) else {
-        return;
+        return false;
     };
     based.retain(|c| {
         let name = c.path.rsplit('/').next().unwrap_or(&c.path);
@@ -1511,6 +1516,7 @@ pub fn referred_helpers(
                 .iter()
                 .any(|t| t.contains(name) || (!stem.is_empty() && t.contains(stem)))
     });
+    true
 }
 
 /// The files the declared Rust tests reach through `mod` declarations and their texts; `None`
