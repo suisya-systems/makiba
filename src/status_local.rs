@@ -1518,11 +1518,17 @@ fn report(path: &std::path::Path) -> Result<(String, bool), String> {
         )
         .ok();
     let session = std::env::var("MAKIBA_BASE_SESSION").unwrap_or_else(|_| "makiba".into());
+    let secretary = secretary_state(&conn, stage.as_deref());
     text.push_str(&format!(
-        "secretary: {}; attach with {}\n",
-        secretary_state(&conn, stage.as_deref()),
+        "secretary: {secretary}; attach with {}\n",
         crate::base::attach_command(&session, crate::spec::AGENT_SECRETARY)
     ));
+    // Issue 1459: why it is gone, when this host lacks what its sandbox needs.
+    if secretary.starts_with("gone")
+        && let Some(line) = crate::agents::sandbox_missing()
+    {
+        text.push_str(&format!("{line}\n"));
+    }
     text.push_str(&projects_text(&conn));
     text.push_str(&pending_text(&conn));
     text.push_str(&next_text(&conn));

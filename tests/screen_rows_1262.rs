@@ -344,7 +344,14 @@ fn a1_the_words_sent_today_are_unchanged() {
     // Issue 1464: the fixture's proposed range is counted in the top number, 3 at the base.
     base["top"]["needs_you"] = json!(4);
     base["top"]["words"]["needs_you"] = json!("Needs you 4");
-    let now = strip(&model_in(&fixture(), "en"));
+    let mut now = strip(&model_in(&fixture(), "en"));
+    // Issue 1446 rewords these on purpose (tests/screen_conv_size_words_1446.rs pins them).
+    for m in [&mut base, &mut now] {
+        let words = m["conv"]["words"].as_object_mut().unwrap();
+        for k in ["close", "size_quarter", "size_half", "size_whole"] {
+            words.remove(k);
+        }
+    }
     assert_eq!(
         now, base,
         "the model, without the fields of Issue 1262, differs from the base"

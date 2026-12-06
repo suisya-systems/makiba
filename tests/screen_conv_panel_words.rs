@@ -20,24 +20,14 @@ const PANEL_KEYS: [(&str, &str, &str, &str); 5] = [
         "Open the conversation",
         "\u{4f1a}\u{8a71}\u{3092}\u{958b}\u{304f}",
     ),
-    (
-        "close",
-        "conv.close",
-        "Close the conversation",
-        "\u{4f1a}\u{8a71}\u{3092}\u{9589}\u{3058}\u{308b}",
-    ),
+    ("close", "conv.close", "Close", "\u{9589}\u{3058}\u{308b}"),
     (
         "size_half",
         "conv.size_half",
-        "Half the column",
-        "\u{5217}\u{306e}\u{534a}\u{5206}",
+        "Half",
+        "\u{30cf}\u{30fc}\u{30d5}",
     ),
-    (
-        "size_whole",
-        "conv.size_whole",
-        "Whole column",
-        "\u{5217}\u{5168}\u{4f53}",
-    ),
+    ("size_whole", "conv.size_whole", "Whole", "\u{5168}\u{4f53}"),
     (
         "in_terminal",
         "conv.in_terminal",
