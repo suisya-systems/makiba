@@ -253,6 +253,10 @@ fn strip(m: &Value) -> Value {
         let o = r.as_object_mut().unwrap();
         o.remove("row");
         o.remove("line");
+        // Issue 1464: a field added to a proposed range's proposal.
+        if let Some(p) = o.get_mut("proposal").and_then(Value::as_object_mut) {
+            p.remove("would_start_words");
+        }
         for list in ["items", "active"] {
             for e in r[list].as_array_mut().unwrap() {
                 drop_row(e);
@@ -336,7 +340,10 @@ fn shape(row: &Value) -> Value {
 fn a1_the_words_sent_today_are_unchanged() {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/screen_model_1262_base_en.json");
     let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-    let base: Value = serde_json::from_str(&text).unwrap();
+    let mut base: Value = serde_json::from_str(&text).unwrap();
+    // Issue 1464: the fixture's proposed range is counted in the top number, 3 at the base.
+    base["top"]["needs_you"] = json!(4);
+    base["top"]["words"]["needs_you"] = json!("Needs you 4");
     let now = strip(&model_in(&fixture(), "en"));
     assert_eq!(
         now, base,
@@ -817,7 +824,7 @@ fn a4_headings_and_the_large_numbers() {
     assert_eq!(
         m["top"]["tiles"],
         json!([
-            {"key": "needs_you", "count": 3, "words": en("answer.title")},
+            {"key": "needs_you", "count": 4, "words": en("answer.title")},
             {"key": "failed", "count": 5, "words": en("tab.failures")},
             {"key": "in_progress", "count": 8, "words": en("place.working.long")},
             {"key": "merged", "count": 1, "words": en("place.merged")},

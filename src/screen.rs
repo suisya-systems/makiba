@@ -675,9 +675,20 @@ fn top(c: &Ctx, rows: &[Value]) -> Value {
         .iter()
         .filter(|p| p["status"] == "escalated")
         .collect();
+    // Issue 1464: a proposed range waits for the person's approval, so it is counted with them.
+    let proposed: Vec<&Value> = arr(&c.st["ranges"])
+        .iter()
+        .filter(|r| r["status"] == "proposed")
+        .collect();
+    let needs_you = needs.len() + proposed.len();
     let mut needs_in: Vec<String> = needs
         .iter()
         .filter_map(|p| c.project_of_pending(p))
+        .chain(
+            proposed
+                .iter()
+                .filter_map(|r| str_of(&r["project"]).map(String::from)),
+        )
         .collect();
     needs_in.sort();
     needs_in.dedup();
@@ -693,7 +704,7 @@ fn top(c: &Ctx, rows: &[Value]) -> Value {
     let mut w = Map::new();
     w.insert(
         "needs_you".into(),
-        json!(c.w.fill("top.needs_you", &[n(needs.len())])),
+        json!(c.w.fill("top.needs_you", &[n(needs_you)])),
     );
     w.insert(
         "failed".into(),
@@ -724,7 +735,7 @@ fn top(c: &Ctx, rows: &[Value]) -> Value {
         .count();
     let tile = |key: &str, count: usize, words: &str| json!({"key": key, "count": count, "words": c.w.get(words)});
     let tiles = json!([
-        tile("needs_you", needs.len(), "answer.title"),
+        tile("needs_you", needs_you, "answer.title"),
         tile("failed", rows.len(), "tab.failures"),
         tile("in_progress", working, "place.working.long"),
         tile("merged", merged, "place.merged"),
@@ -733,7 +744,7 @@ fn top(c: &Ctx, rows: &[Value]) -> Value {
         "tiles": tiles,
         "updated_words": null,
         "organization": c.st["organization"],
-        "needs_you": needs.len(),
+        "needs_you": needs_you,
         "needs_you_in": needs_in,
         "failed": rows.len(),
         "failed_in": failed_in,
@@ -1427,7 +1438,14 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
             let (yes, no): (Vec<&Value>, Vec<&Value>) = arr(&r["candidates"])
                 .iter()
                 .partition(|k| k["admitted"] == true);
+            // Issue 1464: how many would start; not known before the first complete read.
+            let would_start_words = if r["read_id"].is_null() {
+                Value::Null
+            } else {
+                json!(c.w.fill("range.would_start_count", &[n(yes.len())]))
+            };
             json!({
+                "would_start_words": would_start_words,
                 "would_start": yes.iter().map(|k| {
                     // Admitted for its design only, until the Issues it waits for land.
                     let waits: Vec<String> = arr(&k["design_only_waits"])
