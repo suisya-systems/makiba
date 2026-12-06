@@ -195,19 +195,17 @@ fn take(w: &StateWriter, task: &str, v: &Value) -> Result<bool> {
 /// The stop of each report of run `run` that names a refusal, in the caller's transaction.
 fn stops(w: &StateWriter, run: i64, task: &str, range: Option<i64>) -> Result<()> {
     let refusals = refusals(w, run)?;
-    let last: Option<String> = w
+    let stopped: Vec<Value> = w
         .conn()
-        .query_row(
+        .prepare(
             "SELECT payload_json FROM events WHERE run_id = ?1 AND kind = 'auto_mode_stopped'
-             ORDER BY id DESC LIMIT 1",
-            [run],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let last: Value = last
-        .and_then(|p| serde_json::from_str(&p).ok())
-        .unwrap_or_default();
-    let mut after = last["reported_at"].as_str().unwrap_or_default().to_string();
+             ORDER BY id",
+        )?
+        .query_map([run], |r| r.get::<_, String>(0))?
+        .map(|p| p.map(|p| serde_json::from_str(&p).unwrap_or_default()))
+        .collect::<std::result::Result<_, _>>()?;
+    let last = stopped.last().and_then(|v| v["message_id"].as_i64());
+    let mut taken: Vec<Value> = stopped.iter().map(|v| v["tool_use_id"].clone()).collect();
     let reports: Vec<(i64, String, String)> = w
         .conn()
         .prepare(
@@ -216,11 +214,7 @@ fn stops(w: &StateWriter, run: i64, task: &str, range: Option<i64>) -> Result<()
              ORDER BY m.id",
         )?
         .query_map(
-            params![
-                run,
-                crate::spec::worker_agent_id(task),
-                last["message_id"].as_i64().unwrap_or(0)
-            ],
+            params![run, crate::spec::worker_agent_id(task), last.unwrap_or(0)],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?
         .collect::<std::result::Result<_, _>>()?;
@@ -230,12 +224,9 @@ fn stops(w: &StateWriter, run: i64, task: &str, range: Option<i64>) -> Result<()
         };
         let named = named.lines().next().unwrap_or_default();
         let named = named.trim_matches(|c: char| c.is_whitespace() || c == '`');
-        // The refusals before this report that no earlier one took: the one it names, else the
-        // newest.
-        let mine: Vec<&Refusal> = refusals
-            .iter()
-            .filter(|r| r.at > after && r.at <= at)
-            .collect();
+        // Of the refusals before this report, the newest it names, else the newest; one that an
+        // earlier report took is not asked again.
+        let mine: Vec<&Refusal> = refusals.iter().filter(|r| r.at <= at).collect();
         let is_named = |r: &&&Refusal| {
             let line = r.first_line();
             !named.is_empty() && (line.starts_with(named) || named.starts_with(line))
@@ -243,6 +234,9 @@ fn stops(w: &StateWriter, run: i64, task: &str, range: Option<i64>) -> Result<()
         let Some(r) = mine.iter().rev().find(is_named).or(mine.last()) else {
             continue;
         };
+        if taken.contains(&r.v["tool_use_id"]) {
+            continue;
+        }
         let pending = match range {
             Some(range) => Some(write_stop(w, range, task, message, r)?),
             None => {
@@ -257,13 +251,13 @@ fn stops(w: &StateWriter, run: i64, task: &str, range: Option<i64>) -> Result<()
             kind: "auto_mode_stopped",
             actor: Some("makibad"),
             payload: Some(&json!({
-                "task_id": task, "message_id": message, "reported_at": at,
+                "task_id": task, "message_id": message,
                 "tool_use_id": r.v["tool_use_id"], "pending_id": pending,
             })),
             run_task_id: Some(task),
             ..Default::default()
         })?;
-        after = at;
+        taken.push(r.v["tool_use_id"].clone());
     }
     Ok(())
 }
