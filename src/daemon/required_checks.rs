@@ -17,8 +17,9 @@
 //! - When: at start and whenever the project's repository or default branch is not the one read
 //!   last by this start; after each `pr_merged` of the project newer than the one its last read
 //!   began after (a hand merge too); and every `MAKIBA_REQUIRED_CHECKS_INTERVAL_MS` (default ten
-//!   minutes) while a pull request of the project is followed (`prwatch::followed`). A result for
-//!   a repository or branch that is no longer the project's is dropped.
+//!   minutes) while a pull request of the project is followed (`prwatch::followed`) or the newest
+//!   read of its rules lacks a history rule (Issue 1460). A result for a repository or branch that
+//!   is no longer the project's is dropped.
 //! - Each read writes `required_checks_read`. A failed one is written with `ok` false and its
 //!   error, and logged; it tells nothing, and the last good read stays in force.
 //! - One notice to the secretary when the difference (missing, extra) of a good read is not empty
@@ -45,7 +46,8 @@ use std::time::{Duration, Instant};
 
 /// The project's setting that holds the expected set.
 pub const KEY: &str = "required_checks";
-/// Test seam: the least time between two reads of a project with a followed pull request.
+/// Test seam: the least time between two reads of a project with a followed pull request, or
+/// whose rules lack a history rule.
 pub const INTERVAL_ENV: &str = "MAKIBA_REQUIRED_CHECKS_INTERVAL_MS";
 /// The rule name of the notices (`notify_gate`).
 pub const KIND: &str = "required_checks";
@@ -468,8 +470,16 @@ pub struct RequiredChecks {
     interval: Duration,
     job: Option<Job>,
     /// Per project, by this start: what was read last, the newest `pr_merged` its read began
-    /// after, and when it ended.
-    last: HashMap<String, (Target, i64, Instant)>,
+    /// after, when it ended, and whether the project's history rules line is shown since
+    /// (Issue 1460).
+    last: HashMap<String, Last>,
+}
+
+struct Last {
+    target: Target,
+    landed: i64,
+    at: Instant,
+    history_missing: bool,
 }
 
 impl RequiredChecks {
@@ -499,9 +509,17 @@ impl RequiredChecks {
             // Dropped when the project is no longer this repository and branch.
             if targets(w.conn())?.contains(&job.target) {
                 write(w, &job.target, got)?;
+                // From the ledger, as the line is: a read whose rules part failed keeps it shown.
+                let history_missing = newest_history(w.conn(), &job.target)?
+                    .is_some_and(|(p, _)| !names(&p["history_missing"]).is_empty());
                 self.last.insert(
                     job.target.slug.clone(),
-                    (job.target.clone(), job.landed, Instant::now()),
+                    Last {
+                        target: job.target.clone(),
+                        landed: job.landed,
+                        at: Instant::now(),
+                        history_missing,
+                    },
                 );
             }
         }
@@ -512,14 +530,15 @@ impl RequiredChecks {
             let landed = newest_landing(w.conn(), &t.slug)?;
             let (go, at) = match self.last.get(&t.slug) {
                 None => (true, None),
-                Some((read, after, at)) => (
-                    *read != t
-                        || landed > *after
-                        || (now.duration_since(*at) >= self.interval
-                            && followed
-                                .iter()
-                                .any(|f| f.repo.eq_ignore_ascii_case(&t.repo))),
-                    Some(*at),
+                Some(last) => (
+                    last.target != t
+                        || landed > last.landed
+                        || (now.duration_since(last.at) >= self.interval
+                            && (last.history_missing
+                                || followed
+                                    .iter()
+                                    .any(|f| f.repo.eq_ignore_ascii_case(&t.repo)))),
+                    Some(last.at),
                 ),
             };
             if go {
