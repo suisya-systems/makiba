@@ -5529,7 +5529,8 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
             gate::split_base_helpers(&clone, &base, head, repo, &mut ci, &mut v);
             // Issue 1137: a base helper no declared test refers to is not asked. A scan that
             // fails keeps the list as it is.
-            gate::referred_helpers(&clone, &base, head, &v.paths, &mut v.base_helpers);
+            v.base_helpers_unread =
+                !gate::referred_helpers(&clone, &base, head, &v.paths, &mut v.base_helpers);
             let own: Vec<&gate::Change> = v
                 .helpers_changed
                 .iter()
@@ -5537,7 +5538,12 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
                 .collect();
             let based: Vec<&gate::Change> = v.base_helpers.iter().collect();
             let mut stats = gate::diff_stat(&clone, &m, head, &own)?;
-            stats.extend(gate::diff_stat(&clone, &format!("{m}^"), &base, &based)?);
+            let mut stat = gate::diff_stat(&clone, &format!("{m}^"), &base, &based)?;
+            // Issue 1445: the two commits and the sum alone, not a line a file.
+            if v.base_helpers_unread && stat.len() > 2 {
+                stat.drain(1..stat.len() - 1);
+            }
+            stats.extend(stat);
             Ok(stats)
         });
         match read {
@@ -6719,7 +6725,21 @@ fn helper_lines(v: &super::gate::Verdict) -> Vec<String> {
             list(&v.merged_tests, &["test commit", "base", "head"])
         ));
     }
-    if !v.base_helpers.is_empty() {
+    if !v.base_helpers.is_empty() && v.base_helpers_unread {
+        // Issue 1445: the number stands for the list; the sum over it binds an approval to the
+        // contents, as the object ids of a list do.
+        let n = v.base_helpers.len();
+        let all = list(&v.base_helpers, &["test commit's parent", "base"]);
+        let sum: String = Sha256::digest(all.as_bytes())
+            .iter()
+            .take(16)
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        lines.push(format!(
+            "test helpers the base changed after the test commit was made: the base moved since then and changed {n} test file{}, which the declared test may load and was never shown failing with (contents {sum})",
+            if n == 1 { "" } else { "s" }
+        ));
+    } else if !v.base_helpers.is_empty() {
         lines.push(format!(
             "test helpers the base changed after the test commit was made, with which the declared test was never shown failing: {}",
             list(&v.base_helpers, &["test commit's parent", "base"])

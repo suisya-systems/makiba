@@ -683,29 +683,23 @@ fn a_helper_the_base_changed_warns_and_a_second_change_makes_the_approval_stale(
         return;
     }
     let c = Case::new("hfbase", &[]);
-    let m = c.test_commit(&[("tests/test_calc.py", Some(TEST))]);
+    c.test_commit(&[("tests/test_calc.py", Some(TEST))]);
     c.fix(&[]);
     let head = c.publish();
-    let first = c.land_on_base(&[("tests/common/helper.py", Some(HELPER_FIXED))]);
+    c.land_on_base(&[("tests/common/helper.py", Some(HELPER_FIXED))]);
     let v = c.gate_at(&head);
     warns(&v);
     assert_eq!(
         c.last_gate()["base_helpers"],
         json!(["tests/common/helper.py"])
     );
-    let (at_parent, at_base) = (
-        c.blob(&format!("{m}^"), "tests/common/helper.py"),
-        c.blob(&first, "tests/common/helper.py"),
-    );
-    assert!(
-        reason(&v).contains(&at_parent) && reason(&v).contains(&at_base),
-        "{v}"
-    );
+    let counted = "the base moved since then and changed 1 test file,";
+    assert!(reason(&v).contains(counted), "{v}");
     let id = pending(&c, &c.request(&head));
     let shown = c.printed(id);
 
     // The base lands a second change to the same helper; the pull request's head is unchanged.
-    let second = c.land_on_base(&[("tests/common/helper.py", Some("def check(x):\n    pass\n"))]);
+    c.land_on_base(&[("tests/common/helper.py", Some("def check(x):\n    pass\n"))]);
     let e = c
         .approve(id, &shown)
         .expect_err("an approval of other contents is refused");
@@ -713,10 +707,14 @@ fn a_helper_the_base_changed_warns_and_a_second_change_makes_the_approval_stale(
     assert!(c.events("merge_attempted").is_empty());
     let again = pending(&c, &c.request(&head));
     let now = c.printed(again);
-    assert!(
-        now.contains(&c.blob(&second, "tests/common/helper.py")),
-        "{now}"
-    );
+    let warning = |text: &str| -> String {
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("Warning: ") && l.contains(counted));
+        line.unwrap_or_else(|| panic!("no such warning: {text}"))
+            .into()
+    };
+    assert_ne!(warning(&now), warning(&shown));
 }
 
 // ---- 6. test infrastructure stays protected -------------------------------------------------------
