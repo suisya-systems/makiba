@@ -10,6 +10,8 @@ lists the build Issues, one per holder.
 
 - **Per-holder ways exist, each with its own record.**
   - A merge under `human` is approved with `makiba merge approve <id>` (merge-act.md section 5).
+    Since Issue 951 an accepted approve without a signature also writes this note's record
+    (section 6).
   - A `tests` stop answered yes by the person carries to later heads that only merge the base
     (Issues 663, 686, 728; spec/verbs/gate.md).
   - A change to the language check is approved by a question worded exactly as the gate expects
@@ -145,6 +147,8 @@ has two effects:
 | --- | --- | --- |
 | `gate` (the merge gate on a range task's pull request) | `repo` (lower case), `pr`, `head` (40 hex), `verdict`, `reason_sum` (the SHA-256 of the verdict's whole reason text) | The transaction of the `merge` verb (or of makibad's own auto-merge) that writes `merge_attempted`. |
 | `up` (the approval key step) | `subject` `approval_key`, `key` (the resolved path), `scan_sum` (the SHA-256 of the scan snapshot, section 5.2) | `up`'s ledger transaction, committed before `ssh-keygen` runs. |
+| `language` (the language check question of Issue 339; Issue 1371) | `repo` (lower case) and `pr`, read back from the question; `head` (the head recorded for the pull request when the person answered); `question_sum` (the SHA-256 of the question) | The transaction of the `merge` or `merge approve` attempt whose verdict that yes approved. The pass is written by the person's own `answer yes`, not by `makiba pass`, and the verdict still reads the answer. |
+| `acceptance` (`merge approve` with a signature, Issue 592; Issue 1373, section 6) | `repo` (lower case), `pr`, `head`, `method`, `text_sum` (the SHA-256 of the signed approval text) | Written with `acceptance_approved`; claimed in the transaction of the `merge` request that approval authorizes, which writes `merge_attempted`. |
 | `hook` (a worker hook line; none now, section 5.3) | `task`, `line` (the lines.md id), `hook` (its name), `cwd` (the resolved working folder), `command_sum`, and whatever the line's own build Issue shows binds the effect | The door's `pass_claim` request (section 5.3). |
 
 A pass is never a class:
@@ -246,6 +250,60 @@ No hook asks the door today. The secretary's merge gate hook reads no key and as
 (`src/hooks/merge_gate.rs`). So a hook's request needs a new key of its own, and that design goes
 to the owner.
 
+**Re-checked for Issue 950 (2026-12-05, on origin/main 0014b18).** Issue 950 asked for a pass for
+one worker hook line. Every worker Bash hook was read again, asking two questions: does another
+holder stand behind the hook, and does a spelling of the same act already pass it? No line has a
+case that the person needs to let past. The owner approved this result on 2026-12-05, and the
+decision above stands.
+
+| Hook (line) | Why the person needs no pass |
+| --- | --- |
+| `deny-push` (L-K2) | Another holder: no credential, and GitHub's hosts are off the network list. |
+| `deny-base` (L-N2) | Another holder: the sandbox denies the base's socket and folders. |
+| `deny-workers-delete` (L-K6) | The sandbox stops it outside the worker's worktree. Inside the worktree, a relative literal path is not refused. |
+| `deny-rm-expansion` (S-21) | The same paths written literally pass. |
+| `full-suite` (S-1, S-2) | The grant and its queue are this holder's way. |
+| `deny-no-verify-code-run` (L-K12, L-K3) | A pass would turn off the git hooks that hold L-K12 (the token scan) and L-K9 (the test-commit checks). What they read (staged blobs, the message) is not in the command text. A broken repository hook is fixed, not passed. |
+| `deny-dangerous-git` (L-K3) | By class, below. |
+
+The refusals of `deny-dangerous-git` fall into three classes:
+
+- **The same act passes in another spelling.** `checkout -- <path>` restores the worktree from the
+  index. `git restore <path>`, `git restore --worktree <path>` and `git checkout <path>` do the
+  same, and the hook lets them through.
+- **A way that keeps the work, named in the refusal, passes.** For `reset --hard` and `stash`:
+  commit with `git add -u`, then undo with `git reset --soft HEAD~1`. For `add -A`, `--all` or
+  `.`: `git add -u`, and new files by path. For `clean -f`: delete each file by name. For
+  `branch -D`: `branch -d`.
+- **The act is outside a worker's work.** This covers `tag -d`, `update-ref -d` or `--stdin`, a
+  `reflog expire` of everything, and a force push (which the missing credential also holds).
+
+These are measured with the debug build's `makiba hook deny-dangerous-git`, fed one Bash payload
+each:
+
+- `git checkout -- src/a.rs` exits 2.
+- `git restore src/a.rs`, `git checkout src/a.rs` and `git restore --worktree src/a.rs` exit 0.
+- `git checkout HEAD src/a.rs` exits 0. It also drops staged changes, so it is not the same act.
+- `git add -u`, `git reset --soft HEAD~1` and `git branch -d x` exit 0.
+
+The restore spellings that pass are filed as their own follow-up of Issue 950. The owner chooses
+between narrowing L-K3's wording and refusing those spellings too.
+
+docs/design/text-hook-refusals.md classes the 13 kind-(f) tasks as an act and does not record how
+they ended. None of the notes it counts records the person being asked to let a refused act
+through. That is the absence of a record, not proof that no case exists.
+
+Take a hook pass up again only for a refused act of a worker hook line that meets all three of
+these:
+
+- no other holder stands behind the hook;
+- no spelling of the same act passes;
+- no way named in the refusal keeps the work.
+
+That line's own build Issue then designs the hook's key and `pass_claim`, in the order above. Its
+case binds the effect, not only the command text. For a worktree act, that means the diff the act
+would drop.
+
 ### 5.4 Read back by the person
 
 - `makiba events` (with `--task` for a task's) shows `stop_passed` and `stop_pass_used` among the
@@ -265,7 +323,37 @@ to the owner.
 
 Not first: the per-holder ways of section 1 that already record the person's key
 (`merge approve`, the `tests` carry, `edits_tests`, the language check question, `close --limit`).
-Moving them onto this record is a later Issue each. It is not needed for G2.
+Moving them onto this record is a later Issue each. It is not needed for G2. The language check
+question writes this record since Issue 1371 (holder `language`, section 4).
+
+Issue 951 moved them onto the record and nothing else: each way keeps its verb, its checks and
+its own record. No entry of these ways gets a `pass` object, so `makiba pass` never stands for
+one of them.
+
+- `merge approve` without a signature (Issue 951): the approve that consumes the entry writes, in
+  the attempt's transaction, `stop_passed` (actor `person`, holder `merge`, `pending_id` the
+  entry; `case` `repo` in lower case, `pr`, `head`, `text_sum`, the entry's; `case_sum` the
+  SHA-256 of the case text, whose text is `text`, the entry's printed text) before
+  `merge_attempted`, and `stop_pass_used` (`where` `{"merge_attempted": <id>}`) after it.
+- `close --limit` (Issue 1372): the close that writes `run_closed` with a limit the person
+  accepted, by the person's own key or by a secretary close naming the person's yes (`pending`),
+  writes in its transaction `stop_passed` (actor `person`, holder `limit`, `pending_id` the entry
+  or null; `case` `task`, `limit_sum`, `reason_sum`, `pending_id`, a null shown as `null`;
+  `case_sum` the SHA-256 of the case text, whose texts are `limit` and `reason`) before
+  `run_closed`, and `stop_pass_used` (`where` `{"run_closed": <id>}`) after it. A close without
+  a limit, a refused close and a retry of a failed teardown write neither.
+- `merge approve` with a signature, the signed acceptance approval of Issue 592 (Issue 1373):
+  the approve that consumes the entry writes, in its transaction, `stop_passed` (actor `person`,
+  holder `acceptance`, `pending_id` the entry; `case` `repo` in lower case, `pr`, `head`,
+  `method`, `text_sum`, the SHA-256 of the signed approval text; `case_sum` the SHA-256 of the
+  case text, whose text is `text`, that approval text) before `acceptance_approved`. The request
+  that approval authorizes writes `stop_pass_used` (`where` `{"merge_attempted": <id>}`) after
+  its `merge_attempted`, when an unclaimed pass of that entry exists; an approval recorded before
+  Issue 1373 still lands, with no claim.
+- The language check question moved in Issue 1371.
+- The `tests` carry and `edits_tests` stay off this record, by the owner's decision on Issue 951.
+  Each approves a class (later heads that only merge the base; named test files at any later
+  head), and section 4 says a pass is never a class.
 
 ## 7. Build Issues (one per holder that gets a way; not filed by this note)
 
@@ -288,4 +376,5 @@ Moving them onto this record is a later Issue each. It is not needed for G2.
    - a failure after the claim leaves the pass spent and writes a new entry at the next `up`.
 No build Issue is proposed for the worker hook lines (section 5.3). A later Issue may propose a
 pass for one line when it shows a case that the text binds. That Issue also designs the hook's key
-and `pass_claim`, and that design goes to the owner.
+and `pass_claim`, and that design goes to the owner. Issue 950 re-checked every worker hook line
+and found no such case (section 5.3, "Re-checked for Issue 950").

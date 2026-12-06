@@ -124,3 +124,17 @@ From the ledger only (`gate::person_orders`, `gate::order_landed`): a pull reque
 - An order refused for an act awaiting its landing leaves that act to land.
 
 Test: `tests/merge_order_person.rs`.
+
+## 7. A change of the acceptance checker alone does not wait (Issue 1419)
+
+Goal clause G2: the flow of work does not wait for the person's turn. On 2026-12-06 the gate held #1376, whose only check path was `scripts/acceptance-check.sh` (a declared path with `..` or a link leading outside is refused), first for #1415 and then, once #1415 had landed and the person had signed the approval, for #1418, which had opened in between. Under a steady flow of test-first pull requests the wait never ends; the person merged #1376 in the GitHub web UI. Neither declared test was one the new check refused.
+
+A probe was designed that would run the base's and the pull request's checker on each open test commit inside makibad's boundary and compare. The person answered no (pending entry 560) and chose the small rule instead (pending entry 561): a pull request whose only check path is the acceptance checker does not wait for open test commits at all. A test commit the changed checker would refuse is rebuilt after the landing, the cost section 1 describes, and recovered that way.
+
+- `landing::holds_open_tests(paths)`: true when some check path is not `landing::CHECKER`. `gate::merge_order` returns with nothing held, reading no other pull request, when it is false; with any other check path (`tools/`, `.github/`, `tests/common/`, alone or beside the checker) the hold of section 3 is unchanged, and its line still names every check path.
+- The same predicate decides `check_adding` (3.3's mutual hold): a pull request whose only check path is the checker is not held, so it does not hold another one in return.
+- Unchanged: `landing::CHECKS`, `is_check_path` and their other readers (the queue readiness of `ready.rs`, Issues 567 and 585; the notices of `landing.rs`, which use `WATCHED`).
+
+Known limits: a checker change that refuses an open test commit's declared test lands, and that test commit is rebuilt; the workers of open test commits get no notice when the checker lands.
+
+Test: `tests/merge_order_checker_only.rs`.

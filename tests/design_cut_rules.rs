@@ -45,7 +45,7 @@ fn the_worker_rules_ask_the_design_for_a_section_cut() {
         "the section \"The review\" of roles/worker/rules.md",
         review,
         &[
-            "The design has a section **Cut** (docs/design/task-cut.md, section 5.2)",
+            "The design has a section **Cut**: the concerns you found in the code, by the signals of a split",
             "either \"one slice\" with the reason, or the split",
             "for each other slice that leaves a proposed Issue text (followup kind, `Follow-up of #N`)",
             "the map of each item of #N's definition of done to the slice that carries it",

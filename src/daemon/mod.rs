@@ -43,6 +43,7 @@ pub mod review;
 pub mod review_rules;
 pub mod run_repo;
 pub mod secretary;
+pub mod snapshot;
 pub mod suite;
 mod tick;
 mod triage;
@@ -518,6 +519,13 @@ fn serve_until(
             failing,
         )
     };
+    // Issue 1100: the snapshot of each open code run's worktree, off the tick; stopped and joined
+    // at the stop, before the lock is released.
+    let snapshots = snapshot::Snapshots::start(
+        Places::from_env(dir),
+        snapshot::interval_from_env(),
+        snapshot::timeout_from_env(),
+    );
     let launch =
         launch::Launch::new(dir, door_addr).with_priority(launch::WorkerPriority::from_env());
     let mut curator = curator::Curator::from_env(dir);
@@ -874,6 +882,7 @@ fn serve_until(
     // A stop: end the pollers (their `gh` children too), say so, release the lock, leave no pid behind.
     person_call.stop(&w);
     drop(prwatch);
+    drop(snapshots);
     drop(triage);
     drop(belt);
     drop(landing);

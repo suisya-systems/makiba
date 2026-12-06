@@ -448,13 +448,17 @@ impl Curator {
     /// Whether the curator of launch `spawn` sent its report (Issue 177): a message of the curator
     /// to the secretary recorded since the launch was added (its key is issued after that), once
     /// the launch is `verified` or `failed`, so the end is never taken for a failed start. One
-    /// curator runs at a time, so a message since its launch is its own.
+    /// curator runs at a time, so a message since its launch is its own. "Since" is the ledger's
+    /// order (Issue 1353): the message's event id is above the launch's `curator_counted`, written
+    /// with the launch. Event ids, not times: the host clock can step back between the two.
     fn reported(&self, w: &StateWriter, spawn: &str) -> Result<bool> {
         Ok(w.conn().query_row(
-            "SELECT EXISTS (SELECT 1 FROM run_launch l, messages m JOIN events e ON e.id = m.event_id
+            "SELECT EXISTS (SELECT 1 FROM run_launch l, events c, messages m
                             WHERE l.spawn_id = ?1 AND l.stage IN ('verified', 'failed')
+                              AND c.kind = 'curator_counted'
+                              AND json_extract(c.payload_json, '$.spawn_id') = l.spawn_id
                               AND m.sender = ?2 AND m.recipient = ?3 AND m.kind = 'message'
-                              AND e.occurred_at >= l.created_at)",
+                              AND m.event_id > c.id)",
             [spawn, spec::AGENT_CURATOR, spec::AGENT_SECRETARY],
             |r| r.get(0),
         )?)

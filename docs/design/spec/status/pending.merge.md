@@ -1,0 +1,3 @@
+| Status field | Source |
+| --- | --- |
+| `pending[].merge` | Issue 1414: null unless `pending.kind` is `merge`; for a merge entry an object read from its `pending.context_json` as the door stored it: `repo`, `pr`, `head` (the full head the entry binds to), `method`, `reason` (what `makiba merge approve` prints after `Gate:`), `warnings` (every warning, in order), `approval` (the acceptance approval text the verb prints after `Approval to sign:`, null when the entry asks none), and `verdict`: `$.verdict` of the `events` row whose id is the context's `gate_event` (the gate's verdict the entry was written from), null when not found |

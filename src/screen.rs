@@ -29,6 +29,8 @@ const JA: &str = include_str!("../roles/locale/screen/ja.tsv");
 /// 2 (Issue 721): `band` and `conv`, and `failures` holds the task failures only.
 /// 2, added (Issue 1262): each entry's `row` (title, detail, state key, state words, bar), the
 /// left column's `line`, `headings`, and `top.tiles` and `top.updated_words`, beside the words.
+/// 2, added (Issue 1406): a task entry's `row.bar` from the status read's `task_states`, and its
+/// `row.bar_more_words`.
 pub const INTERFACE: i64 = 2;
 
 /// The places of a range's items, in the order the band and the counts show them (screen.md 3.3).
@@ -203,6 +205,41 @@ fn row(title: Value, detail: Value, state: Option<&str>, state_words: Value, bar
     };
     json!({"title": title, "detail": detail, "state": state, "state_words": state_words,
            "age_words": null, "bar": bar})
+}
+
+/// The most cells of a task's history bar (Issue 1406); the newest are kept.
+const BAR_CELLS: usize = 16;
+
+/// Issue 1406: a task entry's history bar on its row: the task's changes of state the status
+/// read lists (`task_states`), then the row's own state when it differs from the last change, so
+/// the last cell is the state the row shows. At most `BAR_CELLS`, the newest kept, with the
+/// model's words for the cells left out in `bar_more_words`. Null when nothing is recorded.
+fn task_bar(c: &Ctx, row: &mut Value, task: Option<&str>) {
+    let states = task.and_then(|t| {
+        arr(&c.st["task_states"])
+            .iter()
+            .find(|e| e["task_id"] == t)
+            .map(|e| arr(&e["states"]))
+            .filter(|s| !s.is_empty())
+    });
+    let (bar, more) = match states {
+        None => (Value::Null, Value::Null),
+        Some(states) => {
+            let mut cells: Vec<Value> = states.to_vec();
+            if !row["state"].is_null() && cells.last() != Some(&row["state"]) {
+                cells.push(row["state"].clone());
+            }
+            let left_out = cells.len().saturating_sub(BAR_CELLS);
+            let more = if left_out > 0 {
+                json!(c.w.fill("list.more", &[n(left_out)]))
+            } else {
+                Value::Null
+            };
+            (json!(cells.split_off(left_out)), more)
+        }
+    };
+    row["bar"] = bar;
+    row["bar_more_words"] = more;
 }
 
 /// Issue 1262: a left-column line: its name, the count it shows, and its state.
@@ -392,6 +429,7 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
     let one_off = one_off(&c);
     let pull_requests = pull_requests(&c);
     let answers = answers(&c);
+    let merges = merges(&c);
     let conv = conv(&c, &answers);
     let all: Vec<Value> = arr(&band["rows"])
         .iter()
@@ -431,6 +469,7 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
         "headings": headings,
         "top": top,
         "answers": answers,
+        "merges": merges,
         "band": band,
         "failures": failures,
         "conv": conv,
@@ -735,11 +774,12 @@ fn answers(c: &Ctx) -> Value {
                 Some(t) => format!("{} \u{b7} {t}", c.w.get(kind)),
                 None => c.w.get(kind),
             };
+            // Issue 1416: a range's stop as before, else the entry's own stored answer.
             let recommended = stop
-                .map(|s| &s["recommend_answer"])
+                .map_or(&p["recommend_answer"], |s| &s["recommend_answer"])
+                .as_str()
                 .filter(|a| *a == "yes" || *a == "no")
-                .cloned()
-                .unwrap_or(Value::Null);
+                .map_or(Value::Null, |a| json!(a));
             let lines = match p["id"].as_i64() {
                 Some(id) => json!({"yes": format!("makiba answer {id} yes"),
                                    "no": format!("makiba answer {id} no")}),
@@ -776,15 +816,66 @@ fn answers(c: &Ctx) -> Value {
             })
         })
         .collect();
+    // Issue 1417: an open merge entry waits for the person, not the secretary (spec.md section
+    // 11, `secretary_still`).
     let open = arr(&c.st["pending"])
         .iter()
-        .filter(|p| p["status"] == "open")
+        .filter(|p| p["status"] == "open" && p["kind"] != "merge")
         .count();
     // The card's "Discuss it first" and its mark "Discussing" (screen.md 3.4), the same on
     // every card.
     json!({"entries": rows, "with_secretary": open,
            "words": {"discuss": c.w.get("answer.discuss"),
                      "discussing": c.w.get("answer.discussing")}})
+}
+
+/// Issue 1414: the pending merge entries the person can approve (`kind` `merge`, `status` `open`,
+/// as `makiba merge approve` reads them), oldest first. Each shows what the verb prints, copied
+/// from `pending[].merge` as the status read gave it, and its control waits for the typed id.
+fn merges(c: &Ctx) -> Value {
+    let mut entries: Vec<&Value> = arr(&c.st["pending"])
+        .iter()
+        .filter(|p| p["kind"] == "merge" && p["status"] == "open" && p["id"].is_i64())
+        .collect();
+    entries.sort_by_key(|p| {
+        (
+            c.ms(&p["created_at"]).unwrap_or(0),
+            p["id"].as_i64().unwrap_or(0),
+        )
+    });
+    let rows: Vec<Value> = entries
+        .iter()
+        .map(|p| {
+            let m = &p["merge"];
+            let project = c.project_of_pending(p);
+            let title = match (str_of(&m["repo"]), m["pr"].as_i64()) {
+                (Some(repo), Some(pr)) => json!(format!("{repo}#{pr}")),
+                _ => Value::Null,
+            };
+            let row = row(
+                title,
+                joined(&[json!(project), p["task_id"].clone()]),
+                Some("needs_you"),
+                json!(c.w.get("place.needs_you")),
+                Value::Null,
+            );
+            let id = p["id"].as_i64().unwrap_or_default();
+            let approve = typed_control(
+                c,
+                "range.approve",
+                json!({"act": "merge_approve", "id": id.to_string()}),
+            );
+            json!({
+                "row": row,
+                "id": p["id"], "task_id": p["task_id"], "project": project,
+                "repo": m["repo"], "pr": m["pr"], "head": m["head"], "method": m["method"],
+                "verdict": m["verdict"], "reason": m["reason"], "warnings": m["warnings"],
+                "approval": m["approval"], "age_s": c.age_s(&p["created_at"]),
+                "approve": approve,
+            })
+        })
+        .collect();
+    json!(rows)
 }
 
 fn control(c: &Ctx, key: &str, line: Value) -> Value {
@@ -803,7 +894,8 @@ fn typed_control(c: &Ctx, key: &str, mut confirm: Value) -> Value {
 
 /// The line of a control behind a typed confirmation (Issue 570), given only when `typed` equals
 /// the id the control shows, exactly: `makiba range approve <id> --read <read> --mode <mode>`
-/// (without `--yes`: the command prints the draft and asks) or `makiba close <task> --abandon`.
+/// (without `--yes`: the command prints the draft and asks), `makiba merge approve <id>` (Issue
+/// 1414, without `--yes` too: it prints the entry's text and asks) or `makiba close <task> --abandon`.
 /// It checks the syntax of what it builds from and nothing more: it cannot know that the control
 /// came from the model, so the caller passes the control it showed. Otherwise null.
 pub fn confirmed(control: &Value, typed: &str) -> Value {
@@ -824,6 +916,13 @@ pub fn confirmed(control: &Value, typed: &str) -> Value {
                         "makiba range approve {id} --read {read} --mode {m}"
                     ))
                 }
+                _ => Value::Null,
+            }
+        }
+        Some("merge_approve") => {
+            let digits = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+            match id.parse::<i64>() {
+                Ok(n) if digits => json!(format!("makiba merge approve {n}")),
                 _ => Value::Null,
             }
         }
@@ -1195,7 +1294,7 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
             let number = i["issue"]
                 .as_i64()
                 .map_or(Value::Null, |nr| json!(format!("#{nr}")));
-            let three = row(
+            let mut three = row(
                 title_of(&[&i["title"], &reference, &number]),
                 joined(&[reference.clone(), item_detail.clone()]),
                 if shows_anomaly {
@@ -1206,6 +1305,7 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
                 json!(words),
                 Value::Null,
             );
+            task_bar(c, &mut three, task);
             items.push((
                 rank,
                 c.ms(at).unwrap_or(0),
@@ -1716,13 +1816,14 @@ fn one_off(c: &Ctx) -> Value {
                 _ => "in_progress",
             };
             let task_v = json!(task);
-            let three = row(
+            let mut three = row(
                 title_of(&[&r["title"], &task_v]),
                 joined(&[title_of(&[&reference, &task_v]), kind_words.clone()]),
                 Some(row_state),
                 json!(words),
                 Value::Null,
             );
+            task_bar(c, &mut three, Some(task));
             let row = json!({
                 "task_id": task, "project": r["project"], "title": r["title"],
                 "ref": reference,
@@ -1822,24 +1923,33 @@ fn pull_requests(c: &Ctx) -> Value {
                 (_, Some("passed")) => "checks_passed",
                 _ => "in_review",
             };
-            let bar = if rank < 3 {
+            // Issue 1407: from a status that carries `pull_request_history`, the bar is its
+            // changes; a status without it (written before) keeps the one cell of checks.
+            let (bar, left_out) = if c.st.get("pull_request_history").is_some() {
+                pr_bar(c, repo, &p["pr"], pr_state)
+            } else if rank < 3 {
                 let cell = match ci {
                     Some("failed") => Some("checks_failed"),
                     Some("running") => Some("in_progress"),
                     Some("passed") => Some("checks_passed"),
                     _ => None,
                 };
-                json!([cell])
+                (json!([cell]), 0)
             } else {
-                Value::Null
+                (Value::Null, 0)
             };
-            let three = row(
+            let mut three = row(
                 title_of(&[&p["title"], &reference]),
                 joined(&[reference.clone(), merge_state_words.clone()]),
                 Some(pr_state),
                 json!(c.w.get(key)),
                 bar,
             );
+            three["bar_more_words"] = if left_out > 0 {
+                json!(c.w.fill("list.more", &[n(left_out)]))
+            } else {
+                Value::Null
+            };
             let row = json!({
                 "row": three,
                 "ref": reference, "repo": repo, "pr": p["pr"], "title": p["title"],
@@ -1853,6 +1963,43 @@ fn pull_requests(c: &Ctx) -> Value {
         .collect();
     rows.sort_by_key(|(k, i, _)| (*k, *i));
     json!(rows.into_iter().map(|(_, _, v)| v).collect::<Vec<_>>())
+}
+
+/// Issue 1407: the most cells a pull request's bar shows, the newest kept.
+const PR_BAR_CELLS: usize = 16;
+
+/// Issue 1407: a pull request's bar from its `pull_request_history` changes, oldest first: one
+/// state key per change (a change to the key it already shows is none), its last cell `state`
+/// (the row's own, appended when the newest change is not it), at most `PR_BAR_CELLS` of them;
+/// with the count of the older cells left out. Null when no change is recorded.
+fn pr_bar(c: &Ctx, repo: &str, pr: &Value, state: &str) -> (Value, usize) {
+    let changes = arr(&c.st["pull_request_history"])
+        .iter()
+        .find(|h| str_of(&h["repo"]).is_some_and(|r| eq_repo(r, repo)) && h["pr"] == *pr)
+        .map_or(&[][..], |h| arr(&h["changes"]));
+    let mut cells: Vec<&str> = Vec::new();
+    for change in changes {
+        let key = match str_of(change) {
+            Some("running") => "in_progress",
+            Some("passed") => "checks_passed",
+            Some("failed") => "checks_failed",
+            Some("merged") => "merged",
+            Some("closed") => "ended",
+            Some("open") => "in_review",
+            _ => continue,
+        };
+        if cells.last() != Some(&key) {
+            cells.push(key);
+        }
+    }
+    if cells.is_empty() {
+        return (Value::Null, 0);
+    }
+    if cells.last() != Some(&state) {
+        cells.push(state);
+    }
+    let left_out = cells.len().saturating_sub(PR_BAR_CELLS);
+    (json!(cells[left_out..]), left_out)
 }
 
 /// A view's mark: `failed` in the words of `failed_key`, else the rows waiting for the person.

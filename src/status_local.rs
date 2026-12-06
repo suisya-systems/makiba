@@ -276,6 +276,8 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
         })
         .collect();
     let sql = |e: rusqlite::Error| format!("cannot read {}: {e}", path.display());
+    let prs = pull_requests(&conn).map_err(sql)?;
+    let pr_history = pull_request_history(&conn, &prs).map_err(sql)?;
     let mut v = json!({"makibad": {"pid": pid, "heartbeat_at": beat, "subscribed": subscribed == 1,
                           "running": running}, "merge_approval_mode": mode,
         "merge_approval_mode_here": here, "organization": organization,
@@ -284,7 +286,8 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
         "runs": runs(&conn).map_err(sql)?, "terminals": terminals(&conn).map_err(sql)?,
         "anomalies": anomalies(&conn).map_err(sql)?, "pending": pending(&conn).map_err(sql)?,
         "pr_watches": pr_watches(&conn).map_err(sql)?,
-        "pull_requests": pull_requests(&conn).map_err(sql)?});
+        "pull_requests": prs,
+        "pull_request_history": pr_history});
     let mut ranges = crate::daemon::belt::read_ranges(&conn).map_err(sql)?;
     // Issue 326: a draft shows the mode approving it now would fix, the one this reader knows as
     // `makibad`'s (the same value as `merge_approval_mode`); every other range shows none.
@@ -296,6 +299,7 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
         };
     }
     v["ranges"] = Value::Array(ranges);
+    v["task_states"] = json!(task_states(&conn, &v).map_err(sql)?);
     v["belt"] = Value::Array(crate::daemon::belt::read_belt(&conn).map_err(sql)?);
     v["next_work"] = next_work(&conn).map_err(sql)?;
     let (build, behind) = build_behind(&conn);
@@ -476,6 +480,77 @@ fn rows(conn: &Connection, sql: &str, p: impl rusqlite::Params) -> rusqlite::Res
         Ok(Value::Object(m))
     })?
     .collect()
+}
+
+/// The state key one event of a task's history changes it to (Issue 1406), from the events
+/// `makiba screen history` names: a start is in progress, a pull request opened in review, a
+/// stop for the person needs you, a failed launch, an anomaly or failed checks failed, a merge
+/// merged. Any other event changes nothing.
+fn state_of(kind: &str, payload: &Value) -> Option<&'static str> {
+    match kind {
+        "delegate_sent" | "belt_dispatched" => Some("in_progress"),
+        "pr_opened" => Some("in_review"),
+        "belt_stopped" => Some("needs_you"),
+        "worker_spawn_failed" | "anomaly_raised" => Some("failed"),
+        "ci_completed" if payload["status"] == "failed" => Some("failed"),
+        "pr_merged" => Some("merged"),
+        _ => None,
+    }
+}
+
+/// Issue 1406: the changes of state of each task this read lists (in `runs[]` or in
+/// `ranges[].items[]`), oldest first, one key per change (equal keys in a row are one), as
+/// `[{"task_id", "states"}]` by task id; a task with no such event has no entry. Ordered by
+/// `occurred_at`, then `id`: the monitor writes anomalies late, so ids are not the order of
+/// what happened.
+fn task_states(conn: &Connection, read: &Value) -> rusqlite::Result<Vec<Value>> {
+    let listed = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e["task_id"].as_str().map(String::from))
+            .collect()
+    };
+    let mut tasks = listed(&read["runs"]);
+    for r in read["ranges"].as_array().into_iter().flatten() {
+        tasks.extend(listed(&r["items"]));
+    }
+    tasks.sort();
+    tasks.dedup();
+    if tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let events = rows(
+        conn,
+        "SELECT r.task_id, e.kind, e.payload_json AS payload FROM events e
+         JOIN runs r ON r.id = e.run_id
+         WHERE r.task_id IN (SELECT value FROM json_each(?1))
+           AND e.kind IN ('delegate_sent', 'belt_dispatched', 'pr_opened', 'belt_stopped',
+                          'worker_spawn_failed', 'anomaly_raised', 'ci_completed', 'pr_merged')
+         ORDER BY e.occurred_at, e.id",
+        [json!(tasks).to_string()],
+    )?;
+    let mut by_task: std::collections::BTreeMap<String, Vec<&'static str>> = Default::default();
+    for e in &events {
+        let (Some(task), Some(kind)) = (e["task_id"].as_str(), e["kind"].as_str()) else {
+            continue;
+        };
+        let payload: Value = e["payload"]
+            .as_str()
+            .and_then(|p| serde_json::from_str(p).ok())
+            .unwrap_or(Value::Null);
+        let Some(state) = state_of(kind, &payload) else {
+            continue;
+        };
+        let states = by_task.entry(task.to_string()).or_default();
+        if states.last() != Some(&state) {
+            states.push(state);
+        }
+    }
+    Ok(by_task
+        .into_iter()
+        .map(|(task, states)| json!({"task_id": task, "states": states}))
+        .collect())
 }
 
 /// The runs not closed (Issue 168): a `failed` run stays until it is closed. A run waiting for
@@ -708,10 +783,16 @@ fn anomalies(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
 /// The open and escalated entries. An entry made from a screen (`prompt_text`) shows the first
 /// line of its question only: the screen may hold a message between two agents.
 fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
+    // Issue 1414: a merge entry's gate verdict, from the `acceptance_gate` event its context names
+    // (`gate_event`); `context_json` has no CHECK, so it is read only when it is valid JSON.
     let mut out = rows(
         conn,
         "SELECT p.id, r.task_id, p.kind, p.question, p.status, p.created_at,
-                p.prompt_text IS NOT NULL AS screen, p.context_json
+                p.prompt_text IS NOT NULL AS screen, p.context_json,
+                CASE WHEN p.kind = 'merge' AND json_valid(p.context_json) THEN
+                  (SELECT json_extract(e.payload_json, '$.verdict') FROM events e
+                   WHERE e.id = json_extract(p.context_json, '$.gate_event'))
+                END AS gate_verdict
          FROM pending p LEFT JOIN runs r ON r.id = p.run_id
          WHERE p.status IN ('open', 'escalated') ORDER BY p.id",
         [],
@@ -724,8 +805,19 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
             m["question"] = json!(first.lines().next().unwrap_or_default());
         }
         let stored = m.remove("context_json").unwrap_or_default();
+        let verdict = m.remove("gate_verdict").unwrap_or_default();
         let parsed = PendingContext::lossy(stored.as_str().unwrap_or("{}"));
         m.insert("context".into(), context(&parsed, screen));
+        // Issue 1414: what `makiba merge approve` prints of a merge entry, read from its own
+        // context as the door stored it; null for every other kind.
+        let merge = if m["kind"] == "merge" {
+            json!({"repo": parsed.repo(), "pr": parsed.pr(), "head": parsed.head(),
+                   "method": parsed.method(), "verdict": verdict, "reason": parsed.reason(),
+                   "warnings": parsed.warnings(), "approval": parsed.approval()})
+        } else {
+            Value::Null
+        };
+        m.insert("merge".into(), merge);
         // The stop it is (belt.md 7): words `makibad` writes, never a screen's, so also printed
         // for an entry made from a screen.
         for key in ["stop_line", "range_id", "to"] {
@@ -734,6 +826,12 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
                 parsed.shown(key).cloned().unwrap_or(Value::Null),
             );
         }
+        // Issue 1416: the recommendation as an answer, of any entry that holds one, not only a
+        // range's stop.
+        m.insert(
+            "recommend_answer".into(),
+            parsed.recommend_answer().map_or(Value::Null, |a| json!(a)),
+        );
     }
     Ok(out)
 }
@@ -971,6 +1069,55 @@ fn pull_request(conn: &Connection, row: &Value, repo: &str, pr: i64) -> rusqlite
               "merged_by": of_merge("merged_by"), "merge_state": merge_state,
               "merge_order": merge_order, "at_test_commit": at_test_commit}),
     )
+}
+
+/// Issue 1407: for each entry of `prs` (`pull_requests[]`, in its order), `repo`, `pr` and
+/// `changes`: what the ledger recorded of its checks and state, oldest first by `occurred_at`
+/// (then id, the order of one writer): `running` (a `ci_watch_started`), `passed` or `failed` (a
+/// `ci_completed` of that status; any other status is left out), `merged` (`pr_merged`), `closed`
+/// (`pr_closed`) and `open` (`pr_reopened`). Null when none is recorded.
+fn pull_request_history(conn: &Connection, prs: &[Value]) -> rusqlite::Result<Vec<Value>> {
+    let mut stmt = conn.prepare(
+        "SELECT kind,
+                CASE WHEN json_type(payload_json, '$.status') = 'text'
+                     THEN json_extract(payload_json, '$.status') END
+         FROM events
+         WHERE kind IN ('ci_watch_started', 'ci_completed', 'pr_merged', 'pr_closed',
+                        'pr_reopened')
+           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+           AND json_extract(payload_json, '$.pr') = ?2
+         ORDER BY julianday(occurred_at), id",
+    )?;
+    let mut out = Vec::new();
+    for p in prs {
+        let (Some(repo), Some(pr)) = (p["repo"].as_str(), p["pr"].as_i64()) else {
+            continue;
+        };
+        let rows = stmt.query_map(params![repo, pr], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        let mut changes = Vec::new();
+        for row in rows {
+            let (kind, status) = row?;
+            let change = match (kind.as_str(), status.as_deref()) {
+                ("ci_watch_started", _) => "running",
+                ("ci_completed", Some("passed")) => "passed",
+                ("ci_completed", Some("failed")) => "failed",
+                ("pr_merged", _) => "merged",
+                ("pr_closed", _) => "closed",
+                ("pr_reopened", _) => "open",
+                _ => continue,
+            };
+            changes.push(change);
+        }
+        let changes = if changes.is_empty() {
+            Value::Null
+        } else {
+            json!(changes)
+        };
+        out.push(json!({"repo": repo, "pr": pr, "changes": changes}));
+    }
+    Ok(out)
 }
 
 /// The newest triage scan (Issue 256), null before the first: what the secretary would propose

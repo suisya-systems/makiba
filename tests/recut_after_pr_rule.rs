@@ -6,7 +6,7 @@
 //! leave, by a re-cut the secretary decides (section 5.2, third row; section 5.4). The worker rules,
 //! section "The review", still keep it in the task as far as the worker's own done report goes, and
 //! name the route by which it leaves. This test pins the rule as the worker reads it
-//! (`write_rules` into a temporary share folder) and the two sentences of task-cut.md it cites, so
+//! (`write_rules` into a temporary share folder) and the two sentences of task-cut.md it follows, so
 //! that an edit of either side fails here.
 
 use makiba::agents::{Role, rules_path, write_rules};
@@ -53,7 +53,7 @@ fn the_worker_rules_send_definition_of_done_work_out_only_by_a_secretary_re_cut(
         "the section \"The review\" of the worker rules",
         review,
         &[
-            "Work that #N's definition of done names stays in the task once its pull request exists: it never leaves by your done report, only by a re-cut the secretary decides on your `blocked` report (task-cut.md, sections 5.2 and 5.4)",
+            "Work that #N's definition of done names stays in the task once its pull request exists: it never leaves by your done report, only by a re-cut the secretary decides on your `blocked` report",
             "a behaviour #N never asked for leaves by your done report",
         ],
     );

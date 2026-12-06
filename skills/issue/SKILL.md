@@ -30,7 +30,7 @@ If `gh` is not there or the create fails, tell the person the reason; nothing wa
 
 ## Slices of a cut
 
-You do not cut work: a design does, and you file what it proposes (`docs/design/task-cut.md`, sections 5.1 to 5.5).
+You do not cut work: a design does, and you file what it proposes. The signals of a split the design weighs are: (1) two behaviours a user would notice that could each land and be useful alone; (2) groups of assertions in the declared test that could fail for separate causes in other modules; (3) two existing owners of separate duties extended, not one owner and its callers; (4) a part that waits for another open task or carries a risk another task closes, while the rest does not; (5) a part that must change a test helper, `.github/`, the merge gate or the acceptance checker while the rest does not. These are judgments found in the code, not counts. A part that no declared test of its own can show, or that is useful only with the rest, stays with it.
 
 - A build Issue proposed by a design is one slice: it names its declared test's claim (what its declared test asserts) and its dependencies, as the design gives them.
 - A slice of #N that leaves its task is a followup with `Follow-up of #N`, filed from the Issue text the worker proposes in its blocked report, with the followup's other lines (`Needs host:`, `Stop line:`, `Triage:`) as any followup has them. #N gets a comment narrowing its definition of done to the first slice, the one its task builds, and naming the follow-ups that carry the rest; the first slice's pull request closes #N.

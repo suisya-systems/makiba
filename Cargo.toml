@@ -1,6 +1,6 @@
 [package]
 name = "makiba"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 description = "An organization where the person talks to one secretary, built on herdr-core."
@@ -16,6 +16,10 @@ path = "tests/common/fake_agent.rs"
 clap = { version = "4.6.8", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 httparse = "1.10.1"
 libc = "0.2.191"
+# Issue 973: the merge gate reads the test items of a Rust source file with a parser. Both are in
+# the lock already (clap's derive); span-locations gives each item's lines outside a macro.
+proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
+syn = { version = "3.0.10", default-features = false, features = ["full", "parsing", "printing", "visit"] }
 regex = "1.13.2"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde_json = "1.0.154"
