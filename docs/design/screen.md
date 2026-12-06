@@ -350,6 +350,22 @@ The table is the English column of the wording table of 2.2: one key per thing s
 | `pr.merge.draft` | draft | `merge_state` `draft` | Pull requests | |
 | `pr.order.issue` | after Issue #N | A merge order the person set (`merge_order[]`, `after` `issue`): the pull request merges only after Issue N has landed | Pull requests | |
 | `pr.order.pr` | after pull request #N | `merge_order[]` with `after` `pr`: after pull request N has merged | Pull requests | |
+| `merge.ask` | Merge #N? | `merges[].card.ask_words`: the pull request's number (Issue 1469, the owner's words, as all `merge.*`) | Merge card | |
+| `merge.approve` | Approve the merge | `merges[].approve.words`; the control's key stays `range.approve` | Merge card | |
+| `merge.reason` | The gate's full text | `merges[].card.reason_words`, over `merges[].reason` | Merge card | |
+| `merge.warnings.one`, `.many` | N warning, N warnings | `merges[].warnings`, counted; null with none | Merge card | |
+| `merge.ci.test` | CI {a} at the test commit, {b} at the head | `pending[].merge.ci_test_commit` and `.ci_head`, when the pull request declares a test commit | Merge card | |
+| `merge.ci.head` | CI {b} at the head | `pending[].merge.ci_head`, with no test commit | Merge card | |
+| `merge.ci.failed`, `.passed`, `.running`, `.not_read` | failed, passed, still running, not read | The CI result at a commit; "not read" when none is recorded | Merge card | |
+| `merge.review.passed` | review passed: {a}, {b}, {c} | `pending[].merge.review` `passed`, with its findings | Merge card | |
+| `merge.review.found` | review found: {a}, {b}, {c} | `blockers`, with its findings | Merge card | |
+| `merge.review.passed_only` | review passed | `passed`, its findings not recorded | Merge card | |
+| `merge.review.not_required` | no review needed | `not-required`: only Markdown or `docs/` changed | Merge card | |
+| `merge.review.none` | no review | `none`: no diff review was run | Merge card | |
+| `merge.review.stale` | review is of an older commit | `stale` | Merge card | |
+| `merge.review.not_established` | review gave no result | `not-established` | Merge card | |
+| `merge.review.not_read` | review not read | The gate's event holds no review | Merge card | |
+| `merge.blocker.one`, `.many`; `merge.major.*`; `merge.minor.*` | N blocker, N blockers; N major, N majors; N minor, N minors | The findings of the review | Merge card | |
 | `issues.not_ready` | not ready N | `ready.not_ready`: Issues the check left out, counted apart from the ready count (3.1) | Sidebar entry "Issues to start" | |
 | `projects.all` | All repositories | The sidebar's first entry, every project at once (section 2, round 3) | Sidebar | |
 | `range.open_tasks` | N tasks not closed | The runs of `runs[]` (runs not closed) whose `range_id` is the range's (2.1, "runs not closed") | The line of another range | |
@@ -905,6 +921,8 @@ Since Issue 1464, at interface 2, a proposed range's `proposal` also sends `woul
 Since Issue 1437, at interface 2: an entry of `answers.entries` or `merges` whose task works on an Issue carries `issue`: `{"repo", "number", "title"}`, copied from `pending[].issue` (spec/status/pending.issue.md): the repository as `OWNER/NAME` and the Issue's title as makiba recorded it at dispatch, each null when not recorded. An entry without an Issue has no such key. In `merges`, `repo` beside it stays the pull request's. Declared test: `tests/screen_pending_issue_1437.rs`.
 
 Since Issue 1447, at interface 2: `hand_merges`, the pull requests the person must merge on GitHub (the escalated entries of `pending[]` whose `merge.hand` is true), oldest first; the key is absent when there is none. Each has `row`, `id`, `task_id`, `project`, `repo`, `pr`, `title` (null when none was read), `head`, `link`, `cause`, `reason` (one line in the model's language, or the secretary's own for `told`) and `age_s`, and no line or control: the merge closes it. Such an entry is in neither `answers.entries` nor `merges`; `top.needs_you` counts it.
+
+Since Issue 1469, at interface 2 too, each entry of `merges` carries a `card` in the model's language: `title` (the pull request's, or null), `ask_words`, `gate_words` (the CI and the diff review in one line of fixed phrases and counts), `warnings_words` (null with none) and `reason_words`. Its `approve.words` name the merge; `approve.key` stays `range.approve`. Declared test: `tests/screen_merge_card_1469.rs`.
 
 Departures from the sections above, decided with the design review and the secretary's answers of 2026-11-26 and 2026-11-27:
 

@@ -162,6 +162,31 @@ pr.merge.unknown	マージできるか未確定
 pr.merge.draft	ドラフト
 pr.order.issue	Issue #{n} の後
 pr.order.pr	プルリクエスト #{n} の後
+merge.ask	#{n} をマージしますか?
+merge.approve	マージを承認する
+merge.reason	ゲートの全文
+merge.warnings.one	警告 {n} 件
+merge.warnings.many	警告 {n} 件
+merge.ci.test	CI はテストコミットで{a}、最新コミットで{b}
+merge.ci.head	CI は最新コミットで{b}
+merge.ci.failed	失敗
+merge.ci.passed	成功
+merge.ci.running	実行中
+merge.ci.not_read	未確認
+merge.review.passed	レビュー合格: {a}、{b}、{c}
+merge.review.found	レビュー指摘: {a}、{b}、{c}
+merge.review.passed_only	レビュー合格
+merge.review.not_required	レビュー不要
+merge.review.none	レビューなし
+merge.review.stale	レビューは以前のコミットのもの
+merge.review.not_established	レビューの結果なし
+merge.review.not_read	レビュー未確認
+merge.blocker.one	ブロッカー {n}
+merge.blocker.many	ブロッカー {n}
+merge.major.one	メジャー {n}
+merge.major.many	メジャー {n}
+merge.minor.one	マイナー {n}
+merge.minor.many	マイナー {n}
 issues.not_ready	まだ着手できない {n} 件
 projects.all	すべてのリポジトリ
 range.open_tasks	未完了のタスク {n} 件
