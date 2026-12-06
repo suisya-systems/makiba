@@ -319,7 +319,7 @@ EOF
     if [ "$state" = OPEN ]; then check "candidate-$num-is-open" PASS "$ref is OPEN"; else check "candidate-$num-is-open" FAIL "$ref: $state"; fi
   done
   say "== the notice to the secretary"
-  sq "SELECT id, body FROM messages WHERE sender = 'makibad' AND body LIKE 'Triage after a close:%' ORDER BY id DESC LIMIT 1" | tee -a "$RESULT" || true
+  sq "SELECT id, body FROM messages WHERE sender = 'makibad' AND (body LIKE 'Triage after a close:%' OR body LIKE 'Triage at its interval:%') ORDER BY id DESC LIMIT 1" | tee -a "$RESULT" || true
   say "== makiba status (next work)"
   "$MK" status 2>&1 | sed 's/^/  | /' | tee -a "$RESULT" || true
   optional_verbs
