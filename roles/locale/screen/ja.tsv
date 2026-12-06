@@ -74,6 +74,11 @@ answer.yes	はいと答える
 answer.no	いいえと答える
 answer.discuss	先に相談する
 answer.discussing	相談中
+hand.title	GitHub でマージ
+hand.no_test	受け入れテストの宣言がないため、makiba ではマージできません。
+hand.tests_edited	既存のテストを変更しているため、makiba ではマージできません。
+hand.protected_path	保護されたパスを変更しているため、makiba ではマージできません。
+hand.approved_changed	承認した内容と変わったため、makiba ではマージできません。
 conv.secretary	窓口
 conv.open	会話を開く
 conv.waiting_input	入力待ち

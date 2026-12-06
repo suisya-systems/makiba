@@ -78,6 +78,11 @@ answer.no	Answer no
 answer.discuss	Discuss it first
 answer.discussing	Discussing
 answer.discuss_input	Question {n}:
+hand.title	Merge on GitHub
+hand.no_test	It declares no acceptance test, so makiba cannot land it.
+hand.tests_edited	It edits existing tests, so makiba cannot land it.
+hand.protected_path	It changes a protected path, so makiba cannot land it.
+hand.approved_changed	It no longer matches what you approved, so makiba cannot land it.
 conv.secretary	Secretary
 conv.with_secretary	{n} questions with the secretary
 conv.open	Open the conversation

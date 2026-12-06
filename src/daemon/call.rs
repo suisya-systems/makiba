@@ -388,13 +388,16 @@ fn records(w: &StateWriter, setting: i64, retry: Duration) -> Result<HashMap<i64
 /// The entries that wait for the person, oldest first.
 fn waiting(w: &StateWriter) -> Result<Vec<Waiting>> {
     let mut q = w.conn().prepare(
-        "SELECT id, kind, question FROM pending
+        // Issue 1447: a hand-merge request waits for no key; its line is its question's.
+        "SELECT id, kind = 'merge' AND coalesce(json_extract(context_json, '$.hand'), 0) = 0,
+                question
+         FROM pending
          WHERE status = 'escalated' OR (kind = 'merge' AND status = 'open') ORDER BY id",
     )?;
     let rows = q.query_map([], |r| {
         Ok(Waiting {
             id: r.get(0)?,
-            merge: r.get::<_, String>(1)? == "merge",
+            merge: r.get(1)?,
             question: r.get(2)?,
         })
     })?;

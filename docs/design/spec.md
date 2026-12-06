@@ -357,7 +357,7 @@ CREATE TABLE pending (
 CREATE INDEX idx_pending_status ON pending(status);
 ```
 
-Migration v12 (Issue 432) makes the table again with `kind` `merge` added to its check: a merge the gate allowed that waits for the person's key (section 12, `merge`). `answer` and `pending escalate` and `withdraw` refuse it, and an open one does not count for `secretary_still` (section 11).
+Migration v12 (Issue 432) makes the table again with `kind` `merge` added to its check: a merge the gate allowed that waits for the person's key (section 12, `merge`). `answer` and `pending escalate` and `withdraw` refuse it, and an open one does not count for `secretary_still` (section 11). One whose `context_json` holds `hand` (Issue 1447) is `escalated` at once and asks the person to merge the pull request on GitHub themselves; the merge answers it `merged`.
 
 Entries made from a worker's permission prompt (M6-8, section 7) are written by `makibad`: a recognized prompt is kind `prompt`, with `prompt_text` and `prompt_sum`; a prompt the agent module does not recognize is kind `question`, whose `question` holds the screen text and whose `prompt_text` is that screen, with no `prompt_sum` (`pending add` never sets `prompt_text`). Both are withdrawn when their episode is over (section 7).
 
