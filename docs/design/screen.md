@@ -226,6 +226,7 @@ The table is the English column of the wording table of 2.2: one key per thing s
 | `notready.no_repo` | No repository recorded for this project | `kind` `no_repository` | Tab "Issues to start" | |
 | `notready.unreadable` | A line naming what it waits for names no Issue | `kind` `dependency_unreadable` | Tab "Issues to start" | |
 | `notready.goal_unreadable` | Its goal line is not written in a form that can be read | `kind` `goal_clause_unreadable` (Issue 684); the owner's words of Issue 712 | Tab "Issues to start" | |
+| `notready.built` | Looks done, but left open | `kind` `built_by_merged_pr` (Issue 745); the owner's words of Issue 938 | Tab "Issues to start" | |
 | `issues.unchecked` | projects not checked: N | `next_work.left_out[]` entries with no Issue (`kind` `no_goal_ledger`, `goal_ledger_error`, `no_repository`): projects the check could not rank; the model's `issues.unchecked` | Sidebar entry "Issues to start", tab "Issues to start" | |
 | `tab.failures` | Failures | Every row of "Failures" | Shelf | |
 | `tab.approved_items` | All approved items | `ranges[].items[]` of the selected range | Shelf | |
