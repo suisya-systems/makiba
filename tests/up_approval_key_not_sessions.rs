@@ -234,15 +234,8 @@ mod unix_socket {
             let mode = fs::metadata(s.key()).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{said}");
             for x in ["holder.a", "holder.b"] {
-                let start = format!(
-                    "approval key: skipped {}: it did not answer hello as the base (",
-                    s.socket(x)
-                );
-                assert!(
-                    said.lines().any(|l| l.starts_with(&start)
-                        && l.ends_with("belongs to the base of session makiba")),
-                    "no line starting {start:?}: {said}"
-                );
+                let socket = s.socket(x);
+                assert!(!said.contains(&socket), "up names {socket}: {said}");
             }
             assert!(
                 !said.contains("cannot list the terminals of session holder."),

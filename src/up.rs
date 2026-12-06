@@ -1056,9 +1056,10 @@ fn organization(dir: &Path) -> String {
 /// failure to list one is an error, so the key is not made.
 ///
 /// Issue 672: a socket of the folder is a session only when it answers `hello` as the pinned
-/// base. One that does not (the base's own holder, or a real base failing) is skipped, with a
-/// line, only when a session that answered names the process serving it in its `server.status`
-/// (`vouched`); otherwise it is an error, so a failing real base never lets the key be made.
+/// base. One that does not (the base's own holder, or a real base failing) is skipped, named only
+/// in the scan's lines (Issue 1472), only when a session that answered names the process serving
+/// it in its `server.status` (`vouched`); otherwise it is an error, so a failing real base never
+/// lets the key be made.
 ///
 /// Issue 949: the scan goes on past a session it cannot read, so its lines (`BaseScan::lines`)
 /// name every session, agent and socket; `agents` is the first failure, as before.
@@ -1148,13 +1149,6 @@ fn base_agents_that_may_read_key(dir: &Path, key: &Path) -> BaseScan {
         let pid = base::socket_server_pid(&socket);
         match (pid, vouched_by(pid, &named)) {
             (Some(pid), Some(session)) => {
-                println!(
-                    "approval key: skipped {}: it did not answer hello as the base ({e}); its \
-                     server (pid {pid}; the bases name: {}) belongs to the base of session \
-                     {session}",
-                    socket.display(),
-                    all_named()
-                );
                 lines.push(format!(
                     "skipped {}: its server (pid {pid}) belongs to the base of session {session}",
                     socket.display()
