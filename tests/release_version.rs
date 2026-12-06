@@ -1,13 +1,14 @@
-//! Issue 1421 (goal G10, "It installs as one binary"): the first release is v0.1.0. The release
-//! workflow publishes only for a pushed tag that `scripts/check-tag.sh` finds equal to Cargo.toml's
-//! version, so Cargo.toml must say 0.1.0 before the tag v0.1.0 can release anything. This pins that
-//! version: the crate's, the one the built binary prints, and the tag check's answer for v0.1.0 and for
-//! the 0.0.0 the crate carried before. The next release moves the constant below with Cargo.toml.
+//! Issues 1421 and 1450 (goal G10, "It installs as one binary"): the release is v0.2.0 (the first was
+//! v0.1.0). The release workflow publishes only for a pushed tag that `scripts/check-tag.sh` finds equal
+//! to Cargo.toml's version, so Cargo.toml must say 0.2.0 before the tag v0.2.0 can release anything.
+//! This pins that version: the crate's, the one the built binary prints, and the tag check's answer for
+//! v0.2.0 and for the v0.1.0 released before. The next release moves the two constants below with Cargo.toml.
 
 use std::path::PathBuf;
 use std::process::Command;
 
-const RELEASE: &str = "0.1.0";
+const RELEASE: &str = "0.2.0";
+const PREVIOUS: &str = "0.1.0";
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -28,7 +29,7 @@ fn the_crate_and_the_built_binary_say_the_release_version() {
 }
 
 #[test]
-fn the_tag_check_accepts_v0_1_0_and_refuses_v0_0_0() {
+fn the_tag_check_accepts_the_release_and_refuses_the_previous_one() {
     let check = |tag: &str| {
         Command::new("sh")
             .args(["scripts/check-tag.sh", tag])
@@ -38,6 +39,6 @@ fn the_tag_check_accepts_v0_1_0_and_refuses_v0_0_0() {
     };
     let ok = check(&format!("v{RELEASE}"));
     assert_eq!(ok.status.code(), Some(0), "{ok:?}");
-    let old = check("v0.0.0");
+    let old = check(&format!("v{PREVIOUS}"));
     assert_eq!(old.status.code(), Some(1), "{old:?}");
 }

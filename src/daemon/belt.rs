@@ -186,12 +186,61 @@ const HOURS_PAST_NOW: &str = "(g.budget_hours IS NOT NULL AND g.approved_at IS N
 /// wall clock does not bring it inside its hours again.
 /// The runs of the range `g.id` that count toward its `budget_tasks` (Issue 927): every run with
 /// its `range_id` but one dispatched as a follow-up taken inside (`belt_dispatched` marks it
-/// `follow_up`) and one closed `abandoned` with no pull request landed (no `pr_merged`).
+/// `follow_up`) and one closed `abandoned` with no pull request landed (no `pr_merged`). A triage
+/// lane (Issue 1430) counts its follow-ups too: every task it dispatches spends its budget.
 const COUNTED: &str = "(SELECT count(*) FROM runs r WHERE r.range_id = g.id
-    AND NOT EXISTS (SELECT 1 FROM events d WHERE d.run_id = r.id AND d.kind = 'belt_dispatched'
-                    AND json_extract(d.payload_json, '$.follow_up') = 1)
+    AND (NOT EXISTS (SELECT 1 FROM events d WHERE d.run_id = r.id AND d.kind = 'belt_dispatched'
+                     AND json_extract(d.payload_json, '$.follow_up') = 1)
+         OR EXISTS (SELECT 1 FROM events le WHERE le.kind = 'range_proposed'
+                      AND json_extract(le.payload_json, '$.range_id') = g.id
+                      AND json_extract(le.payload_json, '$.lane') = 'triage'))
     AND NOT (r.status = 'abandoned'
              AND NOT EXISTS (SELECT 1 FROM events m WHERE m.run_id = r.id AND m.kind = 'pr_merged')))";
+
+/// The one kind of lane (Issue 1430): a range the person proposes and approves, beside the
+/// project's ordinary range, whose worker is on top of `max_concurrent_workers` and which takes
+/// only Issues that serve a clause of the project's goal ledger, in the ledger's order.
+pub const LANE_TRIAGE: &str = "triage";
+
+/// SQL: whether the range whose id is the expression `id` is a triage lane, as its
+/// `range_proposed` says.
+pub(crate) fn lane_sql(id: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM events le WHERE le.kind = 'range_proposed'
+           AND json_extract(le.payload_json, '$.range_id') = {id}
+           AND json_extract(le.payload_json, '$.lane') = 'triage')"
+    )
+}
+
+/// SQL: whether the run `alias` belongs to a triage lane (of any status).
+pub(crate) fn lane_run_sql(alias: &str) -> String {
+    format!(
+        "({alias}.range_id IS NOT NULL AND {})",
+        lane_sql(&format!("{alias}.range_id"))
+    )
+}
+
+/// Whether range `id` is a triage lane.
+pub(crate) fn is_lane(c: &Connection, id: i64) -> rusqlite::Result<bool> {
+    c.query_row(&format!("SELECT {}", lane_sql("?1")), [id], |r| r.get(0))
+}
+
+/// SQL: the runs `r` of a triage lane of the project `?1` (any status of the lane, ended and
+/// replaced ones included) that count against the lane's `at_once`. One count per project: a lane
+/// ended by hand leaves its runs to finish, and a lane approved after it waits for them.
+fn lane_count_sql() -> String {
+    format!(
+        "SELECT count(*) FROM runs r JOIN ranges lg ON lg.id = r.range_id
+         WHERE lg.project_id = ?1 AND {} AND {}",
+        lane_sql("lg.id"),
+        counts_sql()
+    )
+}
+
+/// The runs of the project's lanes that count now (`lane_count_sql`).
+fn lane_count_in(c: &Connection, project_id: i64) -> rusqlite::Result<i64> {
+    c.query_row(&lane_count_sql(), [project_id], |r| r.get(0))
+}
 
 const HOURS_RECORDED: &str = "EXISTS (SELECT 1 FROM events e WHERE e.kind = 'range_hours_past'
     AND json_extract(e.payload_json, '$.range_id') = g.id)";
@@ -268,6 +317,18 @@ pub(super) fn range(w: &StateWriter, actor: &str, role: Role, args: &Value) -> R
             ErrorKind::Denied,
             format!("only the person may {action} a range, with the person key"),
             "the person runs makiba range in their own shell",
+        ));
+    }
+    // Issue 1430: a triage lane is off unless the person turns it on. Only the person proposes
+    // one; the operator has the person's role too, so the actor is checked as well.
+    if action == "propose"
+        && lane_arg(args)?
+        && (role != Role::Person || actor != crate::spec::AGENT_PERSON)
+    {
+        return Err(refuse(
+            ErrorKind::Denied,
+            "only the person proposes a triage lane, with the person key",
+            "the person runs makiba range propose --lane triage in their own shell",
         ));
     }
     let r = match action {
@@ -410,11 +471,16 @@ fn propose(w: &StateWriter, actor: &str, args: &Value) -> Response {
         .unwrap_or("")
         .trim();
     Takes::parse(takes).map_err(usage)?;
-    if issues.is_empty() && takes.is_empty() {
+    // Issue 1430: a lane's scope is the project's goal ledger; `issues` and `takes` only narrow it.
+    let lane = lane_arg(args)?;
+    if issues.is_empty() && takes.is_empty() && !lane {
         return Err(usage("a range names Issues, a condition (takes), or both"));
     }
     let capacity = super::dispatch::capacity_from_env() as i64;
     let at_once = int_arg(args, "at_once")?;
+    if lane && at_once != 1 {
+        return Err(usage("a triage lane has at_once 1"));
+    }
     if !(1..=capacity).contains(&at_once) {
         return Err(usage(format!(
             "at_once is 1 to max_concurrent_workers ({capacity}), not {at_once}"
@@ -491,10 +557,25 @@ fn propose(w: &StateWriter, actor: &str, args: &Value) -> Response {
                 ignored = Some(id);
                 None
             } else {
+                // Issue 1430: a lane and an ordinary range never replace each other.
+                let old_lane = is_lane(w.conn(), id).map_err(internal)?;
+                if old_lane && !lane {
+                    return Err(conflict(format!(
+                        "range {id} is a triage lane; only a triage lane replaces it"
+                    )));
+                }
+                if lane && !old_lane {
+                    return Err(conflict(format!(
+                        "range {id} is not a triage lane; a triage lane replaces only a triage lane"
+                    )));
+                }
                 Some(old)
             }
         }
     };
+    if lane {
+        ledger_for_lane(w, slug)?;
+    }
     let store = || -> Result<i64> {
         w.conn().execute(
             "INSERT INTO ranges (project_id, issues_json, takes, at_once, budget_tasks, brief_head,
@@ -523,6 +604,9 @@ fn propose(w: &StateWriter, actor: &str, args: &Value) -> Response {
         if let Some(m) = &model {
             proposed["model"] = json!(m);
         }
+        if lane {
+            proposed["lane"] = json!(LANE_TRIAGE);
+        }
         event(w, "range_proposed", actor, None, proposed)?;
         // A draft replaced by a newer draft ends now; an active or paused one at the approval.
         if let Some(old) = replaces.as_ref().filter(|g| g.status == "proposed") {
@@ -532,6 +616,50 @@ fn propose(w: &StateWriter, actor: &str, args: &Value) -> Response {
     };
     let id = store().map_err(db)?;
     Ok(json!({"id": id, "status": "proposed", "replaces_ignored": ignored}))
+}
+
+/// The `lane` of a proposal (Issue 1430): absent for an ordinary range, `triage` for a lane.
+fn lane_arg(args: &Value) -> std::result::Result<bool, DoorError> {
+    match args.get("lane") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::String(l)) if l == LANE_TRIAGE => Ok(true),
+        Some(_) => Err(usage("lane is triage")),
+    }
+}
+
+/// The goal ledger a triage lane of project `slug` works toward (Issue 1430), read as the triage
+/// scan reads it: none, or one that cannot be read, refuses the lane.
+fn ledger_for_lane(
+    w: &StateWriter,
+    slug: &str,
+) -> std::result::Result<Vec<crate::work_discovery::goals::Clause>, DoorError> {
+    use crate::work_discovery::goals::{GoalStatus, load_goals};
+    let origin: Option<String> = w
+        .conn()
+        .query_row(
+            "SELECT origin_url FROM projects WHERE slug = ?1",
+            [slug],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .flatten();
+    let none = |name: &str| {
+        usage(format!(
+            "a triage lane works toward the project's goal ledger, and {name} has none: place one first (makiba goal place)"
+        ))
+    };
+    let repo = super::triage::repo_of(slug, origin.as_deref(), &super::prepare::repos_from_env())
+        .ok_or_else(|| none(slug))?;
+    let goals = load_goals(&crate::cli::goals_dir(), &repo);
+    match goals.status {
+        GoalStatus::Ok => Ok(goals.clauses),
+        GoalStatus::Unset => Err(none(&repo)),
+        GoalStatus::Error => Err(usage(format!(
+            "a triage lane works toward the project's goal ledger, and {repo}'s cannot be read: {}",
+            goals.error.unwrap_or_default()
+        ))),
+    }
 }
 
 /// The newest complete read of a range: its event id.
@@ -551,11 +679,15 @@ fn newest_complete_read(w: &StateWriter, id: i64) -> Result<Option<i64>> {
 /// The other ranges of the project that are `active` or `paused`, other than `but`: the active
 /// one first, then by id (Issue 798: an approval replaces them all; Issue 1081: so does a resume).
 fn others_live(w: &StateWriter, g: &Range, but: Option<i64>) -> Result<Vec<i64>> {
+    // Issue 1430: a lane and an ordinary range sit side by side; each replaces only its own kind.
     Ok(w.conn()
-        .prepare(
+        .prepare(&format!(
             "SELECT id FROM ranges WHERE project_id = ?1 AND status IN ('active', 'paused')
-               AND id != ?2 AND id IS NOT ?3 ORDER BY status = 'active' DESC, id",
-        )?
+               AND id != ?2 AND id IS NOT ?3 AND {} = {}
+             ORDER BY status = 'active' DESC, id",
+            lane_sql("ranges.id"),
+            lane_sql("?2")
+        ))?
         .query_map(params![g.project_id, g.id, but], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
 }
@@ -642,10 +774,13 @@ fn approve(w: &StateWriter, actor: &str, args: &Value) -> Response {
         // The older drafts of the project, which this approval supersedes.
         let drafts: Vec<i64> = w
             .conn()
-            .prepare(
+            .prepare(&format!(
                 "SELECT id FROM ranges WHERE project_id = ?1 AND status = 'proposed' AND id < ?2
+                   AND {} = {}
                  ORDER BY id",
-            )?
+                lane_sql("ranges.id"),
+                lane_sql("?2")
+            ))?
             .query_map(params![g.project_id, g.id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for d in &drafts {
@@ -1935,10 +2070,12 @@ fn busy_in(c: &Connection) -> rusqlite::Result<usize> {
     let waiting: i64 = c.query_row(
         &format!(
             "SELECT count(*) FROM runs r WHERE r.status = 'queued' AND NOT {WAITING}
+               AND NOT {lane}
                AND NOT EXISTS (SELECT 1 FROM run_launch l WHERE l.run_id = r.id
                    AND l.stage NOT IN ('verified', 'failed')
                    AND EXISTS (SELECT 1 FROM events e WHERE e.kind = 'run_taken'
-                               AND json_extract(e.payload_json, '$.spawn_id') = l.spawn_id))"
+                               AND json_extract(e.payload_json, '$.spawn_id') = l.spawn_id))",
+            lane = lane_run_sql("r")
         ),
         [],
         |r| r.get(0),
@@ -2544,13 +2681,18 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
         bool,
         Option<String>,
         Option<f64>,
+        i64,
+        bool,
     );
+    // Issue 1430: the lanes first, so that the one worker on top of `max_concurrent_workers` is
+    // taken by the lane it is for.
     let ranges: Vec<Row> = {
         let mut q = w.conn().prepare(&format!(
             "SELECT g.id, g.at_once, g.budget_tasks, g.brief_head, p.slug, {HOURS_RECORDED},
-                    {HOURS_PAST_NOW}, g.approved_at, g.budget_hours
+                    {HOURS_PAST_NOW}, g.approved_at, g.budget_hours, g.project_id, {lane}
              FROM ranges g JOIN projects p ON p.id = g.project_id
-             WHERE g.status = 'active' ORDER BY g.approved_at, g.id"
+             WHERE g.status = 'active' ORDER BY {lane} DESC, g.approved_at, g.id",
+            lane = lane_sql("g.id")
         ))?;
         q.query_map([], |r| {
             Ok((
@@ -2563,12 +2705,25 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
                 r.get(6)?,
                 r.get(7)?,
                 r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
             ))
         })?
         .collect::<std::result::Result<_, _>>()?
     };
     let mut out = Vec::new();
-    for (id, at_once, budget, head, slug, recorded, past_now, approved_at, hours) in ranges {
+    for (id, at_once, budget, head, slug, recorded, past_now, approved_at, hours, project, lane) in
+        ranges
+    {
+        // A lane's worker is on top of `max_concurrent_workers`: it is counted by the project's
+        // lane count, not by the range's own count and the free slots (Issue 1430).
+        let room = |w: &StateWriter| -> Result<bool> {
+            Ok(if lane {
+                lane_count_in(w.conn(), project)? < at_once
+            } else {
+                range_count(w, id)? < at_once && global_free(w, capacity)? > 0
+            })
+        };
         // The expiry is recorded once, when first seen; later fills read the record (Issue 772).
         if !recorded && past_now {
             event(
@@ -2594,11 +2749,7 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
             withdraw_budget(w, id)?;
         }
         if fresh_read(w, id)?.is_some() {
-            while !hours_past
-                && taken(w)? < budget
-                && range_count(w, id)? < at_once
-                && global_free(w, capacity)? > 0
-            {
+            while !hours_past && taken(w)? < budget && room(w)? {
                 let Some(next) = next_candidate(w, id, &slug)? else {
                     break;
                 };
@@ -2650,7 +2801,8 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
             end_range(w, id, "budget_tasks", "makibad")?;
         } else if hours_past {
             end_range(w, id, "budget_hours", "makibad")?;
-        } else if fresh_read(w, id)?.is_some()
+        } else if !lane
+            && fresh_read(w, id)?.is_some()
             && matches!(pick(w, id, &slug)?, (None, false))
             && count(
                 w,
@@ -2679,6 +2831,9 @@ enum Cond {
     NoLabel(String),
     Milestone(String),
     ClauseAtMost(u32),
+    /// Every open Issue: the scope of a triage lane that names no Issues and no condition (Issue
+    /// 1430). Not a word of `takes`; the read sets it.
+    Every,
 }
 
 impl Takes {
@@ -2722,7 +2877,18 @@ impl Takes {
                 crate::work_discovery::goals::named_clause(issue["body"].as_str().unwrap_or(""))
                     .is_some_and(|c| c <= *n)
             }
+            Cond::Every => true,
         })
+    }
+
+    /// Whether the read looks further at an Issue this condition takes (its merges, its
+    /// dependencies): with `Every`, only one that names a goal clause, the only kind a lane can
+    /// admit; the others are listed, left out, without a lookup of their own.
+    fn worth_reading(&self, issue: &Value) -> bool {
+        self.matches(issue)
+            && (!self.0.iter().any(|c| matches!(c, Cond::Every))
+                || crate::work_discovery::goals::named_clause(issue["body"].as_str().unwrap_or(""))
+                    .is_some())
     }
 }
 
@@ -3412,12 +3578,17 @@ fn due(w: &StateWriter, interval_ms: i64) -> Result<Vec<DueRead>> {
             [id],
         )? == 1;
         let listed: Vec<i64> = serde_json::from_str(&issues).unwrap_or_default();
+        let mut takes = Takes::parse(&takes).unwrap_or_default();
+        // Issue 1430: a lane that names nothing is the whole goal ledger's.
+        if listed.is_empty() && takes.0.is_empty() && is_lane(w.conn(), id)? {
+            takes = Takes(vec![Cond::Every]);
+        }
         let spec = Spec {
             id,
             slug,
             origin,
             listed,
-            takes: Takes::parse(&takes).unwrap_or_default(),
+            takes,
             follow_inside: follow_ups == "inside",
         };
         if fresh {
@@ -3533,7 +3704,7 @@ fn read(
         let n = i["number"].as_i64().unwrap_or(0);
         let follow_up = s.follow_inside
             && !refs_on_lines(i["body"].as_str().unwrap_or(""), "follow-up of").is_empty();
-        s.listed.contains(&n) || s.takes.matches(i) || follow_up
+        s.listed.contains(&n) || s.takes.worth_reading(i) || follow_up
     };
     // The last merged pull requests, as the triage scan reads them for its built check (Issue
     // 782): a window, not a read known to be whole. Each Issue the range could admit that the
@@ -3832,6 +4003,58 @@ fn admit(
             .first()
             .map(|line| format!("follow_up (ask: stop line {line})"))
     };
+    // Issue 1430: a triage lane takes, unseen, only what serves a clause of the project's goal
+    // ledger, read here once per read; the choosing is makibad's own, no model reads anything.
+    // Each of its candidates also stays out when it waits for the owner (`Test only:`), is
+    // triaged backlog, names a stop line or a host the project does not list.
+    let lane = is_lane(w.conn(), s.id)?;
+    let ledger: std::result::Result<Vec<u32>, String> = if lane {
+        use crate::work_discovery::goals::{GoalStatus, load_goals};
+        let goals = load_goals(&crate::cli::goals_dir(), &f.repo);
+        match goals.status {
+            GoalStatus::Ok => Ok(goals.clauses.iter().map(|c| c.index).collect()),
+            GoalStatus::Unset => Err("lane (goal ledger: none)".into()),
+            GoalStatus::Error => Err(format!(
+                "lane (goal ledger: {})",
+                goals.error.unwrap_or_default()
+            )),
+        }
+    } else {
+        Ok(Vec::new())
+    };
+    let lane_out = |i: &Value| -> Option<String> {
+        let body = i["body"].as_str().unwrap_or("");
+        if crate::work_discovery::test_only_line(body).is_some() {
+            return Some("lane (test only)".into());
+        }
+        if crate::work_discovery::refs::label_names(i)
+            .iter()
+            .any(|l| l == "backlog")
+            || values_on_lines(body, "triage:")
+                .iter()
+                .any(|v| v == "backlog")
+        {
+            return Some("lane (backlog)".into());
+        }
+        if let Some(line) = values_on_lines(body, "stop line:").first() {
+            return Some(format!("lane (ask: stop line {line})"));
+        }
+        if let Some(h) = values_on_lines(body, "needs host:")
+            .into_iter()
+            .find(|h| !host_listed(&hosts, h))
+        {
+            return Some(format!("lane (ask: needs host {h})"));
+        }
+        let clauses = match &ledger {
+            Ok(c) => c,
+            Err(e) => return Some(e.clone()),
+        };
+        match crate::work_discovery::goals::named_clause(body) {
+            None => Some("lane (no goal clause)".into()),
+            Some(n) if !clauses.contains(&n) => Some(format!("lane (G{n} not in the goal ledger)")),
+            Some(_) => None,
+        }
+    };
     // With `inside`, the follow-ups of the range's Issues are its Issues too, and theirs in turn;
     // one kept out is listed, and its own follow-ups are not taken through it.
     let mut followed = BTreeSet::new();
@@ -3957,6 +4180,15 @@ fn admit(
                 None => format!("goal_clause_unreadable ({line})"),
             });
         }
+        if why.is_none()
+            && lane
+            && let Some(l) = lane_out(i)
+        {
+            why = Some(match records_why(w, s, n)? {
+                Some(r) => r,
+                None => l,
+            });
+        }
         let mut waits = None;
         if why.is_none() {
             let deps: Vec<i64> = deps.map(|(home, _)| home).unwrap_or_default();
@@ -4037,6 +4269,19 @@ fn admit(
     // The person's order rules over the clause (Issues 613, 754): the range's `issues` in the
     // order named, whatever their clause, then the Issues taken by its condition or as
     // follow-ups, by goal clause (none last), then number.
+    // A triage lane (Issue 1430) goes by the ledger's order alone: the clause's place in the
+    // ledger, then the Issue number; its `issues` only narrow it.
+    if lane {
+        let place = |clause: u32| {
+            ledger
+                .as_ref()
+                .ok()
+                .and_then(|l| l.iter().position(|c| *c == clause))
+                .unwrap_or(usize::MAX)
+        };
+        out.sort_by_key(|c| (place(c.clause), c.issue));
+        return Ok(out);
+    }
     let named = |n: i64| s.listed.iter().position(|l| *l == n).unwrap_or(usize::MAX);
     out.sort_by_key(|c| (named(c.issue), c.clause, c.issue));
     Ok(out)
@@ -4327,6 +4572,12 @@ fn one_range(c: &Connection, id: i64) -> rusqlite::Result<Value> {
     )?;
     v["design_first"] = json!(design_first(c, id)?);
     v["model"] = json!(model(c, id)?);
+    let lane = is_lane(c, id)?;
+    v["lane"] = if lane {
+        json!(LANE_TRIAGE)
+    } else {
+        Value::Null
+    };
     let read: Option<(i64, String, bool)> = c
         .query_row(
             "SELECT id, occurred_at, coalesce(json_extract(payload_json, '$.complete'), 0) = 1
@@ -4359,8 +4610,18 @@ fn one_range(c: &Connection, id: i64) -> rusqlite::Result<Value> {
     v["candidates"] = Value::Array(candidates(c, id)?);
     // The two counts a free slot needs below their limits (belt.md 3.2), as the read compared
     // them (Issue 613).
+    // A lane's count is its project's lane count (Issue 1430); `busy` stays the ordinary count.
+    let in_range = if lane {
+        let project: i64 =
+            c.query_row("SELECT project_id FROM ranges WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })?;
+        lane_count_in(c, project)?
+    } else {
+        range_count_in(c, id)?
+    };
     v["slots"] = json!({
-        "in_range": range_count_in(c, id)?,
+        "in_range": in_range,
         "at_once": v["at_once"],
         "busy": busy_in(c)?,
         "max_concurrent_workers": recorded_capacity(c)?,
@@ -4763,6 +5024,10 @@ fn kept_out(
     let slots = &range["slots"];
     if slots["in_range"].as_i64() >= slots["at_once"].as_i64() {
         return Ok("at_once".into());
+    }
+    // A lane's worker is on top of `max_concurrent_workers` (Issue 1430): never held by it.
+    if range["lane"].is_string() {
+        return Ok("no_slot".into());
     }
     if let (Some(busy), Some(cap)) = (
         slots["busy"].as_i64(),
