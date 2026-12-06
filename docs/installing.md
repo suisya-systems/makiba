@@ -43,7 +43,15 @@ It places nothing unless every check passes. It prints the cause and exits with:
 
 ## Update
 
-Run the install command again; it replaces `DIR/bin/makiba` in one step and keeps the old file if anything is refused. A running `makibad` and the agents it started keep paths that name the old file, so stop makiba first and start it after:
+In your login shell:
+
+```sh
+makiba upgrade
+```
+
+It takes the latest release, or the one `--version X.Y.Z` names. It downloads and checks the release as the installer does, stops makiba as `makiba down` does, replaces the installed file in one step, starts makiba as `makiba up` does, and prints the new build's commit. A release that is refused changes nothing and makiba keeps running; when a later step fails, the message names the step and the command to run.
+
+A makiba without this command (0.2.0 and older) is updated by hand: download the installer as under "Install", then:
 
 ```sh
 makiba down
