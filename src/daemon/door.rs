@@ -4714,6 +4714,7 @@ fn ask_again(v: &mut super::gate::Verdict, why: &str) {
     v.tests_designed = None;
     v.declared_designed = None;
     v.owner_lift = false;
+    v.protected_path = false;
 }
 
 impl GateRows {
