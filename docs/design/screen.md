@@ -177,7 +177,7 @@ The table is the English column of the wording table of 2.2: one key per thing s
 
 | Key | English | What it means (the record) | Where shown | Japanese: the key's line in `roles/locale/screen/ja.tsv` |
 | --- | --- | --- | --- | --- |
-| `top.needs_you` | Needs you N | Questions escalated to the person (`pending[]`, `escalated`) and, since Issue 1464, ranges that wait for approval (`ranges[].status` `proposed`) | Top line | |
+| `top.needs_you` | Needs you N | Questions escalated to the person (`pending[]`, `escalated`) and, since Issue 1464, ranges that wait for approval (`ranges[].status` `proposed`) and, since Issue 1474, merges to approve (`pending[]`, kind `merge`, `open`) | Top line | |
 | `top.failed` | Failed N | Rows of "Failures" (open `anomalies[]`, failed launches, a failed scan, a silent `makibad`) | Top line | |
 | `top.unattended` | unattended N | Failures with nobody on them (4.1) | Top line, tab "Failures" | |
 | `top.running` | Running · updated N s ago | `makibad.running`, and the age of the screen's newest read | Top line | |
@@ -905,6 +905,8 @@ Since Issue 1464, at interface 2, a proposed range's `proposal` also sends `woul
 Since Issue 1437, at interface 2: an entry of `answers.entries` or `merges` whose task works on an Issue carries `issue`: `{"repo", "number", "title"}`, copied from `pending[].issue` (spec/status/pending.issue.md): the repository as `OWNER/NAME` and the Issue's title as makiba recorded it at dispatch, each null when not recorded. An entry without an Issue has no such key. In `merges`, `repo` beside it stays the pull request's. Declared test: `tests/screen_pending_issue_1437.rs`.
 
 Since Issue 1447, at interface 2: `hand_merges`, the pull requests the person must merge on GitHub (the escalated entries of `pending[]` whose `merge.hand` is true), oldest first; the key is absent when there is none. Each has `row`, `id`, `task_id`, `project`, `repo`, `pr`, `title` (null when none was read), `head`, `link`, `cause`, `reason` (one line in the model's language, or the secretary's own for `told`) and `age_s`, and no line or control: the merge closes it. Such an entry is in neither `answers.entries` nor `merges`; `top.needs_you` counts it.
+
+Since Issue 1474, at interface 2, `top.needs_you`, its words, its tile and `needs_you_in` also count the entries of `merges`. A pull request in both `merges` and `hand_merges` is counted once. Declared test: `tests/screen_merge_count_1474.rs`.
 
 Departures from the sections above, decided with the design review and the secretary's answers of 2026-11-26 and 2026-11-27:
 

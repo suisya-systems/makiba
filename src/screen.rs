@@ -17,7 +17,7 @@
 
 use crate::daemon::prwatch::parse_time;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 const EN: &str = include_str!("../roles/locale/screen/en.tsv");
 const JA: &str = include_str!("../roles/locale/screen/ja.tsv");
@@ -679,16 +679,13 @@ fn conv_words(c: &Ctx, state: Value, with: Value, where_words: Value) -> Value {
 }
 
 fn top(c: &Ctx, rows: &[Value]) -> Value {
-    let needs: Vec<&Value> = arr(&c.st["pending"])
-        .iter()
-        .filter(|p| p["status"] == "escalated")
-        .collect();
+    let (needs, waiting) = waiting(c);
     // Issue 1464: a proposed range waits for the person's approval, so it is counted with them.
     let proposed: Vec<&Value> = arr(&c.st["ranges"])
         .iter()
         .filter(|r| r["status"] == "proposed")
         .collect();
-    let needs_you = needs.len() + proposed.len();
+    let needs_you = waiting + proposed.len();
     let mut needs_in: Vec<String> = needs
         .iter()
         .filter_map(|p| c.project_of_pending(p))
@@ -850,13 +847,40 @@ fn answers(c: &Ctx) -> Value {
                      "discussing": c.w.get("answer.discussing")}})
 }
 
+/// Issue 1414: an entry of `pending[]` that is a merge the person can approve.
+fn is_merge(p: &Value) -> bool {
+    p["kind"] == "merge" && p["status"] == "open" && p["id"].is_i64()
+}
+
+/// Issue 1474: the entries of `pending[]` that wait for the person, the escalated ones and the
+/// merges to approve, and what they count as: a pull request both to approve and to merge by hand
+/// is one.
+fn waiting<'a>(c: &Ctx<'a>) -> (Vec<&'a Value>, usize) {
+    let entries: Vec<&Value> = arr(&c.st["pending"])
+        .iter()
+        .filter(|p| p["status"] == "escalated" || is_merge(p))
+        .collect();
+    let mut prs = HashSet::new();
+    let count = entries
+        .iter()
+        .filter(|p| {
+            let m = &p["merge"];
+            match (str_of(&m["repo"]), m["pr"].as_i64()) {
+                (Some(repo), Some(pr)) => prs.insert((repo.to_ascii_lowercase(), pr)),
+                _ => true,
+            }
+        })
+        .count();
+    (entries, count)
+}
+
 /// Issue 1414: the pending merge entries the person can approve (`kind` `merge`, `status` `open`,
 /// as `makiba merge approve` reads them), oldest first. Each shows what the verb prints, copied
 /// from `pending[].merge` as the status read gave it, and its control waits for the typed id.
 fn merges(c: &Ctx) -> Value {
     let mut entries: Vec<&Value> = arr(&c.st["pending"])
         .iter()
-        .filter(|p| p["kind"] == "merge" && p["status"] == "open" && p["id"].is_i64())
+        .filter(|p| is_merge(p))
         .collect();
     entries.sort_by_key(|p| {
         (
