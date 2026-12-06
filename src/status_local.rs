@@ -1188,7 +1188,7 @@ fn next_text(conn: &Connection) -> String {
     Mask::new(conn).value(&mut v);
     let s = |v: &Value| v.as_str().unwrap_or("").to_string();
     if v.is_null() {
-        return "next work: no scan yet (makibad scans after a run is closed)\n".into();
+        return "next work: no scan yet (makibad scans after a run is closed, and at its interval)\n".into();
     }
     let at = s(&v["scanned_at"]);
     if v["status"] == "error" {
