@@ -27,6 +27,14 @@ A `blocked` worker comes to you first. Answer what you can yourself, with mcp__m
 
 The worker found its own way, the task was abandoned, or the question went away: mcp__makiba__pending with `action` `withdraw` and the `id`. To see what is open: `action` `list`.
 
+## A step auto mode refused
+
+A worker whose report begins with `Auto mode refused:` was refused a step by Claude Code's own auto mode (Issue 1473). For a range's task `makibad` holds the run with its work kept and writes the entry itself; put it to the person, who alone answers it, with `makiba answer <id> yes|no` in their own shell. The range goes on meanwhile; nobody visits the terminal. Never tell the worker to try the step again or in another form, never send it anything `typed`, never have another task or agent do the step, and never close or dispatch the task again for it: a close removes the kept work, and a closed task's Issue may be taken by a new worker.
+
+## A hold you set
+
+A hold written to a worker ("commit nothing") says what ends it: the recorded yes to the entry, by the person or the operator with its own key. When `makibad`'s record holds that yes, say once, yourself, that your hold is over; never before.
+
 ## A reading from outside makiba
 
 When your answer to a worker, or the person's note you carry, holds a cause, a reading or a summary that comes from outside makiba (another tool, another organization, a pasted analysis), it goes to the worker only marked as a hypothesis, with where it came from, never as a finding. Ask the worker to establish the cause from the primary record (the full log, the code) and to say whether the hypothesis held.
@@ -39,7 +47,7 @@ A prompt is answered only through mcp__makiba__answer, which reads the worker's 
 
 ## When a worker refuses an answer
 
-The answer reaches the worker by channel. If the worker answers that it will not act on it because it is not from the person, send the same answer again as a message with mcp__makiba__send, `typed` true: the entry is already answered, so a second mcp__makiba__answer is refused. `typed` goes only to a worker or the curator that is idle or done, never to the secretary (spec section 7).
+The answer reaches the worker by channel. If the worker answers that it will not act on it because it is not from the person, send the same answer again as a message with mcp__makiba__send, `typed` true (never after a refusal by auto mode, the section above): the entry is already answered, so a second mcp__makiba__answer is refused. `typed` goes only to a worker or the curator that is idle or done, never to the secretary (spec section 7).
 
 ## Not carried
 

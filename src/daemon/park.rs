@@ -23,7 +23,8 @@
 //! `unpark`, in the caller's transaction, makes the run `suspended` with a relaunch that resumes
 //! the conversation of its newest verified launch (taken at once, so it counts again at once,
 //! belt.md 3.2), and writes `run_unparked` with the reason. `settle` wakes every parked run left
-//! with no escalated question, whatever took the last one away.
+//! with no escalated question, whatever took the last one away, save one held after auto mode
+//! refused its step (Issue 1473, `auto_refused::HELD`), which is also parked again when idle.
 
 use crate::base::{Base, State};
 use crate::db::Result;
@@ -76,7 +77,7 @@ fn parkable() -> String {
         "r.status = 'in_use'
          AND (EXISTS (SELECT 1 FROM pending p WHERE p.run_id = r.id
                       AND p.status = 'escalated' AND p.kind = 'question')
-              OR {landing})
+              OR {landing} OR {held})
          AND NOT EXISTS (SELECT 1 FROM pending p WHERE p.run_id = r.id
                          AND (p.status = 'open' OR (p.status = 'escalated' AND p.kind = 'prompt')))
          AND l.stage = 'verified' AND l.conversation_id IS NOT NULL
@@ -107,7 +108,8 @@ fn parkable() -> String {
          AND (julianday('now') - julianday((SELECT occurred_at FROM events WHERE id = {LAST_SEEN})))
              * 86400000.0 >= ?1",
         prefix = crate::spec::WORKER_AGENT_PREFIX,
-        landing = super::belt::LANDING_WAIT
+        landing = super::belt::LANDING_WAIT,
+        held = super::auto_refused::HELD
     )
 }
 
@@ -389,9 +391,10 @@ pub fn settle(w: &StateWriter) -> Result<()> {
              WHERE r.status = 'parked'
                AND NOT EXISTS (SELECT 1 FROM pending q WHERE q.run_id = r.id
                                AND q.status = 'escalated' AND q.kind = 'question')
-               AND NOT {}
+               AND NOT {} AND NOT {}
              ORDER BY r.id",
-            super::belt::LANDING_WAIT
+            super::belt::LANDING_WAIT,
+            super::auto_refused::HELD
         ))?
         .query_map([], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
