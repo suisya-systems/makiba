@@ -35,10 +35,11 @@ impl Drop for Staging {
     }
 }
 
-/// Run `<file> <verb>` and pass on what it wrote once it ended. It writes to a file in staging:
+/// Run `<file> <verb>` and pass on what it wrote once it ended: that text when it succeeded. It
+/// writes to a file in staging:
 /// `down` and `up` panic on a closed standard output, and a program `up` leaves running would keep
 /// a pipe open.
-fn verb(file: &Path, verb: &str, staging: &Path) -> bool {
+fn verb(file: &Path, verb: &str, staging: &Path) -> Option<String> {
     let path = staging.join("output");
     let ended = File::create(&path).and_then(|out| {
         Command::new(file)
@@ -52,15 +53,15 @@ fn verb(file: &Path, verb: &str, staging: &Path) -> bool {
     match ended {
         Ok(s) if s.success() => {
             let _ = std::io::stdout().write_all(&text);
-            true
+            Some(String::from_utf8_lossy(&text).into_owned())
         }
         Ok(_) => {
             let _ = std::io::stderr().write_all(&text);
-            false
+            None
         }
         Err(e) => {
             let _ = writeln!(std::io::stderr(), "cannot run {}: {e}", file.display());
-            false
+            None
         }
     }
 }
@@ -174,7 +175,7 @@ fn run(release: Option<&str>) -> Result<(), Failure> {
     let version = want.strip_prefix("makiba ").unwrap_or(want);
 
     // down
-    if !verb(&file, "down", &staging.dir) {
+    if verb(&file, "down", &staging.dir).is_none() {
         return Err(unavailable(format!(
             "upgrade stopped at the down step; {at} is unchanged; run {at} up"
         )));
@@ -206,18 +207,25 @@ fn run(release: Option<&str>) -> Result<(), Failure> {
     }
     say(&format!("makiba: {version} installed at {at}"));
 
-    // up: not beside a makibad started meanwhile, which may run the old file.
-    if crate::up::daemon_running(&crate::daemon::state_dir()).unwrap_or(false) {
-        return Err(unavailable(format!(
+    // up: not beside a makibad started meanwhile, which may run the old file. `up` accepts one, so
+    // one started after the look here is told by the line `up` says then.
+    let meanwhile = || {
+        unavailable(format!(
             "makiba {version} is installed at {at}, but a makibad was started meanwhile; run {at} \
              down, then {at} up"
-        )));
+        ))
+    };
+    if crate::up::daemon_running(&crate::daemon::state_dir()).unwrap_or(false) {
+        return Err(meanwhile());
     }
-    if !verb(&file, "up", &staging.dir) {
+    let Some(said) = verb(&file, "up", &staging.dir) else {
         return Err(unavailable(format!(
             "makiba {version} is installed at {at}, but upgrade stopped at the up step; do what \
              the line above says, then run {at} up"
         )));
+    };
+    if said.lines().any(|l| l == crate::up::ALREADY_RUNNING) {
+        return Err(meanwhile());
     }
     match build_line(&file) {
         Some(line) => {
