@@ -85,7 +85,7 @@ impl Hosts {
 fn shown(s: &str) -> String {
     s.chars()
         .map(|c| {
-            let bidi = matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+            let bidi = matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
             if c.is_control() || bidi {
                 match c {
                     '\n' => "\\n".to_string(),
@@ -348,6 +348,8 @@ pub fn run(
                 p["repo"].as_str().unwrap_or_default().to_ascii_lowercase(),
             ))
         })
+        // A project with no repository holds no other repository's slug: `project` gives it one.
+        .filter(|(_, r)| !r.is_empty())
         .collect();
     let registered = projects
         .iter()

@@ -181,3 +181,71 @@ fn a_proposal_that_was_not_shown_is_not_applied() {
         projects
     );
 }
+
+/// Diff review round 2: a project registered with no repository is not another repository's
+/// slug; `setup` attaches this one to it, as `project` does, by the inferred slug and by
+/// `--slug`.
+#[test]
+fn a_project_with_no_repository_takes_this_one() {
+    let org = Org::new(
+        "main",
+        json!([{"path": "rust-toolchain.toml", "type": "blob"}]),
+    );
+    StateWriter::open(&org.dir.join("state.db"))
+        .unwrap()
+        .ensure_project("shop", None, None)
+        .unwrap();
+    StateWriter::open(&org.dir.join("state.db"))
+        .unwrap()
+        .ensure_project("other", None, None)
+        .unwrap();
+    let mut out = Vec::new();
+    let r = org.setup("n\n", &mut out);
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(r, Ok(()), "{out}");
+    assert!(
+        out.contains("2. project shop for acme/shop (the slug is the repository's name)"),
+        "{out}"
+    );
+    assert!(!out.contains("name another slug"), "{out}");
+
+    let mut door = |verb: &str, args: Value| {
+        org.door
+            .handle(Some(&org.person), verb, args, None, false)
+            .map_err(|e| (e.kind, e.message))
+    };
+    let mut input = std::io::Cursor::new(b"n\n".to_vec());
+    let mut out = Vec::new();
+    let r = setup::run(
+        "acme/shop",
+        Some("other"),
+        &org.gh.display().to_string(),
+        &mut door,
+        &mut input,
+        &mut out,
+    );
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(r, Ok(()), "{out}");
+    assert!(
+        out.contains("2. project other for acme/shop (the slug given with --slug)"),
+        "{out}"
+    );
+}
+
+/// Diff review round 2: every bidirectional mark is escaped, U+061C among them.
+#[test]
+fn every_bidirectional_mark_is_escaped() {
+    let marks = [
+        '\u{61c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
+        '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    ];
+    let path: String = marks.iter().collect::<String>() + "/yarn.lock";
+    let org = Org::new("main", json!([{"path": path, "type": "blob"}]));
+    let mut out = Vec::new();
+    let r = org.setup("n\n", &mut out);
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(r, Ok(()), "{out:?}");
+    for c in marks {
+        assert!(!out.contains(c), "{c:?} reached the terminal: {out:?}");
+    }
+}
