@@ -7,6 +7,7 @@
 pub mod ahead;
 pub mod anomalies;
 pub mod approval_key_log;
+pub mod attachments;
 pub mod auto_merge;
 pub mod behind;
 pub mod belt;
@@ -528,6 +529,14 @@ fn serve_until(
         snapshot::interval_from_env(),
         snapshot::timeout_from_env(),
     );
+    // Issue 1440: the files the person attaches for the secretary, copied off the tick; stopped
+    // and joined at the stop.
+    let attachments = attachments::Attachments::start(
+        dir,
+        &org.to_string_lossy(),
+        &base_session(),
+        Arc::clone(&events_base),
+    );
     let launch =
         launch::Launch::new(dir, door_addr).with_priority(launch::WorkerPriority::from_env());
     let mut curator = curator::Curator::from_env(dir);
@@ -885,6 +894,7 @@ fn serve_until(
     person_call.stop(&w);
     drop(prwatch);
     drop(snapshots);
+    drop(attachments);
     drop(triage);
     drop(belt);
     drop(landing);

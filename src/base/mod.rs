@@ -197,6 +197,31 @@ pub fn worker_denies() -> BaseDenies {
     herdr::denies(runtime.as_deref(), &crate::cli::base_config_home())
 }
 
+/// The folder the base keeps the files attached to the terminals of `session` in, one folder per
+/// terminal id (Issue 1440): `${XDG_STATE_HOME:-$HOME/.local/state}/herdr-core/<session>/files`.
+/// `None` when `session` is not one plain path part, or no home is known, so a session name never
+/// reaches beside its own folder.
+pub fn attachments_root(session: &str) -> Option<PathBuf> {
+    if !is_plain_name(session) {
+        return None;
+    }
+    let home = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local/state"))
+        })?;
+    Some(herdr::attachments_root(&home, session))
+}
+
+/// One path part that names neither the folder itself nor its parent: no `/`, not `.` or `..`,
+/// not empty, and not starting with `.`.
+pub fn is_plain_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && !name.contains('/') && !name.contains('\0')
+}
+
 /// The names of the sockets in the base's socket folder (`$XDG_RUNTIME_DIR/herdr-core/`), as
 /// `<name>.sock`, sorted: every organization's base on this machine, a stopped one's left socket
 /// included, and the sockets the base keeps there for itself (its holders'). A name is no proof

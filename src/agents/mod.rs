@@ -396,6 +396,18 @@ pub fn set_tmp_dir(path: &Path, tmp: &Path) -> io::Result<()> {
     std::fs::write(path, format!("{settings}\n"))
 }
 
+/// Set the variable `var` to `value` in the `env` of the settings file at `path`, written by
+/// `write_task_settings` (Issue 1440).
+pub fn set_env(path: &Path, var: &str, value: &str) -> io::Result<()> {
+    let text = std::fs::read_to_string(path)?;
+    let mut settings: serde_json::Value = serde_json::from_str(&text).map_err(io::Error::other)?;
+    if !settings["env"].is_object() {
+        settings["env"] = serde_json::json!({});
+    }
+    settings["env"][var] = value.into();
+    std::fs::write(path, format!("{settings}\n"))
+}
+
 /// Set `autoMemoryDirectory` in the settings file at `path` to `dir` (Issue 930): the secretary's
 /// memory is the folder its sandbox lets it write, whatever Claude Code would derive. The
 /// command of the hook `secretary-boundary` is given the same folder (Issue 1057), in its own

@@ -666,6 +666,17 @@ impl Prepare {
         if let Some(m) = &memory {
             agents::set_memory_dir(&settings_file, m).map_err(|e| e.to_string())?;
         }
+        // Issue 1440: where makibad puts the copies of the files the person attaches for the
+        // secretary, which the secretary reads in place of the base's own.
+        if role == Role::Secretary {
+            let state = self.places.state_db.parent().unwrap_or(Path::new("."));
+            agents::set_env(
+                &settings_file,
+                super::attachments::ENV,
+                &super::attachments::dir(state).display().to_string(),
+            )
+            .map_err(|e| e.to_string())?;
+        }
         super::crash::hold("settings_ready");
         let n = w
             .write(|| {
