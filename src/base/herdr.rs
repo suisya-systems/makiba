@@ -432,6 +432,13 @@ pub fn socket_path(runtime_dir: Option<&Path>, session: &str) -> PathBuf {
         .join(format!("{session}.sock"))
 }
 
+/// `<state home>/herdr-core/<session>/files` (Issue 1440): where the base's `terminal.put` keeps a
+/// file beside a terminal, in a folder named by the terminal's id. `state_home` is
+/// `$XDG_STATE_HOME`, else `$HOME/.local/state`.
+pub fn attachments_root(state_home: &Path, session: &str) -> PathBuf {
+    state_home.join("herdr-core").join(session).join("files")
+}
+
 /// The commands, the socket folder and the folders of herdr-core (spec section 6.2), and the
 /// configuration folder `start` gives the core: at its default place in `folders`, which the
 /// static role settings name, and at `config_home`, where it is resolved, with the socket folder.
