@@ -23,6 +23,7 @@ range.end	進行中の分で終える
 range.approve	この内容で承認する
 range.change	変更を頼む
 range.would_start	この順に着手する予定
+range.would_start_count	着手予定の Issue {n} 件
 range.not_now	今回は外す
 range.may_let_in	取り込める範囲
 range.fixes	修正 {n} 回ごとに確認を求める
