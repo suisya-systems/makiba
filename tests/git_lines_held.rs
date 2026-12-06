@@ -257,8 +257,8 @@ fn a_code_launchs_settings_deny_writing_the_clones_git_config() {
     );
 
     // src/lines.rs: L-K3 names this holder, a run that shares no writable `.git` with the clone,
-    // and the Issue of the holder decided but not built: a ruleset on each default
-    // branch (#242). L-K6 names the whole temporary folder in the write surface (#243).
+    // and the ruleset on each default branch, applied by the person, whose absence makibad
+    // tells (#242). L-K6 names the whole temporary folder in the write surface (#243).
     let k3 = row(makiba::lines::L_K3);
     assert!(
         k3.iter().any(|h| h
@@ -266,8 +266,9 @@ fn a_code_launchs_settings_deny_writing_the_clones_git_config() {
         "L-K3 does not name the config deny: {k3:?}"
     );
     assert!(
-        k3.iter().any(|h| h == "Open: #242"),
-        "L-K3 does not name #242: {k3:?}"
+        k3.iter().any(|h| h
+            == "tests/history_ruleset.rs::a_default_branch_without_the_history_rules_is_told_once_and_shown"),
+        "L-K3 does not name the ruleset's check (#242): {k3:?}"
     );
     assert!(
         k3.iter().any(|h| h == "tests/workplace_own_git.rs::a_code_run_has_a_repository_of_its_own_and_its_commit_still_reaches_the_remote"),

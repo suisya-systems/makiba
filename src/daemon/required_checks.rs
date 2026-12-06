@@ -51,6 +51,59 @@ pub const INTERVAL_ENV: &str = "MAKIBA_REQUIRED_CHECKS_INTERVAL_MS";
 pub const KIND: &str = "required_checks";
 /// The event of each read.
 pub const EVENT: &str = "required_checks_read";
+/// The rule types of a ruleset that hold line L-K3 on the server (Issue 242), sorted: "Restrict
+/// deletions" and "Block force pushes".
+const HISTORY_RULES: [&str; 2] = ["deletion", "non_fast_forward"];
+
+/// The names the ruleset form gives the rules of `types`, in their order, joined with "and".
+fn rule_names(types: &[String]) -> String {
+    types
+        .iter()
+        .map(|k| match k.as_str() {
+            "deletion" => "\"Restrict deletions\"",
+            _ => "\"Block force pushes\"",
+        })
+        .collect::<Vec<_>>()
+        .join(" and ")
+}
+
+/// The newest read of `t` whose rules read succeeded (it has `history_missing`): its payload and
+/// when it was made.
+fn newest_history(c: &Connection, t: &Target) -> rusqlite::Result<Option<(Value, String)>> {
+    let mut st = c.prepare(
+        "SELECT payload_json, occurred_at FROM events
+         WHERE kind = ?1 AND json_extract(payload_json, '$.project') = ?2
+           AND json_extract(payload_json, '$.repo') = ?3
+           AND json_extract(payload_json, '$.branch') = ?4
+         ORDER BY id DESC",
+    )?;
+    let rows = st.query_map(rusqlite::params![EVENT, t.slug, t.repo, t.branch], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (p, at) = row?;
+        let v: Value = serde_json::from_str(&p).unwrap_or(Value::Null);
+        if v["history_missing"].is_array() {
+            return Ok(Some((v, at)));
+        }
+    }
+    Ok(None)
+}
+
+/// The line of `makiba status` under project `slug` while its default branch lacks a history
+/// rule (Issue 242), from the newest read that read the rules.
+pub fn history_line(c: &Connection, slug: &str) -> Option<String> {
+    let t = targets(c).ok()?.into_iter().find(|t| t.slug == slug)?;
+    let (v, at) = newest_history(c, &t).ok()??;
+    let missing = names(&v["history_missing"]);
+    (!missing.is_empty()).then(|| {
+        let rules = rule_names(&missing);
+        format!(
+            "history rules of {}: no active ruleset rule {rules} (read at {at}); the person adds a ruleset with {rules}",
+            t.branch
+        )
+    })
+}
 
 /// The stored value of `required_checks`: names trimmed, empty ones and duplicates dropped, in
 /// the order given, comma-joined; an error when no name is left or one holds a control character.
@@ -204,7 +257,7 @@ pub fn refusal(c: &Connection, repo: &str) -> rusqlite::Result<Option<String>> {
 pub fn surface(c: &Connection, slug: &str) -> Value {
     let none = json!({"repo": null, "branch": null, "read": null, "expected": null,
                       "missing": null, "extra": null, "read_at": null, "failed_at": null,
-                      "error": null});
+                      "error": null, "history_missing": null});
     let Some(t) = targets(c)
         .ok()
         .and_then(|ts| ts.into_iter().find(|t| t.slug == slug))
@@ -226,7 +279,9 @@ pub fn surface(c: &Connection, slug: &str) -> Value {
            "missing": missing, "extra": extra,
            "read_at": good.as_ref().map(|(_, at)| at),
            "failed_at": failed.as_ref().map(|(at, _)| at),
-           "error": failed.as_ref().map(|(_, e)| e)})
+           "error": failed.as_ref().map(|(_, e)| e),
+           "history_missing": newest_history(c, &t).ok().flatten()
+               .map(|(p, _)| p["history_missing"].clone())})
 }
 
 /// The text line of the read surface, only when something is missing or extra.
@@ -252,8 +307,15 @@ pub fn surface_line(v: &Value) -> Option<String> {
     ))
 }
 
-/// What one read found.
+/// What one read found: the history rules of the branch (Issue 242) and its required checks,
+/// each with its own error.
 struct Found {
+    history: std::result::Result<Vec<String>, String>,
+    checks: std::result::Result<Checks, String>,
+}
+
+/// The required checks one read found.
+struct Checks {
     protection: Vec<String>,
     rulesets: Vec<String>,
 }
@@ -304,14 +366,34 @@ fn path_part(branch: &str) -> String {
         .collect()
 }
 
-/// The read on its thread.
+/// The read on its thread (Issue 242: the rules first, so a refused protection read cannot hide
+/// the history rules, which need only read access).
 fn read(gh: &str, t: &Target, cancel: &AtomicBool) -> std::result::Result<Found, String> {
     let branch = path_part(&t.branch);
+    let rules = read_rules(gh, t, &branch, cancel);
+    let history = rules.as_ref().map(|(_, h)| h.clone()).map_err(Clone::clone);
+    let checks = read_protection(gh, t, &branch, cancel).and_then(|protection| {
+        let (rulesets, _) = rules?;
+        Ok(Checks {
+            protection,
+            rulesets,
+        })
+    });
+    Ok(Found { history, checks })
+}
+
+/// The branch protection's required checks; a 404 is none.
+fn read_protection(
+    gh: &str,
+    t: &Target,
+    branch: &str,
+    cancel: &AtomicBool,
+) -> std::result::Result<Vec<String>, String> {
     let path = format!(
         "repos/{}/branches/{branch}/protection/required_status_checks",
         t.repo
     );
-    let protection = match run_gh(gh, &["api", &path], cancel) {
+    Ok(match run_gh(gh, &["api", &path], cancel) {
         Ok(out) => {
             let v: Value = serde_json::from_str(&out)
                 .map_err(|e| format!("the protection's answer is not JSON: {e}"))?;
@@ -328,17 +410,35 @@ fn read(gh: &str, t: &Target, cancel: &AtomicBool) -> std::result::Result<Found,
         }
         Err(GhError::Failed(f)) if not_found(&f) => Vec::new(),
         Err(e) => return Err(format!("reading {path}: {}", failure(e))),
-    };
+    })
+}
+
+/// Every page of the rules that apply to the branch: the checks the rulesets require, and the
+/// history rules among them (`HISTORY_RULES`), sorted.
+fn read_rules(
+    gh: &str,
+    t: &Target,
+    branch: &str,
+    cancel: &AtomicBool,
+) -> std::result::Result<(Vec<String>, Vec<String>), String> {
     let path = format!("repos/{}/rules/branches/{branch}", t.repo);
     let out = run_gh(gh, &["api", "--paginate", &path], cancel)
         .map_err(|e| format!("reading {path}: {}", failure(e)))?;
     let mut rulesets = Vec::new();
+    let mut history = BTreeSet::new();
     // `--paginate` writes one JSON array per page.
     for page in serde_json::Deserializer::from_str(&out).into_iter::<Value>() {
         let page = page.map_err(|e| format!("the rules' answer is not JSON: {e}"))?;
         let Some(rules) = page.as_array() else {
             return Err("the rules' answer is not a list".into());
         };
+        history.extend(
+            rules
+                .iter()
+                .filter_map(|r| r["type"].as_str())
+                .filter(|k| HISTORY_RULES.contains(k))
+                .map(String::from),
+        );
         for r in rules
             .iter()
             .filter(|r| r["type"] == json!("required_status_checks"))
@@ -352,10 +452,7 @@ fn read(gh: &str, t: &Target, cancel: &AtomicBool) -> std::result::Result<Found,
             );
         }
     }
-    Ok(Found {
-        protection,
-        rulesets,
-    })
+    Ok((rulesets, history.into_iter().collect()))
 }
 
 struct Job {
@@ -479,23 +576,30 @@ fn newest_landing(c: &Connection, slug: &str) -> rusqlite::Result<i64> {
 
 /// The read's record and its notice, in one transaction.
 fn write(w: &StateWriter, t: &Target, got: std::result::Result<Found, String>) -> Result<()> {
-    let found = match got {
+    let Found { history, checks } = got.unwrap_or_else(|e| Found {
+        history: Err(e.clone()),
+        checks: Err(e),
+    });
+    let found = match checks {
         Ok(f) => f,
         Err(error) => {
             eprintln!(
                 "makibad: required checks of {} of {}: {error}",
                 t.branch, t.repo
             );
-            let payload = json!({"project": t.slug, "repo": t.repo, "branch": t.branch,
-                                 "ok": false, "error": error});
-            w.append_event(&NewEvent {
-                kind: EVENT,
-                actor: Some("makibad"),
-                payload: Some(&payload),
-                project_slug: Some(&t.slug),
-                ..Default::default()
-            })?;
-            return Ok(());
+            return w.transaction(|w| {
+                let mut payload = json!({"project": t.slug, "repo": t.repo, "branch": t.branch,
+                                         "ok": false, "error": error});
+                let tell = history_fields(w.conn(), t, &history, &mut payload)?;
+                w.append_event(&NewEvent {
+                    kind: EVENT,
+                    actor: Some("makibad"),
+                    payload: Some(&payload),
+                    project_slug: Some(&t.slug),
+                    ..Default::default()
+                })?;
+                tell_history(w, tell)
+            });
         }
     };
     w.transaction(|w| {
@@ -532,6 +636,7 @@ fn write(w: &StateWriter, t: &Target, got: std::result::Result<Found, String>) -
         if tell.is_some() && !gate.send {
             payload["suppressed"] = gate.reason.into();
         }
+        let history_tell = history_fields(w.conn(), t, &history, &mut payload)?;
         w.append_event(&NewEvent {
             kind: EVENT,
             actor: Some("makibad"),
@@ -539,6 +644,7 @@ fn write(w: &StateWriter, t: &Target, got: std::result::Result<Found, String>) -
             project_slug: Some(&t.slug),
             ..Default::default()
         })?;
+        tell_history(w, history_tell)?;
         let list = |l: &[String]| {
             if l.is_empty() {
                 "none".to_string()
@@ -569,6 +675,53 @@ fn write(w: &StateWriter, t: &Target, got: std::result::Result<Found, String>) -
         eprintln!("makibad: {body}");
         Ok(())
     })
+}
+
+/// Issue 242: the history rules of a read whose rules read succeeded, into its payload
+/// (`history_rules`, `history_missing`, `history_noticed`); the notice to send, when the missing
+/// rules are not empty and differ from those of the newest earlier such read.
+fn history_fields(
+    c: &Connection,
+    t: &Target,
+    history: &std::result::Result<Vec<String>, String>,
+    payload: &mut Value,
+) -> rusqlite::Result<Option<String>> {
+    let Ok(found) = history else {
+        return Ok(None);
+    };
+    let missing: Vec<String> = HISTORY_RULES
+        .iter()
+        .filter(|k| !found.iter().any(|f| f == *k))
+        .map(|k| k.to_string())
+        .collect();
+    let prev = newest_history(c, t)?.map(|(p, _)| names(&p["history_missing"]));
+    let differs = !missing.is_empty() && prev.as_ref() != Some(&missing);
+    let gate = super::notify_gate::decide(KIND);
+    let body = (differs && gate.send).then(|| {
+        let rules = rule_names(&missing);
+        format!(
+            "The default branch {branch} of {repo} (project {slug}) has no active ruleset rule {rules} (line L-K3: no history-breaking change reaches the remote; makibad reads rulesets only, not classic branch protection). The person adds a ruleset on {branch} in the repository's settings (Rules, Rulesets) with {rules}, applied to everyone.",
+            branch = t.branch,
+            repo = t.repo,
+            slug = t.slug,
+        )
+    });
+    payload["history_rules"] = json!(found);
+    payload["history_missing"] = json!(missing);
+    payload["history_noticed"] = json!(body.is_some());
+    if differs && !gate.send {
+        payload["suppressed"] = gate.reason.into();
+    }
+    Ok(body)
+}
+
+/// The history rules' notice, when there is one.
+fn tell_history(w: &StateWriter, body: Option<String>) -> Result<()> {
+    if let Some(body) = body {
+        super::door::notice_untasked(w, AGENT_SECRETARY, &body)?;
+        eprintln!("makibad: {body}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

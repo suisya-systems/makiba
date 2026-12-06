@@ -348,7 +348,12 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/push_verb.rs",
                 func: None,
             },
-            Holder::Open(Some(242)),
+            // Issue 242: the ruleset on the default branch, applied by the person; makibad
+            // tells and shows while it lacks a rule.
+            Holder::Test {
+                file: "tests/history_ruleset.rs",
+                func: Some("a_default_branch_without_the_history_rules_is_told_once_and_shown"),
+            },
             Holder::Test {
                 file: "tests/workplace_own_git.rs",
                 func: Some(
