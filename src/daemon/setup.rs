@@ -79,6 +79,33 @@ impl Hosts {
     }
 }
 
+/// Text from the repository as it is printed: every control character (a newline included) and
+/// every bidirectional mark escaped, so a name cannot move the cursor, clear the screen, make a
+/// line of its own or reorder what the person reads before the answer.
+fn shown(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let bidi = matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+            if c.is_control() || bidi {
+                match c {
+                    '\n' => "\\n".to_string(),
+                    '\r' => "\\r".to_string(),
+                    '\t' => "\\t".to_string(),
+                    _ => format!("\\u{{{:x}}}", c as u32),
+                }
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// The report as it is written: [`shown`] on each line, so nothing missed above reaches the
+/// terminal raw.
+fn shown_lines(text: &str) -> String {
+    text.split('\n').map(shown).collect::<Vec<_>>().join("\n")
+}
+
 /// The host of `https://<host>/<path>`, when the URL is of that form (no user, no port).
 fn https_host(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("https://")?;
@@ -155,7 +182,8 @@ fn cargo_lock(path: &str, text: &str, hosts: &mut Hosts) {
             }
             (_, Some(Some(h))) => hosts.add(h, format!("a git source in {path}")),
             _ => hosts.ask(format!(
-                "{path}: {rest} is a source makiba does not read; which hosts does it need?"
+                "{path}: {} is a source makiba does not read; which hosts does it need?",
+                shown(rest)
             )),
         }
     }
@@ -226,16 +254,17 @@ fn read_github(gh: &str, repo: &str) -> Result<(String, Hosts), Failure> {
         .collect();
     for p in files {
         let name = file_name(p);
+        let pp = shown(p);
         if UNREAD_LOCKFILES.contains(&name) {
             hosts.ask(format!(
-                "{p}: makiba does not read this lockfile; which hosts does its install reach?"
+                "{pp}: makiba does not read this lockfile; which hosts does its install reach?"
             ));
             continue;
         }
         if name == "rust-toolchain" || name == "rust-toolchain.toml" {
             hosts.add(
                 "static.rust-lang.org",
-                format!("rustup downloads the toolchain {p} pins"),
+                format!("rustup downloads the toolchain {pp} pins"),
             );
             continue;
         }
@@ -252,15 +281,16 @@ fn read_github(gh: &str, repo: &str) -> Result<(String, Hosts), Failure> {
             Ok(t) => t,
             Err(e) => {
                 hosts.ask(format!(
-                    "{p}: cannot read it from GitHub ({e}); which hosts does its install reach?"
+                    "{pp}: cannot read it from GitHub ({}); which hosts does its install reach?",
+                    shown(&e)
                 ));
                 continue;
             }
         };
         if npm {
-            npm_lock(p, &text, &mut hosts);
+            npm_lock(&pp, &text, &mut hosts);
         } else {
-            cargo_lock(p, &text, &mut hosts);
+            cargo_lock(&pp, &text, &mut hosts);
         }
     }
     hosts.ask(
@@ -429,8 +459,10 @@ pub fn run(
     }
 
     // The report.
-    let mut text =
-        format!("makiba setup {repo}: read from GitHub at {branch}; nothing changed yet.\n\n");
+    let mut text = format!(
+        "makiba setup {repo}: read from GitHub at {}; nothing changed yet.\n\n",
+        shown(&branch)
+    );
     if items.is_empty() {
         text.push_str("Nothing to apply.\n");
     } else {
@@ -455,7 +487,7 @@ pub fn run(
         }
     }
     if items.is_empty() {
-        let _ = out.write_all(text.as_bytes());
+        let _ = out.write_all(shown_lines(&text).as_bytes());
         let _ = out.flush();
         return Ok(());
     }
@@ -465,8 +497,15 @@ pub fn run(
         format!("1 to {}", items.len())
     };
     text.push_str(&format!("Apply {which}? [y/N] "));
-    let _ = out.write_all(text.as_bytes());
-    let _ = out.flush();
+    // A proposal the person could not see is not put to them: nothing is read or applied.
+    out.write_all(shown_lines(&text).as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|e| {
+            (
+                ErrorKind::Unavailable,
+                format!("cannot show the proposal ({e}); nothing applied"),
+            )
+        })?;
 
     let mut answer = String::new();
     let yes = input.read_line(&mut answer).is_ok()
