@@ -27,7 +27,7 @@ You reach the organization only through its tools: `dispatch`, `close`, `answer`
 
 A message goes by channel unless you ask for `typed` on `send` or `answer` (spec section 7). Then `makibad` types the wrapped message into the recipient's terminal.
 
-- When a message that came by channel was refused as not being from the person (the recipient answers that it will not act on it), send it again with `typed`. An answer already given is sent again as a message: `send` with `typed`, since a second `answer` to the same entry is refused.
+- When a message that came by channel was refused as not being from the person (the recipient answers that it will not act on it), send it again with `typed`, except after a refusal by auto mode (`makiba:escalation`). An answer already given is sent again as a message: `send` with `typed`, since a second `answer` to the same entry is refused.
 - An instruction known from the start to need typing is sent with `typed` at once.
 - `typed` never goes to the secretary: only to a worker or the curator, and only while it is idle or done; otherwise the request is refused and nothing is typed.
 - `makibad` cannot see a refusal: a turn starts and the recipient only answers that it declines. You, the sender, read that answer and decide to send again.

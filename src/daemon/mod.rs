@@ -9,6 +9,7 @@ pub mod anomalies;
 pub mod approval_key_log;
 pub mod attachments;
 pub mod auto_merge;
+pub mod auto_refused;
 pub mod behind;
 pub mod belt;
 mod call;
@@ -579,6 +580,7 @@ fn serve_until(
     let mut started_recorded = false;
     let mut resumed = false;
     let mut park = park::Park::new(&org.to_string_lossy(), park::after_from_env());
+    let mut auto_refused = auto_refused::AutoRefused::new(dir);
     let mut restart = false;
     while !stop.load(Ordering::SeqCst) {
         // A test's stop of the tick while the process lives (Issue 563; debug builds only).
@@ -724,6 +726,12 @@ fn serve_until(
             clock.time("anomalies", || {
                 if let Err(e) = anomalies.pass(&w) {
                     eprintln!("makibad: anomaly pass failed: {e}");
+                }
+            });
+            // Issue 1473: before the belt, which fills the slot such a stop frees.
+            clock.time("auto_refused", || {
+                if let Err(e) = auto_refused.pass(&w) {
+                    eprintln!("makibad: auto refused: {e}");
                 }
             });
             // Before the dispatch pass: a task the belt puts in is taken on the same tick.
