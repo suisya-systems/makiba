@@ -64,7 +64,7 @@ fn settings(_held: &MutexGuard<'static, ()>, every: Option<i64>, interval: i64) 
         }
         let issue = json!([{"number": 7, "title": "Work", "labels": [], "comments": [],
             "body": "Do it.\n\n## Goal clause\n\n- G1 It runs its own development\n",
-            "updatedAt": "2026-11-02T10:00:00Z", "createdAt": "2026-11-01T10:00:00Z",
+            "updatedAt": "2999-01-02T10:00:00Z", "createdAt": "2026-11-01T10:00:00Z",
             "milestone": null}]);
         std::fs::write(home.path().join("issues.json"), issue.to_string()).unwrap();
         home
