@@ -336,8 +336,15 @@ fn shape(row: &Value) -> Value {
 fn a1_the_words_sent_today_are_unchanged() {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/screen_model_1262_base_en.json");
     let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-    let base: Value = serde_json::from_str(&text).unwrap();
-    let now = strip(&model_in(&fixture(), "en"));
+    let mut base: Value = serde_json::from_str(&text).unwrap();
+    let mut now = strip(&model_in(&fixture(), "en"));
+    // Issue 1446 rewords these on purpose (tests/screen_conv_size_words_1446.rs pins them).
+    for m in [&mut base, &mut now] {
+        let words = m["conv"]["words"].as_object_mut().unwrap();
+        for k in ["close", "size_quarter", "size_half", "size_whole"] {
+            words.remove(k);
+        }
+    }
     assert_eq!(
         now, base,
         "the model, without the fields of Issue 1262, differs from the base"

@@ -863,7 +863,10 @@ fn a_helper_a_clean_merge_of_main_brings_after_an_approved_test_edit_is_refused(
     c.record(&merged);
     let v = c.request(&merged);
     assert_refused(&c, &v);
-    assert!(reason(&v).contains("tests/data.txt"), "{v}");
+    assert!(
+        reason(&v).contains("the base moved since then and changed 1 test file,"),
+        "{v}"
+    );
     assert_eq!(c.merge_entries(), 0, "no merge approve");
     let e = c.gate_events().pop().unwrap();
     assert_eq!(e["base_helpers"], json!(["tests/data.txt"]), "{e}");

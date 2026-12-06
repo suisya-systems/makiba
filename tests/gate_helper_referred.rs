@@ -13,7 +13,8 @@
 //!   reads `tests/hook_cases.json`, with a base that changed it: the gate warns, the belt writes
 //!   its `tests` stop, and `merge request` waits for the person's key, as before. Only the
 //!   helpers referred to are named.
-//! - References that cannot be read keep the stop for every changed helper.
+//! - References that cannot be read keep the stop for every changed helper; Issue 1445: its
+//!   line then gives their number in place of the list.
 //!
 //! The fixture is that of `tests/belt_tests_helper_land.rs`, copied (that file keeps its own):
 //! a local origin publishing `refs/pull/<n>/head`, the project's clone, a stand-in `gh`, the door
@@ -722,6 +723,28 @@ fn assert_no_stop(c: &Case, v: &Value, head: &str) {
 /// `tests` stop whose lines name them, neither the gate's answer nor the stop names any other
 /// helper of the fixture, and `merge request` waits for the person's key.
 fn assert_stops(c: &Case, v: &Value, head: &str, named: &[&str]) {
+    let lines = assert_asked(c, v, head, named);
+    for p in named {
+        assert!(lines.contains(p), "{p} not in {lines}");
+    }
+}
+
+/// As `assert_stops`, for references that cannot be read (Issue 1445): the stop's lines count
+/// the helpers of the row and name none.
+fn assert_counted(c: &Case, v: &Value, head: &str, row: &[&str]) {
+    let lines = assert_asked(c, v, head, row);
+    let counted = format!(
+        "the base moved since then and changed {} test files,",
+        row.len()
+    );
+    assert!(lines.contains(&counted), "{lines}");
+    for p in row {
+        assert!(!lines.contains(p), "{p} in {lines}");
+    }
+}
+
+/// What both share; the stop's lines.
+fn assert_asked(c: &Case, v: &Value, head: &str, named: &[&str]) -> String {
     for p in [COMMON, STAND, CASES, NESTED] {
         if !named.contains(&p) {
             assert!(!v.to_string().contains(p), "{p} in the gate's answer {v}");
@@ -739,9 +762,6 @@ fn assert_stops(c: &Case, v: &Value, head: &str, named: &[&str]) {
     assert_eq!(stops[0].0, "tests", "{stops:?}");
     let ctx = c.context(stops[0].2);
     let lines = ctx["helpers"].to_string();
-    for p in named {
-        assert!(lines.contains(p), "{p} not in {ctx}");
-    }
     for p in [COMMON, STAND, CASES, NESTED] {
         if !named.contains(&p) {
             assert!(!ctx.to_string().contains(p), "{p} in the stop {ctx}");
@@ -750,6 +770,7 @@ fn assert_stops(c: &Case, v: &Value, head: &str, named: &[&str]) {
     let r = c.request(head);
     assert_eq!(r["status"], json!("pending"), "{r}");
     assert!(c.events("merge_attempted").is_empty(), "{r}");
+    lines
 }
 
 #[test]
@@ -826,7 +847,7 @@ fn an_inline_module_keeps_the_stop() {
         ],
     );
     // The inline module cannot be followed: every changed helper is kept.
-    assert_stops(&c, &v, &head, &[COMMON, CASES, NESTED]);
+    assert_counted(&c, &v, &head, &[COMMON, CASES, NESTED]);
 }
 
 #[test]
@@ -840,5 +861,5 @@ fn an_include_keeps_the_stop_for_every_changed_helper() {
         INCLUDES,
         &[(CASES, Some(CASES_V2)), (NESTED, Some(NESTED_V2))],
     );
-    assert_stops(&c, &v, &head, &[CASES, NESTED]);
+    assert_counted(&c, &v, &head, &[CASES, NESTED]);
 }

@@ -515,6 +515,10 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
     }
     check_claude()?;
     check_git()?;
+    // Issue 1459: said, not refused: Claude Code's settings may name the programs' paths.
+    if let Some(line) = crate::agents::sandbox_missing() {
+        println!("{line}");
+    }
     let session = std::env::var("MAKIBA_BASE_SESSION").unwrap_or_else(|_| "makiba".into());
     let the_base = base::connect_session_for_start(&session, Duration::from_secs(10));
     // With the stand-in (`MAKIBA_BASE=stub`, the switch makibad reads) the base makibad uses is not
