@@ -3407,7 +3407,9 @@ pub fn evaluate_approved(
     }
     let held = approvable_held(repo, &msha, base, head, &manifest, set)?;
     v.merged_tests =
-        check_protected_held(repo, &msha, base, head, &manifest, &held, &BTreeSet::new())?.0;
+        check_protected_held(repo, &msha, base, head, &manifest, &held, &BTreeSet::new())
+            .inspect_err(|e| v.protected_path = e.0.starts_with(PROTECTED_CHANGED))?
+            .0;
     let at_head: Vec<String> = ci
         .check_runs(slug, head)?
         .into_iter()
