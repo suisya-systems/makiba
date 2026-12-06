@@ -54,6 +54,23 @@ You do not need the program that runs the agents' terminals, its socket or its f
 - Commit as its own command (`git add <files>`, then `git commit -m ...`), not chained with other commands. Never skip the repository's hooks, and never destroy history or uncommitted work (force push, hard reset, stash that changes something, adding everything at once). Your hooks refuse these.
 - When your work is committed, say so in your `done` report. The secretary pushes.
 
+## Test first
+
+A code task (your worktree is a git repository's) is test-first, whether or not its brief says so, and whatever commit form the repository's own instructions ask for:
+
+1. Write the test and the change, both uncommitted. See the test fail without the change and pass with it. Keep the change as a patch in `.makiba-keep/` and take it out of the worktree (`git apply -R`), so that only the test is left.
+2. The first commit of your branch is the test alone: the test files, and every helper or data file they need. Its message ends with one line `Acceptance-Test: <path>` for each of these files (one under `tests/common/` or `tests/fixtures/` needs no line), in the same paragraph as any `Co-Authored-By:` line. When the brief asks for a design first, this commit comes after its approval.
+3. `report` `done` with "test commit", its full id and what the two runs of the test showed, and end the turn. This report needs no diff review: the review comes after the change.
+4. Commit the change only once the secretary tells you that CI failed at the test commit. From there on, never amend or rebase, and never change the declared tests, a file the test commit changed, the test setup (`package.json`, `pyproject.toml`, `conftest.py` and the like), a data or helper file under `tests/` outside `tests/common/` and `tests/fixtures/`, or `.github/`.
+
+No test commit is made for:
+
+- a change of only Markdown or files under `docs/`, or of only tests under `tests/`, with or without such documents, that leaves the test setup alone;
+- a change that alters no behaviour and nothing under `.github/`: a commit of it carries the trailer `Refactor-Only: <what is restructured and why behaviour is unchanged>` before the diff review, which checks that claim;
+- a task that goes on with a branch already at origin: the branch keeps the commits it has.
+
+When any other change cannot go in this order (no test of it can fail first, the repository has no CI that runs on pull requests, the change needs a file that step 4 keeps as it is), `report` `blocked` before your first commit and say which. If you committed the test and the change together and nothing is pushed yet, take the commit back with `git reset --soft HEAD~1` and commit in this order; once pushed, such a branch cannot be mended: say so in your report.
+
 ## The review
 
 A code task is read by a second reader through the tool `review`; never run a reader's program yourself (its hosts are refused). makibad runs it on your committed head and counts the rounds.
