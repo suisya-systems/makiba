@@ -24,6 +24,7 @@ range.approve	Approve exactly this
 range.change	Ask to change it
 range.change_input	About approved work #{n}:
 range.would_start	It would start, in this order
+range.would_start_count	Issues it would start: {n}
 range.not_now	not now
 range.may_let_in	It may let in
 range.fixes	asks you after every {n} fixes of a task
@@ -78,6 +79,11 @@ answer.no	Answer no
 answer.discuss	Discuss it first
 answer.discussing	Discussing
 answer.discuss_input	Question {n}:
+hand.title	Merge on GitHub
+hand.no_test	It declares no acceptance test, so makiba cannot land it.
+hand.tests_edited	It edits existing tests, so makiba cannot land it.
+hand.protected_path	It changes a protected path, so makiba cannot land it.
+hand.approved_changed	It no longer matches what you approved, so makiba cannot land it.
 conv.secretary	Secretary
 conv.with_secretary	{n} questions with the secretary
 conv.open	Open the conversation

@@ -465,7 +465,7 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
         "ranges": heading("tab.approved_items"), "ready": heading("ready.title"),
         "one_off": heading("tab.one_off"), "pull_requests": heading("tab.prs"),
     });
-    json!({
+    let mut model = json!({
         "headings": headings,
         "top": top,
         "answers": answers,
@@ -486,7 +486,13 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
         "views_words": views_words,
         "projects": projects,
         "projects_words": projects_words,
-    })
+    });
+    // Issue 1447: only when there is one.
+    let hand = hand_merges(&c);
+    if !hand.is_empty() {
+        model["hand_merges"] = json!(hand);
+    }
+    model
 }
 
 /// The range a project's entry shows (Issue 1192; screen.md section 2): the first of its ranges
@@ -677,9 +683,20 @@ fn top(c: &Ctx, rows: &[Value]) -> Value {
         .iter()
         .filter(|p| p["status"] == "escalated")
         .collect();
+    // Issue 1464: a proposed range waits for the person's approval, so it is counted with them.
+    let proposed: Vec<&Value> = arr(&c.st["ranges"])
+        .iter()
+        .filter(|r| r["status"] == "proposed")
+        .collect();
+    let needs_you = needs.len() + proposed.len();
     let mut needs_in: Vec<String> = needs
         .iter()
         .filter_map(|p| c.project_of_pending(p))
+        .chain(
+            proposed
+                .iter()
+                .filter_map(|r| str_of(&r["project"]).map(String::from)),
+        )
         .collect();
     needs_in.sort();
     needs_in.dedup();
@@ -695,7 +712,7 @@ fn top(c: &Ctx, rows: &[Value]) -> Value {
     let mut w = Map::new();
     w.insert(
         "needs_you".into(),
-        json!(c.w.fill("top.needs_you", &[n(needs.len())])),
+        json!(c.w.fill("top.needs_you", &[n(needs_you)])),
     );
     w.insert(
         "failed".into(),
@@ -726,7 +743,7 @@ fn top(c: &Ctx, rows: &[Value]) -> Value {
         .count();
     let tile = |key: &str, count: usize, words: &str| json!({"key": key, "count": count, "words": c.w.get(words)});
     let tiles = json!([
-        tile("needs_you", needs.len(), "answer.title"),
+        tile("needs_you", needs_you, "answer.title"),
         tile("failed", rows.len(), "tab.failures"),
         tile("in_progress", working, "place.working.long"),
         tile("merged", merged, "place.merged"),
@@ -735,7 +752,7 @@ fn top(c: &Ctx, rows: &[Value]) -> Value {
         "tiles": tiles,
         "updated_words": null,
         "organization": c.st["organization"],
-        "needs_you": needs.len(),
+        "needs_you": needs_you,
         "needs_you_in": needs_in,
         "failed": rows.len(),
         "failed_in": failed_in,
@@ -749,7 +766,7 @@ fn top(c: &Ctx, rows: &[Value]) -> Value {
 fn answers(c: &Ctx) -> Value {
     let mut entries: Vec<&Value> = arr(&c.st["pending"])
         .iter()
-        .filter(|p| p["status"] == "escalated")
+        .filter(|p| p["status"] == "escalated" && !is_hand(p))
         .collect();
     entries.sort_by_key(|p| {
         (
@@ -950,6 +967,72 @@ fn merge_review(c: &Ctx, review: &Value) -> String {
         (Some(_), _) => c.w.get("merge.review.not_established"),
         (None, _) => c.w.get("merge.review.not_read"),
     }
+}
+
+/// Issue 1447: an entry of `pending[]` that asks the person to merge a pull request by hand.
+fn is_hand(p: &Value) -> bool {
+    p["merge"]["hand"] == true
+}
+
+/// Issue 1447: the pull requests the person must merge on GitHub, oldest first. A row has no line
+/// and no control: the merge closes it.
+fn hand_merges(c: &Ctx) -> Vec<Value> {
+    let mut entries: Vec<&Value> = arr(&c.st["pending"])
+        .iter()
+        .filter(|p| p["status"] == "escalated" && is_hand(p))
+        .collect();
+    entries.sort_by_key(|p| {
+        (
+            c.ms(&p["created_at"]).unwrap_or(0),
+            p["id"].as_i64().unwrap_or(0),
+        )
+    });
+    entries
+        .iter()
+        .map(|p| {
+            let m = &p["merge"];
+            let project = c.project_of_pending(p);
+            let (repo, pr) = (str_of(&m["repo"]).unwrap_or(""), m["pr"].as_i64());
+            let (name, link) = match pr {
+                Some(pr) if !repo.is_empty() => (
+                    json!(format!("{repo}#{pr}")),
+                    json!(format!("https://github.com/{repo}/pull/{pr}")),
+                ),
+                _ => (Value::Null, Value::Null),
+            };
+            let title = arr(&c.st["pull_requests"])
+                .iter()
+                .find(|q| {
+                    pr.is_some()
+                        && q["pr"].as_i64() == pr
+                        && str_of(&q["repo"]).is_some_and(|r| r.eq_ignore_ascii_case(repo))
+                })
+                .map_or(Value::Null, |q| q["title"].clone());
+            // The secretary's own line for a case it told; else the cause's words.
+            let reason = match str_of(&m["cause"]) {
+                Some("told") | None => m["reason"].clone(),
+                Some(cause) => json!(c.w.get(&format!("hand.{cause}"))),
+            };
+            let row = row(
+                title_of(&[&title, &name]),
+                joined(&[
+                    json!(project),
+                    p["task_id"].clone(),
+                    json!(c.w.get("hand.title")),
+                ]),
+                Some("needs_you"),
+                json!(c.w.get("place.needs_you")),
+                Value::Null,
+            );
+            json!({
+                "row": row,
+                "id": p["id"], "task_id": p["task_id"], "project": project,
+                "repo": m["repo"], "pr": m["pr"], "title": title, "head": m["head"],
+                "link": link, "cause": m["cause"], "reason": reason,
+                "age_s": c.age_s(&p["created_at"]),
+            })
+        })
+        .collect()
 }
 
 /// Issue 1437: the Issue of the task of the pending entry `p` (`repo`, `number`, `title`), as
@@ -1510,7 +1593,14 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
             let (yes, no): (Vec<&Value>, Vec<&Value>) = arr(&r["candidates"])
                 .iter()
                 .partition(|k| k["admitted"] == true);
+            // Issue 1464: how many would start; not known before the first complete read.
+            let would_start_words = if r["read_id"].is_null() {
+                Value::Null
+            } else {
+                json!(c.w.fill("range.would_start_count", &[n(yes.len())]))
+            };
             json!({
+                "would_start_words": would_start_words,
                 "would_start": yes.iter().map(|k| {
                     // Admitted for its design only, until the Issues it waits for land.
                     let waits: Vec<String> = arr(&k["design_only_waits"])

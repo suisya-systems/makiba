@@ -20,6 +20,8 @@ impl PendingContext {
     pub const FIELDS: &'static [&'static str] = &[
         "approval",
         "background",
+        "cause",
+        "hand",
         "head",
         "helpers",
         "if_no",
@@ -88,6 +90,25 @@ impl PendingContext {
     pub fn recommend_answer(&self) -> Option<&str> {
         self.str("recommend_answer")
             .filter(|a| ["yes", "no", "none"].contains(a))
+    }
+
+    /// Whether a merge entry asks the person to merge the pull request by hand (Issue 1447).
+    pub fn hand(&self) -> bool {
+        self.0["hand"] == true
+    }
+
+    /// Why the person must merge it: the cause of a hand-merge request.
+    pub fn cause(&self) -> Option<&str> {
+        self.str("cause")
+    }
+
+    /// The refusal of an answer to, or an approval of, the hand-merge request `id`.
+    pub fn hand_refusal(&self, id: i64) -> String {
+        format!(
+            "pending entry {id} asks you to merge {}#{} yourself on GitHub; it has no answer",
+            self.repo().unwrap_or_default(),
+            self.pr_text()
+        )
     }
 
     /// A merge entry's repository (`owner/name`).

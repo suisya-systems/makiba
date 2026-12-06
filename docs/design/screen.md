@@ -177,7 +177,7 @@ The table is the English column of the wording table of 2.2: one key per thing s
 
 | Key | English | What it means (the record) | Where shown | Japanese: the key's line in `roles/locale/screen/ja.tsv` |
 | --- | --- | --- | --- | --- |
-| `top.needs_you` | Needs you N | Questions escalated to the person (`pending[]`, `escalated`) | Top line | |
+| `top.needs_you` | Needs you N | Questions escalated to the person (`pending[]`, `escalated`) and, since Issue 1464, ranges that wait for approval (`ranges[].status` `proposed`) | Top line | |
 | `top.failed` | Failed N | Rows of "Failures" (open `anomalies[]`, failed launches, a failed scan, a silent `makibad`) | Top line | |
 | `top.unattended` | unattended N | Failures with nobody on them (4.1) | Top line, tab "Failures" | |
 | `top.running` | Running · updated N s ago | `makibad.running`, and the age of the screen's newest read | Top line | |
@@ -201,6 +201,7 @@ The table is the English column of the wording table of 2.2: one key per thing s
 | `range.change` | Ask to change it | On every range that has not ended (Issue 1180). A press sends the fixed line `range.change_input` to the secretary through `makiba send secretary` (the owner, 2026-12-01, makiba-screen#17; 3.4). Until then it opened the conversation and sent nothing | Approved work, every range that has not ended | |
 | `range.change_input` | About approved work #N: | The fixed line "Ask to change it" sends to the secretary through `makiba send secretary` since 2026-12-01 (3.4): `ranges[].id` only | The line sent to the secretary | |
 | `range.would_start` | It would start, in this order | `ranges[].candidates[]` admitted, of the read shown | Proposal | |
+| `range.would_start_count` | Issues it would start: N | How many of `ranges[].candidates[]` are admitted (Issue 1464); the model's `proposal.would_start_words`, null before the first complete read | Proposal | |
 | `range.not_now` | not now | `ranges[].candidates[].left_out_why` | Proposal | |
 | `range.may_let_in` | It may let in | `ranges[].issues` and `ranges[].takes` (`range propose --issues`, `--takes`): the Issues and the condition the range's read turns into candidates | Proposal, tab "Instructions" | |
 | `range.fixes` | asks you after every N fixes of a task | `ranges[].budget.fixes` (`ranges.budget_fixes`, `--budget-fixes`, default 3). `belt.rs` (`head_recorded`) counts the task's `fix_pushed` after its first head (`pr_opened`), merges of the base not counted, and writes a stop of line `budget` at each multiple: the fixes are never capped, the person is asked | Range card, tab "Instructions" | |
@@ -252,6 +253,11 @@ The table is the English column of the wording table of 2.2: one key per thing s
 | `answer.discuss` | Discuss it first | Opens the conversation at a quarter, moves the input to the secretary's terminal and marks the card; sends nothing (3.4) | Answer card | |
 | `answer.discussing` | Discussing | The card's mark after "Discuss it first", from the screen's own memory, until the entry is no longer `escalated` or the conversation is closed (3.4) | Answer card heading | |
 | `answer.discuss_input` | Question N: | The text "Discuss it first" will put, unsent, into the secretary's terminal's input once herdr has an input that guards the prompt and the draft as it delivers; not put by the first build (3.4): `pending[].id` only, never the question | The secretary's terminal | |
+| `hand.title` | Merge on GitHub | A row of `hand_merges` (Issue 1447): `pending[].merge.hand` | Its row's detail | |
+| `hand.no_test` | It declares no acceptance test, so makiba cannot land it. | `pending[].merge.cause` `no_test` | Its reason | |
+| `hand.tests_edited` | It edits existing tests, so makiba cannot land it. | `cause` `tests_edited` | Its reason | |
+| `hand.protected_path` | It changes a protected path, so makiba cannot land it. | `cause` `protected_path` | Its reason | |
+| `hand.approved_changed` | It no longer matches what you approved, so makiba cannot land it. | `cause` `approved_changed` | Its reason | |
 | `conv.secretary` | Secretary | The secretary's line: `terminals[]` with `role` `secretary` | The conversation's line | |
 | `conv.with_secretary` | N questions with the secretary | `pending[]` entries `open`, not yet escalated (3.2) | The conversation's line | |
 | `conv.open` | Open the conversation | Opens the conversation panel at a quarter (3.4) | The conversation's line | |
@@ -910,7 +916,11 @@ What it gives: `top` (the counts and where they are, whether `makibad` answers),
 
 Since Issue 1262 (the field list of makiba-screen#65's approved design), beside those words and without changing them, at interface 2: each entry of `answers.entries`, `band` and `failures` (`rows`, `shown`), `ranges` and their `items` and `active`, `ready.rows`, `one_off`, `pull_requests`, and `conv` carries a `row` of three layers: `title` (the entry's short name), `detail` (its data joined by " · ", or null), `state` (one fixed key: `needs_you`, `in_progress`, `in_review`, `failed`, `unattended`, `checks_failed`, `checks_passed`, `merged`, `ended`, `not_started`, `proposed`, `paused`, or null for no tag), `state_words` (the words the entry already sends for that state, in the person's language), `age_words` (null: an age has no words yet; `age_s` stays the number) and `bar` (a range's Issues' places as state keys in item order, an open pull request's checks as one cell, else null). Each of `projects` and `ranges` carries a left-column `line` (`name`, `count` as a number: the failed entries, else those waiting for the person, else the tasks not closed; `state`, `state_words`). `headings.<part>.words` names each part (its count is the frame's: the entries it draws after its project filter). `top.tiles` gives the large numbers, organization-wide: needs you, failed, in progress (runs in use or in review) and merged (pull requests listed merged), each `{key, count, words}`; `top.updated_words` is null until it has words. Every word is an existing key of the wording tables. Declared test: `tests/screen_rows_1262.rs`, which also compares the model without these fields with its recording at the base.
 
+Since Issue 1464, at interface 2, a proposed range's `proposal` also sends `would_start_words` (`range.would_start_count` with the length of `would_start`, null before the first complete read), and `top.needs_you`, its words, its tile and `needs_you_in` count every proposed range beside the escalated entries. Declared test: `tests/screen_proposed_range_1464.rs`.
+
 Since Issue 1437, at interface 2: an entry of `answers.entries` or `merges` whose task works on an Issue carries `issue`: `{"repo", "number", "title"}`, copied from `pending[].issue` (spec/status/pending.issue.md): the repository as `OWNER/NAME` and the Issue's title as makiba recorded it at dispatch, each null when not recorded. An entry without an Issue has no such key. In `merges`, `repo` beside it stays the pull request's. Declared test: `tests/screen_pending_issue_1437.rs`.
+
+Since Issue 1447, at interface 2: `hand_merges`, the pull requests the person must merge on GitHub (the escalated entries of `pending[]` whose `merge.hand` is true), oldest first; the key is absent when there is none. Each has `row`, `id`, `task_id`, `project`, `repo`, `pr`, `title` (null when none was read), `head`, `link`, `cause`, `reason` (one line in the model's language, or the secretary's own for `told`) and `age_s`, and no line or control: the merge closes it. Such an entry is in neither `answers.entries` nor `merges`; `top.needs_you` counts it.
 
 Since Issue 1469, at interface 2 too, each entry of `merges` carries a `card` in the model's language: `title` (the pull request's, or null), `ask_words`, `gate_words` (the CI and the diff review in one line of fixed phrases and counts), `warnings_words` (null with none) and `reason_words`. Its `approve.words` name the merge; `approve.key` stays `range.approve`. Declared test: `tests/screen_merge_card_1469.rs`.
 
