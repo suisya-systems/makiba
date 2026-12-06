@@ -404,7 +404,7 @@ fn fate(role: &str) -> &'static str {
     }
 }
 
-/// `worker_spawn_verified`, stage `verified` and the run `in_use` (when there is one), together;
+/// `worker_spawn_verified`, stage `verified` and the run's status (`status_after`, when there is one), together;
 /// the conversation id when the agent module has one (a resumed launch keeps the id it resumed). Only over
 /// `dialog_passed` (Issue 163): `false`, and nothing written, when the launch was moved meanwhile.
 fn verified(w: &StateWriter, row: &Row, event: i64) -> Result<bool> {
@@ -432,8 +432,8 @@ fn verified(w: &StateWriter, row: &Row, event: i64) -> Result<bool> {
         // ponytail: a run closed while its launch was under way is not brought back.
         if let Some(run) = row.run_id {
             w.conn().execute(
-                "UPDATE runs SET status = 'in_use' WHERE id = ?1 AND status IN ('queued', 'suspended')",
-                [run],
+                "UPDATE runs SET status = ?2 WHERE id = ?1 AND status IN ('queued', 'suspended')",
+                params![run, status_after(w, run)?],
             )?;
         }
         if let Some(task) = row.task.as_deref() {
@@ -441,6 +441,32 @@ fn verified(w: &StateWriter, row: &Row, event: i64) -> Result<bool> {
         }
         Ok(true)
     })
+}
+
+/// The status a verified launch gives its run (Issue 1354): `review` when nothing has put the run
+/// to work since its newest done report: no `start` report, message to its worker, full-suite
+/// grant handed to it (`door::sent_back`), wake from parking, or fresh launch, which starts again
+/// from the brief. A resumed worker that is done is told to do nothing (`RESUME_PROMPT`), so no
+/// report would move its run back. Otherwise `in_use`.
+fn status_after(w: &StateWriter, run: i64) -> Result<&'static str> {
+    let review: bool = w.conn().query_row(
+        "SELECT coalesce((SELECT max(m.event_id) FROM messages m
+                          WHERE m.run_id = r.id AND m.kind = 'report_done'), 0)
+                > max(coalesce((SELECT max(m.event_id) FROM messages m
+                                WHERE m.run_id = r.id AND m.kind = 'report_start'), 0),
+                      coalesce((SELECT max(m.event_id) FROM messages m
+                                WHERE m.recipient = ?2 || r.task_id AND m.kind = 'message'), 0),
+                      coalesce((SELECT max(e.id) FROM events e WHERE e.run_id = r.id
+                                AND (e.kind = 'run_unparked'
+                                     OR e.kind = 'suite_granted' AND e.actor = 'makibad'
+                                     OR e.kind = 'worker_spawned'
+                                        AND json_extract(e.payload_json, '$.prompt') = 'brief')),
+                               0))
+         FROM runs r WHERE r.id = ?1",
+        params![run, crate::spec::WORKER_AGENT_PREFIX],
+        |r| r.get(0),
+    )?;
+    Ok(if review { "review" } else { "in_use" })
 }
 
 /// A launch that cannot be verified, at `stage`: `worker_spawn_failed` with what was seen
