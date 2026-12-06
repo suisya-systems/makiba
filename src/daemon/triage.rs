@@ -28,6 +28,29 @@ use std::thread::JoinHandle;
 /// The default of `$MAKIBA_TRIAGE_INTERVAL_MS`: 30 minutes.
 const DEFAULT_INTERVAL_MS: i64 = 30 * 60 * 1000;
 
+/// The default of `$MAKIBA_TRIAGE_STALLED_ISSUE_MS` (Issue 1454): 14 days.
+const DEFAULT_STALLED_ISSUE_MS: i64 = 14 * 24 * 60 * 60 * 1000;
+
+/// The default of `$MAKIBA_TRIAGE_STALLED_RUN_MS` (Issue 1454): 24 hours.
+const DEFAULT_STALLED_RUN_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// At most this many stalls are told in one notice (Issue 1454); the rest wait for a later scan.
+const STALLS_TOLD_MAX: usize = 10;
+
+/// How long an Issue goes without an update, and a run without an event, before it is stalled.
+#[derive(Clone, Copy)]
+struct StallAfter {
+    issue_ms: i64,
+    run_ms: i64,
+}
+
+fn env_ms(name: &str, default: i64) -> i64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
+
 /// What a scan thread hands back.
 struct Outcome {
     /// The scan, or why it could not be made.
@@ -42,6 +65,22 @@ struct Outcome {
     every: Value,
     /// The open Issues a merged pull request names as built (Issue 745), taken out of the scan.
     built: Vec<Built>,
+    /// The open Issues read (Issue 1454), of the repositories with a usable goal ledger.
+    issues: Vec<OpenIssue>,
+    /// The repositories whose open Issues were not read whole, or whose ledger cannot be used.
+    unread: BTreeSet<String>,
+}
+
+/// An open Issue as the scan read it (Issue 1454).
+struct OpenIssue {
+    /// `owner/repo#N`.
+    reference: String,
+    /// `<slug>#N` for each project of its repository, as a run's `issue_refs` names it.
+    in_runs: Vec<String>,
+    title: Value,
+    updated_at: String,
+    /// Put aside on purpose, or itself a finding of the triage: never a stall.
+    aside: bool,
 }
 
 /// An open Issue a merged pull request of its repository names as built (Issue 745).
@@ -79,22 +118,25 @@ pub struct Triage {
     goals: PathBuf,
     repos_dir: PathBuf,
     interval_ms: i64,
+    stall_after: StallAfter,
     capacity: usize,
     job: Option<Job>,
 }
 
 impl Triage {
-    /// `$MAKIBA_GH`, `$MAKIBA_GOALS_DIR`, `$MAKIBA_TRIAGE_INTERVAL_MS`; `repos_dir` is where a
+    /// `$MAKIBA_GH`, `$MAKIBA_GOALS_DIR`, `$MAKIBA_TRIAGE_INTERVAL_MS`,
+    /// `$MAKIBA_TRIAGE_STALLED_ISSUE_MS`, `$MAKIBA_TRIAGE_STALLED_RUN_MS`; `repos_dir` is where a
     /// project's clone is (its `origin` names the repository when the project has no URL).
     pub fn from_env(repos_dir: PathBuf, capacity: usize) -> Triage {
         Triage {
             gh: super::gh::program(),
             goals: crate::cli::goals_dir(),
             repos_dir,
-            interval_ms: std::env::var("MAKIBA_TRIAGE_INTERVAL_MS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(DEFAULT_INTERVAL_MS),
+            interval_ms: env_ms("MAKIBA_TRIAGE_INTERVAL_MS", DEFAULT_INTERVAL_MS),
+            stall_after: StallAfter {
+                issue_ms: env_ms("MAKIBA_TRIAGE_STALLED_ISSUE_MS", DEFAULT_STALLED_ISSUE_MS),
+                run_ms: env_ms("MAKIBA_TRIAGE_STALLED_RUN_MS", DEFAULT_STALLED_RUN_MS),
+            },
             capacity,
             job: None,
         }
@@ -111,7 +153,8 @@ impl Triage {
                 }
             }
             if let Some(o) = &job.done {
-                record(w, job.through, job.free, o, &self.goals, &self.repos_dir)?;
+                let places = (self.goals.as_path(), self.repos_dir.as_path());
+                record(w, job.through, job.free, o, places, self.stall_after)?;
             }
             if let Some(mut job) = self.job.take() {
                 job.stop();
@@ -536,6 +579,7 @@ fn scan(
         }
     }
     let mut built = Vec::new();
+    let (mut issues, mut unread) = (Vec::new(), BTreeSet::new());
     let mut run = |f: &mut GhFetch| -> std::result::Result<(Value, Value), String> {
         let (mut bundles, mut t) = (Vec::new(), Truncation::default());
         for r in &repos {
@@ -543,6 +587,9 @@ fn scan(
             let merges = f.recent_merges(r, BUILT_MERGES)?;
             built.extend(take_built(&mut b, r, &merges));
             bundles.push(b);
+            if tr.open_issues {
+                unread.insert(r.clone());
+            }
             t = t.or(tr);
         }
         // Each blocker of a repository not scanned is looked up by itself, once (Issue 1160):
@@ -661,6 +708,19 @@ fn scan(
                 break (every, keep);
             }
         };
+        // What the stalls are judged from (Issue 1454), with the Issues named as built taken out.
+        for b in &bundles {
+            let repo = b.repo.clone().unwrap_or_default();
+            match wd::goals::load_goals(goals, &repo).status {
+                wd::goals::GoalStatus::Ok => {
+                    issues.extend(b.issues.iter().filter_map(|i| open_issue(&repo, &of, i)));
+                }
+                wd::goals::GoalStatus::Unset => {}
+                wd::goals::GoalStatus::Error => {
+                    unread.insert(repo);
+                }
+            }
+        }
         if naming_cut {
             every["input_truncated"]["naming_merges"] = json!(true);
         }
@@ -687,6 +747,31 @@ fn scan(
         projects: of,
         every,
         built,
+        issues,
+        unread,
+    })
+}
+
+/// `issue` of `repo` as the stalls read it (Issue 1454). `of`: each project with its repository.
+fn open_issue(repo: &str, of: &[(String, String)], issue: &Value) -> Option<OpenIssue> {
+    let n = issue.get("number").and_then(Value::as_i64)?;
+    let text = |k: &str| issue.get(k).and_then(Value::as_str).unwrap_or("");
+    let body = text("body");
+    Some(OpenIssue {
+        reference: format!("{repo}#{n}"),
+        in_runs: of
+            .iter()
+            .filter(|(_, r)| r == repo)
+            .map(|(slug, _)| format!("{slug}#{n}"))
+            .collect(),
+        title: issue.get("title").cloned().unwrap_or(Value::Null),
+        updated_at: text("updatedAt").to_string(),
+        aside: wd::triage_tier(body) == 2
+            || wd::test_only_line(body).is_some()
+            || wd::refs::has_block_label(issue)
+            || wd::refs::label_names(issue)
+                .iter()
+                .any(|l| l == "backlog" || l == "triage"),
     })
 }
 
@@ -775,13 +860,131 @@ fn left_out_keys(scan: &Value, built: &[Built]) -> Vec<(String, String)> {
     out
 }
 
+/// The stalls of this scan (Issue 1454), longest silent first, each `{kind, ref, title,
+/// last_update, told}`: the open Issues not updated for `after.issue_ms` and the open runs with no
+/// event for `after.run_ms`. A stall is one of the same kind, ref and time, so it is told once:
+/// `told` is copied from the newest scan. An Issue's entry there is kept as it was while this scan
+/// did not read the Issue.
+fn stalls(w: &StateWriter, o: &Outcome, after: StallAfter) -> Result<Vec<Value>> {
+    let last: Option<String> = w
+        .conn()
+        .query_row(
+            "SELECT payload_json FROM events WHERE kind = 'work_discovery_scanned'
+             ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let last: Value = last
+        .and_then(|p| serde_json::from_str(&p).ok())
+        .unwrap_or_default();
+    let before = last["stalled"].as_array().cloned().unwrap_or_default();
+    let entry = |kind: &str, reference: &str, title: &Value, at: &str| {
+        let told = before.iter().any(|b| {
+            b["kind"] == kind
+                && b["ref"] == reference
+                && b["last_update"] == at
+                && b["told"] == json!(true)
+        });
+        json!({"kind": kind, "ref": reference, "title": title, "last_update": at, "told": told})
+    };
+    let mut out = Vec::new();
+    if o.scan.is_ok() {
+        let mut st = w.conn().prepare(
+            "SELECT (julianday('now') - julianday(?1)) * 86400000.0 >= ?2
+                AND NOT EXISTS (SELECT 1 FROM runs r
+                    JOIN json_each(CASE WHEN json_valid(r.issue_refs) THEN r.issue_refs
+                                        ELSE '[]' END) j
+                    JOIN json_each(?3) n ON n.value = j.value
+                    WHERE r.status NOT IN ('completed', 'abandoned'))",
+        )?;
+        for i in o.issues.iter().filter(|i| !i.aside) {
+            let in_runs = json!(i.in_runs).to_string();
+            // No time that can be read: NULL, not a stall.
+            let stalled: Option<bool> = st.query_row(
+                rusqlite::params![i.updated_at, after.issue_ms, in_runs],
+                |r| r.get(0),
+            )?;
+            if stalled == Some(true) {
+                out.push(entry("issue", &i.reference, &i.title, &i.updated_at));
+            }
+        }
+    }
+    out.extend(
+        before
+            .iter()
+            .filter(|b| {
+                let r = b["ref"].as_str().unwrap_or("");
+                let repo = r.rsplit_once('#').map_or(r, |(repo, _)| repo);
+                b["kind"] == "issue"
+                    && (o.scan.is_err()
+                        || o.unread.contains(repo) && !o.issues.iter().any(|i| i.reference == r))
+            })
+            .cloned(),
+    );
+    // A run waiting only for the person or for a landing is listed for them already.
+    let mut st = w.conn().prepare(&format!(
+        "SELECT task_id, title, at FROM (
+           SELECT r.task_id, r.title,
+                  coalesce((SELECT max(e.occurred_at) FROM events e WHERE e.run_id = r.id),
+                           r.dispatched_at) AS at
+           FROM runs r
+           WHERE r.status NOT IN ('completed', 'abandoned') AND NOT coalesce({}, 0))
+         WHERE (julianday('now') - julianday(at)) * 86400000.0 >= ?1",
+        super::belt::WAITING
+    ))?;
+    let runs: Vec<(String, String, String)> = st
+        .query_map([after.run_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    for (task, title, at) in &runs {
+        out.push(entry("run", task, &json!(title), at));
+    }
+    out.sort_by_key(|e| e["last_update"].as_str().unwrap_or("").to_string());
+    Ok(out)
+}
+
+/// The notice of the stalls not told yet, if any, marking those it names as told.
+fn stall_notice(stalls: &mut [Value]) -> Option<String> {
+    let s = |v: &Value| v.as_str().unwrap_or("").to_string();
+    let mut new: Vec<&mut Value> = stalls
+        .iter_mut()
+        .filter(|e| e["told"] != json!(true))
+        .collect();
+    let n = new.len();
+    if n == 0 {
+        return None;
+    }
+    let mut out = vec![format!("Triage found stalls not told before: {n}.")];
+    for e in new.iter_mut().take(STALLS_TOLD_MAX) {
+        e["told"] = json!(true);
+        let (what, silent) = match e["kind"].as_str() {
+            Some("run") => ("Run", "no event since"),
+            _ => ("Issue", "not updated since"),
+        };
+        out.push(format!(
+            "{what} {} {}: {silent} {}.",
+            s(&e["ref"]),
+            s(&e["title"]),
+            s(&e["last_update"])
+        ));
+    }
+    if n > STALLS_TOLD_MAX {
+        out.push(format!("+{} more at a later scan.", n - STALLS_TOLD_MAX));
+    }
+    out.push(
+        "File each as an Issue labelled triage with the skill makiba:issue (a followup, Triage: now, gh issue create --label triage), with the time above as its evidence, unless an open Issue labelled triage already names it."
+            .into(),
+    );
+    Some(out.join("\n"))
+}
+
 fn record(
     w: &StateWriter,
     through: i64,
     free: usize,
     o: &Outcome,
-    goals: &Path,
-    repos_dir: &Path,
+    (goals, repos_dir): (&Path, &Path),
+    stall_after: StallAfter,
 ) -> Result<()> {
     let (refs, diag) = keys(o);
     let diagnostics = diag.join(",");
@@ -820,6 +1023,9 @@ fn record(
         p.extend(more);
     }
     w.transaction(|w| {
+        let mut stalled = stalls(w, o, stall_after)?;
+        let stall_body = stall_notice(&mut stalled);
+        payload["stalled"] = json!(stalled);
         w.append_event(&NewEvent {
             kind: "work_discovery_scanned",
             actor: Some("makibad"),
@@ -834,6 +1040,10 @@ fn record(
                 .filter(|l| !l.is_empty())
                 .collect();
             let body = notice(scan, free, o, &seen, goals, repos_dir);
+            super::door::notice_untasked(w, AGENT_SECRETARY, &body)?;
+        }
+        // Tied to no task: a notice tied to a silent run would be an event of it (Issue 1454).
+        if let Some(body) = stall_body {
             super::door::notice_untasked(w, AGENT_SECRETARY, &body)?;
         }
         Ok(())
