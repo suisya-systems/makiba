@@ -27,9 +27,12 @@ pub fn deny(path: &Path, config: &Path, home: &Path, cwd: &Path) -> io::Result<(
     };
     let mut settings: Value = serde_json::from_str(&text).map_err(io::Error::other)?;
     // Settings Claude Code cannot read open nothing.
-    let person: Value = std::fs::read_to_string(config.join("settings.json"))
+    let person: Value = std::fs::read(config.join("settings.json"))
         .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
+        .and_then(|b| {
+            let t = String::from_utf8_lossy(&b);
+            serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()
+        })
         .unwrap_or_default();
     // Where the secretary writes (as prepared), and where every command does.
     let kept: Vec<PathBuf> = strings(&settings, "/sandbox/filesystem/allowWrite")
@@ -39,11 +42,7 @@ pub fn deny(path: &Path, config: &Path, home: &Path, cwd: &Path) -> io::Result<(
         .collect();
     let denied: Vec<String> = grants(&person, config, home, cwd)
         .into_iter()
-        .filter_map(|places| {
-            places
-                .into_iter()
-                .find(|g| !kept.iter().any(|k| may_meet(g, k)))
-        })
+        .filter(|g| !kept.iter().any(|k| may_meet(g, k)))
         .map(|g| g.display().to_string())
         .collect();
     settings["sandbox"]["allowNestedUserNamespaces"] = false.into();
@@ -73,9 +72,8 @@ fn strings<'a>(v: &'a Value, pointer: &str) -> impl Iterator<Item = &'a str> {
 /// The characters Claude Code's sandbox reads as a pattern.
 const WILD: [char; 4] = ['*', '?', '[', ']'];
 
-/// Every write grant of `person`, resolved as Claude Code reads its spelling, as the places to
-/// deny for it, the widest first.
-fn grants(person: &Value, config: &Path, home: &Path, cwd: &Path) -> Vec<Vec<PathBuf>> {
+/// The places every write grant of `person` opens, resolved as Claude Code reads its spelling.
+fn grants(person: &Value, config: &Path, home: &Path, cwd: &Path) -> Vec<PathBuf> {
     let top = Path::new("/");
     let sandbox = strings(person, "/sandbox/filesystem/allowWrite").map(|s| (s, top, config));
     let added = strings(person, "/permissions/additionalDirectories").map(|s| (s, top, cwd));
@@ -86,13 +84,14 @@ fn grants(person: &Value, config: &Path, home: &Path, cwd: &Path) -> Vec<Vec<Pat
     sandbox
         .chain(added)
         .chain(rules)
-        .map(|(s, root, relative)| places(s, home, root, relative))
+        .flat_map(|(s, root, relative)| places(s.trim(), home, root, relative))
         .collect()
 }
 
 /// What `spelling` opens: `~` in `home`, `//x` absolute, `/x` in `root`, anything else in
-/// `relative`. A pattern is the folder before its first wildcard, or else the pattern itself,
-/// which Claude Code reads in `denyWrite` as it read it in the grant.
+/// `relative`. A pattern gives the folder before its first wildcard, and the pattern itself, which
+/// Claude Code reads in `denyWrite` as it read it in the grant: as a pattern, or as a plain name,
+/// whose link is then resolved.
 fn places(spelling: &str, home: &Path, root: &Path, relative: &Path) -> Vec<PathBuf> {
     let (from, rest) = if let Some(r) = spelling.strip_prefix("//") {
         (Path::new("/"), r)
@@ -231,5 +230,30 @@ mod tests {
         ] {
             assert_eq!(may_meet(Path::new(grant), own), meets, "{grant}");
         }
+    }
+
+    /// A link whose own name holds brackets: what it points to is denied, beside the folder that
+    /// holds the link. The person's file may start with a byte order mark.
+    #[test]
+    fn the_target_of_a_link_with_brackets_in_its_name_is_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        for f in ["links", "private", "home"] {
+            std::fs::create_dir(root.join(f)).unwrap();
+        }
+        let link = root.join("links/[work]");
+        std::os::unix::fs::symlink(root.join("private"), &link).unwrap();
+        let home = root.join("home");
+        let person = json!({"permissions": {"additionalDirectories": [link]}});
+        std::fs::write(home.join("settings.json"), format!("\u{feff}{person}")).unwrap();
+        let file = root.join("prepared.json");
+        let prepared = json!({"sandbox": {"filesystem": {"allowWrite": [home]}}});
+        std::fs::write(&file, prepared.to_string()).unwrap();
+        deny(&file, &home, &home, &home).unwrap();
+        let got: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(
+            got["sandbox"]["filesystem"]["denyWrite"],
+            json!([root.join("links"), root.join("private")])
+        );
     }
 }
