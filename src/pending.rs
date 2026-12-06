@@ -20,7 +20,6 @@ impl PendingContext {
     pub const FIELDS: &'static [&'static str] = &[
         "approval",
         "background",
-        "by",
         "cause",
         "hand",
         "head",
@@ -91,12 +90,6 @@ impl PendingContext {
     pub fn recommend_answer(&self) -> Option<&str> {
         self.str("recommend_answer")
             .filter(|a| ["yes", "no", "none"].contains(a))
-    }
-
-    /// Who wrote the entry, when its context says so (`makibad`, or the actor of a hand-merge
-    /// request).
-    pub fn by(&self) -> Option<&str> {
-        self.str("by")
     }
 
     /// Whether a merge entry asks the person to merge the pull request by hand (Issue 1447).

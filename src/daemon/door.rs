@@ -6269,7 +6269,6 @@ impl Door {
                 head: &head,
                 cause,
                 reason: &reason,
-                by: "makibad",
                 gate_event: Some(event_id),
             }),
             _ => None,
@@ -6284,7 +6283,7 @@ impl Door {
             withdraw_hand_merges(w, "the gate refuses that head for another cause", |e| {
                 e.of(&repo, pr)
                     && e.context.head() == Some(head.as_str())
-                    && e.context.by() == Some("makibad")
+                    && e.context.cause() != Some("told")
             })
         } else {
             Ok(())
@@ -6962,7 +6961,7 @@ fn withdraw_hand_merges(
         any = true;
         let c = &e.context;
         let head = c.head().unwrap_or_default();
-        let again = if c.by() == Some("makibad") {
+        let again = if c.cause() != Some("told") {
             "when the pull request is ready again, ask again with merge"
         } else {
             "if it still needs the person, make it again with merge, action hand"
@@ -8646,7 +8645,6 @@ fn merge_hold(
                     head: &head,
                     cause: "told",
                     reason: reason.as_deref().unwrap_or_default(),
-                    by: actor,
                     gate_event: None,
                 };
                 let (id, _) = super::belt::hand_merge(w, &h, json!({}))?;

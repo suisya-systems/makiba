@@ -1313,8 +1313,6 @@ pub(super) struct HandMerge<'a> {
     pub(super) cause: &'a str,
     /// The gate's reason, or the secretary's one line.
     pub(super) reason: &'a str,
-    /// `makibad`, or the actor that told it.
-    pub(super) by: &'a str,
     pub(super) gate_event: Option<i64>,
 }
 
@@ -1342,7 +1340,7 @@ impl HandMerge<'_> {
 /// whether it is new.
 pub(super) fn hand_merge(w: &StateWriter, h: &HandMerge, more: Value) -> Result<(i64, bool)> {
     let mut context = json!({
-        "hand": true, "by": h.by, "repo": h.repo, "pr": h.pr, "head": h.head, "cause": h.cause,
+        "hand": true, "repo": h.repo, "pr": h.pr, "head": h.head, "cause": h.cause,
         "reason": h.reason, "gate_event": h.gate_event,
     });
     if let (Value::Object(c), Value::Object(m)) = (&mut context, &more) {
@@ -1364,6 +1362,7 @@ pub(super) fn hand_merge(w: &StateWriter, h: &HandMerge, more: Value) -> Result<
         )
         .optional()?;
     if let Some((id, status, withdrawn_by, key, answer)) = newest {
+        let own = h.cause != "told";
         let stands = match status.as_str() {
             "escalated" => {
                 // A null in the patch takes the key away (a case the gate gives no more).
@@ -1374,11 +1373,10 @@ pub(super) fn hand_merge(w: &StateWriter, h: &HandMerge, more: Value) -> Result<
                 )?;
                 true
             }
-            "withdrawn" => h.by == "makibad" && withdrawn_by.as_deref() != Some("makibad"),
+            "withdrawn" => own && withdrawn_by.as_deref() != Some("makibad"),
             _ => {
-                h.by == "makibad"
-                    && (answer.as_deref() == Some("merged")
-                        || (key.is_some() && key.as_deref() == context["key"].as_str()))
+                own && (answer.as_deref() == Some("merged")
+                    || (key.is_some() && key.as_deref() == context["key"].as_str()))
             }
         };
         if stands {
@@ -1423,7 +1421,8 @@ fn hand_stop(w: &StateWriter, s: &Stop, h: &HandMerge) -> Result<i64> {
     let (id, new) = hand_merge(
         w,
         h,
-        json!({"range_id": s.range, "to": to, "stop_line": s.line, "key": s.key,
+        // `by` `makibad` marks a stop of the belt, as this is; one outside a range is none.
+        json!({"by": "makibad", "range_id": s.range, "to": to, "stop_line": s.line, "key": s.key,
                "pass": s.more["pass"]}),
     )?;
     if new {
