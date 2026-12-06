@@ -805,7 +805,7 @@ fn answers(c: &Ctx) -> Value {
                 json!(c.w.get("place.needs_you")),
                 Value::Null,
             );
-            json!({
+            let mut entry = json!({
                 "row": row,
                 "id": p["id"], "task_id": p["task_id"], "project": c.project_of_pending(p),
                 "heading": heading, "question": p["question"],
@@ -815,7 +815,9 @@ fn answers(c: &Ctx) -> Value {
                 "range_id": p["range_id"], "stop_line": p["stop_line"],
                 "stop_kind": stop.map_or(Value::Null, |s| s["kind"].clone()),
                 "lines": lines,
-            })
+            });
+            add_issue(&mut entry, p);
+            entry
         })
         .collect();
     // Issue 1417: an open merge entry waits for the person, not the secretary (spec.md section
@@ -867,17 +869,28 @@ fn merges(c: &Ctx) -> Value {
                 "range.approve",
                 json!({"act": "merge_approve", "id": id.to_string()}),
             );
-            json!({
+            let mut entry = json!({
                 "row": row,
                 "id": p["id"], "task_id": p["task_id"], "project": project,
                 "repo": m["repo"], "pr": m["pr"], "head": m["head"], "method": m["method"],
                 "verdict": m["verdict"], "reason": m["reason"], "warnings": m["warnings"],
                 "approval": m["approval"], "age_s": c.age_s(&p["created_at"]),
                 "approve": approve,
-            })
+            });
+            add_issue(&mut entry, p);
+            entry
         })
         .collect();
     json!(rows)
+}
+
+/// Issue 1437: the Issue of the task of the pending entry `p` (`repo`, `number`, `title`), as
+/// `pending[].issue` gave it, as `issue` of its row; a row without one has no such key.
+fn add_issue(row: &mut Value, p: &Value) {
+    let i = &p["issue"];
+    if i["number"].is_i64() {
+        row["issue"] = json!({"repo": i["repo"], "number": i["number"], "title": i["title"]});
+    }
 }
 
 fn control(c: &Ctx, key: &str, line: Value) -> Value {

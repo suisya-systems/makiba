@@ -2270,8 +2270,14 @@ const DOCUMENTS_PROJECT: &str = "documents";
 /// waits for the door's answer.
 const ISSUE_READ_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// The Issue's text as the brief carries it, or why it could not be read (Issue 317).
-type IssueRead = Result<String, String>;
+/// An Issue as a dispatch read it: its title, and its text as the brief carries it.
+struct ReadIssue {
+    title: String,
+    text: String,
+}
+
+/// The Issue a dispatch names, or why it could not be read (Issue 317).
+type IssueRead = Result<ReadIssue, String>;
 
 /// The Issue a dispatch names, when it names a valid one.
 /// Only for a dispatch whose kind and project are valid: the project becomes a path in the read
@@ -2360,12 +2366,11 @@ fn read_issue(args: &Value, origin: Option<&str>, n: i64) -> IssueRead {
                 .collect()
         })
         .unwrap_or_default();
-    Ok(super::belt::issue_text(
-        n,
-        v["title"].as_str().unwrap_or(""),
-        v["body"].as_str().unwrap_or(""),
-        &comments,
-    ))
+    let title = v["title"].as_str().unwrap_or("");
+    Ok(ReadIssue {
+        title: title.to_string(),
+        text: super::belt::issue_text(n, title, v["body"].as_str().unwrap_or(""), &comments),
+    })
 }
 
 /// `dispatch` (spec section 12): a `queued` run, its first `run_launch` row and `delegate_sent`.
@@ -2426,8 +2431,13 @@ fn dispatch(
     };
     // The brief the worker starts from, and what the answer says of the Issue's text.
     let (brief, issue_text) = match (issue, issue_read) {
-        (Some(_), Some(Ok(text))) => (
-            format!("{}{text}{}", brief.trim_end(), super::belt::index_line()),
+        (Some(_), Some(Ok(read))) => (
+            format!(
+                "{}{}{}",
+                brief.trim_end(),
+                read.text,
+                super::belt::index_line()
+            ),
             Some("read".into()),
         ),
         (Some(n), read) => {
@@ -2478,6 +2488,12 @@ fn dispatch(
         let mut sent = json!({"task_id": task, "spawn_id": spawn, "kind": kind});
         if design_first {
             sent["design_first"] = json!(true);
+        }
+        // Issue 1437: the Issue's own title, which `title` (the task's) need not be.
+        if let (Some(_), Some(Ok(read))) = (issue, issue_read)
+            && !read.title.trim().is_empty()
+        {
+            sent["issue_title"] = json!(read.title);
         }
         w.append_event(&NewEvent {
             kind: "delegate_sent",

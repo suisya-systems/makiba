@@ -780,6 +780,17 @@ fn anomalies(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
     Ok(out)
 }
 
+/// `OWNER/NAME` of a GitHub URL, in the letter case `projects[].repo` prints where it can; None
+/// for another URL.
+fn owner_name(url: &str) -> Option<String> {
+    let read = crate::daemon::owner_repo_from_url(url)?;
+    Some(
+        url.strip_prefix("https://github.com/")
+            .filter(|r| r.eq_ignore_ascii_case(&read))
+            .map_or(read, str::to_string),
+    )
+}
+
 /// The open and escalated entries. An entry made from a screen (`prompt_text`) shows the first
 /// line of its question only: the screen may hold a message between two agents.
 fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
@@ -792,8 +803,14 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
                 CASE WHEN p.kind = 'merge' AND json_valid(p.context_json) THEN
                   (SELECT json_extract(e.payload_json, '$.verdict') FROM events e
                    WHERE e.id = json_extract(p.context_json, '$.gate_event'))
-                END AS gate_verdict
+                END AS gate_verdict,
+                j.slug AS issue_project, j.origin_url AS issue_origin, r.issue_refs,
+                CASE WHEN r.range_id IS NOT NULL THEN r.title ELSE
+                  (SELECT json_extract(e.payload_json, '$.issue_title') FROM events e
+                   WHERE e.run_id = r.id AND e.kind = 'delegate_sent' ORDER BY e.id LIMIT 1)
+                END AS issue_title
          FROM pending p LEFT JOIN runs r ON r.id = p.run_id
+         LEFT JOIN projects j ON j.id = r.project_id
          WHERE p.status IN ('open', 'escalated') ORDER BY p.id",
         [],
     )?;
@@ -806,6 +823,17 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         }
         let stored = m.remove("context_json").unwrap_or_default();
         let verdict = m.remove("gate_verdict").unwrap_or_default();
+        // Issue 1437: the Issue of the entry's task. Its title is a range's task's own (the belt
+        // dispatches under it), else the one the dispatch read.
+        let [project, origin, refs, title] =
+            ["issue_project", "issue_origin", "issue_refs", "issue_title"]
+                .map(|key| m.remove(key).unwrap_or_default());
+        let issue = match own_issue(project.as_str().unwrap_or_default(), &refs) {
+            Some(number) => json!({"repo": origin.as_str().and_then(owner_name),
+                                   "number": number, "title": title}),
+            None => Value::Null,
+        };
+        m.insert("issue".into(), issue);
         let parsed = PendingContext::lossy(stored.as_str().unwrap_or("{}"));
         m.insert("context".into(), context(&parsed, screen));
         // Issue 1414: what `makiba merge approve` prints of a merge entry, read from its own
