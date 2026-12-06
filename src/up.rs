@@ -30,8 +30,9 @@ use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: makiba up [--no-secretary]\n";
 
-/// What `up` says when it started no `makibad` because one runs; `makiba upgrade` reads it.
-pub(crate) const ALREADY_RUNNING: &str = "makibad: already running";
+/// What `up` says when it started `makibad` itself. The `makiba upgrade` of an older release reads
+/// this line of a newer one's `up`, so it keeps its words.
+pub(crate) const STARTED: &str = "makibad: started";
 
 /// The base's own terminal variables (spec section 6.4).
 const BASE_VARS: &[&str] = &[
@@ -645,7 +646,7 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
         let stall = stalled(&dir);
         match stall {
             Some((pid, age)) => println!("{}", stall_line(pid, age)),
-            None => println!("{ALREADY_RUNNING}"),
+            None => println!("makibad: already running"),
         }
         // Issue 1034: makibad takes approval-key.log in only at its start, so a line written while
         // it keeps running is taken in here, by the same take-in; one not taken stays for later.
@@ -695,7 +696,7 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
             );
         }
         start_daemon(&dir, secretary)?;
-        println!("makibad: started");
+        println!("{STARTED}");
         println!(
             "secretary: {} (see makiba status)",
             if secretary {

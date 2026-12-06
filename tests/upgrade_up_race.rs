@@ -40,6 +40,17 @@ impl Drop for End {
 
 #[test]
 fn a_makibad_started_during_the_new_files_up_is_not_taken_for_the_new_one() {
+    refused(":");
+}
+
+/// As an `up` that says something else of the running makibad (that it is stalled) and succeeds.
+#[test]
+fn an_up_that_does_not_say_it_started_makibad_is_not_a_success() {
+    refused("echo 'makibad: stalled'; exit 0");
+}
+
+/// `upgrade` to a release whose `up` starts a makibad of `OLD`, runs `then` and goes on.
+fn refused(then: &str) {
     let tmp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(tmp.path()).unwrap();
     let release = root.join("rel/latest/download");
@@ -58,7 +69,7 @@ fn a_makibad_started_during_the_new_files_up_is_not_taken_for_the_new_one() {
         &root.join("stage/makiba"),
         &format!(
             "case \"$1\" in --version) echo 'makiba 9.8.7'; exit 0 ;;\n\
-             up) MAKIBA_BUILD_COMMIT={OLD} '{MAKIBA}' up --no-secretary >/dev/null 2>&1 ;; esac\n\
+             up) MAKIBA_BUILD_COMMIT={OLD} '{MAKIBA}' up --no-secretary >/dev/null 2>&1; {then} ;; esac\n\
              MAKIBA_BUILD_COMMIT={NEW} exec '{MAKIBA}' \"$@\""
         ),
     );

@@ -207,8 +207,8 @@ fn run(release: Option<&str>) -> Result<(), Failure> {
     }
     say(&format!("makiba: {version} installed at {at}"));
 
-    // up: not beside a makibad started meanwhile, which may run the old file. `up` accepts one, so
-    // one started after the look here is told by the line `up` says then.
+    // up: not beside a makibad started meanwhile, which may run the old file. `up` accepts one,
+    // healthy or stalled, so after it only the line that it started makibad itself is a success.
     let meanwhile = || {
         unavailable(format!(
             "makiba {version} is installed at {at}, but a makibad was started meanwhile; run {at} \
@@ -224,7 +224,7 @@ fn run(release: Option<&str>) -> Result<(), Failure> {
              the line above says, then run {at} up"
         )));
     };
-    if said.lines().any(|l| l == crate::up::ALREADY_RUNNING) {
+    if !said.lines().any(|l| l == crate::up::STARTED) {
         return Err(meanwhile());
     }
     match build_line(&file) {
