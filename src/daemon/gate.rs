@@ -53,7 +53,8 @@
 //! Merge order (Issue 331, docs/design/merge-order.md): a pull request whose own changes touch
 //! `landing::CHECKS` may add or tighten a check over `tests/`; `merge_order` reads, git only,
 //! which other open pull requests have a test commit (whose declared tests cannot change), and the
-//! door holds it while there are any.
+//! door holds it while there are any. Issue 1419: a pull request whose only such path is the
+//! acceptance checker is not held (`landing::holds_open_tests`).
 //!
 //! A merge order the person sets (Issue 338, docs/design/merge-order.md section 6): `merge` action
 //! `order` records "A merges only after Issue or pull request B has landed" (`merge_order_set`);
@@ -2576,7 +2577,8 @@ pub struct Waiting {
     pub task: String,
     pub test_commit: String,
     pub declared: Vec<String>,
-    /// Its own changes touch `landing::CHECKS` too: the two hold each other.
+    /// Its own changes touch `landing::CHECKS` too, not the acceptance checker alone
+    /// (`landing::holds_open_tests`): the two hold each other.
     pub check_adding: bool,
 }
 
@@ -2735,6 +2737,8 @@ pub fn person_orders(
 /// branch is read with `gh pr view` (`program`); one into another branch is not named, since the
 /// check does not reach it there. Its head and base are fetched as the gate fetches its own, and
 /// its test commit and check paths are read against its own fetched base. No project code runs.
+/// A pull request whose only check path is the acceptance checker waits for none and reads no
+/// other pull request (`landing::holds_open_tests`, Issue 1419); its paths are still returned.
 pub fn merge_order(
     program: &str,
     clone: &Path,
@@ -2748,7 +2752,7 @@ pub fn merge_order(
         paths: check_paths(clone, base, head)?,
         ..Default::default()
     };
-    if m.paths.is_empty() {
+    if !super::landing::holds_open_tests(&m.paths) {
         return Ok(m);
     }
     for (task, pr) in others {
@@ -2765,7 +2769,8 @@ pub fn merge_order(
                 task: task.clone(),
                 test_commit,
                 declared,
-                check_adding: check_paths(clone, &b, &h).is_ok_and(|p| !p.is_empty()),
+                check_adding: check_paths(clone, &b, &h)
+                    .is_ok_and(|p| super::landing::holds_open_tests(&p)),
             }),
             Ok(_) => {}
             Err(Fault::Refused(why)) => m.not_read.push((*pr, task.clone(), why)),

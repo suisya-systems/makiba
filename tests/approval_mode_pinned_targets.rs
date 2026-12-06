@@ -164,6 +164,7 @@ targets!(
     language_check_gate,
     language_check_pass,
     merge_order,
+    merge_order_checker_only,
     merge_order_other_base,
     merge_order_person,
     merge_review_update,
