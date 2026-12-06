@@ -477,6 +477,64 @@ pub fn test_commit_refusals(repo: &Path, msha: &str) -> Result<Vec<String>, Reje
     }
 }
 
+/// Issue 1436: the paths the commits of `base..head` after their test commit change that the
+/// acceptance check protects once a test commit is made and calls not approvable (rule 4, by the
+/// checker's `--after-test-commit` mode), sorted. A path it calls approvable (a declared test, a
+/// path the test commit changed, the checker itself) is not refused here: the person may accept
+/// it at the merge (Issue 994). The checker runs in `repo` with git hooks off.
+pub fn after_test_commit_refusals(
+    repo: &Path,
+    base: &str,
+    head: &str,
+) -> Result<Vec<String>, Reject> {
+    let (key, value) = HOOKS_OFF.split_once('=').unwrap_or((HOOKS_OFF, ""));
+    let out = Command::new("bash")
+        .args([
+            "-c",
+            CHECKER,
+            "acceptance-check",
+            "--after-test-commit",
+            base,
+            head,
+        ])
+        .current_dir(repo)
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", key)
+        .env("GIT_CONFIG_VALUE_0", value)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| Reject(format!("cannot run bash for the acceptance checker: {e}")))?;
+    match out.status.code() {
+        Some(0) => Ok(Vec::new()),
+        Some(1) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut refused = BTreeSet::new();
+            let mut named = false;
+            for l in stdout.lines() {
+                if let Some(p) = l.strip_prefix("not-approvable ") {
+                    refused.insert(p.to_string());
+                    named = true;
+                } else if l.starts_with("approvable ") {
+                    named = true;
+                }
+            }
+            if !named {
+                return reject(format!(
+                    "the acceptance checker refused the commits after the test commit of {} but \
+                     named no path",
+                    &head[..head.len().min(12)]
+                ));
+            }
+            Ok(refused.into_iter().collect())
+        }
+        _ => reject(format!(
+            "the acceptance checker could not judge the commits of {}: {}",
+            &head[..head.len().min(12)],
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+    }
+}
+
 /// Every path the commit changes against its parent.
 fn changed_by(repo: &Path, sha: &str) -> Result<BTreeSet<String>, Reject> {
     Ok(git(

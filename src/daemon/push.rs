@@ -218,6 +218,33 @@ fn before_ci(dir: &Path, j: &Job, base: &str, sent: &str) -> std::result::Result
             paths.join(", ")
         ));
     }
+    // Issue 1436: the acceptance check fails a branch whose commits after its test commit change a
+    // path it protects and calls not approvable; such a head does not go to CI.
+    if let Some((m, _)) =
+        gate::find_manifest(dir, base, sent).map_err(|e| format!("{}; nothing was pushed", e.0))?
+        && m != sent
+    {
+        let refused = gate::after_test_commit_refusals(dir, base, sent).map_err(|e| {
+            format!(
+                "the commits after the test commit cannot be checked against the acceptance \
+                 check's protected paths ({}); nothing was pushed",
+                e.0
+            )
+        })?;
+        if !refused.is_empty() {
+            return Err(format!(
+                "commits after the test commit {} change {}, which the acceptance check protects \
+                 once a test commit is made (declared tests, paths the test commit changed, test \
+                 infrastructure, test files outside tests/common/ and tests/fixtures/, .github/ \
+                 and scripts/acceptance-check.sh), so CI would fail the branch: a declared test \
+                 or a test helper goes in the test commit; any other such change lands first in \
+                 a pull request of its own, before the test commit. Issue 1436; nothing was \
+                 pushed",
+                &m[..m.len().min(12)],
+                refused.join(", ")
+            ));
+        }
+    }
     Ok(())
 }
 
