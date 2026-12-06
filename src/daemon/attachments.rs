@@ -36,9 +36,11 @@ const SECRETARY: &str = "secretary";
 /// Where a copy is written before it is renamed into place.
 const INCOMING: &str = ".incoming";
 
-/// `<state>/attachments`, the folder the copies go to.
+/// `<state>/attachments`, the folder the copies go to, absolute: the secretary reads it from its
+/// own working folder, so a relative state folder is resolved against `makibad`'s.
 pub fn dir(state: &Path) -> PathBuf {
-    state.join("attachments")
+    let to = state.join("attachments");
+    std::path::absolute(&to).unwrap_or(to)
 }
 
 /// The thread that copies; dropping it stops and joins the thread.
@@ -245,5 +247,26 @@ impl Copier {
             let _ = std::fs::remove_file(&part);
         }
         written.map(|()| true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_relative_state_folder_gives_an_absolute_folder_of_copies() {
+        let got = dir(Path::new("rel/state"));
+        assert!(got.is_absolute(), "{}", got.display());
+        assert_eq!(
+            got,
+            std::env::current_dir()
+                .unwrap()
+                .join("rel/state/attachments")
+        );
+        assert_eq!(
+            dir(Path::new("/s/state")),
+            PathBuf::from("/s/state/attachments")
+        );
     }
 }
