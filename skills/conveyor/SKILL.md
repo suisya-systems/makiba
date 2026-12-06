@@ -14,6 +14,7 @@ This skill orders the other skills; it does none of their work. Questions are `m
 
 - Only the person's key approves or resumes a range; `makibad` refuses yours. Never ask the person for their key or to approve "on your behalf"; ask them to run `makiba range approve <id>` in their own shell.
 - Nothing widens an approved range. More Issues, more budget, more at once: a new proposal, approved again by the person; its approval replaces the project's active range (Issue 764).
+- A triage lane (Issue 1430, `docs/design/belt.md` section 12) is the person's alone: you never propose, approve or resume one, and `makibad` refuses you. When the person wants one, you may draft its brief head as a file and tell them the commands to run in their own shell: `makiba range propose --lane triage --project <p> --at-once 1 --budget-tasks <n> --brief-head-file <f>`, then `makiba range approve <id>`. It runs beside the project's range, with one worker on top of `max_concurrent_workers`, and takes only Issues whose `Goal clause` names a clause of the project's goal ledger; an Issue it leaves out as `lane (no goal clause)` goes in once you add the section the person asks for. You may pause or end a lane as any range, and carry its stops as any range's.
 - The merge follows the approval mode, read before every merge (below). The range never stands in for the acceptance gate, and the gate never stands in for the range.
 - Only you run this skill. A worker is one task in one range.
 

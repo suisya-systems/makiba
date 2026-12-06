@@ -42,15 +42,17 @@ pub fn busy(w: &StateWriter) -> Result<usize> {
 pub(super) fn busy_in(c: &rusqlite::Connection) -> rusqlite::Result<usize> {
     // A run counts once, however it is counted. Only a run still `queued` or `in_use` can be
     // waiting on a launch (ponytail: a launch left open on a run that ended is not counted).
+    // A run of a triage lane is on top of `max_concurrent_workers` (Issue 1430): not counted.
     let n: i64 = c.query_row(
         &format!(
             "SELECT count(*) FROM runs r WHERE (r.status = 'in_use' OR {}
              OR (r.status IN ('queued', 'suspended')
              AND EXISTS (SELECT 1 FROM run_launch l WHERE l.run_id = r.id
                          AND l.stage NOT IN ('verified', 'failed') AND {TAKEN})))
-             AND NOT {}",
+             AND NOT {} AND NOT {}",
             super::belt::FIX_DUE,
-            super::belt::WAITING
+            super::belt::WAITING,
+            super::belt::lane_run_sql("r")
         ),
         [],
         |r| r.get(0),
@@ -80,9 +82,9 @@ impl Dispatch {
     }
 
     fn take_one(&self, w: &StateWriter) -> Result<Option<String>> {
-        if busy(w)? >= self.capacity {
-            return Ok(None);
-        }
+        // With the count full, only a run of a triage lane is taken: its worker is on top of
+        // `max_concurrent_workers`, and the belt admitted it by the lane's own count (Issue 1430).
+        let lanes_only = busy(w)? >= self.capacity;
         // The oldest queued run whose newest launch is `planned` and not taken yet; a run that
         // waits only for the person is not launched while it waits.
         let next: Option<(String, String)> = {
@@ -90,10 +92,12 @@ impl Dispatch {
                 "SELECT r.task_id, l.spawn_id FROM runs r
                  JOIN run_launch l ON l.id = (SELECT max(id) FROM run_launch WHERE run_id = r.id)
                  WHERE r.status = 'queued' AND l.stage = 'planned' AND NOT {TAKEN} AND NOT {}
+                   AND (?1 = 0 OR {})
                  ORDER BY r.dispatched_at, r.id LIMIT 1",
-                super::belt::WAITING
+                super::belt::WAITING,
+                super::belt::lane_run_sql("r")
             ))?;
-            let mut rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let mut rows = st.query_map([lanes_only], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.next().transpose()?
         };
         let Some((task, spawn)) = next else {
