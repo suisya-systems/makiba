@@ -95,6 +95,49 @@ pub fn issue_key(
     Ok(key)
 }
 
+/// Whether pending entry `id` is of a step auto mode refused (Issue 1473).
+fn auto_mode_entry(c: &Connection, id: i64) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pending WHERE id = ?1
+                          AND json_extract(context_json, '$.stop_line') = ?2)",
+        params![id, super::auto_refused::LINE],
+        |r| r.get(0),
+    )
+}
+
+/// Issue 1473: why `role` may not answer or withdraw the entry `args` names, of a step auto mode
+/// refused, or `None`: only the person does, and never typed into the worker's terminal, where the
+/// answer would enter the session as the person's own words. (The operator is refused by the
+/// entry's `owner` mark.)
+fn auto_mode_refusal(
+    w: &StateWriter,
+    v: Verb,
+    role: Role,
+    args: &Value,
+) -> rusqlite::Result<Option<String>> {
+    let withdraw = v == Verb::Pending && args["action"] == json!("withdraw");
+    if v != Verb::Answer && !withdraw {
+        return Ok(None);
+    }
+    let Some(id) = args["id"].as_i64() else {
+        return Ok(None);
+    };
+    if !auto_mode_entry(w.conn(), id)? {
+        return Ok(None);
+    }
+    Ok(if role != Role::Person {
+        Some(format!(
+            "pending entry {id} is of a step auto mode refused: only the person answers or withdraws it"
+        ))
+    } else if args["typed"] == json!(true) {
+        Some(format!(
+            "pending entry {id} is of a step auto mode refused: its answer is never typed"
+        ))
+    } else {
+        None
+    })
+}
+
 /// Issue 1201: why the operator may not make the request `v` with `args`, or `None`. The owner
 /// allowed it: `answer` (save an entry the secretary marked as the owner's decision), `range`
 /// `propose`, `pause`, `end` and `skip`, `merge` `hold` and `lift`, `pending` (save withdrawing an
@@ -420,6 +463,16 @@ impl Door {
                 ErrorKind::Denied,
                 message,
                 "the person makes it in their own shell with the person key",
+            ));
+            let _ = record(&w, &actor, verb, &args, idem, &r);
+            return r;
+        }
+        // Issue 1473: whether a step auto mode refused is tried again is the person's alone.
+        if let Some(message) = auto_mode_refusal(&w, v, role, &args).map_err(internal)? {
+            let r = Err(refuse(
+                ErrorKind::Denied,
+                message,
+                "the person answers it with makiba answer in their own shell",
             ));
             let _ = record(&w, &actor, verb, &args, idem, &r);
             return r;
@@ -1533,7 +1586,9 @@ impl Question {
             .execute(
                 "UPDATE pending SET status = 'answered', answer = ?1, answered_by = ?2,
                    answered_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-                 WHERE id = ?3 AND status IN ('open','escalated')",
+                 WHERE id = ?3 AND (status IN ('open','escalated')
+                   OR (status = 'answered' AND answer = 'no' AND ?1 = 'yes'
+                       AND json_extract(context_json, '$.stop_line') = 'auto_mode'))",
                 params![self.answer, actor, self.id],
             )
             .map_err(internal)?;
@@ -1660,7 +1715,19 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
             "tell the person the entry's id; they approve or refuse it in their shell",
         ));
     }
-    if !["open", "escalated"].contains(&status.as_str()) {
+    // Issue 1473: a yes to a step auto mode refused goes to its worker, also after a no.
+    let retry = answer == "yes" && auto_mode_entry(w.conn(), id).map_err(internal)?;
+    let was_no = || -> Result<bool, DoorError> {
+        w.conn()
+            .query_row(
+                "SELECT status = 'answered' AND answer = 'no' FROM pending WHERE id = ?1",
+                [id],
+                |r| Ok(r.get::<_, Option<bool>>(0)?.unwrap_or(false)),
+            )
+            .map_err(internal)
+    };
+    let live = ["open", "escalated"].contains(&status.as_str()) || (retry && was_no()?);
+    if !live {
         return Err(refuse(
             ErrorKind::Conflict,
             format!("pending entry {id} is {status} already"),
@@ -1675,7 +1742,7 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
     // A stop makibad wrote itself (a gate refusal, a budget; belt.md section 5) is answered to
     // the secretary, who acts on it; it may be a stop of a whole range, with no task. So is an
     // entry `makiba up` wrote for the person (Issue 664, `up_needs_person`), which has no run.
-    if belt_stop && kind == "question" {
+    if belt_stop && kind == "question" && !retry {
         return Ok(Some(Question {
             id,
             answer: answer.to_string(),
