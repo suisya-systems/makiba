@@ -42,7 +42,15 @@ pub fn deny(path: &Path, config: &Path, home: &Path, cwd: &Path) -> io::Result<(
         .collect();
     let denied: Vec<String> = grants(&person, config, home, cwd)
         .into_iter()
-        .filter(|g| !kept.iter().any(|k| may_meet(g, k)))
+        .filter(|g| {
+            // A folder of exactly this name is what Claude Code reads on Linux, whatever pattern
+            // the name would make: it is refused unless it meets the secretary's folders itself.
+            let literal = g.is_dir();
+            !kept.iter().any(|k| match literal {
+                true => k.starts_with(g) || g.starts_with(k),
+                false => may_meet(g, k),
+            })
+        })
         .map(|g| g.display().to_string())
         .collect();
     settings["sandbox"]["allowNestedUserNamespaces"] = false.into();
@@ -254,6 +262,37 @@ mod tests {
         assert_eq!(
             got["sandbox"]["filesystem"]["denyWrite"],
             json!([root.join("links"), root.join("private")])
+        );
+    }
+
+    /// A folder whose name is a pattern the secretary's folder matches is denied when it is there,
+    /// and a pattern that names no folder is not; nor is such a folder that holds the secretary's.
+    #[test]
+    fn a_folder_named_like_a_pattern_is_denied_only_when_it_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(dir.path()).unwrap();
+        for f in ["secretary", "sec*", "[r-t]ecretary", "own*/secretary"] {
+            std::fs::create_dir_all(home.join(f)).unwrap();
+        }
+        let grants = [
+            "~/sec*",
+            "~/[r-t]ecretary/**",
+            "~/own*",
+            "~/*",
+            "~/se*",
+            "~/secretar?",
+        ];
+        let person = json!({"sandbox": {"filesystem": {"allowWrite": grants}}});
+        std::fs::write(home.join("settings.json"), person.to_string()).unwrap();
+        let file = home.join("prepared.json");
+        let own = [home.join("secretary"), home.join("own*/secretary")];
+        let prepared = json!({"sandbox": {"filesystem": {"allowWrite": own}}});
+        std::fs::write(&file, prepared.to_string()).unwrap();
+        deny(&file, &home, &home, &home).unwrap();
+        let got: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(
+            got["sandbox"]["filesystem"]["denyWrite"],
+            json!([home.join("sec*"), home.join("[r-t]ecretary")])
         );
     }
 }
