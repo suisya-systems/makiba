@@ -17,6 +17,7 @@ use serde_json::Value;
 use std::io::Read;
 use std::process::ExitCode;
 
+pub mod auto_refused;
 pub mod conversation_language;
 pub mod deny_base;
 pub mod deny_dangerous_git;
@@ -170,13 +171,17 @@ pub fn main(args: &[String]) -> ExitCode {
     if name == Some("conversation-language") {
         return conversation_language::main();
     }
+    // The record of a step auto mode refused (Issue 1473) prints nothing and never refuses.
+    if name == Some("auto-refused") {
+        return auto_refused::main();
+    }
     let Some(&(_, hook)) = HOOKS.iter().find(|(n, _)| Some(*n) == name) else {
         let names: Vec<&str> = HOOKS
             .iter()
             .map(|(n, _)| *n)
             .chain(git_hook::NAMES)
             .chain([git_hook::FLAG_HOOK])
-            .chain(["premise-check", "conversation-language"])
+            .chain(["premise-check", "conversation-language", "auto-refused"])
             .collect();
         eprintln!("usage: makiba hook <{}>", names.join("|"));
         return ExitCode::from(2);
