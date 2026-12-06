@@ -39,7 +39,11 @@ pub fn deny(path: &Path, config: &Path, home: &Path, cwd: &Path) -> io::Result<(
         .collect();
     let denied: Vec<String> = grants(&person, config, home, cwd)
         .into_iter()
-        .filter(|g| !kept.iter().any(|k| k.starts_with(g) || g.starts_with(k)))
+        .filter_map(|places| {
+            places
+                .into_iter()
+                .find(|g| !kept.iter().any(|k| may_meet(g, k)))
+        })
         .map(|g| g.display().to_string())
         .collect();
     settings["sandbox"]["allowNestedUserNamespaces"] = false.into();
@@ -66,8 +70,12 @@ fn strings<'a>(v: &'a Value, pointer: &str) -> impl Iterator<Item = &'a str> {
     list.into_iter().flatten().filter_map(Value::as_str)
 }
 
-/// Every place `person` opens for writing, resolved as Claude Code reads its spelling.
-fn grants(person: &Value, config: &Path, home: &Path, cwd: &Path) -> Vec<PathBuf> {
+/// The characters Claude Code's sandbox reads as a pattern.
+const WILD: [char; 4] = ['*', '?', '[', ']'];
+
+/// Every write grant of `person`, resolved as Claude Code reads its spelling, as the places to
+/// deny for it, the widest first.
+fn grants(person: &Value, config: &Path, home: &Path, cwd: &Path) -> Vec<Vec<PathBuf>> {
     let top = Path::new("/");
     let sandbox = strings(person, "/sandbox/filesystem/allowWrite").map(|s| (s, top, config));
     let added = strings(person, "/permissions/additionalDirectories").map(|s| (s, top, cwd));
@@ -78,14 +86,13 @@ fn grants(person: &Value, config: &Path, home: &Path, cwd: &Path) -> Vec<PathBuf
     sandbox
         .chain(added)
         .chain(rules)
-        .flat_map(|(s, root, relative)| places(s, home, root, relative))
+        .map(|(s, root, relative)| places(s, home, root, relative))
         .collect()
 }
 
-/// The folders or files `spelling` opens: `~` in `home`, `//x` absolute, `/x` in `root`, anything
-/// else in `relative`. A pattern counts as the folder before its first wildcard, at least as wide
-/// as the grant. A bracket is a wildcard or part of a name: Claude Code reads both, so both are
-/// given.
+/// What `spelling` opens: `~` in `home`, `//x` absolute, `/x` in `root`, anything else in
+/// `relative`. A pattern is the folder before its first wildcard, or else the pattern itself,
+/// which Claude Code reads in `denyWrite` as it read it in the grant.
 fn places(spelling: &str, home: &Path, root: &Path, relative: &Path) -> Vec<PathBuf> {
     let (from, rest) = if let Some(r) = spelling.strip_prefix("//") {
         (Path::new("/"), r)
@@ -98,26 +105,48 @@ fn places(spelling: &str, home: &Path, root: &Path, relative: &Path) -> Vec<Path
     } else {
         (relative, spelling)
     };
-    let before = |wild: &[char]| {
-        let plain = rest
-            .split('/')
-            .filter(|c| !c.is_empty())
-            .take_while(|c| !c.contains(wild));
-        resolve(&from.join(plain.collect::<PathBuf>()))
+    let names: Vec<&str> = rest.split('/').filter(|c| !c.is_empty()).collect();
+    let plain = names.iter().take_while(|c| !c.contains(WILD));
+    let folder = resolve(&from.join(plain.collect::<PathBuf>()));
+    let whole = match names.split_last() {
+        Some((&"**", before)) => before,
+        _ => &names[..],
     };
-    let mut out = vec![before(&['*', '?']), before(&['*', '?', '[', ']'])];
-    out.dedup();
-    out
+    let pattern = resolve(&from.join(whole.iter().collect::<PathBuf>()));
+    vec![folder, pattern]
+}
+
+/// Whether the place `grant`, which may be a pattern, can be, hold or be inside the folder `own`:
+/// no only when one of their names cannot be the same.
+fn may_meet(grant: &Path, own: &Path) -> bool {
+    for (g, o) in grant.components().zip(own.components()) {
+        let (g, o) = (
+            g.as_os_str().to_string_lossy(),
+            o.as_os_str().to_string_lossy(),
+        );
+        if g.contains("**") {
+            return true;
+        }
+        let same = match (g.find(WILD), g.rfind(WILD)) {
+            (Some(a), Some(b)) => g == o || o.starts_with(&g[..a]) && o.ends_with(&g[b + 1..]),
+            _ => g == o,
+        };
+        if !same {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A folder whose name holds brackets, beside the secretary's under the home folder: the
-    /// folder itself is denied, however it is opened, and the home folder is not.
+    /// A name with brackets, or a pattern, beside the secretary's folder under the home folder: it
+    /// is denied as it is, however it is opened; the home folder, and a pattern that the
+    /// secretary's folder may match, are not.
     #[test]
-    fn a_name_with_brackets_or_braces_is_denied_as_it_is() {
+    fn a_pattern_beside_the_secretarys_folder_is_denied_as_it_is() {
         let dir = tempfile::tempdir().unwrap();
         let home = std::fs::canonicalize(dir.path()).unwrap();
         let own = home.join("secretary");
@@ -125,7 +154,9 @@ mod tests {
         let file = home.join("prepared.json");
         std::fs::create_dir_all(&config).unwrap();
         let person = json!({
-            "sandbox": {"filesystem": {"allowWrite": ["~/opened[1]", "~/braced{1}"]}},
+            "sandbox": {"filesystem": {"allowWrite": [
+                "~/opened[1]", "~/braced{1}", "~/private*", "~/*/deep", "~/sec*", "~/*tary/in", "~/**/x",
+            ]}},
             "permissions": {
                 "additionalDirectories": ["~/added[1]"],
                 "allow": ["Edit(~/edited[1]/**)"],
@@ -137,10 +168,16 @@ mod tests {
         deny(&file, &config, &home, &own).unwrap();
         deny(&file, &config, &home, &own).unwrap();
         let got: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        let want: Vec<PathBuf> = ["opened[1]", "braced{1}", "added[1]", "edited[1]"]
-            .iter()
-            .map(|n| home.join(n))
-            .collect();
+        let want: Vec<PathBuf> = [
+            "opened[1]",
+            "braced{1}",
+            "private*",
+            "added[1]",
+            "edited[1]",
+        ]
+        .iter()
+        .map(|n| home.join(n))
+        .collect();
         assert_eq!(got["sandbox"]["filesystem"]["denyWrite"], json!(want));
     }
 }
