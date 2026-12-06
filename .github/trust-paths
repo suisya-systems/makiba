@@ -1,0 +1,62 @@
+# The trust boundaries of this repository (Issue 1422, docs/design/design-auto-approval.md).
+#
+# makibad approves a design itself only when none of the files its note lists is here (or under a
+# folder here, written with a trailing /), nor under .github/ or .claude/, nor .mcp.json, nor an
+# existing test; and the push refuses a branch of such a task that changes one. One path or
+# folder per line; any other line makes the whole list unreadable, and then every design goes to
+# the person. This file is under .github/, so a change of it is itself a trust boundary.
+
+# Build and dependencies
+Cargo.toml
+Cargo.lock
+rust-toolchain.toml
+build.rs
+src/build.rs
+
+# Scripts, tools, the agents' rules and skills, the lines
+scripts/
+tools/
+roles/
+skills/
+docs/design/lines.md
+tests/common/
+
+# Keys, the sandbox, settings, hooks, the database, the command line
+src/base/
+src/hooks/
+src/db/
+src/agents/
+src/spec.rs
+src/lines.rs
+src/cli.rs
+src/main.rs
+src/up.rs
+src/restart.rs
+src/transport.rs
+
+# The merge gate, the acceptance checker, merges, the push and fetch path, the review, the person's
+# call, the belt, and this approval
+src/daemon/mod.rs
+src/daemon/door.rs
+src/daemon/gate.rs
+src/daemon/merge.rs
+src/daemon/auto_merge.rs
+src/daemon/required_checks.rs
+src/daemon/ready.rs
+src/daemon/landing.rs
+src/daemon/prwatch.rs
+src/daemon/behind.rs
+src/daemon/push.rs
+src/daemon/run_repo.rs
+src/daemon/project.rs
+src/daemon/snapshot.rs
+src/daemon/prepare.rs
+src/daemon/launch.rs
+src/daemon/close.rs
+src/daemon/person_key.rs
+src/daemon/approval_key_log.rs
+src/daemon/review.rs
+src/daemon/review_rules.rs
+src/daemon/call.rs
+src/daemon/belt.rs
+src/daemon/design_approval.rs

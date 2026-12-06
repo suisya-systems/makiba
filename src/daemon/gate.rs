@@ -1688,7 +1688,7 @@ pub fn diff_stat(
 
 /// A file under a folder `tests`: what the gate reports when a pull request edits it without
 /// declaring it. Unit tests in a Rust source file are read by `unit_tests_edited` (Issue 694).
-fn is_test(path: &str) -> bool {
+pub(crate) fn is_test(path: &str) -> bool {
     path.starts_with("tests/") || path.contains("/tests/")
 }
 
