@@ -39,6 +39,11 @@ ready.no_goal	ゴールなし
 ready.goal	ゴール {x}
 ready.size	規模 {x}
 ready.size_estimated	規模 {x}（見積もり）
+ready.why.priority_high	優先度 高
+ready.why.priority_medium	優先度 中
+ready.why.priority_low	優先度 低
+ready.why.recent_merge	最近のマージの続き
+ready.why.line_not_read	読めなかった待ち先の行: {x}
 ready.none	着手できる Issue はありません
 ready.check_failed	前回の GitHub 確認に失敗
 ready.no_check	まだ確認していません

@@ -216,6 +216,11 @@ The table is the English column of the wording table of 2.2: one key per thing s
 | `ready.no_goal` | no goal | `clause_id` null | Each ready Issue | |
 | `ready.goal` | goal ID | `next_work.candidates[].clause_id`, the id of the goal clause as written in the project's goal ledger (`src/daemon/triage.rs`), shown as written ("goal G1") | Each ready Issue | |
 | `ready.size` | size S / M / L (estimate) | `size`, `size_estimated` | Each ready Issue | |
+| `ready.why.priority_high` | priority high | `next_work.candidates[].why_facts.priority` `high` (Issue 1540). The reason beside a ready Issue is these parts and the size joined with a middle dot; without readable facts it is `why` as recorded | Each ready Issue | |
+| `ready.why.priority_medium` | priority medium | `why_facts.priority` `medium` | Each ready Issue | |
+| `ready.why.priority_low` | priority low | `why_facts.priority` `low` | Each ready Issue | |
+| `ready.why.recent_merge` | follows a recent merge | `why_facts.recent_merge` | Each ready Issue | |
+| `ready.why.line_not_read` | a line about what it waits for was not read: LINE | `why_facts.lines_not_read[]`, the line shown as written | Each ready Issue | |
 | `ready.none` | No Issue is ready to start | `next_work.status` `no_candidates` | Left column | |
 | `ready.check_failed` | The last check of GitHub failed | `next_work.status` `error` | Left column, "Failures" | |
 | `ready.no_check` | No check has been made yet | `next_work` null | Left column | |
