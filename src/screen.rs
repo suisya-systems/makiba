@@ -17,11 +17,9 @@
 
 use crate::daemon::language;
 use crate::daemon::prwatch::parse_time;
+pub use crate::words::Words;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet};
-
-const EN: &str = include_str!("../roles/locale/screen/en.tsv");
-const JA: &str = include_str!("../roles/locale/screen/ja.tsv");
 
 /// The version of the JSON `makiba screen` prints (Issue 939): every output carries it as
 /// `interface`, and a frame outside the binary draws only the version it was written for. Raised
@@ -60,56 +58,6 @@ const RULES: [(&str, &str); 11] = [
     ("binary_replaced", "fail.replaced"),
     ("holding_unreadable", "fail.unreadable_folder"),
 ];
-
-fn parse(text: &'static str) -> Vec<(&'static str, &'static str)> {
-    text.lines()
-        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
-        .filter_map(|l| l.split_once('\t'))
-        .collect()
-}
-
-/// The wording of one display language over English.
-pub struct Words {
-    lang: String,
-    chosen: Vec<(&'static str, &'static str)>,
-    en: Vec<(&'static str, &'static str)>,
-}
-
-impl Words {
-    /// `ja`: the Japanese table over English; any other code: English.
-    pub fn new(lang: &str) -> Words {
-        let chosen = if lang == "ja" { parse(JA) } else { Vec::new() };
-        Words {
-            lang: lang.to_string(),
-            chosen,
-            en: parse(EN),
-        }
-    }
-
-    /// The keys of the table of `lang` (English for any code but `ja`).
-    pub fn keys(lang: &str) -> Vec<&'static str> {
-        let t = if lang == "ja" { parse(JA) } else { parse(EN) };
-        t.into_iter().map(|(k, _)| k).collect()
-    }
-
-    /// The wording of `key`: the chosen language's, else English, else the key itself.
-    pub fn get(&self, key: &str) -> String {
-        self.chosen
-            .iter()
-            .chain(self.en.iter())
-            .find(|(k, _)| *k == key)
-            .map_or_else(|| key.to_string(), |(_, t)| t.to_string())
-    }
-
-    /// `get(key)` with each `{name}` replaced by its value.
-    pub fn fill(&self, key: &str, vals: &[(&str, String)]) -> String {
-        let mut s = self.get(key);
-        for (name, v) in vals {
-            s = s.replace(&format!("{{{name}}}"), v);
-        }
-        s
-    }
-}
 
 fn n(v: impl ToString) -> (&'static str, String) {
     ("n", v.to_string())
@@ -794,7 +742,8 @@ fn top(c: &Ctx, rows: &[Value]) -> Value {
 
 /// Issue 1533: the five texts of a question makibad wrote itself, in `w`'s language, from the
 /// case and values of `plain.fixed` (`pending::PendingContext::own`; Issue 1553: for a worker's
-/// prompt, `status_local`).
+/// prompt, `status_local`). Issue 1552: a merge entry's case has no recommendation, so its
+/// `recommend` and `why` are null.
 pub(crate) fn own_words(w: &Words, plain: &mut Value) {
     let fixed = plain["fixed"].clone();
     let case = fixed["case"].as_str().unwrap_or_default();
@@ -807,12 +756,37 @@ pub(crate) fn own_words(w: &Words, plain: &mut Value) {
         })
         .collect();
     // A command to type is not a word of the screen: it is built here, as the controls' lines are.
-    if case == "pause" {
-        values.push(("cmd", format!("makiba range resume {}", fixed["n"])));
+    match case {
+        "pause" => values.push(("cmd", format!("makiba range resume {}", fixed["n"]))),
+        "merge" | "merge_sign" => {
+            values.push(("cmd", format!("makiba merge refuse {}", fixed["id"])));
+        }
+        _ => {}
     }
+    let merge = matches!(case, "merge" | "merge_sign" | "hand");
     for part in crate::pending::PLAIN_PARTS {
-        plain[part] = json!(w.fill(&format!("own.{case}.{part}"), &values));
+        plain[part] = if merge && matches!(part, "recommend" | "why") {
+            Value::Null
+        } else {
+            json!(w.fill(&format!("own.{case}.{part}"), &values))
+        };
     }
+}
+
+/// Issue 1552: what yes and no do of the merge entry `p`, in `w`'s language, put into `out` as
+/// `if_yes_words` and `if_no_words`; both null when the entry has no plain words. The model gives
+/// no merge command before the typed id, so the refusal of a merge to approve is said without the
+/// command `makiba status` shows (`own.<case>.if_no_screen`).
+fn yes_no_words(w: &Words, p: &Value, out: &mut Value) {
+    let mut plain = p["plain"].clone();
+    if plain["fixed"].is_object() {
+        own_words(w, &mut plain);
+        if let Some(case @ ("merge" | "merge_sign")) = plain["fixed"]["case"].as_str() {
+            plain["if_no"] = json!(w.get(&format!("own.{case}.if_no_screen")));
+        }
+    }
+    out["if_yes_words"] = plain["if_yes"].clone();
+    out["if_no_words"] = plain["if_no"].clone();
 }
 
 /// Issue 1529: an answer entry whose question is also kept in plain words shows those, with the
@@ -1022,9 +996,11 @@ fn merges(c: &Ctx) -> Value {
             );
             // Issue 1469: the words name the merge; the key stays, which the screen checks.
             approve["words"] = json!(c.w.get("merge.approve"));
+            let mut card = merge_card(c, m, words);
+            yes_no_words(c.w, p, &mut card);
             let mut entry = json!({
                 "row": row,
-                "card": merge_card(c, m, words),
+                "card": card,
                 "id": p["id"], "task_id": p["task_id"], "project": project,
                 "repo": m["repo"], "pr": m["pr"], "head": m["head"], "method": m["method"],
                 "verdict": m["verdict"], "reason": m["reason"], "warnings": m["warnings"],
@@ -1177,6 +1153,7 @@ fn hand_merges(c: &Ctx) -> Vec<Value> {
                 "age_s": c.age_s(&p["created_at"]),
             });
             add_words(&mut entry, words, &original);
+            yes_no_words(c.w, p, &mut entry);
             entry
         })
         .collect()
