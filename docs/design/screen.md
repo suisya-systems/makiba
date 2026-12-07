@@ -392,6 +392,8 @@ The table is the English column of the wording table of 2.2: one key per thing s
 | `own.tests.*`, `own.test_files.*` | the same five | A stop of line `tests`; `test_files` has `helpers`; the files stay in view | Answer card, `makiba status` | |
 | `own.ahead.*` | the same five | A stop of line `decision` with `ahead_issue`, which is `{n}` | Answer card, `makiba status` | |
 | `own.auto.*`, `own.auto_again.*` | the same five | A stop of line `auto_mode`; `auto_again` has `again`; the question as asked, with the whole step, stays in view | Answer card, `makiba status` | |
+| `own.merge.*`, `own.merge_sign.*` | `.question`, `.if_yes`, `.if_no`, `.if_no_screen` of each case, as `en.tsv` has them (Issue 1552) | A merge entry that is not by hand and holds its printed `text`; `merge_sign` has `approval`; `{pr}` is `owner/name#number`, `{cmd}` is `makiba merge refuse <id>`, built by the code. `.if_no_screen` is `.if_no` without the command: the model gives no merge command before the typed id | `makiba status`; `merges[].card` has `.if_yes` and `.if_no_screen` | |
+| `own.hand.*` | the same three | A hand-merge request with a known `cause` | `makiba status`; `.if_yes`, `.if_no` also `hand_merges[]` | |
 
 ### 2.5 The visual system
 
@@ -954,6 +956,8 @@ Since Issue 1492, at interface 2, an entry of `projects` counts what needs the p
 Since Issue 1508, at interface 2, `merges_words` stands beside `merges`, also when that list is empty: the words of the merge confirmation in the model's language, eight strings under `pull_request`, `head`, `method`, `verdict`, `warnings`, `no_warnings`, `cancel` and `send`, each from the key `merge.confirm.<name>`. Declared test: `tests/screen_merge_confirm_words_1508.rs`.
 
 Since Issue 1522, at interface 2, `conv.words` also sends the words of the panel's failures, `open_failed`, `press_failed`, `size_max` and `several`, each from the key `conv.<name>`, fixed strings in both forms of the secretary's line. Declared test: `tests/screen_conv_failure_words_1522.rs`.
+
+Since Issue 1552, at interface 2, `merges[].card` and each entry of `hand_merges` also send `if_yes_words` and `if_no_words`: what approving and refusing (by hand: merging and not merging) do, in the model's language, from the keys `own.merge.*`, `own.merge_sign.*` and `own.hand.*`; both null when the entry has no plain words (`pending[].plain`). A merge's `if_no_words` is `.if_no_screen`, without the refuse command that `makiba status` shows. They are words only: no control and no line is added, and no approval binds them. Declared test: `tests/merge_words_1552.rs`.
 
 Departures from the sections above, decided with the design review and the secretary's answers of 2026-11-26 and 2026-11-27:
 

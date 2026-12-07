@@ -322,3 +322,14 @@ own.auto_again.if_yes	窓口が新しいタスクを始め、このタスクを�
 own.auto_again.if_no	作業を残したまま、タスクは止まったままになります。
 own.auto_again.recommend	推奨はありません。
 own.auto_again.why	止められた理由は、makiba には分かりません。
+own.merge.question	{pr} をマージしますか?
+own.merge.if_yes	makiba がもう一度確認してから、マージするか GitHub のマージキューに入れます。確認で新しい指摘が出た場合や、確認か GitHub で断られた場合は、何もマージされません。
+own.merge.if_no	何もマージされません。窓口には、指示がない限りこのバージョンについて改めて尋ねないよう伝えます。断るには: {cmd}
+own.merge.if_no_screen	何もマージされません。窓口には、指示がない限りこのバージョンについて改めて尋ねないよう伝えます。
+own.merge_sign.question	{pr} を署名つきでマージしますか?
+own.merge_sign.if_yes	変更の内容上、必須の確認の一つに合格できなかったため、承認用の鍵で署名します。その後、窓口が確認をやり直させ、合格すれば、改めて尋ねることなくマージできるようになります。署名がもう必要ないと makiba が判断した場合は、承認するとすぐにマージされます。
+own.merge_sign.if_no	何もマージされません。窓口には、指示がない限りこのバージョンについて改めて尋ねないよう伝えます。断るには: {cmd}
+own.merge_sign.if_no_screen	何もマージされません。窓口には、指示がない限りこのバージョンについて改めて尋ねないよう伝えます。
+own.hand.question	{pr} はご自身で GitHub でマージしてください。
+own.hand.if_yes	マージすれば自動で次に進みます。
+own.hand.if_no	何もマージされません。この依頼には回答できません。この変更を取り込まない場合は、窓口に伝えてください。

@@ -754,7 +754,8 @@ fn top(c: &Ctx, rows: &[Value]) -> Value {
 }
 
 /// Issue 1533: the five texts of a question makibad wrote itself, in `w`'s language, from the
-/// case and values of `plain.fixed` (`pending::PendingContext::own`).
+/// case and values of `plain.fixed` (`pending::PendingContext::own`). Issue 1552: a merge entry's
+/// case has no recommendation, so its `recommend` and `why` are null.
 pub(crate) fn own_words(w: &Words, plain: &mut Value) {
     let fixed = plain["fixed"].clone();
     let case = fixed["case"].as_str().unwrap_or_default();
@@ -767,12 +768,37 @@ pub(crate) fn own_words(w: &Words, plain: &mut Value) {
         })
         .collect();
     // A command to type is not a word of the screen: it is built here, as the controls' lines are.
-    if case == "pause" {
-        values.push(("cmd", format!("makiba range resume {}", fixed["n"])));
+    match case {
+        "pause" => values.push(("cmd", format!("makiba range resume {}", fixed["n"]))),
+        "merge" | "merge_sign" => {
+            values.push(("cmd", format!("makiba merge refuse {}", fixed["id"])));
+        }
+        _ => {}
     }
+    let merge = matches!(case, "merge" | "merge_sign" | "hand");
     for part in crate::pending::PLAIN_PARTS {
-        plain[part] = json!(w.fill(&format!("own.{case}.{part}"), &values));
+        plain[part] = if merge && matches!(part, "recommend" | "why") {
+            Value::Null
+        } else {
+            json!(w.fill(&format!("own.{case}.{part}"), &values))
+        };
     }
+}
+
+/// Issue 1552: what yes and no do of the merge entry `p`, in `w`'s language, put into `out` as
+/// `if_yes_words` and `if_no_words`; both null when the entry has no plain words. The model gives
+/// no merge command before the typed id, so the refusal of a merge to approve is said without the
+/// command `makiba status` shows (`own.<case>.if_no_screen`).
+fn yes_no_words(w: &Words, p: &Value, out: &mut Value) {
+    let mut plain = p["plain"].clone();
+    if plain["fixed"].is_object() {
+        own_words(w, &mut plain);
+        if let Some(case @ ("merge" | "merge_sign")) = plain["fixed"]["case"].as_str() {
+            plain["if_no"] = json!(w.get(&format!("own.{case}.if_no_screen")));
+        }
+    }
+    out["if_yes_words"] = plain["if_yes"].clone();
+    out["if_no_words"] = plain["if_no"].clone();
 }
 
 /// Issue 1529: an answer entry whose question is also kept in plain words shows those, with the
@@ -978,9 +1004,11 @@ fn merges(c: &Ctx) -> Value {
             );
             // Issue 1469: the words name the merge; the key stays, which the screen checks.
             approve["words"] = json!(c.w.get("merge.approve"));
+            let mut card = merge_card(c, m);
+            yes_no_words(c.w, p, &mut card);
             let mut entry = json!({
                 "row": row,
-                "card": merge_card(c, m),
+                "card": card,
                 "id": p["id"], "task_id": p["task_id"], "project": project,
                 "repo": m["repo"], "pr": m["pr"], "head": m["head"], "method": m["method"],
                 "verdict": m["verdict"], "reason": m["reason"], "warnings": m["warnings"],
@@ -1118,13 +1146,15 @@ fn hand_merges(c: &Ctx) -> Vec<Value> {
                 json!(c.w.get("place.needs_you")),
                 Value::Null,
             );
-            json!({
+            let mut entry = json!({
                 "row": row,
                 "id": p["id"], "task_id": p["task_id"], "project": project,
                 "repo": m["repo"], "pr": m["pr"], "title": title, "head": m["head"],
                 "link": link, "cause": m["cause"], "reason": reason,
                 "age_s": c.age_s(&p["created_at"]),
-            })
+            });
+            yes_no_words(c.w, p, &mut entry);
+            entry
         })
         .collect()
 }
