@@ -84,6 +84,11 @@ struct Before {
     /// Issue 1422: the task's one design approval is makibad's (`design_approval::makibad_only`):
     /// its branch's changes are judged before they go (`design_approval::push_refusal`).
     makibad_approved: bool,
+    /// Issue 1487: the merge approval mode is `acceptance`.
+    acceptance: bool,
+    /// Issue 1487: the head of the task's newest passed diff review, when that review was asked to
+    /// check a refactor-only claim and found no blocker.
+    refactor_reviewed: Option<String>,
 }
 
 impl Before {
@@ -104,7 +109,16 @@ impl Before {
         for (repo, pr) in &prs {
             failed.extend(super::door::failed_heads(c, repo, *pr)?);
         }
+        let refactor_reviewed = super::door::newest_diff_review(c, task, true)?
+            .map(|(_, r)| r)
+            .filter(|r| {
+                r["refactor_claimed"] == json!(true)
+                    && r["findings"]["blocker"].as_i64().unwrap_or(0) == 0
+            })
+            .and_then(|r| r["head"].as_str().map(str::to_string));
         Ok(Before {
+            acceptance: gate::merge_approval_mode() == "acceptance",
+            refactor_reviewed,
             default_branch,
             failed,
             design: design_wait(c, task)?,
@@ -269,6 +283,159 @@ fn before_ci(dir: &Path, j: &Job, base: &str, sent: &str) -> std::result::Result
     Ok(())
 }
 
+/// Issue 1487: the build and dependency manifests and lock files (by file name, in any folder)
+/// that the first push's check takes for a change no test can be expected to cover.
+const MANIFESTS: &[&str] = &[
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    "package.json",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "pyproject.toml",
+    "requirements.txt",
+    "poetry.lock",
+    "uv.lock",
+    "go.mod",
+    "go.sum",
+];
+
+/// Issue 1487: the first push of a branch is refused while the branch lacks a test placed first
+/// (`untested`) and the base's CI runs on pull requests: once pushed, the order cannot be mended.
+/// An early warning, not the bound (the merge gate is): what cannot be read lets the push through.
+fn first_push(dir: &Path, j: &Job, base: &str, sent: &str) -> std::result::Result<(), String> {
+    let Some(why) = untested(dir, j, base, sent) else {
+        return Ok(());
+    };
+    if !ci_on_pull_requests(dir, base).unwrap_or(false) || at_origin(dir, &j.branch).unwrap_or(true)
+    {
+        return Ok(());
+    }
+    Err(format!("{why} Line L-K9, Issue 1487; nothing was pushed"))
+}
+
+/// Why the branch at `sent` lacks a test placed first: it declares one in a commit that is not its
+/// first (the merge gate refuses that under either mode); or, under `acceptance`, it declares none
+/// and changes a file a test could cover (not a document, a test, `.github/` or a manifest), and
+/// is not a refactor-only change its diff review checked.
+fn untested(dir: &Path, j: &Job, base: &str, sent: &str) -> Option<String> {
+    let mend = "the order cannot be mended once it is pushed: send the worker back to the section \
+                Test first of its rules";
+    if let Some((m, _)) = gate::find_manifest(dir, base, sent).ok()? {
+        let e = gate::check_first(dir, &m, base, sent).err()?;
+        return Some(format!("{}, and {mend}.", e.0));
+    }
+    if !j.before.acceptance {
+        return None;
+    }
+    let file = gate::own_paths(dir, base, sent)
+        .ok()?
+        .into_iter()
+        .find(|p| {
+            let name = p.rsplit('/').next().unwrap_or(p);
+            !(p.ends_with(".md")
+                || ["docs/", "tests/", ".github/"]
+                    .iter()
+                    .any(|d| p.starts_with(d))
+                || MANIFESTS.contains(&name))
+        })?;
+    // The head the review read, or one past it by clean merges of the base alone, as the gate
+    // carries a review.
+    let reviewed = j.before.refactor_reviewed.as_deref().is_some_and(|read| {
+        gate::descends(dir, read, sent)
+            && gate::after_review(dir, base, read, sent).is_ok_and(|(_, others)| others.is_empty())
+    });
+    if reviewed
+        && gate::refactor_declared(dir, base, sent).is_some()
+        && gate::leaves_github(dir, base, sent)
+    {
+        return None;
+    }
+    Some(format!(
+        "the branch declares no acceptance test ({}) and changes {file}, which a test could cover, \
+         so the merge gate would not land it by itself, and {mend}, which also says what a change \
+         that alters no behaviour carries instead. If no test of the change can fail first, tell \
+         the person.",
+        gate::TRAILER
+    ))
+}
+
+/// Whether a workflow at `base` runs on pull requests (`on_pull_request`).
+fn ci_on_pull_requests(dir: &Path, base: &str) -> std::result::Result<bool, String> {
+    let files = git(
+        dir,
+        &["ls-tree", "-z", "--name-only", base, ".github/workflows/"],
+    )?;
+    for f in files
+        .split('\0')
+        .filter(|f| f.ends_with(".yml") || f.ends_with(".yaml"))
+    {
+        if on_pull_request(&git(dir, &["show", &format!("{base}:{f}")])?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the workflow file `text` has the trigger `pull_request` in one of these forms, comments
+/// left out: a line `on:` at column 0 with the value `pull_request` or a `[...]` list on that line
+/// holding it; or one with no value and, in the indented block below it, at the indent of the
+/// block's first line, `pull_request:` or `- pull_request`. No YAML parser: any other spelling is
+/// no, which holds nothing.
+fn on_pull_request(text: &str) -> bool {
+    let code = |l: &str| -> String {
+        let end = l
+            .char_indices()
+            .find(|(i, c)| *c == '#' && (*i == 0 || l[..*i].ends_with([' ', '\t'])))
+            .map_or(l.len(), |(i, _)| i);
+        l[..end].trim_end().to_string()
+    };
+    let lines: Vec<String> = text.lines().map(code).filter(|l| !l.is_empty()).collect();
+    let Some((at, value)) = lines.iter().enumerate().find_map(|(i, l)| {
+        ["on:", "\"on\":", "'on':"]
+            .iter()
+            .find_map(|k| l.strip_prefix(k))
+            .filter(|v| v.is_empty() || v.starts_with(' '))
+            .map(|v| (i, v.trim()))
+    }) else {
+        return false;
+    };
+    let named = |t: &str| t.trim().trim_matches(['"', '\'']) == "pull_request";
+    if !value.is_empty() {
+        return named(value)
+            || value
+                .strip_prefix('[')
+                .and_then(|v| v.strip_suffix(']'))
+                .is_some_and(|v| v.split(',').any(named));
+    }
+    let indent = |l: &str| l.len() - l.trim_start_matches(' ').len();
+    let block = &lines[at + 1..];
+    let first = block.first().map_or(0, |l| indent(l));
+    first > 0
+        && block
+            .iter()
+            .take_while(|l| indent(l) > 0)
+            .filter(|l| indent(l) == first)
+            .any(|l| match l.trim().strip_prefix("- ") {
+                Some(item) => named(item),
+                None => l
+                    .trim()
+                    .strip_prefix("pull_request:")
+                    .is_some_and(|v| v.is_empty() || v.starts_with(' ')),
+            })
+}
+
+/// Whether `branch` is already where `push_head` sends it.
+fn at_origin(dir: &Path, branch: &str) -> std::result::Result<bool, String> {
+    let full = format!("refs/heads/{branch}");
+    let refs = remote(dir, &["ls-remote", "--heads", &push_url(dir)?, &full])?;
+    Ok(refs
+        .lines()
+        .any(|l| l.split_whitespace().nth(1) == Some(full.as_str())))
+}
+
 /// What a thread did.
 enum Done {
     /// `push`: the head pushed, and whether it is the branch's test commit alone (Issue 654).
@@ -382,6 +549,7 @@ fn work(places: &Places, j: &Job) -> Outcome {
                 }
             };
             before_ci(&repo, j, &base, &sent)?;
+            first_push(&repo, j, &base, &sent)?;
             approved_changes(&repo, j, &base, &sent)?;
             // Issue 654: whether what is sent is the branch's test commit alone (with `head` or
             // not): the run's fix is then due, and it keeps counting (`belt::FIX_DUE`). A read
@@ -513,11 +681,8 @@ fn remote(dir: &Path, args: &[&str]) -> std::result::Result<String, String> {
     })
 }
 
-/// Issue 231: what pushing `head` would send (every object it reaches that no branch or tag of
-/// the remote reaches, as the remote itself says), read with the pre-commit hook's scanner: each
-/// new blob raw and each new commit's message. A match refuses naming the commit, the file, the
-/// line and the shape, never the text. Anything that cannot be read refuses too.
-fn scan(dir: &Path, head: &str) -> std::result::Result<(), String> {
+/// The one URL `push origin` sends to, as it is; what cannot be told refuses.
+fn push_url(dir: &Path) -> std::result::Result<String, String> {
     let urls = remote(dir, &["remote", "get-url", "--push", "--all", "origin"])?;
     let mut urls = urls.lines();
     let (Some(url), None) = (urls.next(), urls.next()) else {
@@ -535,7 +700,16 @@ fn scan(dir: &Path, head: &str) -> std::result::Result<(), String> {
                 .into(),
         );
     }
-    let refs = remote(dir, &["ls-remote", "--heads", "--tags", url])?;
+    Ok(url.to_string())
+}
+
+/// Issue 231: what pushing `head` would send (every object it reaches that no branch or tag of
+/// the remote reaches, as the remote itself says), read with the pre-commit hook's scanner: each
+/// new blob raw and each new commit's message. A match refuses naming the commit, the file, the
+/// line and the shape, never the text. Anything that cannot be read refuses too.
+fn scan(dir: &Path, head: &str) -> std::result::Result<(), String> {
+    let url = push_url(dir)?;
+    let refs = remote(dir, &["ls-remote", "--heads", "--tags", &url])?;
     // On standard input: a remote with many branches and tags would not fit in the arguments.
     let range: String = [head, "--not"]
         .into_iter()
@@ -712,6 +886,8 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
     }
     let judged = judged_base(dir, j)?;
     before_ci(dir, j, &judged, &new)?;
+    // Issue 1487: origin's push URL may be another place than the one the branch was fetched from.
+    first_push(dir, j, &judged, &new)?;
     // Issue 1422: the head that goes, the merge included (a base other than the default branch
     // can bring changes of its own).
     approved_changes(dir, j, &judged, &new)?;
