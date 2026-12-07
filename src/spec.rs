@@ -179,6 +179,7 @@ pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
     "background",
     "by",
     "cause",
+    "decided_by",
     "edits_tests",
     "gate_event",
     "hand",

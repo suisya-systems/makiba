@@ -1464,10 +1464,96 @@ fn pending(w: &StateWriter, args: &Value) -> Response {
                 .map_err(internal)?;
             Ok(json!({"entries": rows}))
         }
+        "count" => answer_counts(c, args),
         other => Err(usage(format!(
-            "action is add, escalate, withdraw or list, not {other:?}"
+            "action is add, escalate, withdraw, list or count, not {other:?}"
         ))),
     }
+}
+
+/// `pending count` (Issue 1519): the answers of a period by who decided and who entered them, and
+/// how each group compares with the recommendation. An answer that records no claim of who decided
+/// reads null, save makibad's own.
+fn answer_counts(c: &Connection, args: &Value) -> Response {
+    let bound = |name: &str| -> Result<Option<String>, DoorError> {
+        let bad = |v: &str| usage(format!("{name} is a date or a date and time, not {v}"));
+        match args.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(t)) => c
+                .query_row(
+                    "SELECT CASE WHEN ?1 GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+                       THEN strftime('%Y-%m-%dT%H:%M:%fZ', ?1) END",
+                    [t],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .map_err(internal)?
+                .map(Some)
+                .ok_or_else(|| bad(t)),
+            Some(other) => Err(bad(&other.to_string())),
+        }
+    };
+    let (from, to) = (bound("from")?, bound("to")?);
+    let mut q = c
+        .prepare(
+            "SELECT decided, answered_by, count(*),
+                    total(answer IN ('yes','no') AND rec = answer),
+                    total(answer IN ('yes','no') AND rec IN ('yes','no') AND rec != answer),
+                    total(rec = 'none')
+             FROM (SELECT CASE WHEN answered_by = 'makibad' THEN 'makibad'
+                               ELSE json_extract(context_json, '$.decided_by') END AS decided,
+                          answered_by, answer,
+                          json_extract(context_json, '$.recommend_answer') AS rec
+                   FROM pending
+                   WHERE status = 'answered' AND coalesce(answer, '') != 'merged'
+                     AND (?1 IS NULL OR answered_at >= ?1) AND (?2 IS NULL OR answered_at < ?2))
+             GROUP BY decided, answered_by ORDER BY decided IS NULL, decided, answered_by",
+        )
+        .map_err(internal)?;
+    let mut answers = 0;
+    let mut rows = Vec::new();
+    let mut found = q.query(params![from, to]).map_err(internal)?;
+    while let Some(r) = found.next().map_err(internal)? {
+        let text = |i: usize| r.get::<_, Option<String>>(i).map_err(internal);
+        let total = |i: usize| r.get::<_, f64>(i).map(|n| n as i64).map_err(internal);
+        let n: i64 = r.get(2).map_err(internal)?;
+        let (same, differed, none) = (total(3)?, total(4)?, total(5)?);
+        answers += n;
+        rows.push(json!({
+            "decided_by": text(0)?, "entered_by": text(1)?, "answers": n,
+            "as_recommended": same, "differed": differed, "recommended_none": none,
+            "recommendation_not_recorded": n - same - differed - none,
+        }));
+    }
+    Ok(json!({"from": from, "to": to, "answers": answers, "rows": rows}))
+}
+
+/// Who may be claimed to have decided an answer (Issue 1519).
+const DECIDERS: [&str; 3] = [
+    crate::spec::AGENT_PERSON,
+    crate::spec::AGENT_OPERATOR,
+    crate::spec::AGENT_SECRETARY,
+];
+
+/// `answer`'s `decided_by` (Issue 1519): the enterer's claim of who decided. Only `pending count`
+/// reads what it records; every approval reads `answered_by`.
+fn decided_by_arg(args: &Value) -> Result<Option<String>, DoorError> {
+    let bad = |v: &str| {
+        usage(format!(
+            "decided_by is person, operator or secretary, not {v}"
+        ))
+    };
+    match args.get("decided_by") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(d)) if DECIDERS.contains(&d.as_str()) => Ok(Some(d.clone())),
+        Some(Value::String(d)) => Err(bad(d)),
+        Some(other) => Err(bad(&other.to_string())),
+    }
+}
+
+/// Who decided, as an answer by `actor` with the claim `claim` records it: an answer with the
+/// person's own key and no claim is the person's decision; another's is not known.
+fn decided<'a>(actor: &str, claim: Option<&'a str>) -> Option<&'a str> {
+    claim.or((actor == crate::spec::AGENT_PERSON).then_some(crate::spec::AGENT_PERSON))
 }
 
 /// The parts of a pending entry's context (Issue 255), each required to escalate an entry made
@@ -1587,6 +1673,8 @@ struct Question {
     /// The entry's kind and its question, word for word.
     kind: String,
     question: String,
+    /// The claim of who decided the answer (Issue 1519).
+    decided_by: Option<String>,
 }
 
 impl Question {
@@ -1598,11 +1686,17 @@ impl Question {
             .conn()
             .execute(
                 "UPDATE pending SET status = 'answered', answer = ?1, answered_by = ?2,
-                   answered_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                   answered_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+                   context_json = json_patch(context_json, json_object('decided_by', ?4))
                  WHERE id = ?3 AND (status IN ('open','escalated')
                    OR (status = 'answered' AND answer = 'no' AND ?1 = 'yes'
                        AND json_extract(context_json, '$.stop_line') = 'auto_mode'))",
-                params![self.answer, actor, self.id],
+                params![
+                    self.answer,
+                    actor,
+                    self.id,
+                    decided(actor, self.decided_by.as_deref())
+                ],
             )
             .map_err(internal)?;
         if changed != 1 {
@@ -1693,6 +1787,7 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
     if !["yes", "no"].contains(&answer) {
         return Err(usage(format!("answer is yes or no, not {answer:?}")));
     }
+    let decided_by = decided_by_arg(args)?;
     let note = args
         .get("note")
         .and_then(Value::as_str)
@@ -1772,6 +1867,7 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
             body,
             kind,
             question,
+            decided_by,
         }));
     }
     let Some(task) = task else {
@@ -1792,6 +1888,7 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
         body,
         kind,
         question,
+        decided_by,
     }))
 }
 
@@ -2221,9 +2318,15 @@ fn answer_prompt(
         w.conn()
             .execute(
                 "UPDATE pending SET status = 'answered', answer = ?1, answered_by = ?2,
-                   answered_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                   answered_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+                   context_json = json_patch(context_json, json_object('decided_by', ?4))
                  WHERE id = ?3",
-                params![p.answer, actor, p.id],
+                params![
+                    p.answer,
+                    actor,
+                    p.id,
+                    decided(actor, decided_by_arg(args)?.as_deref())
+                ],
             )
             .map_err(internal)?;
         let payload = json!({"pending_id": p.id, "prompt_sum": p.sum, "key": p.key});
@@ -7455,7 +7558,8 @@ fn stop_pass_in(w: &StateWriter, id: i64, shown: &str) -> Response {
         .conn()
         .execute(
             "UPDATE pending SET status = 'answered', answer = 'passed', answered_by = 'person',
-               answered_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+               answered_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+               context_json = json_set(context_json, '$.decided_by', 'person')
              WHERE id = ?1 AND status IN ('open', 'escalated')
                AND json_extract(context_json, '$.pass.case_sum') = ?2",
             params![id, sum],
@@ -8507,7 +8611,8 @@ impl Door {
         }
         let consumed = w.conn().execute(
             "UPDATE pending SET status = 'answered', answer = 'approved', answered_by = 'person',
-               answered_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+               answered_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+               context_json = json_set(context_json, '$.decided_by', 'person')
              WHERE id = ?1 AND kind = 'merge' AND status = 'open'
                AND json_extract(context_json, '$.text_sum') = ?2",
             params![id, shown],
@@ -8979,7 +9084,9 @@ fn merge_end(
             "UPDATE pending SET status = ?1, answer = ?2,
                answered_by = CASE WHEN ?2 IS NULL THEN answered_by ELSE 'person' END,
                answered_at = CASE WHEN ?2 IS NULL THEN answered_at
-                                  ELSE strftime('%Y-%m-%dT%H:%M:%fZ','now') END
+                                  ELSE strftime('%Y-%m-%dT%H:%M:%fZ','now') END,
+               context_json = CASE WHEN ?2 IS NULL THEN context_json
+                                   ELSE json_set(context_json, '$.decided_by', 'person') END
              WHERE id = ?3 AND kind = 'merge' AND status = ?4",
             params![to, answer, id, if hand { "escalated" } else { "open" }],
         )?;
@@ -10075,13 +10182,15 @@ fn tool(v: Verb) -> Value {
             &["task_id"],
         ),
         Verb::Pending => (
-            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true when the brief marks the decision as the owner's (screen words, reversing a recorded rule): the operator's answer to it is refused, and an add never clears the mark.",
+            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true when the brief marks the decision as the owner's (screen words, reversing a recorded rule): the operator's answer to it is refused, and an add never clears the mark. count gives the answers of a period (from, to) by who decided and who entered them.",
             Map::from_iter(
                 [
                     (
                         "action".into(),
-                        json!({"type": "string", "enum": ["add", "escalate", "withdraw", "list"]}),
+                        json!({"type": "string", "enum": ["add", "escalate", "withdraw", "list", "count"]}),
                     ),
+                    ("from".into(), text.clone()),
+                    ("to".into(), text.clone()),
                     ("id".into(), json!({"type": "integer"})),
                     ("task".into(), text.clone()),
                     ("question".into(), text.clone()),
@@ -10105,7 +10214,7 @@ fn tool(v: Verb) -> Value {
             &["action"],
         ),
         Verb::Answer => (
-            "Answer a pending entry yes or no. A question's answer goes to its worker (typed: typed into its terminal); a permission prompt gets one key (yes: the one-time yes, no: escape), only while the recorded prompt is still on the screen.",
+            "Answer a pending entry yes or no. A question's answer goes to its worker (typed: typed into its terminal); a permission prompt gets one key (yes: the one-time yes, no: escape), only while the recorded prompt is still on the screen. decided_by says who decided it: person when you carry the person's answer, secretary when it is your own; it is a claim and opens nothing.",
             Map::from_iter([
                 ("id".into(), json!({"type": "integer"})),
                 (
@@ -10114,8 +10223,12 @@ fn tool(v: Verb) -> Value {
                 ),
                 ("note".into(), text.clone()),
                 ("typed".into(), json!({"type": "boolean"})),
+                (
+                    "decided_by".into(),
+                    json!({"type": "string", "enum": DECIDERS}),
+                ),
             ]),
-            &["id", "answer"],
+            &["id", "answer", "decided_by"],
         ),
         Verb::Renew => (
             "Ask to be replaced by a fresh secretary that resumes from the handover text. Wired in M6-5: refused until then.",
