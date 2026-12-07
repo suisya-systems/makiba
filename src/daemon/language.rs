@@ -4,8 +4,17 @@
 //! organization. At a first launch one sentence of `roles/locale/` is appended to the task text:
 //! the conversation language's to the secretary's, with the projects whose artifact language is not
 //! English, and the project's artifact language (default `en`) to a worker's.
+//!
+//! Issue 1532: the words of an Issue, a title and a summary the secretary writes for the person in
+//! the conversation language where the project's artifact language is another one. They are the
+//! newest `issue_words_set` event of their (repository, Issue, language). Only what the person
+//! reads shows them, and only for the title they were written for; no rule, brief or gate does.
 
-use rusqlite::Connection;
+use super::door::{Response, internal, refuse, str_arg, usage};
+use crate::db::writer::{NewEvent, StateWriter};
+use crate::spec::{DoorError, ErrorKind};
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 /// `(kind, code, sentence)`: the files of `roles/locale/<kind>/<code>.md`, carried in the binary.
@@ -158,4 +167,194 @@ pub fn task_text(
         _ => {}
     }
     Ok(parts.join("\n\n"))
+}
+
+/// The most Issues one `range` `words` call names.
+const WORDS_MAX: usize = 100;
+const TITLE_MAX: usize = 120;
+const SUMMARY_MAX: usize = 400;
+const SUMMARY_LINES: usize = 3;
+
+/// The newest words of each (repository, Issue, language), the repository's case aside.
+pub fn all_issue_words(c: &Connection) -> rusqlite::Result<Vec<Value>> {
+    let mut st =
+        c.prepare("SELECT payload_json FROM events WHERE kind = 'issue_words_set' ORDER BY id")?;
+    let mut newest = BTreeMap::new();
+    for row in st.query_map([], |r| r.get::<_, String>(0))? {
+        let p: Value = serde_json::from_str(&row?).unwrap_or_default();
+        let (Some(repo), Some(issue), Some(language)) = (
+            p["repo"].as_str(),
+            p["issue"].as_i64(),
+            p["language"].as_str(),
+        ) else {
+            continue;
+        };
+        newest.insert((repo.to_lowercase(), issue, language.to_string()), p);
+    }
+    Ok(newest.into_values().collect())
+}
+
+/// The words of `all` to show in `language` for the Issue `repo`#`issue` where its title reads
+/// `title`; none when they were written for another title.
+pub fn issue_words<'a>(
+    all: &'a [Value],
+    language: &str,
+    repo: &str,
+    issue: i64,
+    title: &str,
+) -> Option<&'a Value> {
+    all.iter().find(|w| {
+        w["language"] == language
+            && w["issue"] == issue
+            && w["repo"]
+                .as_str()
+                .is_some_and(|r| r.eq_ignore_ascii_case(repo))
+            && w["for_title"]
+                .as_str()
+                .is_some_and(|t| t.trim() == title.trim())
+    })
+}
+
+/// One line of text that is not blank, with no control character.
+fn one_line<'a>(item: &'a Value, name: &str) -> Result<&'a str, DoorError> {
+    let t = str_arg(item, name)?.trim();
+    if t.is_empty() || t.chars().any(char::is_control) {
+        return Err(usage(format!(
+            "{name} is one line, not empty, with no control character"
+        )));
+    }
+    Ok(t)
+}
+
+/// The payload of one item of `range` `words`, checked.
+fn words_of(item: &Value, repo: &str, language: &str) -> Result<Value, DoorError> {
+    let issue = item["issue"]
+        .as_i64()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| usage("each item of words has the number of its issue"))?;
+    let for_title = one_line(item, "for_title")?;
+    let title = one_line(item, "title")?;
+    if title.chars().count() > TITLE_MAX {
+        return Err(usage(format!("title is at most {TITLE_MAX} characters")));
+    }
+    let summary = str_arg(item, "summary")?.trim();
+    if summary.is_empty()
+        || summary.lines().count() > SUMMARY_LINES
+        || summary.chars().count() > SUMMARY_MAX
+        || summary.chars().any(|c| c.is_control() && c != '\n')
+    {
+        return Err(usage(format!(
+            "summary is 1 to {SUMMARY_LINES} lines, at most {SUMMARY_MAX} characters, with no control character"
+        )));
+    }
+    Ok(
+        json!({"repo": repo, "issue": issue, "language": language, "for_title": for_title,
+              "title": title, "summary": summary}),
+    )
+}
+
+/// `range` `words` (Issue 1532), in the door's transaction: the words of Issues of `project`, and
+/// in `missing` those that still have none for the title recorded.
+pub(super) fn set_issue_words(w: &StateWriter, actor: &str, args: &Value) -> Response {
+    let c = w.conn();
+    let conflict = |m: String| refuse(ErrorKind::Conflict, m, "");
+    let slug = str_arg(args, "project")?;
+    let (project, origin): (i64, Option<String>) = c
+        .query_row(
+            "SELECT id, origin_url FROM projects WHERE slug = ?1 AND status = 'active'",
+            [slug],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(internal)?
+        .ok_or_else(|| {
+            refuse(
+                ErrorKind::NotFound,
+                format!("no active project {slug:?}"),
+                "",
+            )
+        })?;
+    let repo = origin
+        .as_deref()
+        .and_then(super::owner_repo_from_url)
+        .ok_or_else(|| conflict(format!("project {slug} has no GitHub repository")))?;
+    let artifact = get(c, slug, "artifact_language")
+        .map_err(internal)?
+        .unwrap_or_else(|| "en".into());
+    let language = conversation_language(c)
+        .map_err(internal)?
+        .filter(|l| *l != artifact)
+        .ok_or_else(|| {
+            conflict(format!(
+                "the Issues of {slug} are written in {artifact}, and the conversation language is the same or not set: they need no words"
+            ))
+        })?;
+    let items = args["words"]
+        .as_array()
+        .filter(|a| a.len() <= WORDS_MAX)
+        .ok_or_else(|| usage(format!("words is a list of at most {WORDS_MAX} items")))?;
+    let payloads = items
+        .iter()
+        .map(|i| words_of(i, &repo, &language))
+        .collect::<Result<Vec<_>, _>>()?;
+    for p in &payloads {
+        w.append_event(&NewEvent {
+            kind: "issue_words_set",
+            actor: Some(actor),
+            payload: Some(p),
+            ..Default::default()
+        })
+        .map_err(internal)?;
+    }
+    let all = all_issue_words(c).map_err(internal)?;
+    let missing: Vec<Value> = recorded_titles(c, project, &repo)
+        .map_err(internal)?
+        .into_iter()
+        .filter(|(n, t)| issue_words(&all, &language, &repo, *n, t).is_none())
+        .map(|(n, t)| json!({"issue": n, "title": t}))
+        .collect();
+    Ok(
+        json!({"project": slug, "language": language, "written": payloads.len(),
+              "missing": missing}),
+    )
+}
+
+/// The Issues of `project` the person may choose from, each with one recorded title: the
+/// candidates of its ranges not ended, the newest range's title first, and over them the newest
+/// scan's.
+fn recorded_titles(
+    c: &Connection,
+    project: i64,
+    repo: &str,
+) -> rusqlite::Result<BTreeMap<i64, String>> {
+    let mut titles = BTreeMap::new();
+    let mut st = c.prepare(
+        "SELECT k.issue, k.title FROM range_candidates k JOIN ranges g ON g.id = k.range_id
+         WHERE g.project_id = ?1 AND g.status <> 'ended' ORDER BY g.id",
+    )?;
+    for row in st.query_map([project], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
+        let (n, t) = row?;
+        titles.insert(n, t);
+    }
+    let scan: Option<String> = c
+        .query_row(
+            "SELECT payload_json FROM events WHERE kind = 'work_discovery_scanned'
+             ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let scan: Value = scan
+        .and_then(|p| serde_json::from_str(&p).ok())
+        .unwrap_or_default();
+    for k in scan["candidates"].as_array().into_iter().flatten() {
+        if let (Some(r), Some(n), Some(t)) =
+            (k["repo"].as_str(), k["issue"].as_i64(), k["title"].as_str())
+            && r.eq_ignore_ascii_case(repo)
+        {
+            titles.insert(n, t.to_string());
+        }
+    }
+    titles.retain(|_, t| !t.trim().is_empty());
+    Ok(titles)
 }

@@ -938,6 +938,8 @@ Since Issue 1508, at interface 2, `merges_words` stands beside `merges`, also wh
 
 Since Issue 1522, at interface 2, `conv.words` also sends the words of the panel's failures, `open_failed`, `press_failed`, `size_max` and `several`, each from the key `conv.<name>`, fixed strings in both forms of the secretary's line. Declared test: `tests/screen_conv_failure_words_1522.rs`.
 
+Since Issue 1532, at interface 2, where `issue_words` of the status read has words for an Issue, in the model's language and for the title the place would show, that place's `title` and `row.title` (an answer's `heading` too) are the person's own, and the entry carries `original` (the title it stands for) and `summary`. A pull request and a merge's `card` show the words for the Issue of their task. An admitted candidate of a `proposal` also has the original title in `detail`. An entry without words has neither key.
+
 Departures from the sections above, decided with the design review and the secretary's answers of 2026-11-26 and 2026-11-27:
 
 - **Fields in place of folded events.** The model reads `runs[].title`, `.since`, `.issue`, `.range_id` (A), `left_out[].title` (B), `pull_requests[]` (C), `anomalies[].notice`, `runs[].notice` and `runs[].secretary_acted_at` (D), `organization` (E), `runs[].failed_reason` (G) and the review `items[].since` (J). It folds no event except one task's history, which the caller gathers with `makiba events --json --after <id> --task <task>` from `--after 0`, page by page.

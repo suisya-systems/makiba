@@ -857,6 +857,17 @@ One file per field in [spec/status/](spec/status/) (Issue 586), each a table of 
 
 `next_work` is what the secretary would propose next outside any range: the newest triage scan as it was recorded, read, never run, by a read. The belt of Issue 248 keeps a list of its own, what a range will admit, read whole by its own clock; an Issue may be in both, and the two are told apart by where they are read. A scan recorded before Issue 256 has `candidates` and `left_out` null (not recorded), not empty. The text of `makiba status` ends with one line `next work:`: the number of candidates, how many were forwarded to the secretary and the recommended one with its clause; or `no candidates` and a second line `why:` with the first three reasons; or that the scan failed and why; or `no scan yet`. It is made from the masked `next_work`.
 
+`issue_words` (Issue 1532) is what the secretary wrote for the person about the Issues this read names (`next_work`, `ranges`, `runs`, `pending`), absent when there is none. Every other `title` of the read stays the one on GitHub. A reader shows an entry only in its `language`, and only where the Issue's title is its `for_title`: the screen model, the preview of `range approve` (with the title on GitHub under it) and the text's `next work:` line do.
+
+| Issue words field | Source |
+| --- | --- |
+| `issue_words[].repo` | the repository of the newest `issue_words_set` of the Issue and language |
+| `issue_words[].issue` | its Issue number |
+| `issue_words[].language` | the conversation language it was written in |
+| `issue_words[].for_title` | the title on GitHub it was written for |
+| `issue_words[].title` | the title in the person's language |
+| `issue_words[].summary` | its summary, one to three lines |
+
 | Next work field | Source |
 | --- | --- |
 | `next_work.scan_id` | `events.id` of the newest `work_discovery_scanned` |
