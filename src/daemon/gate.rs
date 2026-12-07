@@ -725,7 +725,7 @@ fn merge_tree(repo: &Path, a: &str, b: &str) -> Result<(Tree, BTreeSet<String>),
 }
 
 /// M is the PR's first own commit: its parent is in the base, every other commit comes after it.
-fn check_first(repo: &Path, msha: &str, base: &str, head: &str) -> Result<(), Reject> {
+pub fn check_first(repo: &Path, msha: &str, base: &str, head: &str) -> Result<(), Reject> {
     let parent = git(repo, &["rev-parse", &format!("{msha}^")])?
         .trim()
         .to_string();
@@ -831,7 +831,7 @@ pub fn docs_only(repo: &Path, base: &str, head: &str) -> bool {
 /// The paths of the pull request's own change (from the merge base of `base` and `head`), as
 /// `language_change` reads them: renames as both paths, names whole, and every submodule
 /// revision change listed whatever a `.gitmodules` `ignore` setting says.
-fn own_paths(repo: &Path, base: &str, head: &str) -> Result<Vec<String>, Reject> {
+pub fn own_paths(repo: &Path, base: &str, head: &str) -> Result<Vec<String>, Reject> {
     let mb = git(repo, &["merge-base", base, head])?;
     let out = git(
         repo,

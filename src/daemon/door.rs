@@ -4847,6 +4847,35 @@ fn same_pr(p: &Value, repo: &str, pr: i64) -> bool {
             .is_some_and(|r| r.eq_ignore_ascii_case(repo))
 }
 
+/// The newest diff review of `task`'s worker, its command's id and its answer; with `read`, the
+/// newest one that passed and names the head its reader read (Issue 564). Read by the merge gate
+/// and by the first push's check (Issue 1487).
+pub(crate) fn newest_diff_review(
+    c: &Connection,
+    task: &str,
+    read: bool,
+) -> rusqlite::Result<Option<(i64, Value)>> {
+    let headed = if read {
+        " AND json_extract(result_json, '$.result.verdict') = 'passed'
+          AND json_type(result_json, '$.result.head') = 'text'"
+    } else {
+        ""
+    };
+    let row: Option<(i64, Option<String>)> = c
+        .query_row(
+            &format!(
+                "SELECT id, json_extract(result_json, '$.result') FROM commands
+                 WHERE verb = 'review' AND actor = ?1 AND status = 'done'
+                   AND json_extract(result_json, '$.result.kind') = 'diff'{headed}
+                 ORDER BY id DESC LIMIT 1"
+            ),
+            [crate::spec::worker_agent_id(task)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.and_then(|(id, t)| Some((id, serde_json::from_str(&t?).ok()?))))
+}
+
 fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<GateRows> {
     let c = w.conn();
     let ci = ci_rows(c, repo, pr)?;
@@ -4899,26 +4928,8 @@ fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<GateRows>
                 |r| r.get(0),
             )
             .optional()?;
-        let newest = |headed: &str| -> rusqlite::Result<Option<(i64, Value)>> {
-            let row: Option<(i64, Option<String>)> = c
-                .query_row(
-                    &format!(
-                        "SELECT id, json_extract(result_json, '$.result') FROM commands
-                         WHERE verb = 'review' AND actor = ?1 AND status = 'done'
-                           AND json_extract(result_json, '$.result.kind') = 'diff'{headed}
-                         ORDER BY id DESC LIMIT 1"
-                    ),
-                    [crate::spec::worker_agent_id(t)],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            Ok(row.and_then(|(id, t)| Some((id, serde_json::from_str(&t?).ok()?))))
-        };
-        review.row = newest("")?;
-        review.read = newest(
-            " AND json_extract(result_json, '$.result.verdict') = 'passed'
-              AND json_type(result_json, '$.result.head') = 'text'",
-        )?;
+        review.row = newest_diff_review(c, t, false)?;
+        review.read = newest_diff_review(c, t, true)?;
     }
     // Issue 331: the other pull requests makibad follows in this repository, not read closed.
     let others = super::prwatch::followed(c, None)
