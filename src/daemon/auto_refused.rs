@@ -5,9 +5,11 @@
 //!
 //! 1. takes each file in as the event `auto_mode_refused`, dated at the refusal (so a report made
 //!    before this pass still comes after it), once per tool call, and removes the file;
-//! 2. for each blocked report of an open run whose text begins with `REPORT`, with a refusal before
-//!    it that no earlier such report took, writes one stop for the person (`belt::stop`, line
-//!    `LINE`) and `auto_mode_stopped`. A run of no range gets a notice to the secretary instead.
+//! 2. for each blocked report of an open run whose text begins with `REPORT` and names a refusal
+//!    before it that no earlier such report took (`named`), writes one stop for the person
+//!    (`belt::stop`, line `LINE`) and `auto_mode_stopped`. A run of no range gets a notice to the
+//!    secretary instead. A report that names none of the run's refusals, or could mean several,
+//!    asks the person nothing: the secretary gets a notice, once (Issue 1496).
 //!
 //! A refusal alone stops nothing (most are of steps the task does not need), and neither does the
 //! worker's word alone. The step is not run again by makibad, nor anything done in its place: the
@@ -35,9 +37,6 @@ pub const HELD: &str = "coalesce((SELECT hp.status = 'escalated'
        AND json_extract(hp.context_json, '$.stop_line') = 'auto_mode'
      ORDER BY hp.id DESC LIMIT 1), 0)";
 
-/// The most characters of the step the question shows.
-const SHOWN: usize = 120;
-
 pub struct AutoRefused {
     dir: PathBuf,
     /// The newest message the stops were read through: with none newer and no refusal taken in
@@ -56,9 +55,84 @@ impl Refusal {
         self.v[field].as_str().unwrap_or_default()
     }
 
-    fn first_line(&self) -> &str {
-        self.text("step").trim().lines().next().unwrap_or_default()
+    /// Whether `said` is this step, whole.
+    fn is_step(&self, said: &str) -> bool {
+        let step = self.text("step").trim();
+        said == step
+            || (self.text("tool") != "Bash"
+                && serde_json::from_str::<Value>(said)
+                    .is_ok_and(|s| serde_json::from_str::<Value>(step).is_ok_and(|v| s == v)))
     }
+
+    /// Whether `said` is one value of the input of a tool other than Bash.
+    fn is_part(&self, said: &str) -> bool {
+        self.text("tool") != "Bash"
+            && serde_json::from_str::<Value>(self.text("step")).is_ok_and(|v| {
+                v.as_object()
+                    .is_some_and(|o| o.values().any(|x| x.as_str() == Some(said)))
+            })
+    }
+
+    /// `said` without the tool's name before it.
+    fn after_tool<'a>(&self, said: &'a str) -> Option<&'a str> {
+        let rest = said.strip_prefix(self.text("tool"))?;
+        let cut = rest.strip_prefix(':').unwrap_or(rest);
+        (cut.len() < rest.len() || rest.starts_with(char::is_whitespace)).then(|| cut.trim())
+    }
+}
+
+/// What `text` holds inside the backticks or the code fence it begins with, closed by as many
+/// backticks; all of `text` when it begins with none.
+fn unquoted(text: &str) -> Option<&str> {
+    let rest = text.trim_start_matches('`');
+    let n = text.len() - rest.len();
+    if n == 0 {
+        return Some(text.trim());
+    }
+    let fence = n >= 3;
+    let start = match rest.find('\n') {
+        // The fence's first line holds its language at most.
+        Some(i) if fence && rest[..i].split_whitespace().count() <= 1 => i,
+        _ if fence => return None,
+        _ => 0,
+    };
+    let body = &rest[start..];
+    let mut at = 0;
+    while let Some(i) = body[at..].find('`') {
+        let open = at + i;
+        at = open + (body[open..].len() - body[open..].trim_start_matches('`').len());
+        if at - open == n && (!fence || body[..open].ends_with('\n')) {
+            return Some(body[..open].trim());
+        }
+    }
+    None
+}
+
+/// The refusal that `said`, a report's text after `REPORT`, names: the newest of the one step that
+/// fits it, whole, else (a tool other than Bash) by the tool's name and one value of its input.
+fn named<'a>(refusals: &[&'a Refusal], said: &str) -> Option<&'a Refusal> {
+    let said = said.trim();
+    let after = |r: &Refusal| {
+        let outside = r.after_tool(said).and_then(unquoted);
+        let inside = unquoted(said).and_then(|s| r.after_tool(s));
+        [outside, inside]
+    };
+    let whole = |r: &Refusal| {
+        let [a, b] = after(r);
+        [unquoted(said), a, b]
+            .into_iter()
+            .flatten()
+            .any(|s| r.is_step(s))
+    };
+    let part = |r: &Refusal| after(r).into_iter().flatten().any(|s| r.is_part(s));
+    let mut fit: Vec<&Refusal> = refusals.iter().copied().filter(|r| whole(r)).collect();
+    if fit.is_empty() {
+        fit = refusals.iter().copied().filter(|r| part(r)).collect();
+    }
+    let last = *fit.last()?;
+    fit.iter()
+        .all(|r| r.text("tool") == last.text("tool") && r.text("step") == last.text("step"))
+        .then_some(last)
 }
 
 impl AutoRefused {
@@ -73,14 +147,15 @@ impl AutoRefused {
     }
 
     pub fn pass(&mut self, w: &StateWriter) -> Result<()> {
-        if self.take_in(w)? {
-            self.through = None;
-        }
+        // Read before the records are taken in: a report up to it comes after its refusal's record.
         let newest: i64 =
             w.conn()
                 .query_row("SELECT coalesce(max(id), 0) FROM messages", [], |r| {
                     r.get(0)
                 })?;
+        if self.take_in(w)? {
+            self.through = None;
+        }
         if self.through == Some(newest) {
             return Ok(());
         }
@@ -94,7 +169,7 @@ impl AutoRefused {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<std::result::Result<_, _>>()?;
         for (run, task, range) in runs {
-            w.transaction_read_first(|w| stops(w, run, &task, range))?;
+            w.transaction_read_first(|w| stops(w, run, &task, range, newest))?;
         }
         self.through = Some(newest);
         Ok(())
@@ -192,8 +267,9 @@ fn take(w: &StateWriter, task: &str, v: &Value) -> Result<bool> {
     Ok(true)
 }
 
-/// The stop of each report of run `run` that names a refusal, in the caller's transaction.
-fn stops(w: &StateWriter, run: i64, task: &str, range: Option<i64>) -> Result<()> {
+/// The stop of each report of run `run`, up to message `newest`, that names a refusal, in the
+/// caller's transaction.
+fn stops(w: &StateWriter, run: i64, task: &str, range: Option<i64>, newest: i64) -> Result<()> {
     let refusals = refusals(w, run)?;
     let stopped: Vec<Value> = w
         .conn()
@@ -211,67 +287,104 @@ fn stops(w: &StateWriter, run: i64, task: &str, range: Option<i64>) -> Result<()
         .prepare(
             "SELECT m.id, m.body, e.occurred_at FROM messages m JOIN events e ON e.id = m.event_id
              WHERE m.run_id = ?1 AND m.kind = 'report_blocked' AND m.sender = ?2 AND m.id > ?3
+               AND m.id <= ?4
              ORDER BY m.id",
         )?
         .query_map(
-            params![run, crate::spec::worker_agent_id(task), last.unwrap_or(0)],
+            params![
+                run,
+                crate::spec::worker_agent_id(task),
+                last.unwrap_or(0),
+                newest
+            ],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?
         .collect::<std::result::Result<_, _>>()?;
     for (message, body, at) in reports {
-        let Some(named) = body.trim_start().strip_prefix(REPORT) else {
+        let Some(said) = body.trim_start().strip_prefix(REPORT) else {
             continue;
         };
-        let named = named.lines().next().unwrap_or_default();
-        let named = named.trim_matches(|c: char| c.is_whitespace() || c == '`');
-        // Of the refusals before this report, the newest it names (whole, else in part), else the newest; one that an
-        // earlier report took is not asked again.
         let mine: Vec<&Refusal> = refusals.iter().filter(|r| r.at <= at).collect();
-        let is_named = |r: &&&Refusal| {
-            let line = r.first_line();
-            !named.is_empty() && (line.starts_with(named) || named.starts_with(line))
-        };
-        let exact = mine.iter().rev().find(|r| r.first_line() == named);
-        let Some(r) = exact
-            .or_else(|| mine.iter().rev().find(is_named))
-            .or(mine.last())
-        else {
+        if mine.is_empty() {
+            continue;
+        }
+        let Some(r) = named(&mine, said) else {
+            let body = format!(
+                "{} The step it reports matches no one refusal makibad recorded, so the person was not asked: have the worker report it again, whole and word for word in a code fence (a tool other than Bash: its name and its input as JSON), without running it.",
+                kept(task)
+            );
+            super::door::notice(w, crate::spec::AGENT_SECRETARY, task, &body)?;
+            stopped_event(w, task, message, &Value::Null, None)?;
             continue;
         };
+        // One that an earlier report took is not asked again.
         if taken.contains(&r.v["tool_use_id"]) {
             continue;
         }
         let pending = match range {
             Some(range) => Some(write_stop(w, range, task, message, r)?),
             None => {
-                let body = format!(
-                    "Auto mode refused a step of task {task} and its worker reported blocked. Keep the task and its work as they are; do not retry it and do not type."
-                );
-                super::door::notice(w, crate::spec::AGENT_SECRETARY, task, &body)?;
+                super::door::notice(w, crate::spec::AGENT_SECRETARY, task, &kept(task))?;
                 None
             }
         };
-        w.append_event(&NewEvent {
-            kind: "auto_mode_stopped",
-            actor: Some("makibad"),
-            payload: Some(&json!({
-                "task_id": task, "message_id": message,
-                "tool_use_id": r.v["tool_use_id"], "pending_id": pending,
-            })),
-            run_task_id: Some(task),
-            ..Default::default()
-        })?;
+        stopped_event(w, task, message, &r.v["tool_use_id"], pending)?;
         taken.push(r.v["tool_use_id"].clone());
     }
     Ok(())
 }
 
-fn write_stop(w: &StateWriter, range: i64, task: &str, message: i64, r: &Refusal) -> Result<i64> {
-    let line = r.first_line();
-    let mut step: String = line.chars().take(SHOWN).collect();
-    if step.len() < line.len() {
-        step.push_str("...");
+/// The notice to the secretary of a report that writes no entry.
+fn kept(task: &str) -> String {
+    format!(
+        "Auto mode refused a step of task {task} and its worker reported blocked. Keep the task and its work as they are; do not retry it and do not type."
+    )
+}
+
+/// Report `message` is dealt with: it took the refusal `tool_use_id`, or none (null).
+fn stopped_event(
+    w: &StateWriter,
+    task: &str,
+    message: i64,
+    tool_use_id: &Value,
+    pending: Option<i64>,
+) -> Result<()> {
+    w.append_event(&NewEvent {
+        kind: "auto_mode_stopped",
+        actor: Some("makibad"),
+        payload: Some(&json!({
+            "task_id": task, "message_id": message,
+            "tool_use_id": tool_use_id, "pending_id": pending,
+        })),
+        run_task_id: Some(task),
+        ..Default::default()
+    })?;
+    Ok(())
+}
+
+/// The question, with the whole step in front of the person: in it, or below it when it has more
+/// lines than one. A control character is shown escaped, so that a terminal hides nothing.
+fn question(task: &str, r: &Refusal) -> String {
+    let mut step = String::new();
+    for c in r.text("step").trim().chars() {
+        if c.is_control() && c != '\n' && c != '\t' {
+            step.extend(c.escape_default());
+        } else {
+            step.push(c);
+        }
     }
+    let (shown, below) = if step.contains('\n') {
+        ("the whole step is below", format!("\n\n{step}\n"))
+    } else {
+        (step.as_str(), String::new())
+    };
+    format!(
+        "Auto mode refused a step of task {task}: {}: {shown}. Should the worker try the same step once more?{below}",
+        r.text("tool")
+    )
+}
+
+fn write_stop(w: &StateWriter, range: i64, task: &str, message: i64, r: &Refusal) -> Result<i64> {
     let (id, _) = stop(
         w,
         &Stop {
@@ -279,10 +392,7 @@ fn write_stop(w: &StateWriter, range: i64, task: &str, message: i64, r: &Refusal
             task: Some(task),
             line: LINE,
             key: format!("{LINE}:{task}:{message}"),
-            question: format!(
-                "Auto mode refused a step of task {task}: {}: {step}. Should the worker try the same step once more?",
-                r.text("tool")
-            ),
+            question: question(task, r),
             background: format!(
                 "Claude Code's auto mode refused it with the reason {}; makiba does not know more. The work is kept as it is and the rest of the range goes on.",
                 r.text("reason")

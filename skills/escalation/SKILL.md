@@ -29,7 +29,7 @@ The worker found its own way, the task was abandoned, or the question went away:
 
 ## A step auto mode refused
 
-A worker whose report begins with `Auto mode refused:` was refused a step by Claude Code's own auto mode (Issue 1473). For a range's task `makibad` holds the run with its work kept and writes the entry itself; put it to the person, who alone answers it, with `makiba answer <id> yes|no` in their own shell. The range goes on meanwhile; nobody visits the terminal. Never tell the worker to try the step again or in another form, never send it anything `typed`, never have another task or agent do the step, and never close or dispatch the task again for it: a close removes the kept work, and a closed task's Issue may be taken by a new worker.
+A worker whose report begins with `Auto mode refused:` was refused a step by Claude Code's own auto mode (Issue 1473). For a range's task `makibad` holds the run with its work kept and writes the entry itself; put it to the person, who alone answers it, with `makiba answer <id> yes|no` in their own shell. The range goes on meanwhile; nobody visits the terminal. Never tell the worker to try the step again or in another form, never send it anything `typed`, never have another task or agent do the step, and never close or dispatch the task again for it: a close removes the kept work, and a closed task's Issue may be taken by a new worker. When `makibad` says that the step reported matches no one refusal it recorded, it asked the person nothing: have the worker report again as that notice says, and run nothing.
 
 ## A hold you set
 
