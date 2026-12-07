@@ -587,6 +587,22 @@ pub const ENTRIES: &[Entry] = &[
                 func: None,
             },
             Holder::Test {
+                file: "tests/gate_without_ci.rs",
+                func: Some("under_acceptance_the_person_alone_lands_a_pull_request_without_ci"),
+            },
+            Holder::Test {
+                file: "tests/gate_without_ci.rs",
+                func: Some("under_human_the_person_alone_lands_a_pull_request_without_ci"),
+            },
+            Holder::Test {
+                file: "tests/gate_without_ci.rs",
+                func: Some("a_repository_that_had_ci_on_any_pull_request_keeps_todays_rules"),
+            },
+            Holder::Test {
+                file: "tests/gate_without_ci.rs",
+                func: Some("a_workflow_at_the_base_or_at_the_head_is_refused"),
+            },
+            Holder::Test {
                 file: "tests/merge_act.rs",
                 func: Some("an_allowed_merge_is_run_by_makibad_at_the_judged_head"),
             },

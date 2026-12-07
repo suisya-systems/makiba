@@ -215,6 +215,7 @@ merge.ci.failed	failed
 merge.ci.passed	passed
 merge.ci.running	still running
 merge.ci.not_read	not read
+merge.ci.none	no CI: only the worker has tried this
 merge.review.passed	review passed: {a}, {b}, {c}
 merge.review.found	review found: {a}, {b}, {c}
 merge.review.passed_only	review passed

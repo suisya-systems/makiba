@@ -984,8 +984,12 @@ fn counted(c: &Ctx, key: &str, count: i64) -> String {
     c.w.fill(&format!("{key}.{form}"), &[n(count)])
 }
 
-/// The CI of a merge entry: at its test commit, when it declares one, and at its head.
+/// The CI of a merge entry: at its test commit, when it declares one, and at its head. Issue
+/// 1530: an entry of a repository without CI (`verdict` `no_ci`) says so instead.
 fn merge_ci(c: &Ctx, m: &Value) -> String {
+    if str_of(&m["verdict"]) == Some("no_ci") {
+        return c.w.get("merge.ci.none").to_string();
+    }
     let result = |v: &Value| {
         c.w.get(match str_of(v) {
             Some("passed") => "merge.ci.passed",

@@ -1341,7 +1341,8 @@ const LOG_KEEP: usize = 4 << 20;
 
 // ---- the verdict ---------------------------------------------------------------------------------
 
-/// What the gate found; `result` is `passed`, `rejected` or `no_manifest`.
+/// What the gate found; `result` is `passed`, `rejected`, `no_manifest`, `unavailable` or
+/// `no_ci` (Issue 1530: a repository without CI, `without_ci`).
 #[derive(Debug, Default, Clone)]
 pub struct Verdict {
     pub result: String,
@@ -2977,6 +2978,50 @@ pub fn evaluate_designed(
         &bases_m.iter().next().map_or("", |b| &b[..b.len().min(12)])
     );
     Ok(())
+}
+
+/// Issue 1530: the conditions of a repository without CI that git and GitHub answer, in the
+/// order of the design: neither the base (fetched now) nor the head has a file under
+/// `.github/workflows/`; GitHub shows no check run, status or unfinished workflow run at the head
+/// nor at the base's tip; no required check (`required`, read from `state.db`, says why when
+/// there is one); and no commit of the branch declares a test, nor did an earlier verdict pin
+/// one (`pin`). The first that does not hold, or `None` when all do. A read of GitHub that failed
+/// is an error with `ci.unavailable` set.
+#[allow(clippy::too_many_arguments)]
+pub fn without_ci(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    slug: &str,
+    required: Option<String>,
+    pin: Option<&Pin>,
+    ci: &mut Ci,
+) -> Result<Option<String>, Reject> {
+    for (what, sha) in [("the base", base), ("the head", head)] {
+        if !workflows(repo, sha)?.is_empty() {
+            return Ok(Some(format!("{what} has a file under {WORKFLOWS}")));
+        }
+    }
+    for (what, sha) in [("the head", head), ("the base's tip", base)] {
+        let (surface, going) = ci.head_surface(slug, sha)?;
+        if going || !surface.is_empty() {
+            return Ok(Some(format!(
+                "GitHub shows a check, a status or an unfinished workflow run at {what}"
+            )));
+        }
+    }
+    if required.is_some() {
+        return Ok(required);
+    }
+    if find_manifest(repo, base, head)?.is_some() {
+        return Ok(Some("a commit of the branch declares a test".into()));
+    }
+    Ok(pin.map(|p| {
+        format!(
+            "an earlier verdict pinned a test commit ({})",
+            &p.commit[..p.commit.len().min(12)]
+        )
+    }))
 }
 
 /// The entries of `.github/workflows/` at `sha`.
