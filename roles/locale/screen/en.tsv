@@ -216,6 +216,7 @@ merge.ci.passed	passed
 merge.ci.running	still running
 merge.ci.not_read	not read
 merge.ci.none	no CI: only the worker has tried this
+setup.no_ci	makiba found no CI in this repository, so a second reader reads each change and you say yes. You can ask makiba to add CI.
 merge.review.passed	review passed: {a}, {b}, {c}
 merge.review.found	review found: {a}, {b}, {c}
 merge.review.passed_only	review passed

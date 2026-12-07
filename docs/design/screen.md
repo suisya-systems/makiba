@@ -367,6 +367,7 @@ The table is the English column of the wording table of 2.2: one key per thing s
 | `merge.ci.head` | CI {b} at the head | `pending[].merge.ci_head`, with no test commit | Merge card | |
 | `merge.ci.failed`, `.passed`, `.running`, `.not_read` | failed, passed, still running, not read | The CI result at a commit; "not read" when none is recorded | Merge card | |
 | `merge.ci.none` | no CI: only the worker has tried this | `pending[].merge.verdict` `no_ci`, in place of the CI line (Issue 1530) | Merge card | |
+| `setup.no_ci` | makiba found no CI in this repository, so a second reader reads each change and you say yes. You can ask makiba to add CI. | No CI found (no CI file in the default branch; `setup` also: no required check read): `setup` while no project names the repository, else the first registration's notice, once (Issue 1537) | `makiba setup`, the secretary's notice | |
 | `merge.review.passed` | review passed: {a}, {b}, {c} | `pending[].merge.review` `passed`, with its findings | Merge card | |
 | `merge.review.found` | review found: {a}, {b}, {c} | `blockers`, with its findings | Merge card | |
 | `merge.review.passed_only` | review passed | `passed`, its findings not recorded | Merge card | |
