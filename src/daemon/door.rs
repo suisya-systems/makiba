@@ -5329,7 +5329,7 @@ fn gate_review(rows: &GateRows, clone: &Path, base: &str, head: &str, docs: bool
     if r["state"] == json!("stale") {
         return r;
     }
-    for k in ["reader", "round", "allowed", "findings", "reason"] {
+    for k in ["reader", "round", "allowed", "findings", "reason", "tests"] {
         if !l[k].is_null() {
             r[k] = l[k].clone();
         }
@@ -9072,7 +9072,7 @@ fn review_state(w: &StateWriter, actor: &str, task: &str) -> Result<Option<Value
     };
     let mut r = json!({"state": state, "head": head});
     if let Some(l) = &last {
-        for k in ["reader", "round", "allowed", "findings", "reason"] {
+        for k in ["reader", "round", "allowed", "findings", "reason", "tests"] {
             if !l[k].is_null() {
                 r[k] = l[k].clone();
             }
@@ -9092,11 +9092,16 @@ fn review_line(r: &Value) -> String {
     let head = short(&r["head"]);
     match r["state"].as_str().unwrap_or_default() {
         "passed" => format!(
-            "review of {head}: passed by {} (round {} of {}), findings {}",
+            "review of {head}: passed by {} (round {} of {}), findings {}{}",
             r["reader"].as_str().unwrap_or("?"),
             r["round"],
             r["allowed"],
-            r["findings"]
+            r["findings"],
+            // Issue 1427: whether the reader ran the tests.
+            r["tests"]
+                .as_str()
+                .map(|t| format!("; {t}"))
+                .unwrap_or_default()
         ),
         "none" => format!("review of {head}: none (no diff review was run)"),
         "stale" => format!(
@@ -9496,6 +9501,10 @@ impl Door {
         });
         if let Some(f) = a.fallback_reason {
             answer["fallback_reason"] = json!(f);
+        }
+        // Issue 1427: a passed diff round says whether its reader ran the tests.
+        if let Some(t) = a.tests.filter(|_| !design) {
+            answer["tests"] = json!(t);
         }
         // Issue 1103: the reader of this diff round was asked to check a refactor-only claim.
         if !design && snap.refactor.is_some() {
