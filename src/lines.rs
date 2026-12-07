@@ -1300,6 +1300,10 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/gate_test_commit_edits_existing.rs",
                 func: None,
             },
+            Holder::Test {
+                file: "tests/phase_setting_1535.rs",
+                func: None,
+            },
         ],
     },
     Entry {

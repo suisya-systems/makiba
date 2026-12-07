@@ -42,7 +42,7 @@ const IO_LIMIT: Duration = Duration::from_secs(5);
 /// MCP protocol versions answered as asked; any other gets the first.
 const PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 /// The settings `config` knows (spec section 12).
-const CONFIG_KEYS: [&str; 8] = [
+const CONFIG_KEYS: [&str; 9] = [
     "max_concurrent_workers",
     "merge_approval_mode",
     "conversation_language",
@@ -51,6 +51,7 @@ const CONFIG_KEYS: [&str; 8] = [
     super::project::HOSTS_KEY,
     super::call::KEY,
     super::required_checks::KEY,
+    PHASE_KEY,
 ];
 
 /// What a request comes to: the response's `result`, or its `error`.
@@ -4711,6 +4712,9 @@ fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
     if key == super::required_checks::KEY {
         return required_checks(w, actor, action, args);
     }
+    if key == PHASE_KEY {
+        return phase_setting(w, actor, action, args);
+    }
     let Some((kind, per_project)) = super::language::kind_of(key) else {
         return match action {
             "get" => Ok(json!({"key": key, "value": null})),
@@ -6082,6 +6086,28 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
     {
         v.tests_carried = Some((a.id, a.head));
     }
+    // Issue 1535: whether what this head asks about its tests is only about everyday test files,
+    // and whether it changes the list that says which are not.
+    let asked_files: Vec<&str> = v
+        .edited_tests
+        .iter()
+        .map(String::as_str)
+        .chain(v.helpers_changed.iter().map(|c| c.path.as_str()))
+        .collect();
+    let everyday =
+        v.merged_tests.is_empty() && gate::everyday_only(&clone, &base, head, &asked_files);
+    v.everyday = everyday;
+    match gate::own_paths(&clone, &base, head) {
+        Ok(own) => v.list_changed = own.iter().any(|p| p == super::design_approval::TRUST_FILE),
+        Err(e) if v.result != "rejected" => {
+            v.result = "rejected".into();
+            v.reason = format!(
+                "the gate could not read whether this pull request changes the list of safety tests: {}",
+                e.0
+            );
+        }
+        Err(_) => {}
+    }
     // The merge order (Issue 331): read here, with no lock held, as every fetch of the gate. A
     // read that fails is never read as "not check-adding".
     let others: Vec<(String, i64)> = rows.others.iter().map(|o| (o.task.clone(), o.pr)).collect();
@@ -6368,12 +6394,45 @@ impl Door {
             .as_ref()
             .and_then(|v| v.tests_carried.clone())
             .filter(|_| !edited.is_empty() || !lists.is_empty());
+        // Issue 1535 (docs/design/phase.md): in a project in phase early, under acceptance, the
+        // edits of everyday test files on a head whose diff review left no blocker and no major
+        // go on and are noted. All of what the head asks about its tests, or none of it. Not where
+        // nothing checked the change (`no_ci`): the person is asked there, and is shown it all.
+        let early = mode == "acceptance"
+            && event
+                .as_ref()
+                .is_some_and(|v| v.everyday && !is_no_ci(&v.result))
+            && review.as_ref().is_some_and(|rv| {
+                rv["state"] == "passed"
+                    && rv["findings"]["blocker"].as_i64() == Some(0)
+                    && rv["findings"]["major"].as_i64() == Some(0)
+            });
+        let early = early
+            && match task_phase(w.conn(), now.task.as_deref()) {
+                Ok(p) => p == PHASE_EARLY,
+                Err(e) => {
+                    let _ = w.rollback();
+                    return Err(internal(e));
+                }
+            };
+        // What goes on by the phase alone: not what the person approved already.
+        let mut let_through: Vec<String> = Vec::new();
+        if early && carried.is_none() {
+            if designed.is_none() {
+                let_through.extend(edited.iter().cloned());
+            }
+            if let Some(v) = &event {
+                let_through.extend(v.helpers_changed.iter().map(|c| c.path.clone()));
+            }
+            let_through.sort();
+            let_through.dedup();
+        }
         if !edited.is_empty() {
             let line = format!(
                 "tests that were there before the test commit and are edited (after it and not declared, or in the test commit itself): {}",
                 edited.join(", ")
             );
-            if allow && mode == "acceptance" && (carried.is_some() || designed.is_some()) {
+            if allow && mode == "acceptance" && (carried.is_some() || designed.is_some() || early) {
                 reason = format!("{reason}; {line}");
             } else if allow && mode == "acceptance" {
                 allow = false;
@@ -6396,7 +6455,7 @@ impl Door {
         // 728: under acceptance the person's yes carried here recorded these very lines (the carry
         // holds only when they are the same word for word), so it stands for them: no warning.
         for line in &lists {
-            if allow && mode == "acceptance" && carried.is_some() {
+            if allow && mode == "acceptance" && (carried.is_some() || early) {
                 reason = format!("{reason}; {line}");
             } else if allow {
                 warn = true;
@@ -6433,6 +6492,27 @@ impl Door {
                     &at[..at.len().min(12)]
                 )
             };
+        }
+        if allow && !let_through.is_empty() {
+            reason = format!(
+                "{reason}; phase early: these edits of everyday tests go on and are noted: {}",
+                let_through.join(", ")
+            );
+        }
+        // Issue 1535: the list of safety tests says what an early project is not asked about, so a
+        // change to it is the person's to decide, in either phase and mode.
+        if event.as_ref().is_some_and(|v| v.list_changed) {
+            let line = format!(
+                "the pull request changes the list of safety tests ({})",
+                super::design_approval::TRUST_FILE
+            );
+            if allow {
+                warn = true;
+                warnings.push(line.clone());
+                reason = format!("{reason}; WARNING {line}: the person decides this landing");
+            } else {
+                reason = format!("{reason}; {line}");
+            }
         }
         // Issue 592: a head whose acceptance failed by construction needs the person's signed
         // approval of its failure set (the ask), and a head landing on one names it; either is a
@@ -6622,8 +6702,8 @@ impl Door {
             && verdict != "unavailable"
             && verdict != "tests_edited"
             && !(verdict == "language_check" && language_q.is_some())
-            && (edited.is_empty() || carried.is_some() || designed.is_some())
-            && (lists.is_empty() || carried.is_some())
+            && (edited.is_empty() || carried.is_some() || designed.is_some() || early)
+            && (lists.is_empty() || carried.is_some() || early)
             && (language.is_empty() || language_ok.is_some())
             && (failures.is_empty() || approved_in.is_some())
             && now.latest_ci.as_ref() == Some(&("passed".to_string(), head.clone()));
@@ -6784,7 +6864,13 @@ impl Door {
         // here, then the pause rule, then the fill (belt.md 3.4), all with the verdict's record.
         let mut pending_id = None;
         // Issue 843: edited tests the person approved at design are no stop of their own.
-        let stop_edited: &[String] = if designed.is_some() { &[] } else { &edited };
+        // Issue 1535: nor are those an early project lets through, with their helpers.
+        let stop_edited: &[String] = if designed.is_some() || early {
+            &[]
+        } else {
+            &edited
+        };
+        let stop_lists: &[String] = if early { &[] } else { &lists };
         // Issue 1447: the cause of a refusal only the person's own merge on GitHub passes, at the
         // recorded head whose CI and diff review passed (`belt::WEB_UI_ONLY`'s test, and a
         // protected path changed): it asks for that merge. A range's edited tests ask their own
@@ -6860,7 +6946,7 @@ impl Door {
             }
         }
         if let Some(t) = now.task.as_deref().filter(|_| range.is_some())
-            && (!allow || !stop_edited.is_empty() || !lists.is_empty())
+            && (!allow || !stop_edited.is_empty() || !stop_lists.is_empty())
         {
             let stop = super::belt::GateStop {
                 task: t,
@@ -6872,7 +6958,7 @@ impl Door {
                 unavailable: verdict == "unavailable",
                 reason: &reason,
                 edited_tests: stop_edited,
-                helpers: &lists,
+                helpers: stop_lists,
             };
             // A refusal for the language check asks the gate's own question (Issue 339), so the
             // person's answer to the stop is the approval.
@@ -6909,7 +6995,7 @@ impl Door {
                 &repo,
                 pr,
                 &head,
-                stop_edited.is_empty() && lists.is_empty(),
+                stop_edited.is_empty() && stop_lists.is_empty(),
             )
         {
             let _ = w.rollback();
@@ -6957,6 +7043,7 @@ impl Door {
             tests_approved: carried,
             pass,
             language: language_ok,
+            let_through,
         })
     }
 }
@@ -7066,6 +7153,125 @@ struct Judged {
     /// Issue 1371: the pending entry whose yes approved the change to the language check
     /// (`acceptance_gate`'s `language_check.approved`); an attempt claims its pass.
     language: Option<i64>,
+    /// Issue 1535: the everyday test files this verdict lets through by the project's phase; an
+    /// attempt that needs no person's key records them (`merge_attempted`'s `phase_passed`).
+    let_through: Vec<String>,
+}
+
+// ---- the project's phase (Issue 1535, docs/design/phase.md) ------------------------------------
+
+/// The setting and its two values; unset is `stable`.
+const PHASE_KEY: &str = "phase";
+const PHASE_EARLY: &str = "early";
+const PHASE_STABLE: &str = "stable";
+
+/// The phase of the project of `task`; `stable` with no task.
+fn task_phase(c: &Connection, task: Option<&str>) -> rusqlite::Result<String> {
+    let Some(task) = task else {
+        return Ok(PHASE_STABLE.into());
+    };
+    let project: Option<String> = c
+        .query_row(
+            "SELECT p.slug FROM runs r JOIN projects p ON p.id = r.project_id WHERE r.task_id = ?1",
+            [task],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let set = match project {
+        Some(p) => super::language::get(c, &p, PHASE_KEY)?,
+        None => None,
+    };
+    Ok(set.unwrap_or_else(|| PHASE_STABLE.into()))
+}
+
+/// What the project's current early period, or its last one when it is stable, let through and has
+/// landed: one row per pull request whose landing the PR watch tied to an attempt that carries
+/// `phase_passed`. A period starts at the first `early` set after a `stable` one; an attempt
+/// belongs to the period it was made in, whenever it landed.
+fn phase_let_through(c: &Connection, project: &str) -> rusqlite::Result<Vec<Value>> {
+    let mut sets = c.prepare(
+        "SELECT id, json_extract(payload_json, '$.value') FROM events
+         WHERE kind = 'config_set' AND json_extract(payload_json, '$.project') = ?1
+           AND json_extract(payload_json, '$.key') = ?2
+         ORDER BY id",
+    )?;
+    let mut open: Option<i64> = None;
+    let mut last: Option<(i64, i64)> = None;
+    let rows = sets.query_map(params![project, PHASE_KEY], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (id, value) = row?;
+        if value == PHASE_EARLY {
+            open.get_or_insert(id);
+        } else if let Some(start) = open.take() {
+            last = Some((start, id));
+        }
+    }
+    let Some((start, end)) = open.map(|s| (s, i64::MAX)).or(last) else {
+        return Ok(Vec::new());
+    };
+    let mut landed = c.prepare(
+        "SELECT json_extract(a.payload_json, '$.repo'), json_extract(a.payload_json, '$.pr'),
+                json_extract(a.payload_json, '$.phase_passed'),
+                json_extract(m.payload_json, '$.merged_at')
+         FROM events a
+         JOIN events m ON m.kind = 'pr_merged'
+           AND json_extract(m.payload_json, '$.attempt') = a.id
+         JOIN runs r ON r.task_id = json_extract(a.payload_json, '$.task_id')
+         JOIN projects p ON p.id = r.project_id
+         WHERE a.kind = 'merge_attempted' AND a.id > ?2 AND a.id < ?3 AND p.slug = ?1
+           AND json_extract(a.payload_json, '$.phase_passed') IS NOT NULL
+         ORDER BY m.id",
+    )?;
+    let rows = landed.query_map(params![project, start, end], |r| {
+        let paths: String = r.get(2)?;
+        Ok(json!({
+            "repo": r.get::<_, String>(0)?,
+            "pr": r.get::<_, i64>(1)?,
+            "paths": serde_json::from_str::<Value>(&paths).unwrap_or(Value::Null),
+            "landed_at": r.get::<_, Option<String>>(3)?,
+        }))
+    })?;
+    rows.collect()
+}
+
+/// `config get|set phase --project <slug>` (Issue 1535): how much the person is asked about the
+/// project's work, `early` or `stable`. `config` is the person's verb alone, so no agent sets it.
+/// A read, and a set to `stable`, answer with what was let through (`phase_let_through`).
+fn phase_setting(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {
+    let key = PHASE_KEY;
+    let project = args
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| usage(format!("{key} is a project's: name it with --project")))?;
+    plain_name("project", project)?;
+    let value = if action == "get" {
+        super::language::get(w.conn(), project, key)
+            .map_err(internal)?
+            .unwrap_or_else(|| PHASE_STABLE.into())
+    } else {
+        let value = str_arg(args, "value")?;
+        if ![PHASE_EARLY, PHASE_STABLE].contains(&value) {
+            return Err(usage(format!(
+                "{key} is one of {PHASE_EARLY}, {PHASE_STABLE}, not {value:?}"
+            )));
+        }
+        w.append_event(&NewEvent {
+            kind: "config_set",
+            actor: Some(actor),
+            payload: Some(&json!({"project": project, "key": key, "value": value})),
+            ..Default::default()
+        })
+        .map_err(internal)?;
+        value.to_string()
+    };
+    let mut answer = json!({"key": key, "project": project, "value": value});
+    if action == "get" || value == PHASE_STABLE {
+        answer["let_through"] = json!(phase_let_through(w.conn(), project).map_err(internal)?);
+    }
+    Ok(answer)
 }
 
 // ---- merge (Issue 431, docs/design/merge-act.md) ------------------------------------------------
@@ -7976,6 +8182,11 @@ fn merge_attempt(
     }
     if let Some((id, at)) = &j.tests_approved {
         payload["tests_approved"] = json!({"pending_id": id, "head": at});
+    }
+    // Issue 1535: what went on without the person's key. An approval or a pass is the person's
+    // decision, so nothing of it is listed as let through.
+    if approved_by.is_none() && j.pass.is_none() && !j.let_through.is_empty() {
+        payload["phase_passed"] = json!(j.let_through);
     }
     // Issue 948: a pass is claimed once, in the attempt's transaction, before anything is sent.
     if let Some((event, _, _)) = &j.pass {
