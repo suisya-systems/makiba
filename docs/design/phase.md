@@ -51,8 +51,11 @@ the person's key decides.
 - **Created** when `merge` commits an attempt that needs no person's key and whose verdict lifted
   something: its `merge_attempted` record carries `phase_passed`. A refusal, a pending merge entry,
   an approval, a stop pass and a `gate` query record none.
-- **Counted** only when the PR watch ties the landing (`pr_merged`) to that attempt. A merge by hand,
-  a failed act and a closed pull request never show.
+- **Counted** only when the PR watch ties the landing (`pr_merged`) to that attempt. A merge the PR
+  watch reads as one by hand (no attempt at that head, a failed act) and a closed pull request never
+  show. Where it cannot tell whether the attempt or another merge landed the head (`merged_via`
+  `unknown`), the landing is listed, also if a person merged it by hand meanwhile: the list errs
+  toward showing, never toward leaving out what went on.
 - **Never** withdrawn or edited.
 - **Read** with `config get phase`: the current early period, or the last one while the project is
   stable. A period starts at the first `early` set after a `stable` one; an attempt belongs to the
@@ -66,3 +69,5 @@ the person's key decides.
 - A safety test the list does not name counts as everyday.
 - Tasks are not told about the phase: they still ask before they edit a test, as their briefs say.
 - A pull request still in the merge queue is listed only once it has landed.
+- A pull request that more than one run follows has one landing record per run, so its row can
+  appear more than once.
