@@ -1933,6 +1933,29 @@ fn merged_left_out(c: &Ctx, entries: &[&Value]) -> Vec<Value> {
         .collect()
 }
 
+/// The reason beside a ready Issue, said from the facts the scan recorded (Issue 1540). `None`
+/// when a fact is absent or cannot be said: the row then shows the recorded sentence whole.
+/// `parallel` is recorded and not said: it is the same for every ready Issue.
+fn why_words(c: &Ctx, facts: &Value, size_words: &Value) -> Option<Value> {
+    let priority = match str_of(&facts["priority"])? {
+        "high" => "ready.why.priority_high",
+        "medium" => "ready.why.priority_medium",
+        "low" => "ready.why.priority_low",
+        _ => return None,
+    };
+    let mut parts = vec![json!(c.w.get(priority))];
+    if facts["recent_merge"].as_bool()? {
+        parts.push(json!(c.w.get("ready.why.recent_merge")));
+    }
+    str_of(size_words)?;
+    parts.push(size_words.clone());
+    for line in facts["lines_not_read"].as_array()? {
+        let x = str_of(line)?.to_string();
+        parts.push(json!(c.w.fill("ready.why.line_not_read", &[("x", x)])));
+    }
+    Some(joined(&parts))
+}
+
 fn ready(c: &Ctx) -> Value {
     let nw = &c.st["next_work"];
     let count = nw["candidate_count"].as_i64().unwrap_or(0);
@@ -2002,6 +2025,7 @@ fn ready(c: &Ctx) -> Value {
         let size_words = str_of(&k["size"]).map_or(Value::Null, |s| {
             json!(c.w.fill(size_key, &[("x", s.to_string())]))
         });
+        let why = why_words(c, &k["why_facts"], &size_words).unwrap_or_else(|| k["why"].clone());
         // Issue 1262: the row: an Issue not yet started.
         let reference = json!(reference);
         let three = row(
@@ -2016,7 +2040,7 @@ fn ready(c: &Ctx) -> Value {
             "ref": reference, "repo": repo, "issue": issue, "title": title,
             "projects": ps, "also_words": also, "suggested": k["recommended"] == true,
             "no_goal": k["clause_id"].is_null(), "clause_id": k["clause_id"],
-            "size_words": size_words, "why": k["why"], "lines": lines,
+            "size_words": size_words, "why": why, "lines": lines,
         });
         add_words(&mut entry, own, &k["title"]);
         rows.push(entry);

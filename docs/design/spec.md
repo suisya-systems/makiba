@@ -883,6 +883,9 @@ One file per field in [spec/status/](spec/status/) (Issue 586), each a table of 
 | `next_work.candidates[].clause_id` | the goal clause its Issue names (`G<n>`), null when it names none |
 | `next_work.candidates[].clause_heading` | that clause's heading in the ledger, null when none |
 | `next_work.candidates[].why` | the reason the scan gives it (priority, follow-up, effort, dependencies), with a dependency only treated as resolved and a dependency line not read |
+| `next_work.candidates[].why_facts.priority` | `high`, `medium` or `low`. `why_facts` holds the facts of `why` (Issue 1540): these three fields and `lines_not_read`, the list of the dependency lines not read (empty when none); the effort is `size` and `size_estimated`. The whole of `why_facts` is absent in an older scan, and for a candidate with a dependency only treated as resolved |
+| `next_work.candidates[].why_facts.recent_merge` | whether it follows a recent merge (an estimate) |
+| `next_work.candidates[].why_facts.parallel` | whether it can run alongside other work (an estimate; the screen does not say it) |
 | `next_work.candidates[].size` | its effort (`S`, `M`, `L`) |
 | `next_work.candidates[].size_estimated` | whether that effort is estimated |
 | `next_work.candidates[].recommended` | whether it is the scan's recommendation (the first) |
