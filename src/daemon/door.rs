@@ -5555,7 +5555,7 @@ fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<GateRows>
 
 /// The id of the newest record of `repo#pr` (`pr_opened` or `fix_pushed`, which every
 /// `prwatch::register` writes, also when it takes up an older watch row again), if any.
-fn newest_watch(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<Option<i64>> {
+pub(super) fn newest_watch(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<Option<i64>> {
     w.conn().query_row(
         "SELECT max(id) FROM events WHERE kind IN ('pr_opened', 'fix_pushed')
            AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
@@ -5566,7 +5566,11 @@ fn newest_watch(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<Option
 }
 
 /// The head of the newest record of `repo#pr` (`pr_opened` or `fix_pushed`), if any.
-fn newest_head(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<Option<String>> {
+pub(super) fn newest_head(
+    w: &StateWriter,
+    repo: &str,
+    pr: i64,
+) -> rusqlite::Result<Option<String>> {
     w.conn()
         .query_row(
             "SELECT json_extract(payload_json, '$.head_oid') FROM events
@@ -5627,7 +5631,7 @@ pub(crate) fn failed_heads(
 /// base onto `prev`, the head recorded last (Issues 358, 1194: also one that resolved a
 /// conflict); unchecked, it is not.
 #[allow(clippy::too_many_arguments)]
-fn pr_before_ci(
+pub(super) fn pr_before_ci(
     projects: &[(String, Option<String>)],
     failed: &std::collections::BTreeSet<String>,
     repo: &str,
@@ -5672,7 +5676,7 @@ fn pr_before_ci(
 }
 
 /// Why `pr` was refused by what it read outside the door's lock.
-enum Before {
+pub(super) enum Before {
     /// Issue 307's check before CI, or a read it needs that failed.
     Ci(String),
     /// Issue 1189: the pull request's head branch at GitHub, which is not the task's.
@@ -5710,7 +5714,7 @@ fn pr_head_branch(
 }
 
 /// The active projects (slug, origin URL), as the `pr` verb's reads outside the lock take them.
-fn active_projects(w: &StateWriter) -> rusqlite::Result<Vec<(String, Option<String>)>> {
+pub(super) fn active_projects(w: &StateWriter) -> rusqlite::Result<Vec<(String, Option<String>)>> {
     w.conn()
         .prepare("SELECT slug, origin_url FROM projects WHERE status = 'active' ORDER BY slug")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -10681,7 +10685,7 @@ fn tool(v: Verb) -> Value {
             &["state", "repo", "pr", "head", "task"],
         ),
         Verb::Push => (
-            "Have makibad push a worker's branch: the run's worktree, on its branch, clean, pushed as its head to the same branch at origin, never forced. With head (the full id of the branch's test commit, the one with the Acceptance-Test trailer), that commit alone is pushed. A head past the test commit is refused until a failed CI run is recorded at the test commit on a pull request of the branch, recorded by this task or by another task on the same branch of the project. Answers accepted; a notice tells you the head pushed (then record it with pr) or why it failed.",
+            "Have makibad push a worker's branch: the run's worktree, on its branch, clean, pushed as its head to the same branch at origin, never forced. With head (the full id of the branch's test commit, the one with the Acceptance-Test trailer), that commit alone is pushed. A head past the test commit is refused until a failed CI run is recorded at the test commit on a pull request of the branch, recorded by this task or by another task on the same branch of the project. Answers accepted. A new head of the run's open pull request makibad records itself, with no notice. Otherwise a notice tells you the head pushed (then record it with pr) or why it failed.",
             Map::from_iter([("task".into(), text.clone()), ("head".into(), text.clone())]),
             &["task"],
         ),
