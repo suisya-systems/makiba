@@ -67,7 +67,8 @@ No test commit is made for:
 
 - a change of only Markdown or files under `docs/`, or of only tests under `tests/`, with or without such documents, that leaves the test setup alone;
 - a change that alters no behaviour and nothing under `.github/`: a commit of it carries the trailer `Refactor-Only: <what is restructured and why behaviour is unchanged>` before the diff review, which checks that claim;
-- a task that goes on with a branch already at origin: the branch keeps the commits it has.
+- a task that goes on with a branch already at origin: the branch keeps the commits it has;
+- a task in a repository whose default branch holds no CI configuration (no file under `.github/workflows/`, and no other CI service's file such as `.circleci/` or `.gitlab-ci.yml`), unless the brief says it has CI: the test, where one fits, goes with the change, no commit carries `Acceptance-Test`, and your done report says how you tried the change.
 
 When any other change cannot go in this order (no test of it can fail first, the repository has no CI that runs on pull requests, the change needs a file that step 4 keeps as it is), `report` `blocked` before your first commit and say which. If you committed the test and the change together and nothing is pushed yet, take the commit back with `git reset --soft HEAD~1` and commit in this order; once pushed, such a branch cannot be mended: say so in your report.
 

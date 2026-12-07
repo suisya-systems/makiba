@@ -4874,6 +4874,91 @@ struct GateRows {
     /// in `edits_tests`, the existing test files the design edits (id, paths), oldest first; read
     /// again when the verdict is recorded, a difference there is "ask again".
     design_tests: Vec<(i64, Vec<String>)>,
+    /// Issue 1530: what `state.db` says of a repository without CI.
+    no_ci: NoCiRows,
+}
+
+/// Issue 1530: the conditions of a repository without CI that `state.db` answers. The watch
+/// result and `had_ci` are read again when the verdict is recorded; a difference there is "ask
+/// again" for a verdict `no_ci`.
+#[derive(Default)]
+struct NoCiRows {
+    /// The newest watch result of the PR (`ci_completed` or `ci_watch_failed`): its kind, head
+    /// and reason.
+    watch: Option<(String, Option<String>, Option<String>)>,
+    /// A `ci_completed` was ever recorded for the repository, on any pull request.
+    had_ci: bool,
+    /// Per active project: slug, recorded default branch, and why a required check stands.
+    projects: Vec<(String, Option<String>, Option<String>)>,
+}
+
+impl NoCiRows {
+    /// Why the records do not show a repository without CI at `head` (conditions a and b).
+    fn not_watched(&self, head: &str) -> Option<&'static str> {
+        let no_checks = matches!(&self.watch, Some((kind, Some(h), Some(reason)))
+            if kind == "ci_watch_failed" && h == head && reason.starts_with("no_checks:"));
+        if !no_checks {
+            Some("the newest CI watch result of the pull request is not `no_checks:` at this head")
+        } else if self.had_ci {
+            Some("a ci_completed was recorded for this repository")
+        } else {
+            None
+        }
+    }
+}
+
+fn no_ci_rows(c: &Connection, repo: &str, pr: i64) -> rusqlite::Result<NoCiRows> {
+    let watch = c
+        .query_row(
+            "SELECT kind, json_extract(payload_json, '$.head_oid'),
+                    json_extract(payload_json, '$.reason') FROM events
+             WHERE kind IN ('ci_completed', 'ci_watch_failed')
+               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_extract(payload_json, '$.pr') = ?2
+             ORDER BY id DESC LIMIT 1",
+            params![repo, pr],
+            |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    // The rest is read only where a watch ended without a result.
+    if !matches!(&watch, Some((kind, ..)) if kind == "ci_watch_failed") {
+        return Ok(NoCiRows {
+            watch,
+            ..Default::default()
+        });
+    }
+    let had_ci = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'ci_completed'
+           AND lower(json_extract(payload_json, '$.repo')) = lower(?1))",
+        [repo],
+        |r| r.get(0),
+    )?;
+    let named: Vec<(String, Option<String>)> = c
+        .prepare("SELECT slug, default_branch FROM projects WHERE status = 'active'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut projects = Vec::new();
+    for (slug, branch) in named {
+        let set = super::required_checks::expected(c, &slug)?.is_some_and(|e| !e.is_empty());
+        // The newest good read of the default branch; none is no evidence either way.
+        let read = super::required_checks::surface(c, &slug)["read"]
+            .as_array()
+            .is_some_and(|r| !r.is_empty());
+        let required = if set {
+            Some(format!(
+                "project {slug}'s {} expects a required check",
+                super::required_checks::KEY
+            ))
+        } else {
+            read.then(|| "the default branch has a required check".to_string())
+        };
+        projects.push((slug, branch, required));
+    }
+    Ok(NoCiRows {
+        watch,
+        had_ci,
+        projects,
+    })
 }
 
 /// Issue 663: the person's own yes to a `tests` stop that recorded what it asked (the edited
@@ -4895,6 +4980,12 @@ fn changed_while_gate_ran(
 ) -> Option<&'static str> {
     if now.latest_ci != rows.latest_ci {
         Some("the PR's CI result changed while the gate ran; ask again")
+    } else if v.result == "no_ci"
+        && (now.no_ci.watch != rows.no_ci.watch || now.no_ci.had_ci != rows.no_ci.had_ci)
+    {
+        Some(
+            "the PR's CI watch result or the CI recorded for the repository changed while the gate ran; ask again",
+        )
     } else if rows.pin.is_none()
         && let Some(p) = &now.pin
         && Some(&p.digest) != v.manifest_digest.as_ref()
@@ -4914,6 +5005,9 @@ fn changed_while_gate_ran(
         None
     }
 }
+
+/// Issue 1530: the warning of a verdict `no_ci`.
+const NO_CI_WARNING: &str = "this repository has no CI: nothing but the worker has run this change";
 
 /// How many times a `merge` request or approval runs the gate while only the open pull requests of
 /// the repository change under it (Issue 1506).
@@ -5168,6 +5262,7 @@ fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<GateRows>
         attempts,
         tests_answer,
         design_tests,
+        no_ci: no_ci_rows(c, repo, pr)?,
     })
 }
 
@@ -5668,10 +5763,16 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
     // Issue 592: a head whose CI failed there is judged on, as one whose acceptance check may
     // have failed by construction (`gate::evaluate_failed`); its refusal starts with today's.
     let failed_here = latest_ci == Some(("failed", head));
-    if latest_ci != Some(("passed", head)) && !failed_here {
-        return Found::Before(format!(
-            "{no_pass}; record the head with the pr tool and wait for the CI notice. A repository without CI has no passed run: the person merges it in the GitHub web UI"
-        ));
+    // Issue 1530: with no CI result at the head, the pull request goes on only as one of a
+    // repository without CI, and every condition of that reading holds.
+    let no_result = latest_ci != Some(("passed", head)) && !failed_here;
+    let refused = |which: &str| {
+        Found::Before(format!(
+            "{no_pass}; record the head with the pr tool and wait for the CI notice. Not taken as a repository without CI: {which}; if it has none, the person merges it in the GitHub web UI"
+        ))
+    };
+    if no_result && let Some(which) = rows.no_ci.not_watched(head) {
+        return refused(which);
     }
     let repos = super::prepare::Places::from_env(Path::new("")).repos;
     let Some(clone) = gate::clone_of(&rows.projects, &repos, &repo.to_lowercase()) else {
@@ -5680,6 +5781,16 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
             repos.display()
         ));
     };
+    let project = rows
+        .no_ci
+        .projects
+        .iter()
+        .find(|(slug, ..)| clone.file_name().is_some_and(|n| n == slug.as_str()));
+    if no_result && project.and_then(|(_, b, _)| b.as_deref()) != Some(base_branch.as_str()) {
+        return refused(&format!(
+            "the base {base_branch} is not the project's recorded default branch"
+        ));
+    }
     let (base, fetched) = match gate::fetch_read(&clone, repo, pr, &base_branch) {
         Ok(ids) => ids,
         Err(gate::Fault::Refused(why)) => return Found::Before(why),
@@ -5705,7 +5816,22 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
         .approvals
         .iter()
         .rfind(|(_, a)| a["head"].as_str() == Some(head));
-    let judged = if failed_here {
+    let judged = if no_result {
+        let required = project.and_then(|(.., r)| r.clone());
+        let pin = rows.pin.as_ref();
+        match gate::without_ci(&clone, &base, head, repo, required, pin, &mut ci) {
+            Ok(None) => {
+                v.result = "no_ci".into();
+                v.reason = no_pass.clone();
+                Ok(())
+            }
+            Ok(Some(which)) => return refused(&which),
+            Err(e) => match ci.unavailable() {
+                Some(why) => return Found::Unavailable(why.to_string()),
+                None => return refused(&e.0),
+            },
+        }
+    } else if failed_here {
         gate::evaluate_failed(&clone, &base, head, repo, rows.pin.as_ref(), &mut ci, &mut v)
             .and_then(|()| match &v.github_repo {
                 Some(_) => Ok(()),
@@ -6058,6 +6184,8 @@ impl Door {
                 // content run; if none refuses, it becomes `unavailable` below.
                 let allow = v.result == "passed"
                     || v.result == "unavailable"
+                    // Issue 1530: allowed under both modes, with the warning below.
+                    || v.result == "no_ci"
                     || (v.result == "no_manifest" && (mode == "human" || docs));
                 let reason = if v.result == "no_manifest" && !allow {
                     format!(
@@ -6224,6 +6352,18 @@ impl Door {
             }
             if approved_in.is_some() {
                 approved_line = Some(line);
+            }
+        }
+        // Issue 1530: a repository without CI is a warning under both modes, so only the person's
+        // key lands it.
+        if event.as_ref().is_some_and(|v| v.result == "no_ci") {
+            if allow {
+                warn = true;
+                warnings.push(NO_CI_WARNING.to_string());
+                reason =
+                    format!("{reason}; WARNING {NO_CI_WARNING}: the person decides this landing");
+            } else {
+                reason = format!("{reason}; {NO_CI_WARNING}");
             }
         }
         let stats: Vec<String> = event

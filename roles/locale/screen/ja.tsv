@@ -173,6 +173,7 @@ merge.ci.failed	失敗
 merge.ci.passed	成功
 merge.ci.running	実行中
 merge.ci.not_read	未確認
+merge.ci.none	CI なし: 動かして確かめたのは作業者だけ
 merge.review.passed	レビュー合格: {a}、{b}、{c}
 merge.review.found	レビュー指摘: {a}、{b}、{c}
 merge.review.passed_only	レビュー合格
