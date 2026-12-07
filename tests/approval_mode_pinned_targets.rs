@@ -168,5 +168,6 @@ targets!(
     merge_order_other_base,
     merge_order_person,
     merge_review_update,
+    review_tests_run,
     status_approval_mode,
 );

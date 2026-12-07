@@ -67,6 +67,9 @@ const CUT: &str = "Also check the design's cut against the signals of a split: (
 
 const FORM: &str = "List each finding on its own line as `[Blocker] <file>:<line> - <finding> - <fix>` (or `[Major]`, `[Minor]`). Blocker: wrong or unsafe, must be fixed. Major: should be fixed before it lands. Minor: may be left. Do not change any file. End with exactly one line `FINDINGS: blocker=<n> major=<n> minor=<n>`.";
 
+/// A diff reader's word on the tests (Issue 1427), read by `tests_said`.
+const TESTS: &str = "If you can, run the tests this change declares or touches, changing no file. In your final message, on a line of its own before the findings line, write either `TESTS: run <command>`, with the exact command you ran (run alone: no pipe, quote, redirection or second command), or `TESTS: not run - <why>`.";
+
 /// The two programs and the boundary they run in, read when makibad starts
 /// (`MAKIBA_REVIEW_OTHER`, default `codex`; `MAKIBA_REVIEW_SAME`, default `claude`;
 /// `MAKIBA_REVIEW_BOUNDARY`, default `bwrap`) so that no request can choose them.
@@ -594,6 +597,8 @@ pub struct Answer {
     pub reason: Option<String>,
     pub findings: Option<[i64; 3]>,
     pub text: String,
+    /// Whether the reader ran the tests, and why not (Issue 1427): of an established round.
+    pub tests: Option<String>,
 }
 
 /// What a reader's event stream showed.
@@ -603,6 +608,9 @@ struct Stream {
     reads: usize,
     /// Every action seen (a command or a tool call), for the reason of a round without a read.
     seen: Vec<String>,
+    /// The commands that ended, in order, each with its exit code (codex only: the fresh session
+    /// runs none).
+    ran: Vec<(String, i64)>,
     /// The messages of the reader's final turn, in order (Issue 743).
     messages: Vec<String>,
     error: Option<String>,
@@ -781,6 +789,9 @@ fn read_other(out: &str, t: &Targets) -> Stream {
             (Some("item.completed"), Some("command_execution")) => {
                 let command = item["command"].as_str().unwrap_or_default();
                 r.seen.push(command.to_string());
+                if let Some(code) = item["exit_code"].as_i64() {
+                    r.ran.push((command.to_string(), code));
+                }
                 if item["exit_code"] == json!(0) && command_opens(command, t) {
                     r.reads += 1
                 }
@@ -883,6 +894,84 @@ fn seen_text(seen: &[String]) -> String {
     format!("it ran: {t}")
 }
 
+/// Whether the reader ran the tests (Issue 1427), from the last `TESTS:` line of its final message.
+/// Its word alone is not enough: "run" needs the named command among those it recorded, the last
+/// one having exited 0. Every other form is "not run".
+fn tests_said(read: &Stream) -> String {
+    let one = |s: &str| -> String {
+        s.split(|c: char| c.is_whitespace() || c.is_control())
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(200)
+            .collect()
+    };
+    let said = read
+        .messages
+        .last()
+        .and_then(|m| {
+            m.lines()
+                .filter_map(|l| l.trim().strip_prefix("TESTS: "))
+                .next_back()
+        })
+        .unwrap_or_default();
+    if let Some(why) = said.strip_prefix("not run - ").map(one)
+        && !why.is_empty()
+    {
+        return format!("tests not run by the reader: {why}");
+    }
+    let command = said
+        .strip_prefix("run ")
+        .map(|c| c.trim().trim_matches('`'))
+        .filter(|c| runs_alone(c));
+    let Some(command) = command else {
+        return "tests not run by the reader: it did not say why".into();
+    };
+    let name = one(command);
+    match read.ran.iter().rev().find(|(r, _)| is_run_of(r, command)) {
+        Some((_, 0)) => format!("tests run by the reader: {name}"),
+        Some((_, n)) => format!("tests not run to a pass by the reader: {name} exited {n}"),
+        None => {
+            format!("tests not run by the reader: it named {name}, which it did not run")
+        }
+    }
+}
+
+const SHELLS: [&str; 4] = ["sh", "bash", "zsh", "dash"];
+
+/// Is `command` one plain command, whose exit code is its program's? Only characters with no
+/// meaning to a shell; no variable set before it, no program that only looks or reads, and no
+/// shell given an option (`-c`).
+fn runs_alone(command: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || " _./:=@,+-".contains(c);
+    let words: Vec<&str> = command.split(' ').filter(|w| !w.is_empty()).collect();
+    let Some(program) = words.first().map(|w| w.rsplit('/').next().unwrap_or("")) else {
+        return false;
+    };
+    let optioned =
+        SHELLS.contains(&program) && words[1..].iter().any(|w| w.starts_with(['-', '+']));
+    command.chars().all(plain)
+        && !optioned
+        && !words[0].contains('=')
+        && !LOOKERS.contains(&program)
+        && !READERS.contains(&program)
+}
+
+/// Is the recorded `ran` exactly `command`, or it as the string of one shell wrapper?
+fn is_run_of(ran: &str, command: &str) -> bool {
+    ran == command
+        || ran.split_once(' ').is_some_and(|(shell, rest)| {
+            SHELLS.contains(&shell.rsplit('/').next().unwrap_or(""))
+                && rest.split_once(' ').is_some_and(|(flag, string)| {
+                    ["-c", "-lc"].contains(&flag)
+                        && (string == format!("'{command}'")
+                            || string == format!("\"{command}\"")
+                            || (string == command && !command.contains(' ')))
+                })
+        })
+}
+
 /// The last `FINDINGS:` line of `text`.
 pub fn findings(text: &str) -> Option<[i64; 3]> {
     let re = regex::Regex::new(r"FINDINGS: blocker=(\d+) major=(\d+) minor=(\d+)").ok()?;
@@ -932,7 +1021,7 @@ fn prompt(design: bool, question: Option<&str>, rules: bool, refactor: Option<&s
             None => String::new(),
         };
         format!(
-            "This folder is a repository's tree at the head of a change; the file {DIFF_FILE} here is the change (git diff from its base to its head). Read {DIFF_FILE} and the files it touches, and review the change for bugs, missing cases, broken contracts and missing tests.{rules}{refactor}{asked}{FORM}"
+            "This folder is a repository's tree at the head of a change; the file {DIFF_FILE} here is the change (git diff from its base to its head). Read {DIFF_FILE} and the files it touches, and review the change for bugs, missing cases, broken contracts and missing tests.{rules}{refactor}{asked}{TESTS} {FORM}"
         )
     }
 }
@@ -1535,9 +1624,10 @@ fn judge(reader: String, ran: &Ran, read: Stream) -> Answer {
         established: reason.is_none(),
         reader,
         fallback_reason: None,
-        reason,
         findings: found,
+        tests: reason.is_none().then(|| tests_said(&read)),
         text: read.messages.join("\n\n"),
+        reason,
     }
 }
 
@@ -1562,6 +1652,7 @@ pub fn run(
                 reason: Some(why.clone()),
                 findings: None,
                 text: String::new(),
+                tests: None,
             });
         }
     };
@@ -1591,6 +1682,7 @@ pub fn run(
             reason: Some(fallback_reason),
             findings: None,
             text: String::new(),
+            tests: None,
         });
     };
     let mut a = match run_same(&boundary, same, places, snap, design, question, until) {
@@ -1602,6 +1694,7 @@ pub fn run(
             reason: Some(format!("the fresh session could not start: {e}")),
             findings: None,
             text: String::new(),
+            tests: None,
         },
     };
     a.fallback_reason = Some(fallback_reason);
@@ -1646,6 +1739,7 @@ fn withheld(mut a: Answer) -> Answer {
         a.established = false;
         a.reason = Some(format!("the answer was withheld: it carried {shape}"));
         a.findings = None;
+        a.tests = None;
         a.text = String::new();
     }
     a.text = bounded_text(a.text);
