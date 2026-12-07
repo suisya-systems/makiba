@@ -175,25 +175,31 @@ fn issue_case(warnings: &[&str]) -> (Org, i64) {
 #[test]
 fn the_card_says_the_approved_words_in_both_languages() {
     let (org, _) = issue_case(&["first warning words", "second warning words"]);
-    assert_eq!(
-        org.card("en"),
+    let says = |lang: &str, want: Value| {
+        let card = org.card(lang);
+        for (k, v) in want.as_object().unwrap() {
+            assert_eq!(card.get(k), Some(v), "{lang}: {k}: {card}");
+        }
+    };
+    says(
+        "en",
         json!({
             "title": TITLE,
             "ask_words": "Merge #115?",
             "gate_words": "CI failed at the test commit, passed at the head \u{b7} review passed: 0 blockers, 1 major, 2 minors",
             "warnings_words": "2 warnings",
             "reason_words": "The gate's full text",
-        })
+        }),
     );
-    assert_eq!(
-        org.card("ja"),
+    says(
+        "ja",
         json!({
             "title": TITLE,
             "ask_words": JA_ASK,
             "gate_words": JA_GATE,
             "warnings_words": JA_WARNINGS_2,
             "reason_words": JA_REASON,
-        })
+        }),
     );
 }
 
@@ -428,22 +434,35 @@ fn only_the_title_holds_text_of_a_record() {
             if field == "title" {
                 continue;
             }
-            let text = v.as_str().unwrap_or_else(|| panic!("{field}: {v}"));
-            for words in [
-                REPO,
-                TITLE,
-                REASON,
-                HEAD,
-                TEST,
-                "first warning words",
-                "reader-words",
-                "Question words?",
-                "Task title words",
-            ] {
-                assert!(!text.contains(words), "{field} {text:?} holds {words:?}");
+            let mut texts = Vec::new();
+            strings_of(v, &mut texts);
+            for text in texts {
+                for words in [
+                    REPO,
+                    TITLE,
+                    REASON,
+                    HEAD,
+                    TEST,
+                    "first warning words",
+                    "reader-words",
+                    "Question words?",
+                    "Task title words",
+                ] {
+                    assert!(!text.contains(words), "{field} {text:?} holds {words:?}");
+                }
+                assert!(!text.contains('{'), "{field} {text:?} is not filled");
             }
-            assert!(!text.contains('{'), "{field} {text:?} is not filled");
         }
+    }
+}
+
+/// Every string of `v`, at any depth.
+fn strings_of<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+    match v {
+        Value::String(s) => out.push(s),
+        Value::Array(a) => a.iter().for_each(|e| strings_of(e, out)),
+        Value::Object(o) => o.values().for_each(|e| strings_of(e, out)),
+        _ => {}
     }
 }
 

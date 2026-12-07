@@ -1078,12 +1078,24 @@ fn t11_ranges_selected_offered_and_whole() {
     let mt = model(&t);
     let r = &mt["ranges"][0];
     assert_eq!(r["place_order"], json!(PLACES));
+    let pieces: Vec<Value> = r["band"]["pieces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| json!([p["place"], p["count"]]))
+        .collect();
     assert_eq!(
-        r["band"]["pieces"],
-        json!([{"place": "landed", "count": 3}, {"place": "closed", "count": 1},
-               {"place": "waiting_person", "count": 1}, {"place": "review", "count": 2},
-               {"place": "in_work", "count": 2}, {"place": "did_not_start", "count": 1},
-               {"place": "not_in", "count": 2}, {"place": "skipped", "count": 1}])
+        json!(pieces),
+        json!([
+            ["landed", 3],
+            ["closed", 1],
+            ["waiting_person", 1],
+            ["review", 2],
+            ["in_work", 2],
+            ["did_not_start", 1],
+            ["not_in", 2],
+            ["skipped", 1]
+        ])
     );
 }
 

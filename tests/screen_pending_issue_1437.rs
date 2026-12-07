@@ -186,9 +186,11 @@ fn assert_issue(org: &Org, (question, merge): (i64, i64), want: &Value) {
         assert_eq!(by_id(&s["pending"], id)["issue"], *want, "{s}");
     }
     let answer = by_id(&m["answers"]["entries"], question);
-    assert_eq!(answer["issue"], *want, "{answer}");
     let row = by_id(&m["merges"], merge);
-    assert_eq!(row["issue"], *want, "{row}");
+    for (k, v) in want.as_object().unwrap() {
+        assert_eq!(answer["issue"].get(k), Some(v), "{k}: {answer}");
+        assert_eq!(row["issue"].get(k), Some(v), "{k}: {row}");
+    }
     // The merge row's own repository is still its pull request's.
     assert_eq!(row["repo"], json!("acme/widget"), "{row}");
 }

@@ -891,6 +891,9 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         m.insert("issue".into(), issue);
         let parsed = PendingContext::lossy(stored.as_str().unwrap_or("{}"));
         m.insert("context".into(), context(&parsed, screen));
+        // Issue 1529: the question in plain words; never of an entry made from a screen.
+        let plain = parsed.plain().filter(|_| !screen);
+        m.insert("plain".into(), plain.unwrap_or(Value::Null));
         // Issue 1414: what `makiba merge approve` prints of a merge entry, read from its own
         // context as the door stored it; null for every other kind.
         let mut merge = if m["kind"] == "merge" {
@@ -1023,15 +1026,35 @@ fn pending_text(conn: &Connection) -> String {
             p["id"],
             first(&p["status"]),
             first(&p["task_id"]),
-            first(&p["question"])
+            first(match &p["plain"] {
+                Value::Null => &p["question"],
+                plain => &plain["question"],
+            })
         ));
+        // Issue 1529: the plain words, the files a yes lets be edited, and the question as it was
+        // asked where the background is.
+        let mut c = p["context"].clone();
+        if let Some(plain) = p["plain"].as_object() {
+            let tests: Vec<&str> = plain["tests"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if !tests.is_empty() {
+                text.push_str(&format!("    {}\n", tests.join(", ")));
+            }
+            for part in ["if_yes", "if_no", "recommend", "why"] {
+                c[part] = plain[part].clone();
+            }
+            c["background"] = p["question"].clone();
+        }
         // Issue 1496: a step auto mode refused is read whole before it is answered.
         if p["stop_line"] == crate::daemon::auto_refused::LINE {
             for line in p["question"].as_str().unwrap_or_default().lines().skip(1) {
                 text.push_str(&format!("    {line}\n"));
             }
         }
-        let c = &p["context"];
         for (part, label) in [
             ("background", "background"),
             ("if_yes", "if yes"),

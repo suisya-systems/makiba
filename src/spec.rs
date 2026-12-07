@@ -196,6 +196,7 @@ pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
     "method",
     "owner",
     "pass",
+    "plain",
     "pr",
     "range_id",
     "reason",
