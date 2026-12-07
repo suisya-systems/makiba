@@ -21,8 +21,11 @@ pub struct PendingContext(Value);
 impl PendingContext {
     /// The fields the getters read.
     pub const FIELDS: &'static [&'static str] = &[
+        "again",
+        "ahead_issue",
         "approval",
         "background",
+        "by",
         "cause",
         "edits_tests",
         "hand",
@@ -30,6 +33,7 @@ impl PendingContext {
         "helpers",
         "if_no",
         "if_yes",
+        "key",
         "method",
         "pass",
         "plain",
@@ -41,10 +45,12 @@ impl PendingContext {
         "repo",
         "requested_by",
         "stop_line",
+        "subject",
         "tests",
         "text",
         "text_sum",
         "to",
+        "unavailable",
         "warnings",
         "why",
     ];
@@ -102,6 +108,78 @@ impl PendingContext {
         let tests = self.list("edits_tests").unwrap_or_default();
         out.insert("tests".into(), tests.into());
         Some(Value::Object(out))
+    }
+
+    /// What the views need to word, in the person's language, a question `makibad` or `makiba up`
+    /// wrote itself (Issue 1533): `fixed`, the case of its words (`own.<case>.<part>` of the
+    /// wording files) and what fills them (`n`, `pr`, `id`, the entry's own id, which the context
+    /// does not hold); `tests`, the existing tests a yes lets in; and `shown`, the other lines a
+    /// yes is about, which stay in view. `None` for any other entry, and for one that lacks what
+    /// its words need: it is shown as it was asked. `pending add` and `pending escalate` write
+    /// neither `by` nor `key`, so an agent's question is never one.
+    pub fn own(&self, id: i64, kind: &str, question: &str) -> Option<Value> {
+        if kind == "merge" {
+            return None;
+        }
+        let case = match self.str("by")? {
+            crate::daemon::door::UP_BY => match self.str("subject")? {
+                "up" => "up",
+                "approval_key" => "up_key",
+                _ => return None,
+            },
+            "makibad" => self.stop_case()?,
+            _ => return None,
+        };
+        let n = match case {
+            "ended" | "spent_tasks" | "spent_hours" | "pause" => Some(self.0["range_id"].as_i64()?),
+            "ahead" => Some(self.0["ahead_issue"].as_i64()?),
+            _ => None,
+        };
+        let pr = match case {
+            "fixes" | "gate_read" | "gate" | "gate_pass" | "language" | "tests" | "test_files" => {
+                Some(self.str("pr")?)
+            }
+            _ => None,
+        };
+        let tests = match case {
+            "tests" => self.list("tests").filter(|t| !t.is_empty())?,
+            "test_files" => self.list("tests").unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let shown = match case {
+            "test_files" => self.list("helpers")?,
+            // The approval is of the question word for word, and a refused step is in it.
+            "language" | "auto" | "auto_again" => question.lines().map(String::from).collect(),
+            _ => Vec::new(),
+        };
+        Some(serde_json::json!({
+            "fixed": {"case": case, "n": n, "pr": pr, "id": id},
+            "tests": tests,
+            "shown": shown,
+        }))
+    }
+
+    /// The case of a stop `makibad` wrote (`belt::stop`), from its line and what its writer keeps.
+    fn stop_case(&self) -> Option<&'static str> {
+        use crate::daemon::auto_refused::LINE as AUTO;
+        let key = self.str("key").unwrap_or_default();
+        Some(match self.str("stop_line")? {
+            "ended" => "ended",
+            "budget" if key.starts_with("fixes:") => "fixes",
+            "budget" if key.starts_with("budget_tasks:") => "spent_tasks",
+            "budget" if key.starts_with("budget_hours:") => "spent_hours",
+            "pause" => "pause",
+            "gate" if self.0["unavailable"] == true => "gate_read",
+            "gate" if key.starts_with("language:") => "language",
+            "gate" if self.pass().is_some() => "gate_pass",
+            "gate" if key.starts_with("gate:") => "gate",
+            "tests" if self.list("helpers").is_some_and(|h| !h.is_empty()) => "test_files",
+            "tests" => "tests",
+            "decision" if self.0["ahead_issue"].is_i64() => "ahead",
+            AUTO if self.0["again"] == true => "auto_again",
+            AUTO => "auto",
+            _ => return None,
+        })
     }
 
     /// The recommendation as an answer, as `pending add` stored it (Issue 257 for a range's stop,

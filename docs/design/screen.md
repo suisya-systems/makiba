@@ -375,6 +375,17 @@ The table is the English column of the wording table of 2.2: one key per thing s
 | `issues.not_ready` | not ready N | `ready.not_ready`: Issues the check left out, counted apart from the ready count (3.1) | Sidebar entry "Issues to start" | |
 | `projects.all` | All repositories | The sidebar's first entry, every project at once (section 2, round 3) | Sidebar | |
 | `range.open_tasks` | N tasks not closed | The runs of `runs[]` (runs not closed) whose `range_id` is the range's (2.1, "runs not closed") | The line of another range | |
+| `own.up.*`, `own.up_key.*` | `.question`, `.if_yes`, `.if_no`, `.recommend`, `.why` of each case, as `en.tsv` has them (Issue 1533, the owner's words, as all `own.*`) | An entry of `makiba up`: `context.subject` `up`, `approval_key` | Answer card, `makiba status` | |
+| `own.ended.*` | the same five | A stop of line `ended`; `{n}` is `range_id` | Answer card, `makiba status` | |
+| `own.spent_tasks.*`, `own.spent_hours.*` | the same five | A stop of line `budget` whose `key` begins `budget_tasks:`, `budget_hours:` | Answer card, `makiba status` | |
+| `own.pause.*` | the same five | A stop of line `pause`; `{n}` is `range_id`, `{cmd}` is `makiba range resume {n}`, built by the code | Answer card, `makiba status` | |
+| `own.fixes.*` | the same five | A stop of line `budget` whose `key` begins `fixes:`; `{pr}` is `context.pr` | Answer card, `makiba status` | |
+| `own.gate_read.*` | the same five | A stop of line `gate` with `unavailable` | Answer card, `makiba status` | |
+| `own.gate.*`, `own.gate_pass.*` | the same five | A refusal of line `gate`; `gate_pass` has a `pass`, and `{id}` is the entry's id | Answer card, `makiba status` | |
+| `own.language.*` | the same five | A stop of line `gate` whose `key` begins `language:`; the question as asked stays in view | Answer card, `makiba status` | |
+| `own.tests.*`, `own.test_files.*` | the same five | A stop of line `tests`; `test_files` has `helpers`; the files stay in view | Answer card, `makiba status` | |
+| `own.ahead.*` | the same five | A stop of line `decision` with `ahead_issue`, which is `{n}` | Answer card, `makiba status` | |
+| `own.auto.*`, `own.auto_again.*` | the same five | A stop of line `auto_mode`; `auto_again` has `again`; the question as asked, with the whole step, stays in view | Answer card, `makiba status` | |
 
 ### 2.5 The visual system
 
