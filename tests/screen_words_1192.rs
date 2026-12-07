@@ -315,7 +315,15 @@ fn every_band_has_its_words(lang: &str) {
         w.fill("range.title", &[n(6)])
     );
     assert_eq!(loom["proposal"]["status_words"], w.get("range.proposed"));
-    assert_eq!(loom["state_words"], w.fill("tab.mark_failed", &[n(3)]));
+    // Issue 1492: its proposed range is counted.
+    assert_eq!(
+        loom["state_words"],
+        format!(
+            "{} \u{b7} {}",
+            w.fill("tab.mark_needs_you", &[n(1)]),
+            w.fill("tab.mark_failed", &[n(3)])
+        )
+    );
     let harbor = find(ps, "slug", json!("harbor"));
     assert_eq!(harbor["range_id"], 9);
     assert_eq!(harbor["proposal"], Value::Null);
