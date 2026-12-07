@@ -108,6 +108,7 @@ tests/gate_unit_test_attributes.rs
 tests/gate_unit_test_edits.rs
 tests/gate_unit_test_items.rs
 tests/gate_unit_test_items_parsed.rs
+tests/gate_without_ci.rs
 tests/gate_without_test.rs
 tests/git_lines_held.rs
 tests/history_ruleset.rs
