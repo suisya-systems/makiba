@@ -938,6 +938,12 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
             merge["hand"] = json!(true);
             merge["cause"] = json!(parsed.cause());
         }
+        // Issue 1552: what stays in view of a merge entry in plain words.
+        if merge.is_object()
+            && let Some(plain) = m.get_mut("plain").filter(|p| p["fixed"].is_object())
+        {
+            plain["shown"] = json!(merge_shown(&words, &merge));
+        }
         m.insert("merge".into(), merge);
         // The stop it is (belt.md 7): words `makibad` writes, never a screen's, so also printed
         // for an entry made from a screen.
@@ -955,6 +961,34 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         );
     }
     Ok(out)
+}
+
+/// The lines a merge entry's plain words keep in view (Issue 1552), from its `merge` object: the
+/// pull request's title when one is recorded; then why it must be merged by hand (the secretary's
+/// own line for `told`), or else how many warnings there are, when there are any.
+fn merge_shown(words: &crate::screen::Words, merge: &Value) -> Vec<String> {
+    let mut lines: Vec<String> = merge["title"]
+        .as_str()
+        .map(String::from)
+        .into_iter()
+        .collect();
+    if merge["hand"] == true {
+        match merge["cause"].as_str() {
+            Some("told") => lines.extend(merge["reason"].as_str().map(String::from)),
+            Some(cause) => lines.push(words.get(&format!("hand.{cause}"))),
+            None => {}
+        }
+        return lines;
+    }
+    let count = merge["warnings"].as_array().map_or(0, Vec::len);
+    if count > 0 {
+        let form = if count == 1 { "one" } else { "many" };
+        lines.push(words.fill(
+            &format!("merge.warnings.{form}"),
+            &[("n", count.to_string())],
+        ));
+    }
+    lines
 }
 
 /// What a merge entry's `merge` object holds beside its context: `verdict` (Issue 1414) of the

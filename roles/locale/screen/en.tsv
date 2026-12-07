@@ -335,3 +335,14 @@ own.permission_unknown.if_yes	Nothing is pressed. Your yes only goes to the work
 own.permission_unknown.if_no	Nothing is pressed, the same as yes. This question leaves your list and the worker keeps waiting.
 own.permission_unknown.recommend	Give neither answer here.
 own.permission_unknown.why	makiba presses a key only for a request it recognizes.
+own.merge.question	Should {pr} be merged?
+own.merge.if_yes	makiba checks it once more and then merges it, or puts it in GitHub's merge queue. If that check finds something new, or the check or GitHub refuses it, nothing is merged.
+own.merge.if_no	Nothing is merged, and the secretary is told not to ask again for this version unless you say so. To refuse: {cmd}
+own.merge.if_no_screen	Nothing is merged, and the secretary is told not to ask again for this version unless you say so.
+own.merge_sign.question	Should {pr} be merged with your signature?
+own.merge_sign.if_yes	It could not pass one required check because of what it changes, so you sign for it with your approval key. The secretary then has the check tried again, and once it passes, it can be merged without asking you again. If makiba finds that your signature is no longer needed, approving merges it at once.
+own.merge_sign.if_no	Nothing is merged, and the secretary is told not to ask again for this version unless you say so. To refuse: {cmd}
+own.merge_sign.if_no_screen	Nothing is merged, and the secretary is told not to ask again for this version unless you say so.
+own.hand.question	Please merge {pr} yourself on GitHub.
+own.hand.if_yes	Once merged, work goes on by itself.
+own.hand.if_no	Nothing is merged. This request takes no answer: if you do not want the change, tell the secretary.
