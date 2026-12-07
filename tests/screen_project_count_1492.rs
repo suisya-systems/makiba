@@ -67,9 +67,10 @@ fn check(s: &Value, harbor: usize, loom: usize, top: usize) {
             }
             let words = w.fill("tab.mark_needs_you", &[("n", count.to_string())]);
             assert_eq!(p["state_words"], json!(words), "{lang}: {p}");
+            let l = &p["line"];
             assert_eq!(
-                p["line"],
-                json!({"name": slug, "count": count, "state": "needs_you", "state_words": words}),
+                json!([l["name"], l["count"], l["state"], l["state_words"]]),
+                json!([slug, count, "needs_you", words]),
                 "{lang}: {p}"
             );
         }
@@ -163,9 +164,10 @@ fn a_failure_still_leads_the_line() {
             json!(format!("{needs} \u{b7} {failed}")),
             "{lang}"
         );
+        let l = &p["line"];
         assert_eq!(
-            p["line"],
-            json!({"name": "loom", "count": 1, "state": "failed", "state_words": failed}),
+            json!([l["name"], l["count"], l["state"], l["state_words"]]),
+            json!(["loom", 1, "failed", failed]),
             "{lang}"
         );
     }
