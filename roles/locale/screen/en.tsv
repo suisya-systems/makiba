@@ -220,6 +220,14 @@ merge.major.one	{n} major
 merge.major.many	{n} majors
 merge.minor.one	{n} minor
 merge.minor.many	{n} minors
+merge.confirm.pull_request	Pull request
+merge.confirm.head	Head
+merge.confirm.method	Method
+merge.confirm.verdict	Gate's verdict
+merge.confirm.warnings	Warnings
+merge.confirm.no_warnings	none
+merge.confirm.cancel	Cancel
+merge.confirm.send	Send approval
 issues.not_ready	not ready {n}
 projects.all	All repositories
 range.open_tasks	{n} tasks not closed
