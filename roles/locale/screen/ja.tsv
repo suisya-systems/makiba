@@ -180,6 +180,7 @@ merge.ci.running	実行中
 merge.ci.not_read	未確認
 merge.ci.none	CI なし: 動かして確かめたのは作業者だけ
 merge.ci.publish	CI なし: 動かして確かめたのは作業者だけ。承認すると、自動処理は公開するだけと認めたことにもなる
+setup.no_ci	このリポジトリには CI が見つかりませんでした。変更は毎回、別の AI が確認し、あなたが「はい」と答えてから取り込みます。CI の追加は makiba に頼めます。
 merge.review.passed	レビュー合格: {a}、{b}、{c}
 merge.review.found	レビュー指摘: {a}、{b}、{c}
 merge.review.passed_only	レビュー合格
