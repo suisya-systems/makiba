@@ -344,6 +344,10 @@ fn a1_the_words_sent_today_are_unchanged() {
     // Issue 1464: the fixture's proposed range is counted in the top number, 3 at the base.
     base["top"]["needs_you"] = json!(4);
     base["top"]["words"]["needs_you"] = json!("Needs you 4");
+    // Issue 1492: and in its project's count, 1 at the base.
+    let projects = base["projects"].as_array_mut().unwrap();
+    let weft = projects.iter_mut().find(|p| p["slug"] == "weft").unwrap();
+    weft["state_words"] = json!("2 need you");
     let mut now = strip(&model_in(&fixture(), "en"));
     // Issue 1446 rewords these on purpose (tests/screen_conv_size_words_1446.rs pins them).
     for m in [&mut base, &mut now] {
@@ -763,9 +767,9 @@ fn a3_left_column_lines_carry_their_counts_as_numbers() {
         pl("weft"),
         json!([
             "weft",
-            1,
+            2,
             "needs_you",
-            en("tab.mark_needs_you").replace("{n}", "1")
+            en("tab.mark_needs_you").replace("{n}", "2")
         ])
     );
     assert_eq!(

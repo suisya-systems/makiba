@@ -541,13 +541,8 @@ fn project_rows(c: &Ctx, ranges: &Value, failures: &Value) -> Value {
                     }),
                 _ => Value::Null,
             };
-            let needs = arr(&c.st["pending"])
-                .iter()
-                .filter(|p| {
-                    p["status"] == "escalated"
-                        && c.project_of_pending(p).as_deref() == Some(slug.as_str())
-                })
-                .count();
+            // Issue 1492: by the rule of the top number.
+            let (needs, _) = waiting(c, Some(slug));
             let failed = arr(&failures["rows"])
                 .iter()
                 .filter(|r| r["project"] == slug.as_str())
@@ -679,24 +674,7 @@ fn conv_words(c: &Ctx, state: Value, with: Value, where_words: Value) -> Value {
 }
 
 fn top(c: &Ctx, rows: &[Value]) -> Value {
-    let (needs, waiting) = waiting(c);
-    // Issue 1464: a proposed range waits for the person's approval, so it is counted with them.
-    let proposed: Vec<&Value> = arr(&c.st["ranges"])
-        .iter()
-        .filter(|r| r["status"] == "proposed")
-        .collect();
-    let needs_you = waiting + proposed.len();
-    let mut needs_in: Vec<String> = needs
-        .iter()
-        .filter_map(|p| c.project_of_pending(p))
-        .chain(
-            proposed
-                .iter()
-                .filter_map(|r| str_of(&r["project"]).map(String::from)),
-        )
-        .collect();
-    needs_in.sort();
-    needs_in.dedup();
+    let (needs_you, needs_in) = waiting(c, None);
     let mut failed_in = Map::new();
     for r in rows {
         let key = str_of(&r["project"]).unwrap_or("organization").to_string();
@@ -852,18 +830,21 @@ fn is_merge(p: &Value) -> bool {
     p["kind"] == "merge" && p["status"] == "open" && p["id"].is_i64()
 }
 
-/// Issue 1474: the entries of `pending[]` that wait for the person, the escalated ones and the
-/// merges to approve, and what they count as: a pull request both to approve and to merge by hand
-/// is one.
-fn waiting<'a>(c: &Ctx<'a>) -> (Vec<&'a Value>, usize) {
-    let entries: Vec<&Value> = arr(&c.st["pending"])
+/// What waits for the person, in `project` or (with none given) in all of them, and the projects
+/// it is in: the escalated entries of `pending[]`, the merges to approve (Issue 1474) and the
+/// proposed ranges (Issue 1464). A pull request both to approve and to merge by hand is one.
+fn waiting(c: &Ctx, project: Option<&str>) -> (usize, Vec<String>) {
+    let here = |p: &Option<String>| project.is_none() || p.as_deref() == project;
+    let entries: Vec<(&Value, Option<String>)> = arr(&c.st["pending"])
         .iter()
         .filter(|p| p["status"] == "escalated" || is_merge(p))
+        .map(|p| (p, c.project_of_pending(p)))
+        .filter(|(_, at)| here(at))
         .collect();
     let mut prs = HashSet::new();
     let count = entries
         .iter()
-        .filter(|p| {
+        .filter(|(p, _)| {
             let m = &p["merge"];
             match (str_of(&m["repo"]), m["pr"].as_i64()) {
                 (Some(repo), Some(pr)) => prs.insert((repo.to_ascii_lowercase(), pr)),
@@ -871,7 +852,22 @@ fn waiting<'a>(c: &Ctx<'a>) -> (Vec<&'a Value>, usize) {
             }
         })
         .count();
-    (entries, count)
+    let proposed: Vec<Option<String>> = arr(&c.st["ranges"])
+        .iter()
+        .filter(|r| r["status"] == "proposed")
+        .map(|r| str_of(&r["project"]).map(String::from))
+        .filter(here)
+        .collect();
+    let count = count + proposed.len();
+    let mut places: Vec<String> = entries
+        .into_iter()
+        .map(|(_, at)| at)
+        .chain(proposed)
+        .flatten()
+        .collect();
+    places.sort();
+    places.dedup();
+    (count, places)
 }
 
 /// Issue 1414: the pending merge entries the person can approve (`kind` `merge`, `status` `open`,
