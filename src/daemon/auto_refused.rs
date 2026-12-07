@@ -34,15 +34,16 @@ pub const REPORT: &str = "Auto mode refused:";
 /// The stop's line (`pending.context_json` `stop_line`).
 pub const LINE: &str = "auto_mode";
 
-/// A run `r` is held: its newest entry of line `LINE` waits for the person, was answered no, or
-/// was answered at all when it asks whether to end the task (Issue 1500).
-pub const HELD: &str = "coalesce((SELECT hp.status = 'escalated'
-                            OR (hp.status = 'answered'
-                                AND (hp.answer = 'no'
-                                     OR coalesce(json_extract(hp.context_json, '$.again'), 0)))
+/// A run `r` is held: its newest entry of line `LINE` waits for the person or was answered no, or
+/// any of its entries that ask whether to end the task was answered yes (Issue 1500).
+pub const HELD: &str = "(coalesce((SELECT hp.status = 'escalated'
+                            OR (hp.status = 'answered' AND hp.answer = 'no')
      FROM pending hp WHERE hp.run_id = r.id
        AND json_extract(hp.context_json, '$.stop_line') = 'auto_mode'
-     ORDER BY hp.id DESC LIMIT 1), 0)";
+     ORDER BY hp.id DESC LIMIT 1), 0)
+   OR EXISTS (SELECT 1 FROM pending he WHERE he.run_id = r.id
+       AND he.status = 'answered' AND he.answer = 'yes'
+       AND json_extract(he.context_json, '$.again') = 1))";
 
 pub struct AutoRefused {
     dir: PathBuf,
