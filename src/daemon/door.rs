@@ -1781,7 +1781,7 @@ impl Question {
         self.language_passed(w, actor).map_err(internal)?;
         if role == Role::Person && self.to != crate::spec::AGENT_SECRETARY {
             let task = self.task.as_deref().unwrap_or("-");
-            person_act(
+            let told = person_act(
                 w,
                 self.task.as_deref(),
                 &format!(
@@ -1793,6 +1793,19 @@ impl Question {
                 ),
             )
             .map_err(internal)?;
+            // A yes to a design that has reached the worker asks nothing (Issue 1555).
+            let design: bool = w
+                .conn()
+                .query_row(
+                    "SELECT json_extract(context_json, '$.kind') IS 'design'
+                     FROM pending WHERE id = ?1",
+                    [self.id],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if self.answer == "yes" && design {
+                super::delivery::hold(w, told).map_err(internal)?;
+            }
         }
         // A `no` to a failed dependency's question releases a design-only wait (Issue 284).
         super::ahead::answered(w, self.id, &self.answer).map_err(internal)?;
@@ -3195,6 +3208,10 @@ fn report(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
         Some(task),
         &body,
     )?;
+    // A start report asks nothing of the secretary (Issue 1555).
+    if state == "start" && role == Role::Worker {
+        super::delivery::hold(w, id).map_err(internal)?;
+    }
     // Every worker report is in the history (Issue 409), its review null when there is none.
     if role == Role::Worker {
         let payload = json!({"task": task, "state": state, "review": review});
@@ -5050,7 +5067,7 @@ fn changed_while_gate_ran(
 ) -> Option<&'static str> {
     if now.latest_ci != rows.latest_ci {
         Some("the PR's CI result changed while the gate ran; ask again")
-    } else if v.result == "no_ci" && now.no_ci != rows.no_ci {
+    } else if is_no_ci(&v.result) && now.no_ci != rows.no_ci {
         Some("what the records say of CI for the repository changed while the gate ran; ask again")
     } else if rows.pin.is_none()
         && let Some(p) = &now.pin
@@ -5074,6 +5091,24 @@ fn changed_while_gate_ran(
 
 /// Issue 1530: the warning of a verdict `no_ci`.
 const NO_CI_WARNING: &str = "this repository has no CI: nothing but the worker has run this change";
+
+/// The verdicts of a pull request that goes on without CI (Issues 1530 and 1539).
+fn is_no_ci(verdict: &str) -> bool {
+    verdict == "no_ci" || verdict == "no_ci_publish"
+}
+
+/// The one warning of such a verdict. Issue 1539: for a repository whose workflows only publish
+/// it says what the person's yes also says, and names each with its id, so that the yes is of
+/// those contents (`merge approve` compares the warnings).
+fn no_ci_warning(v: &super::gate::Verdict) -> String {
+    if v.result == "no_ci" {
+        return NO_CI_WARNING.to_string();
+    }
+    format!(
+        "nothing checked this change before landing: only the worker has run it. Approving also says that this repository's automation only publishes ({})",
+        v.publishes.join(", ")
+    )
+}
 
 /// How many times a `merge` request or approval runs the gate while only the open pull requests of
 /// the repository change under it (Issue 1506).
@@ -5885,13 +5920,20 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
     let judged = if no_result {
         let required = project.and_then(|(.., r)| r.clone());
         let pin = rows.pin.as_ref();
-        match gate::without_ci(&clone, &base, head, repo, required, pin, &mut ci) {
-            Ok(None) => {
+        let branch = &base_branch;
+        match gate::without_ci(&clone, &base, head, branch, repo, required, pin, &mut ci) {
+            Ok(gate::WithoutCi::Plain) => {
                 v.result = "no_ci".into();
                 v.reason = no_pass.clone();
                 Ok(())
             }
-            Ok(Some(which)) => return refused(&which),
+            Ok(gate::WithoutCi::Publishing(files)) => {
+                v.result = "no_ci_publish".into();
+                v.reason = no_pass.clone();
+                v.publishes = files;
+                Ok(())
+            }
+            Ok(gate::WithoutCi::No(which)) => return refused(&which),
             Err(e) => match ci.unavailable() {
                 Some(why) => return Found::Unavailable(why.to_string()),
                 None => return refused(&e.0),
@@ -6250,8 +6292,8 @@ impl Door {
                 // content run; if none refuses, it becomes `unavailable` below.
                 let allow = v.result == "passed"
                     || v.result == "unavailable"
-                    // Issue 1530: allowed under both modes, with the warning below.
-                    || v.result == "no_ci"
+                    // Issues 1530 and 1539: allowed under both modes, with the warning below.
+                    || is_no_ci(&v.result)
                     || (v.result == "no_manifest" && (mode == "human" || docs));
                 let reason = if v.result == "no_manifest" && !allow {
                     format!(
@@ -6422,14 +6464,14 @@ impl Door {
         }
         // Issue 1530: a repository without CI is a warning under both modes, so only the person's
         // key lands it.
-        if event.as_ref().is_some_and(|v| v.result == "no_ci") {
+        if let Some(v) = event.as_ref().filter(|v| is_no_ci(&v.result)) {
+            let line = no_ci_warning(v);
             if allow {
                 warn = true;
-                warnings.push(NO_CI_WARNING.to_string());
-                reason =
-                    format!("{reason}; WARNING {NO_CI_WARNING}: the person decides this landing");
+                reason = format!("{reason}; WARNING {line}: the person decides this landing");
+                warnings.push(line);
             } else {
-                reason = format!("{reason}; {NO_CI_WARNING}");
+                reason = format!("{reason}; {line}");
             }
         }
         let stats: Vec<String> = event

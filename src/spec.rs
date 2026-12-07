@@ -250,6 +250,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.generation",
     "$.head",
     "$.head_oid",
+    "$.held",
     "$.holder",
     "$.holds",
     "$.issue",
