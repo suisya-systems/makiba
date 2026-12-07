@@ -86,6 +86,7 @@ pub const EVENT_KINDS_NEW: &[&str] = &[
     "merge_order_set",
     "approval_key_made",
     "design_approved",
+    "issue_words_set",
 ];
 
 /// Event kinds spec section 10 names in its prose and keeps out of the folder `spec/events/`

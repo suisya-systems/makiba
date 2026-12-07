@@ -15,6 +15,7 @@
 //! (docs/design/screen-acts.md section 5, Issue 570), have no line in the model: their control
 //! carries the id to type, and `confirmed` gives the line only when the typed text equals it.
 
+use crate::daemon::language;
 use crate::daemon::prwatch::parse_time;
 pub use crate::words::Words;
 use serde_json::{Map, Value, json};
@@ -29,6 +30,7 @@ use std::collections::{BTreeMap, HashSet};
 /// left column's `line`, `headings`, and `top.tiles` and `top.updated_words`, beside the words.
 /// 2, added (Issue 1406): a task entry's `row.bar` from the status read's `task_states`, and its
 /// `row.bar_more_words`.
+/// 2, added (Issue 1532): `original` and `summary` of an entry whose title is the person's own.
 pub const INTERFACE: i64 = 2;
 
 /// The places of a range's items, in the order the band and the counts show them (screen.md 3.3).
@@ -229,6 +231,20 @@ fn range_state(status: &str) -> Option<&'static str> {
     }
 }
 
+/// Issue 1532: the title shown: the person's words', else `title`.
+fn own_title(words: Option<&Value>, title: &Value) -> Value {
+    words.map_or_else(|| title.clone(), |w| w["title"].clone())
+}
+
+/// Issue 1532: beside a title that is the person's own, the `original` it stands for and the
+/// `summary`; an entry with no words gets neither key.
+fn add_words(entry: &mut Value, words: Option<&Value>, original: &Value) {
+    if let Some(w) = words {
+        entry["original"] = original.clone();
+        entry["summary"] = w["summary"].clone();
+    }
+}
+
 struct Ctx<'a> {
     st: &'a Value,
     now: i64,
@@ -329,6 +345,27 @@ impl<'a> Ctx<'a> {
         self.range(&p["range_id"])
             .and_then(|r| str_of(&r["project"]))
             .map(String::from)
+    }
+
+    /// Issue 1532: the person's words for the Issue `repo`#`issue` where its title reads `title`.
+    fn words(&self, repo: Option<&str>, issue: &Value, title: &Value) -> Option<&'a Value> {
+        language::issue_words(
+            arr(&self.st["issue_words"]),
+            &self.w.lang,
+            repo?,
+            issue.as_i64()?,
+            title.as_str()?,
+        )
+    }
+
+    /// The person's words for the Issue of `task`, where the task's title is the Issue's.
+    fn words_of_task(&self, task: &str) -> Option<&'a Value> {
+        let project = self.project_of_task(task)?;
+        self.words(
+            self.repo_of(&project),
+            &self.issue_of_task(task),
+            &self.title_of_task(task),
+        )
     }
 
     fn title_of_task(&self, task: &str) -> Value {
@@ -783,7 +820,9 @@ fn answers(c: &Ctx) -> Value {
             } else {
                 "answer.kind_question"
             };
-            let title = str_of(&p["task_id"]).map_or(Value::Null, |t| c.title_of_task(t));
+            let original = str_of(&p["task_id"]).map_or(Value::Null, |t| c.title_of_task(t));
+            let words = str_of(&p["task_id"]).and_then(|t| c.words_of_task(t));
+            let title = own_title(words, &original);
             let heading = match title.as_str() {
                 Some(t) => format!("{} \u{b7} {t}", c.w.get(kind)),
                 None => c.w.get(kind),
@@ -828,8 +867,9 @@ fn answers(c: &Ctx) -> Value {
                 "stop_kind": stop.map_or(Value::Null, |s| s["kind"].clone()),
                 "lines": lines,
             });
+            add_words(&mut entry, words, &original);
             plain_words(c.w, &mut entry, p);
-            add_issue(&mut entry, p);
+            add_issue(c, &mut entry, p);
             entry
         })
         .collect();
@@ -922,6 +962,7 @@ fn merges(c: &Ctx) -> Value {
                 Value::Null,
             );
             let id = p["id"].as_i64().unwrap_or_default();
+            let words = str_of(&p["task_id"]).and_then(|t| c.words_of_task(t));
             let mut approve = typed_control(
                 c,
                 "range.approve",
@@ -931,14 +972,14 @@ fn merges(c: &Ctx) -> Value {
             approve["words"] = json!(c.w.get("merge.approve"));
             let mut entry = json!({
                 "row": row,
-                "card": merge_card(c, m),
+                "card": merge_card(c, m, words),
                 "id": p["id"], "task_id": p["task_id"], "project": project,
                 "repo": m["repo"], "pr": m["pr"], "head": m["head"], "method": m["method"],
                 "verdict": m["verdict"], "reason": m["reason"], "warnings": m["warnings"],
                 "approval": m["approval"], "age_s": c.age_s(&p["created_at"]),
                 "approve": approve,
             });
-            add_issue(&mut entry, p);
+            add_issue(c, &mut entry, p);
             entry
         })
         .collect();
@@ -946,16 +987,18 @@ fn merges(c: &Ctx) -> Value {
 }
 
 /// Issue 1469: what a merge entry's card says, of `pending[].merge`: the pull request's `title`
-/// as recorded, and beside it only fixed phrases and numbers.
-fn merge_card(c: &Ctx, m: &Value) -> Value {
+/// as recorded, or the person's `words` for its Issue, and beside it only fixed phrases and numbers.
+fn merge_card(c: &Ctx, m: &Value, words: Option<&Value>) -> Value {
     let warnings = arr(&m["warnings"]).len() as i64;
-    json!({
-        "title": m["title"],
+    let mut card = json!({
+        "title": own_title(words, &m["title"]),
         "ask_words": m["pr"].as_i64().map(|pr| c.w.fill("merge.ask", &[n(pr)])),
         "gate_words": joined(&[json!(merge_ci(c, m)), json!(merge_review(c, &m["review"]))]),
         "warnings_words": (warnings > 0).then(|| counted(c, "merge.warnings", warnings)),
         "reason_words": c.w.get("merge.reason"),
-    })
+    });
+    add_words(&mut card, words, &m["title"]);
+    card
 }
 
 /// `count` in the words of `key`: its `.one` for 1, else its `.many`.
@@ -1056,6 +1099,8 @@ fn hand_merges(c: &Ctx) -> Vec<Value> {
                         && str_of(&q["repo"]).is_some_and(|r| r.eq_ignore_ascii_case(repo))
                 })
                 .map_or(Value::Null, |q| q["title"].clone());
+            let words = str_of(&p["task_id"]).and_then(|t| c.words_of_task(t));
+            let (original, title) = (title.clone(), own_title(words, &title));
             // The secretary's own line for a case it told; else the cause's words.
             let reason = match str_of(&m["cause"]) {
                 Some("told") | None => m["reason"].clone(),
@@ -1072,23 +1117,29 @@ fn hand_merges(c: &Ctx) -> Vec<Value> {
                 json!(c.w.get("place.needs_you")),
                 Value::Null,
             );
-            json!({
+            let mut entry = json!({
                 "row": row,
                 "id": p["id"], "task_id": p["task_id"], "project": project,
                 "repo": m["repo"], "pr": m["pr"], "title": title, "head": m["head"],
                 "link": link, "cause": m["cause"], "reason": reason,
                 "age_s": c.age_s(&p["created_at"]),
-            })
+            });
+            add_words(&mut entry, words, &original);
+            entry
         })
         .collect()
 }
 
 /// Issue 1437: the Issue of the task of the pending entry `p` (`repo`, `number`, `title`), as
 /// `pending[].issue` gave it, as `issue` of its row; a row without one has no such key.
-fn add_issue(row: &mut Value, p: &Value) {
+fn add_issue(c: &Ctx, row: &mut Value, p: &Value) {
     let i = &p["issue"];
     if i["number"].is_i64() {
-        row["issue"] = json!({"repo": i["repo"], "number": i["number"], "title": i["title"]});
+        let words = c.words(str_of(&i["repo"]), &i["number"], &i["title"]);
+        let mut issue = json!({"repo": i["repo"], "number": i["number"],
+                               "title": own_title(words, &i["title"])});
+        add_words(&mut issue, words, &i["title"]);
+        row["issue"] = issue;
     }
 }
 
@@ -1275,13 +1326,15 @@ fn failures(c: &Ctx) -> (Value, Value) {
                     controls.push(ab);
                 }
             }
-            let (title, reference) = match task.as_deref() {
+            let (original, reference) = match task.as_deref() {
                 Some(t) => (
                     c.title_of_task(t),
                     c.reference(&project, &c.issue_of_task(t)),
                 ),
                 None => (Value::Null, Value::Null),
             };
+            let own = task.as_deref().and_then(|t| c.words_of_task(t));
+            let title = own_title(own, &original);
             let group = if project.is_none() {
                 if kind == "makibad_silent" { 0 } else { 1 }
             } else if unattended {
@@ -1300,12 +1353,13 @@ fn failures(c: &Ctx) -> (Value, Value) {
                 words_v.clone(),
                 Value::Null,
             );
-            let row = json!({
+            let mut row = json!({
                 "kind": kind, "project": project, "ref": reference, "task_id": task,
                 "title": title, "words": words, "reason": reason, "who": who,
                 "who_words": who_words, "unattended": unattended, "since": since,
                 "age_s": c.age_s(&since), "controls": controls, "row": three,
             });
+            add_words(&mut row, own, &original);
             (group, -since_ms, row)
         })
         .collect();
@@ -1508,8 +1562,11 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
             let number = i["issue"]
                 .as_i64()
                 .map_or(Value::Null, |nr| json!(format!("#{nr}")));
+            let repo = project.as_deref().and_then(|p| c.repo_of(p));
+            let own = c.words(repo, &i["issue"], &i["title"]);
+            let title = own_title(own, &i["title"]);
             let mut three = row(
-                title_of(&[&i["title"], &reference, &number]),
+                title_of(&[&title, &reference, &number]),
                 joined(&[reference.clone(), item_detail.clone()]),
                 if shows_anomaly {
                     Some("failed")
@@ -1520,17 +1577,15 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
                 Value::Null,
             );
             task_bar(c, &mut three, task);
-            items.push((
-                rank,
-                c.ms(at).unwrap_or(0),
-                json!({
-                    "issue": i["issue"], "ref": reference,
-                    "title": i["title"], "place": place, "words": words,
-                    "detail": item_detail, "age_s": c.age_s(at), "task_id": i["task_id"],
-                    "did_not_start": did_not_start, "pr": i["pr"], "pr_title": i["pr_title"],
-                    "row": three,
-                }),
-            ));
+            let mut entry = json!({
+                "issue": i["issue"], "ref": reference,
+                "title": title, "place": place, "words": words,
+                "detail": item_detail, "age_s": c.age_s(at), "task_id": i["task_id"],
+                "did_not_start": did_not_start, "pr": i["pr"], "pr_title": i["pr_title"],
+                "row": three,
+            });
+            add_words(&mut entry, own, &i["title"]);
+            items.push((rank, c.ms(at).unwrap_or(0), entry));
         }
         let mut active: Vec<(i64, i64, Value)> = items
             .iter()
@@ -1642,6 +1697,7 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
                 .iter()
                 .partition(|k| k["admitted"] == true);
             // Issue 1464: how many would start; not known before the first complete read.
+            let repo = project.as_deref().and_then(|p| c.repo_of(p));
             let would_start_words = if r["read_id"].is_null() {
                 Value::Null
             } else {
@@ -1655,18 +1711,31 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
                         .iter()
                         .filter_map(|i| i.as_i64().map(|i| i.to_string()))
                         .collect();
-                    let detail = if waits.is_empty() {
+                    let waits = if waits.is_empty() {
                         Value::Null
                     } else {
                         json!(c.w.fill("stage.waits_landing", &[n(waits.join(", #"))]))
                     };
-                    json!({"issue": k["issue"], "title": k["title"],
+                    // Issue 1532: the title on GitHub stands beside the person's own here, where
+                    // they approve.
+                    let own = c.words(repo, &k["issue"], &k["title"]);
+                    let detail = match own {
+                        Some(_) => joined(&[k["title"].clone(), waits]),
+                        None => waits,
+                    };
+                    let mut entry = json!({"issue": k["issue"], "title": own_title(own, &k["title"]),
                            "ref": c.reference(&project, &k["issue"]),
-                           "design_only_waits": k["design_only_waits"], "detail": detail})
+                           "design_only_waits": k["design_only_waits"], "detail": detail});
+                    add_words(&mut entry, own, &k["title"]);
+                    entry
                 }).collect::<Vec<_>>(),
-                "not_now": no.iter().map(|k| json!({"issue": k["issue"], "title": k["title"],
-                    "ref": c.reference(&project, &k["issue"]), "why": k["left_out_why"]}))
-                    .collect::<Vec<_>>(),
+                "not_now": no.iter().map(|k| {
+                    let own = c.words(repo, &k["issue"], &k["title"]);
+                    let mut entry = json!({"issue": k["issue"], "title": own_title(own, &k["title"]),
+                        "ref": c.reference(&project, &k["issue"]), "why": k["left_out_why"]});
+                    add_words(&mut entry, own, &k["title"]);
+                    entry
+                }).collect::<Vec<_>>(),
                 "read_id": r["read_id"], "read_at": r["read_at"],
                 "read_complete": r["read_complete"], "approves_under": r["approves_under"],
                 "replaces": r["replaces"],
@@ -1836,11 +1905,15 @@ fn merged_left_out(c: &Ctx, entries: &[&Value]) -> Vec<Value> {
                 (None, Some(i), Some(r)) => json!(format!("{r}#{i}")),
                 _ => Value::Null,
             };
-            json!({
-                "ref": reference, "repo": e["repo"], "issue": e["issue"], "title": e["title"],
+            let own = c.words(str_of(&e["repo"]), &e["issue"], &e["title"]);
+            let mut entry = json!({
+                "ref": reference, "repo": e["repo"], "issue": e["issue"],
+                "title": own_title(own, &e["title"]),
                 "kind": kind, "words": notready_words(c, kind), "reason": e["reason"],
                 "projects": ps,
-            })
+            });
+            add_words(&mut entry, own, &e["title"]);
+            entry
         })
         .collect()
 }
@@ -1887,6 +1960,8 @@ fn ready(c: &Ctx) -> Value {
         let (Some(repo), Some(issue)) = (str_of(&k["repo"]), k["issue"].as_i64()) else {
             continue;
         };
+        let own = c.words(Some(repo), &k["issue"], &k["title"]);
+        let title = own_title(own, &k["title"]);
         let holder = arr(&c.st["ranges"]).iter().find(|r| {
             r["status"] != "ended"
                 && str_of(&r["project"])
@@ -1896,10 +1971,10 @@ fn ready(c: &Ctx) -> Value {
         });
         if let Some(r) = holder {
             let p = str_of(&r["project"]).unwrap_or("");
-            held.push(
-                json!({"ref": format!("{p}#{issue}"), "range_id": r["id"], "project": p,
-                             "issue": issue, "title": k["title"]}),
-            );
+            let mut entry = json!({"ref": format!("{p}#{issue}"), "range_id": r["id"],
+                                   "project": p, "issue": issue, "title": title});
+            add_words(&mut entry, own, &k["title"]);
+            held.push(entry);
             continue;
         }
         let ps = c.projects_of_repo(repo);
@@ -1939,19 +2014,21 @@ fn ready(c: &Ctx) -> Value {
         // Issue 1262: the row: an Issue not yet started.
         let reference = json!(reference);
         let three = row(
-            title_of(&[&k["title"], &reference]),
+            title_of(&[&title, &reference]),
             joined(&[reference.clone(), size_words.clone()]),
             Some("not_started"),
             json!(c.w.get("place.not_started")),
             Value::Null,
         );
-        rows.push(json!({
+        let mut entry = json!({
             "row": three,
-            "ref": reference, "repo": repo, "issue": issue, "title": k["title"],
+            "ref": reference, "repo": repo, "issue": issue, "title": title,
             "projects": ps, "also_words": also, "suggested": k["recommended"] == true,
             "no_goal": k["clause_id"].is_null(), "clause_id": k["clause_id"],
             "size_words": size_words, "why": why, "lines": lines,
-        }));
+        });
+        add_words(&mut entry, own, &k["title"]);
+        rows.push(entry);
     }
     let with_issue: Vec<&Value> = arr(&nw["left_out"])
         .iter()
@@ -2062,21 +2139,24 @@ fn one_off(c: &Ctx) -> Value {
                 _ => "in_progress",
             };
             let task_v = json!(task);
+            let own = c.words_of_task(task);
+            let title = own_title(own, &r["title"]);
             let mut three = row(
-                title_of(&[&r["title"], &task_v]),
+                title_of(&[&title, &task_v]),
                 joined(&[title_of(&[&reference, &task_v]), kind_words.clone()]),
                 Some(row_state),
                 json!(words),
                 Value::Null,
             );
             task_bar(c, &mut three, Some(task));
-            let row = json!({
-                "task_id": task, "project": r["project"], "title": r["title"],
+            let mut row = json!({
+                "task_id": task, "project": r["project"], "title": title,
                 "ref": reference,
                 "words": words, "age_s": c.age_s(&at), "status": r["status"],
                 "state": state, "kind": r["kind"], "kind_words": kind_words,
                 "history": control(c, "act.history", Value::Null), "row": three,
             });
+            add_words(&mut row, own, &r["title"]);
             // Within a rank, by the age shown: the time of the state's own record.
             let order = c.ms(&at).or_else(|| c.ms(&r["since"])).unwrap_or(0);
             Some((rank, order, row))
@@ -2160,6 +2240,9 @@ fn pull_requests(c: &Ctx) -> Value {
             } else {
                 Value::Null
             };
+            // Issue 1532: a pull request shows the person's words for the Issue of its task.
+            let own = task.and_then(|t| c.words_of_task(t));
+            let title = own_title(own, &p["title"]);
             // Issue 1262: the row; an open one's bar is one cell, its checks.
             let pr_state = match (str_of(&p["state"]), ci) {
                 (Some("merged"), _) => "merged",
@@ -2185,7 +2268,7 @@ fn pull_requests(c: &Ctx) -> Value {
                 (Value::Null, 0)
             };
             let mut three = row(
-                title_of(&[&p["title"], &reference]),
+                title_of(&[&title, &reference]),
                 joined(&[reference.clone(), merge_state_words.clone()]),
                 Some(pr_state),
                 json!(c.w.get(key)),
@@ -2196,14 +2279,15 @@ fn pull_requests(c: &Ctx) -> Value {
             } else {
                 Value::Null
             };
-            let row = json!({
+            let mut row = json!({
                 "row": three,
-                "ref": reference, "repo": repo, "pr": p["pr"], "title": p["title"],
+                "ref": reference, "repo": repo, "pr": p["pr"], "title": title,
                 "task_id": p["task_id"], "projects": projects, "words": c.w.get(key),
                 "ci": p["ci"], "state": p["state"], "merged_by": p["merged_by"],
                 "merge_state": p["merge_state"], "merge_state_words": merge_state_words,
                 "merge_order": merge_order, "also_words": also,
             });
+            add_words(&mut row, own, &p["title"]);
             (rank, idx, row)
         })
         .collect();

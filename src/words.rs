@@ -14,6 +14,8 @@ fn parse(text: &'static str) -> Vec<(&'static str, &'static str)> {
 
 /// The wording of one display language over English.
 pub struct Words {
+    /// The code asked for (Issue 1532: the screen picks an Issue's words by it).
+    pub(crate) lang: String,
     chosen: Vec<(&'static str, &'static str)>,
     en: Vec<(&'static str, &'static str)>,
 }
@@ -23,6 +25,7 @@ impl Words {
     pub fn new(lang: &str) -> Words {
         let chosen = if lang == "ja" { parse(JA) } else { Vec::new() };
         Words {
+            lang: lang.to_string(),
             chosen,
             en: parse(EN),
         }
