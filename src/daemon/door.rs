@@ -2343,10 +2343,12 @@ const DOCUMENTS_PROJECT: &str = "documents";
 /// waits for the door's answer.
 const ISSUE_READ_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// An Issue as a dispatch read it: its title, and its text as the brief carries it.
+/// An Issue as a dispatch read it: its title, its text as the brief carries it, and the model its
+/// body chooses (Issue 1513).
 struct ReadIssue {
     title: String,
     text: String,
+    model: Option<&'static str>,
 }
 
 /// The Issue a dispatch names, or why it could not be read (Issue 317).
@@ -2440,9 +2442,11 @@ fn read_issue(args: &Value, origin: Option<&str>, n: i64) -> IssueRead {
         })
         .unwrap_or_default();
     let title = v["title"].as_str().unwrap_or("");
+    let body = v["body"].as_str().unwrap_or("");
     Ok(ReadIssue {
         title: title.to_string(),
-        text: super::belt::issue_text(n, title, v["body"].as_str().unwrap_or(""), &comments),
+        text: super::belt::issue_text(n, title, body, &comments),
+        model: super::belt::issue_model(body),
     })
 }
 
@@ -2536,6 +2540,11 @@ fn dispatch(
             .as_bool()
             .ok_or_else(|| usage("design_first is true or false"))?,
     };
+    // Issue 1513: the model the dispatch names, else the one its Issue's line chooses.
+    let model = opt("model").or(match (issue, issue_read) {
+        (Some(_), Some(Ok(read))) => read.model,
+        _ => None,
+    });
     let refs = issue.map(|n| super::belt::issue_ref(project, n));
     let refs: Vec<&str> = refs.iter().map(String::as_str).collect();
     let spawn = random_key().map_err(internal)?[..32].to_string();
@@ -2556,7 +2565,7 @@ fn dispatch(
         w.conn().execute(
             "INSERT INTO run_launch (run_id, spawn_id, kind, agent, model, brief, worktree)
              VALUES ((SELECT id FROM runs WHERE task_id = ?1), ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![task, spawn, kind, agent, opt("model"), brief, worktree],
+            params![task, spawn, kind, agent, model, brief, worktree],
         )?;
         let mut sent = json!({"task_id": task, "spawn_id": spawn, "kind": kind});
         if design_first {
@@ -9916,7 +9925,7 @@ fn tool(v: Verb) -> Value {
             &[],
         ),
         Verb::Dispatch => (
-            "Dispatch a task: a queued run and its first launch. kind is code or document; project is required for code. The brief is the task text itself. issue: the Issue number the task works on, so that a range does not dispatch it again. design_first: true when the person must approve the task's design first (a trust boundary: git, the sandbox, keys, the push line, the merge gate): makibad then refuses the task's test commit (Acceptance-Test), at the push and in the worker's commit hook, until a pending entry of the task with stop_kind design is answered yes by the person.",
+            "Dispatch a task: a queued run and its first launch. kind is code or document; project is required for code. The brief is the task text itself. issue: the Issue number the task works on, so that a range does not dispatch it again. model: the Claude Code model the task runs on; none: the Issue's line Model: sonnet, else the default. design_first: true when the person must approve the task's design first (a trust boundary: git, the sandbox, keys, the push line, the merge gate): makibad then refuses the task's test commit (Acceptance-Test), at the push and in the worker's commit hook, until a pending entry of the task with stop_kind design is answered yes by the person.",
             Map::from_iter([
                 (
                     "kind".into(),
@@ -10035,7 +10044,7 @@ fn tool(v: Verb) -> Value {
             &["action", "repo"],
         ),
         Verb::Range => (
-            "Ranges of work the person approves once; makibad then dispatches each range's next Issue itself when a slot frees. propose (project, issues and/or takes, at_once, budget_tasks, brief_head, replaces; budget_hours: hours from approval after which nothing new goes in; budget_fixes: fixes pushed to a task's pull request after its first head before it is a stop, default 3 (a head that is a merge commit of the base onto the head recorded before is no fix, also one that resolved a conflict); follow_ups: inside (default: an Issue created after the approval with a line Follow-up of #<n> naming an Issue of the range is in it, unless a line Needs host: names a host the project does not list or a line Stop line: names one) or ask; design_ahead: true lets a candidate whose open dependencies are range tasks with a pull request go in for its design only, parked until they land; design_first: true when the Issues touch a trust boundary: each task's test commit is refused, at the push and in the worker's commit hook, until a pending entry of the task with stop_kind design is answered yes by the person; model: the Claude Code model every task of the range runs on, a plain name such as sonnet, none for Claude Code's default; lane: triage, the person's alone, makes a triage lane: at_once 1, beside the project's range, one worker on top of max_concurrent_workers, taking only Issues whose Goal clause names a clause of the project's goal ledger, in the ledger's order; issues and takes may be empty and only narrow it): a draft, read by makibad. pause, end (id), skip (id, issue, reason). approve and resume are the person's alone (approve: id, read and approval_mode, the read and the merge approval mode shown; one that is no longer the newest read or makibad's mode is stale). makibad pauses a range itself after two failed launches or two refused pull requests in a row, and writes the stops of the gate and the budgets as pending entries for the person.",
+            "Ranges of work the person approves once; makibad then dispatches each range's next Issue itself when a slot frees. propose (project, issues and/or takes, at_once, budget_tasks, brief_head, replaces; budget_hours: hours from approval after which nothing new goes in; budget_fixes: fixes pushed to a task's pull request after its first head before it is a stop, default 3 (a head that is a merge commit of the base onto the head recorded before is no fix, also one that resolved a conflict); follow_ups: inside (default: an Issue created after the approval with a line Follow-up of #<n> naming an Issue of the range is in it, unless a line Needs host: names a host the project does not list or a line Stop line: names one) or ask; design_ahead: true lets a candidate whose open dependencies are range tasks with a pull request go in for its design only, parked until they land; design_first: true when the Issues touch a trust boundary: each task's test commit is refused, at the push and in the worker's commit hook, until a pending entry of the task with stop_kind design is answered yes by the person; model: the Claude Code model every task of the range runs on, a plain name such as sonnet, none for Claude Code's default, unless the Issue has a line Model: sonnet; lane: triage, the person's alone, makes a triage lane: at_once 1, beside the project's range, one worker on top of max_concurrent_workers, taking only Issues whose Goal clause names a clause of the project's goal ledger, in the ledger's order; issues and takes may be empty and only narrow it): a draft, read by makibad. pause, end (id), skip (id, issue, reason). approve and resume are the person's alone (approve: id, read and approval_mode, the read and the merge approval mode shown; one that is no longer the newest read or makibad's mode is stale). makibad pauses a range itself after two failed launches or two refused pull requests in a row, and writes the stops of the gate and the budgets as pending entries for the person.",
             Map::from_iter([
                 (
                     "action".into(),

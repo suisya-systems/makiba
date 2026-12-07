@@ -2809,7 +2809,11 @@ fn dispatch(
             task,
             spawn,
             agent,
-            model(w.conn(), id)?,
+            // Issue 1513: the Issue's own line, else the range's model.
+            match issue_model(&n.body) {
+                Some(m) => Some(m.to_string()),
+                None => model(w.conn(), id)?,
+            },
             brief(head, n),
             worktree
         ],
@@ -4110,6 +4114,13 @@ fn values_on_lines(body: &str, prefix: &str) -> Vec<String> {
         .collect()
 }
 
+/// The model an Issue's body chooses for its task (Issue 1513): `sonnet`, when that is the one
+/// value on its `Model:` lines. Anything else is no choice: the text comes from GitHub, so no
+/// other name reaches `--model`.
+pub(super) fn issue_model(body: &str) -> Option<&'static str> {
+    (values_on_lines(body, "model:") == ["sonnet"]).then_some("sonnet")
+}
+
 /// Whether a worker of the project may reach `host`: it is listed, or a listed `*.name` covers
 /// it (project.rs, Issue 244).
 fn host_listed(listed: &[String], host: &str) -> bool {
@@ -4687,15 +4698,17 @@ fn candidates(c: &Connection, id: i64) -> rusqlite::Result<Vec<Value>> {
     // In the order a free slot follows (`pick`): ready ones before those admitted for their
     // design only, each in the read's order.
     let mut q = c.prepare(
-        "SELECT issue, title, admitted, left_out_why, waits_json FROM range_candidates
+        "SELECT issue, title, admitted, left_out_why, waits_json, body FROM range_candidates
          WHERE range_id = ?1 ORDER BY waits_json IS NOT NULL, position",
     )?;
     q.query_map([id], |r| {
         let waits: Option<String> = r.get(4)?;
+        let body: String = r.get(5)?;
         Ok(
             json!({"issue": r.get::<_, i64>(0)?, "title": r.get::<_, String>(1)?,
                   "admitted": r.get::<_, i64>(2)? == 1,
                   "left_out_why": r.get::<_, Option<String>>(3)?,
+                  "model": issue_model(&body),
                   "design_only_waits": waits.and_then(|w| serde_json::from_str::<Value>(&w).ok())}),
         )
     })?
