@@ -1,6 +1,6 @@
 # Start on your own repository
 
-This page takes you from nothing to makiba working on a GitHub repository of yours: install, first launch, preparing the repository, its goals, your first request, and what you will be asked. It is written for makiba 0.2.0. Words in angle brackets are yours to fill in: `<OWNER/NAME>` is your repository, `<slug>` the short name makiba gives it.
+This page takes you from nothing to makiba working on a GitHub repository of yours: install, first launch, preparing the repository, its goals, your first request, and what you will be asked. It is written for makiba 0.3.0. Words in angle brackets are yours to fill in: `<OWNER/NAME>` is your repository, `<slug>` the short name makiba gives it.
 
 Type every command in your own login shell, not inside Claude Code: `makiba up`, `makiba down` and `makiba base upgrade` refuse to run when a `CLAUDE*` variable or a base terminal's `HC_*` variable is set.
 
@@ -12,7 +12,7 @@ Type every command in your own login shell, not inside Claude Code: `makiba up`,
 - The GitHub CLI, logged in: `gh auth status` must show your account. makiba reads GitHub and clones through it, and `makibad` pushes with your git credentials.
 - `curl`, `tar`, `sha256sum` (or `shasum`), and for the base's installer `bash` and `python3`.
 - `ssh-keygen` (on Debian and Ubuntu, the package `openssh-client`). Without it `makiba up` goes on, but makes no approval key and says so.
-- On Linux, `bubblewrap` and `socat`. Every agent runs in Claude Code's sandbox, which needs both, and does not start without it. The sign is the `secretary:` line of `makiba status`: first `gone; makibad relaunches it`, then `gone: relaunched twice in 10 minutes and stopped; run makiba up`. A makiba newer than 0.2.0 also prints a line `sandbox: not found on this shell's PATH: ...`, in `makiba up` and under that `secretary:` line, which names the missing program and its package. Install what is missing and run `makiba up`. bubblewrap must also be allowed to make namespaces, which a container may refuse: `bwrap --ro-bind / / --proc /proc --dev /dev --unshare-pid -- true` must exit 0. The review of a worker's change by a second reader runs in bubblewrap too, so on macOS it cannot start at 0.2.0: under the merge approval mode `human` each such merge comes to you with a warning, and under `acceptance` you merge it in the GitHub web UI.
+- On Linux, `bubblewrap` and `socat`. Every agent runs in Claude Code's sandbox, which needs both, and does not start without it. The sign is the `secretary:` line of `makiba status`: first `gone; makibad relaunches it`, then `gone: relaunched twice in 10 minutes and stopped; run makiba up`. A makiba newer than 0.2.0 also prints a line `sandbox: not found on this shell's PATH: ...`, in `makiba up` and under that `secretary:` line, which names the missing program and its package. Install what is missing and run `makiba up`. bubblewrap must also be allowed to make namespaces, which a container may refuse: `bwrap --ro-bind / / --proc /proc --dev /dev --unshare-pid -- true` must exit 0. The review of a worker's change by a second reader runs in bubblewrap too, so on macOS it cannot start at 0.3.0: under the merge approval mode `human` each such merge comes to you with a warning, and under `acceptance` you merge it in the GitHub web UI.
 - `XDG_RUNTIME_DIR` set, to a folder only you can read. A systemd login on Linux sets it; a container and macOS usually do not. Without it `makiba up` fails with `makibad exited at once`, and `makibad.log` says `neither MAKIBA_DOOR nor XDG_RUNTIME_DIR is set`. To set it yourself, put these lines in your shell's profile, so that every shell has the same value:
 
   ```sh
@@ -26,16 +26,16 @@ Type every command in your own login shell, not inside Claude Code: `makiba up`,
 makiba itself (see [installing.md](installing.md) for the options, updates and the checks):
 
 ```sh
-curl -fsSL -o install.sh https://github.com/suisya-systems/makiba/releases/download/v0.2.0/install.sh && sh install.sh --version 0.2.0
+curl -fsSL -o install.sh https://github.com/suisya-systems/makiba/releases/download/v0.3.0/install.sh && sh install.sh --version 0.3.0
 makiba --version
 ```
 
-It installs `~/.local/bin/makiba`; the second line must print `makiba 0.2.0` or newer. If it says `~/.local/bin` is not in your `PATH`, add it.
+It installs `~/.local/bin/makiba`; the second line must print `makiba 0.3.0` or newer. If it says `~/.local/bin` is not in your `PATH`, add it.
 
-The base, herdr-core, runs the agents' terminals. makiba 0.2.0 runs only against herdr-core 0.1.22 and refuses any other version. The release archive does not carry the base's installer, so take it from the same tag:
+The base, herdr-core, runs the agents' terminals. makiba 0.3.0 runs only against herdr-core 0.1.22 and refuses any other version. The release archive does not carry the base's installer, so take it from the same tag:
 
 ```sh
-curl -fsSL -o install-base.sh https://raw.githubusercontent.com/suisya-systems/makiba/v0.2.0/scripts/install-base.sh
+curl -fsSL -o install-base.sh https://raw.githubusercontent.com/suisya-systems/makiba/v0.3.0/scripts/install-base.sh
 MAKIBA_BASE_PINNED=0.1.22 bash install-base.sh ~/.local
 ```
 

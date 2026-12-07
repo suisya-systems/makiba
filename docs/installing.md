@@ -19,7 +19,7 @@ Next: [Start on your own repository](start-on-your-own-repository.md) installs t
 ### Pin a version
 
 ```sh
-curl -fsSL -o install.sh https://github.com/suisya-systems/makiba/releases/download/v0.2.0/install.sh && sh install.sh --version 0.2.0
+curl -fsSL -o install.sh https://github.com/suisya-systems/makiba/releases/download/v0.3.0/install.sh && sh install.sh --version 0.3.0
 ```
 
 The installer of a release and `--version` of the same number belong together; `--version` refuses a manifest of another version.
@@ -64,12 +64,12 @@ makiba up
 Each release's `manifest.json` lists, per target, the archive's `url` and `sha256`:
 
 ```sh
-curl -fsSL https://github.com/suisya-systems/makiba/releases/download/v0.2.0/manifest.json
-curl -fsSLO https://github.com/suisya-systems/makiba/releases/download/v0.2.0/makiba-0.2.0-linux-x86_64.tar.gz
-sha256sum makiba-0.2.0-linux-x86_64.tar.gz     # on macOS: shasum -a 256
+curl -fsSL https://github.com/suisya-systems/makiba/releases/download/v0.3.0/manifest.json
+curl -fsSLO https://github.com/suisya-systems/makiba/releases/download/v0.3.0/makiba-0.3.0-linux-x86_64.tar.gz
+sha256sum makiba-0.3.0-linux-x86_64.tar.gz     # on macOS: shasum -a 256
 ```
 
-The two hashes must be equal. The archive holds `makiba`, `LICENSE` and `THIRD-PARTY-NOTICES`. To see the installer refuse a changed archive, copy a release to a folder laid out as above (`download/v0.2.0/manifest.json` and the archive next to it, with the manifest's `url` pointing at the copy), change one byte of the archive, and run `MAKIBA_RELEASES_URL=file:///that/folder sh install.sh --version 0.2.0 --prefix /tmp/try`: it exits 6 and `/tmp/try/bin` stays empty.
+The two hashes must be equal. The archive holds `makiba`, `LICENSE` and `THIRD-PARTY-NOTICES`. To see the installer refuse a changed archive, copy a release to a folder laid out as above (`download/v0.3.0/manifest.json` and the archive next to it, with the manifest's `url` pointing at the copy), change one byte of the archive, and run `MAKIBA_RELEASES_URL=file:///that/folder sh install.sh --version 0.3.0 --prefix /tmp/try`: it exits 6 and `/tmp/try/bin` stays empty.
 
 ## What the checksum protects
 
