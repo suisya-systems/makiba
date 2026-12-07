@@ -57,8 +57,17 @@ pub const EVENT: &str = "required_checks_read";
 /// deletions" and "Block force pushes".
 const HISTORY_RULES: [&str; 2] = ["deletion", "non_fast_forward"];
 
+/// The history rules not among `found`.
+fn history_missing(found: &[String]) -> Vec<String> {
+    HISTORY_RULES
+        .iter()
+        .filter(|k| !found.iter().any(|f| f == *k))
+        .map(|k| k.to_string())
+        .collect()
+}
+
 /// The names the ruleset form gives the rules of `types`, in their order, joined with "and".
-fn rule_names(types: &[String]) -> String {
+pub(super) fn rule_names(types: &[String]) -> String {
     types
         .iter()
         .map(|k| match k.as_str() {
@@ -329,6 +338,16 @@ fn not_found(f: &super::gh::Failure) -> bool {
             || serde_json::from_str::<Value>(&f.stdout).is_ok_and(|v| v["status"] == json!("404")))
 }
 
+/// The message GitHub gave with a 404: the body's, else the one in gh's error line.
+fn message(f: &super::gh::Failure) -> Option<String> {
+    let body = serde_json::from_str::<Value>(&f.stdout).ok();
+    if let Some(m) = body.as_ref().and_then(|v| v["message"].as_str()) {
+        return Some(m.to_string());
+    }
+    let m = f.stderr.trim().strip_prefix("gh: ")?;
+    Some(m.strip_suffix(" (HTTP 404)")?.to_string())
+}
+
 fn failure(e: GhError) -> String {
     match e {
         GhError::Missing => "gh is not installed".into(),
@@ -368,14 +387,47 @@ fn path_part(branch: &str) -> String {
         .collect()
 }
 
+/// What GitHub says of a branch's classic protection.
+pub(super) enum Protection {
+    /// The checks it requires.
+    Checks(Vec<String>),
+    /// GitHub's 404 "Required status checks not enabled": protected, with no required checks.
+    NoChecks,
+    /// GitHub's 404 "Branch not protected".
+    NotProtected,
+    /// Any other 404, with its error: GitHub gives one to a login that may not read it too.
+    Hidden(String),
+}
+
+/// The default branch as `makiba setup` reads it (Issue 1438), each part with its own error.
+pub(super) struct Readiness {
+    /// The checks the rulesets require, and the history rules no active ruleset has.
+    pub rules: std::result::Result<(Vec<String>, Vec<String>), String>,
+    pub protection: std::result::Result<Protection, String>,
+}
+
+pub(super) fn readiness(gh: &str, repo: &str, branch: &str, cancel: &AtomicBool) -> Readiness {
+    let branch = path_part(branch);
+    Readiness {
+        rules: read_rules(gh, repo, &branch, cancel)
+            .map(|(checks, history)| (checks, history_missing(&history))),
+        protection: read_protection(gh, repo, &branch, cancel),
+    }
+}
+
 /// The read on its thread (Issue 242: the rules first, so a refused protection read cannot hide
 /// the history rules, which need only read access).
 fn read(gh: &str, t: &Target, cancel: &AtomicBool) -> std::result::Result<Found, String> {
     let branch = path_part(&t.branch);
-    let rules = read_rules(gh, t, &branch, cancel);
+    let rules = read_rules(gh, &t.repo, &branch, cancel);
     let history = rules.as_ref().map(|(_, h)| h.clone()).map_err(Clone::clone);
-    let checks = read_protection(gh, t, &branch, cancel).and_then(|protection| {
+    let checks = read_protection(gh, &t.repo, &branch, cancel).and_then(|protection| {
         let (rulesets, _) = rules?;
+        // Every 404 is none here (Issue 621).
+        let protection = match protection {
+            Protection::Checks(n) => n,
+            Protection::NoChecks | Protection::NotProtected | Protection::Hidden(_) => Vec::new(),
+        };
         Ok(Checks {
             protection,
             rulesets,
@@ -384,17 +436,14 @@ fn read(gh: &str, t: &Target, cancel: &AtomicBool) -> std::result::Result<Found,
     Ok(Found { history, checks })
 }
 
-/// The branch protection's required checks; a 404 is none.
+/// The branch protection's required checks, or which 404 GitHub answered.
 fn read_protection(
     gh: &str,
-    t: &Target,
+    repo: &str,
     branch: &str,
     cancel: &AtomicBool,
-) -> std::result::Result<Vec<String>, String> {
-    let path = format!(
-        "repos/{}/branches/{branch}/protection/required_status_checks",
-        t.repo
-    );
+) -> std::result::Result<Protection, String> {
+    let path = format!("repos/{repo}/branches/{branch}/protection/required_status_checks");
     Ok(match run_gh(gh, &["api", &path], cancel) {
         Ok(out) => {
             let v: Value = serde_json::from_str(&out)
@@ -408,9 +457,13 @@ fn read_protection(
                     .filter_map(|c| c["context"].as_str().map(String::from)),
             );
             // `checks` names again what `contexts` names.
-            n.into_iter().collect::<BTreeSet<_>>().into_iter().collect()
+            Protection::Checks(n.into_iter().collect::<BTreeSet<_>>().into_iter().collect())
         }
-        Err(GhError::Failed(f)) if not_found(&f) => Vec::new(),
+        Err(GhError::Failed(f)) if not_found(&f) => match message(&f).as_deref() {
+            Some("Branch not protected") => Protection::NotProtected,
+            Some("Required status checks not enabled") => Protection::NoChecks,
+            _ => Protection::Hidden(format!("reading {path}: {}", failure(GhError::Failed(f)))),
+        },
         Err(e) => return Err(format!("reading {path}: {}", failure(e))),
     })
 }
@@ -419,11 +472,11 @@ fn read_protection(
 /// history rules among them (`HISTORY_RULES`), sorted.
 fn read_rules(
     gh: &str,
-    t: &Target,
+    repo: &str,
     branch: &str,
     cancel: &AtomicBool,
 ) -> std::result::Result<(Vec<String>, Vec<String>), String> {
-    let path = format!("repos/{}/rules/branches/{branch}", t.repo);
+    let path = format!("repos/{repo}/rules/branches/{branch}");
     let out = run_gh(gh, &["api", "--paginate", &path], cancel)
         .map_err(|e| format!("reading {path}: {}", failure(e)))?;
     let mut rulesets = Vec::new();
@@ -708,11 +761,7 @@ fn history_fields(
     let Ok(found) = history else {
         return Ok(None);
     };
-    let missing: Vec<String> = HISTORY_RULES
-        .iter()
-        .filter(|k| !found.iter().any(|f| f == *k))
-        .map(|k| k.to_string())
-        .collect();
+    let missing = history_missing(found);
     let prev = newest_history(c, t)?.map(|(p, _)| names(&p["history_missing"]));
     let differs = !missing.is_empty() && prev.as_ref() != Some(&missing);
     let gate = super::notify_gate::decide(KIND);

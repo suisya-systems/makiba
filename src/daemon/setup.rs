@@ -12,10 +12,15 @@
 //!   `https://<host>/<path>`; `Cargo.lock` `source` lines of crates.io or of a `git+https://`
 //!   host; a `rust-toolchain(.toml)`. Anything else, the lockfiles it does not read, and fetches
 //!   no file shows (web fonts at build time) are questions for the person, never a host.
+//! - Readiness (Issue 1438), read only: the default branch's rulesets and protection (the reader
+//!   of `required_checks`), the workflow files (listed, not read), `.github/acceptance-check` and
+//!   the goal ledger, each with what makiba does without it. A read that fails is a question,
+//!   never "none"; nothing of it is applied.
 //! - Only `y` or `yes` applies. Each setting is set with `expect`, the value it was read as, so
 //!   the door refuses it when it changed in between (a set replaces the whole value).
 
 use super::gh::{GhError, run_gh};
+use super::required_checks::{Protection, Readiness, readiness, rule_names};
 use crate::spec::ErrorKind;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -218,8 +223,161 @@ fn gh_error(e: GhError) -> String {
     }
 }
 
-/// Read the repository's default branch and derive its hosts.
-fn read_github(gh: &str, repo: &str) -> Result<(String, Hosts), Failure> {
+const WORKFLOWS: &str = ".github/workflows/";
+const ACCEPTANCE_CHECK: &str = ".github/acceptance-check";
+/// What a test-first pull request needs of CI when no acceptance check lets it through.
+const FAILED_THEN_PASSED: &str =
+    "needs a CI job that failed at its test commit and passes at its newest commit";
+
+/// What the read found of the repository's readiness (Issue 1438).
+struct Ready {
+    branch: Readiness,
+    /// The workflow files listed, sorted.
+    workflows: Vec<String>,
+    /// `.github/acceptance-check`: its text or the error of its read, when it is listed.
+    check: Option<Result<String, String>>,
+    /// The file list is whole, so what it does not name is not there.
+    whole: bool,
+}
+
+/// A workflow file: directly under `.github/workflows/`, `.yml` or `.yaml`.
+fn is_workflow(path: &str) -> bool {
+    path.strip_prefix(WORKFLOWS)
+        .is_some_and(|n| !n.contains('/') && (n.ends_with(".yml") || n.ends_with(".yaml")))
+}
+
+/// The names joined with ", ", or `none`.
+fn list(names: &[String]) -> String {
+    if names.is_empty() {
+        "none".into()
+    } else {
+        shown(&names.join(", "))
+    }
+}
+
+/// The lines of the report's readiness section and its questions. `goals` is the door's answer
+/// to `goal show`.
+fn ready_lines(
+    branch: &str,
+    ready: &Ready,
+    goals: Result<Value, Failure>,
+) -> (Vec<String>, Vec<String>) {
+    let (mut lines, mut questions) = (Vec::new(), Vec::new());
+    let b = shown(branch);
+    match &ready.branch.rules {
+        Ok((_, missing)) if missing.is_empty() => lines.push(format!(
+            "history rules of {b}: \"Restrict deletions\" and \"Block force pushes\" are active (whether your login may bypass them is not read)"
+        )),
+        Ok((_, missing)) => {
+            let rules = rule_names(missing);
+            lines.push(format!(
+                "history rules of {b}: no active ruleset rule {rules}; the person adds a ruleset with {rules}. Without it makibad still works on the project, tells the secretary and shows it in makiba status"
+            ));
+        }
+        Err(e) => questions.push(format!(
+            "{b}: cannot read its rulesets ({}); are \"Restrict deletions\" and \"Block force pushes\" active, and which checks are required?",
+            shown(e)
+        )),
+    }
+    let none = Vec::new();
+    let protection = match &ready.branch.protection {
+        Ok(Protection::Checks(n)) if !n.is_empty() => Some((n, list(n))),
+        Ok(Protection::Checks(_) | Protection::NoChecks) => {
+            Some((&none, "no required checks".to_string()))
+        }
+        Ok(Protection::NotProtected) => Some((&none, "not set".to_string())),
+        Ok(Protection::Hidden(e)) | Err(e) => {
+            questions.push(format!(
+                "{b}: cannot read its branch protection ({}); which checks does it require?",
+                shown(e)
+            ));
+            None
+        }
+    };
+    if let (Some((checks, words)), Ok((rulesets, _))) = (protection, &ready.branch.rules) {
+        let sorted = |names: BTreeSet<&String>| names.into_iter().cloned().collect::<Vec<_>>();
+        let rulesets = sorted(rulesets.iter().collect());
+        let all = sorted(checks.iter().chain(&rulesets).collect());
+        let then = if all.is_empty() {
+            "makibad still merges only a head whose CI passed, but a merge by hand can land without it"
+        } else {
+            "makibad refuses to merge when one is lifted only if the project's required_checks names it"
+        };
+        lines.push(format!(
+            "required checks of {b}: {} (branch protection: {words}; rulesets: {}). {then}",
+            list(&all),
+            list(&rulesets)
+        ));
+    }
+    if !ready.workflows.is_empty() {
+        lines.push(format!(
+            "CI workflows: {}. makibad merges only a head whose CI passed: one of them must run the tests on pull_request, and on merge_group with a merge queue",
+            list(&ready.workflows)
+        ));
+        questions.push("Does a workflow run the repository's tests on pull_request? makiba does not read workflow files.".into());
+    } else if ready.whole {
+        lines.push("CI workflows: none. makibad merges only a head whose CI passed: without other CI you merge each pull request yourself".into());
+    } else {
+        questions.push(format!(
+            "GitHub's file list is cut short: is there a CI workflow under {WORKFLOWS}?"
+        ));
+    }
+    match &ready.check {
+        // As the gate reads it (`gate::repo_check`): the lines that are not blank, trimmed.
+        Some(Ok(text)) => {
+            let names: Vec<&str> = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            lines.push(match names[..] {
+                [check] => format!(
+                    "{ACCEPTANCE_CHECK}: {}. That check must pass at a test-first pull request's newest commit. If it did not run there, or {WORKFLOWS} differs from the base, the pull request {FAILED_THEN_PASSED}",
+                    shown(check)
+                ),
+                _ => format!(
+                    "{ACCEPTANCE_CHECK}: must name exactly one check, found {}. No test-first pull request passes until it does",
+                    names.len()
+                ),
+            });
+        }
+        Some(Err(e)) => questions.push(format!(
+            "{ACCEPTANCE_CHECK}: cannot read it from GitHub ({}); which check does it name?",
+            shown(e)
+        )),
+        None if ready.whole => lines.push(format!(
+            "{ACCEPTANCE_CHECK}: none (optional). A test-first pull request {FAILED_THEN_PASSED}"
+        )),
+        None => questions.push(format!(
+            "GitHub's file list is cut short: is there a {ACCEPTANCE_CHECK}?"
+        )),
+    }
+    let error = match &goals {
+        Ok(v) => match (v["status"].as_str(), v["clauses"].as_array()) {
+            (Some("ok"), Some(c)) => {
+                let clauses = if c.len() == 1 { "clause" } else { "clauses" };
+                lines.push(format!("goal ledger: {} {clauses}", c.len()));
+                None
+            }
+            (Some("unset"), _) => {
+                lines.push("goal ledger: none (optional). Without it work discovery proposes no Issue and a triage lane is refused".into());
+                None
+            }
+            _ => Some(v["error"].as_str().unwrap_or("no reason given")),
+        },
+        Err((_, e)) => Some(e.as_str()),
+    };
+    if let Some(e) = error {
+        questions.push(format!(
+            "The goal ledger cannot be read ({}); is it as you placed it?",
+            shown(e)
+        ));
+    }
+    (lines, questions)
+}
+
+/// Read the repository's default branch, derive its hosts and read its readiness.
+fn read_github(gh: &str, repo: &str) -> Result<(String, Hosts, Ready), Failure> {
     let cancel = AtomicBool::new(false);
     let api = |args: &[&str]| run_gh(gh, args, &cancel).map_err(gh_error);
     let unavailable = |e: String| (ErrorKind::Unavailable, e);
@@ -244,6 +402,7 @@ fn read_github(gh: &str, repo: &str) -> Result<(String, Hosts), Failure> {
             "GitHub's file list of the repository is cut short, so lockfiles past it were not read: which hosts do they need?".into(),
         );
     }
+    let whole = tree["truncated"] != json!(true) && tree["tree"].is_array();
     let files: Vec<&str> = tree["tree"]
         .as_array()
         .into_iter()
@@ -252,6 +411,25 @@ fn read_github(gh: &str, repo: &str) -> Result<(String, Hosts), Failure> {
         .filter_map(|e| e["path"].as_str())
         .filter(|p| !p.split('/').any(|c| c == "node_modules"))
         .collect();
+    let mut workflows: Vec<String> = files
+        .iter()
+        .filter(|p| is_workflow(p))
+        .map(|p| p.to_string())
+        .collect();
+    workflows.sort();
+    let check = files.contains(&ACCEPTANCE_CHECK).then(|| {
+        let path = format!(
+            "repos/{repo}/contents/{ACCEPTANCE_CHECK}?ref={}",
+            path_part(&branch)
+        );
+        api(&["api", "-H", "Accept: application/vnd.github.raw", &path])
+    });
+    let ready = Ready {
+        branch: readiness(gh, repo, &branch, &cancel),
+        workflows,
+        check,
+        whole,
+    };
     for p in files {
         let name = file_name(p);
         let pp = shown(p);
@@ -296,7 +474,7 @@ fn read_github(gh: &str, repo: &str) -> Result<(String, Hosts), Failure> {
     hosts.ask(
         "Does the build or a test fetch anything else (web fonts, a CDN, an API)? makiba cannot tell from the files.".into(),
     );
-    Ok((branch, hosts))
+    Ok((branch, hosts, ready))
 }
 
 /// One item proposed: its line and the door call that applies it.
@@ -403,8 +581,12 @@ pub fn run(
         None => None,
     };
 
-    let (branch, hosts) = read_github(gh, repo)?;
+    let goals = door("goal", json!({"action": "show", "repo": repo}));
+
+    let (branch, hosts, ready) = read_github(gh, repo)?;
     questions.extend(hosts.questions.iter().cloned());
+    let (ready, ready_questions) = ready_lines(&branch, &ready, goals);
+    questions.extend(ready_questions);
 
     // The items.
     let mut items: Vec<Item> = Vec::new();
@@ -481,6 +663,10 @@ pub fn run(
         for (h, (source, why)) in &hosts.refused {
             text.push_str(&format!("- {h}: {source}; {why}\n"));
         }
+    }
+    text.push_str("Readiness (read only, nothing here is applied):\n");
+    for l in &ready {
+        text.push_str(&format!("- {l}\n"));
     }
     if !questions.is_empty() {
         text.push_str("Questions for you (not guessed):\n");
