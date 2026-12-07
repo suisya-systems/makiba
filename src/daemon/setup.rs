@@ -613,6 +613,18 @@ fn numbered(items: &[Vec<String>]) -> String {
     list
 }
 
+/// Write the proposal out. One that cannot be written is neither asked about nor applied.
+fn show(report: &str, out: &mut dyn Write) -> Result<(), Failure> {
+    out.write_all(shown_lines(report).as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|e| {
+            (
+                ErrorKind::Unavailable,
+                format!("cannot show the proposal ({e}); nothing applied"),
+            )
+        })
+}
+
 /// Show `report` and the question about `count` items. A proposal the person could not see is not
 /// put to them: nothing is read or applied. True only on `y` or `yes`.
 fn asked(
@@ -627,14 +639,7 @@ fn asked(
         format!("1 to {count}")
     };
     report.push_str(&format!("Apply {which}? [y/N] "));
-    out.write_all(shown_lines(&report).as_bytes())
-        .and_then(|()| out.flush())
-        .map_err(|e| {
-            (
-                ErrorKind::Unavailable,
-                format!("cannot show the proposal ({e}); nothing applied"),
-            )
-        })?;
+    show(&report, out)?;
     let mut answer = String::new();
     let yes = input.read_line(&mut answer).is_ok()
         && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
@@ -692,7 +697,7 @@ pub fn apply_read(
         numbered(&items)
     );
     if yes {
-        let _ = out.write_all(shown_lines(&report).as_bytes());
+        show(&report, out)?;
     } else if !asked(report, items.len(), input, out)? {
         return Ok(());
     }
@@ -881,4 +886,53 @@ pub fn run(
         return Ok(());
     }
     apply(repo, None, read, items.len(), door, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An output that takes nothing, or takes the bytes and loses them at the flush.
+    struct Broken {
+        at_write: bool,
+    }
+
+    impl Write for Broken {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.at_write {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    #[test]
+    fn a_kept_read_that_cannot_be_shown_is_not_applied() {
+        for yes in [true, false] {
+            for at_write in [true, false] {
+                let mut asked_for = Vec::new();
+                let mut door = |_: &str, args: Value| -> Result<Value, Failure> {
+                    asked_for.push(args["action"].as_str().unwrap_or_default().to_string());
+                    Ok(json!({"repo": "acme/shop", "slug": "shop", "register": true}))
+                };
+                let (kind, why) = apply_read(
+                    "acme/shop",
+                    "shop",
+                    3,
+                    yes,
+                    &mut door,
+                    &mut "y\n".as_bytes(),
+                    &mut Broken { at_write },
+                )
+                .unwrap_err();
+                assert_eq!(kind, ErrorKind::Unavailable);
+                assert!(why.contains("nothing applied"), "{why}");
+                assert_eq!(asked_for, ["show"], "yes={yes} at_write={at_write}");
+            }
+        }
+    }
 }
