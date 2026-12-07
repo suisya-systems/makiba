@@ -105,6 +105,18 @@ fn auto_mode_entry(c: &Connection, id: i64) -> rusqlite::Result<bool> {
     )
 }
 
+/// Whether a yes to pending entry `id`, of a step auto mode refused, is kept from the worker
+/// (Issue 1500): the entry asks whether to end the task, or one that does was answered yes.
+fn auto_mode_ends(c: &Connection, id: i64) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pending p JOIN pending e ON e.run_id = p.run_id
+                        WHERE p.id = ?1 AND json_extract(e.context_json, '$.again') = 1
+                          AND (e.id = p.id OR (e.status = 'answered' AND e.answer = 'yes')))",
+        [id],
+        |r| r.get(0),
+    )
+}
+
 /// Issue 1473: why `role` may not answer or withdraw the entry `args` names, of a step auto mode
 /// refused, or `None`: only the person does, and never typed into the worker's terminal, where the
 /// answer would enter the session as the person's own words. (The operator is refused by the
@@ -1721,7 +1733,9 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
             "tell the person the entry's id; they approve or refuse it in their shell",
         ));
     }
-    // Issue 1473: a yes to a step auto mode refused goes to its worker, also after a no.
+    // Issue 1473: a yes to a step auto mode refused goes to its worker, also after a no. Issue
+    // 1500: a yes to ending the task goes to the secretary, so that the worker never reads it as
+    // leave to run the step.
     let retry = answer == "yes" && auto_mode_entry(w.conn(), id).map_err(internal)?;
     let was_no = || -> Result<bool, DoorError> {
         w.conn()
@@ -1748,7 +1762,8 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
     // A stop makibad wrote itself (a gate refusal, a budget; belt.md section 5) is answered to
     // the secretary, who acts on it; it may be a stop of a whole range, with no task. So is an
     // entry `makiba up` wrote for the person (Issue 664, `up_needs_person`), which has no run.
-    if belt_stop && kind == "question" && !retry {
+    let to_worker = retry && !auto_mode_ends(w.conn(), id).map_err(internal)?;
+    if belt_stop && kind == "question" && !to_worker {
         return Ok(Some(Question {
             id,
             answer: answer.to_string(),
@@ -2343,10 +2358,12 @@ const DOCUMENTS_PROJECT: &str = "documents";
 /// waits for the door's answer.
 const ISSUE_READ_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// An Issue as a dispatch read it: its title, and its text as the brief carries it.
+/// An Issue as a dispatch read it: its title, its text as the brief carries it, and the model its
+/// body chooses (Issue 1513).
 struct ReadIssue {
     title: String,
     text: String,
+    model: Option<&'static str>,
 }
 
 /// The Issue a dispatch names, or why it could not be read (Issue 317).
@@ -2440,9 +2457,11 @@ fn read_issue(args: &Value, origin: Option<&str>, n: i64) -> IssueRead {
         })
         .unwrap_or_default();
     let title = v["title"].as_str().unwrap_or("");
+    let body = v["body"].as_str().unwrap_or("");
     Ok(ReadIssue {
         title: title.to_string(),
-        text: super::belt::issue_text(n, title, v["body"].as_str().unwrap_or(""), &comments),
+        text: super::belt::issue_text(n, title, body, &comments),
+        model: super::belt::issue_model(body),
     })
 }
 
@@ -2536,6 +2555,11 @@ fn dispatch(
             .as_bool()
             .ok_or_else(|| usage("design_first is true or false"))?,
     };
+    // Issue 1513: the model the dispatch names, else the one its Issue's line chooses.
+    let model = opt("model").or(match (issue, issue_read) {
+        (Some(_), Some(Ok(read))) => read.model,
+        _ => None,
+    });
     let refs = issue.map(|n| super::belt::issue_ref(project, n));
     let refs: Vec<&str> = refs.iter().map(String::as_str).collect();
     let spawn = random_key().map_err(internal)?[..32].to_string();
@@ -2556,7 +2580,7 @@ fn dispatch(
         w.conn().execute(
             "INSERT INTO run_launch (run_id, spawn_id, kind, agent, model, brief, worktree)
              VALUES ((SELECT id FROM runs WHERE task_id = ?1), ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![task, spawn, kind, agent, opt("model"), brief, worktree],
+            params![task, spawn, kind, agent, model, brief, worktree],
         )?;
         let mut sent = json!({"task_id": task, "spawn_id": spawn, "kind": kind});
         if design_first {
@@ -4788,6 +4812,23 @@ fn changed_while_gate_ran(
     }
 }
 
+/// How many times a `merge` request or approval runs the gate while only the open pull requests of
+/// the repository change under it (Issue 1506).
+const GATE_RUNS: u32 = 3;
+
+/// Issue 1506: whether the list of the other open pull requests is all that changed while the gate
+/// ran. `changed_while_gate_ran` names the first change alone, so it is asked again with the list
+/// made equal. `rows` is as it was given when this returns.
+fn only_open_prs_changed(rows: &mut GateRows, now: &GateRows, v: &super::gate::Verdict) -> bool {
+    if rows.others == now.others {
+        return false;
+    }
+    let seen = std::mem::replace(&mut rows.others, now.others.clone());
+    let only = changed_while_gate_ran(rows, now, v).is_none();
+    rows.others = seen;
+    only
+}
+
 /// A verdict whose rows changed while the gate ran is `rejected` with `why`. Issue 663: whatever
 /// changed, the carry of a `tests` approval was judged from rows that no longer stand, so neither
 /// the reason nor `acceptance_gate` names it.
@@ -4876,6 +4917,24 @@ pub(crate) fn newest_diff_review(
     Ok(row.and_then(|(id, t)| Some((id, serde_json::from_str(&t?).ok()?))))
 }
 
+/// Issue 331: the other pull requests makibad follows in this repository, not read closed.
+fn open_others(c: &Connection, repo: &str, pr: i64) -> rusqlite::Result<Vec<OpenPr>> {
+    Ok(super::prwatch::followed(c, None)
+        .map_err(|e| match e {
+            crate::db::Error::Sqlite(e) => e,
+            other => rusqlite::Error::InvalidParameterName(other.to_string()),
+        })?
+        .into_iter()
+        .filter(|f| f.repo.eq_ignore_ascii_case(repo) && f.pr != pr && !f.closed)
+        .map(|f| OpenPr {
+            task: f.task,
+            pr: f.pr,
+            gen_reg: f.gen_reg,
+            gen_close: f.gen_close,
+        })
+        .collect())
+}
+
 fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<GateRows> {
     let c = w.conn();
     let ci = ci_rows(c, repo, pr)?;
@@ -4931,21 +4990,7 @@ fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<GateRows>
         review.row = newest_diff_review(c, t, false)?;
         review.read = newest_diff_review(c, t, true)?;
     }
-    // Issue 331: the other pull requests makibad follows in this repository, not read closed.
-    let others = super::prwatch::followed(c, None)
-        .map_err(|e| match e {
-            crate::db::Error::Sqlite(e) => e,
-            other => rusqlite::Error::InvalidParameterName(other.to_string()),
-        })?
-        .into_iter()
-        .filter(|f| f.repo.eq_ignore_ascii_case(repo) && f.pr != pr && !f.closed)
-        .map(|f| OpenPr {
-            task: f.task,
-            pr: f.pr,
-            gen_reg: f.gen_reg,
-            gen_close: f.gen_close,
-        })
-        .collect();
+    let others = open_others(c, repo, pr)?;
     // Issue 338: the merge orders the person set on this pull request, from the ledger only.
     let orders = super::gate::person_orders(c, repo, pr)?;
     let approvals = payloads("acceptance_approved")?;
@@ -5340,7 +5385,7 @@ fn gate_review(rows: &GateRows, clone: &Path, base: &str, head: &str, docs: bool
     if r["state"] == json!("stale") {
         return r;
     }
-    for k in ["reader", "round", "allowed", "findings", "reason"] {
+    for k in ["reader", "round", "allowed", "findings", "reason", "tests"] {
         if !l[k].is_null() {
             r[k] = l[k].clone();
         }
@@ -5625,16 +5670,16 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
         Err(_) => {}
     }
     // Issue 513: helpers changed after the test commit and helpers the base changed after it,
-    // with the diff stat of each and of the declared paths the base merged in. A comparison that
+    // with the diff stat of the first and of the declared paths the base merged in. A comparison that
     // cannot be made is never read as "none".
     // Issue 739: a base helper the acceptance check showed the declared test still failing with
-    // is recorded and not asked (`split_base_helpers`), so its diff stat is not shown either.
+    // is recorded and not shown (`split_base_helpers`).
     if let Some(m) = v.manifest_commit.clone() {
         let read = gate::helper_changes(&clone, &base, head, &m, &v.paths).and_then(|(c, b)| {
             v.helpers_changed = c;
             v.base_helpers = b;
             gate::split_base_helpers(&clone, &base, head, repo, &mut ci, &mut v);
-            // Issue 1137: a base helper no declared test refers to is not asked. A scan that
+            // Issue 1137: a base helper no declared test refers to is not shown. A scan that
             // fails keeps the list as it is.
             v.base_helpers_unread =
                 !gate::referred_helpers(&clone, &base, head, &v.paths, &mut v.base_helpers);
@@ -5643,15 +5688,7 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
                 .iter()
                 .chain(v.merged_tests.iter())
                 .collect();
-            let based: Vec<&gate::Change> = v.base_helpers.iter().collect();
-            let mut stats = gate::diff_stat(&clone, &m, head, &own)?;
-            let mut stat = gate::diff_stat(&clone, &format!("{m}^"), &base, &based)?;
-            // Issue 1445: the two commits and the sum alone, not a line a file.
-            if v.base_helpers_unread && stat.len() > 2 {
-                stat.drain(1..stat.len() - 1);
-            }
-            stats.extend(stat);
-            Ok(stats)
+            gate::diff_stat(&clone, &m, head, &own)
         });
         match read {
             Ok(stats) => {
@@ -5702,7 +5739,7 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
     };
     if let Some(a) = rows.tests_approval()
         && (!v.edited_tests.is_empty() || !helper_lines(&v).is_empty())
-        && helper_lines(&v) == a.helpers
+        && helper_lines(&v) == asked_before(&a.helpers)
         && ((a.head == head && asked.iter().all(|p| a.tests.contains(p)))
             || gate::tests_carry(&clone, &base, &a.head, head, &a.tests, asked))
     {
@@ -5805,6 +5842,71 @@ impl Door {
             return Err(internal(e));
         }
         r
+    }
+
+    /// The gate's reads for a `merge` request or approval: the rows read, then GitHub and git with
+    /// the lock released. Returns the lock with the transaction `label` begun, for `judge`, or the
+    /// answer to give at once. Issue 1506: when all that changed meanwhile is the list of the other
+    /// open pull requests, nothing is recorded and the gate runs again on the rows as they are now,
+    /// at most `GATE_RUNS` times in all; `judge` refuses a change that is still there.
+    #[allow(clippy::type_complexity)]
+    fn gate_for_merge<'a>(
+        &'a self,
+        mut w: MutexGuard<'a, StateWriter>,
+        label: &str,
+        (actor, args, idem): (&str, &Value, Option<&str>),
+        (repo, pr, head): (&str, i64, &str),
+    ) -> Result<(MutexGuard<'a, StateWriter>, GateRows, Found), Response> {
+        let mut rows = match gate_rows(&w, repo, pr) {
+            Ok(r) => r,
+            Err(e) => {
+                let r = Err(internal(e));
+                let _ = record(&w, actor, "merge", args, idem, &r);
+                return Err(r);
+            }
+        };
+        let mut run = 1;
+        loop {
+            drop(w);
+            let found = gate_outside(&rows, repo, pr, head);
+            w = self.writer();
+            // The same request may have been recorded while the lock was released.
+            if let Some(idem) = idem
+                && let Some(first) = replay(&w, actor, idem).map_err(|e| Err(internal(e)))?
+            {
+                return Err(first);
+            }
+            if let Err(e) = begin_as(&w, label) {
+                return Err(Err(internal(e)));
+            }
+            let Found::Ran(v, ..) = &found else {
+                return Ok((w, rows, found));
+            };
+            if run == GATE_RUNS {
+                return Ok((w, rows, found));
+            }
+            let again = (|| -> rusqlite::Result<Option<GateRows>> {
+                if open_others(w.conn(), repo, pr)? == rows.others {
+                    return Ok(None);
+                }
+                let now = gate_rows(&w, repo, pr)?;
+                Ok(only_open_prs_changed(&mut rows, &now, v).then_some(now))
+            })();
+            match again {
+                Ok(None) => return Ok((w, rows, found)),
+                Ok(Some(now)) => {
+                    if let Err(e) = w.rollback() {
+                        return Err(Err(internal(e)));
+                    }
+                    rows = now;
+                    run += 1;
+                }
+                Err(e) => {
+                    let _ = w.rollback();
+                    return Err(Err(internal(e)));
+                }
+            }
+        }
     }
 
     /// The gate's judgment (Issue 431: shared by `gate` and `merge`), inside the transaction the
@@ -5948,9 +6050,9 @@ impl Door {
                 reason = format!("{reason}; {line}");
             }
         }
-        // Issue 513 (docs/design/helper-fix.md, option D): a helper changed after the test commit,
-        // a declared path the base merged in cleanly, or a helper the base changed after the test
-        // commit needs the person's key under either mode. Each line names the object ids it was
+        // Issue 513 (docs/design/helper-fix.md, option D): a helper changed after the test commit
+        // or a declared path the base merged in cleanly needs the person's key under either mode.
+        // A helper the base changed is shown below and asks nothing (Issue 1499). Each line names the object ids it was
         // judged from, so an approval shown other contents is refused (`shown_warnings`). Issue
         // 728: under acceptance the person's yes carried here recorded these very lines (the carry
         // holds only when they are the same word for word), so it stands for them: no warning.
@@ -6462,6 +6564,11 @@ impl Door {
             let _ = w.rollback();
             return Err(internal(format!("the stop could not be withdrawn: {e}")));
         }
+        // Issue 1499: shown, and no part of what a stop asks or a pass is bound to.
+        let noted = event.as_ref().and_then(|v| base_helpers_line(v));
+        if let Some(line) = &noted {
+            reason = format!("{reason}; {line}");
+        }
         let mut answer = json!({"verdict": verdict, "allow": allow, "reason": reason,
                                 "mode": mode, "repo": repo, "pr": pr, "head": head});
         if let Some(rv) = &review {
@@ -6484,6 +6591,7 @@ impl Door {
             allow,
             warn,
             warnings,
+            noted,
             stats,
             verdict,
             reason,
@@ -6570,6 +6678,8 @@ struct Judged {
     warn: bool,
     /// Each warning of `warn`, one line each.
     warnings: Vec<String>,
+    /// The line of the helpers the base changed (Issue 1499): shown, asking nothing.
+    noted: Option<String>,
     /// The `git diff --stat` lines of the paths of the Issue 513 warnings, for the entry's text.
     stats: Vec<String>,
     verdict: String,
@@ -6874,57 +6984,79 @@ fn merge_check(w: &StateWriter, repo: &str, pr: i64) -> Result<String, DoorError
     Ok(task)
 }
 
-/// The warning lines of Issue 513 for verdict `v`, one per non-empty list, each path with the
+/// Each path with the object ids it was judged from (`none` for a missing entry).
+fn change_list(items: &[super::gate::Change], names: &[&str]) -> String {
+    items
+        .iter()
+        .map(|c| {
+            let ids: Vec<String> = names
+                .iter()
+                .zip(&c.ids)
+                .map(|(n, id)| format!("{n} {id}"))
+                .collect();
+            format!("{} ({})", c.path, ids.join(", "))
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The warning lines of Issue 513 that ask the person, for verdict `v`, one per non-empty list, each path with the
 /// object ids it was judged from (`none` for a missing entry).
 fn helper_lines(v: &super::gate::Verdict) -> Vec<String> {
-    let list = |items: &[super::gate::Change], names: &[&str]| -> String {
-        items
-            .iter()
-            .map(|c| {
-                let ids: Vec<String> = names
-                    .iter()
-                    .zip(&c.ids)
-                    .map(|(n, id)| format!("{n} {id}"))
-                    .collect();
-                format!("{} ({})", c.path, ids.join(", "))
-            })
-            .collect::<Vec<_>>()
-            .join("; ")
-    };
     let mut lines = Vec::new();
     if !v.helpers_changed.is_empty() {
         lines.push(format!(
             "test helpers changed after the test commit, which no rule can tell a fix from a weakening: {}",
-            list(&v.helpers_changed, &["test commit", "head"])
+            change_list(&v.helpers_changed, &["test commit", "head"])
         ));
     }
     if !v.merged_tests.is_empty() {
         lines.push(format!(
             "declared tests that head holds as git's clean merge of the test commit and the base: {}",
-            list(&v.merged_tests, &["test commit", "base", "head"])
+            change_list(&v.merged_tests, &["test commit", "base", "head"])
         ));
     }
-    if !v.base_helpers.is_empty() && v.base_helpers_unread {
-        // Issue 1445: the number stands for the list; the sum over it binds an approval to the
-        // contents, as the object ids of a list do.
+    lines
+}
+
+/// The lines a `tests` stop recorded, without those of `base_helpers_line`, which a stop written
+/// before Issue 1499 may hold.
+fn asked_before(recorded: &[String]) -> Vec<String> {
+    recorded
+        .iter()
+        .filter(|l| !l.starts_with(BASE_HELPERS))
+        .cloned()
+        .collect()
+}
+
+/// How both forms of `base_helpers_line` start.
+const BASE_HELPERS: &str = "test helpers the base changed after the test commit was made";
+
+/// The line of the helpers the base changed after the test commit (Issue 513). Issue 1499: it is
+/// shown and asks nothing: what the base changed has landed already.
+fn base_helpers_line(v: &super::gate::Verdict) -> Option<String> {
+    if v.base_helpers.is_empty() {
+        return None;
+    }
+    if v.base_helpers_unread {
+        // Issue 1445: the number stands for the list, and the sum over it for the contents, as the
+        // object ids of a list do.
         let n = v.base_helpers.len();
-        let all = list(&v.base_helpers, &["test commit's parent", "base"]);
+        let all = change_list(&v.base_helpers, &["test commit's parent", "base"]);
         let sum: String = Sha256::digest(all.as_bytes())
             .iter()
             .take(16)
             .map(|b| format!("{b:02x}"))
             .collect();
-        lines.push(format!(
+        return Some(format!(
             "test helpers the base changed after the test commit was made: the base moved since then and changed {n} test file{}, which the declared test may load and was never shown failing with (contents {sum})",
             if n == 1 { "" } else { "s" }
         ));
-    } else if !v.base_helpers.is_empty() {
-        lines.push(format!(
-            "test helpers the base changed after the test commit was made, with which the declared test was never shown failing: {}",
-            list(&v.base_helpers, &["test commit's parent", "base"])
-        ));
     }
-    lines
+    Some(format!(
+        "test helpers the base changed after the test commit was made, with which the declared test was never shown failing: {}",
+        change_list(&v.base_helpers, &["test commit's parent", "base"])
+    ))
 }
 
 /// The text of a pending merge entry (Issue 432, merge-act.md section 5.1): exactly what
@@ -7582,6 +7714,9 @@ fn merge_attempt(
     }
     let mut answer = json!({"status": "accepted", "attempt": attempt, "repo": repo, "pr": pr,
                             "head": head, "method": method, "mode": j.mode});
+    if let Some(noted) = &j.noted {
+        answer["warnings"] = json!([noted]);
+    }
     if let Some(id) = pending_id {
         answer["pending_id"] = json!(id);
     }
@@ -7905,22 +8040,11 @@ impl Door {
         if let Err(e) = merge_check(&w, &repo, pr) {
             return if auto { Err(e) } else { fail(&w, Err(e)) };
         }
-        let rows = match gate_rows(&w, &repo, pr) {
-            Ok(r) => r,
-            Err(e) => return fail(&w, Err(internal(e))),
+        let gated = self.gate_for_merge(w, "door merge", (actor, args, idem), (&repo, pr, &head));
+        let (w, rows, found) = match gated {
+            Ok(g) => g,
+            Err(r) => return r,
         };
-        drop(w);
-        let found = gate_outside(&rows, &repo, pr, &head);
-        let w = self.writer();
-        // The same request may have been recorded while the lock was released.
-        if let Some(idem) = idem
-            && let Some(first) = replay(&w, actor, idem).map_err(internal)?
-        {
-            return first;
-        }
-        if let Err(e) = begin_as(&w, "door merge") {
-            return Err(internal(e));
-        }
         // Issue 621: read in the transaction that records the request, so a read or a setting
         // committed while the lock was released is the one judged.
         match required_checks_refusal(&w, &repo) {
@@ -8230,21 +8354,16 @@ impl Door {
         if let Err(e) = merge_check(&w, &repo, pr) {
             return fail(&w, Err(e));
         }
-        let rows = match gate_rows(&w, &repo, pr) {
-            Ok(r) => r,
-            Err(e) => return fail(&w, Err(internal(e))),
+        let gated = self.gate_for_merge(
+            w,
+            "door merge_approve",
+            (actor, args, idem),
+            (&repo, pr, &head),
+        );
+        let (w, rows, found) = match gated {
+            Ok(g) => g,
+            Err(r) => return r,
         };
-        drop(w);
-        let found = gate_outside(&rows, &repo, pr, &head);
-        let w = self.writer();
-        if let Some(idem) = idem
-            && let Some(first) = replay(&w, actor, idem).map_err(internal)?
-        {
-            return first;
-        }
-        if let Err(e) = begin_as(&w, "door merge_approve") {
-            return Err(internal(e));
-        }
         // Issue 621: as for a request, in the transaction that would record the attempt.
         match required_checks_refusal(&w, &repo) {
             Ok(None) => {}
@@ -9083,7 +9202,7 @@ fn review_state(w: &StateWriter, actor: &str, task: &str) -> Result<Option<Value
     };
     let mut r = json!({"state": state, "head": head});
     if let Some(l) = &last {
-        for k in ["reader", "round", "allowed", "findings", "reason"] {
+        for k in ["reader", "round", "allowed", "findings", "reason", "tests"] {
             if !l[k].is_null() {
                 r[k] = l[k].clone();
             }
@@ -9103,11 +9222,16 @@ fn review_line(r: &Value) -> String {
     let head = short(&r["head"]);
     match r["state"].as_str().unwrap_or_default() {
         "passed" => format!(
-            "review of {head}: passed by {} (round {} of {}), findings {}",
+            "review of {head}: passed by {} (round {} of {}), findings {}{}",
             r["reader"].as_str().unwrap_or("?"),
             r["round"],
             r["allowed"],
-            r["findings"]
+            r["findings"],
+            // Issue 1427: whether the reader ran the tests.
+            r["tests"]
+                .as_str()
+                .map(|t| format!("; {t}"))
+                .unwrap_or_default()
         ),
         "none" => format!("review of {head}: none (no diff review was run)"),
         "stale" => format!(
@@ -9507,6 +9631,10 @@ impl Door {
         });
         if let Some(f) = a.fallback_reason {
             answer["fallback_reason"] = json!(f);
+        }
+        // Issue 1427: a passed diff round says whether its reader ran the tests.
+        if let Some(t) = a.tests.filter(|_| !design) {
+            answer["tests"] = json!(t);
         }
         // Issue 1103: the reader of this diff round was asked to check a refactor-only claim.
         if !design && snap.refactor.is_some() {
@@ -9916,7 +10044,7 @@ fn tool(v: Verb) -> Value {
             &[],
         ),
         Verb::Dispatch => (
-            "Dispatch a task: a queued run and its first launch. kind is code or document; project is required for code. The brief is the task text itself. issue: the Issue number the task works on, so that a range does not dispatch it again. design_first: true when the person must approve the task's design first (a trust boundary: git, the sandbox, keys, the push line, the merge gate): makibad then refuses the task's test commit (Acceptance-Test), at the push and in the worker's commit hook, until a pending entry of the task with stop_kind design is answered yes by the person.",
+            "Dispatch a task: a queued run and its first launch. kind is code or document; project is required for code. The brief is the task text itself. issue: the Issue number the task works on, so that a range does not dispatch it again. model: the Claude Code model the task runs on; none: the Issue's line Model: sonnet, else the default. design_first: true when the person must approve the task's design first (a trust boundary: git, the sandbox, keys, the push line, the merge gate): makibad then refuses the task's test commit (Acceptance-Test), at the push and in the worker's commit hook, until a pending entry of the task with stop_kind design is answered yes by the person.",
             Map::from_iter([
                 (
                     "kind".into(),
@@ -10035,7 +10163,7 @@ fn tool(v: Verb) -> Value {
             &["action", "repo"],
         ),
         Verb::Range => (
-            "Ranges of work the person approves once; makibad then dispatches each range's next Issue itself when a slot frees. propose (project, issues and/or takes, at_once, budget_tasks, brief_head, replaces; budget_hours: hours from approval after which nothing new goes in; budget_fixes: fixes pushed to a task's pull request after its first head before it is a stop, default 3 (a head that is a merge commit of the base onto the head recorded before is no fix, also one that resolved a conflict); follow_ups: inside (default: an Issue created after the approval with a line Follow-up of #<n> naming an Issue of the range is in it, unless a line Needs host: names a host the project does not list or a line Stop line: names one) or ask; design_ahead: true lets a candidate whose open dependencies are range tasks with a pull request go in for its design only, parked until they land; design_first: true when the Issues touch a trust boundary: each task's test commit is refused, at the push and in the worker's commit hook, until a pending entry of the task with stop_kind design is answered yes by the person; model: the Claude Code model every task of the range runs on, a plain name such as sonnet, none for Claude Code's default; lane: triage, the person's alone, makes a triage lane: at_once 1, beside the project's range, one worker on top of max_concurrent_workers, taking only Issues whose Goal clause names a clause of the project's goal ledger, in the ledger's order; issues and takes may be empty and only narrow it): a draft, read by makibad. pause, end (id), skip (id, issue, reason). approve and resume are the person's alone (approve: id, read and approval_mode, the read and the merge approval mode shown; one that is no longer the newest read or makibad's mode is stale). makibad pauses a range itself after two failed launches or two refused pull requests in a row, and writes the stops of the gate and the budgets as pending entries for the person.",
+            "Ranges of work the person approves once; makibad then dispatches each range's next Issue itself when a slot frees. propose (project, issues and/or takes, at_once, budget_tasks, brief_head, replaces; budget_hours: hours from approval after which nothing new goes in; budget_fixes: fixes pushed to a task's pull request after its first head before it is a stop, default 3 (a head that is a merge commit of the base onto the head recorded before is no fix, also one that resolved a conflict); follow_ups: inside (default: an Issue created after the approval with a line Follow-up of #<n> naming an Issue of the range is in it, unless a line Needs host: names a host the project does not list or a line Stop line: names one) or ask; design_ahead: true lets a candidate whose open dependencies are range tasks with a pull request go in for its design only, parked until they land; design_first: true when the Issues touch a trust boundary: each task's test commit is refused, at the push and in the worker's commit hook, until a pending entry of the task with stop_kind design is answered yes by the person; model: the Claude Code model every task of the range runs on, a plain name such as sonnet, none for Claude Code's default, unless the Issue has a line Model: sonnet; lane: triage, the person's alone, makes a triage lane: at_once 1, beside the project's range, one worker on top of max_concurrent_workers, taking only Issues whose Goal clause names a clause of the project's goal ledger, in the ledger's order; issues and takes may be empty and only narrow it): a draft, read by makibad. pause, end (id), skip (id, issue, reason). approve and resume are the person's alone (approve: id, read and approval_mode, the read and the merge approval mode shown; one that is no longer the newest read or makibad's mode is stale). makibad pauses a range itself after two failed launches or two refused pull requests in a row, and writes the stops of the gate and the budgets as pending entries for the person.",
             Map::from_iter([
                 (
                     "action".into(),

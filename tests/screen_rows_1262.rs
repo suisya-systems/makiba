@@ -226,6 +226,7 @@ fn strip(m: &Value) -> Value {
     let o = m.as_object_mut().unwrap();
     o.remove("headings");
     o.remove("merges");
+    o.remove("merges_words");
     let top = o.get_mut("top").unwrap().as_object_mut().unwrap();
     top.remove("tiles");
     top.remove("updated_words");

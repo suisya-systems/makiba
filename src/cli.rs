@@ -678,7 +678,8 @@ pub enum Command {
         /// Each task's test commit waits for the person's yes to its design (Issue 337).
         #[arg(long)]
         design_first: bool,
-        /// The Claude Code model every task of the range runs on (Issue 1258); none: its default.
+        /// The Claude Code model every task of the range runs on (Issue 1258), unless the Issue has
+        /// a line `Model: sonnet`; none: its default.
         #[arg(long)]
         model: Option<String>,
         /// triage (the one lane): a triage lane beside the project's range, one worker on top of
@@ -1238,7 +1239,8 @@ fn approve_preview(id: i64, yes: bool) -> Result<(i64, Result<String, &'static s
             "no"
         }
     );
-    // Issue 1258: the model every task of the range runs on, which the approval fixes.
+    // Issue 1258: the model the range's tasks run on, which the approval fixes; a candidate whose
+    // Issue chooses its own says so below (Issue 1513).
     println!("Model: {}", range["model"].as_str().unwrap_or("default"));
     // Issue 1430: a triage lane says so, and names the goals it works toward.
     if range["lane"] == json!("triage") {
@@ -1299,8 +1301,13 @@ fn approve_preview(id: i64, yes: bool) -> Result<(i64, Result<String, &'static s
         } else {
             format!("left out: {}", c["left_out_why"].as_str().unwrap_or("-"))
         };
+        // Issue 1513: the model an admitted Issue's own line chooses, over the range's.
+        let model = match c["model"].as_str() {
+            Some(m) if c["admitted"] == json!(true) => format!(", Model: {m}"),
+            _ => String::new(),
+        };
         println!(
-            "  #{} {} - {what}",
+            "  #{} {} - {what}{model}",
             c["issue"],
             c["title"].as_str().unwrap_or("")
         );

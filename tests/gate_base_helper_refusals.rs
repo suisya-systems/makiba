@@ -1,10 +1,10 @@
 //! Issue 873 (follow-up of Issue 739): three refusals of `gate::split_base_helpers` that
 //! `tests/gate_base_helper_shown.rs` does not pin. A test helper the base changed after the test
-//! commit is moved to `base_helpers_shown` (and no longer asked) only from the one run of the
+//! commit is moved to `base_helpers_shown` (and no longer shown) only from the one run of the
 //! repository's acceptance check at head, whose log holds exactly one record `acceptance-check:
 //! base helpers shown failing <base> <path>...`, with `.github/workflows/` at head as at the base.
 //! Each case here gives a record that would move the helper on its own, and breaks one of those
-//! conditions; the gate still asks, as Issue 513 did:
+//! conditions; the gate still shows the helper, and asks nothing (Issue 1499):
 //!
 //! - the log holds the same record twice;
 //! - two workflows each run a job named as the acceptance check at head, both logs holding the
@@ -453,13 +453,14 @@ fn base_changes_the_helper(c: &Case) -> String {
     c.land_on_base(&[("tests/common/helper.py", Some(HELPER_BASE))])
 }
 
-/// The gate warns about the base's helper and `merge request` is pending: what Issue 513 did.
-fn still_asks(c: &Case, head: &str, helpers: &[&str]) {
+/// The gate still shows the base's helpers, and `merge request` lands with nothing asked (Issue
+/// 1499).
+fn still_shows(c: &Case, head: &str, helpers: &[&str]) {
     let v = c.gate_at(head);
     assert_eq!(v["verdict"], json!("passed"), "{v}");
     assert_eq!(
         (&v["allow"], &v["warn"]),
-        (&json!(true), &json!(true)),
+        (&json!(true), &json!(false)),
         "{v}"
     );
     let reason = v["reason"].as_str().unwrap();
@@ -471,16 +472,16 @@ fn still_asks(c: &Case, head: &str, helpers: &[&str]) {
     assert_eq!(e["base_helpers"], json!(helpers), "{e}");
     assert!(e["base_helpers_shown"].is_null(), "{e}");
     let r = c.request(head);
-    assert_eq!(r["status"], json!("pending"), "{r}");
-    assert!(c.events("merge_attempted").is_empty(), "{r}");
-    assert_eq!(c.pending_merges(), 1, "{r}");
+    assert_eq!(r["status"], json!("accepted"), "{r}");
+    assert_eq!(c.events("merge_attempted").len(), 1, "{r}");
+    assert_eq!(c.pending_merges(), 0, "{r}");
 }
 
 #[test]
-fn a_record_given_twice_in_the_acceptance_log_still_asks() {
+fn a_record_given_twice_in_the_acceptance_log_still_shows() {
     if !in_mode(
         "acceptance",
-        "a_record_given_twice_in_the_acceptance_log_still_asks",
+        "a_record_given_twice_in_the_acceptance_log_still_shows",
     ) {
         return;
     }
@@ -488,17 +489,17 @@ fn a_record_given_twice_in_the_acceptance_log_still_asks() {
     let base = base_changes_the_helper(&c);
     let record = shown(&base, &["tests/common/helper.py"]);
     let head = c.publish(&[&record, &record, "ACCEPTANCE: pass"]);
-    still_asks(&c, &head, &["tests/common/helper.py"]);
+    still_shows(&c, &head, &["tests/common/helper.py"]);
 }
 
 /// The id of the second workflow's acceptance job at head.
 const JOB2: i64 = 502;
 
 #[test]
-fn two_runs_of_the_acceptance_check_at_head_still_ask() {
+fn two_runs_of_the_acceptance_check_at_head_still_show() {
     if !in_mode(
         "acceptance",
-        "two_runs_of_the_acceptance_check_at_head_still_ask",
+        "two_runs_of_the_acceptance_check_at_head_still_show",
     ) {
         return;
     }
@@ -531,18 +532,18 @@ fn two_runs_of_the_acceptance_check_at_head_still_ask() {
         format!("{STAMP} {record}\n{STAMP} ACCEPTANCE: pass\n"),
     )
     .unwrap();
-    still_asks(&c, &head, &["tests/common/helper.py"]);
+    still_shows(&c, &head, &["tests/common/helper.py"]);
 }
 
 /// A change of the head's own under `.github/workflows/` after the test commit rejects the gate
-/// on its own (protected paths), which would hide the passed-with-warning answer this case
+/// on its own (protected paths), which would hide the passed answer this case
 /// asserts; so the workflows differ here by the base: it lands a change of the workflow with the
 /// helper's, and the head keeps the workflow of the test commit.
 #[test]
-fn workflows_at_head_other_than_the_bases_still_ask() {
+fn workflows_at_head_other_than_the_bases_still_show() {
     if !in_mode(
         "acceptance",
-        "workflows_at_head_other_than_the_bases_still_ask",
+        "workflows_at_head_other_than_the_bases_still_show",
     ) {
         return;
     }
@@ -555,5 +556,5 @@ fn workflows_at_head_other_than_the_bases_still_ask() {
         &shown(&base, &["tests/common/helper.py"]),
         "ACCEPTANCE: pass",
     ]);
-    still_asks(&c, &head, &["tests/common/helper.py"]);
+    still_shows(&c, &head, &["tests/common/helper.py"]);
 }

@@ -1,8 +1,8 @@
 //! Issue 693 (follow-up of Issue 663): the carry of an answered `tests` stop compares the Issue 513
 //! warning lines word for word, and each line names the object ids of its paths. Here the base
-//! changes a helper already listed in `base_helpers` again and the branch takes the base in with a
-//! clean merge: the same paths, the same number of lines, only the base's object id differs. The
-//! stop is asked again. A comparison of the paths only, or of the number of lines only, would carry
+//! changes another line of a helper the pull request changed (`helpers_changed`) and the branch
+//! takes the base in with a clean merge: the same path, the same number of lines, only the
+//! object id at head differs. The stop is asked again. A comparison of the paths only, or of the number of lines only, would carry
 //! it (`tests/belt_tests_carry.rs` changes the number of lines, so it cannot tell).
 //!
 //! The helpers are those of `tests/belt_tests_carry.rs`, copied and trimmed (that file keeps its
@@ -151,10 +151,7 @@ impl Case {
             ("calc.py", Some(BUGGY)),
             ("pyproject.toml", Some("[project]\nname = 'x'\n")),
             (".github/workflows/ci.yml", Some("on: push\n")),
-            (
-                "tests/other.py",
-                Some("def test_other():\n    assert True\n"),
-            ),
+            (HELPER, Some("a = 1\n\n\n\n\n\n\n\nz = 1\n")),
             (
                 "tests/test_other.py",
                 Some("def test_other():\n    assert True\n"),
@@ -489,29 +486,35 @@ impl Case {
     }
 }
 
-/// The text of a `base_helpers` line before the sum of its contents, and that sum.
-fn words_and_sum(line: &str) -> (&str, &str) {
+/// A test helper of the base, whose first line the base changes and whose last line the pull
+/// request changes.
+const HELPER: &str = "tests/other.py";
+
+/// The text of a `helpers_changed` line before its object ids, and those.
+fn words_and_ids(line: &str) -> (&str, &str) {
     line.split_once(" (")
-        .unwrap_or_else(|| panic!("a line with a sum: {line}"))
+        .unwrap_or_else(|| panic!("a line with ids: {line}"))
 }
 
 #[test]
-fn a_base_helper_whose_object_id_alone_changes_is_asked_again() {
+fn a_helper_whose_object_id_alone_changes_is_asked_again() {
     if !in_mode(
         "acceptance",
-        "a_base_helper_whose_object_id_alone_changes_is_asked_again",
+        "a_helper_whose_object_id_alone_changes_is_asked_again",
     ) {
         return;
     }
     // A test-first pull request that also edits `tests/test_other.py`, a test of the base it does
-    // not declare; the base then adds a helper and the branch takes it in.
+    // not declare, and the helper.
     let mut c = Case::new("tcids");
     c.land();
     c.commit(
-        "touch another test",
-        &[("tests/test_other.py", Some(OTHER_EDITED))],
+        "touch another test and a helper",
+        &[
+            ("tests/test_other.py", Some(OTHER_EDITED)),
+            (HELPER, Some("a = 1\n\n\n\n\n\n\n\nz = 2\n")),
+        ],
     );
-    c.move_and_merge(&[("tests/data.txt", Some("x\n"))]);
     let h1 = c.ci_all(7);
     c.tie(7, &h1);
     c.clean_review(&h1);
@@ -525,13 +528,13 @@ fn a_base_helper_whose_object_id_alone_changes_is_asked_again() {
         "{v}"
     );
     let s = stops[0].2;
-    // The one Issue 513 line asked is the base's helper, counted, with the sum of its contents.
+    // The one Issue 513 line asked is the helper, with its object ids.
     let approved = c.helper_lines(s);
-    let id1 = c.git(&["rev-parse", "main:tests/data.txt"]);
+    let id1 = c.git(&["rev-parse", &format!("HEAD:{HELPER}")]);
     assert_eq!(approved.len(), 1, "{approved:?}");
     assert!(
-        approved[0].starts_with("test helpers the base changed after the test commit was made")
-            && approved[0].contains("changed 1 test file,"),
+        approved[0].starts_with("test helpers changed after the test commit")
+            && approved[0].contains(&format!("head {id1}")),
         "{approved:?}"
     );
     c.answer_yes(s);
@@ -553,8 +556,8 @@ fn a_base_helper_whose_object_id_alone_changes_is_asked_again() {
         "{e}"
     );
 
-    // The base changes the same helper again: same path, same number of lines, another id.
-    c.move_and_merge(&[("tests/data.txt", Some("y\n"))]);
+    // The base changes the same helper: same path, same number of lines, another id.
+    c.move_and_merge(&[(HELPER, Some("a = 2\n\n\n\n\n\n\n\nz = 1\n"))]);
     let (h3, v) = c.gate_new_head();
     assert_eq!(v["verdict"], json!("tests_edited"), "{v}");
     let stops = c.stops();
@@ -568,16 +571,16 @@ fn a_base_helper_whose_object_id_alone_changes_is_asked_again() {
     assert_eq!(c.context(stops[1].2)["head"], json!(h3));
     let e = c.gate_events().pop().unwrap();
     assert!(e["tests_approved"].is_null(), "{e}");
-    // What the new stop asks differs from what was approved in the sum alone.
+    // What the new stop asks differs from what was approved in the ids alone.
     let asked = c.helper_lines(stops[1].2);
-    let id3 = c.git(&["rev-parse", "main:tests/data.txt"]);
+    let id3 = c.git(&["rev-parse", &format!("HEAD:{HELPER}")]);
     assert_ne!(id1, id3);
     assert_eq!(asked.len(), approved.len(), "{asked:?} {approved:?}");
     assert_eq!(
-        asked.iter().map(|l| words_and_sum(l).0).collect::<Vec<_>>(),
+        asked.iter().map(|l| words_and_ids(l).0).collect::<Vec<_>>(),
         approved
             .iter()
-            .map(|l| words_and_sum(l).0)
+            .map(|l| words_and_ids(l).0)
             .collect::<Vec<_>>(),
     );
     assert_ne!(asked, approved);

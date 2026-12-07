@@ -366,6 +366,8 @@ The table is the English column of the wording table of 2.2: one key per thing s
 | `merge.review.not_established` | review gave no result | `not-established` | Merge card | |
 | `merge.review.not_read` | review not read | The gate's event holds no review | Merge card | |
 | `merge.blocker.one`, `.many`; `merge.major.*`; `merge.minor.*` | N blocker, N blockers; N major, N majors; N minor, N minors | The findings of the review | Merge card | |
+| `merge.confirm.pull_request`, `.head`, `.method`, `.verdict`, `.warnings`, `.no_warnings` | Pull request, Head, Method, Gate's verdict, Warnings, none | `merges_words`: the labels of an entry of `merges`, and what stands under the last when it has no warning (Issue 1508, the owner's words) | Merge confirmation | |
+| `merge.confirm.cancel`, `merge.confirm.send` | Cancel, Send approval | `merges_words`: the confirmation's buttons | Merge confirmation | |
 | `issues.not_ready` | not ready N | `ready.not_ready`: Issues the check left out, counted apart from the ready count (3.1) | Sidebar entry "Issues to start" | |
 | `projects.all` | All repositories | The sidebar's first entry, every project at once (section 2, round 3) | Sidebar | |
 | `range.open_tasks` | N tasks not closed | The runs of `runs[]` (runs not closed) whose `range_id` is the range's (2.1, "runs not closed") | The line of another range | |
@@ -927,6 +929,8 @@ Since Issue 1469, at interface 2 too, each entry of `merges` carries a `card` in
 Since Issue 1474, at interface 2, `top.needs_you`, its words, its tile and `needs_you_in` also count the entries of `merges`. A pull request in both `merges` and `hand_merges` is counted once. Declared test: `tests/screen_merge_count_1474.rs`.
 
 Since Issue 1492, at interface 2, an entry of `projects` counts what needs the person (`state_words`, `line`) by the rule of `top.needs_you`, within its project: the escalated entries, the merges to approve and the proposed ranges, each pull request once. A pull request that tasks of two projects follow is one in each. A failure still leads `line`, and a range's own `line` is unchanged. Declared test: `tests/screen_project_count_1492.rs`.
+
+Since Issue 1508, at interface 2, `merges_words` stands beside `merges`, also when that list is empty: the words of the merge confirmation in the model's language, eight strings under `pull_request`, `head`, `method`, `verdict`, `warnings`, `no_warnings`, `cancel` and `send`, each from the key `merge.confirm.<name>`. Declared test: `tests/screen_merge_confirm_words_1508.rs`.
 
 Departures from the sections above, decided with the design review and the secretary's answers of 2026-11-26 and 2026-11-27:
 

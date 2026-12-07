@@ -1,20 +1,18 @@
-//! Issue 1137: the merge gate and the belt stop for a test helper the base changed after the
-//! test commit (Issue 513, `base_helpers`) only when a declared test refers to it. A declared
-//! test refers to a helper when the helper is a module the declared file reaches through `mod`
-//! declarations (`mod common;` and the modules `tests/common/mod.rs` declares in turn), or when
-//! its file name appears in the text of the declared file or of a module it reaches (a data file
-//! the test opens). A declared test whose references cannot be read (an inline module, an
-//! `include!`) refers to every changed helper.
+//! Issue 1137: the merge gate names a test helper the base changed after the test commit (Issue
+//! 513, `base_helpers`) only when a declared test refers to it. A declared test refers to a helper
+//! when the helper is a module the declared file reaches through `mod` declarations (`mod common;`
+//! and the modules `tests/common/mod.rs` declares in turn), or when its file name appears in the
+//! text of the declared file or of a module it reaches (a data file the test opens). A declared
+//! test whose references cannot be read (an inline module, an `include!`) refers to every changed
+//! helper. Issue 1499: none of it warns, stops or asks; `merge request` lands under `acceptance`.
 //!
 //! - A declared test that does not use `common`, with a base that changed `tests/common/mod.rs`
-//!   and `tests/hook_cases.json`: no warning, no belt stop, and `merge request` lands under
-//!   `acceptance` with no pending merge entry.
+//!   and `tests/hook_cases.json`: nothing is said.
 //! - A declared test that uses `common` (directly or through a module `common` declares), or
-//!   reads `tests/hook_cases.json`, with a base that changed it: the gate warns, the belt writes
-//!   its `tests` stop, and `merge request` waits for the person's key, as before. Only the
-//!   helpers referred to are named.
-//! - References that cannot be read keep the stop for every changed helper; Issue 1445: its
-//!   line then gives their number in place of the list.
+//!   reads `tests/hook_cases.json`, with a base that changed it: the gate's reason and its row
+//!   name the helpers referred to, and no other.
+//! - References that cannot be read keep every changed helper in the row; Issue 1445: the line
+//!   then gives their number in place of the list.
 //!
 //! The fixture is that of `tests/belt_tests_helper_land.rs`, copied (that file keeps its own):
 //! a local origin publishing `refs/pull/<n>/head`, the project's clone, a stand-in `gh`, the door
@@ -701,17 +699,58 @@ fn after_base_change(
     (c, head, v)
 }
 
-/// The gate allowed with no warning, its row names no base helper, the belt wrote no stop, and
-/// `merge request` landed with no pending merge entry.
+/// The gate's reason says nothing of the base's helpers, its row names none, and it landed.
 fn assert_no_stop(c: &Case, v: &Value, head: &str) {
-    assert_eq!(v["allow"], json!(true), "{v}");
-    assert_ne!(v["warn"], json!(true), "{v}");
+    assert!(!reason(v).contains("test helpers the base changed"), "{v}");
     let e = c.gate_events().pop().unwrap();
     // An empty list is left out of the row.
     assert!(
         e["base_helpers"].as_array().is_none_or(|a| a.is_empty()),
         "{e}"
     );
+    assert_landed(c, v, head);
+}
+
+/// The gate's row and its reason name exactly `named` as base helpers, and it landed.
+fn assert_shown(c: &Case, v: &Value, head: &str, named: &[&str]) {
+    for p in named {
+        assert!(reason(v).contains(p), "{p} not in {v}");
+    }
+    assert_row(c, v, named);
+    assert_landed(c, v, head);
+}
+
+/// As `assert_shown`, for references that cannot be read (Issue 1445): the reason counts the
+/// helpers of the row and names none.
+fn assert_counted(c: &Case, v: &Value, head: &str, row: &[&str]) {
+    let counted = format!(
+        "the base moved since then and changed {} test files,",
+        row.len()
+    );
+    assert!(reason(v).contains(&counted), "{v}");
+    for p in row {
+        assert!(!reason(v).contains(p), "{p} in {v}");
+    }
+    assert_row(c, v, row);
+    assert_landed(c, v, head);
+}
+
+/// The row names exactly `named`, and the gate's answer no other helper of the fixture.
+fn assert_row(c: &Case, v: &Value, named: &[&str]) {
+    for p in [COMMON, STAND, CASES, NESTED] {
+        if !named.contains(&p) {
+            assert!(!v.to_string().contains(p), "{p} in the gate's answer {v}");
+        }
+    }
+    let e = c.gate_events().pop().unwrap();
+    assert_eq!(e["base_helpers"], json!(named), "{e}");
+}
+
+/// The gate allowed with no warning, the belt wrote no stop, and `merge request` landed with no
+/// pending merge entry.
+fn assert_landed(c: &Case, v: &Value, head: &str) {
+    assert_eq!(v["allow"], json!(true), "{v}");
+    assert_ne!(v["warn"], json!(true), "{v}");
     assert!(c.stops().is_empty(), "{:?} {v}", c.stops());
     let r = c.request(head);
     assert_eq!(r["status"], json!("accepted"), "{r}");
@@ -719,63 +758,9 @@ fn assert_no_stop(c: &Case, v: &Value, head: &str) {
     assert_eq!(c.merge_entries(), 0, "{r}");
 }
 
-/// The gate warned and its row names exactly `named` as base helpers, the belt wrote one
-/// `tests` stop whose lines name them, neither the gate's answer nor the stop names any other
-/// helper of the fixture, and `merge request` waits for the person's key.
-fn assert_stops(c: &Case, v: &Value, head: &str, named: &[&str]) {
-    let lines = assert_asked(c, v, head, named);
-    for p in named {
-        assert!(lines.contains(p), "{p} not in {lines}");
-    }
-}
-
-/// As `assert_stops`, for references that cannot be read (Issue 1445): the stop's lines count
-/// the helpers of the row and name none.
-fn assert_counted(c: &Case, v: &Value, head: &str, row: &[&str]) {
-    let lines = assert_asked(c, v, head, row);
-    let counted = format!(
-        "the base moved since then and changed {} test files,",
-        row.len()
-    );
-    assert!(lines.contains(&counted), "{lines}");
-    for p in row {
-        assert!(!lines.contains(p), "{p} in {lines}");
-    }
-}
-
-/// What both share; the stop's lines.
-fn assert_asked(c: &Case, v: &Value, head: &str, named: &[&str]) -> String {
-    for p in [COMMON, STAND, CASES, NESTED] {
-        if !named.contains(&p) {
-            assert!(!v.to_string().contains(p), "{p} in the gate's answer {v}");
-        }
-    }
-    assert_eq!(
-        (&v["allow"], &v["warn"]),
-        (&json!(true), &json!(true)),
-        "{v}"
-    );
-    let e = c.gate_events().pop().unwrap();
-    assert_eq!(e["base_helpers"], json!(named), "{e}");
-    let stops = c.stops();
-    assert_eq!(stops.len(), 1, "{stops:?} {v}");
-    assert_eq!(stops[0].0, "tests", "{stops:?}");
-    let ctx = c.context(stops[0].2);
-    let lines = ctx["helpers"].to_string();
-    for p in [COMMON, STAND, CASES, NESTED] {
-        if !named.contains(&p) {
-            assert!(!ctx.to_string().contains(p), "{p} in the stop {ctx}");
-        }
-    }
-    let r = c.request(head);
-    assert_eq!(r["status"], json!("pending"), "{r}");
-    assert!(c.events("merge_attempted").is_empty(), "{r}");
-    lines
-}
-
 #[test]
-fn a_declared_test_without_common_is_not_stopped_by_base_helpers() {
-    let name = "a_declared_test_without_common_is_not_stopped_by_base_helpers";
+fn a_declared_test_without_common_is_not_told_of_base_helpers() {
+    let name = "a_declared_test_without_common_is_not_told_of_base_helpers";
     if !in_mode("acceptance", name) {
         return;
     }
@@ -788,33 +773,33 @@ fn a_declared_test_without_common_is_not_stopped_by_base_helpers() {
 }
 
 #[test]
-fn a_declared_test_using_common_stops_for_a_changed_common() {
-    let name = "a_declared_test_using_common_stops_for_a_changed_common";
+fn a_declared_test_using_common_is_told_of_a_changed_common() {
+    let name = "a_declared_test_using_common_is_told_of_a_changed_common";
     if !in_mode("acceptance", name) {
         return;
     }
     let (c, head, v) = after_base_change("hrcommon", USES_COMMON, &[(COMMON, Some(COMMON_V2))]);
-    assert_stops(&c, &v, &head, &[COMMON]);
+    assert_shown(&c, &v, &head, &[COMMON]);
 }
 
 #[test]
-fn a_declared_test_using_common_stops_for_a_module_common_declares() {
-    let name = "a_declared_test_using_common_stops_for_a_module_common_declares";
+fn a_declared_test_using_common_is_told_of_a_module_common_declares() {
+    let name = "a_declared_test_using_common_is_told_of_a_module_common_declares";
     if !in_mode("acceptance", name) {
         return;
     }
     let (c, head, v) = after_base_change("hrstand", USES_COMMON, &[(STAND, Some(STAND_V2))]);
-    assert_stops(&c, &v, &head, &[STAND]);
+    assert_shown(&c, &v, &head, &[STAND]);
 }
 
 #[test]
-fn a_declared_test_reading_hook_cases_stops_for_it() {
-    let name = "a_declared_test_reading_hook_cases_stops_for_it";
+fn a_declared_test_reading_hook_cases_is_told_of_it() {
+    let name = "a_declared_test_reading_hook_cases_is_told_of_it";
     if !in_mode("acceptance", name) {
         return;
     }
     let (c, head, v) = after_base_change("hrcases", READS_CASES, &[(CASES, Some(CASES_V2))]);
-    assert_stops(&c, &v, &head, &[CASES]);
+    assert_shown(&c, &v, &head, &[CASES]);
 }
 
 #[test]
@@ -828,12 +813,12 @@ fn only_the_helpers_referred_to_are_named() {
         USES_COMMON,
         &[(COMMON, Some(COMMON_V2)), (CASES, Some(CASES_V2))],
     );
-    assert_stops(&c, &v, &head, &[COMMON]);
+    assert_shown(&c, &v, &head, &[COMMON]);
 }
 
 #[test]
-fn an_inline_module_keeps_the_stop() {
-    let name = "an_inline_module_keeps_the_stop";
+fn an_inline_module_counts_every_changed_helper() {
+    let name = "an_inline_module_counts_every_changed_helper";
     if !in_mode("acceptance", name) {
         return;
     }
@@ -851,8 +836,8 @@ fn an_inline_module_keeps_the_stop() {
 }
 
 #[test]
-fn an_include_keeps_the_stop_for_every_changed_helper() {
-    let name = "an_include_keeps_the_stop_for_every_changed_helper";
+fn an_include_counts_every_changed_helper() {
+    let name = "an_include_counts_every_changed_helper";
     if !in_mode("acceptance", name) {
         return;
     }

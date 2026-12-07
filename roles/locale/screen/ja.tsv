@@ -187,6 +187,14 @@ merge.major.one	メジャー {n}
 merge.major.many	メジャー {n}
 merge.minor.one	マイナー {n}
 merge.minor.many	マイナー {n}
+merge.confirm.pull_request	プルリクエスト
+merge.confirm.head	先頭のコミット
+merge.confirm.method	マージ方法
+merge.confirm.verdict	ゲートの判定
+merge.confirm.warnings	警告
+merge.confirm.no_warnings	なし
+merge.confirm.cancel	キャンセル
+merge.confirm.send	承認を送る
 issues.not_ready	まだ着手できない {n} 件
 projects.all	すべてのリポジトリ
 range.open_tasks	未完了のタスク {n} 件

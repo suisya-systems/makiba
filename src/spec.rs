@@ -171,6 +171,7 @@ pub const PENDING_STATES: &[&str] = &[
 /// Every top-level field of a pending entry's `context_json` that SQL in `src/` names or
 /// `PendingContext` (src/pending.rs) reads.
 pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
+    "again",
     "ahead_issue",
     "ahead_task",
     "approval",
