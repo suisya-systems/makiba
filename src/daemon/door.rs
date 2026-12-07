@@ -7041,13 +7041,7 @@ impl Door {
             )));
         }
         if let Some(h) = hand.as_ref().filter(|_| range.is_none()) {
-            // A person's order of a pull request already waited for is not said twice.
-            let ordered: Vec<String> = order
-                .after
-                .iter()
-                .filter(|o| !(o.after == "pr" && after_prs.contains(&o.number)))
-                .map(super::gate::After::named)
-                .collect();
+            let ordered: Vec<String> = order.after.iter().map(super::gate::After::named).collect();
             match super::belt::hand_alone(w, h, &ordered) {
                 Ok(id) => pending_id = Some(id),
                 Err(e) => {

@@ -1441,10 +1441,12 @@ pub(super) fn hand_alone(w: &StateWriter, h: &HandMerge, ordered: &[String]) -> 
             "A hand-merge request, pending entry {id}: {} Put it to the person with its link; the merge closes it.",
             h.question()
         );
+        // One the person also ordered is said once, as the order: a close does not satisfy it.
         for pr in h.after_prs {
-            body.push_str(&format!(
-                " Not before pull request #{pr} has landed or closed."
-            ));
+            let what = format!("pull request #{pr}");
+            if !ordered.contains(&what) {
+                body.push_str(&format!(" Not before {what} has landed or closed."));
+            }
         }
         for what in ordered {
             body.push_str(&format!(" Not before {what} has landed."));
