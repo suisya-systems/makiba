@@ -319,42 +319,42 @@ pub(super) fn set_issue_words(w: &StateWriter, actor: &str, args: &Value) -> Res
     )
 }
 
-/// The Issues of `project` the person may choose from, each with one recorded title: the
-/// candidates of its ranges not ended, the newest range's title first, and over them the newest
-/// scan's.
+/// The Issues of `project` the person may choose from, each with its title as read last: the
+/// candidates of the newest scan and of the project's ranges not ended.
 fn recorded_titles(
     c: &Connection,
     project: i64,
     repo: &str,
 ) -> rusqlite::Result<BTreeMap<i64, String>> {
-    let mut titles = BTreeMap::new();
+    // (the event of the read, the Issue, its title)
     let mut st = c.prepare(
-        "SELECT k.issue, k.title FROM range_candidates k JOIN ranges g ON g.id = k.range_id
-         WHERE g.project_id = ?1 AND g.status <> 'ended' ORDER BY g.id",
+        "SELECT k.read_id, k.issue, k.title FROM range_candidates k
+         JOIN ranges g ON g.id = k.range_id
+         WHERE g.project_id = ?1 AND g.status <> 'ended'",
     )?;
-    for row in st.query_map([project], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
-        let (n, t) = row?;
-        titles.insert(n, t);
-    }
-    let scan: Option<String> = c
+    let mut read: Vec<(i64, i64, String)> = st
+        .query_map([project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let scan: Option<(i64, String)> = c
         .query_row(
-            "SELECT payload_json FROM events WHERE kind = 'work_discovery_scanned'
+            "SELECT id, payload_json FROM events WHERE kind = 'work_discovery_scanned'
              ORDER BY id DESC LIMIT 1",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let scan: Value = scan
-        .and_then(|p| serde_json::from_str(&p).ok())
-        .unwrap_or_default();
-    for k in scan["candidates"].as_array().into_iter().flatten() {
-        if let (Some(r), Some(n), Some(t)) =
-            (k["repo"].as_str(), k["issue"].as_i64(), k["title"].as_str())
-            && r.eq_ignore_ascii_case(repo)
-        {
-            titles.insert(n, t.to_string());
+    if let Some((id, payload)) = scan {
+        let scan: Value = serde_json::from_str(&payload).unwrap_or_default();
+        for k in scan["candidates"].as_array().into_iter().flatten() {
+            if let (Some(r), Some(n), Some(t)) =
+                (k["repo"].as_str(), k["issue"].as_i64(), k["title"].as_str())
+                && r.eq_ignore_ascii_case(repo)
+            {
+                read.push((id, n, t.to_string()));
+            }
         }
     }
-    titles.retain(|_, t| !t.trim().is_empty());
-    Ok(titles)
+    read.retain(|(_, _, t)| !t.trim().is_empty());
+    read.sort();
+    Ok(read.into_iter().map(|(_, n, t)| (n, t)).collect())
 }
