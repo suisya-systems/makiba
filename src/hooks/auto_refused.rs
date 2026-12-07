@@ -14,9 +14,6 @@ use std::process::{Command, ExitCode, Stdio};
 /// The folder of the records under the hooks path.
 pub const DIR: &str = "auto-refused";
 
-/// The most bytes of the refused step that are kept.
-const STEP: usize = 2000;
-
 pub fn main() -> ExitCode {
     let mut raw = Vec::new();
     if std::io::stdin().read_to_end(&mut raw).is_ok()
@@ -40,15 +37,14 @@ fn keep(payload: &Value) -> Result<(), String> {
     if id.is_empty() || tool.is_empty() {
         return Err("no tool call is named".into());
     }
-    let mut step = super::command(payload);
+    // The whole step (Issue 1496): a Bash command, else the tool's input.
+    let mut step = String::new();
+    if tool == "Bash" {
+        step = super::command(payload);
+    }
     if step.is_empty() {
         step = payload["tool_input"].to_string();
     }
-    let mut end = step.len().min(STEP);
-    while !step.is_char_boundary(end) {
-        end -= 1;
-    }
-    step.truncate(end);
     let dir = folder(payload);
     let hooks = git(&dir, &["config", "--get", "core.hooksPath"])?;
     let common = git(

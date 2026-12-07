@@ -974,6 +974,12 @@ fn pending_text(conn: &Connection) -> String {
             first(&p["task_id"]),
             first(&p["question"])
         ));
+        // Issue 1496: a step auto mode refused is read whole before it is answered.
+        if p["stop_line"] == crate::daemon::auto_refused::LINE {
+            for line in p["question"].as_str().unwrap_or_default().lines().skip(1) {
+                text.push_str(&format!("    {line}\n"));
+            }
+        }
         let c = &p["context"];
         for (part, label) in [
             ("background", "background"),
