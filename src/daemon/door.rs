@@ -1781,7 +1781,7 @@ impl Question {
         self.language_passed(w, actor).map_err(internal)?;
         if role == Role::Person && self.to != crate::spec::AGENT_SECRETARY {
             let task = self.task.as_deref().unwrap_or("-");
-            person_act(
+            let told = person_act(
                 w,
                 self.task.as_deref(),
                 &format!(
@@ -1793,6 +1793,19 @@ impl Question {
                 ),
             )
             .map_err(internal)?;
+            // A yes to a design that has reached the worker asks nothing (Issue 1555).
+            let design: bool = w
+                .conn()
+                .query_row(
+                    "SELECT json_extract(context_json, '$.kind') IS 'design'
+                     FROM pending WHERE id = ?1",
+                    [self.id],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if self.answer == "yes" && design {
+                super::delivery::hold(w, told).map_err(internal)?;
+            }
         }
         // A `no` to a failed dependency's question releases a design-only wait (Issue 284).
         super::ahead::answered(w, self.id, &self.answer).map_err(internal)?;
@@ -3195,6 +3208,10 @@ fn report(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
         Some(task),
         &body,
     )?;
+    // A start report asks nothing of the secretary (Issue 1555).
+    if state == "start" && role == Role::Worker {
+        super::delivery::hold(w, id).map_err(internal)?;
+    }
     // Every worker report is in the history (Issue 409), its review null when there is none.
     if role == Role::Worker {
         let payload = json!({"task": task, "state": state, "review": review});
