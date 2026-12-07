@@ -264,6 +264,10 @@ impl Case {
                 }
             }
         }
+        // Issue 1521: without an index (the first commit has none) git reads every file. With one
+        // it trusts size and time, and over a wall clock that steps back it missed an edit that
+        // keeps the length (`CALC_OLD` to `TEST`): the test commit was then empty.
+        let _ = std::fs::remove_file(self.origin.join(".git/index"));
         self.git(&["add", "--all"]);
         self.git(&["commit", "-q", "--allow-empty", "-m", msg]);
         self.head()
