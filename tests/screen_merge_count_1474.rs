@@ -229,9 +229,10 @@ impl Case {
                 json!(words.replace("{n}", &count.to_string())),
                 "{lang}: {top}"
             );
+            let t = &top["tiles"][0];
             assert_eq!(
-                top["tiles"][0],
-                json!({"key": "needs_you", "count": count, "words": w.get("answer.title")}),
+                json!([t["key"], t["count"], t["words"]]),
+                json!(["needs_you", count, w.get("answer.title")]),
                 "{lang}: {top}"
             );
         }

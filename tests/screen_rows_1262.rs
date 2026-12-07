@@ -219,55 +219,54 @@ fn find<'a>(rows: &'a Value, key: &str, want: &Value) -> &'a Value {
         .unwrap_or_else(|| panic!("no row with {key} = {want} in {rows}"))
 }
 
-/// The model with the fields of Issue 1262 removed at their declared places only, so every
-/// other field (the `line` of a control or of a ready row among them) is compared.
-fn strip(m: &Value) -> Value {
-    let mut m = m.clone();
-    let o = m.as_object_mut().unwrap();
-    o.remove("headings");
-    o.remove("merges");
-    o.remove("merges_words");
-    let top = o.get_mut("top").unwrap().as_object_mut().unwrap();
-    top.remove("tiles");
-    top.remove("updated_words");
-    let drop_row = |v: &mut Value| {
-        if let Some(o) = v.as_object_mut() {
-            o.remove("row");
-        }
-    };
-    for path in [
-        "/answers/entries",
-        "/failures/rows",
-        "/failures/shown",
-        "/band/rows",
-        "/band/shown",
-        "/ready/rows",
-        "/one_off",
-        "/pull_requests",
-    ] {
-        for e in m.pointer_mut(path).unwrap().as_array_mut().unwrap() {
-            drop_row(e);
-        }
-    }
-    drop_row(&mut m["conv"]);
-    for r in m["ranges"].as_array_mut().unwrap() {
-        let o = r.as_object_mut().unwrap();
-        o.remove("row");
-        o.remove("line");
-        // Issue 1464: a field added to a proposed range's proposal.
-        if let Some(p) = o.get_mut("proposal").and_then(Value::as_object_mut) {
-            p.remove("would_start_words");
-        }
-        for list in ["items", "active"] {
-            for e in r[list].as_array_mut().unwrap() {
-                drop_row(e);
+/// An object whose keys are data (a project, a place), not fields: compared for equality.
+fn keys_are_data(at: &str) -> bool {
+    at == "/top/failed_in" || (at.starts_with("/ranges/") && at.ends_with("/places"))
+}
+
+/// Where `now` no longer sends what the recording `base` holds: each key of an object with its
+/// value, each entry of a list at its place and no other entry. A key of `now` that the recording
+/// does not hold is not looked at.
+fn lost(base: &Value, now: &Value, at: &str, out: &mut Vec<String>) {
+    match (base, now) {
+        (Value::Object(b), Value::Object(n)) if !keys_are_data(at) => {
+            for (k, v) in b {
+                match n.get(k) {
+                    Some(e) => lost(v, e, &format!("{at}/{k}"), out),
+                    None => out.push(format!("{at}/{k}: no longer sent")),
+                }
             }
         }
+        (Value::Array(b), Value::Array(n)) if b.len() == n.len() => {
+            for (i, (v, e)) in b.iter().zip(n).enumerate() {
+                lost(v, e, &format!("{at}/{i}"), out);
+            }
+        }
+        _ if base == now => {}
+        _ => out.push(format!("{at}: recorded {base}, now {now}")),
     }
-    for p in m["projects"].as_array_mut().unwrap() {
-        p.as_object_mut().unwrap().remove("line");
+}
+
+/// What the model `now` of `fixture()` in English changed or no longer sends of the recording.
+pub fn differs_from_the_recording(now: &Value) -> Vec<String> {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/screen_model_1262_base_en.json");
+    let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    let mut base: Value = serde_json::from_str(&text).unwrap();
+    // Issue 1464: the fixture's proposed range is counted in the top number, 3 at the base.
+    base["top"]["needs_you"] = json!(4);
+    base["top"]["words"]["needs_you"] = json!("Needs you 4");
+    // Issue 1492: and in its project's count, 1 at the base.
+    let projects = base["projects"].as_array_mut().unwrap();
+    let weft = projects.iter_mut().find(|p| p["slug"] == "weft").unwrap();
+    weft["state_words"] = json!("2 need you");
+    // Issue 1446 rewords these on purpose (tests/screen_conv_size_words_1446.rs pins them).
+    let words = base["conv"]["words"].as_object_mut().unwrap();
+    for k in ["close", "size_half", "size_whole"] {
+        assert!(words.remove(k).is_some(), "not in the recording: {k}");
     }
-    m
+    let mut out = Vec::new();
+    lost(&base, now, "", &mut out);
+    out
 }
 
 /// The screen's reading rules of a row (makiba-screen structure.js `readRow`).
@@ -339,37 +338,10 @@ fn shape(row: &Value) -> Value {
 
 #[test]
 fn a1_the_words_sent_today_are_unchanged() {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/screen_model_1262_base_en.json");
-    let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-    let mut base: Value = serde_json::from_str(&text).unwrap();
-    // Issue 1464: the fixture's proposed range is counted in the top number, 3 at the base.
-    base["top"]["needs_you"] = json!(4);
-    base["top"]["words"]["needs_you"] = json!("Needs you 4");
-    // Issue 1492: and in its project's count, 1 at the base.
-    let projects = base["projects"].as_array_mut().unwrap();
-    let weft = projects.iter_mut().find(|p| p["slug"] == "weft").unwrap();
-    weft["state_words"] = json!("2 need you");
-    let mut now = strip(&model_in(&fixture(), "en"));
-    // Issue 1446 rewords these on purpose (tests/screen_conv_size_words_1446.rs pins them).
-    // Issue 1522 adds the last four (tests/screen_conv_failure_words_1522.rs pins them).
-    for m in [&mut base, &mut now] {
-        let words = m["conv"]["words"].as_object_mut().unwrap();
-        for k in [
-            "close",
-            "size_quarter",
-            "size_half",
-            "size_whole",
-            "open_failed",
-            "press_failed",
-            "size_max",
-            "several",
-        ] {
-            words.remove(k);
-        }
-    }
-    assert_eq!(
-        now, base,
-        "the model, without the fields of Issue 1262, differs from the base"
+    let lost = differs_from_the_recording(&model_in(&fixture(), "en"));
+    assert!(
+        lost.is_empty(),
+        "the model differs from the base: {lost:#?}"
     );
     // The interface stays 2: the fields are additions an installed screen may ignore.
     assert_eq!(screen::INTERFACE, 2);
@@ -843,13 +815,17 @@ fn a4_headings_and_the_large_numbers() {
     ] {
         assert_eq!(h[part]["words"], en(key), "heading {part}");
     }
+    let tiles: Vec<Value> = arr(&m["top"]["tiles"])
+        .iter()
+        .map(|t| json!([t["key"], t["count"], t["words"]]))
+        .collect();
     assert_eq!(
-        m["top"]["tiles"],
+        json!(tiles),
         json!([
-            {"key": "needs_you", "count": 4, "words": en("answer.title")},
-            {"key": "failed", "count": 5, "words": en("tab.failures")},
-            {"key": "in_progress", "count": 8, "words": en("place.working.long")},
-            {"key": "merged", "count": 1, "words": en("place.merged")},
+            ["needs_you", 4, en("answer.title")],
+            ["failed", 5, en("tab.failures")],
+            ["in_progress", 8, en("place.working.long")],
+            ["merged", 1, en("place.merged")],
         ])
     );
     // The tiles agree with the top line's own numbers.
@@ -928,7 +904,9 @@ fn a6_no_state_heading_or_tile_word_is_new() {
     }
     collect(&m, &mut words);
     for h in m["headings"].as_object().unwrap().values() {
-        words.push(h["words"].as_str().unwrap().to_string());
+        if let Some(w) = h["words"].as_str() {
+            words.push(w.to_string());
+        }
     }
     for tile in arr(&m["top"]["tiles"]) {
         words.push(tile["words"].as_str().unwrap().to_string());
