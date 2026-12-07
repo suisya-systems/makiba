@@ -169,13 +169,34 @@ pub(super) const CHAIN: &str = "WITH RECURSIVE chain(id) AS (
                        AND json_extract(e.payload_json, '$.range_id') = c.id
           JOIN json_each(e.payload_json, '$.replaced') j)";
 
-/// After `CHAIN`, for a candidate `c` of range `?1`: no range of the chain dispatched it, and the
-/// range `?1` itself did not skip it (Issue 1179: a skip is the range's own).
-const NOT_TAKEN: &str = "NOT EXISTS (SELECT 1 FROM events e
+/// The SQL of `TAKES`, as a literal so that `NOT_TAKEN` can be one constant.
+macro_rules! takes {
+    () => {
+        "(e.kind = 'belt_dispatched'
+          AND json_extract(e.payload_json, '$.range_id') IN (SELECT id FROM chain)
+          AND NOT (json_extract(e.payload_json, '$.range_id') != ?1
+                   AND EXISTS (SELECT 1 FROM runs tr WHERE tr.id = e.run_id
+                                 AND tr.status = 'abandoned')
+                   AND NOT EXISTS (SELECT 1 FROM events tm WHERE tm.run_id = e.run_id
+                                     AND tm.kind = 'pr_merged')))"
+    };
+}
+
+/// After `CHAIN`, for range `?1`: the event `e` is a dispatch of the chain that takes its Issue.
+/// One of a range `?1` replaced, whose run was closed abandoned with no pull request landed, takes
+/// nothing (Issue 1411): `?1` reads the Issue afresh. A dispatch of `?1` itself always takes it:
+/// its task id is used once.
+const TAKES: &str = takes!();
+
+/// After `CHAIN`, for a candidate `c` of range `?1`: no dispatch of the chain takes it (`TAKES`),
+/// and the range `?1` itself did not skip it (Issue 1179: a skip is the range's own).
+const NOT_TAKEN: &str = concat!(
+    "NOT EXISTS (SELECT 1 FROM events e
     WHERE json_extract(e.payload_json, '$.issue') = c.issue
-      AND (e.kind = 'belt_dispatched'
-             AND json_extract(e.payload_json, '$.range_id') IN (SELECT id FROM chain)
-           OR e.kind = 'belt_skipped' AND json_extract(e.payload_json, '$.range_id') = ?1))";
+      AND (",
+    takes!(),
+    " OR e.kind = 'belt_skipped' AND json_extract(e.payload_json, '$.range_id') = ?1))"
+);
 
 /// Whether the range `g` is past its `budget_hours` by the clock, counted from its approval
 /// (belt.md 2.1). `fill` records it once as `range_hours_past` and reads the record after that.
@@ -876,10 +897,10 @@ fn skip(w: &StateWriter, actor: &str, args: &Value) -> Response {
         .conn()
         .query_row(
             &format!(
-                "{CHAIN} SELECT EXISTS (SELECT 1 FROM events WHERE json_extract(payload_json, '$.issue') = ?2
-                   AND (kind = 'belt_dispatched'
-                          AND json_extract(payload_json, '$.range_id') IN (SELECT id FROM chain)
-                        OR kind = 'belt_skipped' AND json_extract(payload_json, '$.range_id') = ?1))"
+                "{CHAIN} SELECT EXISTS (SELECT 1 FROM events e
+                   WHERE json_extract(e.payload_json, '$.issue') = ?2
+                     AND ({TAKES} OR e.kind = 'belt_skipped'
+                                     AND json_extract(e.payload_json, '$.range_id') = ?1))"
             ),
             params![g.id, issue],
             |r| r.get(0),
@@ -1063,7 +1084,8 @@ fn left_inside(w: &StateWriter, id: i64) -> Result<Option<String>> {
          WHERE c.range_id = ?1
            AND (c.admitted = 1 OR c.left_out_why LIKE 'waits_for%'
                 OR c.left_out_why LIKE 'unreadable%' OR c.left_out_why LIKE 'dependency_unreadable%'
-                OR c.left_out_why LIKE 'goal_clause_unreadable%')
+                OR c.left_out_why LIKE 'goal_clause_unreadable%'
+                OR c.left_out_why LIKE 'dispatched %')
            AND {NOT_TAKEN}
            AND NOT EXISTS (SELECT 1 FROM runs t WHERE t.task_id = 'r' || ?1 || '-' || c.issue)
            AND NOT EXISTS (SELECT 1 FROM runs o
@@ -2984,10 +3006,16 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
             && matches!(pick(w, id, &slug)?, (None, false))
             && count(
                 w,
-                "SELECT count(*) FROM range_candidates WHERE range_id = ?1
-                   AND (left_out_why LIKE 'waits_for%' OR left_out_why LIKE 'unreadable%'
-                        OR left_out_why LIKE 'dependency_unreadable%'
-                        OR left_out_why LIKE 'goal_clause_unreadable%')",
+                // A candidate its newest read left out as dispatched that nothing takes any more
+                // (a run of a replaced range abandoned since, Issue 1411) waits for the read its
+                // close makes due.
+                &format!(
+                    "{CHAIN} SELECT count(*) FROM range_candidates c WHERE c.range_id = ?1
+                       AND (c.left_out_why LIKE 'waits_for%' OR c.left_out_why LIKE 'unreadable%'
+                            OR c.left_out_why LIKE 'dependency_unreadable%'
+                            OR c.left_out_why LIKE 'goal_clause_unreadable%'
+                            OR c.left_out_why LIKE 'dispatched %' AND {NOT_TAKEN})"
+                ),
                 [id],
             )? == 0
         {
@@ -4483,10 +4511,9 @@ fn records_why(w: &StateWriter, s: &Spec, n: i64) -> Result<Option<String>> {
     let mine: Option<String> = c
         .query_row(
             &format!(
-                "{CHAIN} SELECT json_extract(payload_json, '$.task_id') FROM events
-                 WHERE kind = 'belt_dispatched' AND json_extract(payload_json, '$.range_id') IN
-                   (SELECT id FROM chain) AND json_extract(payload_json, '$.issue') = ?2
-                 ORDER BY id LIMIT 1"
+                "{CHAIN} SELECT json_extract(e.payload_json, '$.task_id') FROM events e
+                 WHERE {TAKES} AND json_extract(e.payload_json, '$.issue') = ?2
+                 ORDER BY e.id LIMIT 1"
             ),
             params![s.id, n],
             |r| r.get(0),
