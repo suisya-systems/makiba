@@ -9127,10 +9127,18 @@ fn merge_order_set(
     }
 }
 
+/// What a `merge` hold or lift names.
+enum Held {
+    Task(String),
+    Pr(String, i64),
+}
+
 /// `merge hold` and `merge lift` (Issue 844, docs/design/auto-merge.md section 4), the secretary
-/// or the person: a hold keeps makibad from asking for the merge of the pull request's newest
-/// recorded head itself while it stands; a lift ends the hold that stands. `merge hand` (Issue
-/// 1447): a hold, and a hand-merge request to the person at that head.
+/// or the person: a hold keeps makibad from asking for the merge of the task's pull request
+/// itself until it is lifted, the pull request lands or the run closes (Issue 1556); a lift ends
+/// the hold that stands. Both name the pull request (`repo`, `pr`) or the task (`task`, before
+/// any pull request too). `merge hand` (Issue 1447): a hold, and a hand-merge request to the
+/// person at the pull request's newest head.
 fn merge_hold(
     w: &StateWriter,
     actor: &str,
@@ -9143,13 +9151,27 @@ fn merge_hold(
         let _ = record(w, actor, "merge", args, idem, &r);
         r
     };
-    let parsed = (|| -> Result<(String, i64, Option<String>), DoorError> {
-        let repo = repo_arg(args)?;
-        let pr = args
-            .get("pr")
-            .and_then(Value::as_i64)
-            .filter(|n| *n > 0)
-            .ok_or_else(|| usage("the argument pr (a pull request number) is missing"))?;
+    let parsed = (|| -> Result<(Held, Option<String>), DoorError> {
+        let given = |k: &str| args.get(k).is_some_and(|v| !v.is_null());
+        let target = if given("task") {
+            if action == "hand" {
+                return Err(usage("hand takes repo and pr, not task"));
+            }
+            if given("repo") || given("pr") {
+                return Err(usage(format!(
+                    "{action} takes task, or repo and pr, not both"
+                )));
+            }
+            Held::Task(str_arg(args, "task")?.to_string())
+        } else {
+            let repo = repo_arg(args)?;
+            let pr = args
+                .get("pr")
+                .and_then(Value::as_i64)
+                .filter(|n| *n > 0)
+                .ok_or_else(|| usage("the argument pr (a pull request number) is missing"))?;
+            Held::Pr(repo.to_string(), pr)
+        };
         let reason = args
             .get("reason")
             .and_then(Value::as_str)
@@ -9166,9 +9188,9 @@ fn merge_hold(
                 "the argument reason (one line: why the person must merge the pull request by hand) is missing",
             ));
         }
-        Ok((repo.to_string(), pr, reason))
+        Ok((target, reason))
     })();
-    let (repo, pr, reason) = match parsed {
+    let (target, reason) = match parsed {
         Ok(p) => p,
         Err(e) => return fail(Err(e)),
     };
@@ -9176,27 +9198,92 @@ fn merge_hold(
         return Err(internal(e));
     }
     let done = (|| -> crate::db::Result<Response> {
-        let Some(f) = super::prwatch::followed(w.conn(), None)?
-            .into_iter()
-            .find(|f| !f.closed && f.pr == pr && f.repo.eq_ignore_ascii_case(&repo))
-        else {
-            return Ok(Err(refuse(
-                ErrorKind::Conflict,
-                format!("{repo}#{pr} is not a pull request makibad follows; nothing was recorded"),
-                "makibad asks for the merge only of pull requests it follows",
-            )));
+        let followed = super::prwatch::followed(w.conn(), None)?;
+        // The task, and its pull request at its newest head where there is one.
+        let (task, at): (String, Option<(String, i64, String)>) = match &target {
+            Held::Task(task) => {
+                let status: Option<String> = w
+                    .conn()
+                    .query_row("SELECT status FROM runs WHERE task_id = ?1", [task], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                let Some(status) = status else {
+                    return Ok(Err(refuse(
+                        ErrorKind::NotFound,
+                        format!("no task {task:?}"),
+                        "",
+                    )));
+                };
+                if ["completed", "abandoned"].contains(&status.as_str()) {
+                    return Ok(Err(refuse(
+                        ErrorKind::Conflict,
+                        format!("{task} is closed; nothing was recorded"),
+                        "",
+                    )));
+                }
+                let at = match followed.iter().find(|f| !f.closed && &f.task == task) {
+                    Some(f) => super::prwatch::newest_head(w.conn(), task)?
+                        .map(|head| (f.repo.clone(), f.pr, head)),
+                    None => None,
+                };
+                (task.clone(), at)
+            }
+            Held::Pr(repo, pr) => {
+                let Some(f) = followed
+                    .iter()
+                    .find(|f| !f.closed && f.pr == *pr && f.repo.eq_ignore_ascii_case(repo))
+                else {
+                    return Ok(Err(refuse(
+                        ErrorKind::Conflict,
+                        format!(
+                            "{repo}#{pr} is not a pull request makibad follows; nothing was recorded"
+                        ),
+                        "makibad asks for the merge only of pull requests it follows",
+                    )));
+                };
+                let Some(head) = super::prwatch::newest_head(w.conn(), &f.task)? else {
+                    return Ok(Err(refuse(
+                        ErrorKind::Conflict,
+                        format!("{repo}#{pr} has no recorded head; nothing was recorded"),
+                        "",
+                    )));
+                };
+                (f.task.clone(), Some((repo.clone(), *pr, head)))
+            }
         };
-        let Some(head) = super::prwatch::newest_head(w.conn(), &f.task)? else {
-            return Ok(Err(refuse(
-                ErrorKind::Conflict,
-                format!("{repo}#{pr} has no recorded head; nothing was recorded"),
-                "",
-            )));
+        let named = match (&target, &at) {
+            (Held::Pr(..), Some((repo, pr, head))) => {
+                format!("{repo}#{pr} at {}", &head[..head.len().min(7)])
+            }
+            _ => format!("task {task}"),
         };
-        let standing = super::auto_merge::standing_hold(w.conn(), &f.task, &repo, pr, &head)?;
-        let short = &head[..head.len().min(7)];
+        // The pull request form answers with the pull request, the task form with the task.
+        let answer = |mut v: Value| {
+            match (&target, &at) {
+                (Held::Pr(..), Some((repo, pr, head))) => {
+                    v["repo"] = json!(repo);
+                    v["pr"] = json!(pr);
+                    v["head"] = json!(head);
+                }
+                _ => v["task"] = json!(task),
+            }
+            v
+        };
+        let payload = |mut v: Value| {
+            v["task_id"] = json!(task);
+            v["reason"] = json!(reason);
+            v["by"] = json!(actor);
+            if let (Held::Pr(..), Some((repo, pr, head))) = (&target, &at) {
+                v["repo"] = json!(repo);
+                v["pr"] = json!(pr);
+                v["head"] = json!(head);
+            }
+            v
+        };
         if action == "hand"
-            && let Some(a) = act_awaiting(w.conn(), &repo, pr)?
+            && let Some((repo, pr, _)) = &at
+            && let Some(a) = act_awaiting(w.conn(), repo, *pr)?
         {
             return Ok(Err(refuse(
                 ErrorKind::Conflict,
@@ -9207,25 +9294,26 @@ fn merge_hold(
                 "wait for its landing, or for the queue to drop it",
             )));
         }
+        let kept = super::auto_merge::kept_hold(w.conn(), &task)?;
         if action != "lift" {
-            let hold = match standing {
+            // A hold recorded before Issue 1556 ends at the next head: one that stays is
+            // recorded over it.
+            let hold = match kept {
                 Some(id) => id,
                 None => {
-                    let payload = json!({"repo": repo, "pr": pr, "head": head, "task_id": f.task,
-                                         "reason": reason, "by": actor});
                     let id = w.append_event(&NewEvent {
                         kind: "merge_held",
                         actor: Some(actor),
-                        payload: Some(&payload),
-                        run_task_id: Some(&f.task),
+                        payload: Some(&payload(json!({"keep": true}))),
+                        run_task_id: Some(&task),
                         ..Default::default()
                     })?;
                     if role == Role::Person {
                         person_act(
                             w,
-                            Some(&f.task),
+                            Some(&task),
                             &format!(
-                                "{} held {repo}#{pr} at {short}: makibad does not ask for its merge itself while the hold stands: {}",
+                                "{} held {named}: makibad does not ask for its merge itself while the hold stands: {}",
                                 who(actor),
                                 reason.as_deref().unwrap_or_default()
                             ),
@@ -9234,52 +9322,53 @@ fn merge_hold(
                     id
                 }
             };
-            if action == "hand" {
+            if action == "hand"
+                && let Some((repo, pr, head)) = &at
+            {
                 let h = super::belt::HandMerge {
-                    task: &f.task,
-                    repo: &repo,
-                    pr,
-                    head: &head,
+                    task: &task,
+                    repo,
+                    pr: *pr,
+                    head,
                     cause: "told",
                     reason: reason.as_deref().unwrap_or_default(),
                     gate_event: None,
                 };
                 let (id, _) = super::belt::hand_merge(w, &h, json!({}))?;
-                return Ok(Ok(
-                    json!({"status": "asked", "pending_id": id, "hold": hold, "repo": repo,
-                           "pr": pr, "head": head}),
-                ));
+                return Ok(Ok(answer(
+                    json!({"status": "asked", "pending_id": id, "hold": hold}),
+                )));
             }
-            return Ok(Ok(
-                json!({"status": "held", "hold": hold, "repo": repo, "pr": pr, "head": head}),
-            ));
+            return Ok(Ok(answer(json!({"status": "held", "hold": hold}))));
         }
+        let standing = match &at {
+            Some((repo, pr, head)) => {
+                super::auto_merge::standing_hold(w.conn(), &task, repo, *pr, head)?
+            }
+            None => kept,
+        };
         let Some(hold) = standing else {
             return Ok(Err(refuse(
                 ErrorKind::NotFound,
-                format!("no hold stands for {repo}#{pr} at {short}"),
+                format!("no hold stands for {named}"),
                 "",
             )));
         };
-        let payload = json!({"repo": repo, "pr": pr, "head": head, "hold": hold,
-                             "reason": reason, "by": actor});
         w.append_event(&NewEvent {
             kind: "merge_hold_lifted",
             actor: Some(actor),
-            payload: Some(&payload),
-            run_task_id: Some(&f.task),
+            payload: Some(&payload(json!({"hold": hold}))),
+            run_task_id: Some(&task),
             ..Default::default()
         })?;
         if role == Role::Person {
             person_act(
                 w,
-                Some(&f.task),
-                &format!("{} lifted the hold of {repo}#{pr} at {short}.", who(actor)),
+                Some(&task),
+                &format!("{} lifted the hold of {named}.", who(actor)),
             )?;
         }
-        Ok(Ok(
-            json!({"status": "lifted", "hold": hold, "repo": repo, "pr": pr, "head": head}),
-        ))
+        Ok(Ok(answer(json!({"status": "lifted", "hold": hold}))))
     })();
     match done {
         Ok(Ok(v)) => merge_finish(w, actor, args, idem, "done", Ok(v)),
@@ -10541,11 +10630,11 @@ fn tool(v: Verb) -> Value {
             &["action", "repo"],
         ),
         Verb::Range => (
-            "Ranges of work the person approves once; makibad then dispatches each range's next Issue itself when a slot frees. propose (project, issues and/or takes, at_once, budget_tasks, brief_head, replaces; budget_hours: hours from approval after which nothing new goes in; budget_fixes: fixes pushed to a task's pull request after its first head before it is a stop, default 3 (a head that is a merge commit of the base onto the head recorded before is no fix, also one that resolved a conflict); follow_ups: inside (default: an Issue created after the approval with a line Follow-up of #<n> naming an Issue of the range is in it, unless a line Needs host: names a host the project does not list or a line Stop line: names one) or ask; design_ahead: true lets a candidate whose open dependencies are range tasks with a pull request go in for its design only, parked until they land; design_first: true when the Issues touch a trust boundary: each task's test commit is refused, at the push and in the worker's commit hook, until a pending entry of the task with stop_kind design is answered yes by the person; model: the Claude Code model every task of the range runs on, a plain name such as sonnet, none for Claude Code's default, unless the Issue has a line Model: sonnet; lane: triage, the person's alone, makes a triage lane: at_once 1, beside the project's range, one worker on top of max_concurrent_workers, taking only Issues whose Goal clause names a clause of the project's goal ledger, in the ledger's order; issues and takes may be empty and only narrow it): a draft, read by makibad. pause, end (id), skip (id, issue, reason). approve and resume are the person's alone (approve: id, read and approval_mode, the read and the merge approval mode shown; one that is no longer the newest read or makibad's mode is stale). makibad pauses a range itself after two failed launches or two refused pull requests in a row, and writes the stops of the gate and the budgets as pending entries for the person.",
+            "Ranges of work the person approves once; makibad then dispatches each range's next Issue itself when a slot frees. propose (project, issues and/or takes, at_once, budget_tasks, brief_head, replaces; budget_hours: hours from approval after which nothing new goes in; budget_fixes: fixes pushed to a task's pull request after its first head before it is a stop, default 3 (a head that is a merge commit of the base onto the head recorded before is no fix, also one that resolved a conflict); follow_ups: inside (default: an Issue created after the approval with a line Follow-up of #<n> naming an Issue of the range is in it, unless a line Needs host: names a host the project does not list or a line Stop line: names one) or ask; design_ahead: true lets a candidate whose open dependencies are range tasks with a pull request go in for its design only, parked until they land; design_first: true when the Issues touch a trust boundary: each task's test commit is refused, at the push and in the worker's commit hook, until a pending entry of the task with stop_kind design is answered yes by the person; model: the Claude Code model every task of the range runs on, a plain name such as sonnet, none for Claude Code's default, unless the Issue has a line Model: sonnet; lane: triage, the person's alone, makes a triage lane: at_once 1, beside the project's range, one worker on top of max_concurrent_workers, taking only Issues whose Goal clause names a clause of the project's goal ledger, in the ledger's order; issues and takes may be empty and only narrow it): a draft, read by makibad. pause, end (id), skip (id, issue, reason). words (project, words: a list of at most 100 of issue, for_title, title, summary) keeps, in makiba only, a title (one line, at most 120 characters) and a summary (at most 3 lines, 400 characters) of an Issue in the person's conversation language, shown to the person in place of its title on GitHub, which is for_title; a title changed since is shown as it is on GitHub. Its answer's missing lists the candidates (issue, title) that still have none for that title: pass that title as for_title; an empty words only asks. Refused as a conflict when the project's Issues are in the conversation language already. approve and resume are the person's alone (approve: id, read and approval_mode, the read and the merge approval mode shown; one that is no longer the newest read or makibad's mode is stale). makibad pauses a range itself after two failed launches or two refused pull requests in a row, and writes the stops of the gate and the budgets as pending entries for the person.",
             Map::from_iter([
                 (
                     "action".into(),
-                    json!({"type": "string", "enum": ["propose", "approve", "pause", "resume", "end", "skip"]}),
+                    json!({"type": "string", "enum": ["propose", "approve", "pause", "resume", "end", "skip", "words"]}),
                 ),
                 ("id".into(), json!({"type": "integer"})),
                 ("project".into(), text.clone()),
@@ -10570,6 +10659,13 @@ fn tool(v: Verb) -> Value {
                 ("replaces".into(), json!({"type": "integer"})),
                 ("issue".into(), json!({"type": "integer"})),
                 ("reason".into(), text.clone()),
+                (
+                    "words".into(),
+                    json!({"type": "array", "items": {"type": "object", "properties": {
+                        "issue": {"type": "integer"}, "for_title": {"type": "string"},
+                        "title": {"type": "string"}, "summary": {"type": "string"}},
+                        "required": ["issue", "for_title", "title", "summary"]}}),
+                ),
                 ("read".into(), json!({"type": "integer"})),
                 (
                     "approval_mode".into(),
@@ -10605,7 +10701,7 @@ fn tool(v: Verb) -> Value {
             &["state", "task"],
         ),
         Verb::Merge => (
-            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Nothing is retried: ask again once the cause is dealt with. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then tells you to post the signed comment exactly and rerun the failed acceptance job, and the next request at that head and method, once CI passed there, lands on that approval. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it. A head makibad told you can be queued and that no merge request named for the set time (MAKIBA_AUTO_MERGE_AFTER_MS, 15 minutes by default) is asked for by makibad itself, through the same gate, and you get a notice afterwards. makibad asks for a head only once: once a merge request that names the head is recorded, yours or its own, makibad does not ask for that head again. When its notice says the gate allowed its request, do not call merge for that head; every other outcome its notice names (pending, refused, unavailable, or a merge act's notice that says refused by GitHub or not known) is yours to act on, as the same answer to your own request would be: nothing asks again for that head unless you do. action hold with repo, pr and reason keeps makibad from asking for the merge of that pull request's newest head itself (for example, to land another one first); the hold ends at action lift (repo, pr, optional reason), at any head recorded after it, a close or a landing. A hold does not stop your own request. A refusal only the person's own merge on GitHub passes (no declared test, an edited existing test outside a range, a protected path changed) at a head whose CI and review passed makes a hand-merge request for the person, which the merge closes; tell the person its link. action hand with repo, pr and reason (one line) makes one in any other case the person must merge by hand, at the newest recorded head, with a hold; action withdraw with its id withdraws it.",
+            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Nothing is retried: ask again once the cause is dealt with. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then tells you to post the signed comment exactly and rerun the failed acceptance job, and the next request at that head and method, once CI passed there, lands on that approval. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it. A head makibad told you can be queued and that no merge request named is asked for by makibad itself, at once (after the set time MAKIBA_AUTO_MERGE_AFTER_MS when one is set), through the same gate, and you get a notice afterwards: do not call merge on that notice, and when a pull request must wait, hold it before the head you push can be ready. makibad asks for a head only once: once a merge request that names the head is recorded, yours or its own, makibad does not ask for that head again. When its notice says the gate allowed its request, do not call merge for that head; every other outcome its notice names (pending, refused, unavailable, or a merge act's notice that says refused by GitHub or not known) is yours to act on, as the same answer to your own request would be: nothing asks again for that head unless you do. action hold with reason and either task (the task id, also before any pull request is recorded) or repo and pr keeps makibad from asking for the merge of that task's pull request itself (for example, to land another one first); the hold stays across new heads and ends only at action lift (task, or repo and pr; optional reason), a landing or the run's close. A hold does not stop your own request. A refusal only the person's own merge on GitHub passes (no declared test, an edited existing test outside a range, a protected path changed) at a head whose CI and review passed makes a hand-merge request for the person, which the merge closes; tell the person its link. action hand with repo, pr and reason (one line) makes one in any other case the person must merge by hand, at the newest recorded head, with a hold; action withdraw with its id withdraws it.",
             Map::from_iter([
                 (
                     "action".into(),
@@ -10621,10 +10717,11 @@ fn tool(v: Verb) -> Value {
                     json!({"type": "string", "enum": ["squash", "merge", "rebase"]}),
                 ),
                 ("id".into(), json!({"type": "integer"})),
+                ("task".into(), text.clone()),
                 ("reason".into(), text.clone()),
             ]),
             // Each action checks its own (request: repo, pr, head; order: repo, pr, after_pr or
-            // after_issue, reason; withdraw: id).
+            // after_issue, reason; hold and lift: task, or repo and pr; withdraw: id).
             &[],
         ),
         _ => ("Not built yet.", Map::new(), &[]),

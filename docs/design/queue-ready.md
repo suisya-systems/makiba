@@ -194,9 +194,9 @@ judgement of a new head.
 
 Only the ready notice says "can be queued", so the phrase is the one ready signal.
 
-A ready head that no merge request names for the set time (15 minutes) is asked for by makibad
-itself, through the same gate, unless the secretary holds it (Issue 844,
-docs/design/auto-merge.md); the secretary is told afterwards.
+A ready head that no merge request names is asked for by makibad itself at once, through the same
+gate, unless it is held (Issues 844 and 1556, docs/design/auto-merge.md); the secretary is told
+afterwards.
 
 ### 3.6 The `BEHIND` sentence
 
