@@ -218,6 +218,27 @@ fn before_ci(dir: &Path, j: &Job, base: &str, sent: &str) -> std::result::Result
             paths.join(", ")
         ));
     }
+    // Issue 1490: CI and the merge gate refuse a test commit that changes a path it may not; such a
+    // commit does not go to origin, where it could no longer be made again.
+    if gate::find_manifest(dir, base, sent)
+        .map_err(|e| format!("{}; nothing was pushed", e.0))?
+        .is_some_and(|(m, _)| m == sent)
+    {
+        let refused = gate::test_commit_refusals(dir, sent)
+            .map_err(|e| format!("{}; nothing was pushed", e.0))?;
+        if !refused.is_empty() {
+            return Err(format!(
+                "the test commit {} changes {}, which it neither declares ({}) nor may change as \
+                 a test helper (a file under tests/common/ or tests/fixtures/ that is not a test \
+                 target), so CI and the merge gate would refuse the branch: the worker makes the \
+                 test commit again, with each such path declared or left out. Issue 1490; nothing \
+                 was pushed",
+                &sent[..sent.len().min(12)],
+                refused.join(", "),
+                gate::TRAILER
+            ));
+        }
+    }
     // Issue 1436: the acceptance check fails a branch whose commits after its test commit change a
     // path it protects and calls not approvable; such a head does not go to CI.
     if let Some((m, _)) =
