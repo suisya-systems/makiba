@@ -1171,11 +1171,7 @@ fn admit_upgrade(w: &StateWriter, args: &Value, idem: Option<&str>) -> Result<Up
     };
     // It names the result's file.
     let id = idem
-        .filter(|i| {
-            !i.is_empty()
-                && i.len() <= 100
-                && i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
+        .filter(|i| crate::upgrade::is_request_id(i))
         .ok_or_else(|| usage("upgrade needs an idem of letters, digits and -"))?
         .to_string();
     let no = |message: String| {

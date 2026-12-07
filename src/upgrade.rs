@@ -231,6 +231,60 @@ fn lock(bin: &Path, handed: bool) -> std::io::Result<Result<Option<File>, TryLoc
     Ok(file.try_lock().map(|()| Some(file)))
 }
 
+/// What every upgrade needs before it changes anything, a result included: no agent's variable, a
+/// file it may replace, and the lock of that file.
+struct Held {
+    file: PathBuf,
+    _lock: Option<File>,
+}
+
+fn hold(handed: bool) -> Result<Held, Failure> {
+    let unavailable = |m: String| (ErrorKind::Unavailable, m);
+    if let Some(v) = crate::up::agent_variable() {
+        return Err((
+            ErrorKind::Denied,
+            format!("{v} is set: run `makiba upgrade` from the person's login shell"),
+        ));
+    }
+    let file = std::env::current_exe()
+        .and_then(fs::canonicalize)
+        .map_err(|e| unavailable(format!("cannot find makiba: {e}; nothing changed")))?;
+    let at = file.display();
+    let bin = installed_bin(&file).ok_or_else(|| {
+        unavailable(format!(
+            "upgrade replaces only a makiba installed as DIR/bin/makiba, and this one is \
+             {at}; nothing changed"
+        ))
+    })?;
+    let held = match lock(bin, handed)
+        .map_err(|e| unavailable(not_installed(&file, &format!(": cannot open bin: {e}"))))?
+    {
+        Ok(held) => held,
+        Err(TryLockError::WouldBlock) => {
+            return Err((
+                ErrorKind::Conflict,
+                format!("another makiba upgrade of {at} runs; wait for it to end; nothing changed"),
+            ));
+        }
+        Err(TryLockError::Error(e)) => {
+            return Err(unavailable(not_installed(
+                &file,
+                &format!(": cannot lock: {e}"),
+            )));
+        }
+    };
+    Ok(Held { file, _lock: held })
+}
+
+/// The message of a failure before `down`.
+fn not_installed(file: &Path, cause: &str) -> String {
+    let at = file.display();
+    format!(
+        "upgrade stopped at the install step{cause}; makiba was not stopped and {at} is \
+         unchanged; run {at} upgrade again"
+    )
+}
+
 /// What the run `makibad` started refuses before it stops anything: `Ok(false)` when the release
 /// is what runs already.
 fn may_replace(
@@ -310,45 +364,13 @@ fn back_up(file: &Path, staging: &Path, why: String) -> Failure {
 }
 
 /// The upgrade itself, from the person's login shell, or (with `request`) from `makibad`.
-fn run(release: Option<&str>, request: Option<&Request>) -> Result<String, Failure> {
+fn run(release: Option<&str>, request: Option<&Request>, held: &Held) -> Result<String, Failure> {
     let unavailable = |m: String| (ErrorKind::Unavailable, m);
     let requested = request.is_some();
-    if let Some(v) = crate::up::agent_variable() {
-        return Err((
-            ErrorKind::Denied,
-            format!("{v} is set: run `makiba upgrade` from the person's login shell"),
-        ));
-    }
-    let file = std::env::current_exe()
-        .and_then(fs::canonicalize)
-        .map_err(|e| unavailable(format!("cannot find makiba: {e}; nothing changed")))?;
+    let file = held.file.clone();
     let at = file.display();
-    let bin = installed_bin(&file).ok_or_else(|| {
-        unavailable(format!(
-            "upgrade replaces only a makiba installed as DIR/bin/makiba, and this one is \
-             {at}; nothing changed"
-        ))
-    })?;
-    let not_installed = |cause: String| {
-        format!(
-            "upgrade stopped at the install step{cause}; makiba was not stopped and {at} is \
-             unchanged; run {at} upgrade again"
-        )
-    };
-    let _lock = match lock(bin, requested)
-        .map_err(|e| unavailable(not_installed(format!(": cannot open bin: {e}"))))?
-    {
-        Ok(held) => held,
-        Err(TryLockError::WouldBlock) => {
-            return Err((
-                ErrorKind::Conflict,
-                format!("another makiba upgrade of {at} runs; wait for it to end; nothing changed"),
-            ));
-        }
-        Err(TryLockError::Error(e)) => {
-            return Err(unavailable(not_installed(format!(": cannot lock: {e}"))));
-        }
-    };
+    let bin = installed_bin(&file).ok_or_else(|| unavailable(format!("{at} is not in bin")))?;
+    let not_installed = |cause: String| not_installed(&file, &cause);
 
     // install
     let dir = bin.join(format!(".makiba-upgrade.{}", std::process::id()));
@@ -599,9 +621,22 @@ fn one_line(text: &str) -> String {
         .join(" ")
 }
 
-/// The run `makibad` started: `run`, with its start and end written for the waiting command.
+/// Whether `id` may name a result's file: letters, digits and `-` alone.
+pub(crate) fn is_request_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 100 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// The run `makibad` started: `run`, with its start and end written for the waiting command. A
+/// call that may not run writes nothing: the result of its id may be another run's.
 fn requested(release: Option<&str>, request: &Request) -> Result<(), Failure> {
     let id = &request.id;
+    if !is_request_id(id) {
+        return Err((
+            ErrorKind::Usage,
+            "the id of an upgrade is letters, digits and -".into(),
+        ));
+    }
+    let held = hold(true)?;
     let results = crate::daemon::state_dir().join(RESULTS);
     forget_old(&results);
     write_result(&results, id, "running", None, "").map_err(|e| {
@@ -610,7 +645,7 @@ fn requested(release: Option<&str>, request: &Request) -> Result<(), Failure> {
             format!("cannot write the result: {e}; nothing changed"),
         )
     })?;
-    let ended = run(release, Some(request));
+    let ended = run(release, Some(request), &held);
     let written = match &ended {
         Ok(said) => write_result(&results, id, "done", None, said),
         Err((kind, message)) => {
@@ -758,7 +793,7 @@ pub fn main(release: Option<&str>) -> ExitCode {
     // An agent's own variable refuses as before; the base's alone asks `makibad`.
     finish(match crate::up::agent_variable() {
         Some(v) if crate::up::claude_variable().is_none() => ask(release, &v),
-        _ => run(release, None).map(|_| ()),
+        _ => hold(false).and_then(|held| run(release, None, &held).map(|_| ())),
     })
 }
 
