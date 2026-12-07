@@ -1303,6 +1303,13 @@ fn approve_preview(id: i64, yes: bool) -> Result<(i64, Result<String, &'static s
         "Read {read} at {} - in the order they would go in:",
         text("read_at")
     );
+    let repo = status["projects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| p["slug"] == range["project"])
+        .and_then(|p| p["repo"].as_str())
+        .unwrap_or("");
     for c in range["candidates"].as_array().into_iter().flatten() {
         let waits: Vec<String> = c["design_only_waits"]
             .as_array()
@@ -1325,11 +1332,20 @@ fn approve_preview(id: i64, yes: bool) -> Result<(i64, Result<String, &'static s
             Some(m) if c["admitted"] == json!(true) => format!(", Model: {m}"),
             _ => String::new(),
         };
-        println!(
-            "  #{} {} - {what}{model}",
-            c["issue"],
-            c["title"].as_str().unwrap_or("")
-        );
+        // Issue 1532: the person's own title of it, with the title on GitHub under it.
+        let title = c["title"].as_str().unwrap_or("");
+        let own = crate::status_local::issue_words(
+            status["issue_words"].as_array().map_or(&[], Vec::as_slice),
+            status["conversation_language"].as_str().unwrap_or(""),
+            repo,
+            c["issue"].as_i64().unwrap_or_default(),
+            title,
+        )
+        .and_then(|w| w["title"].as_str());
+        println!("  #{} {} - {what}{model}", c["issue"], own.unwrap_or(title));
+        if own.is_some() {
+            println!("      {title}");
+        }
     }
     if yes {
         return Ok((read, fixes));
