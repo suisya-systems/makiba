@@ -168,6 +168,8 @@ impl Behind {
             payload["suppressed"] = gate.reason.into();
         }
         let body = past.as_ref().map(|p| notice(build, p));
+        // This start told one already: a repeat waits for another message (Issue 1555).
+        let repeat = self.told.is_some();
         w.transaction(|w| {
             w.append_event(&NewEvent {
                 kind: KIND,
@@ -176,7 +178,10 @@ impl Behind {
                 ..Default::default()
             })?;
             if let (Some(_), Some(body), true) = (&tell, &body, gate.send) {
-                send(w, body)?;
+                let message = send(w, body)?;
+                if repeat {
+                    super::delivery::hold(w, message)?;
+                }
             }
             Ok(())
         })?;
@@ -223,7 +228,7 @@ fn notice(build: &str, p: &Past) -> String {
 }
 
 /// A notice from makibad to the secretary, with its delivery (as exe.rs writes its own).
-fn send(w: &StateWriter, body: &str) -> Result<()> {
+fn send(w: &StateWriter, body: &str) -> Result<i64> {
     let sent = w.append_event(&NewEvent {
         kind: "message_sent",
         actor: Some("makibad"),
@@ -244,7 +249,7 @@ fn send(w: &StateWriter, body: &str) -> Result<()> {
          VALUES (?1, ?2, 'pending', 0)",
         params![sent, AGENT_SECRETARY],
     )?;
-    Ok(())
+    Ok(message)
 }
 
 /// The answer of a yes-or-no call of git: exit 0 yes, exit 1 no, anything else unknown (`None`).

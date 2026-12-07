@@ -1334,6 +1334,19 @@ impl Ci {
             .any(|r| super::prwatch::run_unfinished(r["status"].as_str().unwrap_or("")));
         Ok((all, going))
     }
+
+    /// Issue 1539: the workflow file of each workflow run of `sha` (GitHub's `path`; empty when
+    /// it names none, which is no file's).
+    fn run_paths(&mut self, repo: &str, sha: &str) -> Result<Vec<String>, Reject> {
+        Ok(self
+            .lines(
+                &format!("repos/{repo}/actions/runs?head_sha={sha}&per_page=100"),
+                ".workflow_runs[] | {path}",
+            )?
+            .iter()
+            .map(|r| r["path"].as_str().unwrap_or_default().to_string())
+            .collect())
+    }
 }
 
 /// The most of a job's log the gate reads (prwatch's `LOG_KEEP`, Issue 327).
@@ -1341,12 +1354,15 @@ const LOG_KEEP: usize = 4 << 20;
 
 // ---- the verdict ---------------------------------------------------------------------------------
 
-/// What the gate found; `result` is `passed`, `rejected`, `no_manifest`, `unavailable` or
-/// `no_ci` (Issue 1530: a repository without CI, `without_ci`).
+/// What the gate found; `result` is `passed`, `rejected`, `no_manifest`, `unavailable`, `no_ci`
+/// (Issue 1530: a repository without CI, `without_ci`) or `no_ci_publish` (Issue 1539: one whose
+/// workflows only publish).
 #[derive(Debug, Default, Clone)]
 pub struct Verdict {
     pub result: String,
     pub reason: String,
+    /// Issue 1539: the workflows of a `no_ci_publish` verdict, each as `<path> at <id>`.
+    pub publishes: Vec<String>,
     pub base: String,
     pub head: String,
     pub manifest_commit: Option<String>,
@@ -2980,48 +2996,203 @@ pub fn evaluate_designed(
     Ok(())
 }
 
+/// What `without_ci` found.
+pub enum WithoutCi {
+    /// The first condition that does not hold.
+    No(String),
+    /// No workflow, and nothing on GitHub (Issue 1530).
+    Plain,
+    /// Issue 1539: every workflow starts only once a change is in (`publishes_on_push`): each as
+    /// `<path> at <id>`.
+    Publishing(Vec<String>),
+}
+
 /// Issue 1530: the conditions of a repository without CI that git and GitHub answer, in the
-/// order of the design: neither the base (fetched now) nor the head has a file under
-/// `.github/workflows/`; GitHub shows no check run, status or unfinished workflow run at the head
-/// nor at the base's tip; no required check (`required`, read from `state.db`, says why when
-/// there is one); and no commit of the branch declares a test, nor did an earlier verdict pin
-/// one (`pin`). The first that does not hold, or `None` when all do. A read of GitHub that failed
-/// is an error with `ci.unavailable` set.
+/// order of the design: the head holds `.github/workflows/` as the base (fetched now) does, and
+/// each file there starts only on a push to `branch` and by hand (`publishes_on_push`, Issue
+/// 1539); GitHub shows no check run, status or unfinished workflow run at the head, and at the
+/// base's tip nothing (no workflow) or only GitHub Actions' check runs and runs of those files,
+/// finished or not; no required check (`required`, read from `state.db`, says why when there is
+/// one); and no commit of the branch declares a test, nor did an earlier verdict pin one (`pin`).
+/// A read of GitHub that failed is an error with `ci.unavailable` set.
 #[allow(clippy::too_many_arguments)]
 pub fn without_ci(
     repo: &Path,
     base: &str,
     head: &str,
+    branch: &str,
     slug: &str,
     required: Option<String>,
     pin: Option<&Pin>,
     ci: &mut Ci,
-) -> Result<Option<String>, Reject> {
-    for (what, sha) in [("the base", base), ("the head", head)] {
-        if !workflows(repo, sha)?.is_empty() {
-            return Ok(Some(format!("{what} has a file under {WORKFLOWS}")));
-        }
+) -> Result<WithoutCi, Reject> {
+    let files = workflows(repo, base)?;
+    if workflows(repo, head)? != files {
+        return Ok(WithoutCi::No(format!(
+            "the head does not hold the files under {WORKFLOWS} as the base does"
+        )));
     }
-    for (what, sha) in [("the head", head), ("the base's tip", base)] {
-        let (surface, going) = ci.head_surface(slug, sha)?;
-        if going || !surface.is_empty() {
-            return Ok(Some(format!(
-                "GitHub shows a check, a status or an unfinished workflow run at {what}"
+    let mut publishing = Vec::new();
+    for (path, (mode, id)) in &files {
+        let workflow = path
+            .strip_prefix(WORKFLOWS)
+            .is_some_and(|n| !n.contains('/') && (n.ends_with(".yml") || n.ends_with(".yaml")));
+        if !workflow
+            || !["100644", "100755"].contains(&mode.as_str())
+            || !publishes_on_push(&git(repo, &["cat-file", "blob", id])?, branch)
+        {
+            return Ok(WithoutCi::No(format!(
+                "{path} may check a change before it lands"
             )));
         }
+        publishing.push(format!("{path} at {}", &id[..id.len().min(12)]));
     }
-    if required.is_some() {
-        return Ok(required);
+    let (surface, going) = ci.head_surface(slug, head)?;
+    if going || !surface.is_empty() {
+        return Ok(WithoutCi::No(
+            "GitHub shows a check, a status or an unfinished workflow run at the head".into(),
+        ));
+    }
+    let (surface, going) = ci.head_surface(slug, base)?;
+    let shown = if files.is_empty() {
+        going || !surface.is_empty()
+    } else {
+        // A commit status has no app.
+        surface
+            .iter()
+            .any(|e| e["app"].as_str() != Some("github-actions"))
+            || ci
+                .run_paths(slug, base)?
+                .iter()
+                .any(|p| !files.contains_key(p))
+    };
+    if shown {
+        return Ok(WithoutCi::No(
+            "GitHub shows a check, a status or an unfinished workflow run at the base's tip".into(),
+        ));
+    }
+    if let Some(why) = required {
+        return Ok(WithoutCi::No(why));
     }
     if find_manifest(repo, base, head)?.is_some() {
-        return Ok(Some("a commit of the branch declares a test".into()));
+        return Ok(WithoutCi::No(
+            "a commit of the branch declares a test".into(),
+        ));
     }
-    Ok(pin.map(|p| {
-        format!(
+    if let Some(p) = pin {
+        return Ok(WithoutCi::No(format!(
             "an earlier verdict pinned a test commit ({})",
             &p.commit[..p.commit.len().min(12)]
-        )
-    }))
+        )));
+    }
+    Ok(if publishing.is_empty() {
+        WithoutCi::Plain
+    } else {
+        WithoutCi::Publishing(publishing)
+    })
+}
+
+/// Issue 1539: whether a workflow's `on:` has the one accepted form, a push to `branch` alone
+/// and, optionally, `workflow_dispatch`. No YAML is parsed: after blank and comment-only lines
+/// are dropped, every line at column 0 is a plain `key:`, exactly one of them has the key `on`
+/// and is `on:`, and its block matches line for line. Anything else is not read, and so may check
+/// a change.
+fn publishes_on_push(text: &str, branch: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._/-".contains(c);
+    // Other line breaks of YAML, and what was not UTF-8.
+    if branch.is_empty()
+        || !branch.chars().all(plain)
+        || text.contains(['\u{85}', '\u{2028}', '\u{2029}', '\u{fffd}'])
+    {
+        return false;
+    }
+    let mut lines = Vec::new();
+    for raw in text.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.contains('\r') {
+            return false;
+        }
+        let word = line.trim_start();
+        if !word.is_empty() && !word.starts_with('#') {
+            lines.push(line.trim_end_matches(' '));
+        }
+    }
+    let key = |l: &str| -> Option<String> {
+        let (key, rest) = l.split_once(':')?;
+        let named = !key.is_empty()
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c));
+        (named && (rest.is_empty() || rest.starts_with(' '))).then(|| key.to_string())
+    };
+    let mut on = Vec::new();
+    for (i, l) in lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| !l.starts_with(' '))
+    {
+        match key(l) {
+            Some(k) if k == "on" => on.push(i),
+            Some(_) => {}
+            None => return false,
+        }
+    }
+    let [at] = on.as_slice() else {
+        return false;
+    };
+    if lines[*at] != "on:" {
+        return false;
+    }
+    let indent = |l: &str| l.len() - l.trim_start_matches(' ').len();
+    let names = |v: &str| v == branch || v == format!("\"{branch}\"") || v == format!("'{branch}'");
+    let block: Vec<&str> = lines[at + 1..]
+        .iter()
+        .take_while(|l| l.starts_with(' '))
+        .copied()
+        .collect();
+    let Some(first) = block.first().map(|l| indent(l)) else {
+        return false;
+    };
+    let (mut push, mut by_hand, mut i) = (false, false, 0);
+    while let Some(l) = block.get(i) {
+        if indent(l) != first {
+            return false;
+        }
+        match &l[first..] {
+            "workflow_dispatch:" if !by_hand => {
+                by_hand = true;
+                i += 1;
+            }
+            "push:" if !push => {
+                push = true;
+                let Some(filter) = block.get(i + 1).filter(|f| indent(f) > first) else {
+                    return false;
+                };
+                let depth = indent(filter);
+                match filter[depth..].strip_prefix("branches:") {
+                    Some("") => {
+                        let item = block.get(i + 2).filter(|v| indent(v) >= depth);
+                        if !item
+                            .is_some_and(|v| v[indent(v)..].strip_prefix("- ").is_some_and(names))
+                        {
+                            return false;
+                        }
+                        i += 3;
+                    }
+                    Some(list) => {
+                        let one = list.strip_prefix(" [").and_then(|v| v.strip_suffix(']'));
+                        if !one.is_some_and(names) {
+                            return false;
+                        }
+                        i += 2;
+                    }
+                    None => return false,
+                }
+            }
+            _ => return false,
+        }
+    }
+    push
 }
 
 /// The entries of `.github/workflows/` at `sha`.

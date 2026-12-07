@@ -810,10 +810,14 @@ fn finish(w: &StateWriter, a: &Attempt, o: &Outcome, held: Option<bool>) -> Resu
                 params![status, error_kind, kind, command],
             )?;
         }
-        match a.task.as_deref() {
+        let told = match a.task.as_deref() {
             Some(task) => door::notice(w, AGENT_SECRETARY, task, &body)?,
             None => door::notice_untasked(w, AGENT_SECRETARY, &body)?,
         };
+        // That it is in the queue asks nothing of the secretary (Issue 1555).
+        if matches!(o, Outcome::Enqueued { .. }) {
+            super::delivery::hold(w, told)?;
+        }
         // A queue act whose pull request had another head recorded after the attempt ends at once:
         // the entry was bound to the attempt's head (merge-act.md section 7).
         let queued = matches!(o, Outcome::Enqueued { .. })
