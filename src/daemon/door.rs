@@ -4788,6 +4788,23 @@ fn changed_while_gate_ran(
     }
 }
 
+/// How many times a `merge` request or approval runs the gate while only the open pull requests of
+/// the repository change under it (Issue 1506).
+const GATE_RUNS: u32 = 3;
+
+/// Issue 1506: whether the list of the other open pull requests is all that changed while the gate
+/// ran. `changed_while_gate_ran` names the first change alone, so it is asked again with the list
+/// made equal. `rows` is as it was given when this returns.
+fn only_open_prs_changed(rows: &mut GateRows, now: &GateRows, v: &super::gate::Verdict) -> bool {
+    if rows.others == now.others {
+        return false;
+    }
+    let seen = std::mem::replace(&mut rows.others, now.others.clone());
+    let only = changed_while_gate_ran(rows, now, v).is_none();
+    rows.others = seen;
+    only
+}
+
 /// A verdict whose rows changed while the gate ran is `rejected` with `why`. Issue 663: whatever
 /// changed, the carry of a `tests` approval was judged from rows that no longer stand, so neither
 /// the reason nor `acceptance_gate` names it.
@@ -4876,6 +4893,24 @@ pub(crate) fn newest_diff_review(
     Ok(row.and_then(|(id, t)| Some((id, serde_json::from_str(&t?).ok()?))))
 }
 
+/// Issue 331: the other pull requests makibad follows in this repository, not read closed.
+fn open_others(c: &Connection, repo: &str, pr: i64) -> rusqlite::Result<Vec<OpenPr>> {
+    Ok(super::prwatch::followed(c, None)
+        .map_err(|e| match e {
+            crate::db::Error::Sqlite(e) => e,
+            other => rusqlite::Error::InvalidParameterName(other.to_string()),
+        })?
+        .into_iter()
+        .filter(|f| f.repo.eq_ignore_ascii_case(repo) && f.pr != pr && !f.closed)
+        .map(|f| OpenPr {
+            task: f.task,
+            pr: f.pr,
+            gen_reg: f.gen_reg,
+            gen_close: f.gen_close,
+        })
+        .collect())
+}
+
 fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<GateRows> {
     let c = w.conn();
     let ci = ci_rows(c, repo, pr)?;
@@ -4931,21 +4966,7 @@ fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<GateRows>
         review.row = newest_diff_review(c, t, false)?;
         review.read = newest_diff_review(c, t, true)?;
     }
-    // Issue 331: the other pull requests makibad follows in this repository, not read closed.
-    let others = super::prwatch::followed(c, None)
-        .map_err(|e| match e {
-            crate::db::Error::Sqlite(e) => e,
-            other => rusqlite::Error::InvalidParameterName(other.to_string()),
-        })?
-        .into_iter()
-        .filter(|f| f.repo.eq_ignore_ascii_case(repo) && f.pr != pr && !f.closed)
-        .map(|f| OpenPr {
-            task: f.task,
-            pr: f.pr,
-            gen_reg: f.gen_reg,
-            gen_close: f.gen_close,
-        })
-        .collect();
+    let others = open_others(c, repo, pr)?;
     // Issue 338: the merge orders the person set on this pull request, from the ledger only.
     let orders = super::gate::person_orders(c, repo, pr)?;
     let approvals = payloads("acceptance_approved")?;
@@ -5805,6 +5826,71 @@ impl Door {
             return Err(internal(e));
         }
         r
+    }
+
+    /// The gate's reads for a `merge` request or approval: the rows read, then GitHub and git with
+    /// the lock released. Returns the lock with the transaction `label` begun, for `judge`, or the
+    /// answer to give at once. Issue 1506: when all that changed meanwhile is the list of the other
+    /// open pull requests, nothing is recorded and the gate runs again on the rows as they are now,
+    /// at most `GATE_RUNS` times in all; `judge` refuses a change that is still there.
+    #[allow(clippy::type_complexity)]
+    fn gate_for_merge<'a>(
+        &'a self,
+        mut w: MutexGuard<'a, StateWriter>,
+        label: &str,
+        (actor, args, idem): (&str, &Value, Option<&str>),
+        (repo, pr, head): (&str, i64, &str),
+    ) -> Result<(MutexGuard<'a, StateWriter>, GateRows, Found), Response> {
+        let mut rows = match gate_rows(&w, repo, pr) {
+            Ok(r) => r,
+            Err(e) => {
+                let r = Err(internal(e));
+                let _ = record(&w, actor, "merge", args, idem, &r);
+                return Err(r);
+            }
+        };
+        let mut run = 1;
+        loop {
+            drop(w);
+            let found = gate_outside(&rows, repo, pr, head);
+            w = self.writer();
+            // The same request may have been recorded while the lock was released.
+            if let Some(idem) = idem
+                && let Some(first) = replay(&w, actor, idem).map_err(|e| Err(internal(e)))?
+            {
+                return Err(first);
+            }
+            if let Err(e) = begin_as(&w, label) {
+                return Err(Err(internal(e)));
+            }
+            let Found::Ran(v, ..) = &found else {
+                return Ok((w, rows, found));
+            };
+            if run == GATE_RUNS {
+                return Ok((w, rows, found));
+            }
+            let again = (|| -> rusqlite::Result<Option<GateRows>> {
+                if open_others(w.conn(), repo, pr)? == rows.others {
+                    return Ok(None);
+                }
+                let now = gate_rows(&w, repo, pr)?;
+                Ok(only_open_prs_changed(&mut rows, &now, v).then_some(now))
+            })();
+            match again {
+                Ok(None) => return Ok((w, rows, found)),
+                Ok(Some(now)) => {
+                    if let Err(e) = w.rollback() {
+                        return Err(Err(internal(e)));
+                    }
+                    rows = now;
+                    run += 1;
+                }
+                Err(e) => {
+                    let _ = w.rollback();
+                    return Err(Err(internal(e)));
+                }
+            }
+        }
     }
 
     /// The gate's judgment (Issue 431: shared by `gate` and `merge`), inside the transaction the
@@ -7905,22 +7991,11 @@ impl Door {
         if let Err(e) = merge_check(&w, &repo, pr) {
             return if auto { Err(e) } else { fail(&w, Err(e)) };
         }
-        let rows = match gate_rows(&w, &repo, pr) {
-            Ok(r) => r,
-            Err(e) => return fail(&w, Err(internal(e))),
+        let gated = self.gate_for_merge(w, "door merge", (actor, args, idem), (&repo, pr, &head));
+        let (w, rows, found) = match gated {
+            Ok(g) => g,
+            Err(r) => return r,
         };
-        drop(w);
-        let found = gate_outside(&rows, &repo, pr, &head);
-        let w = self.writer();
-        // The same request may have been recorded while the lock was released.
-        if let Some(idem) = idem
-            && let Some(first) = replay(&w, actor, idem).map_err(internal)?
-        {
-            return first;
-        }
-        if let Err(e) = begin_as(&w, "door merge") {
-            return Err(internal(e));
-        }
         // Issue 621: read in the transaction that records the request, so a read or a setting
         // committed while the lock was released is the one judged.
         match required_checks_refusal(&w, &repo) {
@@ -8230,21 +8305,16 @@ impl Door {
         if let Err(e) = merge_check(&w, &repo, pr) {
             return fail(&w, Err(e));
         }
-        let rows = match gate_rows(&w, &repo, pr) {
-            Ok(r) => r,
-            Err(e) => return fail(&w, Err(internal(e))),
+        let gated = self.gate_for_merge(
+            w,
+            "door merge_approve",
+            (actor, args, idem),
+            (&repo, pr, &head),
+        );
+        let (w, rows, found) = match gated {
+            Ok(g) => g,
+            Err(r) => return r,
         };
-        drop(w);
-        let found = gate_outside(&rows, &repo, pr, &head);
-        let w = self.writer();
-        if let Some(idem) = idem
-            && let Some(first) = replay(&w, actor, idem).map_err(internal)?
-        {
-            return first;
-        }
-        if let Err(e) = begin_as(&w, "door merge_approve") {
-            return Err(internal(e));
-        }
         // Issue 621: as for a request, in the transaction that would record the attempt.
         match required_checks_refusal(&w, &repo) {
             Ok(None) => {}
