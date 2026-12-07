@@ -33,7 +33,11 @@ A repository may hold path rules: files under `.claude/rules/` with `paths` glob
 
 ## A note at the end of your report
 
-If you learned something reusable, end your `done` text with a note under four headings: `## Facts`, `## Judgment`, `## Grounds`, `## Where it applies`. Write one only when the lesson is reproducible, not obvious, and not in the docs. No note is the usual case; do not pad one. Do not write a notes file yourself. A lesson already held by a check or a rule that held for you needs no note; one that did not hold (the check's message misled you, or the check let the case through) is noted, since that is a defect of the check.
+If you learned something reusable, give your `done` report a note under four headings: `## Facts`, `## Judgment`, `## Grounds`, `## Where it applies`. Pass it as the argument `note`, with `note_topic` (English kebab-case), not in the text: `report` puts it at the end of your report and `makibad` saves it. Write one only when the lesson is reproducible, not obvious, and not in the docs. No note is the usual case; do not pad one. Do not write a notes file yourself. A lesson already held by a check or a rule that held for you needs no note; one that did not hold (the check's message misled you, or the check let the case through) is noted, since that is a defect of the check.
+
+## Nothing left open
+
+Pass your `done` report's `Lessons:` line as the argument `lessons` (the one line), not in the text. Pass `nothing_open` true only when in none of your reports of this task you proposed a follow-up, and nothing is left for anyone to decide or do: `makibad` then closes the task once its pull request lands, and nobody looks at it again. A known limit that asks nothing of anyone is not open. When in doubt, leave it out.
 
 ## Lessons
 

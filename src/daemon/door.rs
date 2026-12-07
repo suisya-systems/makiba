@@ -696,10 +696,25 @@ impl Door {
             Verb::Peek => {
                 peeked.unwrap_or_else(|| Err(internal("peek is read by the door's handle")))
             }
-            _ => run(&w, &self.agent, &actor, role, v, &args, base_merge),
+            _ => run(
+                &w,
+                &self.agent,
+                &actor,
+                role,
+                v,
+                &args,
+                base_merge,
+                &mut undo,
+            ),
         };
         if r.is_err() && w.rollback().is_ok() {
             let _ = begin_as(&w, &label);
+        }
+        // A report refused after its notes were saved leaves none of them (Issue 1557).
+        if r.is_err() && v == Verb::Report {
+            for (path, _) in &undo {
+                let _ = std::fs::remove_file(path);
+            }
         }
         // A saved note is a file outside the transaction: it goes when its record does.
         let unsave = || {
@@ -1013,6 +1028,7 @@ fn run(
     v: Verb,
     args: &Value,
     base_merge: bool,
+    undo: &mut Vec<(PathBuf, Option<Vec<u8>>)>,
 ) -> Response {
     let r = match v {
         // Its Issue is read before the transaction (Issue 317): `handle` calls `dispatch`.
@@ -1031,7 +1047,7 @@ fn run(
             let id = store_message(w, actor, to, "message", None, text)?;
             Ok(json!({"id": id}))
         }
-        Verb::Report => report(w, actor, role, args),
+        Verb::Report => report_saving(w, actor, role, args, undo),
         Verb::Suite => suite(w, actor, role, args),
         Verb::Close => close(w, actor, role, args),
         Verb::Show => show(w, actor, args),
@@ -3153,7 +3169,131 @@ fn message_row(
     store()
 }
 
+/// What a worker's done report hands makibad (Issue 1557): its lesson note with its topic, its
+/// `Lessons:` line, and whether it declares nothing left open.
+struct Handed<'a> {
+    note: Option<(&'a str, &'a str)>,
+    lessons: Option<&'a str>,
+    nothing_open: bool,
+}
+
+/// Read and check `Handed` from a report's arguments: only a worker's done may give any of them,
+/// and a report that declares nothing open may not leave its note or its `Lessons:` line in the
+/// text alone, where makibad would not save it.
+fn handed<'a>(
+    args: &'a Value,
+    role: Role,
+    state: &str,
+    text: &str,
+) -> Result<Handed<'a>, DoorError> {
+    let given = |name: &str| -> Result<Option<&'a str>, DoorError> {
+        match args.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(t)) => Ok(Some(t.as_str())),
+            Some(_) => Err(usage(format!("the argument {name} is text"))),
+        }
+    };
+    let (note, topic, lessons) = (given("note")?, given("note_topic")?, given("lessons")?);
+    let nothing_open = match args.get("nothing_open") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(usage("the argument nothing_open is true or false")),
+    };
+    let any = note.is_some() || topic.is_some() || lessons.is_some() || nothing_open.is_some();
+    if any && (role != Role::Worker || state != "done") {
+        return Err(usage(
+            "note, note_topic, lessons and nothing_open are of a worker's done report only",
+        ));
+    }
+    let note = match (note, topic) {
+        (None, None) => None,
+        (Some(note), Some(topic)) => {
+            kebab("note_topic", topic)?;
+            note_headings(note)?;
+            Some((note, topic))
+        }
+        _ => return Err(usage("note and note_topic are given together")),
+    };
+    if lessons.is_some_and(|l| !l.starts_with("Lessons:") || l.contains(['\n', '\r'])) {
+        return Err(usage("lessons is the report's one line starting Lessons:"));
+    }
+    let nothing_open = nothing_open == Some(true);
+    if nothing_open && note.is_none() && text.lines().any(|l| NOTE_HEADINGS.contains(&l.trim_end()))
+    {
+        return Err(usage(
+            "the text has a note: pass it as note with note_topic, or leave nothing_open out",
+        ));
+    }
+    if nothing_open && lessons.is_none() && text.lines().any(|l| l.starts_with("Lessons:")) {
+        return Err(usage(
+            "the text has a Lessons: line: pass it as lessons, or leave nothing_open out",
+        ));
+    }
+    Ok(Handed {
+        note,
+        lessons,
+        nothing_open,
+    })
+}
+
+/// Save what a done report handed over, through `note`: the lines to end its body with, and
+/// whether every save held. Each file saved is put in `undo`, for the door to remove when the
+/// report does not stand.
+fn save_handed(
+    w: &StateWriter,
+    actor: &str,
+    task: &str,
+    handed: &Handed,
+    undo: &mut Vec<(PathBuf, Option<Vec<u8>>)>,
+) -> (Vec<String>, bool) {
+    let used = handed.lessons.map(|line| {
+        let kept = "a use record (Issue 330)";
+        format!(
+            "## Facts\n{line}\n\n## Judgment\n{kept}\n\n## Grounds\n{kept}\n\n## Where it applies\n{kept}\n"
+        )
+    });
+    let notes = handed
+        .note
+        .into_iter()
+        .chain(used.as_deref().map(|text| (text, "lesson-use")));
+    let (mut lines, mut all) = (Vec::new(), true);
+    for (text, topic) in notes {
+        match note(
+            w,
+            actor,
+            &json!({"task": task, "topic": topic, "text": text}),
+        ) {
+            Ok(saved) => {
+                let file = saved["file"].as_str().unwrap_or_default();
+                undo.push((super::curator::knowledge_dir().join(file), None));
+                lines.push(format!("[makiba] saved {file}"));
+            }
+            Err(e) => {
+                eprintln!("makibad: the {topic} note of {task}: {e:?}");
+                all = false;
+            }
+        }
+    }
+    if !all {
+        lines.push("[makiba] could not save the note: save it with mcp__makiba__note.".to_string());
+    }
+    (lines, all)
+}
+
+/// `report` for a caller that keeps no undo list (this file's tests).
+#[cfg(test)]
 fn report(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
+    report_saving(w, actor, role, args, &mut Vec::new())
+}
+
+/// `report`: each note file it saves is put in `undo` (Issue 1557).
+fn report_saving(
+    w: &StateWriter,
+    actor: &str,
+    role: Role,
+    args: &Value,
+    undo: &mut Vec<(PathBuf, Option<Vec<u8>>)>,
+) -> Response {
     let state = str_arg(args, "state")?;
     if !["start", "done", "blocked"].contains(&state) {
         return Err(usage(format!(
@@ -3172,6 +3312,7 @@ fn report(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
     if !run_exists(w, task)? {
         return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
     }
+    let handed = handed(args, role, state, text)?;
     // A code task's done report carries the state of its review, recorded by the door (Issue 135).
     let review = if state == "done" && role == Role::Worker {
         last_review_clear(w, actor)?;
@@ -3192,12 +3333,19 @@ fn report(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
             "you are woken on this conversation when what you wait for lands",
         ));
     }
-    let mut body = match &review {
-        Some(r) => format!("{text}\n\n[makiba] {}", review_line(r)),
-        None => text.to_string(),
-    };
+    let mut body = text.to_string();
+    for part in handed.note.map(|n| n.0).into_iter().chain(handed.lessons) {
+        body.push_str(&format!("\n\n{part}"));
+    }
+    if let Some(r) = &review {
+        body.push_str(&format!("\n\n[makiba] {}", review_line(r)));
+    }
     if let super::ahead::Report::Design(line, _) = &ahead {
         body.push_str(&format!("\n\n{line}"));
+    }
+    let (saved, all_saved) = save_handed(w, actor, task, &handed, undo);
+    if !saved.is_empty() {
+        body.push_str(&format!("\n\n{}", saved.join("\n")));
     }
     let kind = format!("report_{state}");
     let id = store_message(
@@ -3214,7 +3362,12 @@ fn report(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
     }
     // Every worker report is in the history (Issue 409), its review null when there is none.
     if role == Role::Worker {
-        let payload = json!({"task": task, "state": state, "review": review});
+        let mut payload = json!({"task": task, "state": state, "review": review});
+        // Absent is not declared (Issue 1557): a note that could not be saved withdraws it, so
+        // the secretary closes the task and saves it.
+        if handed.nothing_open && all_saved {
+            payload["nothing_open"] = json!(true);
+        }
         w.append_event(&NewEvent {
             kind: "worker_reported",
             actor: Some(actor),
@@ -3713,6 +3866,21 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
     Ok(json!({"task_id": task, "status": now}))
 }
 
+/// makibad's own close of `task` at its landing (Issue 1557): `close` with no abandon and no
+/// limit, so with every refusal the secretary would meet, and its command `accepted` for the
+/// close pass to finish. The caller undoes what a failure wrote.
+pub(super) fn close_by_makibad(w: &StateWriter, task: &str) -> Result<(), String> {
+    let args = json!({"task_id": task});
+    let r = close(w, "makibad", Role::Secretary, &args);
+    match &r {
+        Err(e) => Err(format!("{e:?}")),
+        Ok(v) if v.get("closed").is_some() => Err("it was closed already".to_string()),
+        Ok(_) => insert_command(w, "makibad", "close", &args, None, "accepted", &r)
+            .map(|_| ())
+            .ok_or_else(|| "its command could not be recorded".to_string()),
+    }
+}
+
 /// The question the secretary asks the person for a limit of `task` (Issue 320), word for word:
 /// the person's yes to it, with the reason as its `why`, is the person's word for that limit.
 fn limit_question(task: &str, finding: &str) -> String {
@@ -4075,6 +4243,22 @@ const NOTE_HEADINGS: [&str; 4] = [
     "## Where it applies",
 ];
 
+/// Refuse a raw note that lacks one of the four headings.
+fn note_headings(text: &str) -> Result<(), DoorError> {
+    let missing: Vec<&str> = NOTE_HEADINGS
+        .into_iter()
+        .filter(|h| !text.lines().any(|l| l.trim_end() == *h))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(usage(format!(
+        "a raw note has the four headings {}; missing: {}",
+        NOTE_HEADINGS.join(", "),
+        missing.join(", ")
+    )))
+}
+
 /// `note` (spec section 12, Issue 189): the secretary's raw note, saved by `makibad` as
 /// `<knowledge>/raw/<date>-<topic>[-n].md`: `Task: <task_id>` first, then `Issue: <owner/name>#<n>`
 /// if the run has an Issue on a GitHub project. The same idem returns the first file by replay.
@@ -4086,17 +4270,7 @@ fn note(w: &StateWriter, actor: &str, args: &Value) -> Response {
     let topic = str_arg(args, "topic")?;
     let text = str_arg(args, "text")?;
     kebab("topic", topic)?;
-    let missing: Vec<&str> = NOTE_HEADINGS
-        .into_iter()
-        .filter(|h| !text.lines().any(|l| l.trim_end() == *h))
-        .collect();
-    if !missing.is_empty() {
-        return Err(usage(format!(
-            "a raw note has the four headings {}; missing: {}",
-            NOTE_HEADINGS.join(", "),
-            missing.join(", ")
-        )));
-    }
+    note_headings(text)?;
     if !run_exists(w, task)? {
         return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
     }
@@ -10467,7 +10641,7 @@ fn tool(v: Verb) -> Value {
             &["to", "text"],
         ),
         Verb::Report => (
-            "Report on a task to the secretary: start, done or blocked, with text.",
+            "Report on a task to the secretary: start, done or blocked, with text. A worker's done may pass note with note_topic (its lesson note) and lessons (its Lessons: line), which makibad saves, and nothing_open true (no follow-up proposed on this task and nothing left to decide or do): makibad then closes the task once it lands.",
             Map::from_iter([
                 (
                     "state".into(),
@@ -10475,6 +10649,10 @@ fn tool(v: Verb) -> Value {
                 ),
                 ("task".into(), text.clone()),
                 ("text".into(), text.clone()),
+                ("note".into(), text.clone()),
+                ("note_topic".into(), text.clone()),
+                ("lessons".into(), text.clone()),
+                ("nothing_open".into(), json!({"type": "boolean"})),
             ]),
             &["state", "task", "text"],
         ),

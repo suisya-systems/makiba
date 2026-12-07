@@ -6,7 +6,7 @@ when_to_use: A worker's task is finished (merged, handed over, or abandoned) and
 
 # retro
 
-A look back on the delegation itself: how you split, briefed and followed the task. What the worker learned about the work (an API's quirk, a trap in the code) is the worker's own note, saved with the curate skill; it is not repeated here. Run it before you close the worker, so its note is counted with that close.
+A look back on the delegation itself: how you split, briefed and followed the task. What the worker learned about the work (an API's quirk, a trap in the code) is the worker's own note, saved with the curate skill; it is not repeated here. Run it before you close the worker, so its note is counted with that close. A task `makibad` closed at its landing (the notice says so) needs no retro.
 
 ## 1. Look back
 

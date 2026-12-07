@@ -11,6 +11,10 @@
 //! key, plus the GitHub CLI's stored login for github.com. Hooks are off, submodules are not
 //! fetched, LFS content is not downloaded, and only https and ssh are allowed. The request names
 //! `OWNER/NAME` only; `makibad` builds the URL.
+//!
+//! The first registration of a repository whose default branch holds no CI file puts in that
+//! notice the words the secretary tells the person (Issue 1537), unless `setup` has told them
+//! (`ci_reported`).
 
 use super::door::Response;
 use crate::db::Result;
@@ -240,6 +244,8 @@ struct Job {
     id: i64,
     slug: String,
     repo: String,
+    /// `setup` sent it, having told the person about CI itself.
+    ci_reported: bool,
     cancel: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     rx: Receiver<std::result::Result<Value, DoorError>>,
@@ -323,6 +329,7 @@ impl Projects {
                 id,
                 slug,
                 repo,
+                ci_reported: args["ci_reported"] == json!(true),
                 cancel,
                 handle: Some(handle),
                 rx,
@@ -349,6 +356,22 @@ fn finish(w: &StateWriter, job: &Job, r: std::result::Result<Value, DoorError>) 
         let body = match &r {
             Ok(v) => {
                 let (owner, name) = parse_repo(&job.repo).unwrap_or_default();
+                let first: bool = w.conn().query_row(
+                    "SELECT NOT EXISTS (SELECT 1 FROM projects
+                                        WHERE slug = ?1 AND origin_url IS NOT NULL)",
+                    [&job.slug],
+                    |r| r.get(0),
+                )?;
+                let no_ci = if first && !job.ci_reported && v["no_ci"] == json!(true) {
+                    let lang = super::language::conversation_language(w.conn())?;
+                    let words = crate::words::Words::new(lang.as_deref().unwrap_or("en"));
+                    format!(
+                        " Its default branch holds no CI file and this is its first registration. Tell the person once, in these words: {}",
+                        words.get("setup.no_ci")
+                    )
+                } else {
+                    String::new()
+                };
                 w.ensure_project(&job.slug, None, Some(&origin_of(owner, name)))?;
                 w.conn().execute(
                     "UPDATE projects SET origin_url = ?2, default_branch = ?3 WHERE slug = ?1",
@@ -359,7 +382,7 @@ fn finish(w: &StateWriter, job: &Job, r: std::result::Result<Value, DoorError>) 
                     ],
                 )?;
                 format!(
-                    "Project {} ({}) is {}: {} is at {}. You may dispatch into it.",
+                    "Project {} ({}) is {}: {} is at {}. You may dispatch into it.{no_ci}",
                     job.slug,
                     job.repo,
                     if v["action"] == "clone" {
@@ -497,8 +520,11 @@ fn fetch(
     };
     let default_branch = git.run(Some(&dest), &["symbolic-ref", "--short", "HEAD"])?;
     let head = git.run(Some(&dest), &["rev-parse", "HEAD"])?;
+    // A listing that fails fails the command, so the retry is still the first registration.
+    let files = git.run(Some(&dest), &["ls-tree", "-r", "-z", "--name-only", "HEAD"])?;
+    let no_ci = !files.split('\0').any(super::setup::ci_file);
     Ok(json!({"slug": slug, "repo": repo, "action": action,
-              "default_branch": default_branch, "head": head}))
+              "default_branch": default_branch, "head": head, "no_ci": no_ci}))
 }
 
 struct Git<'a> {

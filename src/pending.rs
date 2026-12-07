@@ -120,7 +120,7 @@ impl PendingContext {
     /// neither `by` nor `key`, so an agent's question is never one.
     pub fn own(&self, id: i64, kind: &str, question: &str) -> Option<Value> {
         if kind == "merge" {
-            return None;
+            return self.own_merge(id);
         }
         let case = match self.str("by")? {
             crate::daemon::door::UP_BY => match self.str("subject")? {
@@ -157,6 +157,32 @@ impl PendingContext {
             "fixed": {"case": case, "n": n, "pr": pr, "id": id},
             "tests": tests,
             "shown": shown,
+        }))
+    }
+
+    /// `own` of a merge entry (Issue 1552): a hand-merge request, which is never read as a merge
+    /// to approve, or a merge the door printed a text for, `merge_sign` when it asks the person to
+    /// sign an approval. Its `pr` is `owner/name#number`; `shown` is filled by the reader, from
+    /// what the entry's `merge` object holds.
+    fn own_merge(&self, id: i64) -> Option<Value> {
+        let pr = format!("{}#{}", self.repo()?, self.pr()?);
+        let case = if self.hand() {
+            match self.cause()? {
+                "no_test" | "tests_edited" | "protected_path" | "approved_changed" => "hand",
+                "told" => self.reason().map(|_| "hand")?,
+                _ => return None,
+            }
+        } else {
+            self.text()?;
+            match self.approval() {
+                Some(_) => "merge_sign",
+                None => "merge",
+            }
+        };
+        Some(serde_json::json!({
+            "fixed": {"case": case, "n": null, "pr": pr, "id": id},
+            "tests": [],
+            "shown": [],
         }))
     }
 

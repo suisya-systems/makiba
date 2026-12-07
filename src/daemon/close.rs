@@ -128,6 +128,51 @@ pub(super) fn unsaved(gitdir: &Path, path: &Path, repo: &Path, branch: &str) -> 
     unpushed(gitdir, path, repo, branch)
 }
 
+/// Whether the landing of `repo`'s pull request `pr` leaves nothing of `task` to the secretary
+/// (Issue 1557), apart from unsaved work, which the close itself reads: a code run in review
+/// whose current pull request this is, whose worker's newest done or blocked report is a done
+/// that declared nothing open, and with no question or prompt of the run waiting, makibad's own
+/// stops included.
+pub(super) fn nothing_left(w: &StateWriter, task: &str, repo: &str, pr: i64) -> Result<bool> {
+    let current = super::belt::is_current_pr_sql("r", "?2", "?3");
+    Ok(w.conn().query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM runs r
+             WHERE r.task_id = ?1 AND r.status = 'review' AND {current}
+               AND EXISTS (SELECT 1 FROM run_launch l WHERE l.run_id = r.id AND l.kind = 'code')
+               AND (SELECT json_extract(e.payload_json, '$.state') = 'done'
+                       AND COALESCE(json_extract(e.payload_json, '$.nothing_open'), 0)
+                    FROM events e
+                    WHERE e.run_id = r.id AND e.kind = 'worker_reported'
+                      AND json_extract(e.payload_json, '$.state') IN ('done', 'blocked')
+                    ORDER BY e.id DESC LIMIT 1)
+               AND NOT EXISTS (SELECT 1 FROM pending q WHERE q.run_id = r.id
+                      AND q.kind IN ('question', 'prompt')
+                      AND q.status IN ('open', 'escalated')))"
+        ),
+        params![task, repo, pr],
+        |r| r.get(0),
+    )?)
+}
+
+/// Close the run of `task` whose pull request just landed, when nothing is left (Issue 1557), in
+/// the caller's transaction: the door's close as makibad, its command left `accepted` for
+/// `Close::pass`. Whether it closed; a close refused or failed leaves nothing written, and the
+/// task to the secretary.
+pub(super) fn landed(w: &StateWriter, task: &str, repo: &str, pr: i64) -> Result<bool> {
+    if !nothing_left(w, task, repo, pr)? {
+        return Ok(false);
+    }
+    w.conn().execute_batch("SAVEPOINT landed_close")?;
+    let closed = super::door::close_by_makibad(w, task);
+    if let Err(why) = &closed {
+        eprintln!("makibad: the close of {task} at its landing: {why}");
+        w.conn().execute_batch("ROLLBACK TO landed_close")?;
+    }
+    w.conn().execute_batch("RELEASE landed_close")?;
+    Ok(closed.is_ok())
+}
+
 /// Unpushed commits of the run's repository: commits reachable from HEAD, the run's `branch` or
 /// any local branch or tag, and from none of the project repository's `refs/remotes/origin/*`
 /// (Issue 241: judged from the clone, which the worker cannot write); in a repository with no
