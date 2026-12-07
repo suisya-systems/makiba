@@ -496,9 +496,10 @@ pub enum Command {
     /// A message's full body.
     Show { message_id: i64 },
     /// Keep the pending table of questions: add (--task, --question and the context), escalate,
-    /// withdraw, list. An entry is escalated only with all five parts of its context.
+    /// withdraw, list; or count the answers by who decided and who entered them. An entry is
+    /// escalated only with all five parts of its context.
     Pending {
-        #[arg(value_parser = ["add", "escalate", "withdraw", "list"])]
+        #[arg(value_parser = ["add", "escalate", "withdraw", "list", "count"])]
         action: String,
         pending_id: Option<i64>,
         #[arg(long)]
@@ -524,6 +525,12 @@ pub enum Command {
         /// question's first line); give it once per file (Issue 862).
         #[arg(long = "edits-tests", value_name = "PATH")]
         edits_tests: Vec<String>,
+        /// count: from this time (a date, or a date and time; UTC unless it says).
+        #[arg(long)]
+        from: Option<String>,
+        /// count: before this time.
+        #[arg(long)]
+        to: Option<String>,
     },
     /// Answer a pending entry yes or no.
     Answer {
@@ -534,6 +541,9 @@ pub enum Command {
         note: Option<String>,
         #[arg(long)]
         typed: bool,
+        /// Who decided the answer: person, operator or secretary. A claim: it opens nothing.
+        #[arg(long)]
+        decided_by: Option<String>,
     },
     /// Record that a pull request was opened or a fix pushed, and watch its CI; `rerun` watches
     /// the same head again after a rerun of its failed CI jobs.
@@ -955,6 +965,8 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
             recommend,
             why,
             edits_tests,
+            from,
+            to,
         } => {
             let mut args = json!({"action": action});
             if !edits_tests.is_empty() {
@@ -971,6 +983,8 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
                 ("if_no", if_no),
                 ("recommend", recommend),
                 ("why", why),
+                ("from", from),
+                ("to", to),
             ] {
                 if let Some(v) = v {
                     args[k] = v.into();
@@ -983,10 +997,15 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
             answer,
             note,
             typed,
-        } => (
-            "answer",
-            json!({"id": pending_id, "answer": answer, "note": none(note), "typed": typed}),
-        ),
+            decided_by,
+        } => {
+            let mut args =
+                json!({"id": pending_id, "answer": answer, "note": none(note), "typed": typed});
+            if let Some(d) = decided_by {
+                args["decided_by"] = d.into();
+            }
+            ("answer", args)
+        }
         Command::Pr {
             state,
             repo,
