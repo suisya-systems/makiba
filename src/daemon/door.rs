@@ -5215,6 +5215,18 @@ pub(crate) fn newest_diff_review(
     Ok(row.and_then(|(id, t)| Some((id, serde_json::from_str(&t?).ok()?))))
 }
 
+/// The numbers of `open_others`, for a reader of what a hand-merge request waits for.
+pub(crate) fn open_other_numbers(
+    c: &Connection,
+    repo: &str,
+    pr: i64,
+) -> rusqlite::Result<Vec<i64>> {
+    Ok(open_others(c, repo, pr)?
+        .into_iter()
+        .map(|o| o.pr)
+        .collect())
+}
+
 /// Issue 331: the other pull requests makibad follows in this repository, not read closed.
 fn open_others(c: &Connection, repo: &str, pr: i64) -> rusqlite::Result<Vec<OpenPr>> {
     Ok(super::prwatch::followed(c, None)
@@ -6796,12 +6808,16 @@ impl Door {
                 return Err(internal(e));
             }
         };
+        // Issue 1574: outside a range a merge order does not hold the request back, which names
+        // what goes first; an order with a pull request that could not be read is not known.
+        let order_known =
+            payload["merge_order"].is_null() || (range.is_none() && order.not_read.is_empty());
         let cause = event.as_ref().and_then(|v| {
             let clear = !allow
                 && recorded
                 && now.latest_ci.as_ref() == Some(&("passed".to_string(), head.clone()))
                 && review.as_ref().is_some_and(|rv| rv["state"] == "passed")
-                && payload["merge_order"].is_null()
+                && order_known
                 && (language.is_empty() || language_ok.is_some())
                 && (failures.is_empty() || approved_in.is_some());
             match (verdict.as_str(), v.result.as_str()) {
@@ -6815,6 +6831,7 @@ impl Door {
                 _ => None,
             }
         });
+        let after_prs: Vec<i64> = order.waits_for.iter().map(|w| w.pr).collect();
         let hand = match (now.task.as_deref(), cause) {
             (Some(task), Some(cause)) => Some(super::belt::HandMerge {
                 task,
@@ -6824,6 +6841,7 @@ impl Door {
                 cause,
                 reason: &reason,
                 gate_event: Some(event_id),
+                after_prs: &after_prs,
             }),
             _ => None,
         };
@@ -6849,7 +6867,14 @@ impl Door {
             )));
         }
         if let Some(h) = hand.as_ref().filter(|_| range.is_none()) {
-            match super::belt::hand_alone(w, h) {
+            // A person's order of a pull request already waited for is not said twice.
+            let ordered: Vec<String> = order
+                .after
+                .iter()
+                .filter(|o| !(o.after == "pr" && after_prs.contains(&o.number)))
+                .map(super::gate::After::named)
+                .collect();
+            match super::belt::hand_alone(w, h, &ordered) {
                 Ok(id) => pending_id = Some(id),
                 Err(e) => {
                     let _ = w.rollback();
@@ -9333,6 +9358,7 @@ fn merge_hold(
                     cause: "told",
                     reason: reason.as_deref().unwrap_or_default(),
                     gate_event: None,
+                    after_prs: &[],
                 };
                 let (id, _) = super::belt::hand_merge(w, &h, json!({}))?;
                 return Ok(Ok(answer(
