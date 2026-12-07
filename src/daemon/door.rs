@@ -5020,12 +5020,13 @@ fn setup_blocked(conn: &Connection, record: &Value) -> rusqlite::Result<Option<&
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let of_repo = |url: &str| super::triage::owner_repo_from_url(url).as_deref() == Some(&repo);
-    let registered = projects
-        .iter()
-        .find(|(_, url)| of_repo(url))
-        .map(|(s, _)| s.as_str());
-    let taken = projects.iter().any(|(s, url)| s == slug && !of_repo(url));
-    let differs = registered != (!register).then_some(slug) || (register && taken);
+    // Two slugs may hold one repository, so the question is about the record's own pair. A
+    // proposal to register waits for neither the repository nor the slug to be held.
+    let differs = if register {
+        projects.iter().any(|(s, url)| s == slug || of_repo(url))
+    } else {
+        !projects.iter().any(|(s, url)| s == slug && of_repo(url))
+    };
     Ok(differs.then_some("changed"))
 }
 
@@ -11289,5 +11290,38 @@ mod ask_again_owner_lift_tests {
         assert_eq!(v.result, "rejected");
         assert_eq!(v.reason, why);
         assert!(!v.owner_lift, "the owner's lift stays after ask_again");
+    }
+}
+
+#[cfg(test)]
+mod setup_registration {
+    use super::{json, setup_blocked};
+
+    /// Issue 1580: one repository may be held by two slugs, registered in either order.
+    #[test]
+    fn a_kept_read_of_either_slug_of_one_repository_is_not_blocked() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events (id INTEGER PRIMARY KEY, kind TEXT, payload_json TEXT);
+             CREATE TABLE commands (verb TEXT, status TEXT, args_json TEXT);
+             CREATE TABLE projects (slug TEXT, origin_url TEXT, status TEXT);
+             INSERT INTO events (kind, payload_json) VALUES
+               ('config_set', '{\"project\":\"\",\"key\":\"allowed_repo_owners\",\"value\":\"acme\"}');
+             INSERT INTO projects VALUES
+               ('zed', 'https://github.com/acme/shop.git', 'active'),
+               ('abc', 'https://github.com/acme/shop.git', 'active');",
+        )
+        .unwrap();
+        let blocked = |repo: &str, slug: &str, register: bool| {
+            let record = json!({"repo": repo, "slug": slug, "register": register,
+                                "add_owner": false, "hosts": []});
+            setup_blocked(&conn, &record).unwrap()
+        };
+        assert_eq!(blocked("acme/shop", "abc", false), None);
+        assert_eq!(blocked("acme/shop", "zed", false), None);
+        assert_eq!(blocked("acme/shop", "other", false), Some("changed"));
+        assert_eq!(blocked("acme/shop", "new", true), Some("changed"));
+        assert_eq!(blocked("acme/tool", "abc", true), Some("changed"));
+        assert_eq!(blocked("acme/tool", "tool", true), None);
     }
 }

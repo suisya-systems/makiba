@@ -1238,8 +1238,21 @@ pub fn setup_line(control: &Value, kept: &[Value]) -> Value {
     let current = kept
         .iter()
         .find(|s| s["read"] == json!(read) && s["slug"] == json!(slug) && s["blocked"].is_null());
+    // The names `setup` takes (`_shop`, `acme/.github`), wider than [`slug_ok`] and [`repo_ok`]:
+    // one shell word each, never read as a flag.
+    let word = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
     match current.and_then(|s| str_of(&s["repo"])) {
-        Some(repo) if repo_ok(repo) && slug_ok(slug) => {
+        Some(repo)
+            if repo
+                .split_once('/')
+                .is_some_and(|(o, r)| word(o) && word(r))
+                && word(slug) =>
+        {
             json!(format!("makiba setup {repo} --slug {slug} --read {read}"))
         }
         _ => Value::Null,
@@ -2786,5 +2799,32 @@ mod round4 {
         assert_eq!(v["count"], 0);
         assert_eq!(v["not_ready"], 2);
         assert_eq!(v["unchecked"], 1);
+    }
+}
+
+#[cfg(test)]
+mod setup_confirmation {
+    use super::*;
+
+    #[test]
+    fn every_name_setup_takes_has_its_line_and_a_flag_or_a_shell_word_has_none() {
+        let line = |repo: &str, slug: &str| {
+            let control = json!({"confirm": {"act": "setup", "id": slug, "read_id": 3}});
+            let kept = json!({"repo": repo, "slug": slug, "read": 3, "blocked": null});
+            setup_line(&control, &[kept])
+        };
+        for (repo, slug) in [("acme/shop", "_shop"), ("acme/.github", "github")] {
+            let want = format!("makiba setup {repo} --slug {slug} --read 3");
+            assert_eq!(line(repo, slug), json!(want));
+        }
+        for (repo, slug) in [
+            ("acme/shop", "-x"),
+            ("acme/shop", "a b"),
+            ("-acme/shop", "shop"),
+            ("acme/a;b", "shop"),
+            ("acme", "shop"),
+        ] {
+            assert_eq!(line(repo, slug), Value::Null, "{repo} {slug}");
+        }
     }
 }
