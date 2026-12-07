@@ -1,8 +1,8 @@
 //! The belt, step 1 (Issue 257, `docs/design/belt.md`): a range of work the person approved once,
 //! kept as a record, and `makibad` putting the range's next task in when a slot frees.
 //!
-//! - The verb `range` (`propose`, `approve`, `pause`, `resume`, `end`, `skip`), in the door's
-//!   transaction. Only the person's key approves or resumes; one range of a project is `active` at
+//! - The verb `range` (`propose`, `approve`, `pause`, `resume`, `end`, `skip`, and `words`, which
+//!   `language.rs` answers, Issue 1532), in the door's transaction. Only the person's key approves or resumes; one range of a project is `active` at
 //!   a time, checked on every move to `active`.
 //! - The read of a range's candidates: on a thread, outside any transaction, through `gh`; written
 //!   with its `range_read` event in one transaction. A failed or truncated read is recorded as
@@ -340,6 +340,17 @@ pub(super) fn range(w: &StateWriter, actor: &str, role: Role, args: &Value) -> R
             "the person runs makiba range in their own shell",
         ));
     }
+    // Issue 1532: the secretary's words for the person, which move no range.
+    if action == "words" {
+        if role != Role::Secretary {
+            return Err(refuse(
+                ErrorKind::Denied,
+                "only the secretary writes the words of an Issue",
+                "",
+            ));
+        }
+        return super::language::set_issue_words(w, actor, args);
+    }
     // Issue 1430: a triage lane is off unless the person turns it on. Only the person proposes
     // one; the operator has the person's role too, so the actor is checked as well.
     if action == "propose"
@@ -377,7 +388,7 @@ pub(super) fn range(w: &StateWriter, actor: &str, role: Role, args: &Value) -> R
         }
         "skip" => skip(w, actor, args),
         other => Err(usage(format!(
-            "action is propose, approve, pause, resume, end or skip, not {other:?}"
+            "action is propose, approve, pause, resume, end, skip or words, not {other:?}"
         ))),
     }?;
     if role == Role::Person && action != "propose" {
