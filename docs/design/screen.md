@@ -247,7 +247,7 @@ The table is the English column of the wording table of 2.2: one key per thing s
 | `answer.title` | Needs your answer | An escalated entry of `pending[]` | Answer card, "Failures" | |
 | `answer.kind_decision` | A decision | A stop of kind `design`, `scope`, `order`, `naming`, `other` | Answer card heading | |
 | `answer.kind_question` | A question | An entry outside a range | Answer card heading | |
-| `answer.kind_permission` | A permission request | An entry of kind `prompt` | Answer card heading | |
+| `answer.kind_permission` | A permission request | An entry made from a worker's prompt: kind `prompt`, or one makiba does not recognize (`plain.fixed.case` `permission_unknown`, Issue 1553) | Answer card heading | |
 | `answer.background` | Show the background | `pending[].context.background` | Answer card | |
 | `answer.if_yes` | If yes | `context.if_yes` | Answer card | |
 | `answer.if_no` | If no | `context.if_no` | Answer card | |
@@ -392,6 +392,8 @@ The table is the English column of the wording table of 2.2: one key per thing s
 | `own.tests.*`, `own.test_files.*` | the same five | A stop of line `tests`; `test_files` has `helpers`; the files stay in view | Answer card, `makiba status` | |
 | `own.ahead.*` | the same five | A stop of line `decision` with `ahead_issue`, which is `{n}` | Answer card, `makiba status` | |
 | `own.auto.*`, `own.auto_again.*` | the same five | A stop of line `auto_mode`; `auto_again` has `again`; the question as asked, with the whole step, stays in view | Answer card, `makiba status` | |
+| `own.permission.*` | the same five | An entry made from a worker's recognized prompt (kind `prompt`, Issue 1553); `{task}` is its task. Nothing of the worker's screen is added | Answer card, `makiba status` | |
+| `own.permission_unknown.*` | the same five | An entry of a prompt makiba does not recognize (kind `question` with `prompt_text`, Issue 1553), whose yes and no press no key; `{task}` is its task | Answer card, `makiba status` | |
 | `own.merge.*`, `own.merge_sign.*` | `.question`, `.if_yes`, `.if_no`, `.if_no_screen` of each case, as `en.tsv` has them (Issue 1552) | A merge entry that is not by hand and holds its printed `text`; `merge_sign` has `approval`; `{pr}` is `owner/name#number`, `{cmd}` is `makiba merge refuse <id>`, built by the code. `.if_no_screen` is `.if_no` without the command: the model gives no merge command before the typed id | `makiba status`; `merges[].card` has `.if_yes` and `.if_no_screen` | |
 | `own.hand.*` | the same three | A hand-merge request with a known `cause` | `makiba status`; `.if_yes`, `.if_no` also `hand_merges[]` | |
 
@@ -499,7 +501,7 @@ One point where the owner's words and the record differ: the owner lists "matchi
 | Background, what each answer does, the recommendation and why | `pending[].context.background`, `.if_yes`, `.if_no`, `.recommend`, `.why` | Today |
 | Which answer is the recommended one (the highlighted box) | `ranges[].stops[].recommend_answer`, by the entry's id; for another entry its own `pending[].recommend_answer` (Issue 1416) | Today, for every entry that was added with one |
 | Its range and stop line | `pending[].stop_line`, `.range_id`, `.to` | Today (belt step 5, Issue 248) |
-| A permission prompt | `pending[].kind`; first line only, no context (the read surface shows no more) | Today; the row says "a permission prompt, no context recorded" |
+| A permission prompt | `pending[].kind`; of the worker's screen, the question's first line only and no context (the read surface shows no more); `pending[].plain` holds fixed words of what is asked and what yes and no do (Issue 1553) | Today |
 
 One entry is shown large. Several are a list, oldest first, and the one opened is shown large. Entries `open` (the secretary has not escalated them) are not the person's yet: the screen shows only `escalated` ones as waiting, and counts the open ones in one quiet line ("2 with the secretary").
 
@@ -614,7 +616,7 @@ The fixture: `status.json` is one object of `makiba status --json` and `events.j
 | Part | Field | State |
 | --- | --- | --- |
 | The entry: id, task, age, question whole | `pending[].id`, `.task_id`, `.created_at`, `.question` (only its first line for a permission prompt) | Given |
-| The kind in the heading | `ranges[].stops[].kind` by the entry's id ("A decision on design"); "A question" otherwise; `pending[].kind` `prompt` | Given |
+| The kind in the heading | `ranges[].stops[].kind` by the entry's id ("A decision on design"); "A question" otherwise; "A permission request" for `pending[].kind` `prompt` or `pending[].plain.fixed.case` `permission_unknown` | Given |
 | The title in the heading | A range's task: `ranges[].items[].title` by `task_id`. A one-off task: none | Given for a range; missing for a one-off task (A), drawn as a gap |
 | Background, if yes, if no, recommendation, why | `pending[].context.*`; a null part is said in words, it is not a gap | Given |
 | Which answer is recommended | `ranges[].stops[].recommend_answer` | Given for a range's stop; for another entry only `context.recommend`, as text |
