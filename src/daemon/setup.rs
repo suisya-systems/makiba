@@ -525,6 +525,18 @@ fn stored(v: &Value) -> String {
     v["value"].as_str().unwrap_or_default().to_string()
 }
 
+/// A project's repository as `status` gives it (`OWNER/NAME`, or another URL as it is), as
+/// `owner/name` in lower case, read as the door reads a recorded origin: an SSH or a `.git` origin
+/// is the same repository. One that is not a GitHub repository stays as it is.
+fn repo_named(repo: &str) -> String {
+    let url = if repo.is_empty() || repo.contains(':') {
+        repo.to_string()
+    } else {
+        format!("https://github.com/{repo}")
+    };
+    super::triage::owner_repo_from_url(&url).unwrap_or_else(|| repo.to_ascii_lowercase())
+}
+
 pub(super) fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or_default()
 }
@@ -739,7 +751,7 @@ pub fn run(
         .filter_map(|p| {
             Some((
                 p["slug"].as_str()?.to_string(),
-                p["repo"].as_str().unwrap_or_default().to_ascii_lowercase(),
+                repo_named(p["repo"].as_str().unwrap_or_default()),
             ))
         })
         // A project with no repository holds no other repository's slug: `project` gives it one.
@@ -908,6 +920,20 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Err(std::io::ErrorKind::BrokenPipe.into())
         }
+    }
+
+    #[test]
+    fn every_form_of_a_recorded_origin_names_its_repository() {
+        for recorded in [
+            "Acme/Shop",
+            "acme/shop.git",
+            "git@github.com:Acme/Shop.git",
+            "ssh://git@github.com/acme/shop",
+        ] {
+            assert_eq!(repo_named(recorded), "acme/shop", "{recorded}");
+        }
+        assert_eq!(repo_named(""), "");
+        assert_eq!(repo_named("/srv/git/Shop"), "/srv/git/shop");
     }
 
     #[test]
