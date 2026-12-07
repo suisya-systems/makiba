@@ -219,12 +219,17 @@ fn build_line(file: &Path) -> Option<String> {
 fn lock(bin: &Path, handed: bool) -> std::io::Result<Result<Option<File>, TryLockError>> {
     if handed {
         let folder = fs::metadata(bin)?;
-        let input = std::io::stdin()
-            .as_fd()
-            .try_clone_to_owned()
-            .and_then(|fd| File::from(fd).metadata());
-        if input.is_ok_and(|i| (i.dev(), i.ino()) == (folder.dev(), folder.ino())) {
-            return Ok(Ok(None));
+        if let Ok(input) = std::io::stdin().as_fd().try_clone_to_owned() {
+            let input = File::from(input);
+            if input
+                .metadata()
+                .is_ok_and(|i| (i.dev(), i.ino()) == (folder.dev(), folder.ino()))
+            {
+                // The folder on stdin proves nothing by itself: locking through it succeeds only
+                // where its own open file holds the lock, or nobody does. The lock stays with
+                // stdin when this duplicate closes.
+                return Ok(input.try_lock().map(|()| None));
+            }
         }
     }
     let file = File::open(bin)?;

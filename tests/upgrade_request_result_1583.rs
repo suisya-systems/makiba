@@ -12,7 +12,7 @@ use std::process::{Command, Output, Stdio};
 const MAKIBA: &str = env!("CARGO_BIN_EXE_makiba");
 const KEPT: &str = "{\"state\":\"running\",\"kind\":null,\"line\":\"\"}\n";
 
-fn request(root: &Path, id: &str, extra: &[(&str, &str)]) -> Output {
+fn request(root: &Path, id: &str, extra: &[(&str, &str)], stdin: Stdio) -> Output {
     let mut c = Command::new(root.join("prefix/bin/makiba"));
     c.args(["upgrade", "--request", id])
         .env_clear()
@@ -24,7 +24,7 @@ fn request(root: &Path, id: &str, extra: &[(&str, &str)]) -> Output {
             format!("file://{}", root.join("rel").display()),
         )
         .envs(extra.iter().copied())
-        .stdin(Stdio::null());
+        .stdin(stdin);
     c.output().unwrap()
 }
 
@@ -39,8 +39,8 @@ fn a_refused_run_leaves_the_results_as_they_were() {
     let record = results.join("r1.json");
     fs::write(&record, KEPT).unwrap();
 
-    let refused = |id: &str, extra: &[(&str, &str)], kind: ErrorKind| {
-        let out = request(&root, id, extra);
+    let given = |id: &str, extra: &[(&str, &str)], kind: ErrorKind, stdin: Stdio| {
+        let out = request(&root, id, extra, stdin);
         let said = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(kind.exit_code()), "{id}: {said}");
         assert_eq!(fs::read_to_string(&record).unwrap(), KEPT, "{id}: {said}");
@@ -50,6 +50,8 @@ fn a_refused_run_leaves_the_results_as_they_were() {
             .collect();
         assert_eq!(names, ["r1.json"], "{id}: {said}");
     };
+    let refused =
+        |id: &str, extra: &[(&str, &str)], kind: ErrorKind| given(id, extra, kind, Stdio::null());
     refused("r1", &[("CLAUDECODE", "1")], ErrorKind::Denied);
     refused("r1", &[("HC_SESSION", "makiba")], ErrorKind::Denied);
     refused("r1", &[("MAKIBA_ACTOR", "operator")], ErrorKind::Denied);
@@ -58,6 +60,9 @@ fn a_refused_run_leaves_the_results_as_they_were() {
     let held = fs::File::open(root.join("prefix/bin")).unwrap();
     held.try_lock().unwrap();
     refused("r1", &[], ErrorKind::Conflict);
+    // The folder on stdin, opened apart from the holder's, is not the lock.
+    let other = fs::File::open(root.join("prefix/bin")).unwrap();
+    given("r1", &[], ErrorKind::Conflict, other.into());
     drop(held);
 
     for id in ["../escaped", "a/b", "", "a.b"] {
