@@ -333,3 +333,16 @@ own.permission_unknown.if_yes	何も押されません。回答は作業者へ�
 own.permission_unknown.if_no	「はい」と同じで、何も押されません。この質問は一覧から消え、作業者は待ち続けます。
 own.permission_unknown.recommend	ここでは、どちらも答えないでください。
 own.permission_unknown.why	makiba がキーを押すのは、形が分かる確認だけです。
+# Issue 1583: the update of makiba.
+update.button	最新リリースに更新
+update.confirm	makiba はいったん終了して起動し直します。進行中の作業は一時中断し、そのあと再開します。
+update.now	現在のバージョン: {version}
+update.next	新しいバージョン: {version}
+update.type	更新するには {id} と入力してください。
+update.cancel	キャンセル
+update.send	今すぐ更新
+update.running	makiba を更新しています…
+update.done	更新が完了しました。
+update.failed	更新できませんでした:
+update.check_failed	入力を確認できませんでした:
+update.mismatch	入力が {id} と違うため、何もしていません。

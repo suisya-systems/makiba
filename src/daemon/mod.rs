@@ -295,6 +295,12 @@ fn event(w: &StateWriter, kind: &str, base: &str, version: &str) -> crate::db::R
                          "base_session": base_session(),
                          // The commit this build is of (Issue 735), which `status` reads.
                          "build_commit": crate::build::commit(),
+                         // The version, and whether the door can upgrade this build (Issue 1583),
+                         // which `status` and the screen read.
+                         "version": env!("CARGO_PKG_VERSION"),
+                         "can_upgrade": exe::started_path()
+                             .is_some_and(|p| crate::upgrade::installed_bin(p).is_some())
+                             && crate::up::agent_variable().is_none(),
                          // The capacity the fill holds runs against, which the person's read of
                          // a range compares (Issue 613: `ranges[].slots`).
                          "max_concurrent_workers": dispatch::capacity_from_env()});

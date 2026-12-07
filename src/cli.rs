@@ -370,7 +370,8 @@ pub enum Command {
         stop_base: bool,
     },
     /// Take the latest makiba release (or --version): check it, stop makiba, replace this file,
-    /// start makiba. From a login shell.
+    /// start makiba. From a login shell, or from a program the base starts with the person key:
+    /// the running makibad then does it.
     Upgrade {
         /// X.Y.Z: this release instead of the latest.
         #[arg(long = "version", value_name = "X.Y.Z")]
