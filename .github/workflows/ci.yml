@@ -121,8 +121,12 @@ jobs:
       - name: Suite
         # rustup installs the toolchain of rust-toolchain.toml on the first cargo call. nextest runs
         # each test in a process of its own across all binaries, with the default profile of
-        # .config/nextest.toml (#642); cargo test runs the binaries one after another.
+        # .config/nextest.toml (#642); cargo test runs the binaries one after another. Eight tests
+        # at once here, not the profile's one per core, as in real-base (#1593); set by the
+        # environment, so a local run stays as it is.
         if: github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true'
+        env:
+          NEXTEST_TEST_THREADS: "8"
         run: cargo nextest run --locked --no-fail-fast
       - name: Doctests
         # nextest runs no doctests, so `cargo test --doc` runs them.
