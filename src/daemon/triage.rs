@@ -1270,25 +1270,35 @@ fn shown(o: &Outcome, goals: &Path) -> Value {
             let one = c.as_object().cloned().unwrap_or_default();
             let mut why = vec![s(&wd::make_recommendation(&[one])["reason"])];
             // The qualifiers the notice shows: a dependency only treated as resolved.
-            why.extend(
-                arr(&c["signals"])
-                    .iter()
-                    .map(s)
-                    .filter(|g| g.contains("un-scanned") || g.contains("treated resolved")),
-            );
-            why.extend(
-                warnings
-                    .iter()
-                    .filter(|d| d["repo"] == c["repo"] && d["issue"] == c["issue"])
-                    .map(|d| format!("dependency line not read: {}", s(&d["line"]))),
-            );
+            let assumed: Vec<String> = arr(&c["signals"])
+                .iter()
+                .map(s)
+                .filter(|g| g.contains("un-scanned") || g.contains("treated resolved"))
+                .collect();
+            // The facts of `why`, for the screen to say in the person's language (Issue 1540).
+            // Not recorded for an assumed dependency, which the screen has no words for (this
+            // scan makes none), so that the screen shows `why` whole.
+            let say_facts = assumed.is_empty();
+            why.extend(assumed);
+            let lines: Vec<String> = warnings
+                .iter()
+                .filter(|d| d["repo"] == c["repo"] && d["issue"] == c["issue"])
+                .map(|d| s(&d["line"]))
+                .collect();
+            why.extend(lines.iter().map(|l| format!("dependency line not read: {l}")));
             let clause = &c["goal_clause"];
-            json!({"repo": c["repo"], "issue": c["issue"], "title": c["title"],
+            let mut row = json!({"repo": c["repo"], "issue": c["issue"], "title": c["title"],
                    "clause_id": clause["id"], "clause_heading": clause["heading"],
                    "why": why.join("; "), "size": c["effort"],
                    "size_estimated": c["effort_estimated"],
                    "recommended": rec["repo"] == c["repo"] && rec["issue"] == c["issue"],
-                   "forwarded": forwarded.iter().any(|f| f["repo"] == c["repo"] && f["issue"] == c["issue"])})
+                   "forwarded": forwarded.iter().any(|f| f["repo"] == c["repo"] && f["issue"] == c["issue"])});
+            if say_facts {
+                row["why_facts"] = json!({"priority": c["priority"],
+                    "recent_merge": c["unblocked_by_recent_merge"],
+                    "parallel": c["parallelizable"], "lines_not_read": lines});
+            }
+            row
         })
         .collect();
     let mut left_out = Vec::new();
