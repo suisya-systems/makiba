@@ -818,6 +818,9 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
          WHERE p.status IN ('open', 'escalated') ORDER BY p.id",
         [],
     )?;
+    // Issue 1533: the words of the questions makibad wrote itself, in the person's language.
+    let language = crate::daemon::language::conversation_language(conn)?;
+    let words = crate::screen::Words::new(language.as_deref().unwrap_or("en"));
     for p in &mut out {
         let m = p.as_object_mut().expect("a row is an object");
         let screen = m.remove("screen") == Some(json!(1));
@@ -840,8 +843,20 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         m.insert("issue".into(), issue);
         let parsed = PendingContext::lossy(stored.as_str().unwrap_or("{}"));
         m.insert("context".into(), context(&parsed, screen));
-        // Issue 1529: the question in plain words; never of an entry made from a screen.
-        let plain = parsed.plain().filter(|_| !screen);
+        // Issue 1529: the question in plain words; never of an entry made from a screen. Issue
+        // 1533: of an entry makibad wrote itself, from the fixed words of its case.
+        let own = parsed.own(
+            m["id"].as_i64().unwrap_or_default(),
+            m["kind"].as_str().unwrap_or_default(),
+            m["question"].as_str().unwrap_or_default(),
+        );
+        let plain = match own {
+            Some(mut own) if !screen => {
+                crate::screen::own_words(&words, &mut own);
+                Some(own)
+            }
+            _ => parsed.plain().filter(|_| !screen),
+        };
         m.insert("plain".into(), plain.unwrap_or(Value::Null));
         // Issue 1414: what `makiba merge approve` prints of a merge entry, read from its own
         // context as the door stored it; null for every other kind.
@@ -981,8 +996,10 @@ fn pending_text(conn: &Connection) -> String {
             })
         ));
         // Issue 1529: the plain words, the files a yes lets be edited, and the question as it was
-        // asked where the background is.
+        // asked where the background is. Issue 1533: of makibad's own entry, also the other lines
+        // a yes is about, and its own background stays below the question as it was asked.
         let mut c = p["context"].clone();
+        let own = p["plain"]["fixed"].is_object();
         if let Some(plain) = p["plain"].as_object() {
             let tests: Vec<&str> = plain["tests"]
                 .as_array()
@@ -996,10 +1013,25 @@ fn pending_text(conn: &Connection) -> String {
             for part in ["if_yes", "if_no", "recommend", "why"] {
                 c[part] = plain[part].clone();
             }
-            c["background"] = p["question"].clone();
+            let shown: Vec<&str> = plain
+                .get("shown")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            for line in &shown {
+                text.push_str(&format!("    {line}\n"));
+            }
+            if !own {
+                c["background"] = p["question"].clone();
+            } else if shown.first() != Some(&first(&p["question"]).as_str()) {
+                text.push_str(&format!("    background: {}\n", first(&p["question"])));
+            }
         }
-        // Issue 1496: a step auto mode refused is read whole before it is answered.
-        if p["stop_line"] == crate::daemon::auto_refused::LINE {
+        // Issue 1496: a step auto mode refused is read whole before it is answered (makibad's own
+        // words keep it whole in `shown`).
+        if p["stop_line"] == crate::daemon::auto_refused::LINE && !own {
             for line in p["question"].as_str().unwrap_or_default().lines().skip(1) {
                 text.push_str(&format!("    {line}\n"));
             }

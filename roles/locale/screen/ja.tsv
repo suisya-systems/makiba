@@ -242,3 +242,83 @@ term.done	完了
 term.idle	待機中
 term.suspended	makiba の再起動まで中断
 term.working	作業中
+own.up.question	makiba の起動が途中で止まりました。表示された内容に対応して、もう一度起動しますか?
+own.up.if_yes	原因がなくなれば、次の起動は止まったところから進みます。
+own.up.if_no	原因がなくなるまで、起動は同じところで止まります。
+own.up.recommend	はい。
+own.up.why	makiba は、このマシンが必要な状態のときだけ起動します。
+own.up_key.question	承認の署名に使う鍵に対応が必要です。起動時の表示のとおりに対応しますか?
+own.up_key.if_yes	対応すると、次の起動で鍵は警告なしに作成または維持されます。
+own.up_key.if_no	承認に署名できないままになるか、エージェントが鍵を読める状態が残ることがあります。
+own.up_key.recommend	はい。
+own.up_key.why	承認は、どのエージェントも読めない鍵で署名されて初めて有効です。
+own.ended.question	まとめて任せた仕事 #{n} は、プロジェクトを読み取れないため終了しました。新しいタスクは始まりませんが、実行中のタスクは続きます。読み取れるようになったら、新しい案を出しますか?
+own.ended.if_yes	窓口が案を作り、あなたの承認を求めます。
+own.ended.if_no	指示があるまで、このプロジェクトでは新しい作業を始めません。
+own.ended.recommend	推奨はありません。
+own.ended.why	続けるかどうかは、あなたが決めることです。
+own.spent_tasks.question	まとめて任せた仕事 #{n} は、許可されたタスク数を使い切り、未着手の分が残っています。新しいタスクは始まりませんが、実行中のタスクは続きます。残りの案を出しますか?
+own.spent_tasks.if_yes	窓口が残りの案を作り、あなたの承認を求めます。
+own.spent_tasks.if_no	指示があるまで、残りは取り込みません。
+own.spent_tasks.recommend	推奨はありません。
+own.spent_tasks.why	上限はあなたが決めたもので、広げられるのはあなただけです。
+own.spent_hours.question	まとめて任せた仕事 #{n} は、許可された時間を使い切り、未着手の分が残っています。新しいタスクは始まりませんが、実行中のタスクは続きます。残りの案を出しますか?
+own.spent_hours.if_yes	窓口が残りの案を作り、あなたの承認を求めます。
+own.spent_hours.if_no	指示があるまで、残りは取り込みません。
+own.spent_hours.recommend	推奨はありません。
+own.spent_hours.why	上限はあなたが決めたもので、広げられるのはあなただけです。
+own.pause.question	makiba は、まとめて任せた仕事 #{n} で新しいタスクを始めるのを止めました（理由は背景にあります）。実行中のタスクは続きます。新しいタスクの開始を再開しますか?
+own.pause.if_yes	回答だけでは再開しません。ご自身で {cmd} を実行してください。
+own.pause.if_no	そのコマンドを実行するか、この仕事を終了するまで、新しいタスクは始まりません。
+own.pause.recommend	推奨はありません。
+own.pause.why	止まった原因が解消したかを判断できるのは、あなただけです。
+own.fixes.question	変更 {pr} の修正回数が、あなたの決めた上限に達しました。作業を続けますか?
+own.fixes.if_yes	作業を続けます。同じ回数の修正が重なると、また確認します。
+own.fixes.if_no	窓口がタスクを打ち切るか、あなたが変更を引き取ります。
+own.fixes.recommend	推奨はありません。
+own.fixes.why	回数で分かるのは作業が収束していないことだけで、理由は分かりません。
+own.gate_read.question	makiba が GitHub から {pr} を読み取れず、確認できませんでした。後でもう一度マージを試しますか?
+own.gate_read.if_yes	窓口が後でもう一度マージを依頼します。
+own.gate_read.if_no	そのまま待ちます。ご自身で GitHub でマージするか、閉じてください。
+own.gate_read.recommend	はい。
+own.gate_read.why	読み取りの失敗は、変更の良し悪しを示すものではありません。
+own.gate.question	マージ前の確認で {pr} は不合格でした（理由は背景にあります）。このまま取り込みますか?
+own.gate.if_yes	回答だけではマージされません。ご自身で GitHub でマージしてください。
+own.gate.if_no	窓口が修正に差し戻し、直ったものを改めて確認します。
+own.gate.recommend	いいえ。
+own.gate.why	原因がなくなるまで、不合格のままです。
+own.gate_pass.question	マージ前の確認で {pr} は不合格でした（理由は背景にあります）。このまま取り込みますか?
+own.gate_pass.if_yes	回答だけでは通りません。ご自身で makiba pass {id} を実行してください。窓口がもう一度マージを依頼し、その一回だけ通ります。
+own.gate_pass.if_no	窓口が修正に差し戻し、直ったものを改めて確認します。
+own.gate_pass.recommend	いいえ。
+own.gate_pass.why	原因がなくなるまで、不合格のままです。
+own.language.question	{pr} は、使ってよい言語を調べる仕組みを変更します。下に示す変更を、そのまま許可しますか?
+own.language.if_yes	この変更の取り込みを認めます。有効なのはあなた自身の回答だけで、窓口が代わりに伝えた回答は無効です。
+own.language.if_no	窓口が、その仕組みへの変更を取り除かせます。
+own.language.recommend	いいえ。
+own.language.why	言語の確認には、あなたが認めない限り例外を足しません。
+own.tests.question	{pr} は、もとからあるテストを変更しています（下に一覧）。取り込みますか?
+own.tests.if_yes	そのテストの変更ごと取り込めます。有効なのはあなた自身の回答だけです。マージをご自身で承認する設定では、マージの確認も別にあります。
+own.tests.if_no	窓口が、それらのテストを元に戻させます。
+own.tests.recommend	推奨はありません。テストの変更内容を確認してください。
+own.tests.why	直したのか、通すために弱めたのかは、読まないと分かりません。
+own.test_files.question	{pr} は、人が読まないと判断できない形でテスト用のファイルを変更しています（下に一覧）。取り込みますか?
+own.test_files.if_yes	そのファイルが今のままである限り、取り込めます。有効なのはあなた自身の回答だけです。マージをご自身で承認する設定では、マージの確認も別にあります。
+own.test_files.if_no	窓口が、ファイルを元に戻させるか、最新のコードでテストを作り直させます。
+own.test_files.recommend	推奨はありません。テストの変更内容を確認してください。
+own.test_files.why	直したのか、通すために弱めたのかは、読まないと分かりません。
+own.ahead.question	あるタスクが Issue #{n} の作業を待っていますが、このままでは完了しません。待たずに進めますか?
+own.ahead.if_yes	この Issue を待つのをやめます。ほかに待つものがあれば、取り込まれ次第進めます。
+own.ahead.if_no	その作業が取り込まれるか、タスクが閉じられるまで待ち続けます。
+own.ahead.recommend	推奨はありません。
+own.ahead.why	何を抜きで作るかを決めるのは、あなたです。
+own.auto.question	作業中の操作を、Claude Code の安全確認が止めました（全文は下にあります）。同じ操作をもう一度試しますか?
+own.auto.if_yes	同じ操作を一回だけ試します。安全確認が改めて判断するため、また止まることがあります。
+own.auto.if_no	作業を残したまま、タスクは止まったままになります。
+own.auto.recommend	推奨はありません。
+own.auto.why	止められた理由は、makiba には分かりません。
+own.auto_again.question	同じ操作が、Claude Code の安全確認で再び止められました（全文は下にあります）。このタスクを終了し、新しいタスクでやり直しますか?
+own.auto_again.if_yes	窓口が新しいタスクを始め、このタスクを閉じます。このタスクに残した作業は削除されます。権限は変わらないため、また止まることがあります。
+own.auto_again.if_no	作業を残したまま、タスクは止まったままになります。
+own.auto_again.recommend	推奨はありません。
+own.auto_again.why	止められた理由は、makiba には分かりません。
