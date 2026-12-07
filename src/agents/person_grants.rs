@@ -3,12 +3,20 @@
 //! the write grants of every settings source to its sandbox's write surface, with no prompt
 //! (measured on 2.1.337). `denyWrite` wins over them, so the secretary's settings deny each one.
 //!
+//! A command the person's `sandbox.excludedCommands` takes out of the sandbox is asked about first
+//! (Issue 1461): the secretary's settings hold an ask rule per entry, which Claude Code reads as it
+//! reads the entry and which prompts for Bash and for Monitor, in auto mode too (measured on
+//! 2.1.337).
+//!
 //! Known limits:
 //! - A grant above one of the secretary's own folders (the home folder, `/`) stays open: denying
 //!   it would take the secretary's own folders too.
-//! - A grant the person adds while the secretary runs is open until its next launch.
-//! - `sandbox.excludedCommands`, managed settings and the settings that loosen the sandbox in
-//!   other ways (`enableWeakerNestedSandbox`, Unix sockets, `allowRead`) are not touched.
+//! - A grant or an exclusion the person adds while the secretary runs is open until its next
+//!   launch.
+//! - A wide exclusion (`git *`) also asks about commands that would have stayed in the sandbox.
+//!   Not measured: an entry with parentheses, and `*`, whose rule is a bare `Bash` rule.
+//! - Managed settings and the settings that loosen the sandbox in other ways
+//!   (`enableWeakerNestedSandbox`, Unix sockets, `allowRead`) are not touched.
 
 use crate::hooks::worker_boundary::resolve;
 use serde_json::{Value, json};
@@ -16,7 +24,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// Deny, in the secretary's prepared settings file at `path`, what the person's settings in
-/// `config` open for writing, and turn off the two switches that undo the sandbox's file rules.
+/// `config` open for writing, turn off the two switches that undo the sandbox's file rules, and
+/// ask about the commands the person's settings take out of the sandbox.
 /// `home` is the secretary's home folder and `cwd` its working folder. With no file at `path`
 /// there is nothing to do; applied twice, nothing more is added.
 pub fn deny(path: &Path, config: &Path, home: &Path, cwd: &Path) -> io::Result<()> {
@@ -65,6 +74,16 @@ pub fn deny(path: &Path, config: &Path, home: &Path, cwd: &Path) -> io::Result<(
             list.push(d.into());
         }
     }
+    for rule in asks(&person) {
+        let ask = &mut settings["permissions"]["ask"];
+        if !ask.is_array() {
+            *ask = json!([]);
+        }
+        let list = ask.as_array_mut().expect("an array");
+        if !list.iter().any(|v| v.as_str() == Some(&rule)) {
+            list.push(rule.into());
+        }
+    }
     // Renamed into place: the launch is prepared once, so a file cut short would stay so.
     let new = path.with_extension("json.new");
     std::fs::write(&new, format!("{settings}\n"))?;
@@ -75,6 +94,17 @@ pub fn deny(path: &Path, config: &Path, home: &Path, cwd: &Path) -> io::Result<(
 fn strings<'a>(v: &'a Value, pointer: &str) -> impl Iterator<Item = &'a str> {
     let list = v.pointer(pointer).and_then(Value::as_array);
     list.into_iter().flatten().filter_map(Value::as_str)
+}
+
+/// One rule for each command `person` takes out of the sandbox. Claude Code skips a rule it cannot
+/// read: an empty one, or one whose marks are not escaped.
+fn asks(person: &Value) -> impl Iterator<Item = String> {
+    strings(person, "/sandbox/excludedCommands")
+        .filter(|e| !e.trim().is_empty())
+        .map(|e| {
+            let marks = e.replace('\\', r"\\").replace('(', r"\(");
+            format!("Bash({})", marks.replace(')', r"\)"))
+        })
 }
 
 /// The characters Claude Code's sandbox reads as a pattern.
