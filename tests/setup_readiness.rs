@@ -259,7 +259,7 @@ fn what_is_there_is_reported() {
     );
     has_question(
         &out,
-        "- Does a workflow run the repository's tests on pull_request? makiba does not read workflow files.",
+        "- Does a workflow run the repository's tests on pull_request? makiba does not read what workflows do.",
         &[],
     );
     let at = |s: &str| out.find(s).unwrap_or_else(|| panic!("no {s:?} in:\n{out}"));
