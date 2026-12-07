@@ -207,6 +207,10 @@ conv.no_secretary	窓口の端末が記録されていない
 conv.size_quarter	クォーター
 conv.size_half	ハーフ
 conv.size_whole	全体
+conv.open_failed	ここに会話を開けませんでした。もう一度開くか、窓口の端末を使ってください。
+conv.press_failed	うまくいきませんでした。もう一度試してください。
+conv.size_max	会話の表示はこれ以上大きくできません。
+conv.several	窓口と同じ名前の端末がほかにもあります。それを閉じると、ここで会話を開けます。
 conv.with_secretary	窓口が対応中の質問 {n} 件
 fail.stuck_permission	許可の確認画面で停止
 gap.missing	欠落: {x}

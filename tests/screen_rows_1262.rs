@@ -351,9 +351,19 @@ fn a1_the_words_sent_today_are_unchanged() {
     weft["state_words"] = json!("2 need you");
     let mut now = strip(&model_in(&fixture(), "en"));
     // Issue 1446 rewords these on purpose (tests/screen_conv_size_words_1446.rs pins them).
+    // Issue 1522 adds the last four (tests/screen_conv_failure_words_1522.rs pins them).
     for m in [&mut base, &mut now] {
         let words = m["conv"]["words"].as_object_mut().unwrap();
-        for k in ["close", "size_quarter", "size_half", "size_whole"] {
+        for k in [
+            "close",
+            "size_quarter",
+            "size_half",
+            "size_whole",
+            "open_failed",
+            "press_failed",
+            "size_max",
+            "several",
+        ] {
             words.remove(k);
         }
     }

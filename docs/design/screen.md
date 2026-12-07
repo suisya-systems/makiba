@@ -273,6 +273,10 @@ The table is the English column of the wording table of 2.2: one key per thing s
 | `conv.in_terminal` | The conversation is in the terminal | In place of "Open the conversation" where the screen has no terminal beside it (3.4, section 5) | The conversation's line | |
 | `conv.where` | terminal NAME | `terminals[].name` of the secretary, as written (3.4, section 10) | The conversation's line, after `conv.in_terminal` | |
 | `conv.no_secretary` | No terminal of the secretary is recorded | No row of `role` `secretary` in `terminals[]` (3.4) | The conversation's line | |
+| `conv.open_failed` | The conversation didn't open here. Try again, or use the secretary's terminal. | The panel did not open; the screen decides when (Issue 1522, the person's words) | The conversation's panel | |
+| `conv.press_failed` | That didn't work. Try again. | A press in the panel failed; the screen decides when (Issue 1522) | The conversation's panel | |
+| `conv.size_max` | The conversation can't get any bigger. | The panel cannot grow further; the screen decides when (Issue 1522) | The conversation's panel | |
+| `conv.several` | Other terminals have the secretary's name. Close them to open the conversation here. | Other terminals carry the secretary's name; the screen decides when (Issue 1522) | The conversation's panel | |
 | `band.whole` | Whole organization | A fault with no project: `makibad` silent or running another program, `secretary_gone`, `secretary_still`, a failed scan (section 2, round 5) | The band at the top, view "Failures" | |
 | `fail.title` | Failures | The region "what went wrong" | Right column | |
 | `fail.fold_stuck` | N stuck (WHERE) | `failures.more_unattended`: the rows under the cap that are stuck ("Two kinds of stop" above), with their projects or their task and age | "Failures" fold line | |
@@ -931,6 +935,8 @@ Since Issue 1474, at interface 2, `top.needs_you`, its words, its tile and `need
 Since Issue 1492, at interface 2, an entry of `projects` counts what needs the person (`state_words`, `line`) by the rule of `top.needs_you`, within its project: the escalated entries, the merges to approve and the proposed ranges, each pull request once. A pull request that tasks of two projects follow is one in each. A failure still leads `line`, and a range's own `line` is unchanged. Declared test: `tests/screen_project_count_1492.rs`.
 
 Since Issue 1508, at interface 2, `merges_words` stands beside `merges`, also when that list is empty: the words of the merge confirmation in the model's language, eight strings under `pull_request`, `head`, `method`, `verdict`, `warnings`, `no_warnings`, `cancel` and `send`, each from the key `merge.confirm.<name>`. Declared test: `tests/screen_merge_confirm_words_1508.rs`.
+
+Since Issue 1522, at interface 2, `conv.words` also sends the words of the panel's failures, `open_failed`, `press_failed`, `size_max` and `several`, each from the key `conv.<name>`, fixed strings in both forms of the secretary's line. Declared test: `tests/screen_conv_failure_words_1522.rs`.
 
 Departures from the sections above, decided with the design review and the secretary's answers of 2026-11-26 and 2026-11-27:
 

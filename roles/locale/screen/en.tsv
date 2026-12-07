@@ -91,6 +91,10 @@ conv.close	Close
 conv.size_quarter	Quarter
 conv.size_half	Half
 conv.size_whole	Whole
+conv.open_failed	The conversation didn't open here. Try again, or use the secretary's terminal.
+conv.press_failed	That didn't work. Try again.
+conv.size_max	The conversation can't get any bigger.
+conv.several	Other terminals have the secretary's name. Close them to open the conversation here.
 conv.waiting_input	The secretary is waiting for your input
 conv.sent_only	Sent
 conv.sent	Sent · the secretary is working
