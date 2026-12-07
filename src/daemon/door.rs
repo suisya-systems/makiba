@@ -1020,7 +1020,7 @@ fn run(
         Verb::Status => status(w),
         // Read before the transaction (Issue 578): `handle` calls `peek`.
         Verb::Peek => Err(internal("peek is read by the door's handle")),
-        Verb::Pending => pending(w, args),
+        Verb::Pending => pending(w, role, args),
         Verb::Answer => answer(w, actor, role, args),
         Verb::Renew => renew(w, args),
         Verb::Handover => handover(w, args),
@@ -1305,7 +1305,7 @@ fn design_approved(w: &StateWriter, id: i64) -> Result<Option<Value>, DoorError>
     ))
 }
 
-fn pending(w: &StateWriter, args: &Value) -> Response {
+fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
     let c = w.conn();
     match str_arg(args, "action")? {
         "add" => {
@@ -1326,6 +1326,12 @@ fn pending(w: &StateWriter, args: &Value) -> Response {
                 && let Value::Object(m) = &mut context
             {
                 m.insert("edits_tests".into(), json!(list));
+            }
+            // Issue 1529: the same question in plain words, in the person's language.
+            if let Some(plain) = plain_arg(args)?
+                && let Value::Object(m) = &mut context
+            {
+                m.insert("plain".into(), plain);
             }
             // Issue 1201: a decision the brief marks as the owner's, whose answer the operator may
             // not give. Only set, never cleared: an add of the same question without it keeps it.
@@ -1402,6 +1408,10 @@ fn pending(w: &StateWriter, args: &Value) -> Response {
                         ),
                         "add them with pending add (the same task and question): stop_kind is design, scope, order, naming or other; recommend_answer is yes, no or none",
                     ));
+                }
+                // Issue 1529: not the person's own escalate, which has no way to give plain words.
+                if role == Role::Secretary {
+                    missing_plain(c, id)?;
                 }
                 // Issue 1422: a design whose review passed and whose files touch no trust
                 // boundary is approved by makibad itself, on the review it rests on.
@@ -1630,6 +1640,67 @@ fn context_arg(args: &Value) -> Result<Value, DoorError> {
         }
     }
     Ok(Value::Object(m))
+}
+
+/// `pending add`'s `plain` (Issue 1529): the question in plain words, every one of
+/// `crate::pending::PLAIN_PARTS` a text that is not blank; `None` when it is not given.
+fn plain_arg(args: &Value) -> Result<Option<Value>, DoorError> {
+    let given = match args.get("plain") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(m)) => m,
+        Some(_) => return Err(usage("the argument plain is an object of texts")),
+    };
+    let mut plain = Map::new();
+    let mut missing = Vec::new();
+    for part in crate::pending::PLAIN_PARTS {
+        match given.get(part).and_then(Value::as_str) {
+            Some(t) if !t.trim().is_empty() => {
+                plain.insert(part.into(), json!(t));
+            }
+            _ => missing.push(part),
+        }
+    }
+    if !missing.is_empty() {
+        return Err(usage(format!(
+            "the argument plain holds no text for {}",
+            missing.join(", ")
+        )));
+    }
+    Ok(Some(Value::Object(plain)))
+}
+
+/// Refuses to escalate an entry made by `add` without its plain words (Issue 1529), while the
+/// organization has set a conversation language. Only the stored setting counts, not the language
+/// of makibad's environment.
+fn missing_plain(c: &Connection, id: i64) -> Result<(), DoorError> {
+    if super::language::get(c, "", "conversation_language")
+        .map_err(internal)?
+        .is_none()
+    {
+        return Ok(());
+    }
+    let row: Option<(bool, PendingContext)> = c
+        .query_row(
+            "SELECT prompt_text IS NOT NULL, context_json FROM pending WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get::<_, PendingContext>(1)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((false, context)) = row else {
+        return Ok(());
+    };
+    if context.plain().is_some() {
+        return Ok(());
+    }
+    Err(refuse(
+        ErrorKind::Usage,
+        format!(
+            "pending entry {id} cannot be escalated without its plain words: {} is missing",
+            crate::pending::PLAIN_PARTS.join(", ")
+        ),
+        "add plain with pending add (the same task and question)",
+    ))
 }
 
 /// Refuses to escalate an entry made by `add` whose context lacks a part, naming those parts.
@@ -10192,7 +10263,7 @@ fn tool(v: Verb) -> Value {
             &["task_id"],
         ),
         Verb::Pending => (
-            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true when the brief marks the decision as the owner's (screen words, reversing a recorded rule): the operator's answer to it is refused, and an add never clears the mark. count gives the answers of a period (from, to) by who decided and who entered them.",
+            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true when the brief marks the decision as the owner's (screen words, reversing a recorded rule): the operator's answer to it is refused, and an add never clears the mark. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them.",
             Map::from_iter(
                 [
                     (
@@ -10217,6 +10288,13 @@ fn tool(v: Verb) -> Value {
                         json!({"type": "array", "items": {"type": "string"}}),
                     ),
                     ("owner".into(), json!({"type": "boolean"})),
+                    (
+                        "plain".into(),
+                        json!({"type": "object",
+                               "properties": Map::from_iter(
+                                   crate::pending::PLAIN_PARTS.map(|p| (p.into(), text.clone()))),
+                               "required": crate::pending::PLAIN_PARTS}),
+                    ),
                 ]
                 .into_iter()
                 .chain(CONTEXT_PARTS.map(|p| (p.into(), text.clone()))),
