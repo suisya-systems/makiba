@@ -80,11 +80,24 @@ makiba config set required_checks "<checks>" --project <slug>
 
 `makibad` then refuses to merge while one of them is no longer required on GitHub, and tells the secretary.
 
-**Have CI.** See section 5.
+**CI, if you have it.** CI is optional, and it is the stronger proof. See section 5.
 
-## 5. The CI your repository needs
+## 5. CI: optional, and the stronger proof
 
-`makibad` merges a pull request only when CI passed at its exact head, so a repository without CI has no passed run. Each of its pull requests is then merged by you in the GitHub web UI. So, before the first request:
+With CI, `makibad` merges a pull request only when CI passed at its exact head, and its proof is a run apart from the worker.
+
+**Without CI**, a pull request still lands from makiba, on your key alone:
+
+- The worker makes no test commit. Where a test fits, it goes with the change, and the worker's report says how the change was tried.
+- A second reader reads the change, as for any code task.
+- `makibad` watches the head for checks and, after about five minutes with none, tells the secretary. The secretary then asks for the merge.
+- You always get an entry for it, also under `acceptance`, with the warning `this repository has no CI: nothing but the worker has run this change`. Only `makiba merge approve <id>`, typed by you, lands it.
+
+The merge gate reads this again at each request. It takes a repository as one without CI only when all of these hold: the watch of this head found no check; makiba has never recorded a CI result for the repository; the pull request goes into the default branch; neither that branch nor the head has a file under `.github/workflows/`; GitHub shows no check, status or unfinished workflow run at either; no required check is set with `required_checks` or read on the branch; and the branch declares no test. Otherwise it refuses, says which did not hold, and you merge the pull request in the GitHub web UI. The rest of the gate stays: a head the second reader did not read is refused, and under `acceptance` so is a code change with no review and an edit of an existing test.
+
+Limits of this way: `makibad` neither asks for the merge nor updates the branch by itself, and each new head waits about five minutes. A pull request that declares a test does not land this way. A repository whose CI makiba has seen once keeps the rules for CI, also after the CI is removed. A CI service set up only outside the repository is not noticed until it shows a check.
+
+If you want the stronger proof, add CI before the first request:
 
 - Add a GitHub Actions workflow that runs the repository's tests `on: pull_request`, and on `merge_group` too if you use GitHub's merge queue.
 - Open a pull request by hand that adds it, see its checks run and pass, and merge it into the default branch in the GitHub web UI.
@@ -92,7 +105,7 @@ makiba config set required_checks "<checks>" --project <slug>
 
 The workflow must be on the default branch before you approve a range. makiba does not check that for you, but a worker's pull request has no workflow to run without it, and the worker cannot add one first, since its first commit is the test alone.
 
-A code task is test-first: its first commit is the test alone, and `makibad` pushes that commit by itself first. It pushes the fix only after CI has failed there. The gate then lands the pull request when either of these holds:
+In a repository with CI, a code task is test-first: its first commit is the test alone, and `makibad` pushes that commit by itself first. It pushes the fix only after CI has failed there. The gate then lands the pull request when either of these holds:
 
 - The repository names its own acceptance check in `.github/acceptance-check`, the head leaves `.github/workflows/` as the base has it, and every run of that check at the head succeeded.
 - Or the same CI job (the same app, check name and workflow) concluded `failure` at the test commit and `success` at the head, and both runs were made against the same base.

@@ -792,13 +792,39 @@ fn top(c: &Ctx, rows: &[Value]) -> Value {
     })
 }
 
+/// Issue 1533: the five texts of a question makibad wrote itself, in `w`'s language, from the
+/// case and values of `plain.fixed` (`pending::PendingContext::own`).
+pub(crate) fn own_words(w: &Words, plain: &mut Value) {
+    let fixed = plain["fixed"].clone();
+    let case = fixed["case"].as_str().unwrap_or_default();
+    let mut values: Vec<(&str, String)> = ["n", "pr", "id"]
+        .into_iter()
+        .filter_map(|name| match &fixed[name] {
+            Value::Null => None,
+            Value::String(s) => Some((name, s.clone())),
+            v => Some((name, v.to_string())),
+        })
+        .collect();
+    // A command to type is not a word of the screen: it is built here, as the controls' lines are.
+    if case == "pause" {
+        values.push(("cmd", format!("makiba range resume {}", fixed["n"])));
+    }
+    for part in crate::pending::PLAIN_PARTS {
+        plain[part] = json!(w.fill(&format!("own.{case}.{part}"), &values));
+    }
+}
+
 /// Issue 1529: an answer entry whose question is also kept in plain words shows those, with the
 /// files a yes lets be edited under the question (Issue 843), and the question as it was asked
-/// before the background, which the card folds.
-fn plain_words(entry: &mut Value, p: &Value) {
-    let plain = &p["plain"];
+/// before the background, which the card folds. Issue 1533: makibad's own words are worded again
+/// in the screen's language, and the other lines a yes is about stay under the question.
+fn plain_words(w: &Words, entry: &mut Value, p: &Value) {
+    let mut plain = p["plain"].clone();
     if !plain.is_object() {
         return;
+    }
+    if plain["fixed"].is_object() {
+        own_words(w, &mut plain);
     }
     let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
     let mut background = text(&p["question"]);
@@ -809,6 +835,9 @@ fn plain_words(entry: &mut Value, p: &Value) {
     let tests: Vec<String> = arr(&plain["tests"]).iter().map(text).collect();
     if !tests.is_empty() {
         question = format!("{question}\n{}", tests.join(", "));
+    }
+    for line in arr(&plain["shown"]) {
+        question = format!("{question}\n{}", text(line));
     }
     entry["question"] = json!(question);
     entry["background"] = json!(background);
@@ -890,7 +919,7 @@ fn answers(c: &Ctx) -> Value {
                 "lines": lines,
             });
             add_words(&mut entry, words, &original);
-            plain_words(&mut entry, p);
+            plain_words(c.w, &mut entry, p);
             add_issue(c, &mut entry, p);
             entry
         })
@@ -1029,8 +1058,12 @@ fn counted(c: &Ctx, key: &str, count: i64) -> String {
     c.w.fill(&format!("{key}.{form}"), &[n(count)])
 }
 
-/// The CI of a merge entry: at its test commit, when it declares one, and at its head.
+/// The CI of a merge entry: at its test commit, when it declares one, and at its head. Issue
+/// 1530: an entry of a repository without CI (`verdict` `no_ci`) says so instead.
 fn merge_ci(c: &Ctx, m: &Value) -> String {
+    if str_of(&m["verdict"]) == Some("no_ci") {
+        return c.w.get("merge.ci.none").to_string();
+    }
     let result = |v: &Value| {
         c.w.get(match str_of(v) {
             Some("passed") => "merge.ci.passed",

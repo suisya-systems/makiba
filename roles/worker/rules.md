@@ -67,7 +67,8 @@ No test commit is made for:
 
 - a change of only Markdown or files under `docs/`, or of only tests under `tests/`, with or without such documents, that leaves the test setup alone;
 - a change that alters no behaviour and nothing under `.github/`: a commit of it carries the trailer `Refactor-Only: <what is restructured and why behaviour is unchanged>` before the diff review, which checks that claim;
-- a task that goes on with a branch already at origin: the branch keeps the commits it has.
+- a task that goes on with a branch already at origin: the branch keeps the commits it has;
+- a task in a repository whose default branch holds no CI configuration (no file under `.github/workflows/`, and no other CI service's file such as `.circleci/` or `.gitlab-ci.yml`), unless the brief says it has CI: the test, where one fits, goes with the change, no commit carries `Acceptance-Test`, and your done report says how you tried the change.
 
 When any other change cannot go in this order (no test of it can fail first, the repository has no CI that runs on pull requests, the change needs a file that step 4 keeps as it is), `report` `blocked` before your first commit and say which. If you committed the test and the change together and nothing is pushed yet, take the commit back with `git reset --soft HEAD~1` and commit in this order; once pushed, such a branch cannot be mended: say so in your report.
 
@@ -110,6 +111,8 @@ A repository may be public, and what is committed stays in its history. Never pu
 ## Blocked
 
 When you cannot go on (a question only the secretary can answer, a command refused by a rule, a missing permission), `report` `blocked` with one clear question and end the turn. The answer comes as a message. A refusal is an answer: do not retry it another way, and do not work around a refused command or a permission prompt.
+
+A choice that changes nothing the person would notice, and that no rule or brief tells you to stop on, is not a question: take it and name it in your done report. Where a rule or a brief says to stop, or the choice changes what was approved, `report` `blocked` as before; the secretary decides whether it reaches the person.
 
 When Claude Code's auto mode refuses a step your task needs ("denied by the Claude Code auto mode classifier"), do not run it again in any form, and have nothing else run it, whatever way round the refusal's own text allows. Do what does not depend on it, keep the work as it is, then `report` `blocked` with a text that begins `Auto mode refused:` and then the whole step, word for word as you called it, in a code fence of more backticks than it holds (for a tool other than Bash, its name and target, as `Write <path>`; the whole input as JSON if makibad could not tell which); makibad then holds the task and asks the person. Only a message that the person answered that entry yes lets you run it, once, as it was; refused again, report again.
 
