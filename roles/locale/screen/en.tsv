@@ -241,3 +241,85 @@ merge.confirm.send	Send approval
 issues.not_ready	not ready {n}
 projects.all	All repositories
 range.open_tasks	{n} tasks not closed
+# The questions makibad writes itself, in plain words (Issue 1533; the owner's words).
+# own.<case>.<part>; {n}, {pr} and {id} are filled from the pending entry, {cmd} with the command to type.
+own.up.question	makiba could not finish starting. Will you do what its messages say and start it again?
+own.up.if_yes	Once the cause is gone, the next start goes on from where it left off.
+own.up.if_no	Starting stops at the same point until the cause is gone.
+own.up.recommend	Yes.
+own.up.why	makiba starts only when this machine is as it needs it.
+own.up_key.question	The key that signs your approvals needs you. Will you do what the start-up messages say?
+own.up_key.if_yes	After you have, the next start makes or keeps the key without a warning.
+own.up_key.if_no	Some approvals may stay impossible to sign, or an agent may be able to read the key.
+own.up_key.recommend	Yes.
+own.up_key.why	An approval counts only when signed with a key no agent can read.
+own.ended.question	Approved work #{n} ended because makiba could not read the project. No new task starts in it; tasks already running go on. Should new work be proposed once the project can be read again?
+own.ended.if_yes	The secretary drafts it for you to approve.
+own.ended.if_no	Nothing new starts for this project until you say so.
+own.ended.recommend	No recommendation.
+own.ended.why	Whether the work goes on is your decision.
+own.spent_tasks.question	Approved work #{n} has used up the number of tasks you allowed, and some work is left. No new task starts in it; tasks already running go on. Should new work be proposed for the rest?
+own.spent_tasks.if_yes	The secretary drafts new work for the rest, for you to approve.
+own.spent_tasks.if_no	What is left stays out until you say so.
+own.spent_tasks.recommend	No recommendation.
+own.spent_tasks.why	You set the limit, and only you widen it.
+own.spent_hours.question	Approved work #{n} has used up the time you allowed, and some work is left. No new task starts in it; tasks already running go on. Should new work be proposed for the rest?
+own.spent_hours.if_yes	The secretary drafts new work for the rest, for you to approve.
+own.spent_hours.if_no	What is left stays out until you say so.
+own.spent_hours.recommend	No recommendation.
+own.spent_hours.why	You set the limit, and only you widen it.
+own.pause.question	makiba is no longer starting new tasks in approved work #{n} (why is in the background). Tasks already running go on. Should new tasks start again?
+own.pause.if_yes	Answering alone starts nothing: use the command {cmd} yourself.
+own.pause.if_no	No new task starts until you use that command, or you end this work.
+own.pause.recommend	No recommendation.
+own.pause.why	Only you can judge whether the cause of the stop is fixed.
+own.fixes.question	The change {pr} has needed as many fixes as the limit you set. Should the work go on?
+own.fixes.if_yes	The work goes on, and you are asked again after as many more fixes.
+own.fixes.if_no	The secretary drops the task, or you take the change over yourself.
+own.fixes.recommend	No recommendation.
+own.fixes.why	The count shows the work is slow to settle, not why.
+own.gate_read.question	makiba could not read {pr} from GitHub, so it was not checked. Should the merge be tried again later?
+own.gate_read.if_yes	The secretary asks for the merge again later.
+own.gate_read.if_no	It waits: you merge it yourself on GitHub, or close it.
+own.gate_read.recommend	Yes.
+own.gate_read.why	A failed read says nothing about the change itself.
+own.gate.question	The check before merging refused {pr} (why is in the background). Should it go in as it is?
+own.gate.if_yes	Answering alone merges nothing: you merge it yourself on GitHub.
+own.gate.if_no	The secretary sends it back to be fixed, and it is checked again.
+own.gate.recommend	No.
+own.gate.why	A refusal stands until its cause is gone.
+own.gate_pass.question	The check before merging refused {pr} (why is in the background). Should it go in as it is?
+own.gate_pass.if_yes	Answering alone lets nothing through: use the command makiba pass {id} yourself. The secretary then asks for the merge again, and that one goes through.
+own.gate_pass.if_no	The secretary sends it back to be fixed, and it is checked again.
+own.gate_pass.recommend	No.
+own.gate_pass.why	A refusal stands until its cause is gone.
+own.language.question	{pr} changes the check on which languages may be used. Do you allow exactly the change shown below?
+own.language.if_yes	This change may go in. Only your own answer counts, not one the secretary passes on.
+own.language.if_no	The secretary has the change to that check taken out.
+own.language.recommend	No.
+own.language.why	The language check gets no new exception unless you make one.
+own.tests.question	{pr} changes tests that already existed (listed below). Should it go in?
+own.tests.if_yes	It may go in with those test changes. Only your own answer counts. If you approve merges yourself, you are still asked about the merge.
+own.tests.if_no	The secretary has those tests put back as they were.
+own.tests.recommend	No recommendation: look at what changed in those tests.
+own.tests.why	Only reading them tells a repaired test from a weakened one.
+own.test_files.question	{pr} changes test files in a way only a person can judge (listed below). Should it go in?
+own.test_files.if_yes	It may go in while those files stay as they are now. Only your own answer counts. If you approve merges yourself, you are still asked about the merge.
+own.test_files.if_no	The secretary has those files put back, or the tests made again on the newest code.
+own.test_files.recommend	No recommendation: look at what changed in those tests.
+own.test_files.why	Only reading them tells a repaired test from a weakened one.
+own.ahead.question	A task waits for the work on Issue #{n}, which will not arrive as things are. Should it go on without it?
+own.ahead.if_yes	It stops waiting for that Issue, and goes on once anything else it waits for is in.
+own.ahead.if_no	It keeps waiting until that work is in or the task is closed.
+own.ahead.recommend	No recommendation.
+own.ahead.why	Only you decide what is built without.
+own.auto.question	Claude Code's safety check refused a step of the work (shown whole below). Should the same step be tried once more?
+own.auto.if_yes	The same step is tried once. The safety check judges it again and may stop it again.
+own.auto.if_no	The task stays held, with its work kept.
+own.auto.recommend	No recommendation.
+own.auto.why	makiba does not know why it was refused.
+own.auto_again.question	Claude Code's safety check refused the same step again (shown whole below). Should this task be ended and its work started again as a new task?
+own.auto_again.if_yes	The secretary starts a new task and closes this one; the work kept in this one is removed. No permission changes, so it may be refused again.
+own.auto_again.if_no	The task stays held, with its work kept.
+own.auto_again.recommend	No recommendation.
+own.auto_again.why	makiba does not know why it was refused.

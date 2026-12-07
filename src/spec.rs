@@ -209,6 +209,7 @@ pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
     "text",
     "text_sum",
     "to",
+    "unavailable",
     "warnings",
     "why",
     "withdrawn_by",
