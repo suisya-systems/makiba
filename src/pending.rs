@@ -9,6 +9,9 @@
 use rusqlite::types::{FromSql, FromSqlResult, ValueRef};
 use serde_json::Value;
 
+/// The texts of an entry's plain words (Issue 1529): the question as the person reads it.
+pub const PLAIN_PARTS: [&str; 5] = ["question", "if_yes", "if_no", "recommend", "why"];
+
 /// The parsed `context_json` of a pending entry. What it holds is what `serde_json` read; an
 /// unreadable text read with [`PendingContext::lossy`] holds `null`, and every getter of a field
 /// it does not hold, or holds with another type, gives `None`.
@@ -21,6 +24,7 @@ impl PendingContext {
         "approval",
         "background",
         "cause",
+        "edits_tests",
         "hand",
         "head",
         "helpers",
@@ -28,6 +32,7 @@ impl PendingContext {
         "if_yes",
         "method",
         "pass",
+        "plain",
         "pr",
         "range_id",
         "reason",
@@ -83,6 +88,20 @@ impl PendingContext {
             "background" | "if_yes" | "if_no" | "recommend" | "why" => self.str(part),
             _ => None,
         }
+    }
+
+    /// The plain words (Issue 1529), each of `PLAIN_PARTS`, and `tests`, the existing tests a yes
+    /// lets the design edit (`edits_tests`): a view that shows the plain words in place of the
+    /// question still names them (Issue 843). `None` unless every part is a text.
+    pub fn plain(&self) -> Option<Value> {
+        let stored = &self.0["plain"];
+        let mut out = serde_json::Map::new();
+        for part in PLAIN_PARTS {
+            out.insert(part.into(), stored[part].as_str()?.into());
+        }
+        let tests = self.list("edits_tests").unwrap_or_default();
+        out.insert("tests".into(), tests.into());
+        Some(Value::Object(out))
     }
 
     /// The recommendation as an answer, as `pending add` stored it (Issue 257 for a range's stop,
