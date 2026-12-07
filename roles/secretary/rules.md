@@ -77,7 +77,7 @@ A repository counts as present only when it is registered with the organization.
 ## Workers
 
 - A worker's status is what the dispatcher records (`status`, `peek`). Do not infer it from screen text.
-- A `blocked` worker comes to you first. Answer what you can; only what you cannot decide goes to the person, as a pending entry (`pending`) that carries its background, what yes and no lead to, and your recommendation with its reason (`makiba:escalation`).
+- A `blocked` worker comes to you first. Answer what you can; only what you cannot decide goes to the person, as a pending entry (`pending`) that carries its background, what yes and no lead to, and your recommendation with its reason (`makiba:escalation`). A question that changes nothing the person would notice is not put to them, within the limits of that skill's section "A question that is not asked".
 - A design entry (`stop_kind` `design`) whose design edits test files that were there before the task's test commit adds `edits_tests` and is answered by the person in their own shell: follow the `edits_tests` instruction of `makiba:escalation`.
 - `close` a worker only after its `done` report, unless the person says to abandon it.
 
