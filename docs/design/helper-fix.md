@@ -102,7 +102,7 @@ Order: Issue 1 (gate) before Issue 2 (checker). With the gate first, a helper ch
 - The required check passes a helper change; only the makiba route asks the person. A web-UI merge sees it only in the log.
 - A helper M itself changed cannot change after M (it is part of the test, and pinned).
 - A helper that is test infrastructure (`is_infra`) keeps the lift.
-- Point 4 asks the person for every open test-first pull request after any landing that changes a helper; it does not tell whether that test uses the helper. Clearing it without the key needs a new test commit on the new base.
+- (Until Issue 1499, section 9.) Point 4 asks the person for every open test-first pull request after any landing that changes a helper; it does not tell whether that test uses the helper. Clearing it without the key needs a new test commit on the new base.
 - `.github/` and checker changes keep the lift.
 
 ## 6. Design review
@@ -152,3 +152,9 @@ No new module, record or state: `src/daemon/gate.rs` judges from git, `src/daemo
 - Blocker (held): the clean-merge exception admitted infrastructure M changed (`tests/conftest.py` through a clean base merge). Infrastructure is never in `merged_tests`; tested.
 - Major (held): `belt::stop` returns the newest entry of a key unchanged, so a second base change of a helper at the same head left the first stop standing. The key holds the lines' sum and the older stop is withdrawn; tested in `tests/belt_gate.rs`.
 - Minor (taken): the stop's `if_yes` named the web UI; it names the merge request and the person's key.
+
+## 9. Issue 1499: a helper the base changed is shown, not asked
+
+The owner's decision (pending entry 704), in place of Q3 (a) of section 7, in every language: the line of `base_helpers` is still shown, and by itself no longer asks for the person's key. From 2026-12-01 to 2026-12-07 the owner approved 36 landings, 14 of them stopped by this line alone; what changed on the base had already landed. The cost the owner took: when such a change leaves the declared test unable to see its failure, the pull request lands without a question.
+
+`helpers_changed` and `merged_tests` ask as before. Where sections 4, 8.2 and 8.3 speak of three lists that ask, warn or stop, of the diff stat of `base_helpers`, or of an approval bound to it, this section holds instead. The line joins the gate's reason after every rule has decided, so a base that moves spends no approval and no pass. What Issues 739, 1137 and 1445 built now only chooses the line's words.

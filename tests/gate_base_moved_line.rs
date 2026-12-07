@@ -1,25 +1,25 @@
 //! Issue 1445: where the merge gate cannot read which of the test files the base changed after the
 //! test commit (Issue 513, `base_helpers`) the declared test loads, it says that the base moved
-//! and how many test files changed, in place of their list, and asks the person as before.
+//! and how many test files changed, in place of their list. Issue 1499: it asks nothing for it.
 //!
-//! - The warning is that one line, in the gate's answer and in the pending merge entry; neither
-//!   names a path, and the entry's diff stat is its two commits and its sum. The
-//!   `acceptance_gate` row keeps the paths. One file is `1 test file`.
+//! - It is that one line, in the gate's answer and on the `Gate:` line of a merge entry that waits
+//!   for another cause (here the mode `human`); neither names a path, and the entry has no diff
+//!   stat for it. The `acceptance_gate` row keeps the paths. One file is `1 test file`.
 //! - The line ends in a sum of the contents: the same files changed again make another line, and
-//!   an approval shown the first is refused. A base that moves without them leaves it as it was.
+//!   an approval shown the first still lands. A base that moves without them leaves it as it was.
 //! - A Rust declared test the gate can read keeps the list Issue 1137 narrows, by path.
 //!
 //! The fixture is that of `tests/gate_base_helper_shown.rs` (a local origin publishing
 //! `refs/pull/<n>/head`, the project's clone, a stand-in `gh`, the door with the person's and the
-//! secretary's keys), with a JavaScript declared test. What is asserted is the same under either
-//! way of approving a landing, so the cases set none.
+//! secretary's keys), with a JavaScript declared test. No case sets the way of approving a landing,
+//! so it is `human`, the default.
 
 mod common;
 
 use makiba::base::stub::Stub;
 use makiba::daemon::door::{Door, issue_key};
 use makiba::db::writer::{NewEvent, RunUpsert, StateWriter};
-use makiba::spec::{ErrorKind, Role};
+use makiba::spec::Role;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -419,12 +419,12 @@ fn after_base_change(name: &str, paths: &[&str]) -> (Case, String) {
     (c, head)
 }
 
-/// The gate allows with a warning and records `paths`; its answer.
-fn asks(c: &Case, head: &str, paths: &[&str]) -> Value {
+/// The gate allows, warns of nothing and records `paths`; its answer.
+fn shows(c: &Case, head: &str, paths: &[&str]) -> Value {
     let v = c.gate_at(head);
     assert_eq!(
         (&v["verdict"], &v["allow"], &v["warn"]),
-        (&json!("passed"), &json!(true), &json!(true)),
+        (&json!("passed"), &json!(true), &json!(false)),
         "{v}"
     );
     let e = c.last_gate();
@@ -432,12 +432,14 @@ fn asks(c: &Case, head: &str, paths: &[&str]) -> Value {
     v
 }
 
-/// The one warning line about the base's helpers in the text of a merge entry.
-fn warning(text: &str) -> String {
+/// The line about the base's helpers in the text of a merge entry: the end of its `Gate:` line.
+fn shown_line(text: &str) -> String {
+    assert!(!text.contains("Warning: "), "{text}");
+    assert!(!text.contains("Diff: "), "{text}");
     let found: Vec<&str> = text
         .lines()
-        .filter_map(|l| l.strip_prefix("Warning: "))
-        .filter(|l| l.contains(WORDS))
+        .filter_map(|l| l.strip_prefix("Gate: "))
+        .filter_map(|l| l.find(WORDS).map(|at| &l[at..]))
         .collect();
     assert_eq!(found.len(), 1, "{text}");
     found[0].to_string()
@@ -462,9 +464,9 @@ fn sum_of(line: &str, files: &str) -> String {
 #[test]
 fn the_number_of_changed_test_files_stands_for_their_list() {
     let (c, head) = after_base_change("bmthree", &THREE);
-    let v = asks(&c, &head, &THREE);
+    let v = shows(&c, &head, &THREE);
     let text = c.printed(c.request(&head));
-    let line = warning(&text);
+    let line = shown_line(&text);
     sum_of(&line, "3 test files");
     let reason = v["reason"].as_str().unwrap();
     assert!(reason.contains(&line), "{v}");
@@ -472,40 +474,30 @@ fn the_number_of_changed_test_files_stands_for_their_list() {
         assert!(!v.to_string().contains(p), "{p} in {v}");
         assert!(!text.contains(p), "{p} in {text}");
     }
-    // The diff stat: the test commit's parent and the base, and the sum.
-    let short = |rev: &str| c.git(&["rev-parse", rev])[..12].to_string();
-    let diff: Vec<&str> = text
-        .lines()
-        .filter_map(|l| l.strip_prefix("Diff: "))
-        .collect();
-    assert_eq!(
-        diff,
-        [
-            format!("git diff --stat {}..{}:", short(&c.base), short("main")),
-            " 3 files changed, 3 insertions(+), 3 deletions(-)".to_string(),
-        ],
-        "{text}"
-    );
 }
 
 #[test]
 fn one_changed_test_file_is_counted_as_one() {
     let (c, head) = after_base_change("bmone", &THREE[..1]);
-    asks(&c, &head, &THREE[..1]);
+    shows(&c, &head, &THREE[..1]);
     let text = c.printed(c.request(&head));
-    sum_of(&warning(&text), "1 test file");
+    sum_of(&shown_line(&text), "1 test file");
     assert!(!text.contains(THREE[0]), "{text}");
 }
 
 #[test]
-fn the_same_files_changed_again_make_an_approval_stale() {
+fn the_same_files_changed_again_make_another_line_and_leave_an_approval() {
     let (c, head) = after_base_change("bmagain", &THREE);
     let id = c.request(&head);
     let shown = c.printed(id);
-    let first = sum_of(&warning(&shown), "3 test files");
+    let first = sum_of(&shown_line(&shown), "3 test files");
 
     c.land_on_base(&holding(&THREE[..1], "3;\n"));
-    let e = c
+    let v = shows(&c, &head, &THREE);
+    let reason = v["reason"].as_str().unwrap();
+    let at = reason.find(WORDS).unwrap_or_else(|| panic!("{v}"));
+    assert_ne!(sum_of(&reason[at..], "3 test files"), first, "{v}");
+    let v = c
         .door
         .handle(
             Some(&c.person),
@@ -514,21 +506,19 @@ fn the_same_files_changed_again_make_an_approval_stale() {
             None,
             false,
         )
-        .expect_err("an approval of other contents is refused");
-    assert_eq!(e.kind, ErrorKind::Stale, "{e:?}");
-    let now = c.printed(c.request(&head));
-    assert_ne!(sum_of(&warning(&now), "3 test files"), first, "{now}");
+        .unwrap_or_else(|e| panic!("approve: {e:?}"));
+    assert_eq!(v["status"], json!("accepted"), "{v}");
 }
 
 #[test]
 fn a_base_that_moves_without_the_files_leaves_the_line() {
     let (c, head) = after_base_change("bmaside", &THREE);
     let reason = |v: &Value| v["reason"].as_str().unwrap().to_string();
-    let first = asks(&c, &head, &THREE);
-    let line = warning(&c.printed(c.request(&head)));
+    let first = shows(&c, &head, &THREE);
+    let line = shown_line(&c.printed(c.request(&head)));
     sum_of(&line, "3 test files");
     c.land_on_base(&[("README", Some("x\n"))]);
-    let second = asks(&c, &head, &THREE);
+    let second = shows(&c, &head, &THREE);
     assert!(reason(&first).contains(&line), "{first}");
     assert!(reason(&second).contains(&line), "{second}");
 }
@@ -543,7 +533,7 @@ fn a_rust_test_the_gate_can_read_keeps_its_narrowed_list() {
     );
     c.land_on_base(&holding(&[helper, cases], "// 2\n"));
     let head = c.publish();
-    let v = asks(&c, &head, &[helper]);
+    let v = shows(&c, &head, &[helper]);
     let reason = v["reason"].as_str().unwrap();
     let id = c.git(&["rev-parse", &format!("main:{helper}")]);
     assert!(

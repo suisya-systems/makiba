@@ -4,9 +4,10 @@
 //! approved is still refused with another rule's verdict, and does not land, when it also changes
 //! the language check without the person's yes (`language_check`, Issue 339), or when the person
 //! set a merge order after a pull request that has not landed (`merge_order`, Issue 338). A test
-//! helper changed after the approval, by the branch's own commit or by a clean merge of the base,
-//! ends the carry (Issue 663/728: the Issue 513 lines differ from those approved), so the edit is
-//! no longer approved and the request is refused as `tests_edited`, with no pending merge entry.
+//! helper changed after the approval by the branch's own commit ends the carry (Issue 663/728: the
+//! Issue 513 lines differ from those approved), so the edit is no longer approved and the request
+//! is refused as `tests_edited`, with no pending merge entry. One a clean merge of the base brings
+//! is shown and ends nothing (Issue 1499): the request lands.
 //!
 //! The helpers are those of `tests/belt_tests_land.rs`, copied (that file keeps its own).
 
@@ -849,25 +850,33 @@ fn a_helper_changed_after_an_approved_test_edit_is_refused() {
 }
 
 #[test]
-fn a_helper_a_clean_merge_of_main_brings_after_an_approved_test_edit_is_refused() {
+fn a_helper_a_clean_merge_of_main_brings_after_an_approved_test_edit_lands() {
     if !in_mode(
         "acceptance",
-        "a_helper_a_clean_merge_of_main_brings_after_an_approved_test_edit_is_refused",
+        "a_helper_a_clean_merge_of_main_brings_after_an_approved_test_edit_lands",
     ) {
         return;
     }
-    let (mut c, _, _) = approved("tobasehelper", "acceptance", None);
+    let (mut c, h1, s) = approved("tobasehelper", "acceptance", None);
     move_base(&mut c, &[("tests/data.txt", Some("x\n"))]);
     merge_base_in(&c, &[]);
     let merged = c.ci_all(7);
     c.record(&merged);
     let v = c.request(&merged);
-    assert_refused(&c, &v);
+    assert_eq!(v["status"], json!("accepted"), "{v}");
     assert!(
-        reason(&v).contains("the base moved since then and changed 1 test file,"),
+        v["warnings"][0]
+            .as_str()
+            .unwrap_or_default()
+            .contains("the base moved since then and changed 1 test file,"),
         "{v}"
     );
     assert_eq!(c.merge_entries(), 0, "no merge approve");
     let e = c.gate_events().pop().unwrap();
     assert_eq!(e["base_helpers"], json!(["tests/data.txt"]), "{e}");
+    assert_eq!(
+        e["tests_approved"],
+        json!({"pending_id": s, "head": h1}),
+        "{e}"
+    );
 }

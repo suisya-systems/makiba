@@ -7,10 +7,10 @@
 //! - A test that was there before the test commit, is not declared and differs at head is
 //!   reported: `tests_edited` and refused under `acceptance`, allowed with `warn` under `human`,
 //!   and a stop of line `tests` for a range task. A change the base brought is not one.
-//! - A test helper (Issue 513: under `tests/`, not a test target) changed after the test commit,
-//!   or changed by the base after it, is no edited test: it is allowed with `warn` under either
-//!   mode (the person's key decides) and is a stop of line `tests` for a range task, a new one
-//!   when what it names changes at the same head.
+//! - A test helper (Issue 513: under `tests/`, not a test target) changed after the test commit
+//!   is no edited test: it is allowed with `warn` under either mode (the person's key decides) and
+//!   is a stop of line `tests` for a range task. One the base changed after the test commit is
+//!   shown and asks nothing (Issue 1499), however often it changes.
 //! - A refusal of a range task's pull request is a stop of line `gate`, whatever the range's mode.
 //!
 //! The helpers are those of `tests/gate_review_state.rs`, copied (that file keeps its own): the
@@ -841,10 +841,10 @@ fn a_helper_edited_after_the_test_commit_of_a_range_task_is_a_warning_and_a_stop
 /// A helper the base changed after the test commit is a warning and a stop; a second change of
 /// it by the base, the head unchanged, is a new stop, and the first is withdrawn.
 #[test]
-fn a_helper_the_base_changed_twice_is_a_new_stop_each_time() {
+fn a_helper_the_base_changed_twice_is_shown_each_time_and_is_no_stop() {
     if !in_mode(
         "acceptance",
-        "a_helper_the_base_changed_twice_is_a_new_stop_each_time",
+        "a_helper_the_base_changed_twice_is_shown_each_time_and_is_no_stop",
     ) {
         return;
     }
@@ -854,46 +854,23 @@ fn a_helper_the_base_changed_twice_is_a_new_stop_each_time() {
     c.tie(7, &head, "code");
     c.clean_review(&head);
     c.in_range("acceptance");
-    move_base(&mut c, &[("tests/other.py", Some(OTHER_EDITED))]);
-    let v = c.gate_at(7, &head);
-    assert_eq!(
-        (&v["verdict"], &v["allow"], &v["warn"]),
-        (&json!("passed"), &json!(true), &json!(true)),
-        "{v}"
-    );
-    let e = c.gate_events().pop().unwrap();
-    assert_eq!(e["base_helpers"], json!(["tests/other.py"]), "{e}");
-    let stops = c.stops();
-    assert_eq!(stops.len(), 1, "{stops:?}");
-    assert_eq!(
-        (stops[0].0.as_str(), stops[0].1.as_str()),
-        ("tests", "escalated")
-    );
-    assert_eq!(v["pending_id"], json!(stops[0].2), "{v}");
-    let first = stops[0].2;
-
-    move_base(
-        &mut c,
-        &[("tests/other.py", Some("def test_other():\n    pass\n"))],
-    );
-    let v = c.gate_at(7, &head);
-    assert_eq!(
-        (&v["allow"], &v["warn"]),
-        (&json!(true), &json!(true)),
-        "{v}"
-    );
-    let stops = c.stops();
-    assert_eq!(stops.len(), 2, "{stops:?}");
-    assert_eq!(
-        (stops[0].2, stops[0].1.as_str()),
-        (first, "withdrawn"),
-        "{stops:?}"
-    );
-    assert_eq!(
-        (stops[1].0.as_str(), stops[1].1.as_str()),
-        ("tests", "escalated"),
-        "{stops:?}"
-    );
-    assert_ne!(stops[1].2, first);
-    assert_eq!(v["pending_id"], json!(stops[1].2), "{v}");
+    let mut lines = Vec::new();
+    for text in [OTHER_EDITED, "def test_other():\n    pass\n"] {
+        move_base(&mut c, &[("tests/other.py", Some(text))]);
+        let v = c.gate_at(7, &head);
+        assert_eq!(
+            (&v["verdict"], &v["allow"], &v["warn"]),
+            (&json!("passed"), &json!(true), &json!(false)),
+            "{v}"
+        );
+        let e = c.gate_events().pop().unwrap();
+        assert_eq!(e["base_helpers"], json!(["tests/other.py"]), "{e}");
+        assert!(c.stops().is_empty(), "{:?}", c.stops());
+        assert!(v["pending_id"].is_null(), "{v}");
+        let (_, line) = reason(&v)
+            .split_once("test helpers the base changed after the test commit was made")
+            .unwrap_or_else(|| panic!("not shown: {v}"));
+        lines.push(line.to_string());
+    }
+    assert_ne!(lines[0], lines[1], "the second change is another line");
 }

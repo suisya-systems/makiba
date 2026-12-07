@@ -40,16 +40,17 @@
 //! `tests`.
 //!
 //! Test helpers (Issue 513, docs/design/helper-fix.md option D): no rule tells a helper repaired
-//! from a helper weakened, so three lists ask the person's key under either mode, each path with
+//! from a helper weakened, so two lists ask the person's key under either mode, each path with
 //! the object ids it was judged from: `helpers_changed` (a helper the test commit left alone,
-//! changed, added or deleted after it), `merged_tests` (a declared path head holds as git's clean
-//! merge of the test commit and the base: no condition (a) refusal) and `base_helpers` (a helper
-//! the base changed after the test commit's parent). A helper is no edited test; test
+//! changed, added or deleted after it) and `merged_tests` (a declared path head holds as git's
+//! clean merge of the test commit and the base: no condition (a) refusal). A third,
+//! `base_helpers` (a helper the base changed after the test commit's parent), is shown and asks
+//! nothing (Issue 1499: what the base changed has landed). A helper is no edited test; test
 //! infrastructure stays under condition (a). Issue 739: a base helper the repository's acceptance
 //! check showed the declared test still failing with, without the fix, is recorded as
-//! `base_helpers_shown` and not asked (`split_base_helpers`). Issue 1137: a base helper no
-//! declared test refers to is not asked either (`referred_helpers`). Issue 1445: where that cannot
-//! be read, the person is shown how many helpers changed in place of their list.
+//! `base_helpers_shown` and not shown (`split_base_helpers`). Issue 1137: a base helper no
+//! declared test refers to is not shown either (`referred_helpers`). Issue 1445: where that cannot
+//! be read, the line gives how many helpers changed in place of their list.
 //!
 //! Merge order (Issue 331, docs/design/merge-order.md): a pull request whose own changes touch
 //! `landing::CHECKS` may add or tighten a check over `tests/`; `merge_order` reads, git only,
@@ -1357,18 +1358,19 @@ pub struct Verdict {
     /// Issue 513 (docs/design/helper-fix.md, option D): test helpers changed after the test commit
     /// (ids at the test commit and at head), declared paths the base merged in cleanly (ids at the
     /// test commit, the base and head), and helpers the base changed after the test commit's
-    /// parent (ids there and at the base). The door asks the person's key for any.
+    /// parent (ids there and at the base). The door asks the person's key for the first two and
+    /// shows the third (Issue 1499).
     pub helpers_changed: Vec<Change>,
     pub merged_tests: Vec<Change>,
     pub base_helpers: Vec<Change>,
     /// Issue 1445: which of `base_helpers` the declared tests refer to could not be read
-    /// (`referred_helpers`), so the person is shown their number, not the list.
+    /// (`referred_helpers`), so the line gives their number, not the list.
     pub base_helpers_unread: bool,
     /// Issue 739: the base's helpers the repository's acceptance check showed the declared test
-    /// still failing with, at the test commit (`split_base_helpers`): recorded, not asked.
+    /// still failing with, at the test commit (`split_base_helpers`): recorded, not shown.
     pub base_helpers_shown: Vec<Change>,
-    /// `git diff --stat` of those (test commit to head, test commit's parent to base), for the
-    /// pending merge entry's text.
+    /// `git diff --stat` of those asked for (test commit to head), for the pending merge entry's
+    /// text.
     pub helper_stats: Vec<String>,
     /// The merge order (Issue 331); the door decides what it means under the mode.
     pub merge_order: MergeOrder,
@@ -1500,7 +1502,7 @@ pub fn helper_changes(
 /// folder listed or globbed, a module in neither tree, any symlink in either tree) and a git that
 /// fails keep every helper: the list is then as before. A data file name built in code is not
 /// seen (the approved known limit). `false` when the references could not be read (Issue 1445:
-/// the person is then shown how many helpers changed).
+/// the line then gives how many helpers changed).
 pub fn referred_helpers(
     repo: &Path,
     base: &str,
@@ -2987,7 +2989,7 @@ fn workflows(repo: &Path, sha: &str) -> Result<Tree, Reject> {
 
 /// Issue 739 (the owner's answer: the second example only): the base's helpers (`base_helpers`)
 /// the machine showed the declared test still failing with, without the fix, move to
-/// `base_helpers_shown`, and are no longer asked. The machine is the repository's acceptance check
+/// `base_helpers_shown`, and are no longer shown. The machine is the repository's acceptance check
 /// as path 1 of condition (b) trusts it (named in `.github/acceptance-check` at `base`, with
 /// `.github/workflows/` at head as at the base): its one run at head, whose log holds exactly one
 /// record of the base's `scripts/acceptance-check.sh` at column 0, `acceptance-check: base
@@ -2995,7 +2997,7 @@ fn workflows(repo: &Path, sha: &str) -> Result<Tree, Reject> {
 /// `base_helpers` in their order. The checker built the test commit with those paths taken from
 /// that base and saw every declared test fail there. Anything else (no check, several runs, a
 /// log that cannot be read, no record or several, `not shown`, another base, other paths) moves
-/// nothing: the question is asked as before. A read that fails is never an error here.
+/// nothing: the line is shown as before. A read that fails is never an error here.
 pub fn split_base_helpers(
     repo: &Path,
     base: &str,

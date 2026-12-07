@@ -332,10 +332,20 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
             .unwrap_or_else(|| v.to_string())
     };
     let answer = match status.as_str() {
-        "accepted" => format!(
-            "The gate allowed it (attempt {}); the merge act's notice follows.",
-            text(&payload["attempt"])
-        ),
+        "accepted" => {
+            // Issue 1499: what the gate showed without asking.
+            let noted: String = r["warnings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|w| format!(" Warning: {w}."))
+                .collect();
+            format!(
+                "The gate allowed it (attempt {}); the merge act's notice follows.{noted}",
+                text(&payload["attempt"])
+            )
+        }
         "pending" => format!(
             "The gate needs the person: pending entry {0} (makiba merge approve {0}).",
             text(&payload["pending_id"])

@@ -3,9 +3,9 @@
 //! merge of the base, the edited tests are among those approved with the same own change against
 //! each head's merge base with the base, and the Issue 513 lines are those approved. The gate then
 //! writes no new stop and judges as at the approved head (under `acceptance` the edits no longer
-//! refuse: Issue 686, `tests/belt_tests_land.rs`). Any other commit, another own change, a line
-//! the base changed or an answer the person did not give with their own key is a new stop, as
-//! before.
+//! refuse: Issue 686, `tests/belt_tests_land.rs`). Any other commit, another own change, another
+//! Issue 513 line or an answer the person did not give with their own key is a new stop, as
+//! before. A helper the base changed is no such line (Issue 1499): the approval stands.
 //!
 //! The helpers are those of `tests/belt_gate.rs`, copied (that file keeps its own).
 
@@ -845,25 +845,28 @@ fn an_approved_helper_and_test_edit_carries_over_a_clean_merge() {
 }
 
 #[test]
-fn a_helper_the_base_changes_after_the_approval_is_asked_again() {
+fn a_helper_the_base_changes_after_the_approval_leaves_it() {
     if !in_mode(
         "acceptance",
-        "a_helper_the_base_changes_after_the_approval_is_asked_again",
+        "a_helper_the_base_changes_after_the_approval_leaves_it",
     ) {
         return;
     }
     let (c0, h1) = edits_a_test_and_a_helper("tcbasehelper");
-    let (mut c, _, _) = approve(c0, h1, "acceptance", None);
+    let (mut c, h1, s) = approve(c0, h1, "acceptance", None);
     move_base(&mut c, &[("tests/data.txt", Some("x\n"))]);
     merge_base_in(&c, &[]);
-    let merged = c.head();
     let (_, v) = c.gate_new_head();
-    assert_eq!(v["verdict"], json!("tests_edited"), "{v}");
+    assert_eq!(
+        (&v["verdict"], &v["allow"]),
+        (&json!("passed"), &json!(true)),
+        "{v}"
+    );
     assert!(
         reason(&v).contains("the base moved since then and changed 1 test file,"),
         "{v}"
     );
     let e = c.gate_events().pop().unwrap();
     assert_eq!(e["base_helpers"], json!(["tests/data.txt"]), "{e}");
-    assert_asked_again(&c, &v, &merged);
+    assert_carried(&c, &v, s, &h1);
 }
