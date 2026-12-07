@@ -2,6 +2,10 @@
 
 Status: design, reviewed once (section 9), each finding answered in this text. Code is cited at 7a72060.
 
+Changed by Issue 1556 (approved by the person; section 10): the set time is none by default, and a
+hold stays until it is lifted. Sections 2, 4, 5, 7 and 8 read as changed; section 9 and the case of
+section 1 are as first written.
+
 ## 1. The case
 
 On 2026-11-29/30 three pull requests whose heads makibad had told the secretary "can be queued"
@@ -24,10 +28,10 @@ A head is **waiting** when all of these hold, read from the ledger each pass:
    (makibad's own request included);
 4. no **hold** stands for that head (section 4).
 
-A head waiting for longer than the **set time** since the later of its `ready` record and the end
-of its last hold (a `merge_hold_lifted` of that head) is asked for once: makibad makes the merge
-request of that head itself, through the door's `merge` verb, as the secretary's request would be
-made (section 3).
+A head waiting for the **set time** (section 5: none by default) since the later of its `ready`
+record and the task's last hold lift (`merge_hold_lifted` on its run) is asked for once: makibad
+makes the merge request of that head itself, through the door's `merge` verb, as the secretary's
+request would be made (section 3).
 
 So the wait of a head ends with: a new head (rule 1, the newest head changes), a merge request
 (rule 3), a landing or a close (rule 1, no longer followed or followed closed), the pull request
@@ -111,24 +115,32 @@ notice.
 ## 4. The hold
 
 The secretary (or the person) holds a pull request on purpose with the `merge` verb, as merge
-orders are recorded (merge-order.md):
+orders are recorded (merge-order.md). With the set time at none, a hold is declared before the head
+is ready: the target is the pull request (`repo`, `pr`) or the task (`task`), and the task form
+needs no pull request, so it can be recorded from the dispatch on. Both given is `usage`.
 
 | `action` | Arguments | What it does |
 | --- | --- | --- |
-| `hold` | `repo`, `pr`, `reason` (required) | Refused `conflict` for a pull request makibad does not follow (the check of `merge_check`'s first part). Else records `merge_held` (`repo`, `pr`, `head`: the pull request's newest recorded head, `task_id`, `reason`, `by`) and answers `{"status": "held", "hold": <event id>, "head"}`. A hold that already stands for that head is answered again (no second event). |
-| `lift` | `repo`, `pr`, optional `reason` | A standing hold: records `merge_hold_lifted` (`repo`, `pr`, `head`, `hold`: its id, `reason`, `by`) and answers `{"status": "lifted", "hold", "head"}`. None: refused `not_found`. |
+| `hold` | `repo` and `pr`, or `task`; `reason` (required) | Refused `conflict` for a pull request makibad does not follow, or for a completed or abandoned run named by `task`; `not_found` for an unknown task. Else records `merge_held` on the run (`keep` true, `task_id`, `reason`, `by`, and with `repo` and `pr` those and `head`, the newest recorded one) and answers `{"status": "held", "hold": <event id>, ...}` with the target. A hold with `keep` that already stands is answered again (no second event), whichever form asks. |
+| `lift` | `repo` and `pr`, or `task`; optional `reason` | A standing hold: records `merge_hold_lifted` on the run (`hold`: its id, `task_id`, `reason`, `by`, and the target as above) and answers `{"status": "lifted", "hold", ...}`. None: refused `not_found`. |
 
-A hold **stands** for a head while the newest `merge_held` of the pull request names that head,
-no `merge_hold_lifted` of the pull request follows it, and no event of kind `pr_opened`,
-`fix_pushed`, `pr_closed`, `pr_merged` or `run_closed` on the task's run follows it. So a hold
-ends when the secretary lifts it, when any head is recorded after it (also the same head again:
-head A held, then B, then A recorded again ends it; the secretary holds again if it still wants
-to), and when the pull request is closed, lands or its run closes. An ended hold never stands
-again, since the events that end it stay in the ledger. The
-wait of a head starts again at a lift (section 2), so the secretary who lifts a hold has the set
-time before makibad asks. A hold stops only makibad's own request: the secretary's request of a
-held head is judged by the gate as any other. A person's hold or lift tells the secretary, as
-every act of the person's key does (`door::person_act`, Issue 612).
+**Life of a hold with `keep`.** Made by `hold` (the secretary, the person, the operator) and by
+`hand`. It stands until a `merge_hold_lifted`, a `pr_merged` or a `run_closed` of its run follows
+it. A new head (makibad's own update too), a close, a reopen or a replacement of the pull request
+does not end it. After any end it may be made again. `auto_merge::kept_hold` and `standing_hold`
+alone read it: the pass, the door's final check and the `hold` and `lift` actions; no status or
+screen reader lists holds.
+
+**A hold with no `keep`** was recorded before Issue 1556 and keeps its old rule: it stands for a
+head while the newest `merge_held` of the pull request names that head and no lift of the pull
+request or the run and no `pr_opened`, `fix_pushed`, `pr_closed`, `pr_merged` or `run_closed` of the
+run follows it. So no hold that had ended stands again. `hold` or `hand` over a standing one records
+a new hold with `keep`. An older binary ignores `keep`: it reads such a hold as bound to its head,
+and a hold by task alone holds nothing for it.
+
+A hold stops only makibad's own request: the secretary's request of a held head is judged by the
+gate as any other. A person's hold or lift tells the secretary, as every act of the person's key
+does (`door::person_act`, Issue 612).
 
 The person's command (Issue 871) is `makiba merge hold --repo <owner/name> --pr <n> --reason <t>`
 and `makiba merge lift --repo <owner/name> --pr <n> [--reason <t>]`; the door answers it as it
@@ -138,12 +150,11 @@ already stands is answered again with no event and no notice).
 ## 5. The set time
 
 `MAKIBA_AUTO_MERGE_AFTER_MS`, read once at start as the other intervals are (`park::after_from_env`
-pattern): a number of milliseconds, default 900000 (15 minutes); an unreadable value is the
-default. The reason for 15 minutes: the secretary acts on a "can be queued" notice within its next
-turn, which is minutes; the waits of section 1 were 8 to 47 minutes; 15 minutes leaves the
-secretary room to hold one pull request to land another first, and bounds a stall that nobody
-notices at 15 minutes. An environment variable and not a project setting: it is a property of
-makibad's loop, as the PR watch interval is, and the tests set it short.
+pattern): a number of milliseconds, default 0; an unreadable value is the default. By default the
+pass that sees a ready head asks for it (Issue 1556; before, 15 minutes, which left the secretary
+room to hold a pull request and cost a turn of it for each ready head). What must wait is held
+before it is ready (section 4). An environment variable and not a project setting: it is a property
+of makibad's loop, as the PR watch interval is.
 
 ## 6. Files
 
@@ -167,7 +178,7 @@ is written; `AutoMerge::new(door, after)` and its `pass` are called by the test.
    `merge_auto_requested` (`status` `accepted`), one notice containing "itself".
 2. The secretary's request before the time: none of makibad's command, event or notice.
 3. A held pull request past the time: none; after `lift` and the time again, one. A hold followed
-   by the same head recorded again does not stand.
+   by a head recorded again still stands (Issue 1556; before, it did not).
 4. A gate stop (the head has no passed diff review): makibad's request is answered `refused`, its
    command `rejected`, no `merge_attempted`, one `merge_auto_requested` with `status` `refused`,
    one notice, and no second request on later passes.
@@ -178,8 +189,8 @@ is written; `AutoMerge::new(door, after)` and its `pass` are called by the test.
 ## 8. Known limits
 
 - The method is always `squash`, the verb's default; a project that lands otherwise has the
-  secretary request in time or hold.
-- A head held and never lifted waits until a new head; the hold is the secretary's decision.
+  secretary hold the task before the push and request itself.
+- A hold never lifted waits for good; the hold is the secretary's or the person's decision.
 
 ## 9. The design review (round 1, reader codex: passed, 1 blocker, 2 majors)
 
@@ -192,3 +203,12 @@ is written; `AutoMerge::new(door, after)` and its `pass` are called by the test.
   (section 3).
 - Major, a hold of head A stands again after A, B, A: a hold ends at any head recorded after it,
   and at a close, a landing or the run's close (section 4); test case 3.
+
+## 10. Asking at once (Issue 1556)
+
+The gate holds CI, the test commit, the diff review, edited tests, the merge order and the language
+check. It does not hold the pull-request skill's stop lines 3 and 4, a worker's `blocked` report or
+used-up rounds, or a weakened test it cannot see. The 15 minutes were the secretary's last chance to
+hold such a pull request; now it holds before it pushes the head, and nothing makes it remember.
+Under `acceptance` a forgotten hold means a merge; under `human` nothing lands without the person's
+key. The person chose this on the design of the Issue. Test: `tests/ask_at_once_1556.rs`.

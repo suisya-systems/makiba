@@ -47,7 +47,7 @@ fn assert_has(text: &str, phrase: &str, why: &str) {
 fn the_section_names_the_set_time_and_the_design() {
     let s = the_section();
     assert_has(&s, "MAKIBA_AUTO_MERGE_AFTER_MS", "the set time");
-    assert_has(&s, "15 minutes", "the default set time");
+    assert_has(&s, "at once", "no set time by default");
     assert_has(&s, "docs/design/auto-merge.md", "the design");
 }
 
@@ -75,7 +75,7 @@ fn the_section_says_when_to_hold() {
     assert_has(&s, "land first", "a hold is for landing another one first");
     assert_has(
         &s,
-        "before the set time ends",
+        "before the head can be ready",
         "a hold after makibad asked comes too late",
     );
     assert_has(
@@ -85,8 +85,8 @@ fn the_section_says_when_to_hold() {
     );
     assert_has(
         &s,
-        "any head recorded after it",
-        "a hold ends by itself at a new head",
+        "stays across new heads",
+        "a new head does not end a hold",
     );
 }
 
@@ -95,9 +95,5 @@ fn the_section_says_when_to_lift() {
     let s = the_section();
     assert_has(&s, "`action` `lift`", "the lift action");
     assert_has(&s, "landing notice", "lift once the other one landed");
-    assert_has(
-        &s,
-        "set time starts again at the lift",
-        "the wait starts again at a lift",
-    );
+    assert_has(&s, "asks at once after the lift", "a lift lets makibad ask");
 }
