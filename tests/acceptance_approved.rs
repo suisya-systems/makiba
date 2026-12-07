@@ -437,6 +437,33 @@ impl Case {
         );
     }
 
+    /// `t1` is a task of a range approved under `human`: the gate warns, under either mode, with
+    /// a line no approval was shown yet.
+    fn in_range(&self) {
+        let db = self.conn();
+        db.execute(
+            "INSERT INTO ranges (project_id, issues_json, at_once, budget_tasks, brief_head,
+                                 proposed_by, status, approval_mode, approved_by, approved_at)
+             VALUES ((SELECT project_id FROM runs WHERE task_id = 't1'), '[1]', 1, 5, 'h',
+                     'secretary', 'active', 'human', 'person',
+                     strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE runs SET range_id = ?1 WHERE task_id = 't1'",
+            [db.last_insert_rowid()],
+        )
+        .unwrap();
+    }
+
+    /// `t1` is a task of no range again.
+    fn out_of_range(&self) {
+        self.conn()
+            .execute("UPDATE runs SET range_id = NULL WHERE task_id = 't1'", [])
+            .unwrap();
+    }
+
     /// A passed diff review of `head` by t1's worker.
     fn reviewed(&self, head: &str) {
         let answer = json!({"verdict": "passed", "kind": "diff", "reader": "codex", "round": 1,
@@ -910,10 +937,7 @@ fn a_new_warning_makes_a_new_entry() {
         let c = Case::new(name, true);
         let n = c.approved();
         c.rerun_passed();
-        c.on_base(
-            "helper",
-            &[("tests/common/x.rs", "pub fn x() -> u32 { 1 }\n")],
-        );
+        c.in_range();
         let v = c
             .request("squash")
             .unwrap_or_else(|e| panic!("merge: {e:?}"));
@@ -922,7 +946,7 @@ fn a_new_warning_makes_a_new_entry() {
         assert!(
             warnings(&v)
                 .iter()
-                .any(|w| w.starts_with("test helpers the base changed")),
+                .any(|w| w.contains("was approved under merge_approval_mode human")),
             "{v}"
         );
         assert_eq!(c.count("merge_attempted"), 0);
@@ -935,10 +959,7 @@ fn an_approval_is_spent_by_any_later_attempt_at_its_head() {
         let c = Case::new(name, true);
         let n = c.approved();
         c.rerun_passed();
-        c.on_base(
-            "helper",
-            &[("tests/common/x.rs", "pub fn x() -> u32 { 1 }\n")],
-        );
+        c.in_range();
         let b = pending_id(c.request("squash"));
         let v = c
             .approve_plain(b)
@@ -948,10 +969,7 @@ fn an_approval_is_spent_by_any_later_attempt_at_its_head() {
         assert_eq!(attempts.len(), 1, "{attempts:?}");
         assert_eq!(attempts[0].1["pending_id"], json!(b));
         c.outcome("merge_failed", attempts[0].0, json!({}));
-        c.on_base(
-            "revert the helper",
-            &[("tests/common/x.rs", "pub fn x() {}\n")],
-        );
+        c.out_of_range();
         let v = c
             .request("squash")
             .unwrap_or_else(|e| panic!("merge: {e:?}"));
@@ -1056,10 +1074,7 @@ fn an_attempt_still_in_the_queue_is_not_retried() {
 fn an_open_entry_takes_the_approval_when_acceptance_fails_after_it() {
     both("before", |name| {
         let c = Case::new(name, false);
-        c.on_base(
-            "helper",
-            &[("tests/common/x.rs", "pub fn x() -> u32 { 1 }\n")],
-        );
+        c.in_range();
         let e = pending_id(c.request("squash"));
         assert!(c.context(e)["approval"].is_null(), "{}", c.context(e));
         let old = c.printed(e);

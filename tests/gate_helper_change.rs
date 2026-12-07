@@ -1,7 +1,7 @@
 //! Issue 513 (docs/design/helper-fix.md, option D): the merge gate asks the person's key for a
-//! test helper changed after the test commit, for a declared test that head holds as git's clean
-//! merge of the test commit and the base, and for a helper the base changed after the test
-//! commit, under either `merge_approval_mode`.
+//! test helper changed after the test commit and for a declared test that head holds as git's
+//! clean merge of the test commit and the base, under either `merge_approval_mode`. A helper the
+//! base changed after the test commit is shown and not asked (Issue 1499).
 //!
 //! - Each is a warning line naming every path with the object ids it was judged from (`none` for
 //!   a missing entry); the answer allows with `warn`, `merge request` is pending, and only the
@@ -24,7 +24,7 @@ use makiba::base::stub::Stub;
 use makiba::daemon::door::{Door, issue_key, sha256_hex};
 use makiba::daemon::gate;
 use makiba::db::writer::{NewEvent, RunUpsert, StateWriter};
-use makiba::spec::{DoorError, ErrorKind, Role};
+use makiba::spec::{DoorError, Role};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -675,10 +675,10 @@ fn a_resolved_conflict_in_a_declared_test_is_still_refused() {
 // ---- 5. a helper the base changed -----------------------------------------------------------------
 
 #[test]
-fn a_helper_the_base_changed_warns_and_a_second_change_makes_the_approval_stale() {
+fn a_helper_the_base_changed_is_shown_and_lands_without_the_person() {
     if !in_mode(
         "acceptance",
-        "a_helper_the_base_changed_warns_and_a_second_change_makes_the_approval_stale",
+        "a_helper_the_base_changed_is_shown_and_lands_without_the_person",
     ) {
         return;
     }
@@ -688,33 +688,20 @@ fn a_helper_the_base_changed_warns_and_a_second_change_makes_the_approval_stale(
     let head = c.publish();
     c.land_on_base(&[("tests/common/helper.py", Some(HELPER_FIXED))]);
     let v = c.gate_at(&head);
-    warns(&v);
+    assert_eq!(
+        (&v["allow"], &v["warn"]),
+        (&json!(true), &json!(false)),
+        "{v}"
+    );
     assert_eq!(
         c.last_gate()["base_helpers"],
         json!(["tests/common/helper.py"])
     );
     let counted = "the base moved since then and changed 1 test file,";
     assert!(reason(&v).contains(counted), "{v}");
-    let id = pending(&c, &c.request(&head));
-    let shown = c.printed(id);
-
-    // The base lands a second change to the same helper; the pull request's head is unchanged.
-    c.land_on_base(&[("tests/common/helper.py", Some("def check(x):\n    pass\n"))]);
-    let e = c
-        .approve(id, &shown)
-        .expect_err("an approval of other contents is refused");
-    assert_eq!(e.kind, ErrorKind::Stale, "{e:?}");
-    assert!(c.events("merge_attempted").is_empty());
-    let again = pending(&c, &c.request(&head));
-    let now = c.printed(again);
-    let warning = |text: &str| -> String {
-        let line = text
-            .lines()
-            .find(|l| l.starts_with("Warning: ") && l.contains(counted));
-        line.unwrap_or_else(|| panic!("no such warning: {text}"))
-            .into()
-    };
-    assert_ne!(warning(&now), warning(&shown));
+    let r = c.request(&head);
+    assert_eq!(r["status"], json!("accepted"), "{r}");
+    assert_eq!(c.events("merge_attempted").len(), 1);
 }
 
 // ---- 6. test infrastructure stays protected -------------------------------------------------------

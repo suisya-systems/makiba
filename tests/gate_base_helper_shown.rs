@@ -1,6 +1,7 @@
 //! Issue 739 (the owner's answer: the second example only): a test helper the base changed after
-//! the test commit asks the person's key (Issue 513, `base_helpers`) unless the machine showed
-//! the declared test, run without the fix with the base's helpers, still failing.
+//! the test commit is shown at the gate (Issue 513, `base_helpers`; Issue 1499: shown, not asked)
+//! unless the machine showed the declared test, run without the fix with the base's helpers, still
+//! failing.
 //!
 //! The machine is the repository's acceptance check (`.github/acceptance-check` at the base): the
 //! base's `scripts/acceptance-check.sh` at the head builds the test commit with the helpers the
@@ -9,10 +10,10 @@
 //! `acceptance-check: base helpers not shown <base>`. The gate reads that job's log at head.
 //!
 //! - A record naming the base the gate judges and exactly the helpers the gate reads: the gate
-//!   answers with no warning, the `acceptance_gate` payload records the helpers as
+//!   says nothing of them, the `acceptance_gate` payload records the helpers as
 //!   `base_helpers_shown` (and no `base_helpers`), and `merge request` lands under `acceptance`
 //!   with no pending entry.
-//! - Anything else still asks, as before: no record, a record of `not shown`, a record of another
+//! - Anything else still shows them: no record, a record of `not shown`, a record of another
 //!   base, a log that cannot be read, a record naming only some of the helpers, and a record
 //!   printed by a test (indented) rather than by the checker.
 //!
@@ -458,13 +459,14 @@ fn base_changes_the_helper(c: &Case) -> String {
     c.land_on_base(&[("tests/common/helper.py", Some(HELPER_BASE))])
 }
 
-/// The gate warns about the base's helper and `merge request` is pending: what Issue 513 did.
-fn still_asks(c: &Case, head: &str, helpers: &[&str]) {
+/// The gate still shows the base's helpers, and `merge request` lands with nothing asked (Issue
+/// 1499).
+fn still_shows(c: &Case, head: &str, helpers: &[&str]) {
     let v = c.gate_at(head);
     assert_eq!(v["verdict"], json!("passed"), "{v}");
     assert_eq!(
         (&v["allow"], &v["warn"]),
-        (&json!(true), &json!(true)),
+        (&json!(true), &json!(false)),
         "{v}"
     );
     let reason = v["reason"].as_str().unwrap();
@@ -476,9 +478,9 @@ fn still_asks(c: &Case, head: &str, helpers: &[&str]) {
     assert_eq!(e["base_helpers"], json!(helpers), "{e}");
     assert!(e["base_helpers_shown"].is_null(), "{e}");
     let r = c.request(head);
-    assert_eq!(r["status"], json!("pending"), "{r}");
-    assert!(c.events("merge_attempted").is_empty(), "{r}");
-    assert_eq!(c.pending_merges(), 1, "{r}");
+    assert_eq!(r["status"], json!("accepted"), "{r}");
+    assert_eq!(c.events("merge_attempted").len(), 1, "{r}");
+    assert_eq!(c.pending_merges(), 0, "{r}");
 }
 
 #[test]
@@ -525,19 +527,19 @@ fn a_base_helper_the_declared_test_was_shown_failing_with_lands_with_no_pending_
 }
 
 #[test]
-fn no_record_in_the_acceptance_log_still_asks() {
-    if !in_mode("acceptance", "no_record_in_the_acceptance_log_still_asks") {
+fn no_record_in_the_acceptance_log_still_shows() {
+    if !in_mode("acceptance", "no_record_in_the_acceptance_log_still_shows") {
         return;
     }
     let c = Case::new("bhnorecord");
     base_changes_the_helper(&c);
     let head = c.publish(&["ACCEPTANCE: pass"]);
-    still_asks(&c, &head, &["tests/common/helper.py"]);
+    still_shows(&c, &head, &["tests/common/helper.py"]);
 }
 
 #[test]
-fn a_record_of_not_shown_still_asks() {
-    if !in_mode("acceptance", "a_record_of_not_shown_still_asks") {
+fn a_record_of_not_shown_still_shows() {
+    if !in_mode("acceptance", "a_record_of_not_shown_still_shows") {
         return;
     }
     let c = Case::new("bhnotshown");
@@ -546,12 +548,12 @@ fn a_record_of_not_shown_still_asks() {
         &format!("acceptance-check: base helpers not shown {base}"),
         "ACCEPTANCE: pass",
     ]);
-    still_asks(&c, &head, &["tests/common/helper.py"]);
+    still_shows(&c, &head, &["tests/common/helper.py"]);
 }
 
 #[test]
-fn a_record_of_another_base_still_asks() {
-    if !in_mode("acceptance", "a_record_of_another_base_still_asks") {
+fn a_record_of_another_base_still_shows() {
+    if !in_mode("acceptance", "a_record_of_another_base_still_shows") {
         return;
     }
     let c = Case::new("bhotherbase");
@@ -561,12 +563,12 @@ fn a_record_of_another_base_still_asks() {
         &shown(&old, &["tests/common/helper.py"]),
         "ACCEPTANCE: pass",
     ]);
-    still_asks(&c, &head, &["tests/common/helper.py"]);
+    still_shows(&c, &head, &["tests/common/helper.py"]);
 }
 
 #[test]
-fn a_log_that_cannot_be_read_still_asks() {
-    if !in_mode("acceptance", "a_log_that_cannot_be_read_still_asks") {
+fn a_log_that_cannot_be_read_still_shows() {
+    if !in_mode("acceptance", "a_log_that_cannot_be_read_still_shows") {
         return;
     }
     let c = Case::new("bhnolog");
@@ -576,14 +578,14 @@ fn a_log_that_cannot_be_read_still_asks() {
         "ACCEPTANCE: pass",
     ]);
     std::fs::write(c.gh.join(format!("log.{JOB}.fail")), "").unwrap();
-    still_asks(&c, &head, &["tests/common/helper.py"]);
+    still_shows(&c, &head, &["tests/common/helper.py"]);
 }
 
 #[test]
-fn a_record_naming_only_some_of_the_helpers_still_asks_for_all() {
+fn a_record_naming_only_some_of_the_helpers_still_shows_for_all() {
     if !in_mode(
         "acceptance",
-        "a_record_naming_only_some_of_the_helpers_still_asks_for_all",
+        "a_record_naming_only_some_of_the_helpers_still_shows_for_all",
     ) {
         return;
     }
@@ -596,7 +598,7 @@ fn a_record_naming_only_some_of_the_helpers_still_asks_for_all() {
         &shown(&base, &["tests/common/helper.py"]),
         "ACCEPTANCE: pass",
     ]);
-    still_asks(
+    still_shows(
         &c,
         &head,
         &["tests/common/helper.py", "tests/common/other.py"],
@@ -614,5 +616,5 @@ fn a_record_printed_by_a_test_is_not_read() {
         &format!("  {}", shown(&base, &["tests/common/helper.py"])),
         "ACCEPTANCE: pass",
     ]);
-    still_asks(&c, &head, &["tests/common/helper.py"]);
+    still_shows(&c, &head, &["tests/common/helper.py"]);
 }

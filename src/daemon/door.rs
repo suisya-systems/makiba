@@ -5640,16 +5640,16 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
         Err(_) => {}
     }
     // Issue 513: helpers changed after the test commit and helpers the base changed after it,
-    // with the diff stat of each and of the declared paths the base merged in. A comparison that
+    // with the diff stat of the first and of the declared paths the base merged in. A comparison that
     // cannot be made is never read as "none".
     // Issue 739: a base helper the acceptance check showed the declared test still failing with
-    // is recorded and not asked (`split_base_helpers`), so its diff stat is not shown either.
+    // is recorded and not shown (`split_base_helpers`).
     if let Some(m) = v.manifest_commit.clone() {
         let read = gate::helper_changes(&clone, &base, head, &m, &v.paths).and_then(|(c, b)| {
             v.helpers_changed = c;
             v.base_helpers = b;
             gate::split_base_helpers(&clone, &base, head, repo, &mut ci, &mut v);
-            // Issue 1137: a base helper no declared test refers to is not asked. A scan that
+            // Issue 1137: a base helper no declared test refers to is not shown. A scan that
             // fails keeps the list as it is.
             v.base_helpers_unread =
                 !gate::referred_helpers(&clone, &base, head, &v.paths, &mut v.base_helpers);
@@ -5658,15 +5658,7 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
                 .iter()
                 .chain(v.merged_tests.iter())
                 .collect();
-            let based: Vec<&gate::Change> = v.base_helpers.iter().collect();
-            let mut stats = gate::diff_stat(&clone, &m, head, &own)?;
-            let mut stat = gate::diff_stat(&clone, &format!("{m}^"), &base, &based)?;
-            // Issue 1445: the two commits and the sum alone, not a line a file.
-            if v.base_helpers_unread && stat.len() > 2 {
-                stat.drain(1..stat.len() - 1);
-            }
-            stats.extend(stat);
-            Ok(stats)
+            gate::diff_stat(&clone, &m, head, &own)
         });
         match read {
             Ok(stats) => {
@@ -5717,7 +5709,7 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
     };
     if let Some(a) = rows.tests_approval()
         && (!v.edited_tests.is_empty() || !helper_lines(&v).is_empty())
-        && helper_lines(&v) == a.helpers
+        && helper_lines(&v) == asked_before(&a.helpers)
         && ((a.head == head && asked.iter().all(|p| a.tests.contains(p)))
             || gate::tests_carry(&clone, &base, &a.head, head, &a.tests, asked))
     {
@@ -5963,9 +5955,9 @@ impl Door {
                 reason = format!("{reason}; {line}");
             }
         }
-        // Issue 513 (docs/design/helper-fix.md, option D): a helper changed after the test commit,
-        // a declared path the base merged in cleanly, or a helper the base changed after the test
-        // commit needs the person's key under either mode. Each line names the object ids it was
+        // Issue 513 (docs/design/helper-fix.md, option D): a helper changed after the test commit
+        // or a declared path the base merged in cleanly needs the person's key under either mode.
+        // A helper the base changed is shown below and asks nothing (Issue 1499). Each line names the object ids it was
         // judged from, so an approval shown other contents is refused (`shown_warnings`). Issue
         // 728: under acceptance the person's yes carried here recorded these very lines (the carry
         // holds only when they are the same word for word), so it stands for them: no warning.
@@ -6477,6 +6469,11 @@ impl Door {
             let _ = w.rollback();
             return Err(internal(format!("the stop could not be withdrawn: {e}")));
         }
+        // Issue 1499: shown, and no part of what a stop asks or a pass is bound to.
+        let noted = event.as_ref().and_then(|v| base_helpers_line(v));
+        if let Some(line) = &noted {
+            reason = format!("{reason}; {line}");
+        }
         let mut answer = json!({"verdict": verdict, "allow": allow, "reason": reason,
                                 "mode": mode, "repo": repo, "pr": pr, "head": head});
         if let Some(rv) = &review {
@@ -6499,6 +6496,7 @@ impl Door {
             allow,
             warn,
             warnings,
+            noted,
             stats,
             verdict,
             reason,
@@ -6585,6 +6583,8 @@ struct Judged {
     warn: bool,
     /// Each warning of `warn`, one line each.
     warnings: Vec<String>,
+    /// The line of the helpers the base changed (Issue 1499): shown, asking nothing.
+    noted: Option<String>,
     /// The `git diff --stat` lines of the paths of the Issue 513 warnings, for the entry's text.
     stats: Vec<String>,
     verdict: String,
@@ -6889,57 +6889,79 @@ fn merge_check(w: &StateWriter, repo: &str, pr: i64) -> Result<String, DoorError
     Ok(task)
 }
 
-/// The warning lines of Issue 513 for verdict `v`, one per non-empty list, each path with the
+/// Each path with the object ids it was judged from (`none` for a missing entry).
+fn change_list(items: &[super::gate::Change], names: &[&str]) -> String {
+    items
+        .iter()
+        .map(|c| {
+            let ids: Vec<String> = names
+                .iter()
+                .zip(&c.ids)
+                .map(|(n, id)| format!("{n} {id}"))
+                .collect();
+            format!("{} ({})", c.path, ids.join(", "))
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The warning lines of Issue 513 that ask the person, for verdict `v`, one per non-empty list, each path with the
 /// object ids it was judged from (`none` for a missing entry).
 fn helper_lines(v: &super::gate::Verdict) -> Vec<String> {
-    let list = |items: &[super::gate::Change], names: &[&str]| -> String {
-        items
-            .iter()
-            .map(|c| {
-                let ids: Vec<String> = names
-                    .iter()
-                    .zip(&c.ids)
-                    .map(|(n, id)| format!("{n} {id}"))
-                    .collect();
-                format!("{} ({})", c.path, ids.join(", "))
-            })
-            .collect::<Vec<_>>()
-            .join("; ")
-    };
     let mut lines = Vec::new();
     if !v.helpers_changed.is_empty() {
         lines.push(format!(
             "test helpers changed after the test commit, which no rule can tell a fix from a weakening: {}",
-            list(&v.helpers_changed, &["test commit", "head"])
+            change_list(&v.helpers_changed, &["test commit", "head"])
         ));
     }
     if !v.merged_tests.is_empty() {
         lines.push(format!(
             "declared tests that head holds as git's clean merge of the test commit and the base: {}",
-            list(&v.merged_tests, &["test commit", "base", "head"])
+            change_list(&v.merged_tests, &["test commit", "base", "head"])
         ));
     }
-    if !v.base_helpers.is_empty() && v.base_helpers_unread {
-        // Issue 1445: the number stands for the list; the sum over it binds an approval to the
-        // contents, as the object ids of a list do.
+    lines
+}
+
+/// The lines a `tests` stop recorded, without those of `base_helpers_line`, which a stop written
+/// before Issue 1499 may hold.
+fn asked_before(recorded: &[String]) -> Vec<String> {
+    recorded
+        .iter()
+        .filter(|l| !l.starts_with(BASE_HELPERS))
+        .cloned()
+        .collect()
+}
+
+/// How both forms of `base_helpers_line` start.
+const BASE_HELPERS: &str = "test helpers the base changed after the test commit was made";
+
+/// The line of the helpers the base changed after the test commit (Issue 513). Issue 1499: it is
+/// shown and asks nothing: what the base changed has landed already.
+fn base_helpers_line(v: &super::gate::Verdict) -> Option<String> {
+    if v.base_helpers.is_empty() {
+        return None;
+    }
+    if v.base_helpers_unread {
+        // Issue 1445: the number stands for the list, and the sum over it for the contents, as the
+        // object ids of a list do.
         let n = v.base_helpers.len();
-        let all = list(&v.base_helpers, &["test commit's parent", "base"]);
+        let all = change_list(&v.base_helpers, &["test commit's parent", "base"]);
         let sum: String = Sha256::digest(all.as_bytes())
             .iter()
             .take(16)
             .map(|b| format!("{b:02x}"))
             .collect();
-        lines.push(format!(
+        return Some(format!(
             "test helpers the base changed after the test commit was made: the base moved since then and changed {n} test file{}, which the declared test may load and was never shown failing with (contents {sum})",
             if n == 1 { "" } else { "s" }
         ));
-    } else if !v.base_helpers.is_empty() {
-        lines.push(format!(
-            "test helpers the base changed after the test commit was made, with which the declared test was never shown failing: {}",
-            list(&v.base_helpers, &["test commit's parent", "base"])
-        ));
     }
-    lines
+    Some(format!(
+        "test helpers the base changed after the test commit was made, with which the declared test was never shown failing: {}",
+        change_list(&v.base_helpers, &["test commit's parent", "base"])
+    ))
 }
 
 /// The text of a pending merge entry (Issue 432, merge-act.md section 5.1): exactly what
@@ -7597,6 +7619,9 @@ fn merge_attempt(
     }
     let mut answer = json!({"status": "accepted", "attempt": attempt, "repo": repo, "pr": pr,
                             "head": head, "method": method, "mode": j.mode});
+    if let Some(noted) = &j.noted {
+        answer["warnings"] = json!([noted]);
+    }
     if let Some(id) = pending_id {
         answer["pending_id"] = json!(id);
     }
