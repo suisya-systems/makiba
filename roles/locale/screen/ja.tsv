@@ -206,6 +206,8 @@ merge.confirm.send	承認を送る
 issues.not_ready	まだ着手できない {n} 件
 projects.all	すべてのリポジトリ
 range.open_tasks	未完了のタスク {n} 件
+# Issue 1594: the button that folds an entry's summary.
+summary.open	概要
 # Issue 1186: the keys that had no Japanese row.
 act.abandon_confirm	このタスクを放棄します。作業はマージされず、あなたが放棄したと記録されます。
 answer.discuss_input	質問 {n}:
