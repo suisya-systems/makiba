@@ -1,11 +1,12 @@
 //! makibad asks for the merge of a ready head itself (Issue 844, docs/design/auto-merge.md).
 //!
 //! A head the PR watch told ready for the queue (`queue_readiness` `ready`, the "can be queued"
-//! notice) that no merge request named for the set time is asked for once, by makibad, through
-//! the door's `merge` verb as the secretary's request would be (`Door::merge_by_makibad`): the
-//! gate judges it, and a stop of the gate stops it. The secretary is told afterwards, from the
-//! ledger (`merge_auto_requested` and one notice). A hold the secretary records (`merge` action
-//! `hold`) keeps a head from being asked while it stands.
+//! notice) that no merge request named is asked for once, by makibad, at once (Issue 1556; after
+//! the set time when one is set), through the door's `merge` verb as the secretary's request
+//! would be (`Door::merge_by_makibad`): the gate judges it, and a stop of the gate stops it. The
+//! secretary is told afterwards, from the ledger (`merge_auto_requested` and one notice). A hold
+//! (`merge` action `hold`), recorded before the head is ready, keeps it from being asked until it
+//! is lifted.
 
 use super::door::{self, Door};
 use super::prwatch::ReadyCounted;
@@ -22,8 +23,8 @@ use std::time::Duration;
 /// How long a ready head waits for a merge request before makibad makes it (section 5).
 pub const AFTER_ENV: &str = "MAKIBA_AUTO_MERGE_AFTER_MS";
 
-/// The set time when `MAKIBA_AUTO_MERGE_AFTER_MS` is unset or unreadable: 15 minutes.
-pub const AFTER: Duration = Duration::from_secs(15 * 60);
+/// The set time when `MAKIBA_AUTO_MERGE_AFTER_MS` is unset or unreadable: none (Issue 1556).
+pub const AFTER: Duration = Duration::ZERO;
 
 /// The idem of makibad's own request starts with this.
 pub const IDEM_PREFIX: &str = "auto-merge:";
@@ -43,13 +44,29 @@ pub(super) struct Waiting {
     pub task: String,
     /// The `queue_readiness` `ready` of the head.
     pub readiness: i64,
-    /// When the wait began: the later of that record and the head's last hold lift.
+    /// When the wait began: the later of that record and the task's last hold lift.
     pub since: String,
 }
 
-/// The hold that stands for `head` of `repo#pr`, if any (section 4): the pull request's newest
-/// `merge_held` names the head, and neither a lift of the pull request nor a head recorded, a
-/// close, a landing or the run's close on the task's run follows it.
+/// The kept hold of `task` that stands, if any (Issue 1556, section 4): a `merge_held` with
+/// `keep` on its run that no lift, landing or close of the run follows. A new head, a close or a
+/// replacement of its pull request does not end it.
+pub(super) fn kept_hold(c: &Connection, task: &str) -> Result<Option<i64>> {
+    Ok(c.query_row(
+        "SELECT h.id FROM events h JOIN runs r ON r.id = h.run_id
+         WHERE r.task_id = ?1 AND h.kind = 'merge_held'
+           AND json_extract(h.payload_json, '$.keep') = 1
+           AND NOT EXISTS (SELECT 1 FROM events e WHERE e.run_id = h.run_id AND e.id > h.id
+                             AND e.kind IN ('merge_hold_lifted', 'pr_merged', 'run_closed'))
+         ORDER BY h.id DESC LIMIT 1",
+        [task],
+        |q| q.get(0),
+    )
+    .optional()?)
+}
+
+/// The hold that stands for `head` of `repo#pr` of `task`, if any (section 4): the task's kept
+/// hold, else one recorded before Issue 1556 (`old_hold`).
 pub(super) fn standing_hold(
     c: &Connection,
     task: &str,
@@ -57,19 +74,30 @@ pub(super) fn standing_hold(
     pr: i64,
     head: &str,
 ) -> Result<Option<i64>> {
+    match kept_hold(c, task)? {
+        Some(id) => Ok(Some(id)),
+        None => old_hold(c, task, repo, pr, head),
+    }
+}
+
+/// A hold with no `keep`: the pull request's newest `merge_held` names the head, and neither a
+/// lift of the pull request or of the run, nor a head recorded, a close, a landing or the run's
+/// close on the task's run follows it.
+fn old_hold(c: &Connection, task: &str, repo: &str, pr: i64, head: &str) -> Result<Option<i64>> {
     Ok(c.query_row(
         "SELECT h.id FROM events h
          WHERE h.id = (SELECT max(id) FROM events WHERE kind = 'merge_held'
                          AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
                          AND json_extract(payload_json, '$.pr') = ?2)
+           AND json_extract(h.payload_json, '$.keep') IS NULL
            AND lower(json_extract(h.payload_json, '$.head')) = lower(?3)
            AND NOT EXISTS (SELECT 1 FROM events l WHERE l.kind = 'merge_hold_lifted' AND l.id > h.id
                              AND lower(json_extract(l.payload_json, '$.repo')) = lower(?1)
                              AND json_extract(l.payload_json, '$.pr') = ?2)
            AND NOT EXISTS (SELECT 1 FROM events e JOIN runs r ON r.id = e.run_id
                              WHERE r.task_id = ?4 AND e.id > h.id
-                               AND e.kind IN ('pr_opened', 'fix_pushed', 'pr_closed', 'pr_merged',
-                                              'run_closed'))",
+                               AND e.kind IN ('merge_hold_lifted', 'pr_opened', 'fix_pushed',
+                                              'pr_closed', 'pr_merged', 'run_closed'))",
         params![repo, pr, head, task],
         |q| q.get(0),
     )
@@ -134,10 +162,8 @@ fn waiting_in(
         "SELECT max(occurred_at) FROM events
          WHERE id = ?1
             OR (kind = 'merge_hold_lifted'
-                AND lower(json_extract(payload_json, '$.repo')) = lower(?2)
-                AND json_extract(payload_json, '$.pr') = ?3
-                AND lower(json_extract(payload_json, '$.head')) = lower(?4))",
-        params![r.id, f.repo, pr, head],
+                AND run_id = (SELECT id FROM runs WHERE task_id = ?2))",
+        params![r.id, f.task],
         |q| q.get(0),
     )?;
     Ok(Some(Waiting {

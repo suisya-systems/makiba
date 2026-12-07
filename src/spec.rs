@@ -254,6 +254,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.holds",
     "$.issue",
     "$.issue_title",
+    "$.keep",
     "$.key",
     "$.kind",
     "$.knowledge",
