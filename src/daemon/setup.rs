@@ -616,7 +616,7 @@ pub fn run(
     questions.extend(hosts.questions.iter().cloned());
     let say = registered.is_none().then(|| {
         let lang = status["conversation_language"].as_str().unwrap_or("en");
-        crate::screen::Words::new(lang).get("setup.no_ci")
+        crate::words::Words::new(lang).get("setup.no_ci")
     });
     let ci_reported = ready.whole;
     let (ready, ready_questions) = ready_lines(&branch, &ready, say, goals);

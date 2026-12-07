@@ -16,11 +16,9 @@
 //! carries the id to type, and `confirmed` gives the line only when the typed text equals it.
 
 use crate::daemon::prwatch::parse_time;
+pub use crate::words::Words;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet};
-
-const EN: &str = include_str!("../roles/locale/screen/en.tsv");
-const JA: &str = include_str!("../roles/locale/screen/ja.tsv");
 
 /// The version of the JSON `makiba screen` prints (Issue 939): every output carries it as
 /// `interface`, and a frame outside the binary draws only the version it was written for. Raised
@@ -58,54 +56,6 @@ const RULES: [(&str, &str); 11] = [
     ("binary_replaced", "fail.replaced"),
     ("holding_unreadable", "fail.unreadable_folder"),
 ];
-
-fn parse(text: &'static str) -> Vec<(&'static str, &'static str)> {
-    text.lines()
-        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
-        .filter_map(|l| l.split_once('\t'))
-        .collect()
-}
-
-/// The wording of one display language over English.
-pub struct Words {
-    chosen: Vec<(&'static str, &'static str)>,
-    en: Vec<(&'static str, &'static str)>,
-}
-
-impl Words {
-    /// `ja`: the Japanese table over English; any other code: English.
-    pub fn new(lang: &str) -> Words {
-        let chosen = if lang == "ja" { parse(JA) } else { Vec::new() };
-        Words {
-            chosen,
-            en: parse(EN),
-        }
-    }
-
-    /// The keys of the table of `lang` (English for any code but `ja`).
-    pub fn keys(lang: &str) -> Vec<&'static str> {
-        let t = if lang == "ja" { parse(JA) } else { parse(EN) };
-        t.into_iter().map(|(k, _)| k).collect()
-    }
-
-    /// The wording of `key`: the chosen language's, else English, else the key itself.
-    pub fn get(&self, key: &str) -> String {
-        self.chosen
-            .iter()
-            .chain(self.en.iter())
-            .find(|(k, _)| *k == key)
-            .map_or_else(|| key.to_string(), |(_, t)| t.to_string())
-    }
-
-    /// `get(key)` with each `{name}` replaced by its value.
-    pub fn fill(&self, key: &str, vals: &[(&str, String)]) -> String {
-        let mut s = self.get(key);
-        for (name, v) in vals {
-            s = s.replace(&format!("{{{name}}}"), v);
-        }
-        s
-    }
-}
 
 fn n(v: impl ToString) -> (&'static str, String) {
     ("n", v.to_string())

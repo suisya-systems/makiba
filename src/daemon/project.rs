@@ -364,7 +364,7 @@ fn finish(w: &StateWriter, job: &Job, r: std::result::Result<Value, DoorError>) 
                 )?;
                 let no_ci = if first && !job.ci_reported && v["no_ci"] == json!(true) {
                     let lang = super::language::conversation_language(w.conn())?;
-                    let words = crate::screen::Words::new(lang.as_deref().unwrap_or("en"));
+                    let words = crate::words::Words::new(lang.as_deref().unwrap_or("en"));
                     format!(
                         " Its default branch holds no CI file and this is its first registration. Tell the person once, in these words: {}",
                         words.get("setup.no_ci")
