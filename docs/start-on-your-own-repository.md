@@ -93,7 +93,18 @@ With CI, `makibad` merges a pull request only when CI passed at its exact head, 
 - `makibad` watches the head for checks and, after about five minutes with none, tells the secretary. The secretary then asks for the merge.
 - You always get an entry for it, also under `acceptance`, with the warning `this repository has no CI: nothing but the worker has run this change`. Only `makiba merge approve <id>`, typed by you, lands it.
 
-The merge gate reads this again at each request. It takes a repository as one without CI only when all of these hold: the watch of this head found no check; makiba has never recorded a CI result for the repository; the pull request goes into the default branch; neither that branch nor the head has a file under `.github/workflows/`; GitHub shows no check, status or unfinished workflow run at either; no required check is set with `required_checks` or read on the branch; and the branch declares no test. Otherwise it refuses, says which did not hold, and you merge the pull request in the GitHub web UI. The rest of the gate stays: a head the second reader did not read is refused, and under `acceptance` so is a code change with no review and an edit of an existing test.
+The merge gate reads this again at each request. It takes a repository as one without CI only when all of these hold: the watch of this head found no check; makiba has never recorded a CI result for the repository; the pull request goes into the default branch; neither that branch nor the head has a file under `.github/workflows/` (but see below for a repository that only publishes); GitHub shows no check, status or unfinished workflow run at either; no required check is set with `required_checks` or read on the branch; and the branch declares no test. Otherwise it refuses, says which did not hold, and you merge the pull request in the GitHub web UI. The rest of the gate stays: a head the second reader did not read is refused, and under `acceptance` so is a code change with no review and an edit of an existing test.
+
+**A repository that only publishes**, such as a site with a deploy workflow, goes the same way when every file under `.github/workflows/` starts only on a push to the default branch, and by hand if you like:
+
+```yaml
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+```
+
+The `on:` block must be written like this (the branch may also be a `- main` item); another trigger or filter, such as `pull_request`, `paths`, `tags` or `schedule`, keeps the rules for CI. The pull request must leave those files as the default branch has them, GitHub may show nothing at the pull request's newest commit, and at the default branch's newest commit only runs of those files. makiba cannot tell publishing from testing that runs after a merge, so the warning names each file and says that your approval also says this automation only publishes. If it tests, do not approve: merge in the GitHub web UI. GitHub Pages' built-in publishing from a branch, and a hosting service that reports on commits, are not covered yet.
 
 Limits of this way: `makibad` neither asks for the merge nor updates the branch by itself, and each new head waits about five minutes. A pull request that declares a test does not land this way. A repository whose CI makiba has seen once keeps the rules for CI, also after the CI is removed. A CI service set up only outside the repository is not noticed until it shows a check.
 
