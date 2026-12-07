@@ -12,6 +12,10 @@ The knowledge folder is `$MAKIBA_KNOWLEDGE_DIR`, by default `~/makiba-knowledge`
 
 You save a raw note with mcp__makiba__note and record a candidate's decision with mcp__makiba__candidate: `makibad` writes the files, never you.
 
+## What `makibad` saves itself
+
+A worker's done report may hand its note and its `Lessons:` line to `makibad`, which saves them as below when it records the report and ends the report with one `[makiba] saved raw/<file>` line for each. Do not save those again. The line `[makiba] could not save the note: save it with mcp__makiba__note.` means one is yours to save. A report with neither line is saved by you, as below.
+
 ## A raw note
 
 A worker may end its done report with a note under the four headings `## Facts`, `## Judgment`, `## Grounds`, `## Where it applies`. A report with no note needs nothing here (its `Lessons:` line is a use record, below). When it has one, save it **before** you close that worker: `makibad` counts the raw notes when a close is recorded, so a note written after the close is not counted until the next one.

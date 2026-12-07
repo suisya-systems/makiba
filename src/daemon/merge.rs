@@ -814,8 +814,15 @@ fn finish(w: &StateWriter, a: &Attempt, o: &Outcome, held: Option<bool>) -> Resu
             Some(task) => door::notice(w, AGENT_SECRETARY, task, &body)?,
             None => door::notice_untasked(w, AGENT_SECRETARY, &body)?,
         };
-        // That it is in the queue asks nothing of the secretary (Issue 1555).
-        if matches!(o, Outcome::Enqueued { .. }) {
+        // That it is in the queue asks nothing of the secretary (Issue 1555), nor does a merge of
+        // a task makibad will close at its landing (Issue 1557).
+        let closes = match (o, a.task.as_deref()) {
+            (Outcome::Done { .. }, Some(task)) => {
+                super::close::nothing_left(w, task, &a.repo, a.pr)?
+            }
+            _ => false,
+        };
+        if matches!(o, Outcome::Enqueued { .. }) || closes {
             super::delivery::hold(w, told)?;
         }
         // A queue act whose pull request had another head recorded after the attempt ends at once:
