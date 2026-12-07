@@ -367,6 +367,7 @@ The table is the English column of the wording table of 2.2: one key per thing s
 | `merge.ci.head` | CI {b} at the head | `pending[].merge.ci_head`, with no test commit | Merge card | |
 | `merge.ci.failed`, `.passed`, `.running`, `.not_read` | failed, passed, still running, not read | The CI result at a commit; "not read" when none is recorded | Merge card | |
 | `merge.ci.none` | no CI: only the worker has tried this | `pending[].merge.verdict` `no_ci`, in place of the CI line (Issue 1530) | Merge card | |
+| `merge.ci.publish` | no CI: only the worker has tried this; a yes also says the automation only publishes | `pending[].merge.verdict` `no_ci_publish`, in place of the CI line (Issue 1539) | Merge card | |
 | `merge.review.passed` | review passed: {a}, {b}, {c} | `pending[].merge.review` `passed`, with its findings | Merge card | |
 | `merge.review.found` | review found: {a}, {b}, {c} | `blockers`, with its findings | Merge card | |
 | `merge.review.passed_only` | review passed | `passed`, its findings not recorded | Merge card | |

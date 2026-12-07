@@ -216,6 +216,7 @@ merge.ci.passed	passed
 merge.ci.running	still running
 merge.ci.not_read	not read
 merge.ci.none	no CI: only the worker has tried this
+merge.ci.publish	no CI: only the worker has tried this; a yes also says the automation only publishes
 merge.review.passed	review passed: {a}, {b}, {c}
 merge.review.found	review found: {a}, {b}, {c}
 merge.review.passed_only	review passed
