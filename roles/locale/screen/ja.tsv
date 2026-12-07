@@ -333,3 +333,21 @@ own.permission_unknown.if_yes	何も押されません。回答は作業者へ�
 own.permission_unknown.if_no	「はい」と同じで、何も押されません。この質問は一覧から消え、作業者は待ち続けます。
 own.permission_unknown.recommend	ここでは、どちらも答えないでください。
 own.permission_unknown.why	makiba がキーを押すのは、形が分かる確認だけです。
+setup.approve	このリポジトリを承認
+setup.owner	窓口は {x} のすべてのリポジトリを登録して取得できるようになります
+setup.host.npm	{path} がここからパッケージを取得します({n}件)
+setup.host.crates	{path} が crates.io を使います
+setup.host.git	{path} がここからソースコードを取得します
+setup.host.rustup	{path} が指定する Rust ツールチェーンをここから取得します
+setup.note.register	{repo} をプロジェクト {x} として登録し、このマシンに複製します
+setup.note.registered	{repo} は登録済みのプロジェクト {x} です
+setup.note.kept	許可済みの接続先はそのまま残ります: {x}
+setup.note.refused	{x} はワーカーに開放できないため追加しません
+setup.note.unread	{path} に必要な接続先を makiba は読み取れませんでした
+setup.note.cut	GitHub のファイル一覧が途中で切れたため、読んでいないファイルがあります
+setup.note.more	ビルドやテストが、makiba に見えないものを取得する可能性があります
+setup.note.other_name	{repo} は登録済みのプロジェクト {x} です。別の名前を指定せずに準備し直してください
+setup.note.taken	名前 {x} は別のリポジトリが使っています。別の名前で準備し直してください
+setup.note.invalid	{x} はプロジェクト名にできません。別の名前で準備し直してください
+setup.note.changed	読み取った後に設定が変わりました。準備し直してください
+setup.note.fetching	プロジェクト {x} を複製しています

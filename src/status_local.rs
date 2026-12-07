@@ -104,6 +104,13 @@ pub fn read_here() -> Result<Value, String> {
     read(&crate::daemon::state_dir().join("state.db"))
 }
 
+/// The setup proposals the screen lists (Issue 1580, `daemon::door::setups`). `status` does not
+/// print them.
+pub fn setups(path: &Path) -> Result<Vec<Value>, String> {
+    let conn = open(path)?;
+    crate::daemon::door::setups(&conn).map_err(|e| format!("cannot read {}: {e}", path.display()))
+}
+
 /// Why a read of a pending merge entry gave no answer (Issue 1020): `state.db` could not be opened
 /// or read (`Unreadable`, which `makiba merge approve` answers `unavailable`), or it was read and the
 /// entry is not one to approve (`Refused`, answered `conflict`).

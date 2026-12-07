@@ -504,6 +504,11 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
     if !hand.is_empty() {
         model["hand_merges"] = json!(hand);
     }
+    // Issue 1580: only when a proposal is kept.
+    let setups = setups(&c);
+    if !setups.is_empty() {
+        model["setups"] = json!(setups);
+    }
     model
 }
 
@@ -1154,6 +1159,91 @@ fn typed_control(c: &Ctx, key: &str, mut confirm: Value) -> Value {
     let mut ctl = control(c, key, Value::Null);
     ctl["confirm"] = confirm;
     ctl
+}
+
+/// Issue 1580: the kept setup proposals (`setups`, `daemon::door::setups`), each with its
+/// reasons and notes in the words' language, and its approval while it can be applied.
+fn setups(c: &Ctx) -> Vec<Value> {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    arr(&c.st["setups"])
+        .iter()
+        .map(|s| {
+            let (repo, slug, read) = (text(&s["repo"]), str_of(&s["slug"]), &s["read"]);
+            let of_repo = [("repo", repo.clone()), ("x", text(&s["slug"]))];
+            let owner = (s["add_owner"] == true).then(|| {
+                let name = repo.split('/').next().unwrap_or("").to_ascii_lowercase();
+                let reason = c.w.fill("setup.owner", &[("x", name.clone())]);
+                json!({"name": name, "reason": reason})
+            });
+            let hosts: Vec<Value> = arr(&s["hosts"])
+                .iter()
+                .map(|h| {
+                    let reasons: Vec<String> = arr(&h["sources"])
+                        .iter()
+                        .map(|from| {
+                            let key = format!("setup.host.{}", text(&from["kind"]));
+                            let count = from["n"].as_u64().unwrap_or_default();
+                            c.w.fill(&key, &[("path", text(&from["path"])), n(count)])
+                        })
+                        .collect();
+                    json!({"host": h["host"], "reason": reasons.join("; ")})
+                })
+                .collect();
+            let mut notes = Vec::new();
+            if s["register"] == true {
+                notes.push(c.w.fill("setup.note.register", &of_repo));
+            } else if slug.is_some() {
+                notes.push(c.w.fill("setup.note.registered", &of_repo));
+            }
+            let had = text(&s["hosts_read"]);
+            if !had.is_empty() {
+                let list = had.split(',').collect::<Vec<_>>().join(", ");
+                notes.push(c.w.fill("setup.note.kept", &[("x", list)]));
+            }
+            for note in arr(&s["notes"]) {
+                let key = format!("setup.note.{}", text(&note["kind"]));
+                let vals = [
+                    ("repo", repo.clone()),
+                    ("x", text(&note["x"])),
+                    ("path", text(&note["path"])),
+                ];
+                notes.push(c.w.fill(&key, &vals));
+            }
+            let blocked = str_of(&s["blocked"]);
+            if let Some(why) = blocked {
+                notes.push(c.w.fill(&format!("setup.note.{why}"), &of_repo));
+            }
+            let approve = slug.filter(|_| blocked.is_none()).map(|slug| {
+                let mut ctl = control(c, "setup.approve", Value::Null);
+                ctl["confirm"] = json!({"act": "setup", "id": slug, "read_id": read});
+                ctl
+            });
+            json!({"repo": repo, "slug": slug, "read": read, "owner": owner, "hosts": hosts,
+                   "notes": notes, "approve": approve})
+        })
+        .collect()
+}
+
+/// Issue 1580: the line of a `setup` control, which waits for no typed text: `makiba setup <repo>
+/// --slug <slug> --read <read>` (without `--yes`, which the frame adds as for a range's approval).
+/// Given only when `kept` (`daemon::door::setups`) holds that read of that slug and it can be
+/// applied; the syntax of what it is built from is checked again. Otherwise null.
+pub fn setup_line(control: &Value, kept: &[Value]) -> Value {
+    let k = &control["confirm"];
+    let (Some("setup"), Some(slug), Some(read)) =
+        (str_of(&k["act"]), str_of(&k["id"]), k["read_id"].as_i64())
+    else {
+        return Value::Null;
+    };
+    let current = kept
+        .iter()
+        .find(|s| s["read"] == json!(read) && s["slug"] == json!(slug) && s["blocked"].is_null());
+    match current.and_then(|s| str_of(&s["repo"])) {
+        Some(repo) if repo_ok(repo) && slug_ok(slug) => {
+            json!(format!("makiba setup {repo} --slug {slug} --read {read}"))
+        }
+        _ => Value::Null,
+    }
 }
 
 /// The line of a control behind a typed confirmation (Issue 570), given only when `typed` equals

@@ -212,8 +212,9 @@ pub fn approval_key_main() -> ExitCode {
 }
 
 /// `makiba setup <OWNER/NAME> [--slug <slug>]` (Issue 1426): read in this process, the door
-/// called with the sender's key, the answer read from the terminal.
-pub fn setup_main(repo: &str, slug: Option<&str>) -> ExitCode {
+/// called with the sender's key, the answer read from the terminal. With `--read` (Issue 1580)
+/// that kept read is applied instead, and nothing is read from GitHub.
+pub fn setup_main(repo: &str, slug: Option<&str>, read: Option<i64>, yes: bool) -> ExitCode {
     if let Err(e) = sender_key() {
         eprintln!("makiba: usage: {e}");
         return exit(ErrorKind::Usage.exit_code());
@@ -235,7 +236,13 @@ pub fn setup_main(repo: &str, slug: Option<&str>) -> ExitCode {
     let gh = crate::daemon::gh::program();
     let mut input = std::io::stdin().lock();
     let mut out = std::io::stdout().lock();
-    match crate::daemon::setup::run(repo, slug, &gh, &mut door, &mut input, &mut out) {
+    let done = match (read, slug) {
+        (Some(read), Some(slug)) => {
+            crate::daemon::setup::apply_read(repo, slug, read, yes, &mut door, &mut input, &mut out)
+        }
+        _ => crate::daemon::setup::run(repo, slug, &gh, &mut door, &mut input, &mut out),
+    };
+    match done {
         Ok(()) => exit(EXIT_OK),
         Err((kind, e)) => {
             eprintln!("makiba: {}: {e}", kind.as_str());
@@ -718,13 +725,19 @@ pub enum Command {
         mode: Option<String>,
     },
     /// Read a GitHub repository and propose the owner, project and network hosts makiba needs;
-    /// apply them on one answer (Issue 1426).
+    /// apply them on one answer (Issue 1426), or the kept read `--read` (Issue 1580).
     Setup {
         /// OWNER/NAME of a GitHub repository.
         repo: String,
         /// The project's slug (default: the registered one, else the repository's name).
         #[arg(long)]
         slug: Option<String>,
+        /// Apply this kept read of the proposal, and nothing else; nothing is read from GitHub.
+        #[arg(long, requires = "slug")]
+        read: Option<i64>,
+        /// Apply the read without asking (its items are still printed).
+        #[arg(long, requires = "read")]
+        yes: bool,
     },
     /// Print the approval key's line for `.github/acceptance-approvers`; changes nothing.
     ApprovalKey {

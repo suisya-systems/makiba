@@ -395,6 +395,10 @@ The table is the English column of the wording table of 2.2: one key per thing s
 | `own.auto.*`, `own.auto_again.*` | the same five | A stop of line `auto_mode`; `auto_again` has `again`; the question as asked, with the whole step, stays in view | Answer card, `makiba status` | |
 | `own.permission.*` | the same five | An entry made from a worker's recognized prompt (kind `prompt`, Issue 1553); `{task}` is its task. Nothing of the worker's screen is added | Answer card, `makiba status` | |
 | `own.permission_unknown.*` | the same five | An entry of a prompt makiba does not recognize (kind `question` with `prompt_text`, Issue 1553), whose yes and no press no key; `{task}` is its task | Answer card, `makiba status` | |
+| `setup.approve` | Approve this repository | The control of a kept `setup` proposal (`model.setups`, Issue 1580): one press, no typed text, and the frame sends the line `screen confirm` gives | Repository card | |
+| `setup.owner` | The secretary may then register and fetch every repository of X | The owner the apply adds to `allowed_repo_owners` | Repository card | |
+| `setup.host.*` | why an address is needed | The sources of a host the apply adds to `network_hosts`: `npm`, `crates`, `git`, `rustup` | Repository card | |
+| `setup.note.*` | what else to know | The registration, the addresses that stay, what was not added or not read, and why there is no approval | Repository card | |
 
 ### 2.5 The visual system
 

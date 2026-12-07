@@ -1058,6 +1058,7 @@ fn run(
         Verb::Range => super::belt::range(w, actor, role, args),
         Verb::Review => review_allowance(w, actor, args),
         Verb::Restart => restart(w, actor),
+        Verb::Setup => setup_verb(w, actor, args),
         other => Err(internal(format!("{} is not built yet", other.as_str()))),
     }?;
     // A done report, a close, an escalation and a stop written for a recorded head free a slot:
@@ -4928,6 +4929,298 @@ fn required_checks(w: &StateWriter, actor: &str, action: &str, args: &Value) -> 
 /// project's expected set, in the open transaction.
 fn required_checks_refusal(w: &StateWriter, repo: &str) -> Result<Option<String>, DoorError> {
     super::required_checks::refusal(w.conn(), repo).map_err(internal)
+}
+
+// ---- the kept proposal (Issue 1580) ------------------------------------------------------------
+
+/// The kinds of note a proposal may hold.
+const SETUP_NOTES: &[&str] = &[
+    "other_name",
+    "taken",
+    "invalid",
+    "refused",
+    "unread",
+    "cut",
+    "more",
+];
+
+/// The newest proposal of each repository (compared ignoring case) that no `setup_applied` names,
+/// oldest first. Each is its record with `read`, its event's id.
+fn setup_kept(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
+    let mut q = conn
+        .prepare("SELECT id, payload_json FROM events WHERE kind = 'setup_proposed' ORDER BY id")?;
+    let rows = q.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    let mut newest: std::collections::BTreeMap<String, (i64, Value)> =
+        std::collections::BTreeMap::new();
+    for row in rows {
+        let (id, payload) = row?;
+        let mut record: Value = serde_json::from_str(&payload).unwrap_or_default();
+        record["read"] = id.into();
+        newest.insert(
+            super::setup::text(&record, "repo").to_ascii_lowercase(),
+            (id, record),
+        );
+    }
+    let mut out: Vec<(i64, Value)> = Vec::new();
+    for (id, record) in newest.into_values() {
+        let applied: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'setup_applied'
+                              AND json_extract(payload_json, '$.read') = ?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if !applied {
+            out.push((id, record));
+        }
+    }
+    out.sort_by_key(|(id, _)| *id);
+    Ok(out.into_iter().map(|(_, r)| r).collect())
+}
+
+/// The newest value of the setting, `""` when unset.
+fn setup_setting(conn: &Connection, project: &str, key: &str) -> rusqlite::Result<String> {
+    Ok(super::language::get(conn, project, key)?.unwrap_or_default())
+}
+
+/// Why the kept proposal can no longer be applied as it shows: `changed` (a setting it sets, or
+/// the registration it was built on, is another now) or `fetching` (its project is being
+/// fetched). The screen, its confirmation and the door's apply all ask this.
+fn setup_blocked(conn: &Connection, record: &Value) -> rusqlite::Result<Option<&'static str>> {
+    let repo = super::setup::text(record, "repo").to_ascii_lowercase();
+    let slug = super::setup::text(record, "slug");
+    let owners = setup_setting(conn, "", super::project::OWNERS_KEY)?;
+    let owners_differ = if record["add_owner"] == json!(true) {
+        owners != super::setup::text(record, "owners_read")
+    } else {
+        !super::setup::parts(&owners).contains(&super::setup::owner_of(record).as_str())
+    };
+    let hosts_differ = !super::setup::new_hosts(record).is_empty()
+        && setup_setting(conn, slug, super::project::HOSTS_KEY)?
+            != super::setup::text(record, "hosts_read");
+    if owners_differ || hosts_differ {
+        return Ok(Some("changed"));
+    }
+    if slug.is_empty() {
+        return Ok(None);
+    }
+    let register = record["register"] == json!(true);
+    let fetching: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM commands WHERE verb = 'project' AND status = 'accepted'
+                          AND json_extract(args_json, '$.slug') = ?1)",
+        [slug],
+        |r| r.get(0),
+    )?;
+    if register && fetching {
+        return Ok(Some("fetching"));
+    }
+    let mut q = conn.prepare(
+        "SELECT slug, origin_url FROM projects WHERE status = 'active' AND origin_url IS NOT NULL",
+    )?;
+    let projects = q
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let of_repo = |url: &str| super::triage::owner_repo_from_url(url).as_deref() == Some(&repo);
+    let registered = projects
+        .iter()
+        .find(|(_, url)| of_repo(url))
+        .map(|(s, _)| s.as_str());
+    let taken = projects.iter().any(|(s, url)| s == slug && !of_repo(url));
+    let differs = registered != (!register).then_some(slug) || (register && taken);
+    Ok(differs.then_some("changed"))
+}
+
+/// What the screen lists: each kept proposal that has something to apply, or a project name still
+/// to be chosen, with `blocked` ([`setup_blocked`], null when it can be applied).
+pub fn setups(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
+    let mut out = Vec::new();
+    for mut record in setup_kept(conn)? {
+        if super::setup::item_lines(&record).is_empty() && !record["slug"].is_null() {
+            continue;
+        }
+        record["blocked"] = json!(setup_blocked(conn, &record)?);
+        out.push(record);
+    }
+    Ok(out)
+}
+
+/// The record a `propose` keeps, built from the fields it knows, each checked: what `apply` writes
+/// comes from it alone, and repository text in it is escaped.
+fn setup_checked(args: &Value) -> Result<Value, DoorError> {
+    let bad = |what: &str| usage(format!("setup propose: {what}"));
+    let repo = super::setup::text(args, "repo");
+    if super::project::parse_repo(repo).is_none() {
+        return Err(bad("repo is OWNER/NAME of a GitHub repository"));
+    }
+    let slug = args["slug"].as_str();
+    if let Some(s) = slug {
+        plain_name("slug", s)?;
+    }
+    let flag = |k: &str| args[k].as_bool().ok_or_else(|| bad("a flag is missing"));
+    let (register, add_owner) = (flag("register")?, flag("add_owner")?);
+    let list = |k: &str| args[k].as_array().ok_or_else(|| bad("a list is missing"));
+    let mut hosts = Vec::new();
+    for h in list("hosts")? {
+        let host = super::setup::text(h, "host");
+        super::project::host_ok(host).map_err(usage)?;
+        let sources: Vec<Value> = h["sources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|s| {
+                let mut kept = super::setup::source(
+                    &super::setup::shown(super::setup::text(s, "kind")),
+                    &super::setup::shown(super::setup::text(s, "path")),
+                );
+                if let Some(n) = s["n"].as_u64() {
+                    kept["n"] = n.into();
+                }
+                kept
+            })
+            .collect();
+        hosts.push(json!({"host": host, "sources": sources}));
+    }
+    if slug.is_none() && (register || !hosts.is_empty()) {
+        return Err(bad("a project and its hosts need a slug"));
+    }
+    let mut notes = Vec::new();
+    for n in list("notes")? {
+        let kind = super::setup::text(n, "kind");
+        if !SETUP_NOTES.contains(&kind) {
+            return Err(bad("an unknown note"));
+        }
+        let mut note = json!({"kind": kind});
+        for k in ["x", "path"] {
+            if let Some(v) = n[k].as_str() {
+                note[k] = super::setup::shown(v).into();
+            }
+        }
+        notes.push(note);
+    }
+    Ok(json!({
+        "repo": repo,
+        "slug": slug,
+        "slug_why": args["slug_why"].as_str().map(super::setup::shown),
+        "register": register,
+        "add_owner": add_owner,
+        "owners_read": super::setup::shown(super::setup::text(args, "owners_read")),
+        "hosts_read": super::setup::shown(super::setup::text(args, "hosts_read")),
+        "hosts": hosts,
+        "notes": notes,
+    }))
+}
+
+/// The kept proposal `read` of the request's repository: `stale` when it is not the current one,
+/// `conflict` when the request names another slug or it can no longer be applied as it shows.
+fn setup_asked_read(w: &StateWriter, args: &Value) -> Result<Value, DoorError> {
+    let repo = super::setup::text(args, "repo");
+    let read = args["read"]
+        .as_i64()
+        .ok_or_else(|| usage("the argument read (a number) is missing"))?;
+    let again = format!("run makiba setup {} again", super::setup::shown(repo));
+    let record = setup_kept(w.conn())
+        .map_err(internal)?
+        .into_iter()
+        .find(|r| {
+            r["read"] == json!(read) && super::setup::text(r, "repo").eq_ignore_ascii_case(repo)
+        })
+        .ok_or_else(|| {
+            let repo = super::setup::shown(repo);
+            let why = format!("setup read {read} of {repo} is not current: {again}");
+            refuse(ErrorKind::Stale, why, "")
+        })?;
+    let conflict = |why: String| refuse(ErrorKind::Conflict, format!("{why}: {again}"), "");
+    if let Some(slug) = args["slug"].as_str()
+        && record["slug"] != json!(slug)
+    {
+        let slug = super::setup::shown(slug);
+        return Err(conflict(format!(
+            "setup read {read} is not of the slug {slug}"
+        )));
+    }
+    match setup_blocked(w.conn(), &record).map_err(internal)? {
+        Some("fetching") => Err(conflict(format!(
+            "project {} is being fetched already",
+            super::setup::text(&record, "slug")
+        ))),
+        Some(_) => Err(conflict(format!(
+            "settings changed since setup read {read} was made; nothing set"
+        ))),
+        None => Ok(record),
+    }
+}
+
+/// The door's `setup` (the person's alone: no other role lists the verb), in its transaction:
+/// `propose` keeps a record and answers its read number, `show` answers a current one, `apply`
+/// sets what it holds. An error rolls all of it back.
+fn setup_verb(w: &StateWriter, actor: &str, args: &Value) -> Response {
+    let event = |kind: &str, payload: &Value| {
+        w.append_event(&NewEvent {
+            kind,
+            actor: Some(actor),
+            payload: Some(payload),
+            ..Default::default()
+        })
+        .map_err(internal)
+    };
+    match super::setup::text(args, "action") {
+        "propose" => {
+            let read = event("setup_proposed", &setup_checked(args)?)?;
+            Ok(json!({"read": read}))
+        }
+        "show" => setup_asked_read(w, args),
+        "apply" => {
+            let record = setup_asked_read(w, args)?;
+            let (repo, slug) = (
+                super::setup::text(&record, "repo"),
+                super::setup::text(&record, "slug"),
+            );
+            if super::setup::item_lines(&record).is_empty() {
+                return Err(refuse(ErrorKind::Conflict, "nothing to apply", ""));
+            }
+            let set = |key: &str, project: Option<&str>, value: String, had: &str| {
+                let mut args = json!({"action": "set", "key": key, "value": value, "expect": had});
+                if let Some(p) = project {
+                    args["project"] = p.into();
+                }
+                config(w, actor, &args)
+            };
+            if record["add_owner"] == json!(true) {
+                let had = super::setup::text(&record, "owners_read");
+                let value = super::setup::with(had, &[&super::setup::owner_of(&record)]);
+                set(super::project::OWNERS_KEY, None, value, had)?;
+            }
+            if record["register"] == json!(true) {
+                let accepted: Response = Ok(super::project::accept(
+                    w,
+                    Role::Person,
+                    actor,
+                    slug,
+                    repo,
+                    None,
+                )?);
+                // The `project` command `makibad`'s fetch pass carries out.
+                let request = json!({"slug": slug, "repo": repo});
+                insert_command(w, actor, "project", &request, None, "accepted", &accepted)
+                    .ok_or_else(|| internal("the project command was not recorded"))?;
+            }
+            let new = super::setup::new_hosts(&record);
+            if !new.is_empty() {
+                let had = super::setup::text(&record, "hosts_read");
+                set(
+                    super::project::HOSTS_KEY,
+                    Some(slug),
+                    super::setup::with(had, &new),
+                    had,
+                )?;
+            }
+            let read = &record["read"];
+            event("setup_applied", &json!({"repo": repo, "read": read}))?;
+            Ok(json!({"repo": repo, "read": read}))
+        }
+        other => Err(usage(format!(
+            "action is propose, show or apply, not {other:?}"
+        ))),
+    }
 }
 
 // ---- the acceptance gate (Issue 47) ------------------------------------------------------------
