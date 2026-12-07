@@ -1015,10 +1015,13 @@ fn counted(c: &Ctx, key: &str, count: i64) -> String {
 }
 
 /// The CI of a merge entry: at its test commit, when it declares one, and at its head. Issue
-/// 1530: an entry of a repository without CI (`verdict` `no_ci`) says so instead.
+/// 1530: an entry of a repository without CI (`verdict` `no_ci`) says so instead, and one of a
+/// repository whose workflows only publish (`no_ci_publish`, Issue 1539) says what a yes also says.
 fn merge_ci(c: &Ctx, m: &Value) -> String {
-    if str_of(&m["verdict"]) == Some("no_ci") {
-        return c.w.get("merge.ci.none").to_string();
+    match str_of(&m["verdict"]) {
+        Some("no_ci") => return c.w.get("merge.ci.none").to_string(),
+        Some("no_ci_publish") => return c.w.get("merge.ci.publish").to_string(),
+        _ => {}
     }
     let result = |v: &Value| {
         c.w.get(match str_of(v) {
