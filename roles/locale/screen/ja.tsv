@@ -179,6 +179,7 @@ merge.ci.passed	成功
 merge.ci.running	実行中
 merge.ci.not_read	未確認
 merge.ci.none	CI なし: 動かして確かめたのは作業者だけ
+merge.ci.publish	CI なし: 動かして確かめたのは作業者だけ。承認すると、自動処理は公開するだけと認めたことにもなる
 merge.review.passed	レビュー合格: {a}、{b}、{c}
 merge.review.found	レビュー指摘: {a}、{b}、{c}
 merge.review.passed_only	レビュー合格
@@ -322,3 +323,13 @@ own.auto_again.if_yes	窓口が新しいタスクを始め、このタスクを�
 own.auto_again.if_no	作業を残したまま、タスクは止まったままになります。
 own.auto_again.recommend	推奨はありません。
 own.auto_again.why	止められた理由は、makiba には分かりません。
+own.permission.question	作業者が、作業中の一つの操作について許可を求めています（タスク {task}）。操作の内容はここには出ません。先に、その作業者の端末で要求の全文を確認してください。許可しますか?
+own.permission.if_yes	その操作を今回だけ許可します。それまでに要求が変わっていれば、何も押されません。
+own.permission.if_no	要求を取り消すキーを押します。その後の作業者の動きは、makiba は確認しません。それまでに要求が変わっていれば、何も押されません。
+own.permission.recommend	推奨はありません。
+own.permission.why	操作が安全かどうかは、makiba は判断しません。
+own.permission_unknown.question	作業者の端末に、makiba が対応していない形の許可の確認が出ています（タスク {task}）。ここで「はい」「いいえ」を答えても、確認への回答にはなりません。その作業者の端末で全文を読み、そこでご自身で答えてください。
+own.permission_unknown.if_yes	何も押されません。回答は作業者へのメッセージになるだけで、この質問は一覧から消え、確認は残ります。
+own.permission_unknown.if_no	「はい」と同じで、何も押されません。この質問は一覧から消え、作業者は待ち続けます。
+own.permission_unknown.recommend	ここでは、どちらも答えないでください。
+own.permission_unknown.why	makiba がキーを押すのは、形が分かる確認だけです。

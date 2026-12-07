@@ -894,19 +894,31 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         m.insert("issue".into(), issue);
         let parsed = PendingContext::lossy(stored.as_str().unwrap_or("{}"));
         m.insert("context".into(), context(&parsed, screen));
-        // Issue 1529: the question in plain words; never of an entry made from a screen. Issue
-        // 1533: of an entry makibad wrote itself, from the fixed words of its case.
-        let own = parsed.own(
-            m["id"].as_i64().unwrap_or_default(),
-            m["kind"].as_str().unwrap_or_default(),
-            m["question"].as_str().unwrap_or_default(),
-        );
-        let plain = match own {
-            Some(mut own) if !screen => {
-                crate::screen::own_words(&words, &mut own);
-                Some(own)
+        // Issue 1529: the question in plain words. Issue 1533: of an entry makibad wrote itself,
+        // from the fixed words of its case. Issue 1553: so is an entry made from a screen, a
+        // worker's prompt, recognized (kind `prompt`) or not; nothing of its screen goes in.
+        let fixed = if screen {
+            let case = if m["kind"] == "prompt" {
+                "permission"
+            } else {
+                "permission_unknown"
+            };
+            m["task_id"].as_str().map(
+                |task| json!({"fixed": {"case": case, "task": task}, "tests": [], "shown": []}),
+            )
+        } else {
+            parsed.own(
+                m["id"].as_i64().unwrap_or_default(),
+                m["kind"].as_str().unwrap_or_default(),
+                m["question"].as_str().unwrap_or_default(),
+            )
+        };
+        let plain = match fixed {
+            Some(mut fixed) => {
+                crate::screen::own_words(&words, &mut fixed);
+                Some(fixed)
             }
-            _ => parsed.plain().filter(|_| !screen),
+            None => parsed.plain().filter(|_| !screen),
         };
         m.insert("plain".into(), plain.unwrap_or(Value::Null));
         // Issue 1414: what `makiba merge approve` prints of a merge entry, read from its own

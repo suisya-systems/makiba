@@ -28,7 +28,7 @@ use crate::base::{Base, BaseError, State, Terminal};
 use crate::db::writer::{NewEvent, StateWriter};
 use crate::spec::{BODY_LIMIT, CUT_AT, WAKE_LINE};
 use rusqlite::params;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long after a push a turn start confirms it (a first proposal, spec section 8, probes P8).
@@ -45,6 +45,15 @@ const WAKE_AFTER_PUSH: f64 = 10.0;
 const WAKE_EVERY: f64 = 60.0;
 /// How many lines of the screen are read to find the prompt line.
 const SCREEN_LINES: usize = 12;
+/// How long a held message (Issue 1555) waits for a message that wakes its recipient before it
+/// goes by itself. A constant: no setting and no variable moves it.
+const HOLD_FOR: Duration = Duration::from_secs(30 * 60);
+/// The most bytes of one push that carries held messages; the channel takes 64 KiB.
+const BATCH_MAX: usize = 32 * 1024;
+/// True of a held message's `message_sent` payload, of the events row `e`.
+const HELD: &str = "COALESCE(json_extract(e.payload_json, '$.held'), 0)";
+/// The time of the events row `e`, in seconds since 1970.
+const WRITTEN: &str = "(julianday(e.occurred_at) - 2440587.5) * 86400.0";
 /// How long past the window a push is still looked at, for a monitor that is a little behind.
 const SETTLE_GRACE: Duration = Duration::from_secs(1);
 
@@ -91,6 +100,9 @@ pub struct Delivery {
     channel: Box<dyn Channel>,
     window: Duration,
     waiting: HashMap<String, InFlight>,
+    /// The other messages of a recipient's waiting push (Issue 1555): its turn start confirms
+    /// them too. Lost on a restart, as `waiting` is.
+    carried: HashMap<String, Vec<i64>>,
     retry_at: HashMap<String, Instant>,
     clock: Box<dyn Fn() -> SystemTime + Send>,
     agent: Option<Box<dyn Agent>>,
@@ -106,6 +118,21 @@ struct Due {
     sender: String,
     recipient: String,
     kind: String,
+    held: bool,
+    /// Held and younger than `HOLD_FOR`: it does not go by itself.
+    waits: bool,
+}
+
+/// Mark message `message`, which asks nothing of its recipient, as held (Issue 1555), in the
+/// transaction that stored it: it is pushed with the next message that is not held, or by itself
+/// after `HOLD_FOR`. The box returns it as any other.
+pub(super) fn hold(w: &StateWriter, message: i64) -> crate::db::Result<()> {
+    w.conn().execute(
+        "UPDATE events SET payload_json = json_set(payload_json, '$.held', json('true'))
+         WHERE id = (SELECT event_id FROM messages WHERE id = ?1)",
+        [message],
+    )?;
+    Ok(())
 }
 
 impl Delivery {
@@ -114,6 +141,7 @@ impl Delivery {
             channel,
             window: CONFIRM_WINDOW,
             waiting: HashMap::new(),
+            carried: HashMap::new(),
             retry_at: HashMap::new(),
             clock: Box::new(SystemTime::now),
             agent: None,
@@ -140,56 +168,82 @@ impl Delivery {
         self
     }
 
-    /// One pass: confirm what can be confirmed, then push what is due, oldest first.
+    /// One pass: confirm what can be confirmed, then push what is due, oldest first. A push to a
+    /// recipient takes its held messages along (Issue 1555), in one text.
     pub fn pass(&mut self, w: &StateWriter) -> crate::db::Result<()> {
         self.settle(w)?;
         // Only addressed messages with a ledger row that was never attempted.
-        let mut q = w.conn().prepare(
-            "SELECT m.id, m.event_id, m.sender, m.recipient, m.kind
+        let mut q = w.conn().prepare(&format!(
+            "SELECT m.id, m.event_id, m.sender, m.recipient, m.kind, {HELD},
+                    {HELD} AND {WRITTEN} > ?1
              FROM messages m JOIN event_deliveries d
                ON d.source_event_id = m.event_id AND d.recipient = m.recipient
              JOIN events e ON e.id = m.event_id
              WHERE d.status = 'pending' AND d.attempt = 0
                AND COALESCE(json_extract(e.payload_json, '$.typed'), 0) = 0
              ORDER BY m.id",
-        )?;
+        ))?;
+        let since = unix(&(self.clock)()) - HOLD_FOR.as_secs_f64();
         let due = q
-            .query_map([], |r| {
+            .query_map([since], |r| {
                 Ok(Due {
                     id: r.get(0)?,
                     event_id: r.get(1)?,
                     sender: r.get(2)?,
                     recipient: r.get(3)?,
                     kind: r.get(4)?,
+                    held: r.get(5)?,
+                    waits: r.get(6)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(q);
         let now = Instant::now();
-        for m in due {
+        // The messages that already went with an earlier push of this pass.
+        let mut gone = HashSet::new();
+        for m in &due {
             if now.elapsed() > PASS_BUDGET {
                 break;
             }
-            if !self.channel.reaches(&m.recipient)
+            if m.waits
+                || gone.contains(&m.id)
+                || !self.channel.reaches(&m.recipient)
                 || self.retry_at.get(&m.recipient).is_some_and(|t| now < *t)
             {
                 continue;
             }
             let (cursor, eligible) = snapshot(w, &m.recipient)?;
             // The body is read only for a message that is going out, not for a backlog.
-            let body: String =
-                w.conn()
-                    .query_row("SELECT body FROM messages WHERE id = ?1", [m.id], |r| {
-                        r.get(0)
-                    })?;
-            let text = wrap(m.id, &m.sender, &m.kind, &body);
+            let mut batch = vec![(m, wrapped(w, m)?)];
+            let mut size = batch[0].1.len();
+            for h in due.iter().filter(|h| {
+                h.held && h.id != m.id && h.recipient == m.recipient && !gone.contains(&h.id)
+            }) {
+                let text = wrapped(w, h)?;
+                size += text.len() + 1;
+                if size > BATCH_MAX {
+                    break;
+                }
+                batch.push((h, text));
+            }
+            batch.sort_by_key(|(h, _)| h.id);
+            let text = batch
+                .iter()
+                .map(|(_, t)| t.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
             let result = self
                 .channel
                 .push_keyed(&m.recipient, &text)
                 .and_then(|key| {
-                    w.record_push(m.event_id, &m.recipient)
-                        .map(|()| key)
-                        .map_err(|e| e.to_string())
+                    w.transaction(|w| {
+                        for (b, _) in &batch {
+                            w.record_push(b.event_id, &b.recipient)?;
+                        }
+                        Ok(())
+                    })
+                    .map(|()| key)
+                    .map_err(|e| e.to_string())
                 });
             let key = match result {
                 Ok(key) => key,
@@ -204,11 +258,17 @@ impl Delivery {
                     continue;
                 }
             };
+            gone.extend(batch.iter().map(|(b, _)| b.id));
             let pushed = Instant::now(); // the push is accepted: the window runs from here
             if eligible && !self.waiting.contains_key(&m.recipient) {
                 let spawn = launch_identity(w, key, &m.recipient)?;
+                let others = batch.iter().filter(|(b, _)| b.id != m.id);
+                self.carried.insert(
+                    m.recipient.clone(),
+                    others.map(|(b, _)| b.event_id).collect(),
+                );
                 self.waiting.insert(
-                    m.recipient,
+                    m.recipient.clone(),
                     InFlight {
                         event_id: m.event_id,
                         cursor,
@@ -231,15 +291,19 @@ impl Delivery {
         };
         let now = unix(&(self.clock)());
         // Pending, not typed: pushed (`attempt` > 0), or never pushed because there is no channel.
-        let mut q = w.conn().prepare(
+        // A held message never pushed wakes nobody until `HOLD_FOR` is over (Issue 1555).
+        let mut q = w.conn().prepare(&format!(
             "SELECT DISTINCT d.recipient, d.attempt FROM event_deliveries d
              JOIN messages m ON m.event_id = d.source_event_id AND m.recipient = d.recipient
              JOIN events e ON e.id = m.event_id
              WHERE d.status = 'pending' AND COALESCE(json_extract(e.payload_json, '$.typed'), 0) = 0
+               AND NOT (d.attempt = 0 AND {HELD} AND {WRITTEN} > ?1)
              ORDER BY d.recipient",
-        )?;
+        ))?;
         let rows = q
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .query_map([now - HOLD_FOR.as_secs_f64()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(q);
         let mut candidates: Vec<String> = Vec::new();
@@ -323,7 +387,10 @@ impl Delivery {
         let mut done = Vec::new();
         for (recipient, f) in &self.waiting {
             if turn_started(w, recipient, f, self.window)? {
-                w.confirm_push(f.event_id, recipient)?;
+                let others = self.carried.get(recipient).into_iter().flatten();
+                for event in std::iter::once(&f.event_id).chain(others) {
+                    w.confirm_push(*event, recipient)?;
+                }
                 done.push(recipient.clone());
             } else if f.pushed.elapsed() > self.window + SETTLE_GRACE {
                 done.push(recipient.clone());
@@ -331,6 +398,7 @@ impl Delivery {
         }
         for r in done {
             self.waiting.remove(&r);
+            self.carried.remove(&r);
         }
         Ok(())
     }
@@ -600,6 +668,16 @@ pub fn send_typed(
             "message {id}: the outcome of the send is not known: {e}"
         ))),
     }
+}
+
+/// The wrapped text of a due message, its body read now.
+fn wrapped(w: &StateWriter, m: &Due) -> crate::db::Result<String> {
+    let body: String =
+        w.conn()
+            .query_row("SELECT body FROM messages WHERE id = ?1", [m.id], |r| {
+                r.get(0)
+            })?;
+    Ok(wrap(m.id, &m.sender, &m.kind, &body))
 }
 
 /// A header value that cannot leave its quotes or its line.
