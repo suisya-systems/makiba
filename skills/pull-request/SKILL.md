@@ -121,9 +121,9 @@ For a pull request `makibad` follows, do nothing: it updates the branch itself w
 
 ## After the merge
 
-In this order, because `makibad` counts the raw notes when a close is recorded:
+A landing notice that says `makibad` closed the task asks for none of this: no note, no retro and no close (a skill candidate it fulfilled is still recorded, the curate skill). Otherwise, in this order, because `makibad` counts the raw notes when a close is recorded:
 
-1. Save the worker's raw note, if its report had one, and its `Lessons:` line as a use record, if its report had one (the curate skill).
+1. Save the worker's raw note, if its report had one, and its `Lessons:` line as a use record, if its report had one (the curate skill). A `[makiba] saved raw/<file>` line at the end of a report names what `makibad` saved already: do not save it again.
 2. Run the retro skill; it may save a note of its own.
 3. `close` the worker with mcp__makiba__close. It refuses while the worktree holds uncommitted changes or unpushed commits.
 

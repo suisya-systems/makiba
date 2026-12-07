@@ -274,6 +274,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.mode",
     "$.model",
     "$.new",
+    "$.nothing_open",
     "$.notified",
     "$.observed",
     "$.observed_at",
