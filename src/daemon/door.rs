@@ -5010,7 +5010,7 @@ fn setup_blocked(conn: &Connection, record: &Value) -> rusqlite::Result<Option<&
         [slug],
         |r| r.get(0),
     )?;
-    if register && fetching {
+    if fetching {
         return Ok(Some("fetching"));
     }
     let mut q = conn.prepare(
@@ -11323,5 +11323,14 @@ mod setup_registration {
         assert_eq!(blocked("acme/shop", "new", true), Some("changed"));
         assert_eq!(blocked("acme/tool", "abc", true), Some("changed"));
         assert_eq!(blocked("acme/tool", "tool", true), None);
+        // A project being fetched takes no approval, registered already or not.
+        conn.execute_batch(
+            "INSERT INTO commands VALUES ('project', 'accepted', '{\"slug\":\"abc\"}'),
+                                         ('project', 'accepted', '{\"slug\":\"tool\"}');",
+        )
+        .unwrap();
+        assert_eq!(blocked("acme/shop", "abc", false), Some("fetching"));
+        assert_eq!(blocked("acme/tool", "tool", true), Some("fetching"));
+        assert_eq!(blocked("acme/shop", "zed", false), None);
     }
 }
