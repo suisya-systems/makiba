@@ -4878,10 +4878,9 @@ struct GateRows {
     no_ci: NoCiRows,
 }
 
-/// Issue 1530: the conditions of a repository without CI that `state.db` answers. The watch
-/// result and `had_ci` are read again when the verdict is recorded; a difference there is "ask
-/// again" for a verdict `no_ci`.
-#[derive(Default)]
+/// Issue 1530: the conditions of a repository without CI that `state.db` answers. All are read
+/// again when the verdict is recorded; a difference there is "ask again" for a verdict `no_ci`.
+#[derive(Default, PartialEq)]
 struct NoCiRows {
     /// The newest watch result of the PR (`ci_completed` or `ci_watch_failed`): its kind, head
     /// and reason.
@@ -4980,12 +4979,8 @@ fn changed_while_gate_ran(
 ) -> Option<&'static str> {
     if now.latest_ci != rows.latest_ci {
         Some("the PR's CI result changed while the gate ran; ask again")
-    } else if v.result == "no_ci"
-        && (now.no_ci.watch != rows.no_ci.watch || now.no_ci.had_ci != rows.no_ci.had_ci)
-    {
-        Some(
-            "the PR's CI watch result or the CI recorded for the repository changed while the gate ran; ask again",
-        )
+    } else if v.result == "no_ci" && now.no_ci != rows.no_ci {
+        Some("what the records say of CI for the repository changed while the gate ran; ask again")
     } else if rows.pin.is_none()
         && let Some(p) = &now.pin
         && Some(&p.digest) != v.manifest_digest.as_ref()
