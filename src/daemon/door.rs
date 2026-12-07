@@ -332,6 +332,7 @@ pub fn has_tool(v: Verb) -> bool {
             | Verb::Pass
             | Verb::Restart
             | Verb::Setup
+            | Verb::Upgrade
     )
 }
 

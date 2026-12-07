@@ -21,4 +21,5 @@ pub mod status_local;
 pub mod stop_pass;
 pub mod transport;
 pub mod up;
+pub mod upgrade;
 pub mod work_discovery;

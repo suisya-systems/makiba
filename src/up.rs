@@ -30,6 +30,10 @@ use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: makiba up [--no-secretary]\n";
 
+/// What `up` says when it started `makibad` itself. The `makiba upgrade` of an older release reads
+/// this line of a newer one's `up`, so it keeps its words.
+pub(crate) const STARTED: &str = "makibad: started";
+
 /// The base's own terminal variables (spec section 6.4).
 const BASE_VARS: &[&str] = &[
     "HC_SESSION",
@@ -692,7 +696,7 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
             );
         }
         start_daemon(&dir, secretary)?;
-        println!("makibad: started");
+        println!("{STARTED}");
         println!(
             "secretary: {} (see makiba status)",
             if secretary {
