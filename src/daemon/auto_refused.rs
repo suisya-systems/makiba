@@ -16,6 +16,10 @@
 //! stop frees the slot and lets the run park with its work kept, and `HELD` keeps it parked after
 //! a no. Only the person's yes sends the worker back to the same step (`door::auto_mode_refusal`),
 //! and auto mode then judges it again.
+//!
+//! The same step refused again after that yes (Issue 1500, `again`) is not offered a third try: the
+//! stop asks whether to end the task and build it again as a new one. Its yes goes to the
+//! secretary, never to the worker, and the run stays held until it is closed.
 
 use super::belt::{Stop, stop};
 use crate::db::Result;
@@ -30,12 +34,16 @@ pub const REPORT: &str = "Auto mode refused:";
 /// The stop's line (`pending.context_json` `stop_line`).
 pub const LINE: &str = "auto_mode";
 
-/// A run `r` is held: its newest entry of line `LINE` waits for the person, or was answered no.
-pub const HELD: &str = "coalesce((SELECT hp.status = 'escalated'
+/// A run `r` is held: its newest entry of line `LINE` waits for the person or was answered no, or
+/// any of its entries that ask whether to end the task was answered yes (Issue 1500).
+pub const HELD: &str = "(coalesce((SELECT hp.status = 'escalated'
                             OR (hp.status = 'answered' AND hp.answer = 'no')
      FROM pending hp WHERE hp.run_id = r.id
        AND json_extract(hp.context_json, '$.stop_line') = 'auto_mode'
-     ORDER BY hp.id DESC LIMIT 1), 0)";
+     ORDER BY hp.id DESC LIMIT 1), 0)
+   OR EXISTS (SELECT 1 FROM pending he WHERE he.run_id = r.id
+       AND he.status = 'answered' AND he.answer = 'yes'
+       AND json_extract(he.context_json, '$.again') = 1))";
 
 pub struct AutoRefused {
     dir: PathBuf,
@@ -53,6 +61,11 @@ struct Refusal {
 impl Refusal {
     fn text(&self, field: &str) -> &str {
         self.v[field].as_str().unwrap_or_default()
+    }
+
+    /// Whether `o` is a refusal of the same step.
+    fn same_step(&self, o: &Refusal) -> bool {
+        self.text("tool") == o.text("tool") && self.text("step") == o.text("step")
     }
 
     /// Whether `said` is this step, whole.
@@ -130,9 +143,7 @@ fn named<'a>(refusals: &[&'a Refusal], said: &str) -> Option<&'a Refusal> {
         fit = refusals.iter().copied().filter(|r| part(r)).collect();
     }
     let last = *fit.last()?;
-    fit.iter()
-        .all(|r| r.text("tool") == last.text("tool") && r.text("step") == last.text("step"))
-        .then_some(last)
+    fit.iter().all(|r| r.same_step(last)).then_some(last)
 }
 
 impl AutoRefused {
@@ -322,7 +333,10 @@ fn stops(w: &StateWriter, run: i64, task: &str, range: Option<i64>, newest: i64)
             continue;
         }
         let pending = match range {
-            Some(range) => Some(write_stop(w, range, task, message, r)?),
+            Some(range) => {
+                let again = again(w, &refusals, &stopped, r)?;
+                Some(write_stop(w, range, task, message, r, again)?)
+            }
             None => {
                 super::door::notice(w, crate::spec::AGENT_SECRETARY, task, &kept(task))?;
                 None
@@ -362,9 +376,10 @@ fn stopped_event(
     Ok(())
 }
 
-/// The question, with the whole step in front of the person: in it, or below it when it has more
-/// lines than one. A control character is shown escaped, so that a terminal hides nothing.
-fn question(task: &str, r: &Refusal) -> String {
+/// The question, which asks `ask` of a step refused, or refused `again`, with the whole step in
+/// front of the person: in it, or below it when it has more lines than one. A control character is
+/// shown escaped, so that a terminal hides nothing.
+fn question(task: &str, r: &Refusal, again: bool, ask: &str) -> String {
     let mut step = String::new();
     for c in r.text("step").trim().chars() {
         if c.is_control() && c != '\n' && c != '\t' {
@@ -378,13 +393,77 @@ fn question(task: &str, r: &Refusal) -> String {
     } else {
         (step.as_str(), String::new())
     };
+    let after = if again { " again after your yes" } else { "" };
     format!(
-        "Auto mode refused a step of task {task}: {}: {shown}. Should the worker try the same step once more?{below}",
+        "Auto mode refused a step of task {task}{after}: {}: {shown}. {ask}{below}",
         r.text("tool")
     )
 }
 
-fn write_stop(w: &StateWriter, range: i64, task: &str, message: i64, r: &Refusal) -> Result<i64> {
+/// Whether `r` refuses a step again (Issue 1500): the step of a refusal whose stop, one of
+/// `stopped`, the person answered yes before `r`.
+fn again(w: &StateWriter, refusals: &[Refusal], stopped: &[Value], r: &Refusal) -> Result<bool> {
+    for s in stopped {
+        let same = refusals
+            .iter()
+            .any(|o| o.v["tool_use_id"] == s["tool_use_id"] && o.same_step(r));
+        let Some(pending) = s["pending_id"].as_i64().filter(|_| same) else {
+            continue;
+        };
+        let yes: bool = w.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM pending WHERE id = ?1 AND status = 'answered'
+                              AND answer = 'yes' AND answered_at < ?2)",
+            params![pending, r.at],
+            |q| q.get(0),
+        )?;
+        if yes {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a design of `task` was answered yes.
+fn design_approved(w: &StateWriter, task: &str) -> Result<bool> {
+    Ok(w.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM pending p JOIN runs r ON r.id = p.run_id
+                        WHERE r.task_id = ?1 AND p.status = 'answered' AND p.answer = 'yes'
+                          AND json_extract(p.context_json, '$.kind') = 'design')",
+        [task],
+        |q| q.get(0),
+    )?)
+}
+
+fn write_stop(
+    w: &StateWriter,
+    range: i64,
+    task: &str,
+    message: i64,
+    r: &Refusal,
+    again: bool,
+) -> Result<i64> {
+    // The owner's decision: the door refuses the operator's answer (Issue 1201).
+    let mut more = json!({"owner": true});
+    let (ask, if_yes) = if again {
+        more["again"] = json!(true);
+        let (end, what) = if design_approved(w, task)? {
+            ("build the approved design again", "the approved design")
+        } else {
+            ("start its work again", "the same work")
+        };
+        (
+            format!("End this task and {end} as a new task?"),
+            format!(
+                "The secretary starts a new task for {what} and closes this one; its kept work is removed. No permission changes: auto mode judges the new task afresh and may refuse it too. It is not started a third time by itself."
+            ),
+        )
+    } else {
+        (
+            "Should the worker try the same step once more?".into(),
+            "The worker runs the same step once; auto mode judges it again and may refuse it again."
+                .into(),
+        )
+    };
     let (id, _) = stop(
         w,
         &Stop {
@@ -392,18 +471,17 @@ fn write_stop(w: &StateWriter, range: i64, task: &str, message: i64, r: &Refusal
             task: Some(task),
             line: LINE,
             key: format!("{LINE}:{task}:{message}"),
-            question: question(task, r),
+            question: question(task, r, again, &ask),
             background: format!(
                 "Claude Code's auto mode refused it with the reason {}; makiba does not know more. The work is kept as it is and the rest of the range goes on.",
                 r.text("reason")
             ),
-            if_yes: "The worker runs the same step once; auto mode judges it again and may refuse it again.".into(),
+            if_yes,
             if_no: "The task stays held with its work kept.".into(),
             recommend: "None: makiba cannot tell why it was refused.",
             why: "The refusal names only its kind.",
             recommend_answer: "none",
-            // The owner's decision: the door refuses the operator's answer (Issue 1201).
-            more: json!({"owner": true}),
+            more,
         },
     )?;
     Ok(id)

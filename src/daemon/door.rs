@@ -105,6 +105,18 @@ fn auto_mode_entry(c: &Connection, id: i64) -> rusqlite::Result<bool> {
     )
 }
 
+/// Whether a yes to pending entry `id`, of a step auto mode refused, is kept from the worker
+/// (Issue 1500): the entry asks whether to end the task, or one that does was answered yes.
+fn auto_mode_ends(c: &Connection, id: i64) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pending p JOIN pending e ON e.run_id = p.run_id
+                        WHERE p.id = ?1 AND json_extract(e.context_json, '$.again') = 1
+                          AND (e.id = p.id OR (e.status = 'answered' AND e.answer = 'yes')))",
+        [id],
+        |r| r.get(0),
+    )
+}
+
 /// Issue 1473: why `role` may not answer or withdraw the entry `args` names, of a step auto mode
 /// refused, or `None`: only the person does, and never typed into the worker's terminal, where the
 /// answer would enter the session as the person's own words. (The operator is refused by the
@@ -1721,7 +1733,9 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
             "tell the person the entry's id; they approve or refuse it in their shell",
         ));
     }
-    // Issue 1473: a yes to a step auto mode refused goes to its worker, also after a no.
+    // Issue 1473: a yes to a step auto mode refused goes to its worker, also after a no. Issue
+    // 1500: a yes to ending the task goes to the secretary, so that the worker never reads it as
+    // leave to run the step.
     let retry = answer == "yes" && auto_mode_entry(w.conn(), id).map_err(internal)?;
     let was_no = || -> Result<bool, DoorError> {
         w.conn()
@@ -1748,7 +1762,8 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
     // A stop makibad wrote itself (a gate refusal, a budget; belt.md section 5) is answered to
     // the secretary, who acts on it; it may be a stop of a whole range, with no task. So is an
     // entry `makiba up` wrote for the person (Issue 664, `up_needs_person`), which has no run.
-    if belt_stop && kind == "question" && !retry {
+    let to_worker = retry && !auto_mode_ends(w.conn(), id).map_err(internal)?;
+    if belt_stop && kind == "question" && !to_worker {
         return Ok(Some(Question {
             id,
             answer: answer.to_string(),
