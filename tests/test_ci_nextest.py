@@ -1,6 +1,6 @@
 """The tests job and the workers run the suite under cargo-nextest (Issue 642).
 
-The tests job of `.github/workflows/ci.yml` installs the pinned cargo-nextest with
+The tests-shard job of `.github/workflows/ci.yml` (Issue 1597) installs the pinned cargo-nextest with
 `scripts/install-nextest.sh` and runs the suite with `cargo nextest run --locked --no-fail-fast`,
 plus `cargo test --locked --doc` (nextest runs no doctests). `skills/delegate/SKILL.md`'s guidance
 on the brief names `cargo nextest run`, so a worker is told to run the suite under it.
@@ -19,7 +19,7 @@ DOCTESTS = "cargo test --locked --doc"
 
 
 def runs_of_the_tests_job():
-    job = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["tests"]
+    job = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["tests-shard"]
     return [s["run"] for s in job.get("steps", []) if "run" in s]
 
 

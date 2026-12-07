@@ -1,9 +1,9 @@
-# cargo-nextest profiles (#485, docs/design/real-base-speed.md option B1; #642). The tests job of
-# .github/workflows/ci.yml and a worker's local run use the default profile; the real-base job uses
-# `ci`; a worker's local run uses `worker`. Every profile inherits the default profile's settings
-# and overrides.
+# cargo-nextest profiles (#485, docs/design/real-base-speed.md option B1; #642). The jobs of
+# .github/workflows/ci.yml use `suite` (tests-shard) and `ci` (real-base-shard); a local run uses the
+# default profile and a worker's local run `worker`. Every profile inherits the default profile's
+# settings and overrides.
 
-# The tests job's suite: every test in a process of its own, one per core
+# A local run's suite, and `suite`'s: every test in a process of its own, one per core
 # across all binaries (cargo test runs the test executables one after another).
 [profile.default]
 # A flaky test stays red: it is named and fixed in an Issue of its own, never retried.
@@ -26,7 +26,13 @@ threads-required = 4
 [profile.worker]
 default-filter = "not test(/^unix_socket::/)"
 
-# The real-base job's suite: eight at once across all binaries.
+# The tests-shard jobs' suite (#1597): the default profile with a JUnit report, from which the
+# `tests` job reads that every test ran in exactly one shard. Written to
+# target/nextest/suite/junit.xml.
+[profile.suite.junit]
+path = "junit.xml"
+
+# The real-base-shard jobs' suite: eight at once across all binaries.
 [profile.ci]
 test-threads = 8
 retries = 0
@@ -34,8 +40,8 @@ fail-fast = false
 slow-timeout = { period = "60s", terminate-after = 5 }
 final-status-level = "slow"
 
-# Per-test durations of every run; the job reads real_base_wire's events test from it and keeps
-# the file as an artifact. Written to target/nextest/ci/junit.xml.
+# Per-test durations of every run; each shard keeps the file as an artifact, and the real-base job
+# reads real_base_wire's events test from them. Written to target/nextest/ci/junit.xml.
 [profile.ci.junit]
 path = "junit.xml"
 
