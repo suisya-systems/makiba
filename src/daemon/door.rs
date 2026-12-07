@@ -6644,6 +6644,11 @@ fn language_subject(question: &str) -> Option<(String, i64)> {
 /// The pending entry that approves `question` on the run of `task` (Issue 339): the newest
 /// answered entry of that question there decides, and it approves only when the person answered
 /// it yes with their own key (a relayed answer is the secretary's).
+/// Issue 1521: the newest by the door's own record of what answered it (the `answer`, or the
+/// `pending escalate` at which makibad answered a design itself), never by `answered_at`: a wall
+/// clock that steps back would put the person's older yes over their newer no. Nor by the entry's
+/// id: two entries of one question may be answered in either order. An answered entry with no such
+/// record counts as the newest.
 fn language_approval(
     w: &StateWriter,
     task: Option<&str>,
@@ -6658,7 +6663,12 @@ fn language_approval(
             "SELECT p.id, p.answer, p.answered_by FROM pending p JOIN runs r ON r.id = p.run_id
              WHERE r.task_id = ?1 AND p.kind = 'question' AND p.status = 'answered'
                AND p.question = ?2
-             ORDER BY p.answered_at DESC, p.id DESC LIMIT 1",
+             ORDER BY (SELECT max(c.id) FROM commands c
+                        WHERE c.status IN ('accepted', 'done')
+                          AND (c.verb = 'answer' OR (c.verb = 'pending'
+                               AND json_extract(c.args_json, '$.action') = 'escalate'))
+                          AND json_extract(c.args_json, '$.id') = p.id) DESC NULLS FIRST,
+                      p.id DESC LIMIT 1",
             params![task, question],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
