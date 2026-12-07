@@ -315,9 +315,60 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
     v["next_work"] = next_work(&conn).map_err(sql)?;
     let (build, behind) = build_behind(&conn);
     v["makibad"]["build_commit"] = json!(build);
+    let words = shown_issue_words(&conn, &v).map_err(sql)?;
+    if !words.is_empty() {
+        v["issue_words"] = json!(words);
+    }
     v["makibad"]["behind"] = behind.unwrap_or(Value::Null);
     Mask::new(&conn).value(&mut v);
     Ok(v)
+}
+
+/// The lookup of an Issue's words (Issue 1532) for the person's command, which uses no module of
+/// `makibad` that opens the database.
+pub use crate::daemon::language::issue_words;
+
+/// Issue 1532: the words of the Issues this read names, in every language written.
+fn shown_issue_words(conn: &Connection, read: &Value) -> rusqlite::Result<Vec<Value>> {
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let projects = list(&read["projects"]);
+    let repo_of = |slug: &Value| {
+        projects
+            .iter()
+            .find(|p| p["slug"] == *slug)
+            .map_or(Value::Null, |p| p["repo"].clone())
+    };
+    let mut named = std::collections::HashSet::new();
+    let mut name = |repo: &Value, issue: &Value| {
+        if let (Some(r), Some(n)) = (repo.as_str(), issue.as_i64()) {
+            named.insert((r.to_lowercase(), n));
+        }
+    };
+    for key in ["candidates", "left_out"] {
+        for k in list(&read["next_work"][key]) {
+            name(&k["repo"], &k["issue"]);
+        }
+    }
+    for g in list(&read["ranges"]) {
+        let repo = repo_of(&g["project"]);
+        for key in ["candidates", "items"] {
+            for k in list(&g[key]) {
+                name(&repo, &k["issue"]);
+            }
+        }
+    }
+    for r in list(&read["runs"]) {
+        name(&repo_of(&r["project"]), &r["issue"]);
+    }
+    for p in list(&read["pending"]) {
+        name(&p["issue"]["repo"], &p["issue"]["number"]);
+    }
+    let mut words = crate::daemon::language::all_issue_words(conn)?;
+    words.retain(|w| {
+        let repo = w["repo"].as_str().unwrap_or_default().to_lowercase();
+        named.contains(&(repo, w["issue"].as_i64().unwrap_or_default()))
+    });
+    Ok(words)
 }
 
 /// The mode of this process's environment, as the gate reads it.
@@ -894,6 +945,12 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
             merge["hand"] = json!(true);
             merge["cause"] = json!(parsed.cause());
         }
+        // Issue 1552: what stays in view of a merge entry in plain words.
+        if merge.is_object()
+            && let Some(plain) = m.get_mut("plain").filter(|p| p["fixed"].is_object())
+        {
+            plain["shown"] = json!(merge_shown(&words, &merge));
+        }
         m.insert("merge".into(), merge);
         // The stop it is (belt.md 7): words `makibad` writes, never a screen's, so also printed
         // for an entry made from a screen.
@@ -911,6 +968,34 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         );
     }
     Ok(out)
+}
+
+/// The lines a merge entry's plain words keep in view (Issue 1552), from its `merge` object: the
+/// pull request's title when one is recorded; then why it must be merged by hand (the secretary's
+/// own line for `told`), or else how many warnings there are, when there are any.
+fn merge_shown(words: &crate::screen::Words, merge: &Value) -> Vec<String> {
+    let mut lines: Vec<String> = merge["title"]
+        .as_str()
+        .map(String::from)
+        .into_iter()
+        .collect();
+    if merge["hand"] == true {
+        match merge["cause"].as_str() {
+            Some("told") => lines.extend(merge["reason"].as_str().map(String::from)),
+            Some(cause) => lines.push(words.get(&format!("hand.{cause}"))),
+            None => {}
+        }
+        return lines;
+    }
+    let count = merge["warnings"].as_array().map_or(0, Vec::len);
+    if count > 0 {
+        let form = if count == 1 { "one" } else { "many" };
+        lines.push(words.fill(
+            &format!("merge.warnings.{form}"),
+            &[("n", count.to_string())],
+        ));
+    }
+    lines
 }
 
 /// What a merge entry's `merge` object holds beside its context: `verdict` (Issue 1414) of the
@@ -1372,11 +1457,26 @@ fn next_text(conn: &Connection) -> String {
             Some(id) => format!("{id} {}", s(&c["clause_heading"])),
             None => "names no clause".into(),
         };
+        // Issue 1532: the person's own title of it, when there is one.
+        let mut words = json!(crate::daemon::language::all_issue_words(conn).unwrap_or_default());
+        Mask::new(conn).value(&mut words);
+        let language = crate::daemon::language::conversation_language(conn)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let title = crate::daemon::language::issue_words(
+            words.as_array().map_or(&[], Vec::as_slice),
+            &language,
+            &s(&c["repo"]),
+            c["issue"].as_i64().unwrap_or_default(),
+            &s(&c["title"]),
+        )
+        .map_or(&c["title"], |w| &w["title"]);
         line.push_str(&format!(
             "; recommended {}#{} {} ({clause})",
             s(&c["repo"]),
             c["issue"],
-            s(&c["title"])
+            s(title)
         ));
     }
     line.push('\n');

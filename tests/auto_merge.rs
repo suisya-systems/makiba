@@ -524,24 +524,19 @@ fn a_held_pull_request_gets_none_until_the_hold_is_lifted() {
 }
 
 #[test]
-fn a_hold_ends_when_a_head_is_recorded_after_it() {
+fn a_hold_stays_when_a_head_is_recorded_after_it() {
     let c = Case::new("rehead");
     c.hold().unwrap_or_else(|e| panic!("hold: {e:?}"));
-    // The same head recorded again after the hold (a head A, then B, then A again ends there).
+    // A head recorded after the hold (Issue 1556: the hold stays until it is lifted).
     c.append(
         "fix_pushed",
         json!({"repo": c.repo, "pr": 7, "head_oid": c.head, "task_id": "t1"}),
     );
     let mut m = AutoMerge::new(Arc::clone(&c.door), Duration::ZERO);
-    c.passes_until(&mut m, |c| !c.events("merge_auto_requested").is_empty());
-    assert_eq!(
-        c.makibad_requests(),
-        ["accepted"],
-        "{:?}",
-        c.merge_requests()
-    );
-    // No hold stands to lift.
-    assert!(c.lift().is_err());
+    c.more_passes(&mut m, 5);
+    assert!(c.makibad_requests().is_empty(), "{:?}", c.merge_requests());
+    // The hold still stands to lift.
+    c.lift().unwrap_or_else(|e| panic!("lift: {e:?}"));
 }
 
 // ---- 4. a stop of the gate -------------------------------------------------------------------

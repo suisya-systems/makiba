@@ -180,6 +180,7 @@ merge.ci.running	実行中
 merge.ci.not_read	未確認
 merge.ci.none	CI なし: 動かして確かめたのは作業者だけ
 merge.ci.publish	CI なし: 動かして確かめたのは作業者だけ。承認すると、自動処理は公開するだけと認めたことにもなる
+setup.no_ci	このリポジトリには CI が見つかりませんでした。変更は毎回、別の AI が確認し、あなたが「はい」と答えてから取り込みます。CI の追加は makiba に頼めます。
 merge.review.passed	レビュー合格: {a}、{b}、{c}
 merge.review.found	レビュー指摘: {a}、{b}、{c}
 merge.review.passed_only	レビュー合格
@@ -351,3 +352,14 @@ setup.note.taken	名前 {x} は別のリポジトリが使っています。別�
 setup.note.invalid	{x} はプロジェクト名にできません。別の名前で準備し直してください
 setup.note.changed	読み取った後に設定が変わりました。準備し直してください
 setup.note.fetching	プロジェクト {x} を複製しています
+own.merge.question	{pr} をマージしますか?
+own.merge.if_yes	makiba がもう一度確認してから、マージするか GitHub のマージキューに入れます。確認で新しい指摘が出た場合や、確認か GitHub で断られた場合は、何もマージされません。
+own.merge.if_no	何もマージされません。窓口には、指示がない限りこのバージョンについて改めて尋ねないよう伝えます。断るには: {cmd}
+own.merge.if_no_screen	何もマージされません。窓口には、指示がない限りこのバージョンについて改めて尋ねないよう伝えます。
+own.merge_sign.question	{pr} を署名つきでマージしますか?
+own.merge_sign.if_yes	変更の内容上、必須の確認の一つに合格できなかったため、承認用の鍵で署名します。その後、窓口が確認をやり直させ、合格すれば、改めて尋ねることなくマージできるようになります。署名がもう必要ないと makiba が判断した場合は、承認するとすぐにマージされます。
+own.merge_sign.if_no	何もマージされません。窓口には、指示がない限りこのバージョンについて改めて尋ねないよう伝えます。断るには: {cmd}
+own.merge_sign.if_no_screen	何もマージされません。窓口には、指示がない限りこのバージョンについて改めて尋ねないよう伝えます。
+own.hand.question	{pr} はご自身で GitHub でマージしてください。
+own.hand.if_yes	マージすれば自動で次に進みます。
+own.hand.if_no	何もマージされません。この依頼には回答できません。この変更を取り込まない場合は、窓口に伝えてください。

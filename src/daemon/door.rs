@@ -696,10 +696,25 @@ impl Door {
             Verb::Peek => {
                 peeked.unwrap_or_else(|| Err(internal("peek is read by the door's handle")))
             }
-            _ => run(&w, &self.agent, &actor, role, v, &args, base_merge),
+            _ => run(
+                &w,
+                &self.agent,
+                &actor,
+                role,
+                v,
+                &args,
+                base_merge,
+                &mut undo,
+            ),
         };
         if r.is_err() && w.rollback().is_ok() {
             let _ = begin_as(&w, &label);
+        }
+        // A report refused after its notes were saved leaves none of them (Issue 1557).
+        if r.is_err() && v == Verb::Report {
+            for (path, _) in &undo {
+                let _ = std::fs::remove_file(path);
+            }
         }
         // A saved note is a file outside the transaction: it goes when its record does.
         let unsave = || {
@@ -1013,6 +1028,7 @@ fn run(
     v: Verb,
     args: &Value,
     base_merge: bool,
+    undo: &mut Vec<(PathBuf, Option<Vec<u8>>)>,
 ) -> Response {
     let r = match v {
         // Its Issue is read before the transaction (Issue 317): `handle` calls `dispatch`.
@@ -1031,7 +1047,7 @@ fn run(
             let id = store_message(w, actor, to, "message", None, text)?;
             Ok(json!({"id": id}))
         }
-        Verb::Report => report(w, actor, role, args),
+        Verb::Report => report_saving(w, actor, role, args, undo),
         Verb::Suite => suite(w, actor, role, args),
         Verb::Close => close(w, actor, role, args),
         Verb::Show => show(w, actor, args),
@@ -3154,7 +3170,131 @@ fn message_row(
     store()
 }
 
+/// What a worker's done report hands makibad (Issue 1557): its lesson note with its topic, its
+/// `Lessons:` line, and whether it declares nothing left open.
+struct Handed<'a> {
+    note: Option<(&'a str, &'a str)>,
+    lessons: Option<&'a str>,
+    nothing_open: bool,
+}
+
+/// Read and check `Handed` from a report's arguments: only a worker's done may give any of them,
+/// and a report that declares nothing open may not leave its note or its `Lessons:` line in the
+/// text alone, where makibad would not save it.
+fn handed<'a>(
+    args: &'a Value,
+    role: Role,
+    state: &str,
+    text: &str,
+) -> Result<Handed<'a>, DoorError> {
+    let given = |name: &str| -> Result<Option<&'a str>, DoorError> {
+        match args.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(t)) => Ok(Some(t.as_str())),
+            Some(_) => Err(usage(format!("the argument {name} is text"))),
+        }
+    };
+    let (note, topic, lessons) = (given("note")?, given("note_topic")?, given("lessons")?);
+    let nothing_open = match args.get("nothing_open") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(usage("the argument nothing_open is true or false")),
+    };
+    let any = note.is_some() || topic.is_some() || lessons.is_some() || nothing_open.is_some();
+    if any && (role != Role::Worker || state != "done") {
+        return Err(usage(
+            "note, note_topic, lessons and nothing_open are of a worker's done report only",
+        ));
+    }
+    let note = match (note, topic) {
+        (None, None) => None,
+        (Some(note), Some(topic)) => {
+            kebab("note_topic", topic)?;
+            note_headings(note)?;
+            Some((note, topic))
+        }
+        _ => return Err(usage("note and note_topic are given together")),
+    };
+    if lessons.is_some_and(|l| !l.starts_with("Lessons:") || l.contains(['\n', '\r'])) {
+        return Err(usage("lessons is the report's one line starting Lessons:"));
+    }
+    let nothing_open = nothing_open == Some(true);
+    if nothing_open && note.is_none() && text.lines().any(|l| NOTE_HEADINGS.contains(&l.trim_end()))
+    {
+        return Err(usage(
+            "the text has a note: pass it as note with note_topic, or leave nothing_open out",
+        ));
+    }
+    if nothing_open && lessons.is_none() && text.lines().any(|l| l.starts_with("Lessons:")) {
+        return Err(usage(
+            "the text has a Lessons: line: pass it as lessons, or leave nothing_open out",
+        ));
+    }
+    Ok(Handed {
+        note,
+        lessons,
+        nothing_open,
+    })
+}
+
+/// Save what a done report handed over, through `note`: the lines to end its body with, and
+/// whether every save held. Each file saved is put in `undo`, for the door to remove when the
+/// report does not stand.
+fn save_handed(
+    w: &StateWriter,
+    actor: &str,
+    task: &str,
+    handed: &Handed,
+    undo: &mut Vec<(PathBuf, Option<Vec<u8>>)>,
+) -> (Vec<String>, bool) {
+    let used = handed.lessons.map(|line| {
+        let kept = "a use record (Issue 330)";
+        format!(
+            "## Facts\n{line}\n\n## Judgment\n{kept}\n\n## Grounds\n{kept}\n\n## Where it applies\n{kept}\n"
+        )
+    });
+    let notes = handed
+        .note
+        .into_iter()
+        .chain(used.as_deref().map(|text| (text, "lesson-use")));
+    let (mut lines, mut all) = (Vec::new(), true);
+    for (text, topic) in notes {
+        match note(
+            w,
+            actor,
+            &json!({"task": task, "topic": topic, "text": text}),
+        ) {
+            Ok(saved) => {
+                let file = saved["file"].as_str().unwrap_or_default();
+                undo.push((super::curator::knowledge_dir().join(file), None));
+                lines.push(format!("[makiba] saved {file}"));
+            }
+            Err(e) => {
+                eprintln!("makibad: the {topic} note of {task}: {e:?}");
+                all = false;
+            }
+        }
+    }
+    if !all {
+        lines.push("[makiba] could not save the note: save it with mcp__makiba__note.".to_string());
+    }
+    (lines, all)
+}
+
+/// `report` for a caller that keeps no undo list (this file's tests).
+#[cfg(test)]
 fn report(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
+    report_saving(w, actor, role, args, &mut Vec::new())
+}
+
+/// `report`: each note file it saves is put in `undo` (Issue 1557).
+fn report_saving(
+    w: &StateWriter,
+    actor: &str,
+    role: Role,
+    args: &Value,
+    undo: &mut Vec<(PathBuf, Option<Vec<u8>>)>,
+) -> Response {
     let state = str_arg(args, "state")?;
     if !["start", "done", "blocked"].contains(&state) {
         return Err(usage(format!(
@@ -3173,6 +3313,7 @@ fn report(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
     if !run_exists(w, task)? {
         return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
     }
+    let handed = handed(args, role, state, text)?;
     // A code task's done report carries the state of its review, recorded by the door (Issue 135).
     let review = if state == "done" && role == Role::Worker {
         last_review_clear(w, actor)?;
@@ -3193,12 +3334,19 @@ fn report(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
             "you are woken on this conversation when what you wait for lands",
         ));
     }
-    let mut body = match &review {
-        Some(r) => format!("{text}\n\n[makiba] {}", review_line(r)),
-        None => text.to_string(),
-    };
+    let mut body = text.to_string();
+    for part in handed.note.map(|n| n.0).into_iter().chain(handed.lessons) {
+        body.push_str(&format!("\n\n{part}"));
+    }
+    if let Some(r) = &review {
+        body.push_str(&format!("\n\n[makiba] {}", review_line(r)));
+    }
     if let super::ahead::Report::Design(line, _) = &ahead {
         body.push_str(&format!("\n\n{line}"));
+    }
+    let (saved, all_saved) = save_handed(w, actor, task, &handed, undo);
+    if !saved.is_empty() {
+        body.push_str(&format!("\n\n{}", saved.join("\n")));
     }
     let kind = format!("report_{state}");
     let id = store_message(
@@ -3215,7 +3363,12 @@ fn report(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
     }
     // Every worker report is in the history (Issue 409), its review null when there is none.
     if role == Role::Worker {
-        let payload = json!({"task": task, "state": state, "review": review});
+        let mut payload = json!({"task": task, "state": state, "review": review});
+        // Absent is not declared (Issue 1557): a note that could not be saved withdraws it, so
+        // the secretary closes the task and saves it.
+        if handed.nothing_open && all_saved {
+            payload["nothing_open"] = json!(true);
+        }
         w.append_event(&NewEvent {
             kind: "worker_reported",
             actor: Some(actor),
@@ -3714,6 +3867,21 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
     Ok(json!({"task_id": task, "status": now}))
 }
 
+/// makibad's own close of `task` at its landing (Issue 1557): `close` with no abandon and no
+/// limit, so with every refusal the secretary would meet, and its command `accepted` for the
+/// close pass to finish. The caller undoes what a failure wrote.
+pub(super) fn close_by_makibad(w: &StateWriter, task: &str) -> Result<(), String> {
+    let args = json!({"task_id": task});
+    let r = close(w, "makibad", Role::Secretary, &args);
+    match &r {
+        Err(e) => Err(format!("{e:?}")),
+        Ok(v) if v.get("closed").is_some() => Err("it was closed already".to_string()),
+        Ok(_) => insert_command(w, "makibad", "close", &args, None, "accepted", &r)
+            .map(|_| ())
+            .ok_or_else(|| "its command could not be recorded".to_string()),
+    }
+}
+
 /// The question the secretary asks the person for a limit of `task` (Issue 320), word for word:
 /// the person's yes to it, with the reason as its `why`, is the person's word for that limit.
 fn limit_question(task: &str, finding: &str) -> String {
@@ -4076,6 +4244,22 @@ const NOTE_HEADINGS: [&str; 4] = [
     "## Where it applies",
 ];
 
+/// Refuse a raw note that lacks one of the four headings.
+fn note_headings(text: &str) -> Result<(), DoorError> {
+    let missing: Vec<&str> = NOTE_HEADINGS
+        .into_iter()
+        .filter(|h| !text.lines().any(|l| l.trim_end() == *h))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(usage(format!(
+        "a raw note has the four headings {}; missing: {}",
+        NOTE_HEADINGS.join(", "),
+        missing.join(", ")
+    )))
+}
+
 /// `note` (spec section 12, Issue 189): the secretary's raw note, saved by `makibad` as
 /// `<knowledge>/raw/<date>-<topic>[-n].md`: `Task: <task_id>` first, then `Issue: <owner/name>#<n>`
 /// if the run has an Issue on a GitHub project. The same idem returns the first file by replay.
@@ -4087,17 +4271,7 @@ fn note(w: &StateWriter, actor: &str, args: &Value) -> Response {
     let topic = str_arg(args, "topic")?;
     let text = str_arg(args, "text")?;
     kebab("topic", topic)?;
-    let missing: Vec<&str> = NOTE_HEADINGS
-        .into_iter()
-        .filter(|h| !text.lines().any(|l| l.trim_end() == *h))
-        .collect();
-    if !missing.is_empty() {
-        return Err(usage(format!(
-            "a raw note has the four headings {}; missing: {}",
-            NOTE_HEADINGS.join(", "),
-            missing.join(", ")
-        )));
-    }
+    note_headings(text)?;
     if !run_exists(w, task)? {
         return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
     }
@@ -5102,6 +5276,7 @@ fn setup_checked(args: &Value) -> Result<Value, DoorError> {
         "slug": slug,
         "slug_why": args["slug_why"].as_str().map(super::setup::shown),
         "register": register,
+        "ci_reported": args["ci_reported"] == json!(true),
         "add_owner": add_owner,
         "owners_read": super::setup::shown(super::setup::text(args, "owners_read")),
         "hosts_read": super::setup::shown(super::setup::text(args, "hosts_read")),
@@ -5200,7 +5375,8 @@ fn setup_verb(w: &StateWriter, actor: &str, args: &Value) -> Response {
                     None,
                 )?);
                 // The `project` command `makibad`'s fetch pass carries out.
-                let request = json!({"slug": slug, "repo": repo});
+                let ci_reported = record["ci_reported"] == json!(true);
+                let request = json!({"slug": slug, "repo": repo, "ci_reported": ci_reported});
                 insert_command(w, actor, "project", &request, None, "accepted", &accepted)
                     .ok_or_else(|| internal("the project command was not recorded"))?;
             }
@@ -9421,10 +9597,18 @@ fn merge_order_set(
     }
 }
 
+/// What a `merge` hold or lift names.
+enum Held {
+    Task(String),
+    Pr(String, i64),
+}
+
 /// `merge hold` and `merge lift` (Issue 844, docs/design/auto-merge.md section 4), the secretary
-/// or the person: a hold keeps makibad from asking for the merge of the pull request's newest
-/// recorded head itself while it stands; a lift ends the hold that stands. `merge hand` (Issue
-/// 1447): a hold, and a hand-merge request to the person at that head.
+/// or the person: a hold keeps makibad from asking for the merge of the task's pull request
+/// itself until it is lifted, the pull request lands or the run closes (Issue 1556); a lift ends
+/// the hold that stands. Both name the pull request (`repo`, `pr`) or the task (`task`, before
+/// any pull request too). `merge hand` (Issue 1447): a hold, and a hand-merge request to the
+/// person at the pull request's newest head.
 fn merge_hold(
     w: &StateWriter,
     actor: &str,
@@ -9437,13 +9621,27 @@ fn merge_hold(
         let _ = record(w, actor, "merge", args, idem, &r);
         r
     };
-    let parsed = (|| -> Result<(String, i64, Option<String>), DoorError> {
-        let repo = repo_arg(args)?;
-        let pr = args
-            .get("pr")
-            .and_then(Value::as_i64)
-            .filter(|n| *n > 0)
-            .ok_or_else(|| usage("the argument pr (a pull request number) is missing"))?;
+    let parsed = (|| -> Result<(Held, Option<String>), DoorError> {
+        let given = |k: &str| args.get(k).is_some_and(|v| !v.is_null());
+        let target = if given("task") {
+            if action == "hand" {
+                return Err(usage("hand takes repo and pr, not task"));
+            }
+            if given("repo") || given("pr") {
+                return Err(usage(format!(
+                    "{action} takes task, or repo and pr, not both"
+                )));
+            }
+            Held::Task(str_arg(args, "task")?.to_string())
+        } else {
+            let repo = repo_arg(args)?;
+            let pr = args
+                .get("pr")
+                .and_then(Value::as_i64)
+                .filter(|n| *n > 0)
+                .ok_or_else(|| usage("the argument pr (a pull request number) is missing"))?;
+            Held::Pr(repo.to_string(), pr)
+        };
         let reason = args
             .get("reason")
             .and_then(Value::as_str)
@@ -9460,9 +9658,9 @@ fn merge_hold(
                 "the argument reason (one line: why the person must merge the pull request by hand) is missing",
             ));
         }
-        Ok((repo.to_string(), pr, reason))
+        Ok((target, reason))
     })();
-    let (repo, pr, reason) = match parsed {
+    let (target, reason) = match parsed {
         Ok(p) => p,
         Err(e) => return fail(Err(e)),
     };
@@ -9470,27 +9668,92 @@ fn merge_hold(
         return Err(internal(e));
     }
     let done = (|| -> crate::db::Result<Response> {
-        let Some(f) = super::prwatch::followed(w.conn(), None)?
-            .into_iter()
-            .find(|f| !f.closed && f.pr == pr && f.repo.eq_ignore_ascii_case(&repo))
-        else {
-            return Ok(Err(refuse(
-                ErrorKind::Conflict,
-                format!("{repo}#{pr} is not a pull request makibad follows; nothing was recorded"),
-                "makibad asks for the merge only of pull requests it follows",
-            )));
+        let followed = super::prwatch::followed(w.conn(), None)?;
+        // The task, and its pull request at its newest head where there is one.
+        let (task, at): (String, Option<(String, i64, String)>) = match &target {
+            Held::Task(task) => {
+                let status: Option<String> = w
+                    .conn()
+                    .query_row("SELECT status FROM runs WHERE task_id = ?1", [task], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                let Some(status) = status else {
+                    return Ok(Err(refuse(
+                        ErrorKind::NotFound,
+                        format!("no task {task:?}"),
+                        "",
+                    )));
+                };
+                if ["completed", "abandoned"].contains(&status.as_str()) {
+                    return Ok(Err(refuse(
+                        ErrorKind::Conflict,
+                        format!("{task} is closed; nothing was recorded"),
+                        "",
+                    )));
+                }
+                let at = match followed.iter().find(|f| !f.closed && &f.task == task) {
+                    Some(f) => super::prwatch::newest_head(w.conn(), task)?
+                        .map(|head| (f.repo.clone(), f.pr, head)),
+                    None => None,
+                };
+                (task.clone(), at)
+            }
+            Held::Pr(repo, pr) => {
+                let Some(f) = followed
+                    .iter()
+                    .find(|f| !f.closed && f.pr == *pr && f.repo.eq_ignore_ascii_case(repo))
+                else {
+                    return Ok(Err(refuse(
+                        ErrorKind::Conflict,
+                        format!(
+                            "{repo}#{pr} is not a pull request makibad follows; nothing was recorded"
+                        ),
+                        "makibad asks for the merge only of pull requests it follows",
+                    )));
+                };
+                let Some(head) = super::prwatch::newest_head(w.conn(), &f.task)? else {
+                    return Ok(Err(refuse(
+                        ErrorKind::Conflict,
+                        format!("{repo}#{pr} has no recorded head; nothing was recorded"),
+                        "",
+                    )));
+                };
+                (f.task.clone(), Some((repo.clone(), *pr, head)))
+            }
         };
-        let Some(head) = super::prwatch::newest_head(w.conn(), &f.task)? else {
-            return Ok(Err(refuse(
-                ErrorKind::Conflict,
-                format!("{repo}#{pr} has no recorded head; nothing was recorded"),
-                "",
-            )));
+        let named = match (&target, &at) {
+            (Held::Pr(..), Some((repo, pr, head))) => {
+                format!("{repo}#{pr} at {}", &head[..head.len().min(7)])
+            }
+            _ => format!("task {task}"),
         };
-        let standing = super::auto_merge::standing_hold(w.conn(), &f.task, &repo, pr, &head)?;
-        let short = &head[..head.len().min(7)];
+        // The pull request form answers with the pull request, the task form with the task.
+        let answer = |mut v: Value| {
+            match (&target, &at) {
+                (Held::Pr(..), Some((repo, pr, head))) => {
+                    v["repo"] = json!(repo);
+                    v["pr"] = json!(pr);
+                    v["head"] = json!(head);
+                }
+                _ => v["task"] = json!(task),
+            }
+            v
+        };
+        let payload = |mut v: Value| {
+            v["task_id"] = json!(task);
+            v["reason"] = json!(reason);
+            v["by"] = json!(actor);
+            if let (Held::Pr(..), Some((repo, pr, head))) = (&target, &at) {
+                v["repo"] = json!(repo);
+                v["pr"] = json!(pr);
+                v["head"] = json!(head);
+            }
+            v
+        };
         if action == "hand"
-            && let Some(a) = act_awaiting(w.conn(), &repo, pr)?
+            && let Some((repo, pr, _)) = &at
+            && let Some(a) = act_awaiting(w.conn(), repo, *pr)?
         {
             return Ok(Err(refuse(
                 ErrorKind::Conflict,
@@ -9501,25 +9764,26 @@ fn merge_hold(
                 "wait for its landing, or for the queue to drop it",
             )));
         }
+        let kept = super::auto_merge::kept_hold(w.conn(), &task)?;
         if action != "lift" {
-            let hold = match standing {
+            // A hold recorded before Issue 1556 ends at the next head: one that stays is
+            // recorded over it.
+            let hold = match kept {
                 Some(id) => id,
                 None => {
-                    let payload = json!({"repo": repo, "pr": pr, "head": head, "task_id": f.task,
-                                         "reason": reason, "by": actor});
                     let id = w.append_event(&NewEvent {
                         kind: "merge_held",
                         actor: Some(actor),
-                        payload: Some(&payload),
-                        run_task_id: Some(&f.task),
+                        payload: Some(&payload(json!({"keep": true}))),
+                        run_task_id: Some(&task),
                         ..Default::default()
                     })?;
                     if role == Role::Person {
                         person_act(
                             w,
-                            Some(&f.task),
+                            Some(&task),
                             &format!(
-                                "{} held {repo}#{pr} at {short}: makibad does not ask for its merge itself while the hold stands: {}",
+                                "{} held {named}: makibad does not ask for its merge itself while the hold stands: {}",
                                 who(actor),
                                 reason.as_deref().unwrap_or_default()
                             ),
@@ -9528,52 +9792,53 @@ fn merge_hold(
                     id
                 }
             };
-            if action == "hand" {
+            if action == "hand"
+                && let Some((repo, pr, head)) = &at
+            {
                 let h = super::belt::HandMerge {
-                    task: &f.task,
-                    repo: &repo,
-                    pr,
-                    head: &head,
+                    task: &task,
+                    repo,
+                    pr: *pr,
+                    head,
                     cause: "told",
                     reason: reason.as_deref().unwrap_or_default(),
                     gate_event: None,
                 };
                 let (id, _) = super::belt::hand_merge(w, &h, json!({}))?;
-                return Ok(Ok(
-                    json!({"status": "asked", "pending_id": id, "hold": hold, "repo": repo,
-                           "pr": pr, "head": head}),
-                ));
+                return Ok(Ok(answer(
+                    json!({"status": "asked", "pending_id": id, "hold": hold}),
+                )));
             }
-            return Ok(Ok(
-                json!({"status": "held", "hold": hold, "repo": repo, "pr": pr, "head": head}),
-            ));
+            return Ok(Ok(answer(json!({"status": "held", "hold": hold}))));
         }
+        let standing = match &at {
+            Some((repo, pr, head)) => {
+                super::auto_merge::standing_hold(w.conn(), &task, repo, *pr, head)?
+            }
+            None => kept,
+        };
         let Some(hold) = standing else {
             return Ok(Err(refuse(
                 ErrorKind::NotFound,
-                format!("no hold stands for {repo}#{pr} at {short}"),
+                format!("no hold stands for {named}"),
                 "",
             )));
         };
-        let payload = json!({"repo": repo, "pr": pr, "head": head, "hold": hold,
-                             "reason": reason, "by": actor});
         w.append_event(&NewEvent {
             kind: "merge_hold_lifted",
             actor: Some(actor),
-            payload: Some(&payload),
-            run_task_id: Some(&f.task),
+            payload: Some(&payload(json!({"hold": hold}))),
+            run_task_id: Some(&task),
             ..Default::default()
         })?;
         if role == Role::Person {
             person_act(
                 w,
-                Some(&f.task),
-                &format!("{} lifted the hold of {repo}#{pr} at {short}.", who(actor)),
+                Some(&task),
+                &format!("{} lifted the hold of {named}.", who(actor)),
             )?;
         }
-        Ok(Ok(
-            json!({"status": "lifted", "hold": hold, "repo": repo, "pr": pr, "head": head}),
-        ))
+        Ok(Ok(answer(json!({"status": "lifted", "hold": hold}))))
     })();
     match done {
         Ok(Ok(v)) => merge_finish(w, actor, args, idem, "done", Ok(v)),
@@ -10646,7 +10911,7 @@ fn tool(v: Verb) -> Value {
             &["to", "text"],
         ),
         Verb::Report => (
-            "Report on a task to the secretary: start, done or blocked, with text.",
+            "Report on a task to the secretary: start, done or blocked, with text. A worker's done may pass note with note_topic (its lesson note) and lessons (its Lessons: line), which makibad saves, and nothing_open true (no follow-up proposed on this task and nothing left to decide or do): makibad then closes the task once it lands.",
             Map::from_iter([
                 (
                     "state".into(),
@@ -10654,6 +10919,10 @@ fn tool(v: Verb) -> Value {
                 ),
                 ("task".into(), text.clone()),
                 ("text".into(), text.clone()),
+                ("note".into(), text.clone()),
+                ("note_topic".into(), text.clone()),
+                ("lessons".into(), text.clone()),
+                ("nothing_open".into(), json!({"type": "boolean"})),
             ]),
             &["state", "task", "text"],
         ),
@@ -10835,11 +11104,11 @@ fn tool(v: Verb) -> Value {
             &["action", "repo"],
         ),
         Verb::Range => (
-            "Ranges of work the person approves once; makibad then dispatches each range's next Issue itself when a slot frees. propose (project, issues and/or takes, at_once, budget_tasks, brief_head, replaces; budget_hours: hours from approval after which nothing new goes in; budget_fixes: fixes pushed to a task's pull request after its first head before it is a stop, default 3 (a head that is a merge commit of the base onto the head recorded before is no fix, also one that resolved a conflict); follow_ups: inside (default: an Issue created after the approval with a line Follow-up of #<n> naming an Issue of the range is in it, unless a line Needs host: names a host the project does not list or a line Stop line: names one) or ask; design_ahead: true lets a candidate whose open dependencies are range tasks with a pull request go in for its design only, parked until they land; design_first: true when the Issues touch a trust boundary: each task's test commit is refused, at the push and in the worker's commit hook, until a pending entry of the task with stop_kind design is answered yes by the person; model: the Claude Code model every task of the range runs on, a plain name such as sonnet, none for Claude Code's default, unless the Issue has a line Model: sonnet; lane: triage, the person's alone, makes a triage lane: at_once 1, beside the project's range, one worker on top of max_concurrent_workers, taking only Issues whose Goal clause names a clause of the project's goal ledger, in the ledger's order; issues and takes may be empty and only narrow it): a draft, read by makibad. pause, end (id), skip (id, issue, reason). approve and resume are the person's alone (approve: id, read and approval_mode, the read and the merge approval mode shown; one that is no longer the newest read or makibad's mode is stale). makibad pauses a range itself after two failed launches or two refused pull requests in a row, and writes the stops of the gate and the budgets as pending entries for the person.",
+            "Ranges of work the person approves once; makibad then dispatches each range's next Issue itself when a slot frees. propose (project, issues and/or takes, at_once, budget_tasks, brief_head, replaces; budget_hours: hours from approval after which nothing new goes in; budget_fixes: fixes pushed to a task's pull request after its first head before it is a stop, default 3 (a head that is a merge commit of the base onto the head recorded before is no fix, also one that resolved a conflict); follow_ups: inside (default: an Issue created after the approval with a line Follow-up of #<n> naming an Issue of the range is in it, unless a line Needs host: names a host the project does not list or a line Stop line: names one) or ask; design_ahead: true lets a candidate whose open dependencies are range tasks with a pull request go in for its design only, parked until they land; design_first: true when the Issues touch a trust boundary: each task's test commit is refused, at the push and in the worker's commit hook, until a pending entry of the task with stop_kind design is answered yes by the person; model: the Claude Code model every task of the range runs on, a plain name such as sonnet, none for Claude Code's default, unless the Issue has a line Model: sonnet; lane: triage, the person's alone, makes a triage lane: at_once 1, beside the project's range, one worker on top of max_concurrent_workers, taking only Issues whose Goal clause names a clause of the project's goal ledger, in the ledger's order; issues and takes may be empty and only narrow it): a draft, read by makibad. pause, end (id), skip (id, issue, reason). words (project, words: a list of at most 100 of issue, for_title, title, summary) keeps, in makiba only, a title (one line, at most 120 characters) and a summary (at most 3 lines, 400 characters) of an Issue in the person's conversation language, shown to the person in place of its title on GitHub, which is for_title; a title changed since is shown as it is on GitHub. Its answer's missing lists the candidates (issue, title) that still have none for that title: pass that title as for_title; an empty words only asks. Refused as a conflict when the project's Issues are in the conversation language already. approve and resume are the person's alone (approve: id, read and approval_mode, the read and the merge approval mode shown; one that is no longer the newest read or makibad's mode is stale). makibad pauses a range itself after two failed launches or two refused pull requests in a row, and writes the stops of the gate and the budgets as pending entries for the person.",
             Map::from_iter([
                 (
                     "action".into(),
-                    json!({"type": "string", "enum": ["propose", "approve", "pause", "resume", "end", "skip"]}),
+                    json!({"type": "string", "enum": ["propose", "approve", "pause", "resume", "end", "skip", "words"]}),
                 ),
                 ("id".into(), json!({"type": "integer"})),
                 ("project".into(), text.clone()),
@@ -10864,6 +11133,13 @@ fn tool(v: Verb) -> Value {
                 ("replaces".into(), json!({"type": "integer"})),
                 ("issue".into(), json!({"type": "integer"})),
                 ("reason".into(), text.clone()),
+                (
+                    "words".into(),
+                    json!({"type": "array", "items": {"type": "object", "properties": {
+                        "issue": {"type": "integer"}, "for_title": {"type": "string"},
+                        "title": {"type": "string"}, "summary": {"type": "string"}},
+                        "required": ["issue", "for_title", "title", "summary"]}}),
+                ),
                 ("read".into(), json!({"type": "integer"})),
                 (
                     "approval_mode".into(),
@@ -10899,7 +11175,7 @@ fn tool(v: Verb) -> Value {
             &["state", "task"],
         ),
         Verb::Merge => (
-            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Nothing is retried: ask again once the cause is dealt with. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then tells you to post the signed comment exactly and rerun the failed acceptance job, and the next request at that head and method, once CI passed there, lands on that approval. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it. A head makibad told you can be queued and that no merge request named for the set time (MAKIBA_AUTO_MERGE_AFTER_MS, 15 minutes by default) is asked for by makibad itself, through the same gate, and you get a notice afterwards. makibad asks for a head only once: once a merge request that names the head is recorded, yours or its own, makibad does not ask for that head again. When its notice says the gate allowed its request, do not call merge for that head; every other outcome its notice names (pending, refused, unavailable, or a merge act's notice that says refused by GitHub or not known) is yours to act on, as the same answer to your own request would be: nothing asks again for that head unless you do. action hold with repo, pr and reason keeps makibad from asking for the merge of that pull request's newest head itself (for example, to land another one first); the hold ends at action lift (repo, pr, optional reason), at any head recorded after it, a close or a landing. A hold does not stop your own request. A refusal only the person's own merge on GitHub passes (no declared test, an edited existing test outside a range, a protected path changed) at a head whose CI and review passed makes a hand-merge request for the person, which the merge closes; tell the person its link. action hand with repo, pr and reason (one line) makes one in any other case the person must merge by hand, at the newest recorded head, with a hold; action withdraw with its id withdraws it.",
+            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Nothing is retried: ask again once the cause is dealt with. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then tells you to post the signed comment exactly and rerun the failed acceptance job, and the next request at that head and method, once CI passed there, lands on that approval. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it. A head makibad told you can be queued and that no merge request named is asked for by makibad itself, at once (after the set time MAKIBA_AUTO_MERGE_AFTER_MS when one is set), through the same gate, and you get a notice afterwards: do not call merge on that notice, and when a pull request must wait, hold it before the head you push can be ready. makibad asks for a head only once: once a merge request that names the head is recorded, yours or its own, makibad does not ask for that head again. When its notice says the gate allowed its request, do not call merge for that head; every other outcome its notice names (pending, refused, unavailable, or a merge act's notice that says refused by GitHub or not known) is yours to act on, as the same answer to your own request would be: nothing asks again for that head unless you do. action hold with reason and either task (the task id, also before any pull request is recorded) or repo and pr keeps makibad from asking for the merge of that task's pull request itself (for example, to land another one first); the hold stays across new heads and ends only at action lift (task, or repo and pr; optional reason), a landing or the run's close. A hold does not stop your own request. A refusal only the person's own merge on GitHub passes (no declared test, an edited existing test outside a range, a protected path changed) at a head whose CI and review passed makes a hand-merge request for the person, which the merge closes; tell the person its link. action hand with repo, pr and reason (one line) makes one in any other case the person must merge by hand, at the newest recorded head, with a hold; action withdraw with its id withdraws it.",
             Map::from_iter([
                 (
                     "action".into(),
@@ -10915,10 +11191,11 @@ fn tool(v: Verb) -> Value {
                     json!({"type": "string", "enum": ["squash", "merge", "rebase"]}),
                 ),
                 ("id".into(), json!({"type": "integer"})),
+                ("task".into(), text.clone()),
                 ("reason".into(), text.clone()),
             ]),
             // Each action checks its own (request: repo, pr, head; order: repo, pr, after_pr or
-            // after_issue, reason; withdraw: id).
+            // after_issue, reason; hold and lift: task, or repo and pr; withdraw: id).
             &[],
         ),
         _ => ("Not built yet.", Map::new(), &[]),
@@ -11332,5 +11609,37 @@ mod setup_registration {
         assert_eq!(blocked("acme/shop", "abc", false), Some("fetching"));
         assert_eq!(blocked("acme/tool", "tool", true), Some("fetching"));
         assert_eq!(blocked("acme/shop", "zed", false), None);
+    }
+}
+
+#[cfg(test)]
+mod setup_apply {
+    use super::{json, setup_verb};
+    use crate::db::writer::StateWriter;
+
+    /// Issue 1537 with 1580: what `setup` told about CI is kept with the read, and the `project`
+    /// command its apply records carries it.
+    #[test]
+    fn the_project_command_of_an_applied_read_carries_ci_reported() {
+        for told in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+            let proposal = json!({"action": "propose", "repo": "acme/shop", "slug": "shop",
+                "register": true, "ci_reported": told, "add_owner": true, "owners_read": "",
+                "hosts_read": "", "hosts": [], "notes": []});
+            let read = setup_verb(&w, "person", &proposal).unwrap()["read"].clone();
+            let apply = json!({"action": "apply", "repo": "acme/shop", "read": read});
+            setup_verb(&w, "person", &apply).unwrap();
+            let kept: String = w
+                .conn()
+                .query_row(
+                    "SELECT args_json FROM commands WHERE verb = 'project'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let kept: serde_json::Value = serde_json::from_str(&kept).unwrap();
+            assert_eq!(kept["ci_reported"], json!(told), "{kept}");
+        }
     }
 }

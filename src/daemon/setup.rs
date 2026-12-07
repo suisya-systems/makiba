@@ -16,6 +16,9 @@
 //!   of `required_checks`), the workflow files (listed, not read), `.github/acceptance-check` and
 //!   the goal ledger, each with what makiba does without it. A read that fails is a question,
 //!   never "none"; nothing of it is applied.
+//! - A repository where no CI is found (Issue 1537) is told once how makiba checks it there: here
+//!   while no project names it, and the `project` this applies carries `ci_reported` (kept with the
+//!   proposal), so that the first registration does not say it again.
 //! - Each run keeps its proposal at the door (`setup_proposed`, Issue 1580): its event id is the
 //!   read number, the newest of a repository replaces the older ones, and applying it
 //!   (`setup_applied`) ends it. The record is the door's (`door::setups`): this module, which the
@@ -269,15 +272,34 @@ const ACCEPTANCE_CHECK: &str = ".github/acceptance-check";
 const FAILED_THEN_PASSED: &str =
     "needs a CI job that failed at its test commit and passes at its newest commit";
 
+/// A file that shows CI in a repository's tree (Issue 1537): any file under the workflows folder,
+/// as the gate reads it, or another CI service's file that the worker rules name.
+pub(super) fn ci_file(path: &str) -> bool {
+    path.starts_with(WORKFLOWS) || path.starts_with(".circleci/") || path == ".gitlab-ci.yml"
+}
+
 /// What the read found of the repository's readiness (Issue 1438).
 struct Ready {
     branch: Readiness,
     /// The workflow files listed, sorted.
     workflows: Vec<String>,
+    /// A file listed shows CI ([`ci_file`]).
+    ci_files: bool,
     /// `.github/acceptance-check`: its text or the error of its read, when it is listed.
     check: Option<Result<String, String>>,
     /// The file list is whole, so what it does not name is not there.
     whole: bool,
+}
+
+impl Ready {
+    /// No CI found (Issue 1537): the whole file list shows none, and no required check was read.
+    /// A read of the checks that failed is its own question and does not count as CI.
+    fn no_ci(&self) -> bool {
+        let ruled = matches!(&self.branch.rules, Ok((n, _)) if !n.is_empty());
+        let protected =
+            matches!(&self.branch.protection, Ok(Protection::Checks(n)) if !n.is_empty());
+        self.whole && !self.ci_files && !ruled && !protected
+    }
 }
 
 /// A workflow file: directly under `.github/workflows/`, `.yml` or `.yaml`.
@@ -296,10 +318,11 @@ fn list(names: &[String]) -> String {
 }
 
 /// The lines of the report's readiness section and its questions. `goals` is the door's answer
-/// to `goal show`.
+/// to `goal show`; `say`, the words for a repository without CI, is None for a registered one.
 fn ready_lines(
     branch: &str,
     ready: &Ready,
+    say: Option<String>,
     goals: Result<Value, Failure>,
 ) -> (Vec<String>, Vec<String>) {
     let (mut lines, mut questions) = (Vec::new(), Vec::new());
@@ -338,13 +361,15 @@ fn ready_lines(
         let sorted = |names: BTreeSet<&String>| names.into_iter().cloned().collect::<Vec<_>>();
         let rulesets = sorted(rulesets.iter().collect());
         let all = sorted(checks.iter().chain(&rulesets).collect());
-        let then = if all.is_empty() {
-            "makibad still merges only a head whose CI passed, but a merge by hand can land without it"
+        let then = if !all.is_empty() {
+            ". makibad refuses to merge when one is lifted only if the project's required_checks names it"
+        } else if ready.no_ci() {
+            ""
         } else {
-            "makibad refuses to merge when one is lifted only if the project's required_checks names it"
+            ". makibad still merges only a head whose CI passed, but a merge by hand can land without it"
         };
         lines.push(format!(
-            "required checks of {b}: {} (branch protection: {words}; rulesets: {}). {then}",
+            "required checks of {b}: {} (branch protection: {words}; rulesets: {}){then}",
             list(&all),
             list(&rulesets)
         ));
@@ -355,8 +380,11 @@ fn ready_lines(
             list(&ready.workflows)
         ));
         questions.push("Does a workflow run the repository's tests on pull_request? makiba does not read workflow files.".into());
+    } else if ready.no_ci() {
+        lines.push("CI workflows: none".into());
+        lines.extend(say);
     } else if ready.whole {
-        lines.push("CI workflows: none. makibad merges only a head whose CI passed: without other CI you merge each pull request yourself".into());
+        lines.push("CI workflows: none. makibad merges only a head whose CI passed".into());
     } else {
         questions.push(format!(
             "GitHub's file list is cut short: is there a CI workflow under {WORKFLOWS}?"
@@ -468,6 +496,7 @@ fn read_github(gh: &str, repo: &str) -> Result<(String, Hosts, Ready), Failure> 
     let ready = Ready {
         branch: readiness(gh, repo, &branch, &cancel),
         workflows,
+        ci_files: files.iter().any(|p| ci_file(p)),
         check,
         whole,
     };
@@ -819,7 +848,12 @@ pub fn run(
 
     let (branch, hosts, ready) = read_github(gh, repo)?;
     questions.extend(hosts.questions.iter().cloned());
-    let (ready, ready_questions) = ready_lines(&branch, &ready, goals);
+    let say = registered.is_none().then(|| {
+        let lang = status["conversation_language"].as_str().unwrap_or("en");
+        crate::words::Words::new(lang).get("setup.no_ci")
+    });
+    let ci_reported = ready.whole;
+    let (ready, ready_questions) = ready_lines(&branch, &ready, say, goals);
     questions.extend(ready_questions);
 
     // The proposal, as it is kept.
@@ -849,6 +883,7 @@ pub fn run(
         "slug": chosen.as_ref().map(|(s, _)| s),
         "slug_why": chosen.as_ref().map(|(_, why)| why),
         "register": chosen.is_some() && registered.is_none(),
+        "ci_reported": ci_reported,
         "add_owner": add_owner,
         "owners_read": owners,
         "hosts_read": had,

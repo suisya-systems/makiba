@@ -2622,22 +2622,30 @@ fn apply_state(w: &StateWriter, d: &StateDone) -> Result<bool> {
                 let merge = v["mergeCommit"]["oid"]
                     .as_str()
                     .map_or("unknown", |m| &m[..m.len().min(7)]);
+                // Issue 1557: makibad closes a task that left nothing to the secretary, however
+                // it landed.
+                let closed = super::close::landed(w, task, repo, pr)?;
+                let next = if closed {
+                    "makibad closed the task: nothing is left open."
+                } else {
+                    "run the retro and close the task."
+                };
                 // Every merge is told (Issue 424), whatever made it.
                 let notice = if via == "gate" {
                     format!(
-                        "Pull request {repo}#{pr} of task {task} landed (makibad's merge) (by {by}, at {at}, merge commit {merge}): run the retro and close the task."
+                        "Pull request {repo}#{pr} of task {task} landed (makibad's merge) (by {by}, at {at}, merge commit {merge}): {next}"
                     )
                 } else if via == "unknown" {
                     format!(
-                        "Pull request {repo}#{pr} of task {task} landed; makibad cannot tell whether its attempt or another merge landed it (by {by}, at {at}, merge commit {merge}): run the retro and close the task."
+                        "Pull request {repo}#{pr} of task {task} landed; makibad cannot tell whether its attempt or another merge landed it (by {by}, at {at}, merge commit {merge}): {next}"
                     )
                 } else if allowed {
                     format!(
-                        "Pull request {repo}#{pr} of task {task} was merged by hand (by {by}, at {at}, merge commit {merge}); the gate allowed that head, but makiba saw no gated merge command run: run the retro and close the task."
+                        "Pull request {repo}#{pr} of task {task} was merged by hand (by {by}, at {at}, merge commit {merge}); the gate allowed that head, but makiba saw no gated merge command run: {next}"
                     )
                 } else {
                     format!(
-                        "Pull request {repo}#{pr} of task {task} was merged by hand outside makiba's gate (by {by}, at {at}, merge commit {merge}): run the retro and close the task."
+                        "Pull request {repo}#{pr} of task {task} was merged by hand outside makiba's gate (by {by}, at {at}, merge commit {merge}): {next}"
                     )
                 };
                 // Issue 1220: whether the project's clone, which the workers fetch, holds the
@@ -2647,7 +2655,13 @@ fn apply_state(w: &StateWriter, d: &StateDone) -> Result<bool> {
                     Some(false) => format!("{notice} {}", super::merge::CLONE_LACKS),
                     None => notice,
                 };
-                super::verify::notify_secretary(w, Some(task), &notice)?;
+                // A task closed here asks nothing of the secretary (Issue 1557).
+                if closed {
+                    let told = super::door::notice(w, AGENT_SECRETARY, task, &notice)?;
+                    super::delivery::hold(w, told)?;
+                } else {
+                    super::verify::notify_secretary(w, Some(task), &notice)?;
+                }
                 Ok(true)
             }
             // A pull request closed without its merge: it will not land as it is (belt.md 4.3).

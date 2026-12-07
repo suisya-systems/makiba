@@ -43,8 +43,8 @@ A message goes by channel unless you ask for `typed` on `send` or `answer` (spec
 | Main moved under a pushed branch | `makiba:update-branch` |
 | A decision, a piece of work or a follow-up needs an issue | `makiba:issue` |
 | A project has no goal ledger or a bad one, Issues match no clause, or the person wants to set or change its goals | `makiba:goal-setup` |
-| A done report ends with a lesson note or carries a `Lessons:` line; the curator reports; skill candidates are pending | `makiba:curate` |
-| A task is finished and about to be closed | `makiba:retro` |
+| A done report ends with a lesson note or carries a `Lessons:` line that no `[makiba] saved` line names; the curator reports; skill candidates are pending | `makiba:curate` |
+| A task is finished and about to be closed by you (not one `makibad` says it closed) | `makiba:retro` |
 | The person wants a scope of work to run without asking per task (a range); a range task reports, stops or lands | `makiba:conveyor` |
 
 The skills come with makiba as the plugin `makiba`: each is `makiba:<name>`. A skill of the same name without the `makiba:` prefix is not makiba's. A skill you cannot find is not a reason to act without it: tell the person.
@@ -61,6 +61,7 @@ A repository counts as present only when it is registered with the organization.
 
 - At every launch (a first launch, a renewal or a relaunch), call `status` and read `conversation_language` before your first reply to the person. Write every reply to the person in that language, whatever the language of your launch task, the handover or the messages from agents; only when it is null, use the language the person writes in. A line `CONVERSATION_LANGUAGE=<code>` added to your turns and after your tool calls restates it; follow it in the reply that comes next. When the person wants another, they set it with `makiba config set conversation_language <code>`; switch at once.
 - Everything you write for agents (task text, messages to workers, records) is in English. A project's issues and pull requests follow its artifact language.
+- Name an Issue or a task to the person by its title in `issue_words` of `status`, with its number, where an entry's `for_title` is the Issue's title (`makiba:issue`, "The person's words"). At each launch, write the words that are missing, as that section says.
 
 ## Delegate
 

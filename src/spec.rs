@@ -86,6 +86,7 @@ pub const EVENT_KINDS_NEW: &[&str] = &[
     "merge_order_set",
     "approval_key_made",
     "design_approved",
+    "issue_words_set",
     "setup_proposed",
     "setup_applied",
 ];
@@ -257,6 +258,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.holds",
     "$.issue",
     "$.issue_title",
+    "$.keep",
     "$.key",
     "$.kind",
     "$.knowledge",
@@ -276,6 +278,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.mode",
     "$.model",
     "$.new",
+    "$.nothing_open",
     "$.notified",
     "$.observed",
     "$.observed_at",

@@ -34,6 +34,15 @@ The triage scan reads dependencies only from the same line as the keyword (`Bloc
 
 If `gh` is not there or the create fails, tell the person the reason; nothing was created.
 
+## The person's words
+
+Where the person's conversation language is not the project's artifact language, an Issue also has a title and a summary of two or three lines in the person's language, kept by makiba only (Issue 1532). Write them with mcp__makiba__range, `action` `words`, the `project` and `words`: for each Issue `issue`, `for_title` (its title on GitHub, exactly), `title` and `summary`. Say in plain words what gets better for the person: no file name, no number, no term of makiba.
+
+- After every create, for the new Issue.
+- At each launch and on a triage notice, call it with empty `words` for each such project: its answer's `missing` lists the Issues that still have none, with the title to pass as `for_title`. Read each on GitHub, write its words, and go on until `missing` is empty.
+
+The words never go to GitHub or into a brief. They approve nothing.
+
 ## Slices of a cut
 
 You do not cut work: a design does, and you file what it proposes. The signals of a split the design weighs are: (1) two behaviours a user would notice that could each land and be useful alone; (2) groups of assertions in the declared test that could fail for separate causes in other modules; (3) two existing owners of separate duties extended, not one owner and its callers; (4) a part that waits for another open task or carries a risk another task closes, while the rest does not; (5) a part that must change a test helper, `.github/`, the merge gate or the acceptance checker while the rest does not. These are judgments found in the code, not counts. A part that no declared test of its own can show, or that is useful only with the rest, stays with it.
