@@ -146,6 +146,7 @@ tests/merge_review_update.rs
 tests/merge_supersede.rs
 tests/merge_tool_once_per_head.rs
 tests/network_allowlist.rs
+tests/phase_setting_1535.rs
 tests/pr_open_test_commit.rs
 tests/project_hooks.rs
 tests/push_secret_scan.rs
