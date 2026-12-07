@@ -93,6 +93,7 @@ tests/gate_fetch_remote.rs
 tests/gate_helper_change.rs
 tests/gate_helper_changed_after_carry_888.rs
 tests/gate_helper_referred.rs
+tests/gate_publish_only.rs
 tests/gate_read_stops.rs
 tests/gate_read_unavailable.rs
 tests/gate_review_code_noread.rs
