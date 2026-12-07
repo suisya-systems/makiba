@@ -753,6 +753,31 @@ fn top(c: &Ctx, rows: &[Value]) -> Value {
     })
 }
 
+/// Issue 1529: an answer entry whose question is also kept in plain words shows those, with the
+/// files a yes lets be edited under the question (Issue 843), and the question as it was asked
+/// before the background, which the card folds.
+fn plain_words(entry: &mut Value, p: &Value) {
+    let plain = &p["plain"];
+    if !plain.is_object() {
+        return;
+    }
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let mut background = text(&p["question"]);
+    if let Some(b) = p["context"]["background"].as_str() {
+        background = format!("{background}\n{b}");
+    }
+    let mut question = text(&plain["question"]);
+    let tests: Vec<String> = arr(&plain["tests"]).iter().map(text).collect();
+    if !tests.is_empty() {
+        question = format!("{question}\n{}", tests.join(", "));
+    }
+    entry["question"] = json!(question);
+    entry["background"] = json!(background);
+    for part in ["if_yes", "if_no", "recommend", "why"] {
+        entry[part] = plain[part].clone();
+    }
+}
+
 fn answers(c: &Ctx) -> Value {
     let mut entries: Vec<&Value> = arr(&c.st["pending"])
         .iter()
@@ -823,6 +848,7 @@ fn answers(c: &Ctx) -> Value {
                 "stop_kind": stop.map_or(Value::Null, |s| s["kind"].clone()),
                 "lines": lines,
             });
+            plain_words(&mut entry, p);
             add_issue(&mut entry, p);
             entry
         })
