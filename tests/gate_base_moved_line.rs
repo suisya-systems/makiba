@@ -11,8 +11,8 @@
 //!
 //! The fixture is that of `tests/gate_base_helper_shown.rs` (a local origin publishing
 //! `refs/pull/<n>/head`, the project's clone, a stand-in `gh`, the door with the person's and the
-//! secretary's keys), with a JavaScript declared test. No case sets the way of approving a landing,
-//! so it is `human`, the default.
+//! secretary's keys), with a JavaScript declared test. Every case runs under `human`, set here
+//! whatever the environment holds.
 
 mod common;
 
@@ -77,6 +77,7 @@ fn init() -> PathBuf {
             std::env::set_var("MAKIBA_GH", &script);
             std::env::set_var("FAKE_GH_DIR", home.path());
             std::env::set_var("MAKIBA_REPOS_DIR", home.path().join("repos"));
+            std::env::set_var(makiba::daemon::gate::MODE_ENV, "human");
         }
     });
     HOME.get().unwrap().path().to_path_buf()

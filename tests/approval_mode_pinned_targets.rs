@@ -144,6 +144,7 @@ targets!(
     belt_tests_land_other_refusals,
     dependency_of_another_repository,
     dependency_refs_by_space,
+    gate_base_helper_no_stop,
     gate_base_helper_refusals,
     gate_base_helper_shown,
     gate_declared_test_edit_approved,
