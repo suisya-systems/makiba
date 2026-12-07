@@ -380,6 +380,7 @@ The table is the English column of the wording table of 2.2: one key per thing s
 | `merge.blocker.one`, `.many`; `merge.major.*`; `merge.minor.*` | N blocker, N blockers; N major, N majors; N minor, N minors | The findings of the review | Merge card | |
 | `merge.confirm.pull_request`, `.head`, `.method`, `.verdict`, `.warnings`, `.no_warnings` | Pull request, Head, Method, Gate's verdict, Warnings, none | `merges_words`: the labels of an entry of `merges`, and what stands under the last when it has no warning (Issue 1508, the owner's words) | Merge confirmation | |
 | `merge.confirm.cancel`, `merge.confirm.send` | Cancel, Send approval | `merges_words`: the confirmation's buttons | Merge confirmation | |
+| `merge.confirm.if_yes`, `merge.confirm.if_no` | If you approve, If you refuse | `merges_words`: the labels of a card's `if_yes_words` and `if_no_words` (Issue 1602, the owner's words) | Merge confirmation | |
 | `issues.not_ready` | not ready N | `ready.not_ready`: Issues the check left out, counted apart from the ready count (3.1) | Sidebar entry "Issues to start" | |
 | `projects.all` | All repositories | The sidebar's first entry, every project at once (section 2, round 3) | Sidebar | |
 | `range.open_tasks` | N tasks not closed | The runs of `runs[]` (runs not closed) whose `range_id` is the range's (2.1, "runs not closed") | The line of another range | |
@@ -962,6 +963,8 @@ Since Issue 1508, at interface 2, `merges_words` stands beside `merges`, also wh
 Since Issue 1522, at interface 2, `conv.words` also sends the words of the panel's failures, `open_failed`, `press_failed`, `size_max` and `several`, each from the key `conv.<name>`, fixed strings in both forms of the secretary's line. Declared test: `tests/screen_conv_failure_words_1522.rs`.
 
 Since Issue 1552, at interface 2, `merges[].card` and each entry of `hand_merges` also send `if_yes_words` and `if_no_words`: what approving and refusing (by hand: merging and not merging) do, in the model's language, from the keys `own.merge.*`, `own.merge_sign.*` and `own.hand.*`; both null when the entry has no plain words (`pending[].plain`). A merge's `if_no_words` is `.if_no_screen`, without the refuse command that `makiba status` shows. They are words only: no control and no line is added, and no approval binds them. Declared test: `tests/merge_words_1552.rs`.
+
+Since Issue 1602, at interface 2, `merges_words` also sends `if_yes` and `if_no`, from the keys `merge.confirm.if_yes` and `merge.confirm.if_no`: the labels of what approving and refusing do, strings in the model's language, sent like the other words of `merges_words` also when `merges` is empty. Declared test: `tests/screen_merge_if_words_1602.rs`.
 
 Since Issue 1532, at interface 2, where `issue_words` of the status read has words for an Issue, in the model's language and for the title the place would show, that place's `title` and `row.title` (an answer's `heading` too) are the person's own, and the entry carries `original` (the title it stands for) and `summary`. A pull request and a merge's `card` show the words for the Issue of their task. An admitted candidate of a `proposal` also has the original title in `detail`. An entry without words has neither key.
 

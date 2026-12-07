@@ -240,6 +240,8 @@ merge.confirm.warnings	Warnings
 merge.confirm.no_warnings	none
 merge.confirm.cancel	Cancel
 merge.confirm.send	Send approval
+merge.confirm.if_yes	If you approve
+merge.confirm.if_no	If you refuse
 issues.not_ready	not ready {n}
 projects.all	All repositories
 range.open_tasks	{n} tasks not closed

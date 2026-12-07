@@ -438,6 +438,7 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
     let pull_requests_words = json!({"heading": c.w.get("tab.prs"),
                                      "none": empty(&pull_requests, "pr.none")});
     // Issue 1508: the labels and buttons of the confirmation the screen draws for a merge.
+    // Issue 1602: `if_yes` and `if_no` label a card's `if_yes_words` and `if_no_words`.
     let merges_words = json!({
         "pull_request": c.w.get("merge.confirm.pull_request"),
         "head": c.w.get("merge.confirm.head"),
@@ -447,6 +448,8 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
         "no_warnings": c.w.get("merge.confirm.no_warnings"),
         "cancel": c.w.get("merge.confirm.cancel"),
         "send": c.w.get("merge.confirm.send"),
+        "if_yes": c.w.get("merge.confirm.if_yes"),
+        "if_no": c.w.get("merge.confirm.if_no"),
     });
     let others_words = json!({"more": match others_more.as_u64() {
         Some(k) if k > 0 => json!(c.w.fill("list.more", &[n(k)])),
