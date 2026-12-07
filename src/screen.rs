@@ -704,11 +704,12 @@ fn top(c: &Ctx, rows: &[Value]) -> Value {
 }
 
 /// Issue 1533: the five texts of a question makibad wrote itself, in `w`'s language, from the
-/// case and values of `plain.fixed` (`pending::PendingContext::own`).
+/// case and values of `plain.fixed` (`pending::PendingContext::own`; Issue 1553: for a worker's
+/// prompt, `status_local`).
 pub(crate) fn own_words(w: &Words, plain: &mut Value) {
     let fixed = plain["fixed"].clone();
     let case = fixed["case"].as_str().unwrap_or_default();
-    let mut values: Vec<(&str, String)> = ["n", "pr", "id"]
+    let mut values: Vec<(&str, String)> = ["n", "pr", "id", "task"]
         .into_iter()
         .filter_map(|name| match &fixed[name] {
             Value::Null => None,
@@ -777,7 +778,7 @@ fn answers(c: &Ctx) -> Value {
                 .find(|s| s["id"] == p["id"]);
             let kind = if stop.is_some() {
                 "answer.kind_decision"
-            } else if p["kind"] == "prompt" {
+            } else if p["kind"] == "prompt" || p["plain"]["fixed"]["case"] == "permission_unknown" {
                 "answer.kind_permission"
             } else {
                 "answer.kind_question"
@@ -964,10 +965,13 @@ fn counted(c: &Ctx, key: &str, count: i64) -> String {
 }
 
 /// The CI of a merge entry: at its test commit, when it declares one, and at its head. Issue
-/// 1530: an entry of a repository without CI (`verdict` `no_ci`) says so instead.
+/// 1530: an entry of a repository without CI (`verdict` `no_ci`) says so instead, and one of a
+/// repository whose workflows only publish (`no_ci_publish`, Issue 1539) says what a yes also says.
 fn merge_ci(c: &Ctx, m: &Value) -> String {
-    if str_of(&m["verdict"]) == Some("no_ci") {
-        return c.w.get("merge.ci.none").to_string();
+    match str_of(&m["verdict"]) {
+        Some("no_ci") => return c.w.get("merge.ci.none").to_string(),
+        Some("no_ci_publish") => return c.w.get("merge.ci.publish").to_string(),
+        _ => {}
     }
     let result = |v: &Value| {
         c.w.get(match str_of(v) {

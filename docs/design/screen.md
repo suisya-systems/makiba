@@ -247,7 +247,7 @@ The table is the English column of the wording table of 2.2: one key per thing s
 | `answer.title` | Needs your answer | An escalated entry of `pending[]` | Answer card, "Failures" | |
 | `answer.kind_decision` | A decision | A stop of kind `design`, `scope`, `order`, `naming`, `other` | Answer card heading | |
 | `answer.kind_question` | A question | An entry outside a range | Answer card heading | |
-| `answer.kind_permission` | A permission request | An entry of kind `prompt` | Answer card heading | |
+| `answer.kind_permission` | A permission request | An entry made from a worker's prompt: kind `prompt`, or one makiba does not recognize (`plain.fixed.case` `permission_unknown`, Issue 1553) | Answer card heading | |
 | `answer.background` | Show the background | `pending[].context.background` | Answer card | |
 | `answer.if_yes` | If yes | `context.if_yes` | Answer card | |
 | `answer.if_no` | If no | `context.if_no` | Answer card | |
@@ -367,6 +367,7 @@ The table is the English column of the wording table of 2.2: one key per thing s
 | `merge.ci.head` | CI {b} at the head | `pending[].merge.ci_head`, with no test commit | Merge card | |
 | `merge.ci.failed`, `.passed`, `.running`, `.not_read` | failed, passed, still running, not read | The CI result at a commit; "not read" when none is recorded | Merge card | |
 | `merge.ci.none` | no CI: only the worker has tried this | `pending[].merge.verdict` `no_ci`, in place of the CI line (Issue 1530) | Merge card | |
+| `merge.ci.publish` | no CI: only the worker has tried this; a yes also says the automation only publishes | `pending[].merge.verdict` `no_ci_publish`, in place of the CI line (Issue 1539) | Merge card | |
 | `setup.no_ci` | makiba found no CI in this repository, so a second reader reads each change and you say yes. You can ask makiba to add CI. | No CI found (no CI file in the default branch; `setup` also: no required check read): `setup` while no project names the repository, else the first registration's notice, once (Issue 1537) | `makiba setup`, the secretary's notice | |
 | `merge.review.passed` | review passed: {a}, {b}, {c} | `pending[].merge.review` `passed`, with its findings | Merge card | |
 | `merge.review.found` | review found: {a}, {b}, {c} | `blockers`, with its findings | Merge card | |
@@ -393,6 +394,8 @@ The table is the English column of the wording table of 2.2: one key per thing s
 | `own.tests.*`, `own.test_files.*` | the same five | A stop of line `tests`; `test_files` has `helpers`; the files stay in view | Answer card, `makiba status` | |
 | `own.ahead.*` | the same five | A stop of line `decision` with `ahead_issue`, which is `{n}` | Answer card, `makiba status` | |
 | `own.auto.*`, `own.auto_again.*` | the same five | A stop of line `auto_mode`; `auto_again` has `again`; the question as asked, with the whole step, stays in view | Answer card, `makiba status` | |
+| `own.permission.*` | the same five | An entry made from a worker's recognized prompt (kind `prompt`, Issue 1553); `{task}` is its task. Nothing of the worker's screen is added | Answer card, `makiba status` | |
+| `own.permission_unknown.*` | the same five | An entry of a prompt makiba does not recognize (kind `question` with `prompt_text`, Issue 1553), whose yes and no press no key; `{task}` is its task | Answer card, `makiba status` | |
 
 ### 2.5 The visual system
 
@@ -498,7 +501,7 @@ One point where the owner's words and the record differ: the owner lists "matchi
 | Background, what each answer does, the recommendation and why | `pending[].context.background`, `.if_yes`, `.if_no`, `.recommend`, `.why` | Today |
 | Which answer is the recommended one (the highlighted box) | `ranges[].stops[].recommend_answer`, by the entry's id; for another entry its own `pending[].recommend_answer` (Issue 1416) | Today, for every entry that was added with one |
 | Its range and stop line | `pending[].stop_line`, `.range_id`, `.to` | Today (belt step 5, Issue 248) |
-| A permission prompt | `pending[].kind`; first line only, no context (the read surface shows no more) | Today; the row says "a permission prompt, no context recorded" |
+| A permission prompt | `pending[].kind`; of the worker's screen, the question's first line only and no context (the read surface shows no more); `pending[].plain` holds fixed words of what is asked and what yes and no do (Issue 1553) | Today |
 
 One entry is shown large. Several are a list, oldest first, and the one opened is shown large. Entries `open` (the secretary has not escalated them) are not the person's yet: the screen shows only `escalated` ones as waiting, and counts the open ones in one quiet line ("2 with the secretary").
 
@@ -613,7 +616,7 @@ The fixture: `status.json` is one object of `makiba status --json` and `events.j
 | Part | Field | State |
 | --- | --- | --- |
 | The entry: id, task, age, question whole | `pending[].id`, `.task_id`, `.created_at`, `.question` (only its first line for a permission prompt) | Given |
-| The kind in the heading | `ranges[].stops[].kind` by the entry's id ("A decision on design"); "A question" otherwise; `pending[].kind` `prompt` | Given |
+| The kind in the heading | `ranges[].stops[].kind` by the entry's id ("A decision on design"); "A question" otherwise; "A permission request" for `pending[].kind` `prompt` or `pending[].plain.fixed.case` `permission_unknown` | Given |
 | The title in the heading | A range's task: `ranges[].items[].title` by `task_id`. A one-off task: none | Given for a range; missing for a one-off task (A), drawn as a gap |
 | Background, if yes, if no, recommendation, why | `pending[].context.*`; a null part is said in words, it is not a gap | Given |
 | Which answer is recommended | `ranges[].stops[].recommend_answer` | Given for a range's stop; for another entry only `context.recommend`, as text |
