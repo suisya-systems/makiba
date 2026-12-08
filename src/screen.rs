@@ -437,6 +437,8 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
                                "none": empty(&one_off, "one_off.none")});
     let pull_requests_words = json!({"heading": c.w.get("tab.prs"),
                                      "none": empty(&pull_requests, "pr.none")});
+    // Issue 1594: the button that folds an entry's `summary` and `original`.
+    let summary_words = json!({"open": c.w.get("summary.open")});
     // Issue 1508: the labels and buttons of the confirmation the screen draws for a merge.
     // Issue 1602: `if_yes` and `if_no` label a card's `if_yes_words` and `if_no_words`.
     let merges_words = json!({
@@ -484,6 +486,7 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
         "one_off_words": one_off_words,
         "pull_requests": pull_requests,
         "pull_requests_words": pull_requests_words,
+        "summary_words": summary_words,
         "views": views,
         "views_words": views_words,
         "projects": projects,

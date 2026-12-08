@@ -246,6 +246,8 @@ merge.confirm.if_no	If you refuse
 issues.not_ready	not ready {n}
 projects.all	All repositories
 range.open_tasks	{n} tasks not closed
+# Issue 1594: the button that folds an entry's summary.
+summary.open	Summary
 # The questions makibad writes itself, in plain words (Issue 1533; the owner's words).
 # own.<case>.<part>; {n}, {pr} and {id} are filled from the pending entry, {cmd} with the command to type.
 own.up.question	makiba could not finish starting. Will you do what its messages say and start it again?
