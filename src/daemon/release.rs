@@ -42,7 +42,10 @@ pub struct Release {
     interval: Duration,
     next: Instant,
     job: Option<Job>,
-    /// The version this start wrote last, `None` also before the first write.
+    /// What the last read that ended gave, `None` also before the first one.
+    latest: Option<String>,
+    /// The version this start wrote last, `None` also before the first write. While it differs
+    /// from `latest`, the write is tried again on each pass: the next read may be a day away.
     written: Option<String>,
 }
 
@@ -61,6 +64,7 @@ impl Release {
             interval,
             next: Instant::now(),
             job: None,
+            latest: None,
             written: None,
         }
     }
@@ -79,10 +83,11 @@ impl Release {
             if let Some(h) = job.handle.take() {
                 let _ = h.join();
             }
-            if latest != self.written {
-                write(w, latest.as_deref())?;
-                self.written = latest;
-            }
+            self.latest = latest;
+        }
+        if self.latest != self.written {
+            write(w, self.latest.as_deref())?;
+            self.written = self.latest.clone();
         }
         if Instant::now() < self.next {
             return Ok(());
@@ -182,6 +187,39 @@ mod tests {
         ];
         assert_eq!(read(&[sh(&long)], &never), None);
         assert_eq!(read(&[GONE, sh(&long)], &never), None);
+    }
+
+    #[test]
+    fn a_write_that_fails_is_made_on_a_later_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        // A read that ended, and the next one a day away.
+        let (tx, rx) = channel();
+        tx.send(Some("1.2.3".to_string())).unwrap();
+        let mut release = Release::from_env(true);
+        release.next = Instant::now() + EVERY;
+        release.job = Some(Job {
+            cancel: Arc::new(AtomicBool::new(false)),
+            handle: None,
+            rx,
+        });
+        let sql = |s: &str| w.conn().execute_batch(s).unwrap();
+        sql("CREATE TEMP TRIGGER refuse BEFORE INSERT ON events
+             BEGIN SELECT RAISE(ABORT, 'refused'); END");
+        assert!(release.pass(&w).is_err());
+        sql("DROP TRIGGER refuse");
+        release.pass(&w).unwrap();
+        release.pass(&w).unwrap();
+        let written: String = w
+            .conn()
+            .query_row(
+                "SELECT group_concat(json_extract(payload_json, '$.version'))
+                 FROM events WHERE kind = 'release_read'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(written, "1.2.3");
     }
 
     #[test]
