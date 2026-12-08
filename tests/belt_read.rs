@@ -6,7 +6,7 @@
 //!   on, and the Issues a design-only run still waits for. A run with no range is not on it, and a
 //!   closed run leaves it.
 //! - A pending entry that is a stop of the belt names its line, its range and whom it is put to.
-//! - The fields printed are the ones spec section 12 documents in its table "Belt field".
+//! - The fields printed are the ones `spec::BELT_FIELDS` lists (Issue 1130).
 //!
 //! The daemon runs in this process (`daemon::run_until`) on the stand-in base, with the test agent
 //! named and not given (`MAKIBA_LAUNCH_AGENT=fake` without `MAKIBA_FAKE_AGENT`): a launch stops at
@@ -22,7 +22,7 @@ use common::makibad;
 use makiba::base::stub::Stub;
 use makiba::daemon::door::{Door, Response, issue_key};
 use makiba::db::writer::StateWriter;
-use makiba::spec::Role;
+use makiba::spec::{BELT_FIELDS, Role};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -33,7 +33,6 @@ use std::sync::{Arc, Once, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-const SPEC: &str = include_str!("../docs/design/spec.md");
 const WAIT: Duration = Duration::from_secs(60);
 const HEAD: &str = "Brief head of the range: design first, then code; stop and ask before anything outside the issue.";
 
@@ -366,34 +365,6 @@ fn row<'a>(belt: &'a [Value], task: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no belt row of {task}: {belt:?}"))
 }
 
-/// The first backticked word of each row of spec section 12's table "Belt field".
-fn documented_belt_fields() -> BTreeSet<String> {
-    let start = SPEC.find("\n## 12. ").expect("spec.md has no section 12");
-    let end = start + SPEC[start..].find("\n## 13. ").expect("no section 13");
-    let mut out = BTreeSet::new();
-    let mut inside = false;
-    for line in SPEC[start..end].lines().map(str::trim) {
-        if !line.starts_with('|') {
-            inside = false;
-            continue;
-        }
-        let cell = line.trim_matches('|').split('|').next().unwrap().trim();
-        if cell == "Belt field" {
-            inside = true;
-            continue;
-        }
-        if !inside || cell.chars().all(|c| c == '-' || c == ':') {
-            continue;
-        }
-        out.insert(cell.split('`').nth(1).unwrap_or(cell).to_string());
-    }
-    assert!(
-        !out.is_empty(),
-        "spec section 12 has no table \"Belt field\""
-    );
-    out
-}
-
 /// The field paths of the printed rows, as `belt[].a`; an array field, empty or not, as
 /// `belt[].a[]`.
 fn printed_belt_fields(belt: &[Value]) -> BTreeSet<String> {
@@ -519,8 +490,9 @@ fn the_belt_lists_each_open_range_task_with_its_place_its_count_and_its_stop() {
     assert_eq!(p["range_id"], json!(id), "{p}");
     assert_eq!(p["to"], json!("person"), "{p}");
 
-    // The read fields printed are the ones spec section 12 documents in its table "Belt field".
-    assert_eq!(documented_belt_fields(), printed_belt_fields(&belt));
+    // The read fields printed are the ones `spec::BELT_FIELDS` lists.
+    let listed: BTreeSet<String> = BELT_FIELDS.iter().map(|(p, _)| p.to_string()).collect();
+    assert_eq!(listed, printed_belt_fields(&belt));
 
     // 4. Answered: the first task is at work again and counts; its entry is no longer pending.
     org.call(&org.person, "answer", json!({"id": stop, "answer": "yes"}));

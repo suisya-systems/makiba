@@ -3,7 +3,7 @@
 //! After a scan, `makiba status --json` holds `next_work`: every candidate found ready with its
 //! goal clause, the recommended one and which were forwarded to the secretary, and what was left
 //! out with the project and the reason; the text of `makiba status` says it in a line or two; a
-//! read writes nothing; and the table `Next work field` of spec section 12 is what is printed.
+//! read writes nothing; and the paths of `spec::NEXT_WORK_FIELDS` are what is printed.
 //!
 //! `makibad` runs in this process on the stand-in base, as in `tests/triage_forward.rs`: a close is
 //! a `run_closed` appended here, and `gh` is a stand-in script (`MAKIBA_GH`) that answers
@@ -15,6 +15,7 @@ use common::makibad;
 use makiba::base::Base;
 use makiba::base::stub::Stub;
 use makiba::db::writer::{NewEvent, RunUpsert, StateWriter};
+use makiba::spec::{NEXT_WORK_FIELDS, STATUS_FIELDS};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -26,7 +27,6 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const MAKIBA: &str = env!("CARGO_BIN_EXE_makiba");
-const SPEC: &str = include_str!("../docs/design/spec.md");
 
 const STAND_IN: &str = r#"#!/bin/sh
 # gh <issue|pr> list --repo github.com/<owner>/<name> --state <s> [...]: the file of that read.
@@ -365,30 +365,7 @@ fn a_second_read_shows_the_same_and_writes_nothing() {
     assert!(after.2 == before.2, "a read changed state.db");
 }
 
-// ---- the documented shape ------------------------------------------------------------------
-
-/// The first backticked word of the first cell of each row of the table headed `first`.
-fn documented(doc: &str, first: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let mut inside = false;
-    for line in doc.lines() {
-        let line = line.trim();
-        if !line.starts_with('|') {
-            inside = false;
-            continue;
-        }
-        let cell = line.trim_matches('|').split('|').next().unwrap().trim();
-        if cell == first {
-            inside = true;
-            continue;
-        }
-        if !inside || cell.chars().all(|c| c == '-' || c == ':') {
-            continue;
-        }
-        out.insert(cell.split('`').nth(1).unwrap().to_string());
-    }
-    out
-}
+// ---- the listed shape ----------------------------------------------------------------------
 
 /// The field paths of a printed value: `a.b`, `a[].b`.
 fn paths(v: &Value, prefix: &str, out: &mut BTreeSet<String>) {
@@ -412,18 +389,14 @@ fn the_next_work_table_of_the_spec_is_what_is_printed() {
     let mut printed = BTreeSet::new();
     paths(&found.next_work(), "next_work", &mut printed);
     paths(&none.next_work(), "next_work", &mut printed);
-    let doc = documented(SPEC, "Next work field");
-    assert!(!doc.is_empty(), "spec.md has no table Next work field");
-    assert_eq!(doc, printed);
-    // The Status field table is one file per field (Issue 586).
-    let status_row = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("docs/design/spec/status/next_work.md"),
-    )
-    .unwrap_or_default();
+    let listed: BTreeSet<String> = NEXT_WORK_FIELDS
+        .iter()
+        .map(|(p, _)| p.to_string())
+        .collect();
+    assert_eq!(listed, printed);
     assert!(
-        status_row.contains("| `next_work` |"),
-        "the Status field table (docs/design/spec/status/) has no row next_work"
+        STATUS_FIELDS.iter().any(|(p, _)| *p == "next_work"),
+        "STATUS_FIELDS has no next_work"
     );
 }
 

@@ -87,7 +87,7 @@ From the study: the cut is owned by whoever will do the work and sees the code (
 ### 5.1 The owner: the worker who writes the design, checked by the design reader, approved with the design
 
 - **Owner.** The worker who writes the design owns the cut of its work. It is the only role that has read the code the work touches before the test commit. This holds for a decide Issue (whose design proposes the build Issues) and for a build Issue (whose design may split it).
-- **Checker.** The design reader checks the cut as part of the one design round (the review module `src/daemon/review.rs`, which owns the reader's prompt). The reader is told to name a Major when the design carries more than one concern of section 5.3 without saying why they stay together.
+- **Checker.** The design reader checks the cut as part of each design round (the review module `src/daemon/review.rs`, which owns the reader's prompt). The reader is told to name a Major when the design carries more than one concern of section 5.3 without saying why they stay together.
 - **Approver.** Whoever approves the design approves its cut, in the same answer: the secretary, or the person where the brief says the design is theirs (screen Issues, trust-boundary Issues). No new approval step.
 - **Filer.** The secretary files the slices that leave the task, with the issue skill, from the texts the worker proposes in its blocked report (a worker cannot write to GitHub).
 - **Not the owner.** The secretary at dispatch does not cut: it has not read the code, and a cut by the Issue's text alone is what made Issue 284. makibad does not cut: a cut is a judgment (G5 asks code to hold what must not happen; a task's size is not that). The triage's effort stays an estimate for the order of work.
