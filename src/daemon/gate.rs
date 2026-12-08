@@ -27,7 +27,8 @@
 //! paths can drop it from discovery. And it is not the bound: GitHub's branch protection is.
 //!
 //! Edited tests (Issue 282): a test that was there before the test commit, is not declared and
-//! differs at head is reported (`edited_tests`), and so (Issue 1233) is a declared test that was
+//! differs at head is reported (`edited_tests`), as is (Issue 1622) one a merge base holds and the
+//! pull request changed or deleted, and so (Issue 1233) is a declared test that was
 //! there before the test commit and that the test commit itself changed; under `acceptance` such
 //! a pull request is refused,
 //! under `human` the person is asked. Issue 694: a Rust source file outside a folder `tests` is
@@ -2531,7 +2532,10 @@ fn lex_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
 /// The tests a pull request edited after its test commit (Issue 282, belt.md section 5 line 5):
 /// every file under a folder `tests` that exists at `P` and is changed or gone at `head`, where
 /// `P` is the parent of the test commit `msha`, or the merge base of `base` and `head` when no
-/// test is declared. Left out: the declared paths and every other path the test commit changed,
+/// test is declared. Issue 1622: also every such file a merge base of `base` and `head` holds and
+/// `head` changed or lost, so that one put back to `P`'s content over the base's newer one, and
+/// one the base added after `P`, count too. Left out: the declared paths (a path under one that
+/// neither the test commit nor `head` holds is not covered by it) and every other path the test commit changed,
 /// such as a helper it extended (condition (a) holds them; Issue 361), a file `head`
 /// holds exactly as `base` does (the base brought that change, as in `check_protected`) and
 /// (Issue 1609) a file the pull request's own change leaves alone (`left_by_pr`: the base changed
@@ -2567,13 +2571,23 @@ pub fn edited_tests(
         tree(repo, base)?,
     );
     let bases = merge_base_trees(repo, base, head)?;
+    let tm = match msha {
+        Some(m) => tree(repo, m)?,
+        None => Tree::new(),
+    };
+    // Condition (a) reads what the test commit and head hold under a declared path, no more.
+    let declared = |p: &str| {
+        manifest.iter().any(|m| under(p, m)) && (tm.contains_key(p) || th.contains_key(p))
+    };
     // Issue 513: with a test commit, a test helper is no edited test (`helper_changes` reads it).
     let helper_route = msha.is_some();
-    let kept: Vec<&String> = tp
+    // Issue 1622: the merge bases' entries are read beside `P`'s.
+    let kept: BTreeSet<&String> = tp
         .iter()
+        .chain(bases.iter().flatten())
         .filter(|(p, _)| is_test(p) || p.ends_with(".rs"))
         .filter(|(p, _)| !(helper_route && is_test(p) && route_helper(p)))
-        .filter(|(p, _)| !manifest.iter().any(|m| under(p, m)) && !by_test_commit.contains(*p))
+        .filter(|(p, _)| !declared(p) && !by_test_commit.contains(*p))
         .filter(|(p, e)| th.get(*p) != Some(*e) && th.get(*p) != tb.get(*p))
         .filter(|(p, _)| !left_by_pr(&bases, p, th.get(*p)))
         .map(|(p, _)| p)
@@ -2588,10 +2602,10 @@ pub fn edited_tests(
                 let t = tree(repo, &mb)?;
                 mb_tree = Some((mb, t));
             }
-            let Some((mb, tm)) = mb_tree.as_ref() else {
+            let Some((mb, at_mb)) = mb_tree.as_ref() else {
                 continue;
             };
-            match tm.get(p) {
+            match at_mb.get(p) {
                 Some(old) if unit_tests_edited(repo, mb, old, head, p)? => {}
                 _ => continue,
             }
@@ -2601,8 +2615,7 @@ pub fn edited_tests(
     // Issue 1233: a declared path the test commit's parent held and the test commit itself
     // changed (edited, rewritten or deleted) is an existing test edited, as a whole file, unless
     // head holds it as the base does. A declared file the test commit adds is not.
-    if let Some(m) = msha {
-        let tm = tree(repo, m)?;
+    if msha.is_some() {
         out.extend(
             tp.iter()
                 .filter(|(p, _)| manifest.iter().any(|d| under(p, d)))
