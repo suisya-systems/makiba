@@ -427,9 +427,10 @@ pub mod close_command {
 // path joins object keys with `.` and marks an array's element with `[]`; the tests of each list
 // say where they stop descending.
 
-/// Every path `makiba status --json` prints, in path order, apart from those of the ranges, the
-/// belt and the inside of `next_work`, which have lists of their own. `tests/read_surface.rs`
-/// compares it with the print.
+/// The paths `makiba status --json` prints for the organization of `tests/read_surface.rs`, which
+/// compares them with this list, in path order. A field that is null there is one path, whatever
+/// it holds elsewhere. The ranges, the belt and the inside of `next_work` have lists of their own;
+/// `issue_words`, absent when there are none, is in no list.
 pub const STATUS_FIELDS: &[(&str, &str)] = &[
     (
         "anomalies[].notice",
@@ -446,10 +447,13 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
         "makibad.behind",
         "how far the default branch is past makibad's build",
     ),
-    ("makibad.build_commit", "the commit makibad was built from"),
+    (
+        "makibad.build_commit",
+        "the commit makibad was built from, null when not recorded",
+    ),
     (
         "makibad.can_upgrade",
-        "whether this makibad can upgrade itself",
+        "whether makibad's door can upgrade it, false when not recorded",
     ),
     ("makibad.heartbeat_at", "makibad's newest heartbeat"),
     (
@@ -462,7 +466,10 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
         "makibad.subscribed",
         "whether makibad is subscribed to the base's events",
     ),
-    ("makibad.version", "the version of makibad"),
+    (
+        "makibad.version",
+        "the version of makibad, null when not recorded",
+    ),
     (
         "merge_approval_mode",
         "the merge approval mode of makibad, null when not known",
@@ -475,7 +482,10 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
         "next_work",
         "the newest triage scan, null before the first; see NEXT_WORK_FIELDS",
     ),
-    ("organization", "the organization's name"),
+    (
+        "organization",
+        "the organization's name, null when not known",
+    ),
     (
         "pending[].context.background",
         "the background of the question, null when not set",
@@ -537,7 +547,7 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
     ),
     (
         "pending[].recommend_answer",
-        "the recommendation as an answer, null when not set",
+        "yes, no or none; null when not set or another value",
     ),
     ("pending[].status", "the state of the entry"),
     (
@@ -579,7 +589,7 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
     ),
     (
         "projects[].required_checks.error",
-        "the error of the newest failed read, null when none",
+        "the error of the newest failed read after the newest good one, null when none",
     ),
     (
         "projects[].required_checks.expected",
@@ -591,7 +601,7 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
     ),
     (
         "projects[].required_checks.failed_at",
-        "when that failed read was made, null when none",
+        "when the newest failed read after the newest good one was made, null when none",
     ),
     (
         "projects[].required_checks.history_missing",
@@ -603,7 +613,7 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
     ),
     (
         "projects[].required_checks.read",
-        "the checks the branch requires, null before a read",
+        "the checks the branch requires, null before a good read",
     ),
     (
         "projects[].required_checks.read_at",
@@ -625,7 +635,7 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
     ),
     (
         "pull_requests[].at_test_commit",
-        "whether the head is a declared test commit",
+        "whether push sent the head as its branch's declared test commit alone",
     ),
     ("pull_requests[].ci", "the state of CI at the head"),
     (
@@ -691,7 +701,7 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
     ),
     (
         "runs[].notice",
-        "the notice of a failed run, null otherwise",
+        "the notice of a failed run; null when not failed or none was written",
     ),
     ("runs[].project", "the project's slug"),
     (
@@ -700,7 +710,7 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
     ),
     (
         "runs[].secretary_acted_at",
-        "when the secretary last acted on the task",
+        "when the secretary's newest command about the task came, whatever its outcome",
     ),
     (
         "runs[].secretary_acted_verb",
@@ -723,7 +733,7 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
     ),
     (
         "runs[].waiting",
-        "what the run waits for, null when it does not wait",
+        "the wait for the person or for a landing, null when neither",
     ),
     (
         "task_states[].states[]",
@@ -806,7 +816,7 @@ pub const RANGE_FIELDS: &[(&str, &str)] = &[
     ),
     (
         "ranges[].model",
-        "the model its tasks run on, null for the default",
+        "the model of its tasks unless an Issue chooses its own, null when it names none",
     ),
     ("ranges[].lane", "triage for a triage lane, else null"),
     ("ranges[].budget.tasks", "the budget of tasks"),
@@ -939,11 +949,11 @@ pub const NEXT_WORK_FIELDS: &[(&str, &str)] = &[
     ),
     (
         "next_work.candidates[].why_facts.recent_merge",
-        "whether it follows a recent merge",
+        "an estimate of whether it follows a recent merge",
     ),
     (
         "next_work.candidates[].why_facts.parallel",
-        "whether it can run alongside other work",
+        "an estimate of whether it can run alongside other work",
     ),
     ("next_work.candidates[].size", "its effort, S, M or L"),
     (
@@ -1013,7 +1023,7 @@ pub const BELT_FIELDS: &[(&str, &str)] = &[
     ),
     (
         "belt[].waits_for[]",
-        "the Issues a design-only run waits for",
+        "the Issues a design-only run still waits for, empty when none",
     ),
 ];
 
