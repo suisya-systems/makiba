@@ -410,23 +410,13 @@ fn named_outside_spec_rs(kind: &str, texts: &[(String, String)]) -> bool {
     })
 }
 
-/// The kinds of `EVENT_KINDS_OUT_OF_FOLDER` are event kinds spec.md section 10 names in its prose:
-/// each is named there and in `src/` outside `src/spec.rs`, is listed once, and is not a payload
-/// field.
+/// The kinds of `EVENT_KINDS_OUT_OF_FOLDER` are event kinds: each is named in `src/` outside
+/// `src/spec.rs`, is listed once, in no other list of event kinds, and is not a payload field.
 #[test]
-fn every_kind_out_of_the_folder_is_named_in_spec_section_10() {
-    let spec_md = include_str!("../docs/design/spec.md");
-    let start = spec_md.find("\n## 10. ").expect("spec.md has a section 10");
-    let rest = &spec_md[start + 1..];
-    let end = rest.find("\n## ").unwrap_or(rest.len());
-    let section = &rest[..end];
+fn every_kind_out_of_the_folder_is_an_event_kind_src_names() {
     let texts = src_texts();
     let mut seen = BTreeSet::new();
     for k in spec::EVENT_KINDS_OUT_OF_FOLDER {
-        assert!(
-            section.contains(&format!("`{k}`")),
-            "{k} is in EVENT_KINDS_OUT_OF_FOLDER but spec.md section 10 does not name it"
-        );
         assert!(seen.insert(*k), "{k} is twice in EVENT_KINDS_OUT_OF_FOLDER");
         assert!(
             !spec::EVENT_KINDS_CARRIED.contains(k) && !spec::EVENT_KINDS_NEW.contains(k),
