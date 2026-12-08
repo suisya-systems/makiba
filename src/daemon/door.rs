@@ -1071,14 +1071,14 @@ fn run(
         Verb::Note => note(w, actor, args),
         Verb::Push => push(w, args),
         Verb::Project => match args.get("prepare") {
-            None | Some(Value::Null | Value::Bool(false)) => {
+            None | Some(Value::Bool(false)) => {
                 let slug = str_arg(args, "slug")?;
                 plain_name("slug", slug)?;
                 let hosts = args.get("hosts").and_then(Value::as_str);
                 super::project::accept(w, role, actor, slug, str_arg(args, "repo")?, hosts)
             }
             Some(Value::Bool(true)) => setup_request(w, role, actor, args),
-            // A "true" in quotes must never fall through to a registration.
+            // A "true" in quotes, or a null, must never fall through to a registration.
             Some(_) => Err(usage("prepare is true or false")),
         },
         Verb::Update => update(w, args),
