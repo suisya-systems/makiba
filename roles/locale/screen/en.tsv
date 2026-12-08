@@ -228,6 +228,11 @@ merge.review.none	no review
 merge.review.stale	review is of an older commit
 merge.review.not_established	review gave no result
 merge.review.not_read	review not read
+pr.open.review	At opening: {s}
+pr.open.found	review found
+pr.open.counts	 (reader: {r}; blocker {b}, major {m}, minor {n})
+pr.open.messages	Commit messages at opening:
+pr.open.cut	(cut)
 merge.blocker.one	{n} blocker
 merge.blocker.many	{n} blockers
 merge.major.one	{n} major
