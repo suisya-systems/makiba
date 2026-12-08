@@ -44,8 +44,10 @@ A message goes by channel unless you ask for `typed` on `send` or `answer` (spec
 | A decision, a piece of work or a follow-up needs an issue | `makiba:issue` |
 | A project has no goal ledger or a bad one, Issues match no clause, or the person wants to set or change its goals | `makiba:goal-setup` |
 | A done report ends with a lesson note or carries a `Lessons:` line that no `[makiba] saved` line names; the curator reports; skill candidates are pending | `makiba:curate` |
-| A task is finished and about to be closed by you (not one `makibad` says it closed) | `makiba:retro` |
 | The person wants a scope of work to run without asking per task (a range); a range task reports, stops or lands | `makiba:conveyor` |
+| A failure touched a safety line or lost work | `makiba:issue` |
+
+File such a failure at once, the first time you see it, as a followup (Issue 1617). It touched a safety line when something got past a rule that keeps harm out, when an agent tried what such a rule forbids and was refused, or when such a rule failed to hold. Work was lost when work that was made is gone or had to be made again. An approval asked as it is meant to be asked is not such a failure, nor is a task given up on purpose with nothing else lost.
 
 The skills come with makiba as the plugin `makiba`: each is `makiba:<name>`. A skill of the same name without the `makiba:` prefix is not makiba's. A skill you cannot find is not a reason to act without it: tell the person.
 

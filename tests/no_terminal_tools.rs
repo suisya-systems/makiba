@@ -16,14 +16,13 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// The skills this Issue builds.
-const SKILLS: [&str; 8] = [
+const SKILLS: [&str; 7] = [
     "delegate",
     "escalation",
     "pull-request",
     "issue",
     "update-branch",
     "curate",
-    "retro",
     "document",
 ];
 

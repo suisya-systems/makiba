@@ -142,11 +142,10 @@ For a pull request `makibad` follows, do nothing: it updates the branch itself w
 
 ## After the merge
 
-A landing notice that says `makibad` closed the task asks for none of this: no note, no retro and no close (a skill candidate it fulfilled is still recorded, the curate skill). Otherwise, in this order, because `makibad` counts the raw notes when a close is recorded:
+A landing notice that says `makibad` closed the task asks for none of this: no note and no close (a skill candidate it fulfilled is still recorded, the curate skill). Otherwise, in this order, because `makibad` counts the raw notes when a close is recorded:
 
 1. Save the worker's raw note, if its report had one, and its `Lessons:` line as a use record, if its report had one (the curate skill). A `[makiba] saved raw/<file>` line at the end of a report names what `makibad` saved already: do not save it again.
-2. Run the retro skill; it may save a note of its own.
-3. `close` the worker with mcp__makiba__close. It refuses while the worktree holds uncommitted changes or unpushed commits.
+2. `close` the worker with mcp__makiba__close. It refuses while the worktree holds uncommitted changes or unpushed commits.
 
 A merged pull request whose worker could not report done, because its last diff review found a blocker the person accepts as a known limit, is not abandoned: it closes as completed with that limit recorded.
 

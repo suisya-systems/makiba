@@ -133,11 +133,19 @@ pub fn plugin_dir() -> PathBuf {
     crate::cli::share_dir().join("plugins").join("makiba")
 }
 
-/// Write each skill file of the binary into the plugin folder unless it already holds it. Nothing
-/// else there is touched: a file the person added stays.
-// ponytail: a skill removed from `skills/` stays placed; record what was placed when one is removed.
+/// Write each skill file of the binary into the plugin folder unless it already holds it, and take
+/// out the file of a skill makiba no longer has. Nothing else there is touched: a file the person
+/// added stays.
+// ponytail: a retired skill is named here by hand; record what was placed if more are retired.
 pub fn place_skills() -> io::Result<()> {
     let skills = plugin_dir().join("skills");
+    // The retro skill (Issue 1617). Its folder goes only when nothing else is in it.
+    match std::fs::remove_file(skills.join("retro/SKILL.md")) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {
+            let _ = std::fs::remove_dir(skills.join("retro"));
+        }
+    }
     for (rel, body) in SKILLS {
         let path = skills.join(rel);
         if std::fs::read(&path).is_ok_and(|b| b == *body) {
