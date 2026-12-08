@@ -2020,8 +2020,9 @@ impl StatePoller {
 /// The state read of a pull request with a merge act awaiting its landing (Issue 434): the fields
 /// of `STATE_FIELDS`, under the same names, and the merge queue (whether the pull request is in
 /// it, its entry, and the timeline's additions to and removals from it). gh's `--json` has no
-/// queue field (merge-act.md section 10, claim 3). The timeline items are [unverified] (claim 5).
-const STATE_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){state mergedAt mergedBy{login} headRefOid mergeCommit{oid} title mergeable mergeStateStatus isDraft isInMergeQueue mergeQueueEntry{id state position} timelineItems(last:50,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{createdAt} ... on RemovedFromMergeQueueEvent{createdAt reason}}}}}}";
+/// queue field (merge-act.md section 10, claim 3). The timeline items and a removal's `reason` and
+/// `actor` were observed on landed pull requests (claim 5, Issue 1559).
+const STATE_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){state mergedAt mergedBy{login} headRefOid mergeCommit{oid} title mergeable mergeStateStatus isDraft isInMergeQueue mergeQueueEntry{id state position} timelineItems(last:50,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{createdAt} ... on RemovedFromMergeQueueEvent{createdAt reason actor{login}}}}}}}";
 
 /// The wall clock, in milliseconds since 1970.
 fn now_ms() -> i64 {
@@ -2045,6 +2046,24 @@ fn queue_items(v: &Value) -> Option<Vec<(bool, i64)>> {
             Some((added, parse_time(n["createdAt"].as_str()?)?))
         })
         .collect()
+}
+
+/// The queue items of a read of a landed pull request without the removal GitHub's merge queue
+/// itself writes when it lands it (Issue 1559: reason `merged`, actor `github-merge-queue`): that
+/// removal is the landing, not an interruption. A removal missing either field stays.
+fn items_before_landing(read: &Value) -> Option<Vec<(bool, i64)>> {
+    let mut read = read.clone();
+    if let Some(nodes) = read
+        .pointer_mut("/timelineItems/nodes")
+        .and_then(Value::as_array_mut)
+    {
+        nodes.retain(|n| {
+            !(n["__typename"] == "RemovedFromMergeQueueEvent"
+                && n["reason"] == "merged"
+                && n["actor"]["login"] == "github-merge-queue")
+        });
+    }
+    queue_items(&read)
 }
 
 /// GitHub's `reason` of the newest queue item of a state read's timeline, when that item is a
@@ -2413,8 +2432,9 @@ fn boundary_of(c: &Connection, id: i64) -> Result<Option<i64>> {
 /// `gate`, `unknown` or `hand`, and the attempt that decided it. The newest attempt at that head
 /// decides: `merge_done` is `gate`; `merge_unknown` (not observed `merged_other_head`) is
 /// `unknown`; `merge_enqueued` is `gate` only when the read's timeline shows exactly one addition
-/// to the queue and no removal after the attempt, and no `merge_dequeued` ended it, else
-/// `unknown`; anything else is `hand`. An allowance of the gate is never read.
+/// to the queue and no removal after the attempt (the queue's own removal at the landing aside,
+/// `items_before_landing`), and no `merge_dequeued` ended it, else `unknown`; anything else is
+/// `hand`. An allowance of the gate is never read.
 fn merged_via(
     c: &Connection,
     repo: &str,
@@ -2459,7 +2479,7 @@ fn merged_via(
                 [attempt],
                 |r| r.get(0),
             )?;
-            let after = match (boundary_of(c, attempt)?, queue_items(read)) {
+            let after = match (boundary_of(c, attempt)?, items_before_landing(read)) {
                 (Some(b), Some(items)) if !dequeued => Some(
                     items
                         .into_iter()

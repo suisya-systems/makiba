@@ -3097,7 +3097,7 @@ pub fn without_ci(
 /// are dropped, every line at column 0 is a plain `key:`, exactly one of them has the key `on`
 /// and is `on:`, and its block matches line for line. Anything else is not read, and so may check
 /// a change.
-fn publishes_on_push(text: &str, branch: &str) -> bool {
+pub(super) fn publishes_on_push(text: &str, branch: &str) -> bool {
     let plain = |c: char| c.is_ascii_alphanumeric() || "._/-".contains(c);
     // Other line breaks of YAML, and what was not UTF-8.
     if branch.is_empty()
