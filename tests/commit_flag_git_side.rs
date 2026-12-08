@@ -28,8 +28,7 @@ use std::time::{Duration, Instant};
 
 const MAKIBA: &str = env!("CARGO_BIN_EXE_makiba");
 
-const REFUSED_BY_GIT: &str =
-    "makiba: refused by hook prepare-commit-msg (line L-K3 in docs/design/lines.md)";
+const REFUSED_BY_GIT: &str = "makiba: refused by hook prepare-commit-msg (line L-K3: No history destruction or skipped verification.)";
 
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -152,7 +151,7 @@ fn the_workers_bash_hook_lets_a_commit_message_holding_the_flags_letters_through
         let (code, err) = p.bash(&name, "git commit -n -m x");
         if code != 2
             || !err.contains("by hook deny-no-verify ")
-            || !err.contains("(line L-K3 in docs/design/lines.md)")
+            || !err.contains("(line L-K3: No history destruction or skipped verification.)")
             || !err.contains("-F")
         {
             wrong.push(format!(

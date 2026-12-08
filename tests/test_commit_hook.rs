@@ -19,7 +19,7 @@ use std::process::{Command, Output, Stdio};
 const MAKIBA: &str = env!("CARGO_BIN_EXE_makiba");
 
 /// The start of every refusal of this check.
-const REFUSED: &str = "makiba: refused by hook commit-msg (line L-K9 in docs/design/lines.md)";
+const REFUSED: &str = "makiba: refused by hook commit-msg (line L-K9: A merge needs CI on the exact head and the acceptance gate.)";
 
 const CO: &str = "Co-Authored-By: t <t@example.com>";
 

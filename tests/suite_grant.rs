@@ -514,7 +514,7 @@ fn the_hook_refuses_the_full_suite_without_the_grant() {
     );
     for part in [
         "by hook full-suite",
-        "(line S-1 in docs/design/lines.md)",
+        "(line S-1: The worker asks before it runs the full suite.)",
         "suite",
     ] {
         assert!(err.contains(part), "the refusal lacks {part:?}: {err}");
