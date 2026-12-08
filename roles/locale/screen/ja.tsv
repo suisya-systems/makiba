@@ -346,6 +346,7 @@ setup.host.npm	{path} がここからパッケージを取得します({n}件)
 setup.host.crates	{path} が crates.io を使います
 setup.host.git	{path} がここからソースコードを取得します
 setup.host.rustup	{path} が指定する Rust ツールチェーンをここから取得します
+setup.note.secretary	窓口の依頼で makiba が読み取った内容です
 setup.note.register	{repo} をプロジェクト {x} として登録し、このマシンに複製します
 setup.note.registered	{repo} は登録済みのプロジェクト {x} です
 setup.note.kept	許可済みの接続先はそのまま残ります: {x}

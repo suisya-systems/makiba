@@ -347,6 +347,7 @@ setup.host.npm	{path} downloads packages from it ({n})
 setup.host.crates	{path} uses crates.io
 setup.host.git	{path} takes source code from it
 setup.host.rustup	{path} pins a Rust toolchain downloaded from here
+setup.note.secretary	makiba read this because the secretary asked
 setup.note.register	Registers {repo} as project {x} and copies it to this machine
 setup.note.registered	{repo} is already project {x}
 setup.note.kept	Addresses already allowed stay: {x}
