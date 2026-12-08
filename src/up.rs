@@ -50,6 +50,13 @@ pub(crate) fn agent_variable() -> Option<String> {
         .find(|k| k.starts_with("CLAUDE") || BASE_VARS.contains(&k.as_str()))
 }
 
+/// Claude Code's own variable, if any: this program was started by an agent, wherever it runs.
+pub(crate) fn claude_variable() -> Option<String> {
+    std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .find(|k| k.starts_with("CLAUDE"))
+}
+
 type Failure = (ErrorKind, String);
 
 fn unavailable<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> Failure + '_ {

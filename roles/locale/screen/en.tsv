@@ -369,3 +369,16 @@ own.merge_sign.if_no_screen	Nothing is merged, and the secretary is told not to 
 own.hand.question	Please merge {pr} yourself on GitHub.
 own.hand.if_yes	Once merged, work goes on by itself.
 own.hand.if_no	Nothing is merged. This request takes no answer: if you do not want the change, tell the secretary.
+# Issue 1583: the update of makiba.
+update.button	Update to the latest release
+update.confirm	makiba shuts down and starts again. Work in progress pauses, then resumes.
+update.now	Current version: {version}
+update.next	New version: {version}
+update.type	Type {id} to update.
+update.cancel	Cancel
+update.send	Update now
+update.running	Updating makiba…
+update.done	Update finished.
+update.failed	Update failed:
+update.check_failed	Could not check what you typed:
+update.mismatch	What you typed is not {id}: nothing was done.

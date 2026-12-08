@@ -496,6 +496,9 @@ impl Door {
         if v == Verb::Pass {
             return stop_pass(&w, &actor, &args, idem);
         }
+        if v == Verb::Upgrade {
+            return upgrade(&w, &self.state, &actor, &args, idem);
+        }
         if v == Verb::Merge {
             return self.merge(w, &actor, role, &args, idem, false);
         }
@@ -1127,6 +1130,13 @@ fn restart(w: &StateWriter, actor: &str) -> Response {
             "wait for it to finish (makiba status)",
         ));
     }
+    if upgrade_runs(path).map_err(|e| refuse(ErrorKind::Unavailable, e, ""))? {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            "an upgrade of makiba is under way",
+            "wait for it to finish",
+        ));
+    }
     let pid = std::process::id();
     let body = format!(
         "{} asked makibad to restart onto the installed binary at {} (pid {pid}); the runs and \
@@ -1136,6 +1146,206 @@ fn restart(w: &StateWriter, actor: &str) -> Response {
     );
     person_act(w, None, &body).map_err(internal)?;
     Ok(json!({"restart": "accepted", "path": path.display().to_string(), "pid": pid}))
+}
+
+/// Whether an upgrade of the file at `path` holds the lock of its `bin` folder (Issue 1583).
+fn upgrade_runs(path: &Path) -> Result<bool, String> {
+    // Resolved as the run resolves its own file, so both lock the same folder.
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let Some(bin) = crate::upgrade::installed_bin(&path) else {
+        return Ok(false);
+    };
+    let folder =
+        std::fs::File::open(bin).map_err(|e| format!("cannot open {}: {e}", bin.display()))?;
+    match folder.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("cannot lock {}: {e}", bin.display())),
+    }
+}
+
+/// An admitted `upgrade`: what starts the run once its record is committed. `lock` is the lock of
+/// the `bin` folder, held from here until the run ends.
+struct Upgrade {
+    path: PathBuf,
+    lock: std::fs::File,
+    id: String,
+    version: Option<String>,
+}
+
+/// Whether the person's request to upgrade is taken (Issue 1583). Only the person key reaches
+/// here: no agent role lists the verb, and the operator is refused. The caller chooses the version
+/// alone: the releases, the installer, the file replaced and the environment are `makibad`'s.
+fn admit_upgrade(w: &StateWriter, args: &Value, idem: Option<&str>) -> Result<Upgrade, DoorError> {
+    let version = match args.get("version") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .filter(|v| crate::upgrade::is_version(v))
+                .ok_or_else(|| usage("version is X.Y.Z"))?
+                .to_string(),
+        ),
+    };
+    // It names the result's file.
+    let id = idem
+        .filter(|i| crate::upgrade::is_request_id(i))
+        .ok_or_else(|| usage("upgrade needs an idem of letters, digits and -"))?
+        .to_string();
+    let no = |message: String| {
+        refuse(
+            ErrorKind::Unavailable,
+            message,
+            "run makiba upgrade from the person's login shell",
+        )
+    };
+    if let Some(v) = crate::up::agent_variable() {
+        return Err(no(format!(
+            "makibad cannot upgrade: {v} is set in its environment"
+        )));
+    }
+    let path = super::exe::started_path()
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .ok_or_else(|| no("makibad cannot upgrade: no file at the path it started from".into()))?;
+    let bin = crate::upgrade::installed_bin(&path).ok_or_else(|| {
+        no(format!(
+            "makibad cannot upgrade: {} is not installed as DIR/bin/makiba",
+            path.display()
+        ))
+    })?;
+    let restarting: bool = w
+        .conn()
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM commands WHERE verb = 'restart' AND status = 'accepted')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if restarting {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            "a restart of makibad is under way",
+            "wait for it to finish (makiba status)",
+        ));
+    }
+    let lock = std::fs::File::open(bin)
+        .map_err(|e| no(format!("makibad cannot upgrade: {}: {e}", bin.display())))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(refuse(
+                ErrorKind::Conflict,
+                "an upgrade of makiba is under way",
+                "wait for it to finish",
+            ));
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(no(format!("makibad cannot upgrade: cannot lock: {e}")));
+        }
+    }
+    Ok(Upgrade {
+        path: path.clone(),
+        lock,
+        id,
+        version,
+    })
+}
+
+/// Start the admitted run in a session of its own, so that nothing that ends `makibad`, or the
+/// program that asked, ends it. A thread waits for it while this `makibad` lives.
+fn start_upgrade(state: &Path, u: Upgrade) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(state.join(crate::upgrade::LOG))?;
+    let mut cmd = std::process::Command::new(&u.path);
+    cmd.args(["upgrade", "--request", &u.id]);
+    cmd.args(["--running-version", env!("CARGO_PKG_VERSION")]);
+    if let Some(digest) = super::exe::running_digest() {
+        cmd.args(["--running", digest]);
+    }
+    if let Some(v) = &u.version {
+        cmd.args(["--version", v]);
+    }
+    cmd.env_remove(super::secretary::SECRETARY_ENV)
+        .stdin(std::process::Stdio::from(u.lock))
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    // SAFETY: setsid(2) is async-signal-safe and touches no memory of the parent.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+/// `upgrade` (spec section 12, Issue 1583): admit, record with the secretary's notice, and only
+/// then start the run.
+fn upgrade(
+    w: &StateWriter,
+    state: &Path,
+    actor: &str,
+    args: &Value,
+    idem: Option<&str>,
+) -> Response {
+    if let Err(e) = begin_as(w, "door upgrade") {
+        return Err(internal(e));
+    }
+    let admitted = admit_upgrade(w, args, idem);
+    let r = match &admitted {
+        Err(e) => Err(refuse(e.kind, e.message.clone(), e.hint.clone())),
+        Ok(u) => {
+            let body = format!(
+                "{} asked makibad to upgrade makiba to {}: makiba stops and starts again, and \
+                 the work in progress resumes.",
+                who(actor),
+                u.version.as_deref().unwrap_or("the latest release")
+            );
+            person_act(w, None, &body).map_err(internal).map(|_| {
+                let at = |p: PathBuf| p.display().to_string();
+                json!({
+                    "upgrade": "accepted",
+                    "record": at(state.join(crate::upgrade::RESULTS).join(format!("{}.json", u.id))),
+                    "bin": at(u.path.parent().map(Path::to_path_buf).unwrap_or_default()),
+                    "log": at(state.join(crate::upgrade::LOG)),
+                })
+            })
+        }
+    };
+    if r.is_err() && w.rollback().is_ok() {
+        let _ = begin_as(w, "door upgrade");
+    }
+    if !record(w, actor, "upgrade", args, idem, &r) || w.conn().is_autocommit() {
+        let _ = w.rollback();
+        return Err(internal(
+            "the request could not be recorded; nothing was done",
+        ));
+    }
+    if let Err(e) = w.commit() {
+        let _ = w.rollback();
+        return Err(internal(e));
+    }
+    if r.is_ok()
+        && let Ok(u) = admitted
+    {
+        let id = u.id.clone();
+        if let Err(e) = start_upgrade(state, u) {
+            let _ = crate::upgrade::write_result(
+                &state.join(crate::upgrade::RESULTS),
+                &id,
+                "failed",
+                Some(ErrorKind::Unavailable),
+                &format!("makibad could not start the upgrade: {e}; nothing changed"),
+            );
+        }
+    }
+    r
 }
 
 /// `renew` (spec section 12, Issue 46): the handover is stored in the command's own row, which
