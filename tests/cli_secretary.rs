@@ -3,20 +3,20 @@
 //! Three parts. The door's half runs in this process on a scratch `state.db` with the stand-in
 //! base, through `Door::handle` with `tool` set, which is the handler the MCP server calls for a
 //! tool: every verb of the secretary, `dispatch`'s rows, the role check, `peek` and the answer to a
-//! prompt. `status` and the exit codes of spec section 3 run the real binary, `makiba daemon` on
-//! the stand-in base, and the person's `makiba`. The last part compares the clap definition of
-//! the person's command with the verb table of spec section 12, read from `docs/design/spec.md`.
+//! prompt. `status` and the exit codes of `spec::EXIT_CODES` run the real binary, `makiba daemon`
+//! on the stand-in base, and the person's `makiba`. The last part compares the clap definition of
+//! the person's command with the forms of `spec::VERBS`.
 
 mod common;
 
-use clap::CommandFactory;
+use clap::{CommandFactory, Parser};
 use common::makibad;
 use common::stand_in;
 use makiba::base::stub::Stub;
 use makiba::base::{Base, LaunchSpec};
 use makiba::daemon::door::{Door, Response, issue_key, sha256_hex};
 use makiba::db::writer::{RunUpsert, StateWriter};
-use makiba::spec::{ErrorKind, Role};
+use makiba::spec::{EXIT_CODES, ErrorKind, Role, VERBS};
 use makiba::transport;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -42,34 +42,6 @@ const SECRETARY_VERBS: &[&str] = &[
     "dispatch", "close", "answer", "pr", "pending", "peek", "status", "send", "show", "renew",
     "inbox",
 ];
-
-fn spec_md() -> String {
-    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/spec.md"))
-        .unwrap()
-}
-
-/// The verb table of spec section 12, which is one file per verb in `docs/design/spec/verbs/`
-/// (Issue 586), put back together as one table: the header of the first file, then the rows of
-/// every file in name order.
-fn verb_table_md() -> String {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/spec/verbs");
-    let mut paths: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|x| x == "md"))
-        .collect();
-    paths.sort();
-    let mut out = String::new();
-    for (i, p) in paths.iter().enumerate() {
-        let text = std::fs::read_to_string(p).unwrap();
-        let skip = if i == 0 { 0 } else { 2 };
-        for line in text.lines().skip(skip) {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    out
-}
 
 // ---- the door in this process ------------------------------------------------------------------
 
@@ -642,21 +614,11 @@ fn the_status_tool_goes_through_the_door_and_returns_the_persons_local_status() 
     panic!("the tool and the local status differ: {:?}", last);
 }
 
-/// The exit codes of spec section 3, from the table whose first column is `kind`.
-fn spec_exit_codes(doc: &str) -> BTreeSet<i32> {
-    let s3 = section(doc, 3);
-    let rows = table(s3, "`kind`");
-    rows[1..]
-        .iter()
-        .map(|r| r[1].trim().parse().unwrap_or_else(|_| panic!("{r:?}")))
-        .collect()
-}
-
 /// One run of the person's `makiba`: the exit code wanted, the arguments, extra environment.
 type Case<'a> = (i32, Vec<&'a str>, Vec<(&'a str, &'a str)>);
 
 #[test]
-fn every_exit_code_of_spec_section_3_is_produced() {
+fn every_exit_code_of_spec_rs_is_produced() {
     let d = Daemon::start(true);
     // A prompt for t1, whose worker has no terminal: its screen is gone.
     let prompt: i64 = {
@@ -720,7 +682,7 @@ fn every_exit_code_of_spec_section_3_is_produced() {
         );
         seen.insert(*want);
     }
-    assert_eq!(seen, spec_exit_codes(&spec_md()));
+    assert_eq!(seen, EXIT_CODES.iter().copied().collect());
     // The usage error did not reach the door; the config set did and failed; the renew was
     // accepted (exit 0) and recorded, and makibad may have carried it on since.
     let c = Connection::open_with_flags(d.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
@@ -742,61 +704,7 @@ fn every_exit_code_of_spec_section_3_is_produced() {
     );
 }
 
-// ---- the clap definition and spec section 12 -----------------------------------------------------
-
-fn section(doc: &str, n: u32) -> &str {
-    let head = format!("\n## {n}. ");
-    let start = doc.find(&head).unwrap_or_else(|| panic!("no section {n}"));
-    let rest = &doc[start + 1..];
-    let end = rest[3..].find("\n## ").map_or(rest.len(), |e| e + 3);
-    &rest[..end]
-}
-
-/// The table whose header row's first cell is `first`: its rows, each a list of cells, with `\|`
-/// inside a cell kept as `|`.
-fn table(section: &str, first: &str) -> Vec<Vec<String>> {
-    let mut rows = Vec::new();
-    let mut inside = false;
-    for line in section.lines() {
-        let line = line.trim();
-        if !line.starts_with('|') {
-            if inside {
-                break;
-            }
-            continue;
-        }
-        let cells: Vec<String> = line
-            .replace("\\|", "\u{1}")
-            .trim_matches('|')
-            .split('|')
-            .map(|c| c.trim().replace('\u{1}', "|"))
-            .collect();
-        if !inside {
-            if cells[0] != first {
-                continue;
-            }
-            inside = true;
-        }
-        if cells
-            .iter()
-            .all(|c| c.chars().all(|ch| ch == '-' || ch == ' '))
-        {
-            continue;
-        }
-        rows.push(cells);
-    }
-    assert!(!rows.is_empty(), "no table headed {first}");
-    rows
-}
-
-/// The text of each code span of a cell.
-fn spans(cell: &str) -> Vec<String> {
-    cell.split('`')
-        .enumerate()
-        .filter(|(i, _)| i % 2 == 1)
-        .map(|(_, s)| s.to_string())
-        .collect()
-}
+// ---- the clap definition and spec::VERBS ---------------------------------------------------------
 
 /// One argument of a verb: its key (a positional's place and name or choices, a flag's name and
 /// choices) and whether it is required.
@@ -848,8 +756,14 @@ fn norm(name: &str) -> String {
         .to_lowercase()
 }
 
-/// The arguments one form of the table names, e.g. `<task_id> [--abandon]`.
-fn doc_form(form: &str) -> Args {
+/// A flag's key: its name, its choices and whether it takes a value.
+fn flag_key(name: &str, choices: &str, value: bool) -> String {
+    let value = if value { " value" } else { "" };
+    format!("flag {name} [{choices}]{value}")
+}
+
+/// The arguments one form names, e.g. `<task_id> [--abandon]`.
+fn spec_form(form: &str) -> Args {
     let t = tokens(form);
     let mut out = Args::new();
     let (mut optional, mut pos, mut i) = (false, 0, 0);
@@ -859,7 +773,7 @@ fn doc_form(form: &str) -> Args {
             "[" => optional = true,
             "]" => optional = false,
             _ if tok.starts_with("--") => {
-                let mut ch = String::new();
+                let (mut ch, mut value) = (String::new(), false);
                 if let Some(next) = t.get(i + 1)
                     && !["[", "]"].contains(&next.as_str())
                     && !next.starts_with("--")
@@ -867,9 +781,10 @@ fn doc_form(form: &str) -> Args {
                     if next.contains('|') && !next.starts_with('<') {
                         ch = choices(next);
                     }
+                    value = true;
                     i += 1;
                 }
-                out.insert(format!("flag {} [{ch}]", &tok[2..]), !optional);
+                out.insert(flag_key(&tok[2..], &ch, value), !optional);
             }
             _ if tok.starts_with('<') => {
                 out.insert(format!("pos{pos} {}", norm(tok)), !optional);
@@ -886,15 +801,27 @@ fn doc_form(form: &str) -> Args {
     out
 }
 
-/// Every verb of the table the person runs, with its arguments. A cell with two forms (`send`)
-/// names an argument as required only when both require it.
-fn doc_verbs(doc: &str) -> BTreeMap<String, Args> {
+/// Each verb's forms.
+type Forms = BTreeMap<String, Vec<String>>;
+
+/// The forms of every verb of `spec::VERBS` that has a command (the inbox has none).
+fn spec_forms() -> Forms {
+    VERBS
+        .iter()
+        .filter(|e| !e.forms.is_empty())
+        .map(|e| {
+            let forms = e.forms.iter().map(|f| f.to_string()).collect();
+            (e.verb.as_str().to_string(), forms)
+        })
+        .collect()
+}
+
+/// Every verb the person runs, with its arguments. A verb with two forms (`send`) names an
+/// argument as required only when both require it.
+fn spec_verbs(table: &Forms) -> BTreeMap<String, Args> {
     let mut verbs = BTreeMap::new();
-    for row in &table(doc, "Verb")[1..] {
-        let Some(verb) = spans(&row[0]).into_iter().next() else {
-            continue; // `(none)`: the inbox, which has no command.
-        };
-        let forms: Vec<Args> = spans(&row[1]).iter().map(|f| doc_form(f)).collect();
+    for (verb, forms) in table {
+        let forms: Vec<Args> = forms.iter().map(|f| spec_form(f)).collect();
         let mut args = Args::new();
         for f in &forms {
             for (k, req) in f {
@@ -902,7 +829,7 @@ fn doc_verbs(doc: &str) -> BTreeMap<String, Args> {
                 args.insert(k.clone(), *req && all);
             }
         }
-        verbs.insert(verb, args);
+        verbs.insert(verb.clone(), args);
     }
     verbs
 }
@@ -919,7 +846,8 @@ fn clap_verbs() -> BTreeMap<String, Args> {
             if id == "help" || id == "version" {
                 continue;
             }
-            let ch: Vec<String> = if a.get_action().takes_values() {
+            let takes_values = a.get_action().takes_values();
+            let ch: Vec<String> = if takes_values {
                 a.get_possible_values()
                     .iter()
                     .map(|v| v.get_name().to_string())
@@ -937,10 +865,11 @@ fn clap_verbs() -> BTreeMap<String, Args> {
                 pos += 1;
                 k
             } else {
-                format!(
-                    "flag {} [{ch}]",
+                flag_key(
                     a.get_long()
-                        .unwrap_or_else(|| panic!("{id} has no long name"))
+                        .unwrap_or_else(|| panic!("{id} has no long name")),
+                    &ch,
+                    takes_values,
                 )
             };
             args.insert(key, a.is_required_set());
@@ -955,7 +884,7 @@ fn differences(doc: &BTreeMap<String, Args>, code: &BTreeMap<String, Args>) -> V
     let mut out = Vec::new();
     for v in doc.keys().chain(code.keys()).collect::<BTreeSet<_>>() {
         match (doc.get(v), code.get(v)) {
-            (Some(_), None) => out.push(format!("verb {v}: in spec section 12 only")),
+            (Some(_), None) => out.push(format!("verb {v}: in spec::VERBS only")),
             (None, Some(_)) => out.push(format!("verb {v}: in the clap definition only")),
             (Some(d), Some(c)) => {
                 for k in d.keys().chain(c.keys()).collect::<BTreeSet<_>>() {
@@ -974,61 +903,122 @@ fn differences(doc: &BTreeMap<String, Args>, code: &BTreeMap<String, Args>) -> V
 }
 
 #[test]
-fn the_clap_definition_and_the_verb_table_of_spec_section_12_name_the_same_verbs_and_arguments() {
-    let doc = doc_verbs(&verb_table_md());
+fn the_clap_definition_and_spec_verbs_name_the_same_verbs_and_arguments() {
+    let spec = spec_verbs(&spec_forms());
     // The table is read: the person's verbs, with arguments.
     for v in [
         "up", "down", "status", "dispatch", "send", "pending", "answer", "config",
     ] {
-        assert!(doc.contains_key(v), "{v} not read from the table: {doc:?}");
+        assert!(spec.contains_key(v), "{v} not read from VERBS: {spec:?}");
     }
-    assert!(!doc.contains_key("inbox"));
+    assert!(!spec.contains_key("inbox"));
     assert!(
-        doc["dispatch"].contains_key("flag kind [code,document]"),
-        "{doc:?}"
+        spec["dispatch"].contains_key("flag kind [code,document] value"),
+        "{spec:?}"
     );
-    let diff = differences(&doc, &clap_verbs());
+    let diff = differences(&spec, &clap_verbs());
     assert!(diff.is_empty(), "{diff:#?}");
 }
 
 #[test]
 fn a_verb_or_an_argument_on_one_side_only_fails_the_comparison() {
-    let md = verb_table_md();
+    let table = spec_forms();
     let code = clap_verbs();
-    let mutate = |from: &str, to: &str| -> Vec<String> {
-        assert!(md.contains(from), "{from}");
-        differences(&doc_verbs(&md.replacen(from, to, 1)), &code)
+    // The differences once `from` is `to` in the forms of `verb`.
+    let mutate = |verb: &str, from: &str, to: &str| -> Vec<String> {
+        let mut t = table.clone();
+        let forms = t.get_mut(verb).unwrap();
+        let form = forms.iter_mut().find(|f| f.contains(from)).expect(from);
+        *form = form.replacen(from, to, 1);
+        differences(&spec_verbs(&t), &code)
     };
     // A verb the table lacks.
-    let peek_row = md
-        .lines()
-        .find(|l| l.starts_with("| `peek` |"))
-        .unwrap()
-        .to_string();
-    let d = mutate(&format!("{peek_row}\n"), "");
+    let mut less = table.clone();
+    less.remove("peek").unwrap();
+    let d = differences(&spec_verbs(&less), &code);
     assert!(
         d.iter()
             .any(|l| l.contains("peek: in the clap definition only")),
         "{d:?}"
     );
     // A verb the definition lacks.
-    let d = mutate(
-        &format!("{peek_row}\n"),
-        &format!("{peek_row}\n| `ghost` | `<x>` | Nothing. | none |\n"),
-    );
+    let mut more = table.clone();
+    more.insert("ghost".into(), vec!["<x>".into()]);
+    let d = differences(&spec_verbs(&more), &code);
     assert!(
-        d.iter()
-            .any(|l| l.contains("ghost: in spec section 12 only")),
+        d.iter().any(|l| l.contains("ghost: in spec::VERBS only")),
         "{d:?}"
     );
-    // An argument dropped, a choice changed, a requirement changed.
-    let d = mutate("`<task_id> [--abandon]`", "`<task_id>`");
+    // An argument dropped, a choice changed, a requirement changed, a switch given a value.
+    let d = mutate("close", " [--abandon]", "");
     assert!(d.iter().any(|l| l.contains("close flag abandon")), "{d:?}");
-    let d = mutate("`<pending id> yes\\|no", "`<pending id> yes\\|maybe");
+    let d = mutate("answer", "yes|no", "yes|maybe");
     assert!(d.iter().any(|l| l.starts_with("answer pos1")), "{d:?}");
-    let d = mutate(
-        "`start\\|done\\|blocked --task <task_id> <text>`",
-        "`start\\|done\\|blocked [--task <task_id>] <text>`",
-    );
+    let d = mutate("report", "--task <task_id>", "[--task <task_id>]");
     assert!(d.iter().any(|l| l.contains("report flag task")), "{d:?}");
+    let d = mutate("close", "[--abandon]", "[--abandon <x>]");
+    assert!(d.iter().any(|l| l.contains("close flag abandon")), "{d:?}");
+}
+
+/// A command line of `form`: its required arguments, or all of them. Of choices the last is
+/// taken (`dispatch --kind code` needs a project, `document` does not).
+fn line_of(verb: &str, form: &str, all: bool) -> Vec<String> {
+    let t = tokens(form);
+    let mut out = vec!["makiba".to_string(), verb.to_string()];
+    let value = |tok: &str| match tok.contains('|') && !tok.starts_with('<') {
+        true => tok.rsplit('|').next().unwrap().to_string(),
+        false => "1".to_string(),
+    };
+    let (mut optional, mut i) = (false, 0);
+    while i < t.len() {
+        let tok = t[i].as_str();
+        match tok {
+            "[" => optional = true,
+            "]" => optional = false,
+            _ => {
+                let take = all || !optional;
+                let flag = tok.starts_with("--");
+                if take {
+                    out.push(if flag { tok.to_string() } else { value(tok) });
+                }
+                if flag
+                    && let Some(next) = t.get(i + 1)
+                    && !["[", "]"].contains(&next.as_str())
+                    && !next.starts_with("--")
+                {
+                    if take {
+                        out.push(value(next));
+                    }
+                    i += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+#[test]
+fn each_form_of_spec_verbs_is_a_command_line_the_definition_takes() {
+    for (verb, forms) in spec_forms() {
+        for form in forms {
+            for all in [false, true] {
+                let line = line_of(&verb, &form, all);
+                let parsed = makiba::cli::Makiba::try_parse_from(&line);
+                assert!(parsed.is_ok(), "{line:?}: {}", parsed.unwrap_err());
+            }
+        }
+    }
+    // What two forms keep apart is refused together, and one of `send`'s two is needed.
+    // (`close`'s two forms are kept apart by the door, not here.)
+    for line in [
+        &["makiba", "send", "w"][..],
+        &["makiba", "send", "w", "t", "--file", "f"],
+        &["makiba", "approval-key", "--make", "--operator"],
+    ] {
+        assert!(
+            makiba::cli::Makiba::try_parse_from(line).is_err(),
+            "{line:?} is taken"
+        );
+    }
 }
