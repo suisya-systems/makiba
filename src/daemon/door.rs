@@ -8115,7 +8115,10 @@ impl Door {
         // Issue 1447: the cause of a refusal only the person's own merge on GitHub passes, at the
         // recorded head whose CI and diff review passed (`belt::WEB_UI_ONLY`'s test, and a
         // protected path changed): it asks for that merge. A range's edited tests ask their own
-        // question, whose yes lands them.
+        // question, whose yes lands them. Issue 1616: so is a change to the language check with a
+        // file that is not a regular one, which no answer approves (a merge order it would be
+        // refused under besides is named as what goes first).
+        let web_only_language = language.iter().any(|e| !e.approvable());
         let recorded = match super::belt::recorded_head(w, &repo, pr) {
             Ok(h) => h.as_deref() == Some(head.as_str()),
             Err(e) => {
@@ -8133,7 +8136,7 @@ impl Door {
                 && now.latest_ci.as_ref() == Some(&("passed".to_string(), head.clone()))
                 && review.as_ref().is_some_and(|rv| rv["state"] == "passed")
                 && order_known
-                && (language.is_empty() || language_ok.is_some())
+                && (language.is_empty() || language_ok.is_some() || web_only_language)
                 && (failures.is_empty() || approved_in.is_some());
             match (verdict.as_str(), v.result.as_str()) {
                 _ if !clear => None,
@@ -8143,6 +8146,11 @@ impl Door {
                 }
                 ("rejected", _) if v.owner_lift => Some("approved_changed"),
                 ("rejected", _) if v.protected_path => Some("protected_path"),
+                ("language_check" | "merge_order", "passed" | "no_manifest")
+                    if web_only_language =>
+                {
+                    Some("protected_path")
+                }
                 _ => None,
             }
         });
