@@ -566,9 +566,10 @@ fn drop_asks(w: &StateWriter) -> Result<()> {
 /// delivery of each goes back to `pending`, never pushed, so it is pushed and is in the box as a
 /// new message is. A question is a run's newest report when that is `blocked`, the run is at work
 /// or in review, no message was sent to its worker since, and no `pending` entry of the run is
-/// waiting or was answered since. A push still unconfirmed is reset too: the turn that would
-/// confirm it is the replaced secretary's, and `Delivery` forgets a push whose row is at
-/// `attempt` 0.
+/// waiting or was answered since. Times are kept to the millisecond: an answer in the report's own
+/// millisecond counts only for an entry not older than the report, so a tie gives the question
+/// again. A push still unconfirmed is reset too: the turn that would confirm it is the replaced
+/// secretary's, and `Delivery` forgets a push whose row is at `attempt` 0.
 fn give_open_questions_again(w: &StateWriter) -> Result<()> {
     w.conn().execute(
         "UPDATE event_deliveries SET status = 'pending', attempt = 0, delivered_at = NULL
@@ -587,8 +588,10 @@ fn give_open_questions_again(w: &StateWriter) -> Result<()> {
              AND NOT EXISTS (SELECT 1 FROM pending p
                              WHERE p.run_id = r.id
                                AND (p.status IN ('open', 'escalated')
-                                    OR COALESCE(julianday(p.answered_at)
-                                                >= julianday(e.occurred_at), 0))))",
+                                    OR (p.answered_at IS NOT NULL
+                                        AND (julianday(p.answered_at) > julianday(e.occurred_at)
+                                             OR julianday(p.created_at)
+                                                >= julianday(e.occurred_at))))))",
         params![spec::AGENT_SECRETARY, spec::WORKER_AGENT_PREFIX],
     )?;
     Ok(())
