@@ -1,9 +1,9 @@
 //! Issue 306: a refusal names the rule that stopped the command.
 //!
-//! - Every refusal by a makiba hook names the hook, the line it holds (its id in
-//!   docs/design/lines.md) and the part of the command or input that matched, in the form
-//!   `makiba: refused by hook <name> (line <id> in docs/design/lines.md): <reason>. Matched: "<text>"`.
-//!   One refusal per hook verb is checked, and each line id named is an entry of src/lines.rs.
+//! - Every refusal by a makiba hook names the hook, the line it holds (its id and its statement
+//!   from src/lines.rs, Issue 1128) and the part of the command or input that matched, in the form
+//!   `makiba: refused by hook <name> (line <id>: <statement>): <reason>. Matched: "<text>"`.
+//!   It names no path under docs/. A refusal of every hook that can refuse is checked.
 //! - The secret scanner's refusal names the file, line and shape, never the token itself.
 //! - src/lines.rs (`SILENT_DENY_RULES`) lists every `permissions.deny` rule of the roles' settings,
 //!   which Claude Code refuses with no reason, and says why it stays; no role keeps a rule on
@@ -11,6 +11,7 @@
 //!   the flag, and name their rule).
 
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -58,6 +59,10 @@ impl Place {
             .env("MAKIBA_WORKERS_DIR", &self.workers)
             .env("MAKIBA_DOCS_DIR", self.home.join("docs"))
             .env("CLAUDE_PROJECT_DIR", &self.worktree)
+            // The place lies in the temporary folder, which the secretary's boundary lets through.
+            .env_remove("TMPDIR")
+            .env_remove("MAKIBA_SECRETARY_MEMORY")
+            .current_dir(&self.worktree)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -70,6 +75,35 @@ impl Place {
             String::from_utf8_lossy(&out.stderr).into_owned(),
         )
     }
+
+    /// `git <args>` in the worktree.
+    fn git(&self, args: &[&str]) {
+        let status = Command::new("git")
+            .args(args)
+            .env("HOME", &self.home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&self.worktree)
+            .stdout(Stdio::null())
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?}");
+    }
+}
+
+/// The hooks `makiba hook` lists that can refuse: all but the three that only print or record,
+/// and, off Linux, the one that reads git's argv.
+fn refusing_hooks(p: &Place) -> BTreeSet<String> {
+    let (_, usage) = p.run(&["no-such-hook"], b"");
+    let list = usage
+        .split_once('<')
+        .and_then(|(_, rest)| rest.split_once('>'))
+        .unwrap_or_else(|| panic!("no list of hooks: {usage}"))
+        .0;
+    list.split('|')
+        .filter(|n| !["premise-check", "conversation-language", "auto-refused"].contains(n))
+        .filter(|n| cfg!(target_os = "linux") || *n != "prepare-commit-msg")
+        .map(str::to_string)
+        .collect()
 }
 
 fn bash(command: &str) -> Vec<u8> {
@@ -78,12 +112,12 @@ fn bash(command: &str) -> Vec<u8> {
         .into_bytes()
 }
 
-/// The ids of the lines and steps, kept in src/lines.rs (Issue 1127).
-fn line_ids() -> Vec<String> {
+/// The statement of line or step `id`, kept in src/lines.rs (Issue 1127).
+fn statement(id: &str) -> Option<&'static str> {
     makiba::lines::ENTRIES
         .iter()
-        .map(|e| e.id.to_string())
-        .collect()
+        .find(|e| e.id == id)
+        .map(|e| e.statement)
 }
 
 /// The text after `Matched: "` up to the last quote of the refusal, or `None`.
@@ -112,11 +146,15 @@ fn check(
     if !err.contains(&format!("by hook {hook} ")) {
         wrong.push(format!("{what}: does not name the hook {hook}: {err}"));
     }
-    if !err.contains(&format!("(line {line} in docs/design/lines.md)")) {
-        wrong.push(format!("{what}: does not name the line {line}: {err}"));
+    match statement(line) {
+        None => wrong.push(format!("{what}: {line} is not an entry of src/lines.rs")),
+        Some(s) if !err.contains(&format!("(line {line}: {s})")) => wrong.push(format!(
+            "{what}: does not name the line {line} with its statement: {err}"
+        )),
+        Some(_) => {}
     }
-    if !line_ids().iter().any(|id| id == line) {
-        wrong.push(format!("{what}: {line} is not an entry of src/lines.rs"));
+    if err.contains("docs/") {
+        wrong.push(format!("{what}: names a path under docs/: {err}"));
     }
     match matched(&err) {
         Some(m) if m.contains(expect_matched) => {}
@@ -162,7 +200,9 @@ fn each_hooks_refusal_names_the_hook_the_line_and_what_matched() {
             "issue",
         ),
     ];
+    let mut covered = BTreeSet::new();
     for (hook, command, line, m) in bash_cases {
+        covered.insert(hook.to_string());
         wrong.extend(check(
             command,
             p.run(&[hook], &bash(command)),
@@ -226,7 +266,107 @@ fn each_hooks_refusal_names_the_hook_the_line_and_what_matched() {
         "L-K11",
         "payload",
     ));
+    covered.extend(
+        [
+            "deny-workers-delete",
+            "worker-boundary",
+            "deny-foreground-subagent",
+        ]
+        .map(String::from),
+    );
+    // A write outside the secretary's folders.
+    covered.insert("secretary-boundary".into());
+    wrong.extend(check(
+        "the secretary's write outside",
+        p.run(&["secretary-boundary"], &write(&outside)),
+        "secretary-boundary",
+        "L-K5",
+        &outside,
+    ));
+    // A recursive rm of an expanded path.
+    covered.insert("deny-rm-expansion".into());
+    wrong.extend(check(
+        "an expanding rm",
+        p.run(&["deny-rm-expansion"], &bash("rm -rf \"$X\"")),
+        "deny-rm-expansion",
+        "S-21",
+        "rm -rf",
+    ));
+    // The full suite without makibad's grant, then, with it, twice in one command.
+    covered.insert("full-suite".into());
+    let hooks = p.home.join("githooks");
+    p.git(&["init", "-q"]);
+    p.git(&["config", "core.hooksPath", hooks.to_str().unwrap()]);
+    wrong.extend(check(
+        "the full suite without the grant",
+        p.run(&["full-suite"], &bash("cargo test")),
+        "full-suite",
+        "S-1",
+        "cargo test",
+    ));
+    std::fs::create_dir_all(hooks.join("suite-grant")).unwrap();
+    std::fs::write(hooks.join("suite-grant/.git"), "").unwrap();
+    wrong.extend(check(
+        "the full suite twice",
+        p.run(&["full-suite"], &bash("cargo test; cargo test")),
+        "full-suite",
+        "S-2",
+        "cargo test",
+    ));
+    // The scanner's git hooks: a staged token, and a token in a message git names. The token is
+    // built at run time, so that no token-shaped line is in this file.
+    let token = format!("{}{}", "AKIA", "Q".repeat(16));
+    std::fs::write(p.worktree.join("key.txt"), format!("{token}\n")).unwrap();
+    p.git(&["add", "key.txt"]);
+    let message = p.home.join("MSG");
+    std::fs::write(&message, format!("key {token}\n")).unwrap();
+    let message = message.to_str().unwrap();
+    for (hook, args) in [
+        ("pre-commit", &[][..]),
+        ("pre-merge-commit", &[]),
+        ("pre-applypatch", &[]),
+        ("commit-msg", &[message]),
+        ("applypatch-msg", &[message]),
+    ] {
+        covered.insert(hook.into());
+        let args: Vec<&str> = std::iter::once(hook).chain(args.iter().copied()).collect();
+        wrong.extend(check(hook, p.run(&args, b""), hook, "L-K12", "line 1"));
+    }
+    // git's flag hook, given an id it cannot read the argv of.
+    if cfg!(target_os = "linux") {
+        covered.insert("prepare-commit-msg".into());
+        wrong.extend(check(
+            "an unreadable argv",
+            p.run(&["prepare-commit-msg", "x"], b""),
+            "prepare-commit-msg",
+            "L-K3",
+            "the argv of git",
+        ));
+    }
+    // The refusal an installed script writes itself, when its makiba is missing.
+    let installed = p.home.join("installed");
+    let missing = p.home.join("no-makiba");
+    makiba::hooks::git_hook::install(&installed, &missing).unwrap();
+    let out = Command::new("sh")
+        .arg(installed.join("pre-commit"))
+        .output()
+        .expect("run sh");
+    wrong.extend(check(
+        "an installed script without makiba",
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ),
+        "pre-commit",
+        "L-K12",
+        "no-makiba",
+    ));
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_eq!(
+        covered,
+        refusing_hooks(&p),
+        "a hook that can refuse has no case here"
+    );
 }
 
 #[test]
