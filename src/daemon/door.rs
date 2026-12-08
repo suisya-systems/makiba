@@ -5948,6 +5948,15 @@ pub(crate) fn failed_warning(failures: &[String], approved_in: Option<i64>) -> W
     }
 }
 
+/// The warning of Issue 1535: the pull request changes the list of safety tests.
+pub(crate) fn safety_list_warning() -> Warned {
+    let file = super::design_approval::TRUST_FILE;
+    Warned {
+        line: format!("the pull request changes the list of safety tests ({file})"),
+        part: json!({"key": "safety_list", "file": file}),
+    }
+}
+
 /// The warning of Issue 282: a range approved under another mode than the one now.
 pub(crate) fn range_warning(id: i64, approved: &str, mode: &str) -> Warned {
     Warned {
@@ -7435,15 +7444,10 @@ impl Door {
         // Issue 1535: the list of safety tests says what an early project is not asked about, so a
         // change to it is the person's to decide, in either phase and mode.
         if event.as_ref().is_some_and(|v| v.list_changed) {
-            let line = format!(
-                "the pull request changes the list of safety tests ({})",
-                super::design_approval::TRUST_FILE
-            );
+            let Warned { line, part } = safety_list_warning();
             if allow {
                 warn = true;
-                // No sentence of its own yet (Issue 1603): the empty part keeps `parts` beside
-                // `warnings`, and the line is shown in English.
-                parts.push(Value::Null);
+                parts.push(part);
                 warnings.push(line.clone());
                 reason = format!("{reason}; WARNING {line}: the person decides this landing");
             } else {

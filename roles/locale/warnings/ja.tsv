@@ -15,6 +15,7 @@ warning.order.unread	#{n}（タスク {task}: {why}）
 warning.order.unread_lead	読めなかったので、待っているものとして扱います
 warning.order.mutual	{list} も検査を増やすかもしれません。互いに待ち合うので、順番はあなたが決めます
 warning.range_mode	承認済み作業 #{id} はマージ承認の設定 {approved} で承認されましたが、今の設定は {mode} です
+warning.safety_list	このプルリクエストは安全テストの一覧（{file}）を変えています
 warning.more	ほか {n} 件
 warning.at.test_commit	テストコミット
 warning.at.base	ベース

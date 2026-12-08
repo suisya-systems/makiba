@@ -124,6 +124,7 @@ fn worded(t: &'static str, part: &Value) -> Option<String> {
         "acceptance_approved" => &["id", "records"],
         "no_ci" => &[],
         "order" => return order(t, part),
+        "safety_list" => &["file"],
         "range_mode" => &["id", "approved", "mode"],
         _ => return None,
     };
@@ -206,7 +207,8 @@ mod tests {
     }
 
     #[test]
-    fn no_ci_and_the_range_mode() {
+    fn no_ci_the_safety_list_and_the_range_mode() {
+        check(&door::safety_list_warning(), &[".github/trust-paths"]);
         check(&door::no_ci_warning("no_ci", &[]), &["CI"]);
         let publishes = [".github/workflows/p.yml abc".to_string()];
         check(
