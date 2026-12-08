@@ -2948,11 +2948,16 @@ fn dispatch(
                 .ok_or_else(|| usage("issue is an Issue number"))?,
         ),
     };
+    // Issue 1548: what a code task of an early project is told, or nothing.
+    let early = match kind {
+        "code" => super::belt::early_line(w.conn(), project).map_err(internal)?,
+        _ => String::new(),
+    };
     // The brief the worker starts from, and what the answer says of the Issue's text.
     let (brief, issue_text) = match (issue, issue_read) {
         (Some(_), Some(Ok(read))) => (
             format!(
-                "{}{}{}",
+                "{}{}{early}{}",
                 brief.trim_end(),
                 read.text,
                 super::belt::index_line()
@@ -2966,14 +2971,15 @@ fn dispatch(
             };
             (
                 format!(
-                    "{}\n\nIssue #{n}: makibad could not read its text at dispatch ({why}). Ask the secretary for it.\n{}",
+                    "{}\n\nIssue #{n}: makibad could not read its text at dispatch ({why}). Ask the secretary for it.\n{early}{}",
                     brief.trim_end(),
                     super::belt::index_line()
                 ),
                 Some(format!("unreadable: {why}")),
             )
         }
-        (None, _) => (brief.to_string(), None),
+        (None, _) if early.is_empty() => (brief.to_string(), None),
+        (None, _) => (format!("{}\n{early}", brief.trim_end()), None),
     };
     // Issue 337: a task whose test commit waits for the person's approval of its design.
     let design_first = match args.get("design_first") {
@@ -7983,8 +7989,8 @@ struct Judged {
 // ---- the project's phase (Issue 1535, docs/design/phase.md) ------------------------------------
 
 /// The setting and its two values; unset is `stable`.
-const PHASE_KEY: &str = "phase";
-const PHASE_EARLY: &str = "early";
+pub(super) const PHASE_KEY: &str = "phase";
+pub(super) const PHASE_EARLY: &str = "early";
 const PHASE_STABLE: &str = "stable";
 
 /// The phase of the project of `task`; `stable` with no task.

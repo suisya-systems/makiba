@@ -27,7 +27,7 @@ use std::process::{Command, Stdio};
 /// The project's trust list, read at a base.
 pub const TRUST_FILE: &str = ".github/trust-paths";
 /// Trust boundaries of every project, whatever its list says.
-const BUILT_IN: &[&str] = &[".github/", ".claude/", ".mcp.json"];
+pub(crate) const BUILT_IN: &[&str] = &[".github/", ".claude/", ".mcp.json"];
 /// Who answers a design entry it approves itself.
 pub const BY: &str = "makibad";
 
