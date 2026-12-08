@@ -104,6 +104,13 @@ pub fn read_here() -> Result<Value, String> {
     read(&crate::daemon::state_dir().join("state.db"))
 }
 
+/// The setup proposals the screen lists (Issue 1580, `daemon::door::setups`). `status` does not
+/// print them.
+pub fn setups(path: &Path) -> Result<Vec<Value>, String> {
+    let conn = open(path)?;
+    crate::daemon::door::setups(&conn).map_err(|e| format!("cannot read {}: {e}", path.display()))
+}
+
 /// Why a read of a pending merge entry gave no answer (Issue 1020): `state.db` could not be opened
 /// or read (`Unreadable`, which `makiba merge approve` answers `unavailable`), or it was read and the
 /// entry is not one to approve (`Refused`, answered `conflict`).
@@ -313,6 +320,9 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
         v["issue_words"] = json!(words);
     }
     v["makibad"]["behind"] = behind.unwrap_or(Value::Null);
+    let (version, can_upgrade) = recorded_upgrade(&conn);
+    v["makibad"]["version"] = json!(version);
+    v["makibad"]["can_upgrade"] = json!(can_upgrade);
     Mask::new(&conn).value(&mut v);
     Ok(v)
 }
@@ -411,6 +421,24 @@ fn recorded_session(conn: &Connection) -> Option<String> {
     )
     .ok()
     .flatten()
+}
+
+/// The version of the `makibad` of the dispatcher row and whether its door can upgrade it (Issue
+/// 1583), as its newest `dispatcher_started` at or after that row's start recorded them; none and
+/// false when it recorded none (a build before this one).
+fn recorded_upgrade(conn: &Connection) -> (Option<String>, bool) {
+    conn.query_row(
+        "SELECT json_extract(e.payload_json, '$.version'),
+                coalesce(json_extract(e.payload_json, '$.can_upgrade'), 0)
+         FROM events e JOIN dispatcher d ON d.id = 1
+         WHERE e.kind = 'dispatcher_started'
+           AND json_extract(e.payload_json, '$.pid') = d.pid
+           AND e.occurred_at >= d.started_at
+         ORDER BY e.id DESC LIMIT 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap_or((None, false))
 }
 
 /// The commit the `makibad` of the dispatcher row was built from, as its newest
@@ -937,6 +965,11 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         if merge.is_object() && parsed.hand() {
             merge["hand"] = json!(true);
             merge["cause"] = json!(parsed.cause());
+            // Issue 1574: what has to go first, as it stands now; no key when nothing does.
+            let after = hand_after(conn, &parsed, &words)?;
+            if !after.is_empty() {
+                merge["after"] = json!(after);
+            }
         }
         // Issue 1552: what stays in view of a merge entry in plain words.
         if merge.is_object()
@@ -961,6 +994,48 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         );
     }
     Ok(out)
+}
+
+/// What has to go before the pull request of a hand-merge request, each once, with the screen's
+/// words for a merge order: the pull requests it waited for that are still open, as the gate reads
+/// them (`door::open_other_numbers`), and the person's orders that have not landed.
+fn hand_after(
+    conn: &Connection,
+    entry: &PendingContext,
+    words: &crate::screen::Words,
+) -> rusqlite::Result<Vec<Value>> {
+    let (Some(repo), Some(pr)) = (entry.repo(), entry.pr()) else {
+        return Ok(Vec::new());
+    };
+    let mut named: Vec<(String, i64)> = Vec::new();
+    let waited = entry.after_prs();
+    if !waited.is_empty() {
+        let open = crate::daemon::door::open_other_numbers(conn, repo, pr)?;
+        named.extend(
+            waited
+                .into_iter()
+                .filter(|n| open.contains(n))
+                .map(|n| ("pr".to_string(), n)),
+        );
+    }
+    for order in crate::daemon::gate::person_orders(conn, repo, pr)? {
+        let one = (order.after, order.number);
+        if !order.landed && !named.contains(&one) {
+            named.push(one);
+        }
+    }
+    Ok(named
+        .into_iter()
+        .map(|(after, number)| {
+            let key = if after == "issue" {
+                "pr.order.issue"
+            } else {
+                "pr.order.pr"
+            };
+            let text = words.fill(key, &[("n", number.to_string())]);
+            json!({"after": after, "number": number, "words": text})
+        })
+        .collect())
 }
 
 /// The lines a merge entry's plain words keep in view (Issue 1552), from its `merge` object: the
@@ -1092,6 +1167,16 @@ fn pending_text(conn: &Connection) -> String {
                 plain => &plain["question"],
             })
         ));
+        // Issue 1574: what a hand-merge request waits for, on one line.
+        let after: Vec<&str> = p["merge"]["after"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a["words"].as_str())
+            .collect();
+        if !after.is_empty() {
+            text.push_str(&format!("    {}\n", after.join(", ")));
+        }
         // Issue 1529: the plain words, the files a yes lets be edited, and the question as it was
         // asked where the background is. Issue 1533: of makibad's own entry, also the other lines
         // a yes is about, and its own background stays below the question as it was asked.

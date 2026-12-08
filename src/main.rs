@@ -11,6 +11,10 @@ fn main() -> ExitCode {
         Some("hook") => return makiba::hooks::main(&args[1..]),
         _ => {}
     }
+    // Nor is the run `makibad` starts for an upgrade, nor a release's check of itself.
+    if let Some(code) = makiba::upgrade::internal(&args) {
+        return code;
+    }
     let parsed = match Makiba::try_parse_from(std::env::args()) {
         Ok(m) => m,
         Err(e) => {
@@ -57,7 +61,12 @@ fn main() -> ExitCode {
         Command::ApprovalKey { make: true, .. } => makiba::up::approval_key_make_main(),
         Command::ApprovalKey { make: false, .. } => makiba::cli::approval_key_main(),
         Command::Restart => makiba::restart::main(),
-        Command::Setup { repo, slug } => makiba::cli::setup_main(&repo, slug.as_deref()),
+        Command::Setup {
+            repo,
+            slug,
+            read,
+            yes,
+        } => makiba::cli::setup_main(&repo, slug.as_deref(), read, yes),
         other => makiba::cli::main(other),
     }
 }
