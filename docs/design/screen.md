@@ -177,7 +177,7 @@ The table is the English column of the wording table of 2.2: one key per thing s
 
 | Key | English | What it means (the record) | Where shown | Japanese: the key's line in `roles/locale/screen/ja.tsv` |
 | --- | --- | --- | --- | --- |
-| `top.needs_you` | Needs you N | Questions escalated to the person (`pending[]`, `escalated`) and, since Issue 1464, ranges that wait for approval (`ranges[].status` `proposed`) and, since Issue 1474, merges to approve (`pending[]`, kind `merge`, `open`) | Top line | |
+| `top.needs_you` | Needs you N | Questions escalated to the person (`pending[]`, `escalated`) and, since Issue 1464, ranges that wait for approval (`ranges[].status` `proposed`) and, since Issue 1474, merges to approve (`pending[]`, kind `merge`, `open`) and, since Issue 1629, kept `setup` proposals that can be approved (an entry of `model.setups` with `approve`) | Top line | |
 | `top.failed` | Failed N | Rows of "Failures" (open `anomalies[]`, failed launches, a failed scan, a silent `makibad`) | Top line | |
 | `top.unattended` | unattended N | Failures with nobody on them (4.1) | Top line, tab "Failures" | |
 | `top.running` | Running · updated N s ago | `makibad.running`, and the age of the screen's newest read | Top line | |
@@ -974,6 +974,8 @@ Since Issue 1552, at interface 2, `merges[].card` and each entry of `hand_merges
 Since Issue 1602, at interface 2, `merges_words` also sends `if_yes` and `if_no`, from the keys `merge.confirm.if_yes` and `merge.confirm.if_no`: the labels of what approving and refusing do, strings in the model's language, sent like the other words of `merges_words` also when `merges` is empty. Declared test: `tests/screen_merge_if_words_1602.rs`.
 
 Since Issue 1532, at interface 2, where `issue_words` of the status read has words for an Issue, in the model's language and for the title the place would show, that place's `title` and `row.title` (an answer's `heading` too) are the person's own, and the entry carries `original` (the title it stands for) and `summary`. A pull request and a merge's `card` show the words for the Issue of their task. An admitted candidate of a `proposal` also has the original title in `detail`. An entry without words has neither key. The model also gives `summary_words.open` (`summary.open`, Issue 1594), the word of the button that folds an entry's `summary` and `original`; it is a field added beside the others, so `interface` stays 2.
+
+Since Issue 1629, at interface 2, a kept `setup` proposal that can be approved (its entry of `setups` has `approve`) is counted in `top.needs_you`, its words, its tile and `needs_you_in`, and in its project's entry of `projects`; one of a repository not registered yet is in `needs_you_in` under its proposed name and adds no entry to `projects`. Each entry of `setups` also carries a `row` (`title` the repository, `detail` its project name or null, `state` `needs_you` with `place.needs_you` while it can be approved, else both null). A proposal answered no stays kept, and so counted, until it is applied or can no longer be. Declared test: `tests/screen_setup_count_1629.rs`.
 
 Departures from the sections above, decided with the design review and the secretary's answers of 2026-11-26 and 2026-11-27:
 
