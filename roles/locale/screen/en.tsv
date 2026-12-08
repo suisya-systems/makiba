@@ -363,8 +363,8 @@ own.permission.if_no	makiba presses the key that cancels the request, and does n
 own.permission.recommend	No recommendation.
 own.permission.why	makiba does not judge whether a step is safe.
 own.permission_unknown.question	A worker shows a permission request that makiba does not recognize (task {task}). A yes or no here does not answer it: read the whole request in that worker's terminal and answer it there yourself.
-own.permission_unknown.if_yes	Nothing is pressed. Your yes only goes to the worker as a message; this question leaves your list and the request stays.
-own.permission_unknown.if_no	Nothing is pressed, the same as yes. This question leaves your list and the worker keeps waiting.
+own.permission_unknown.if_yes	Not accepted: nothing is pressed or sent. This question stays until the worker no longer waits on the request.
+own.permission_unknown.if_no	Not accepted, the same as yes.
 own.permission_unknown.recommend	Give neither answer here.
 own.permission_unknown.why	makiba presses a key only for a request it recognizes.
 setup.approve	Approve this repository
