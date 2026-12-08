@@ -135,6 +135,7 @@ ids! {
     S_20 = Step 20,
     S_21 = Step 21,
     S_22 = Step 22,
+    S_23 = Step 23,
 }
 
 /// What holds a line or a step.
@@ -1232,11 +1233,15 @@ pub const ENTRIES: &[Entry] = &[
     },
     Entry {
         id: S_4,
-        statement: "A task whose brief asks for a design has it reviewed once before code.",
+        statement: "A task whose brief asks for a design has it reviewed before code, again after each Blocker or Major, three rounds without asking.",
         holders: &[
             Holder::Test {
                 file: "tests/review_gate.rs",
                 func: Some("a_review_over_the_allowance_is_refused_and_recorded"),
+            },
+            Holder::Test {
+                file: "tests/design_rounds_1651.rs",
+                func: Some("three_design_rounds_run_without_asking_and_a_fourth_does_not"),
             },
             Holder::Open(None),
         ],
@@ -1485,6 +1490,26 @@ pub const ENTRIES: &[Entry] = &[
             Holder::Test {
                 file: "tests/review_cap_1394.rs",
                 func: Some("no_sixth_round_starts_without_the_persons_yes"),
+            },
+        ],
+    },
+    Entry {
+        id: S_23,
+        statement: "A design review goes past 3 rounds only with the person's yes.",
+        holders: &[
+            Holder::Test {
+                file: "tests/design_rounds_1651.rs",
+                func: Some("only_the_persons_yes_to_design_rounds_opens_a_fourth"),
+            },
+            Holder::Test {
+                file: "tests/design_rounds_1651.rs",
+                func: Some("a_question_for_more_design_rounds_says_what_it_asks"),
+            },
+            Holder::Test {
+                file: "tests/design_rounds_1651.rs",
+                func: Some(
+                    "an_older_design_allowance_past_three_counts_only_with_the_persons_word",
+                ),
             },
         ],
     },

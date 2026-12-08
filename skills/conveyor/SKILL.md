@@ -66,7 +66,7 @@ The range is in the records: a renewed secretary's brief names the ranges in for
 - A scope written in the conversation or a file, and your own count of slots, of a task's fixes or of failures in a row: the range and `makibad`'s counts replace them.
 - Dispatching the range's next candidate yourself: `makibad` does it when a slot frees.
 - Answering a stop with the recommendation on the person's behalf: not in this version; each stop records the recommendation and the answer so that the person can decide later.
-- The review round cap's relay: the door counts the rounds (`review`); a worker out of rounds reports it (stop line 5), and only you raise its allowance, with a reason: up to 5 diff rounds in all on your own, past that only with the person's yes (the pull-request skill, More than five diff rounds).
+- The review round cap's relay: the door counts the rounds (`review`); a worker out of rounds reports it (stop line 5), and only you raise its allowance, with a reason: up to 5 diff rounds in all on your own, past that only with the person's yes (the pull-request skill, More than five diff rounds); design rounds past 3 likewise only with the person's yes.
 - A journal of the belt: `makibad` records every dispatch, push, pull request and close itself.
 - Your own watch for a landing: `makibad` tells you of every merge, by its own act or by hand on GitHub, and of every outcome of its act.
 - A classifier of what a change touches and its evidence for the pull request: the worker says how it ran its change, and the pull request says how it was checked.

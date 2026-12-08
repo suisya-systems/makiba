@@ -40,14 +40,25 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// The design review's rounds per task, fixed (carried).
-pub const DESIGN_ALLOWED: i64 = 1;
+/// The design review's rounds per task without anyone asked (Issue 1651).
+pub const DESIGN_ALLOWED: i64 = 3;
+/// The most design rounds of a task without the person's yes (Issue 1651), as `DIFF_CAP` is for
+/// diff rounds.
+pub const DESIGN_CAP: i64 = DESIGN_ALLOWED;
 /// The diff review's rounds per task until the secretary or the person changes it (carried).
 pub const DIFF_ALLOWED: i64 = 3;
 /// The most diff rounds of a task without the person's yes (Issue 1394): past it no round starts
 /// without an allowance above it, and only the person, or the secretary naming the person's yes,
 /// sets one.
 pub const DIFF_CAP: i64 = 5;
+/// The cap of `mode` (`diff` or `design`).
+pub fn cap_of(mode: &str) -> i64 {
+    if mode == "design" {
+        DESIGN_CAP
+    } else {
+        DIFF_CAP
+    }
+}
 /// A reader still running after this is stopped; the round is not established. The tool call's
 /// own timeout (`agents::mcp_config`) is above it.
 pub const BOUND: Duration = Duration::from_secs(20 * 60);
