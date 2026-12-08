@@ -13,12 +13,14 @@
 //!   host; a `rust-toolchain(.toml)`. Anything else, the lockfiles it does not read, and fetches
 //!   no file shows (web fonts at build time) are questions for the person, never a host.
 //! - Readiness (Issue 1438), read only: the default branch's rulesets and protection (the reader
-//!   of `required_checks`), the workflow files (listed, not read), `.github/acceptance-check` and
-//!   the goal ledger, each with what makiba does without it. A read that fails is a question,
-//!   never "none"; nothing of it is applied.
-//! - A repository where no CI is found (Issue 1537) is told once how makiba checks it there: here
-//!   while no project names it, and the `project` this applies carries `ci_reported` (kept with the
-//!   proposal), so that the first registration does not say it again.
+//!   of `required_checks`), the workflow files, `.github/acceptance-check` and the goal ledger,
+//!   each with what makiba does without it. A read that fails is a question, never "none";
+//!   nothing of it is applied. A workflow file is read only to see when it starts (Issue 1577),
+//!   by the object id the file list gave, and only where it can matter (`only_publishes`).
+//! - A repository where no CI is found (Issue 1537), or whose workflows only publish (Issue
+//!   1577), is told once how makiba checks it there: here while no project names it, and the
+//!   `project` this applies carries `ci_reported` (kept with the proposal), so that the first
+//!   registration does not say the words for no CI again.
 //! - Each run keeps its proposal at the door (`setup_proposed`, Issue 1580): its event id is the
 //!   read number, the newest of a repository replaces the older ones, and applying it
 //!   (`setup_applied`) ends it. The record is the door's (`door::setups`): this module, which the
@@ -289,17 +291,47 @@ struct Ready {
     check: Option<Result<String, String>>,
     /// The file list is whole, so what it does not name is not there.
     whole: bool,
+    /// The workflows only publish ([`only_publishes`]).
+    publishes: bool,
+}
+
+/// A required check was read. A read of the checks that failed is its own question and does not
+/// count as one.
+fn required(branch: &Readiness) -> bool {
+    matches!(&branch.rules, Ok((n, _)) if !n.is_empty())
+        || matches!(&branch.protection, Ok(Protection::Checks(n)) if !n.is_empty())
 }
 
 impl Ready {
     /// No CI found (Issue 1537): the whole file list shows none, and no required check was read.
-    /// A read of the checks that failed is its own question and does not count as CI.
     fn no_ci(&self) -> bool {
-        let ruled = matches!(&self.branch.rules, Ok((n, _)) if !n.is_empty());
-        let protected =
-            matches!(&self.branch.protection, Ok(Protection::Checks(n)) if !n.is_empty());
-        self.whole && !self.ci_files && !ruled && !protected
+        self.whole && !self.ci_files && !required(&self.branch)
     }
+}
+
+/// Issue 1577: every entry of the file list under the workflows folder is a workflow that starts
+/// only once a change is in, as the merge gate judges it (`gate::publishes_on_push`, Issue 1539),
+/// and there is one. Each is read by the object id the list gave, so a push in between cannot mix
+/// two states; a read that fails, or an entry with no mode or id, is not such a workflow.
+fn only_publishes(
+    entries: &[&Value],
+    branch: &str,
+    blob: impl Fn(&str) -> Result<String, String>,
+) -> bool {
+    let under: Vec<(&str, &Value)> = entries
+        .iter()
+        .filter(|e| e["type"] != json!("tree"))
+        .filter_map(|e| Some((e["path"].as_str()?, *e)))
+        .filter(|(p, _)| p.starts_with(WORKFLOWS))
+        .collect();
+    !under.is_empty()
+        && under.iter().all(|(path, e)| {
+            is_workflow(path)
+                && matches!(e["mode"].as_str(), Some("100644" | "100755"))
+                && e["sha"].as_str().is_some_and(|sha| {
+                    blob(sha).is_ok_and(|text| super::gate::publishes_on_push(&text, branch))
+                })
+        })
 }
 
 /// A workflow file: directly under `.github/workflows/`, `.yml` or `.yaml`.
@@ -318,7 +350,8 @@ fn list(names: &[String]) -> String {
 }
 
 /// The lines of the report's readiness section and its questions. `goals` is the door's answer
-/// to `goal show`; `say`, the words for a repository without CI, is None for a registered one.
+/// to `goal show`; `say`, the words for a repository without CI or whose workflows only publish,
+/// is None for a registered one.
 fn ready_lines(
     branch: &str,
     ready: &Ready,
@@ -363,7 +396,7 @@ fn ready_lines(
         let all = sorted(checks.iter().chain(&rulesets).collect());
         let then = if !all.is_empty() {
             ". makibad refuses to merge when one is lifted only if the project's required_checks names it"
-        } else if ready.no_ci() {
+        } else if ready.no_ci() || ready.publishes {
             ""
         } else {
             ". makibad still merges only a head whose CI passed, but a merge by hand can land without it"
@@ -374,12 +407,15 @@ fn ready_lines(
             list(&rulesets)
         ));
     }
-    if !ready.workflows.is_empty() {
+    if ready.publishes {
+        lines.push(format!("CI workflows: {}", list(&ready.workflows)));
+        lines.extend(say);
+    } else if !ready.workflows.is_empty() {
         lines.push(format!(
             "CI workflows: {}. makibad merges only a head whose CI passed: one of them must run the tests on pull_request, and on merge_group with a merge queue",
             list(&ready.workflows)
         ));
-        questions.push("Does a workflow run the repository's tests on pull_request? makiba does not read workflow files.".into());
+        questions.push("Does a workflow run the repository's tests on pull_request? makiba does not read what workflows do.".into());
     } else if ready.no_ci() {
         lines.push("CI workflows: none".into());
         lines.extend(say);
@@ -493,12 +529,30 @@ fn read_github(gh: &str, repo: &str) -> Result<(String, Hosts, Ready), Failure> 
         );
         api(&["api", "-H", "Accept: application/vnd.github.raw", &path])
     });
+    let protected = readiness(gh, repo, &branch, &cancel);
+    // Another CI service's file, or a required check, keeps the rules for CI: nothing to read.
+    let other_ci = files
+        .iter()
+        .any(|p| ci_file(p) && !p.starts_with(WORKFLOWS));
+    let publishes = whole && !other_ci && !required(&protected) && {
+        let entries: Vec<&Value> = tree["tree"].as_array().into_iter().flatten().collect();
+        only_publishes(&entries, &branch, |sha| {
+            let path = format!("repos/{repo}/git/blobs/{}", path_part(sha));
+            api(&[
+                "api",
+                "-H",
+                "Accept: application/vnd.github.raw+json",
+                &path,
+            ])
+        })
+    };
     let ready = Ready {
-        branch: readiness(gh, repo, &branch, &cancel),
+        branch: protected,
         workflows,
         ci_files: files.iter().any(|p| ci_file(p)),
         check,
         whole,
+        publishes,
     };
     for p in files {
         let name = file_name(p);
@@ -850,7 +904,11 @@ pub fn run(
     questions.extend(hosts.questions.iter().cloned());
     let say = registered.is_none().then(|| {
         let lang = status["conversation_language"].as_str().unwrap_or("en");
-        crate::words::Words::new(lang).get("setup.no_ci")
+        crate::words::Words::new(lang).get(if ready.publishes {
+            "setup.publish_only"
+        } else {
+            "setup.no_ci"
+        })
     });
     let ci_reported = ready.whole;
     let (ready, ready_questions) = ready_lines(&branch, &ready, say, goals);

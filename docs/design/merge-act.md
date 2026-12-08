@@ -355,10 +355,11 @@ docs/design/queue-unmergeable.md.
   enqueue landed the pull request: it may have been removed and enqueued again by hand between two
   reads, or while makibad was down. So a queued landing is `gate` only on durable evidence from
   GitHub: on the `MERGED` read the poller also reads the pull request's timeline items of the
-  queue kinds after the act's time [unverified: the timeline items `AddedToMergeQueueEvent` and
-  `RemovedFromMergeQueueEvent` on `PullRequest.timelineItems`; source to read:
-  https://docs.github.com/en/graphql/reference/unions#pullrequesttimelineitems], and finds exactly
-  one addition and no removal after the boundary. The boundary is the `merge_attempted` event's
+  queue kinds after the act's time (`AddedToMergeQueueEvent` and `RemovedFromMergeQueueEvent` on
+  `PullRequest.timelineItems`, section 10, claim 5), and finds exactly one addition and no removal
+  after the boundary. One removal is not counted (Issue 1559): the one the queue itself writes when
+  it lands the pull request, `reason` `merged` with `actor.login` `github-merge-queue`. A removal
+  with another reason or actor, or missing either, counts. The boundary is the `merge_attempted` event's
   time, written before anything is sent (section 4.3), not `merge_enqueued`, which is written after
   GitHub has already added the entry: the addition the act itself made falls after the boundary and
   is the one counted. Where GitHub's answer to the enqueue named the entry, `merge_enqueued` keeps
@@ -587,6 +588,11 @@ merge-wait.md section 5):
    host was reachable while it was built. The build reads `__typename` and `createdAt` only, and
    matches no entry id. Issue 476 also reads `reason` on `RemovedFromMergeQueueEvent`, still
    [unverified] (the stand-in's answers).
+   **Verified** for the two items, `createdAt`, `reason` and `actor` (observed on five pull
+   requests of this repository landed through the queue, Issue 1559): when the queue lands a pull
+   request it writes a `RemovedFromMergeQueueEvent` with `reason` `merged` and `actor.login`
+   `github-merge-queue`, listed just before or just after the merge itself. What GitHub writes when
+   a merge goes past the queue was not observed.
 6. Whether a pull request leaving the queue to land can be read `OPEN` with no entry for a moment.
    Still [unverified] after Issue 434. So the build ends a queue act on reads out of the queue only
    when the timeline also shows a removal after the attempt (the person's decision on Issue 434,
