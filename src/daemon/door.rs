@@ -2110,7 +2110,9 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
                     coalesce(json_extract(p.context_json, '$.by') = 'makibad'
                              AND json_extract(p.context_json, '$.range_id') IS NOT NULL, 0)
                     OR (p.run_id IS NULL
-                        AND coalesce(json_extract(p.context_json, '$.by') = ?2, 0))
+                        AND coalesce(json_extract(p.context_json, '$.by') = ?2
+                                     OR json_extract(p.context_json, '$.stop_line') = 'auto_mode',
+                                     0))
              FROM pending p LEFT JOIN runs r ON r.id = p.run_id WHERE p.id = ?1",
             params![id, UP_BY],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
@@ -2141,8 +2143,10 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
     }
     // Issue 1473: a yes to a step auto mode refused goes to its worker, also after a no. Issue
     // 1500: a yes to ending the task goes to the secretary, so that the worker never reads it as
-    // leave to run the step.
-    let retry = answer == "yes" && auto_mode_entry(w.conn(), id).map_err(internal)?;
+    // leave to run the step. The secretary's (Issue 1586), which has no task, is answered once, to
+    // the secretary, as a stop of makibad is.
+    let retry =
+        answer == "yes" && task.is_some() && auto_mode_entry(w.conn(), id).map_err(internal)?;
     let was_no = || -> Result<bool, DoorError> {
         w.conn()
             .query_row(

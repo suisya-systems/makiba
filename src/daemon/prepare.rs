@@ -606,6 +606,13 @@ impl Prepare {
         if let Some(m) = &memory {
             write_dirs.push(m.clone());
         }
+        // Issue 1586: the record of a step auto mode refused the secretary is under the hooks
+        // path, which it cannot write whatever the person's own settings grant.
+        if role == Role::Secretary {
+            let hooks = self.hooks_dir()?;
+            std::fs::create_dir_all(&hooks).map_err(|e| format!("{}: {e}", hooks.display()))?;
+            deny_write_dirs.push(hooks);
+        }
         // Claude Code's own shared folder, which its sandbox adds to the write surface itself.
         deny_write_dirs.extend(agents::CLAUDE_SHARED_TMP.map(PathBuf::from));
         // No credential to push with or to write to GitHub (Issue 140, line L-K2).

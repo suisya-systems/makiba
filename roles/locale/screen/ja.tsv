@@ -330,6 +330,16 @@ own.auto_again.if_yes	窓口が新しいタスクを始め、このタスクを�
 own.auto_again.if_no	作業を残したまま、タスクは止まったままになります。
 own.auto_again.recommend	推奨はありません。
 own.auto_again.why	止められた理由は、makiba には分かりません。
+own.auto_secretary.question	窓口の操作を、Claude Code の安全確認が止めました（全文は下にあります）。同じ操作をもう一度試しますか?
+own.auto_secretary.if_yes	同じ操作を一回だけ試します。安全確認が改めて判断するため、また止まることがあります。
+own.auto_secretary.if_no	窓口はこの操作を試しません。
+own.auto_secretary.recommend	推奨はありません。
+own.auto_secretary.why	止められた理由は、makiba には分かりません。
+own.auto_secretary_again.question	窓口の同じ操作が、Claude Code の安全確認で再び止められました（全文は下にあります）。もう試しません。ご自身で行いますか?
+own.auto_secretary_again.if_yes	窓口は実行せず、あなたに任せます。権限は変わりません。
+own.auto_secretary_again.if_no	この操作は行われません。
+own.auto_secretary_again.recommend	推奨はありません。
+own.auto_secretary_again.why	止められた理由は、makiba には分かりません。
 own.permission.question	作業者が、作業中の一つの操作について許可を求めています（タスク {task}）。操作の内容はここには出ません。先に、その作業者の端末で要求の全文を確認してください。許可しますか?
 own.permission.if_yes	その操作を今回だけ許可します。それまでに要求が変わっていれば、何も押されません。
 own.permission.if_no	要求を取り消すキーを押します。その後の作業者の動きは、makiba は確認しません。それまでに要求が変わっていれば、何も押されません。
