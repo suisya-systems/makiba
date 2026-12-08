@@ -383,6 +383,15 @@ fn silence_and_the_fresh_session_are_not_a_run() {
 #[test]
 fn only_a_command_run_alone_counts_as_a_run() {
     let o = org("tr5");
+    // One head per case, more than the five rounds a task gets without the person's yes (Issue
+    // 1394): the person's own call opens the allowance.
+    let w = StateWriter::open(&o.state.join("state.db")).unwrap();
+    let person = issue_key(&w, Role::Person, "person", None, None).unwrap();
+    drop(w);
+    let allow = json!({"task": o.task, "allowed": "unlimited", "reason": "a round per case"});
+    o.door
+        .handle(Some(&person), "review", allow, None, false)
+        .unwrap();
     let script = "sh plain-tests.sh";
     let wrapped = "/bin/bash -lc 'sh plain-tests.sh'";
     let run = "tests run by the reader: sh plain-tests.sh";
@@ -426,7 +435,7 @@ fn only_a_command_run_alone_counts_as_a_run() {
         ("cat a.txt", vec![ran("cat a.txt", 0)], silent),
     ];
     for (i, (claim, lines, want)) in cases.into_iter().enumerate() {
-        // Each case reads a head of its own, which gets a round past the allowance.
+        // Each case reads a head of its own.
         o.commit(&format!("f{i}.txt"));
         o.other_prints("MAKIBA_REVIEW.diff", &lines, &format!("TESTS: run {claim}"));
         assert_eq!(o.diff()["tests"], want, "{claim}: {lines:?}");
