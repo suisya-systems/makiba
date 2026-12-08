@@ -373,6 +373,54 @@ struct Done {
 struct Finished {
     done: Done,
     run_attempts: Option<Value>,
+    /// A failed result of a head that is its branch's test commit alone (Issue 1564).
+    lone_test_commit: bool,
+}
+
+/// Whether `head` is, in the project's clone `dir`, the only commit of its branch over
+/// `origin/<branch>`, declares an acceptance test and changes nothing under `.github/` (Issue
+/// 1564). What cannot be read is `false`.
+fn lone_test_commit(dir: &Path, branch: &str, head: &str) -> bool {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", super::run_repo::HOOKS_OFF])
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+    };
+    let base = format!("refs/remotes/origin/{branch}");
+    let only = git(&["rev-list", "--max-count=2", &format!("{base}..{head}")])
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == head);
+    only && matches!(
+        super::gate::find_manifest(dir, &base, head),
+        Ok(Some((m, _))) if m == head
+    ) && git(&[
+        "diff",
+        "--quiet",
+        &format!("{head}^"),
+        head,
+        "--",
+        ".github",
+    ])
+    .is_some()
+}
+
+/// The project's clone in `repos` and its default branch, of the run of watch `id`.
+fn watched_clone(c: &Connection, repos: &Path, id: i64) -> Result<Option<(PathBuf, String)>> {
+    let found: Option<(String, String)> = c
+        .query_row(
+            "SELECT p.slug, coalesce(p.default_branch, 'main')
+             FROM pr_watches w JOIN runs r ON r.id = w.run_id
+             JOIN projects p ON p.id = r.project_id WHERE w.id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(found.map(|(slug, branch)| (repos.join(slug), branch)))
 }
 
 struct Poller {
@@ -1257,7 +1305,13 @@ impl PrWatch {
                 self.queued.push((f, received));
                 continue;
             };
-            match apply_with(w, d, Some(&sentence), f.run_attempts.as_ref()) {
+            match record_result(
+                w,
+                d,
+                Some(&sentence),
+                f.run_attempts.as_ref(),
+                f.lone_test_commit,
+            ) {
                 Ok(()) => {
                     if let Some(class) = class {
                         let key = told_key(&d.repo, d.pr, &d.head);
@@ -1373,6 +1427,7 @@ impl PrWatch {
                 continue;
             }
             let rerun = is_rerun(w, id, &stamp)?;
+            let clone = watched_clone(w.conn(), &self.repos, id)?;
             let cancel = Arc::new(AtomicBool::new(false));
             let handle = {
                 let (gh, tx, cancel) = (self.gh.clone(), self.tx.clone(), Arc::clone(&cancel));
@@ -1412,6 +1467,14 @@ impl PrWatch {
                         }
                         _ => None,
                     };
+                    // Git is read here, never on the loop's thread (Issue 1564).
+                    let lone_test_commit = matches!(
+                        &outcome,
+                        Outcome::Concluded(s, _) if s.status == "failed"
+                    ) && clone.as_ref().is_some_and(|(dir, branch)| {
+                        std::panic::catch_unwind(|| lone_test_commit(dir, branch, &head))
+                            .unwrap_or(false)
+                    });
                     let _ = tx.send(Finished {
                         done: Done {
                             id,
@@ -1423,6 +1486,7 @@ impl PrWatch {
                             excerpt,
                         },
                         run_attempts,
+                        lone_test_commit,
                     });
                 })
             };
@@ -1722,15 +1786,57 @@ fn apply(w: &StateWriter, d: &Done) -> Result<()> {
     apply_with(w, d, None, None)
 }
 
-/// Write one result: the row, the event and the notice, together, with `merge` (Issue 387)
-/// appended to the notice of a passed result, and `run_attempts` (Issue 427) in the event of a
-/// failed one. Only the activation the poller was started for may conclude the row, so a late
-/// result of a superseded watch writes nothing.
+/// `record_result` of a head that is not a test commit alone.
+#[cfg(test)]
 fn apply_with(
     w: &StateWriter,
     d: &Done,
     merge: Option<&str>,
     run_attempts: Option<&Value>,
+) -> Result<()> {
+    record_result(w, d, merge, run_attempts, false)
+}
+
+/// What `makibad` tells the worker when CI failed at its test commit (Issue 1564).
+fn go_on_text(short: &str, repo: &str, pr: i64) -> String {
+    format!(
+        "CI failed at your test commit {short} of {repo}#{pr}. Go on: commit the change if you have not, and report as your rules say. makibad tells you this in the secretary's place."
+    )
+}
+
+/// Issue 1564, in the transaction of a failed result of a test commit alone: tell the worker of
+/// watch `d`'s run to go on, as the secretary's message does (a run in review is at work again),
+/// when the run is open and it was not told this before. Whether it was told now.
+fn tell_to_go_on(w: &StateWriter, d: &Done, task: &str) -> Result<bool> {
+    let agent = crate::spec::worker_agent_id(task);
+    let text = go_on_text(&d.head[..d.head.len().min(7)], &d.repo, d.pr);
+    let due: bool = w.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM runs WHERE task_id = ?1
+                        AND status IN ('queued', 'in_use', 'review', 'suspended', 'parked'))
+            AND NOT EXISTS (SELECT 1 FROM messages
+                            WHERE sender = 'makibad' AND recipient = ?2 AND body = ?3)",
+        params![task, agent, text],
+        |r| r.get(0),
+    )?;
+    if due {
+        super::door::notice(w, &agent, task, &text)?;
+        super::door::sent_back(w, &agent)?;
+    }
+    Ok(due)
+}
+
+/// Write one result: the row, the event and the notice, together, with `merge` (Issue 387)
+/// appended to the notice of a passed result, and `run_attempts` (Issue 427) in the event of a
+/// failed one. For a failed result of a head that is its test commit alone (`lone_test_commit`,
+/// Issue 1564) the worker is told to go on, and the secretary's notice says so and is held. Only
+/// the activation the poller was started for may conclude the row, so a late result of a
+/// superseded watch writes nothing.
+fn record_result(
+    w: &StateWriter,
+    d: &Done,
+    merge: Option<&str>,
+    run_attempts: Option<&Value>,
+    lone_test_commit: bool,
 ) -> Result<()> {
     w.transaction(|w| {
         let (status, conclusion) = match &d.outcome {
@@ -1806,6 +1912,20 @@ fn apply_with(
                 &body,
             )?;
         }
+        let told = match (&d.outcome, &task) {
+            (Outcome::Concluded(s, _), Some(task)) if s.status == "failed" && lone_test_commit => {
+                tell_to_go_on(w, d, task)?
+            }
+            _ => false,
+        };
+        // The sentence goes before the log's excerpt, which is data.
+        let body = if told {
+            let excerpt = d.excerpt.as_deref().unwrap_or("");
+            let first = body.strip_suffix(excerpt).unwrap_or(&body);
+            format!("{first} makibad told the worker to go on.{excerpt}")
+        } else {
+            body
+        };
         // The notice (spec 5.4): the event, the message, the pending delivery with no attempt.
         let event = w.append_event(&NewEvent {
             kind: "message_sent",
@@ -1818,14 +1938,19 @@ fn apply_with(
              VALUES (?1, 'makibad', ?2, 'notice', (SELECT run_id FROM pr_watches WHERE id = ?3), ?4)",
             params![event, AGENT_SECRETARY, d.id, body],
         )?;
+        let message = w.conn().last_insert_rowid();
         w.conn().execute(
             "UPDATE events SET payload_json = json_object('message_id', ?1) WHERE id = ?2",
-            params![w.conn().last_insert_rowid(), event],
+            params![message, event],
         )?;
         w.conn().execute(
             "INSERT INTO event_deliveries (source_event_id, recipient) VALUES (?1, ?2)",
             params![event, AGENT_SECRETARY],
         )?;
+        // It asks nothing of the secretary (Issue 1555).
+        if told {
+            super::delivery::hold(w, message)?;
+        }
         Ok(())
     })
 }

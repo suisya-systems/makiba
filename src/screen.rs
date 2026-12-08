@@ -437,6 +437,8 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
                                "none": empty(&one_off, "one_off.none")});
     let pull_requests_words = json!({"heading": c.w.get("tab.prs"),
                                      "none": empty(&pull_requests, "pr.none")});
+    // Issue 1594: the button that folds an entry's `summary` and `original`.
+    let summary_words = json!({"open": c.w.get("summary.open")});
     // Issue 1508: the labels and buttons of the confirmation the screen draws for a merge.
     let merges_words = json!({
         "pull_request": c.w.get("merge.confirm.pull_request"),
@@ -481,6 +483,7 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
         "one_off_words": one_off_words,
         "pull_requests": pull_requests,
         "pull_requests_words": pull_requests_words,
+        "summary_words": summary_words,
         "views": views,
         "views_words": views_words,
         "projects": projects,
@@ -490,6 +493,11 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
     let hand = hand_merges(&c);
     if !hand.is_empty() {
         model["hand_merges"] = json!(hand);
+    }
+    // Issue 1580: only when a proposal is kept.
+    let setups = setups(&c);
+    if !setups.is_empty() {
+        model["setups"] = json!(setups);
     }
     model
 }
@@ -1134,13 +1142,23 @@ fn hand_merges(c: &Ctx) -> Vec<Value> {
                 Some("told") | None => m["reason"].clone(),
                 Some(cause) => json!(c.w.get(&format!("hand.{cause}"))),
             };
+            let mut detail = vec![
+                json!(project),
+                p["task_id"].clone(),
+                json!(c.w.get("hand.title")),
+            ];
+            // Issue 1574: what goes first, in this screen's own language.
+            detail.extend(arr(&m["after"]).iter().filter_map(|a| {
+                let key = if a["after"] == "issue" {
+                    "pr.order.issue"
+                } else {
+                    "pr.order.pr"
+                };
+                Some(json!(c.w.fill(key, &[n(a["number"].as_i64()?)])))
+            }));
             let row = row(
                 title_of(&[&title, &name]),
-                joined(&[
-                    json!(project),
-                    p["task_id"].clone(),
-                    json!(c.w.get("hand.title")),
-                ]),
+                joined(&detail),
                 Some("needs_you"),
                 json!(c.w.get("place.needs_you")),
                 Value::Null,
@@ -1184,6 +1202,104 @@ fn typed_control(c: &Ctx, key: &str, mut confirm: Value) -> Value {
     let mut ctl = control(c, key, Value::Null);
     ctl["confirm"] = confirm;
     ctl
+}
+
+/// Issue 1580: the kept setup proposals (`setups`, `daemon::door::setups`), each with its
+/// reasons and notes in the words' language, and its approval while it can be applied.
+fn setups(c: &Ctx) -> Vec<Value> {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    arr(&c.st["setups"])
+        .iter()
+        .map(|s| {
+            let (repo, slug, read) = (text(&s["repo"]), str_of(&s["slug"]), &s["read"]);
+            let of_repo = [("repo", repo.clone()), ("x", text(&s["slug"]))];
+            let owner = (s["add_owner"] == true).then(|| {
+                let name = repo.split('/').next().unwrap_or("").to_ascii_lowercase();
+                let reason = c.w.fill("setup.owner", &[("x", name.clone())]);
+                json!({"name": name, "reason": reason})
+            });
+            let hosts: Vec<Value> = arr(&s["hosts"])
+                .iter()
+                .map(|h| {
+                    let reasons: Vec<String> = arr(&h["sources"])
+                        .iter()
+                        .map(|from| {
+                            let key = format!("setup.host.{}", text(&from["kind"]));
+                            let count = from["n"].as_u64().unwrap_or_default();
+                            c.w.fill(&key, &[("path", text(&from["path"])), n(count)])
+                        })
+                        .collect();
+                    json!({"host": h["host"], "reason": reasons.join("; ")})
+                })
+                .collect();
+            let mut notes = Vec::new();
+            if s["register"] == true {
+                notes.push(c.w.fill("setup.note.register", &of_repo));
+            } else if slug.is_some() {
+                notes.push(c.w.fill("setup.note.registered", &of_repo));
+            }
+            let had = text(&s["hosts_read"]);
+            if !had.is_empty() {
+                let list = had.split(',').collect::<Vec<_>>().join(", ");
+                notes.push(c.w.fill("setup.note.kept", &[("x", list)]));
+            }
+            for note in arr(&s["notes"]) {
+                let key = format!("setup.note.{}", text(&note["kind"]));
+                let vals = [
+                    ("repo", repo.clone()),
+                    ("x", text(&note["x"])),
+                    ("path", text(&note["path"])),
+                ];
+                notes.push(c.w.fill(&key, &vals));
+            }
+            let blocked = str_of(&s["blocked"]);
+            if let Some(why) = blocked {
+                notes.push(c.w.fill(&format!("setup.note.{why}"), &of_repo));
+            }
+            let approve = slug.filter(|_| blocked.is_none()).map(|slug| {
+                let mut ctl = control(c, "setup.approve", Value::Null);
+                ctl["confirm"] = json!({"act": "setup", "id": slug, "read_id": read});
+                ctl
+            });
+            json!({"repo": repo, "slug": slug, "read": read, "owner": owner, "hosts": hosts,
+                   "notes": notes, "approve": approve})
+        })
+        .collect()
+}
+
+/// Issue 1580: the line of a `setup` control, which waits for no typed text: `makiba setup <repo>
+/// --slug <slug> --read <read>` (without `--yes`, which the frame adds as for a range's approval).
+/// Given only when `kept` (`daemon::door::setups`) holds that read of that slug and it can be
+/// applied; the syntax of what it is built from is checked again. Otherwise null.
+pub fn setup_line(control: &Value, kept: &[Value]) -> Value {
+    let k = &control["confirm"];
+    let (Some("setup"), Some(slug), Some(read)) =
+        (str_of(&k["act"]), str_of(&k["id"]), k["read_id"].as_i64())
+    else {
+        return Value::Null;
+    };
+    let current = kept
+        .iter()
+        .find(|s| s["read"] == json!(read) && s["slug"] == json!(slug) && s["blocked"].is_null());
+    // The names `setup` takes (`_shop`, `acme/.github`), wider than [`slug_ok`] and [`repo_ok`]:
+    // one shell word each, never read as a flag.
+    let word = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    match current.and_then(|s| str_of(&s["repo"])) {
+        Some(repo)
+            if repo
+                .split_once('/')
+                .is_some_and(|(o, r)| word(o) && word(r))
+                && word(slug) =>
+        {
+            json!(format!("makiba setup {repo} --slug {slug} --read {read}"))
+        }
+        _ => Value::Null,
+    }
 }
 
 /// The line of a control behind a typed confirmation (Issue 570), given only when `typed` equals
@@ -2759,5 +2875,32 @@ mod round4 {
         assert_eq!(v["count"], 0);
         assert_eq!(v["not_ready"], 2);
         assert_eq!(v["unchecked"], 1);
+    }
+}
+
+#[cfg(test)]
+mod setup_confirmation {
+    use super::*;
+
+    #[test]
+    fn every_name_setup_takes_has_its_line_and_a_flag_or_a_shell_word_has_none() {
+        let line = |repo: &str, slug: &str| {
+            let control = json!({"confirm": {"act": "setup", "id": slug, "read_id": 3}});
+            let kept = json!({"repo": repo, "slug": slug, "read": 3, "blocked": null});
+            setup_line(&control, &[kept])
+        };
+        for (repo, slug) in [("acme/shop", "_shop"), ("acme/.github", "github")] {
+            let want = format!("makiba setup {repo} --slug {slug} --read 3");
+            assert_eq!(line(repo, slug), json!(want));
+        }
+        for (repo, slug) in [
+            ("acme/shop", "-x"),
+            ("acme/shop", "a b"),
+            ("-acme/shop", "shop"),
+            ("acme/a;b", "shop"),
+            ("acme", "shop"),
+        ] {
+            assert_eq!(line(repo, slug), Value::Null, "{repo} {slug}");
+        }
     }
 }

@@ -50,6 +50,7 @@ pub mod setup;
 pub mod snapshot;
 pub mod suite;
 mod tick;
+pub mod translate;
 mod triage;
 pub use project::hosts_of;
 pub use push::sync_request;
@@ -556,6 +557,8 @@ fn serve_until(
     let mut triage =
         triage::Triage::from_env(Places::from_env(dir).repos, dispatch::capacity_from_env());
     let mut projects = project::Projects::from_env(Places::from_env(dir).repos);
+    // Issue 1569: the words of Issues in the person's language, written off the tick.
+    let mut translate = translate::Translate::from_env(dir);
     let close = close::Close::new(Places::from_env(dir), org.to_string_lossy().into_owned());
     let mut push = push::Push::new(Places::from_env(dir));
     let mut merge = merge::Merge::new();
@@ -859,6 +862,11 @@ fn serve_until(
                     eprintln!("makibad: project: {e}");
                 }
             });
+            clock.time("words", || {
+                if let Err(e) = translate.pass(&w) {
+                    eprintln!("makibad: words: {e}");
+                }
+            });
             clock.time("triage", || {
                 if let Err(e) = triage.pass(&w) {
                     eprintln!("makibad: triage: {e}");
@@ -904,6 +912,7 @@ fn serve_until(
     drop(snapshots);
     drop(attachments);
     drop(triage);
+    drop(translate);
     drop(belt);
     drop(landing);
     drop(required_checks);

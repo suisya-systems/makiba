@@ -99,7 +99,7 @@ impl Programs {
 /// The program `p` as it would run: a path made absolute against makibad's own folder (a reader
 /// starts in the round's tree, where a relative path would name the worker's files), a bare name
 /// looked up on PATH.
-fn resolve(p: &Path) -> Option<PathBuf> {
+pub(super) fn resolve(p: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     if p.components().count() > 1 {
         let p = std::path::absolute(p).ok()?;
@@ -125,7 +125,7 @@ pub struct Plan {
 }
 
 /// Can the boundary make its namespaces here? It is asked to run `true` in one.
-fn boundary_starts(p: &Path) -> Result<PathBuf, String> {
+pub(super) fn boundary_starts(p: &Path) -> Result<PathBuf, String> {
     let path = resolve(p).ok_or_else(|| format!("{} not on PATH", name(p)))?;
     let mut c = Command::new(&path);
     c.args([
@@ -215,6 +215,27 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// A round folder under `top` whose tree is empty: for a call that reads no file (Issue
+    /// 1569, `translate`). Taken out when dropped, as a review's is.
+    pub(super) fn empty(top: PathBuf, name: &str) -> Result<Snapshot, String> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let dir = top.join(format!("{name}-{stamp}"));
+        let tree = dir.join("tree");
+        std::fs::create_dir_all(&tree).map_err(|e| format!("{}: {e}", tree.display()))?;
+        Ok(Snapshot {
+            dir: std::path::absolute(&dir).unwrap_or(dir),
+            tree: std::path::absolute(&tree).unwrap_or(tree),
+            base: String::new(),
+            head: String::new(),
+            changed: vec![],
+            top,
+            refactor: None,
+        })
+    }
+
     /// Whether makibad gave the reader path rules (Issue 1010): `snapshot` leaves a file of
     /// `RULES_FILE`'s name in the tree only when it wrote one.
     fn has_rules(&self) -> bool {
@@ -506,15 +527,15 @@ fn write_tree(gitdir: &Path, workplace: &Path, head: &str, tree: &Path) -> Resul
 }
 
 /// What a finished child left.
-struct Ran {
-    ok: bool,
-    out: String,
-    err: String,
-    timed_out: bool,
+pub(super) struct Ran {
+    pub(super) ok: bool,
+    pub(super) out: String,
+    pub(super) err: String,
+    pub(super) timed_out: bool,
 }
 
 /// Run `c` with `input` on standard input, stopped after `bound`.
-fn bounded(mut c: Command, input: Option<&str>, bound: Duration) -> Result<Ran, String> {
+pub(super) fn bounded(mut c: Command, input: Option<&str>, bound: Duration) -> Result<Ran, String> {
     c.stdin(if input.is_some() {
         Stdio::piped()
     } else {
@@ -1077,7 +1098,7 @@ fn same_settings(places: &Places, snap: &Snapshot) -> Result<PathBuf, String> {
 
 /// Which reader a boundary is made for: the files of the person's home it is given differ.
 #[derive(Clone, Copy, PartialEq)]
-enum Reader {
+pub(super) enum Reader {
     Other,
     Same,
 }
@@ -1424,7 +1445,7 @@ pub fn program_mounts(
 /// Nothing is visible but the system folders, the program's own folders, the round's tree
 /// (read-only), its scratch and settings, and a home of the round holding only the reader's
 /// login (and codex's configuration, read-only) from the person's home.
-fn bounded_reader(
+pub(super) fn bounded_reader(
     boundary: &Path,
     program: &Path,
     reader: Reader,

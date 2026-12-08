@@ -36,10 +36,9 @@ If `gh` is not there or the create fails, tell the person the reason; nothing wa
 
 ## The person's words
 
-Where the person's conversation language is not the project's artifact language, an Issue also has a title and a summary of two or three lines in the person's language, kept by makiba only (Issue 1532). Write them with mcp__makiba__range, `action` `words`, the `project` and `words`: for each Issue `issue`, `for_title` (its title on GitHub, exactly), `title` and `summary`. Say in plain words what gets better for the person: no file name, no number, no term of makiba.
+Where the person's conversation language is not the project's artifact language, an Issue also has a title and a summary of two or three lines in the person's language, kept by makiba only (Issue 1532). `makibad` has a light model write them (Issue 1569): write none after a create, at a launch or on a triage notice.
 
-- After every create, for the new Issue.
-- At each launch and on a triage notice, call it with empty `words` for each such project: its answer's `missing` lists the Issues that still have none, with the title to pass as `for_title`. Read each on GitHub, write its words, and go on until `missing` is empty.
+Only when the person says the words of an Issue are wrong, write them again with mcp__makiba__range, `action` `words`, the `project` and `words`: for the Issue `issue`, `for_title` (the `for_title` of its entry in `issue_words` of `status`, exactly), `title` and `summary`. Say in plain words what gets better for the person: no file name, no number, no term of makiba.
 
 The words never go to GitHub or into a brief. They approve nothing.
 
