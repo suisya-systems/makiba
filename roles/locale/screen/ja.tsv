@@ -428,3 +428,7 @@ answer.confirm.ok_no	判断待ち {id} に「いいえ」と回答しました�
 answer.confirm.failed	回答できませんでした: {text}
 # Issue 1678: the button that dismisses an outcome line.
 outcome.dismiss	閉じる
+phase.early	段階: 初期
+phase.stable	段階: 安定
+unseen.count	あとで見る {n} 件
+unseen.mark	見たことにする

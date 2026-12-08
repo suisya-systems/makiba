@@ -434,7 +434,8 @@ pub mod close_command {
 /// The paths `makiba status --json` prints for the organization of `tests/read_surface.rs`, which
 /// compares them with this list, in path order. A field that is null there is one path, whatever
 /// it holds elsewhere. The ranges, the belt and the inside of `next_work` have lists of their own;
-/// `issue_words`, absent when there are none, is in no list.
+/// `issue_words` and `projects[].unseen` (the landed pull requests the project's phase let through
+/// that the person has not marked seen), absent when there are none, are in no list.
 pub const STATUS_FIELDS: &[(&str, &str)] = &[
     (
         "anomalies[].notice",
@@ -586,6 +587,7 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
         "projects[].network_hosts",
         "the hosts listed for the project, a comma list",
     ),
+    ("projects[].phase", "the project's phase, early or stable"),
     ("projects[].repo", "the project's repository as OWNER/NAME"),
     (
         "projects[].merge_approval_mode",

@@ -692,7 +692,19 @@ fn project_rows(c: &Ctx, ranges: &Value, failures: &Value) -> Value {
                 let state = shown.and_then(|r| range_state(str_of(&r["status"]).unwrap_or("")));
                 column_line(slug, open, state, of("status_words"))
             };
+            // Issue 1545: the phase, and what it let through that the person has not looked at.
+            let read = arr(&c.st["projects"])
+                .iter()
+                .find(|p| p["slug"] == slug.as_str());
+            let phase = read.and_then(|p| str_of(&p["phase"]));
+            let phase_words = match phase {
+                Some("early") => json!(c.w.get("phase.early")),
+                Some("stable") => json!(c.w.get("phase.stable")),
+                _ => Value::Null,
+            };
+            let unseen = read.map_or(Value::Null, |p| unseen(c, slug, arr(&p["unseen"])));
             json!({"slug": slug, "repo": repo, "shared_with": others, "heading_words": heading,
+                   "phase": phase, "phase_words": phase_words, "unseen": unseen,
                    "no_repo_words": no_repo, "range_id": of("id"), "range_words": of("heading"),
                    "status_words": of("status_words"), "budget_words": of("budget_words"),
                    "total_words": of("total_words"),
@@ -700,6 +712,33 @@ fn project_rows(c: &Ctx, ranges: &Value, failures: &Value) -> Value {
         })
         .collect();
     json!(rows)
+}
+
+/// Issue 1545: null when there is nothing to look at. `mark` is the control that marks every row
+/// shown, and nothing that lands later.
+fn unseen(c: &Ctx, slug: &str, list: &[Value]) -> Value {
+    let Some(newest) = list.iter().filter_map(|r| r["mark"].as_i64()).max() else {
+        return Value::Null;
+    };
+    let rows: Vec<Value> = list
+        .iter()
+        .map(|r| {
+            let title = match (str_of(&r["repo"]), r["pr"].as_i64()) {
+                (Some(repo), Some(pr)) => json!(format!("{repo}#{pr}")),
+                _ => Value::Null,
+            };
+            json!({"title": title, "repo": r["repo"], "pr": r["pr"], "paths": r["paths"]})
+        })
+        .collect();
+    let line = if slug_ok(slug) {
+        json!(format!(
+            "makiba config set phase_seen {newest} --project {slug}"
+        ))
+    } else {
+        Value::Null
+    };
+    json!({"count": rows.len(), "words": c.w.fill("unseen.count", &[n(rows.len())]),
+           "rows": rows, "mark": control(c, "unseen.mark", line)})
 }
 
 /// The secretary's line, folded (screen.md 3.4): its terminal's state and age from the row of
