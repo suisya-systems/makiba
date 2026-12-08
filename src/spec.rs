@@ -87,6 +87,8 @@ pub const EVENT_KINDS_NEW: &[&str] = &[
     "approval_key_made",
     "design_approved",
     "issue_words_set",
+    "setup_proposed",
+    "setup_applied",
 ];
 
 /// Event kinds spec section 10 names in its prose and keeps out of the folder `spec/events/`
@@ -295,6 +297,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.project",
     "$.prompt",
     "$.range_id",
+    "$.read",
     "$.reason",
     "$.released",
     "$.renew_ask",
