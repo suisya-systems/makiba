@@ -1710,13 +1710,14 @@ fn record_head(w: &StateWriter, j: &Job, head: &str, base_merge: bool) -> Result
 }
 
 /// Issue 1642, in the transaction of an update's end: tell the worker of `task` in the
-/// secretary's place, as its message would (a parked run wakes, a run in review is at work
-/// again), when the run is open. Whether it was told. makibad never writes the run's repository
-/// (Issue 241), so the worker brings the head in itself.
+/// secretary's place, as its message would (a run in review is at work again), when the run is
+/// open and not parked: any message unparks a run, one held after auto mode refused its step
+/// too, so waking one stays the secretary's. Whether it was told. makibad never writes the run's
+/// repository (Issue 241), so the worker brings the head in itself.
 fn tell_worker(w: &StateWriter, task: &str, what: &str) -> Result<bool> {
     let open: bool = w.conn().query_row(
         "SELECT EXISTS (SELECT 1 FROM runs WHERE task_id = ?1
-                        AND status IN ('queued', 'in_use', 'review', 'suspended', 'parked'))",
+                        AND status IN ('queued', 'in_use', 'review', 'suspended'))",
         [task],
         |r| r.get(0),
     )?;
@@ -1947,7 +1948,8 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
                     "makibad told the worker to merge it and resolve: do not send it that. When \
                      the worker reports done, call push."
                 } else {
-                    "Call update again once the cause is dealt with."
+                    "Call update again once the cause is dealt with (a conflict or uncommitted \
+                     work goes to the worker with send)."
                 };
                 format!(
                     "The {} of {} was not done: {why}. Nothing was forced. {next}",
