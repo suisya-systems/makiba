@@ -2,9 +2,9 @@
 
 Each row is something that happened in a predecessor. makiba is built so that it cannot happen in the same way, and a test holds that. Goal clause G3 is unmet while any row has no test or a failing one.
 
-The `Test` column is filled by the Issue named in `Guarded by`: that Issue's acceptance test is the row's test. Issue M0-6 adds a check that every row names a test file that exists.
+The `Test` column is filled by the Issue named in `Guarded by`: that Issue's acceptance test is the row's test. A new incident becomes an Issue with its test; no row is added here.
 
-The `Origin` column (Issue 699) says where the cost came from: `work`, a defect in what was built or in how the organization ran; or `holder`, a holder or a rule of makiba stopped or delayed sound work. `tools/check_incidents.py` fails on a row with neither word.
+The `Origin` column (Issue 699) says where the cost came from: `work`, a defect in what was built or in how the organization ran; or `holder`, a holder or a rule of makiba stopped or delayed sound work.
 
 | # | Incident | Cause then | Origin | Structure in makiba | Guarded by | Test |
 | --- | --- | --- | --- | --- | --- | --- |

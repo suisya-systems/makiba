@@ -1,4 +1,4 @@
-//! Issue 327: a failed CI notice carries the failed step's log, so the secretary and the worker
+//! Issue 327 (incident I-17): a failed CI notice carries the failed step's log, so the secretary and the worker
 //! read why the CI failed without a person in between.
 //!
 //! The daemon runs in this process on the stand-in base, and `makiba pr` is the door's verb called

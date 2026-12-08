@@ -1,4 +1,4 @@
-//! Issue 352: a launch after the executable was replaced names the path on disk, not a deleted
+//! Issue 352 (incident I-19): a launch after the executable was replaced names the path on disk, not a deleted
 //! file. On Linux `current_exe()` says `<path> (deleted)` once the file at the path was replaced
 //! under a running process; `makibad` records its path once at its start and every launch path
 //! uses that record.

@@ -10,6 +10,8 @@
 //!
 //! Which recipients have a channel is given by the test agent module: `Fake::with_channel`
 //! says whether the program has one, and the channel of the child says whether it is connected.
+//!
+//! Guards incidents I-3, I-5 and I-7.
 
 mod common;
 
