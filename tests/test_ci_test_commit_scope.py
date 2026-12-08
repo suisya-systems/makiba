@@ -7,7 +7,9 @@ targets only when that exits 0 and its first line is exactly `test-commit <head 
 else, and every other event, writes `test_commit=false`. With T = pull_request and
 `needs.scope.outputs.test_commit == 'true'`, `tests` runs only the declared tests at T, `real-base`
 runs nothing and succeeds, and `acceptance` fails at once, so a shortened head never reads as
-passed. Everywhere else the full jobs run as before.
+passed. Everywhere else the full suite runs: since Issue 1597 in the shard jobs `tests-shard`,
+`real-base-shard` and `tests-py`, with `tests` and `real-base` as verdicts over them that run even
+when the run is cancelled, and then fail (tests/test_ci_shards.py has the verdicts).
 
 The file is read with pyyaml. Conditions are evaluated by a small reader of the terms the workflow
 uses (anything else is a problem), and the steps are run with bash in temporary repositories, with
@@ -29,6 +31,16 @@ from test_acceptance_check import ENV, SCRIPT, Repo
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 SCOPED = ("tests", "real-base", "acceptance")
+VERDICTS = ("tests", "real-base")
+SHARDS = ("tests-shard", "real-base-shard", "tests-py")
+NEEDS = {
+    "tests": ["scope", "tests-shard", "tests-py"],
+    "real-base": ["scope", "real-base-shard"],
+    "acceptance": ["scope"],
+    "tests-shard": ["scope"],
+    "real-base-shard": ["scope"],
+    "tests-py": ["scope"],
+}
 EVENTS = ("pull_request", "merge_group", "push")
 # The values the scope output can have where T must not hold: false, and empty (the scope job
 # failed or wrote nothing). GitHub compares strings ignoring case, so 'True' is not among them.
@@ -37,7 +49,7 @@ FAIL_LINE = "ACCEPTANCE: fail"
 
 # The terms a condition of these jobs may use; anything else is not understood.
 TOKEN = re.compile(
-    r"\s*(?:(?P<paren>[()])|(?P<op>&&|\|\|)|(?P<status>!cancelled\(\)|always\(\))"
+    r"\s*(?:(?P<paren>[()])|(?P<op>&&|\|\|)|(?P<status>!cancelled\(\)|cancelled\(\)|always\(\))"
     r"|(?P<name>github\.event_name|needs\.scope\.outputs\.test_commit)\s*(?P<cmp>==|!=)\s*'(?P<value>[^']*)')"
 )
 
@@ -68,7 +80,8 @@ def holds(cond, ctx):
             parts.append(" and " if m["op"] == "&&" else " or ")
         elif m["status"]:
             status = True
-            parts.append(str(not ctx.cancelled if m["status"] == "!cancelled()" else True))
+            value = {"!cancelled()": not ctx.cancelled, "cancelled()": ctx.cancelled, "always()": True}
+            parts.append(str(value[m["status"]]))
         else:
             actual = ctx.event if m["name"] == "github.event_name" else ctx.scope
             equal = actual.lower() == m["value"].lower()
@@ -91,6 +104,11 @@ def not_t_contexts():
     for event in EVENTS:
         for scope in ("true", *NOT_TRUE) if event != "pull_request" else NOT_TRUE:
             yield Ctx(event, scope)
+
+
+def needs_of(job):
+    needs = job.get("needs") or []
+    return [needs] if isinstance(needs, str) else needs
 
 
 def is_checkout(step):
@@ -132,21 +150,31 @@ def problems(text):
             if job is None:
                 out.append(f"job {name} is missing")
                 continue
-            if job.get("needs") not in ("scope", ["scope"]):
-                out.append(f"job {name} does not need scope")
+            if needs_of(job) != NEEDS[name]:
+                out.append(f"job {name} does not need exactly {NEEDS[name]}")
             events = ("pull_request", "merge_group") if name == "acceptance" else EVENTS
             for event in events:
                 for value in ("true", *NOT_TRUE):
                     if not holds(job.get("if"), Ctx(event, value, ok=False)):
                         out.append(f"job {name} does not run on {event} (scope {value!r}) when scope failed")
-            if holds(job.get("if"), Ctx("pull_request", "true", ok=False, cancelled=True)):
+            if name in VERDICTS:
+                # A skipped verdict would pass the required check: it runs, and fails.
+                for event in EVENTS:
+                    gone = Ctx(event, "false", ok=False, cancelled=True)
+                    if not holds(job.get("if"), gone):
+                        out.append(f"job {name} is skipped when the run is cancelled")
+                    # A step without a status function is not run once the run is cancelled.
+                    steps = steps_for(job, gone)
+                    if [s.get("run") for s in steps] != ["exit 1"]:
+                        out.append(f"job {name} does not fail on {event} when the run is cancelled")
+            elif holds(job.get("if"), Ctx("pull_request", "true", ok=False, cancelled=True)):
                 out.append(f"job {name} runs when the run is cancelled")
 
             at_t = steps_for(job, t_ctx())
             for s in job.get("steps", []):
                 held_t = holds(s.get("if"), t_ctx())
                 held_else = [c for c in not_t_contexts() if holds(s.get("if"), c)]
-                if held_t and held_else and (name != "tests" or "if" in s):
+                if held_t and held_else:
                     out.append(
                         f"{name}: step {s.get('name') or s.get('uses') or s.get('run')!r} holds at a"
                         f" test-commit head and also on {held_else[0].event} with scope {held_else[0].scope!r}"
@@ -158,15 +186,35 @@ def problems(text):
                         out.append(f"{name}: on {event} the steps with scope {c.scope!r} differ from scope 'false'")
             shortened = [s for s in at_t if not any(holds(s.get("if"), c) for c in not_t_contexts())]
             if name == "tests":
-                if len(shortened) != 1 or not at_t or at_t[-1] is not shortened[0]:
-                    out.append("tests at a test-commit head does not end with one shortened step")
-            elif at_t != shortened or len(at_t) != 1:
-                out.append(f"{name} at a test-commit head is not one shortened step")
-            for s in shortened:
-                if "uses" in s or "run" not in s:
-                    out.append(f"{name}: a shortened step is not a plain run step")
+                # Its setup, then the one step that runs the declared tests.
+                kinds = [str(s.get("uses", "run")).split("@")[0] for s in at_t]
+                setup = ["actions/checkout", "actions/cache", "actions/setup-python", "run", "run"]
+                if at_t != shortened or kinds != setup or "RS" not in (at_t[-1].get("env") or {}):
+                    out.append("tests at a test-commit head is not its setup and one declared-tests step")
+            else:
+                if at_t != shortened or len(at_t) != 1:
+                    out.append(f"{name} at a test-commit head is not one shortened step")
+                for s in shortened:
+                    if "uses" in s or "run" not in s:
+                        out.append(f"{name}: a shortened step is not a plain run step")
             if name == "acceptance" and any(is_checkout(s) for s in at_t):
                 out.append("acceptance checks out at a test-commit head")
+        for name in SHARDS:
+            job = jobs.get(name)
+            if job is None:
+                out.append(f"job {name} is missing")
+                continue
+            if needs_of(job) != NEEDS[name]:
+                out.append(f"job {name} does not need exactly {NEEDS[name]}")
+            for c in not_t_contexts():
+                if not holds(job.get("if"), Ctx(c.event, c.scope, ok=False)):
+                    out.append(f"job {name} does not run on {c.event} (scope {c.scope!r}) when scope failed")
+                if holds(job.get("if"), Ctx(c.event, c.scope, ok=False, cancelled=True)):
+                    out.append(f"job {name} runs when the run is cancelled")
+            if any("if" in s and s["if"] != "always()" for s in job.get("steps", [])):
+                out.append(f"job {name} has a step with a condition of its own")
+            if holds(job.get("if"), t_ctx()):
+                out.append(f"job {name} runs at a test-commit head")
     except ValueError as e:
         return out + [str(e)]
     if out:
@@ -188,15 +236,21 @@ def problems(text):
     if any(w in rb for w in ("install", "cargo", "nextest")):
         out.append("real-base installs or builds at a test-commit head")
 
-    # The full jobs are still there under not T.
-    full_tests = [s.get("run") for s in steps_for(jobs["tests"], Ctx("pull_request", "false"))]
-    for cmd in ("cargo nextest run --locked --no-fail-fast", "python3 -m pytest -q tests"):
-        if cmd not in full_tests:
-            out.append(f"tests under not T does not run {cmd!r}")
-    full_rb = " ".join(s.get("run", "") for s in steps_for(jobs["real-base"], Ctx("merge_group", "false")))
-    for part in ("cargo nextest run --locked --profile ci --no-fail-fast", "HC_BIN=/nonexistent", "took < 10"):
-        if part not in full_rb:
-            out.append(f"real-base under not T lost {part!r}")
+    # The full suite is still there under not T: in the shards, and judged by the verdicts.
+    def runs(name):
+        return " ".join(s.get("run", "") for s in steps_for(jobs[name], Ctx("merge_group", "false")))
+
+    for name, part in (
+        ("tests-shard", "cargo nextest run --locked --no-fail-fast"),
+        ("tests-py", "python3 -m pytest -q tests"),
+        ("real-base-shard", "cargo nextest run --locked --profile ci --no-fail-fast"),
+        ("real-base-shard", "HC_BIN=/nonexistent"),
+        ("real-base", "took < 10"),
+        ("tests", "exactly one shard"),
+        ("real-base", "exactly one shard"),
+    ):
+        if part not in runs(name):
+            out.append(f"{name} under not T lost {part!r}")
     return out
 
 
@@ -331,7 +385,7 @@ STAND_IN = '#!/bin/sh\nprintf \'%s\\n\' "{name} $*" >> "$LOG"\nexit "${{{var}:-0
 
 
 def run_shortened_tests(tmp, rs, py, cargo_status, pytest_status):
-    step = [s for s in steps_for(jobs()["tests"], t_ctx()) if "if" in s]
+    step = [s for s in steps_for(jobs()["tests"], t_ctx()) if "RS" in (s.get("env") or {})]
     assert len(step) == 1, step
     step = step[0]
     bindir = tmp / "bin"
@@ -388,17 +442,31 @@ T_COND = "github.event_name == 'pull_request' && needs.scope.outputs.test_commit
 
 
 def _no_cancelled_on_acceptance(text):
-    return _replace_once(text, "${{ !cancelled() && (", "${{ (")
+    return _replace_once(
+        text, "${{ !cancelled() && (github.event_name == 'pull_request' ||", "${{ (github.event_name == 'pull_request' ||"
+    )
 
 
 def _no_cancelled_on_tests(text):
     return _replace_once(
         text,
-        "    needs: scope\n    if: ${{ !cancelled() }}\n    runs-on: ubuntu-latest\n    steps:\n"
-        "      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      # The Rust",
-        "    needs: scope\n    runs-on: ubuntu-latest\n    steps:\n"
-        "      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      # The Rust",
+        "    needs: [scope, tests-shard, tests-py]\n    if: ${{ always() }}\n",
+        "    needs: [scope, tests-shard, tests-py]\n",
     )
+
+
+def _verdict_skipped_when_cancelled(text):
+    return _replace_once(
+        text,
+        "    needs: [scope, real-base-shard]\n    if: ${{ always() }}\n",
+        "    needs: [scope, real-base-shard]\n    if: ${{ !cancelled() }}\n",
+    )
+
+
+def _shard_skipped_when_scope_fails(text):
+    i = text.index("  tests-shard:\n")
+    j = text.index("!cancelled() && (", i)
+    return text[:j] + "(" + text[j + len("!cancelled() && (") :]
 
 
 def _acceptance_skipped(text):
@@ -431,7 +499,15 @@ def _merge_group_shortened(text):
 
 @pytest.mark.parametrize(
     "mutate",
-    [_no_cancelled_on_acceptance, _no_cancelled_on_tests, _acceptance_skipped, _not_false, _merge_group_shortened],
+    [
+        _no_cancelled_on_acceptance,
+        _no_cancelled_on_tests,
+        _verdict_skipped_when_cancelled,
+        _shard_skipped_when_scope_fails,
+        _acceptance_skipped,
+        _not_false,
+        _merge_group_shortened,
+    ],
 )
 def test_the_check_catches_a_broken_workflow(mutate):
     assert problems(mutate(ci_text())) != []

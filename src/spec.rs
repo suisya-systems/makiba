@@ -379,11 +379,13 @@ pub const COMMAND_ARGS_PATHS: &[&str] = &[
 ];
 
 /// Every path of a command's result (`commands.result_json`) that a `json_*` call of SQL in
-/// `src/` reads or writes with the column as its first argument (Issue 961), per column as
-/// `COMMAND_ARGS_PATHS`. `tests/sql_names_close.rs` fails on a path SQL names that this list does
-/// not hold.
+/// `src/` reads or writes with the column, bare or in `COALESCE`, as its first argument (Issues
+/// 961, 1069), per column as `COMMAND_ARGS_PATHS`. `tests/sql_names_close.rs` fails on a path SQL
+/// names that this list does not hold.
 pub const COMMAND_RESULT_PATHS: &[&str] = &[
+    "$.error",
     "$.error.message",
+    "$.outcome",
     "$.result",
     "$.result.closed",
     "$.result.findings.blocker",

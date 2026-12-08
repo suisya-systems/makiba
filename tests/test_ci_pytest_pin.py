@@ -3,9 +3,9 @@
 `scripts/acceptance-check.sh` asks pytest's private discovery function
 `_pytest.config.findpaths.locate_config` which config file a declared Python test uses. Its signature
 is (invocation_dir, args) in pytest 8 and 9 and (args) in pytest 7; anything else fails the check. So
-the `acceptance` job, which runs the checker, and the `tests` job, which runs the checker's own
-Python tests, install exactly `pytest==PINNED`. A pytest upgrade is a deliberate change: the new
-version's `locate_config` is checked against the checker, and the pin in both jobs, PINNED here and
+the `acceptance` job, which runs the checker, and the jobs that run the checker's own tests (`tests`,
+`tests-shard`, `tests-py`) install exactly `pytest==PINNED`. A pytest upgrade is a deliberate change: the new
+version's `locate_config` is checked against the checker, and the pin in those jobs, PINNED here and
 docs/acceptance-check.md change together.
 
 `problems(text, doc_text)` lists what is wrong with a workflow text; the real file must have none,
@@ -25,7 +25,7 @@ WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 DOC = ROOT / "docs" / "acceptance-check.md"
 # The version whose two-parameter locate_config the checker handles and is tested with.
 PINNED = "9.1.1"
-JOBS = ("tests", "acceptance")
+JOBS = ("tests", "tests-shard", "tests-py", "acceptance")
 # A requirement's name: what precedes a version specifier, extras or a marker.
 NAME = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)")
 # pip options that install from a file or a path, which could bring pytest in without naming it.
