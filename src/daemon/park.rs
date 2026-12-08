@@ -431,13 +431,16 @@ pub fn read_fields(c: &rusqlite::Connection, task: &str, status: &str) -> rusqli
         ("waiting".to_string(), Value::Null),
         ("unparked".to_string(), Value::Null),
     ]);
-    let pending: Vec<(i64, String)> = c
+    let mut pending: Vec<(i64, String)> = c
         .prepare(
             "SELECT p.id, p.question FROM pending p JOIN runs r ON r.id = p.run_id
              WHERE r.task_id = ?1 AND p.status = 'escalated' ORDER BY p.id",
         )?
         .query_map([task], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
+    // Issue 1585: not a hand-merge request whose pull request is with GitHub.
+    let held = super::door::with_github(c)?;
+    pending.retain(|(id, _)| !held.contains(id));
     if let Some((_, newest)) = pending.last() {
         out.insert(
             "waiting".into(),

@@ -875,10 +875,12 @@ fn owner_name(url: &str) -> Option<String> {
 }
 
 /// The open and escalated entries. An entry made from a screen (`prompt_text`) shows the first
-/// line of its question only: the screen may hold a message between two agents.
+/// line of its question only: the screen may hold a message between two agents. A hand-merge
+/// request whose pull request is with GitHub is left out (Issue 1585, `door::with_github`).
 fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
     // Issue 1414: the payload of the `acceptance_gate` event a merge entry's context names
     // (`gate_event`); `context_json` has no CHECK, so it is read only when it is valid JSON.
+    let held = json!(crate::daemon::door::with_github(conn)?).to_string();
     let mut out = rows(
         conn,
         "SELECT p.id, r.task_id, p.kind, p.question, p.status, p.created_at,
@@ -894,8 +896,10 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
                 END AS issue_title
          FROM pending p LEFT JOIN runs r ON r.id = p.run_id
          LEFT JOIN projects j ON j.id = r.project_id
-         WHERE p.status IN ('open', 'escalated') ORDER BY p.id",
-        [],
+         WHERE p.status IN ('open', 'escalated')
+           AND p.id NOT IN (SELECT value FROM json_each(?1))
+         ORDER BY p.id",
+        [held],
     )?;
     // Issue 1533: the words of the questions makibad wrote itself, in the person's language.
     let language = crate::daemon::language::conversation_language(conn)?;
