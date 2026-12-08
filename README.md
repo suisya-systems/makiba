@@ -29,7 +29,7 @@ To run it on your own repository, follow [Start on your own repository](docs/sta
 - [docs/installing.md](docs/installing.md): install, update, and how a release is checked and made.
 - [docs/goals.md](docs/goals.md): makiba's own goal ledger, an example of the format.
 - [docs/acceptance-check.md](docs/acceptance-check.md): how a pull request proves it is test-first.
-- [docs/design/plan.md](docs/design/plan.md): the plan, and [docs/design/spec.md](docs/design/spec.md): the specification.
+- [makiba-records](https://github.com/suisya-systems/makiba-records/tree/moved-2026-12-08/docs/design): the design documents, kept as dated decision records in their own repository, among them [the plan](https://github.com/suisya-systems/makiba-records/blob/moved-2026-12-08/docs/design/plan.md) and [the specification](https://github.com/suisya-systems/makiba-records/blob/moved-2026-12-08/docs/design/spec.md). A `docs/design/...` path anywhere in this repository names a file there. The code and the tests, not these records, say what makiba does.
 
 ## License
 

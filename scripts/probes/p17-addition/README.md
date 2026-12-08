@@ -1,6 +1,6 @@
 # makiba-p17: a herdr-app addition for probe P17
 
-A trial addition (a herdr-app "mod") for probe P17, "Where the person's screen can run" ([docs/design/probes.md](../../../docs/design/probes.md), script [p17-screen-place.sh](../p17-screen-place.sh)). It is a probe tool, not part of makiba. It adds one panel to herdr-app that runs two fixed `makiba` commands as the person and shows their exit code, stdout and stderr:
+A trial addition (a herdr-app "mod") for probe P17, "Where the person's screen can run" ([docs/design/probes.md](https://github.com/suisya-systems/makiba-records/blob/moved-2026-12-08/docs/design/probes.md), script [p17-screen-place.sh](../p17-screen-place.sh)). It is a probe tool, not part of makiba. It adds one panel to herdr-app that runs two fixed `makiba` commands as the person and shows their exit code, stdout and stderr:
 
 - `makiba status --json`, every 5 seconds while refreshing is on (M1);
 - `makiba config get conversation_language`, once per click (M2).

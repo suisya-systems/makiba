@@ -34,7 +34,7 @@ Where the code at this commit has no way to do what the Issue says, and what thi
 
 Check each one; stop at the first that fails and say which.
 
-1. **Probe P1 passed.** `docs/design/probes.md` section 4 has the row `P1 (rerun, M4-2)`, PASS, 2026-11-19, hc 0.1.21, Claude Code 2.1.328, commit 4f95687. Write the commit and the row's date in the results.
+1. **Probe P1 passed.** [`docs/design/probes.md`](https://github.com/suisya-systems/makiba-records/blob/moved-2026-12-08/docs/design/probes.md) section 4 has the row `P1 (rerun, M4-2)`, PASS, 2026-11-19, hc 0.1.21, Claude Code 2.1.328, commit 4f95687. Write the commit and the row's date in the results.
 2. **A person's login shell, on the host, not inside an agent.** `env | grep -E '^(CLAUDE|HC_)'` prints nothing.
 3. **Versions.** `hc --version` is 0.1.22 (the supported range is `>=0.1.22,<0.1.23`, `src/base/version.rs`). `claude --version` is **2.1.326 or newer** (`>=2.1.326` in `src/agents/version.rs`; there is no upper bound, and `makiba up` refuses a version below it or one on its refused list, with the reason). A version newer than the newest checked one (2.1.328) makes `makiba up` print one line and go on; write the `claude --version` text in the results. The move to 2.1.328 was made on a partial rerun (`docs/upgrading-claude-code.md`, "History"), and this runbook is the rerun it left for this run (Issue 35).
 4. **`claude` is logged in.** Open `claude` once by hand in any folder; it must not ask to sign in. Quit it.

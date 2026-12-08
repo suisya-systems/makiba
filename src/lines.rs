@@ -1,7 +1,7 @@
 //! The lines and steps makiba keeps (Issue 1127, slice 1 of Issue 1114): what must not happen
 //! (lines L-K and L-N) and the steps decided for a task or a range (S-), each with a statement
 //! and what holds it outside the agent. The prose of each row (its history, known limits and
-//! choices) stays in docs/design/lines.md and docs/design/lines/ for now.
+//! choices) is in the records repository, under docs/design/lines.md and docs/design/lines/.
 //!
 //! An [`Id`] can be made only here, one constant per entry, so a hook that names an id this
 //! registry does not hold does not compile.
