@@ -233,22 +233,18 @@ fn closed_account(w: &StateWriter, after: i64) -> Result<Option<(String, i64)>> 
 /// What happened in one run: how it landed, what was asked, what the review found and which checks
 /// failed. The person's answers are left out.
 fn account_of(w: &StateWriter, run: i64, task: &str, out: &mut String) -> Result<()> {
-    let events: Vec<(String, Value)> = {
+    let events: Vec<(i64, String, Value)> = {
         let mut st = w.conn().prepare(
-            "SELECT kind, payload_json FROM events
+            "SELECT id, kind, payload_json FROM events
              WHERE run_id = ?1 AND kind IN ('branch_pushed', 'ci_completed', 'acceptance_gate',
                                             'merge_failed', 'merge_dequeued', 'pr_merged')
              ORDER BY id",
         )?;
         st.query_map([run], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            let payload: Option<String> = r.get(2)?;
+            let payload = payload.and_then(|p| serde_json::from_str(&p).ok());
+            Ok((r.get(0)?, r.get(1)?, payload.unwrap_or(Value::Null)))
         })?
-        .map(|row| {
-            row.map(|(kind, p)| {
-                let payload = p.and_then(|p| serde_json::from_str(&p).ok());
-                (kind, payload.unwrap_or(Value::Null))
-            })
-        })
         .collect::<std::result::Result<_, _>>()?
     };
     let texts = |sql: &str, key: &dyn rusqlite::ToSql| -> Result<Vec<(String, String)>> {
@@ -259,7 +255,7 @@ fn account_of(w: &StateWriter, run: i64, task: &str, out: &mut String) -> Result
     let said = |v: &Value| v.as_str().unwrap_or("not recorded").to_string();
     let short = |v: &Value| said(v).chars().take(7).collect::<String>();
 
-    for (_, p) in events.iter().filter(|(k, _)| k == "pr_merged") {
+    for (_, _, p) in events.iter().filter(|(_, k, _)| k == "pr_merged") {
         out.push_str(&format!(
             "Landed: {}#{}, merged_via {}\n",
             said(&p["repo"]),
@@ -310,15 +306,21 @@ fn account_of(w: &StateWriter, run: i64, task: &str, out: &mut String) -> Result
     out.push_str("\nFailed checks:\n");
     let test_commits: HashSet<&str> = events
         .iter()
-        .filter(|(k, p)| k == "branch_pushed" && p["test_commit"] == json!(true))
-        .filter_map(|(_, p)| p["head"].as_str())
+        .filter(|(_, k, p)| k == "branch_pushed" && p["test_commit"] == json!(true))
+        .filter_map(|(_, _, p)| p["head"].as_str())
         .collect();
-    let notices = texts(
-        "SELECT kind, body FROM messages
-         WHERE run_id = ?1 AND sender = 'makibad' AND kind = 'notice' ORDER BY id",
-        &run,
-    )?;
-    for (kind, p) in &events {
+    let notices: Vec<(i64, String)> = {
+        let mut st = w.conn().prepare(
+            "SELECT event_id, body FROM messages
+             WHERE run_id = ?1 AND sender = 'makibad' AND recipient = ?2 AND kind = 'notice'
+             ORDER BY event_id",
+        )?;
+        st.query_map(rusqlite::params![run, spec::AGENT_SECRETARY], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<std::result::Result<_, _>>()?
+    };
+    for (id, kind, p) in &events {
         match kind.as_str() {
             "ci_completed" if p["status"] == json!("failed") => {
                 let head = p["head_oid"].as_str().unwrap_or_default();
@@ -333,14 +335,18 @@ fn account_of(w: &StateWriter, run: i64, task: &str, out: &mut String) -> Result
                     p["fail_count"],
                     p["total_checks"]
                 ));
-                // Which check failed is only in the notice makibad wrote of it.
+                // Which check failed is only in the notice makibad wrote of it, right after the
+                // result: a head that failed twice has one notice for each.
                 let first = format!(
                     "CI failed for {}#{} at {}:",
                     said(&p["repo"]),
                     p["pr"],
                     short(&p["head_oid"])
                 );
-                if let Some((_, body)) = notices.iter().find(|(_, b)| b.starts_with(&first)) {
+                if let Some((_, body)) = notices
+                    .iter()
+                    .find(|(sent, b)| sent > id && b.starts_with(&first))
+                {
                     out.push_str(&quoted(body, 600));
                 }
             }
