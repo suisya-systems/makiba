@@ -1530,14 +1530,27 @@ fn on_resume(status: &Value, range: &Value, id: i64) -> String {
 /// (`stale`) instead of approved unseen. A `state.db` that cannot be opened or read is
 /// `unavailable` (Issue 658, as Issue 638 for `range approve`), also in the entry's own read
 /// (Issue 1020); the entry's own state (no such
-/// entry, not a merge, not open, the person's no) is `conflict`.
+/// entry, not a merge, not open, the person's no) is `conflict`. Issue 1603: before the question,
+/// the warnings once more in the conversation language, from fixed sentences; they are no part
+/// of the text and its sum.
 fn merge_preview(id: i64, yes: bool) -> Result<(String, String), Refusal> {
     let status = crate::status_local::read_here().map_err(|e| (ErrorKind::Unavailable, e))?;
     let conflict = |e: String| (ErrorKind::Conflict, e);
-    let (text, shown) = crate::status_local::merge_entry_here(id).map_err(entry_refusal)?;
+    let lang = status["conversation_language"].as_str().unwrap_or("en");
+    let (text, shown, warnings) =
+        crate::status_local::merge_entry_here(id, lang).map_err(entry_refusal)?;
     print!("{text}");
     let mode = status["merge_approval_mode"].as_str().unwrap_or("unknown");
     println!("Merge approval mode: {mode} (makibad's)");
+    if !warnings.is_empty() {
+        println!(
+            "{}",
+            crate::words::Words::new(lang).get("merge.confirm.warnings")
+        );
+        for line in &warnings {
+            println!("  {line}");
+        }
+    }
     if yes {
         return Ok((text, shown));
     }

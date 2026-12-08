@@ -5966,17 +5966,102 @@ fn is_no_ci(verdict: &str) -> bool {
     verdict == "no_ci" || verdict == "no_ci_publish"
 }
 
+/// A warning of the gate: the English line, which the approval is bound to, and the parts it was
+/// made of (Issue 1603), which `crate::warning_words` words in the person's language. Each
+/// function that composes a line gives both.
+pub(crate) struct Warned {
+    pub(crate) line: String,
+    pub(crate) part: Value,
+}
+
 /// The one warning of such a verdict. Issue 1539: for a repository whose workflows only publish
 /// it says what the person's yes also says, and names each with its id, so that the yes is of
 /// those contents (`merge approve` compares the warnings).
-fn no_ci_warning(v: &super::gate::Verdict) -> String {
-    if v.result == "no_ci" {
-        return NO_CI_WARNING.to_string();
+pub(crate) fn no_ci_warning(result: &str, publishes: &[String]) -> Warned {
+    if result == "no_ci" {
+        return Warned {
+            line: NO_CI_WARNING.to_string(),
+            part: json!({"key": "no_ci"}),
+        };
     }
-    format!(
-        "nothing checked this change before landing: only the worker has run it. Approving also says that this repository's automation only publishes ({})",
-        v.publishes.join(", ")
-    )
+    let files = publishes.join(", ");
+    Warned {
+        line: format!(
+            "nothing checked this change before landing: only the worker has run it. Approving also says that this repository's automation only publishes ({files})"
+        ),
+        part: json!({"key": "no_ci_publish", "files": files}),
+    }
+}
+
+/// The warning of a review state that asks the person (`none`, `not-established`, `blockers`).
+pub(crate) fn review_warning(r: &Value) -> Warned {
+    let head: String = r["head"]
+        .as_str()
+        .map(|s| s[..s.len().min(12)].to_string())
+        .unwrap_or_default();
+    let part = match r["state"].as_str().unwrap_or_default() {
+        "none" => json!({"key": "review_none", "head": head}),
+        "blockers" => json!({"key": "review_blockers", "head": head,
+                             "reader": r["reader"].as_str().unwrap_or("?"),
+                             "n": r["findings"]["blocker"].to_string()}),
+        "not-established" => json!({"key": "review_not_established", "head": head,
+                                    "reason": r["reason"].as_str().unwrap_or("no reason")}),
+        _ => Value::Null,
+    };
+    Warned {
+        line: gate_review_line(r),
+        part,
+    }
+}
+
+/// The warning of Issue 282: the existing tests `edited`.
+pub(crate) fn edited_warning(edited: &[String]) -> Warned {
+    let files = edited.join(", ");
+    Warned {
+        line: format!(
+            "tests that were there before the test commit and are edited (after it and not declared, or in the test commit itself): {files}"
+        ),
+        part: json!({"key": "tests_edited", "files": files}),
+    }
+}
+
+/// The warning of Issue 592: the failure set of an acceptance that failed by construction, with
+/// the pending entry that approved it when one did.
+pub(crate) fn failed_warning(failures: &[String], approved_in: Option<i64>) -> Warned {
+    let records = failures.join("; ");
+    match approved_in {
+        None => Warned {
+            line: super::gate::acceptance_warning(failures),
+            part: json!({"key": "acceptance_ask", "records": records}),
+        },
+        Some(pending) => Warned {
+            line: format!(
+                "acceptance failed by construction, approved in pending {pending}: {records}"
+            ),
+            part: json!({"key": "acceptance_approved", "id": pending.to_string(),
+                         "records": records}),
+        },
+    }
+}
+
+/// The warning of Issue 1535: the pull request changes the list of safety tests.
+pub(crate) fn safety_list_warning() -> Warned {
+    let file = super::design_approval::TRUST_FILE;
+    Warned {
+        line: format!("the pull request changes the list of safety tests ({file})"),
+        part: json!({"key": "safety_list", "file": file}),
+    }
+}
+
+/// The warning of Issue 282: a range approved under another mode than the one now.
+pub(crate) fn range_warning(id: i64, approved: &str, mode: &str) -> Warned {
+    Warned {
+        line: format!(
+            "range {id} was approved under merge_approval_mode {approved} and the mode now is {mode}"
+        ),
+        part: json!({"key": "range_mode", "id": id.to_string(), "approved": approved,
+                     "mode": mode}),
+    }
 }
 
 /// How many times a `merge` request or approval runs the gate while only the open pull requests of
@@ -6659,6 +6744,40 @@ fn gate_review_line(r: &Value) -> String {
     }
 }
 
+/// The warning of the merge order, with its parts (Issue 1603).
+pub(crate) fn order_warning(repo: &str, pr: i64, m: &super::gate::MergeOrder) -> Warned {
+    let short = |sha: &str| sha[..sha.len().min(7)].to_string();
+    let waits: Vec<Value> = m
+        .waits_for
+        .iter()
+        .map(|w| {
+            json!({"n": w.pr.to_string(), "task": w.task, "commit": short(&w.test_commit),
+                   "files": w.declared.join(", ")})
+        })
+        .collect();
+    let unread: Vec<Value> = m
+        .not_read
+        .iter()
+        .map(|(n, t, why)| json!({"n": n.to_string(), "task": t, "why": why}))
+        .collect();
+    let mutual: Vec<String> = m
+        .waits_for
+        .iter()
+        .filter(|w| w.check_adding)
+        .map(|w| format!("#{}", w.pr))
+        .collect();
+    Warned {
+        line: merge_order_line(repo, pr, m),
+        part: json!({
+            "key": "order", "pr": format!("{repo}#{pr}"),
+            "paths": &m.paths[..m.paths.len().min(10)],
+            "more": (m.paths.len() > 10).then(|| (m.paths.len() - 10).to_string()),
+            "waits": waits, "unread": unread,
+            "mutual": (!mutual.is_empty()).then(|| mutual.join(", ")),
+        }),
+    }
+}
+
 /// The line of the merge order (Issue 331): the check paths, the open pull requests that hold
 /// the pull request and those that could not be read.
 fn merge_order_line(repo: &str, pr: i64, m: &super::gate::MergeOrder) -> String {
@@ -7212,6 +7331,8 @@ impl Door {
         let mut warn = false;
         // Each WARNING the gate adds, as its own line (Issue 432: a pending merge entry shows them).
         let mut warnings: Vec<String> = Vec::new();
+        // Issue 1603: beside each, in the same order, the parts it was made of.
+        let mut parts: Vec<Value> = Vec::new();
         let (mut verdict, reason, mut allow, event) = match found {
             Found::Before(why) => ("rejected".to_string(), why, false, None),
             Found::Unavailable(why) => (
@@ -7263,7 +7384,7 @@ impl Door {
         // hook asks them. An earlier refusal keeps its own verdict; the review line is appended.
         let mut reason = reason;
         if let Some(rv) = &review {
-            let line = gate_review_line(rv);
+            let Warned { line, part } = review_warning(rv);
             let state = rv["state"].as_str().unwrap_or_default();
             let bad = ["none", "stale", "not-established", "blockers"].contains(&state);
             // Issue 344: a head the last diff review did not read is refused under either mode.
@@ -7281,6 +7402,7 @@ impl Door {
                 );
             } else if allow && bad {
                 warn = true;
+                parts.push(part);
                 warnings.push(line.clone());
                 reason = format!("{reason}; WARNING {line}: the person decides this landing");
             } else {
@@ -7295,7 +7417,13 @@ impl Door {
             .as_ref()
             .map(|v| v.edited_tests.clone())
             .unwrap_or_default();
-        let lists = event.as_ref().map(|v| helper_lines(v)).unwrap_or_default();
+        let (lists, list_parts): (Vec<String>, Vec<Value>) = event
+            .as_ref()
+            .map(|v| helper_warnings(&v.helpers_changed, &v.merged_tests))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|w| (w.line, w.part))
+            .unzip();
         // Issue 843: the person's design-stage yes that names every edited test.
         let designed: Option<Vec<i64>> = event.as_ref().and_then(|v| v.tests_designed.clone());
         // Issue 663: the person's yes to these test edits at this head or an earlier one holds for
@@ -7339,10 +7467,7 @@ impl Door {
             let_through.dedup();
         }
         if !edited.is_empty() {
-            let line = format!(
-                "tests that were there before the test commit and are edited (after it and not declared, or in the test commit itself): {}",
-                edited.join(", ")
-            );
+            let Warned { line, part } = edited_warning(&edited);
             if allow && mode == "acceptance" && (carried.is_some() || designed.is_some() || early) {
                 reason = format!("{reason}; {line}");
             } else if allow && mode == "acceptance" {
@@ -7353,6 +7478,7 @@ impl Door {
                 );
             } else if allow {
                 warn = true;
+                parts.push(part);
                 warnings.push(line.clone());
                 reason = format!("{reason}; WARNING {line}: the person decides this landing");
             } else {
@@ -7365,11 +7491,12 @@ impl Door {
         // judged from, so an approval shown other contents is refused (`shown_warnings`). Issue
         // 728: under acceptance the person's yes carried here recorded these very lines (the carry
         // holds only when they are the same word for word), so it stands for them: no warning.
-        for line in &lists {
+        for (line, part) in lists.iter().zip(&list_parts) {
             if allow && mode == "acceptance" && (carried.is_some() || early) {
                 reason = format!("{reason}; {line}");
             } else if allow {
                 warn = true;
+                parts.push(part.clone());
                 warnings.push(line.clone());
                 reason = format!("{reason}; WARNING {line}: the person decides this landing");
             } else {
@@ -7413,12 +7540,10 @@ impl Door {
         // Issue 1535: the list of safety tests says what an early project is not asked about, so a
         // change to it is the person's to decide, in either phase and mode.
         if event.as_ref().is_some_and(|v| v.list_changed) {
-            let line = format!(
-                "the pull request changes the list of safety tests ({})",
-                super::design_approval::TRUST_FILE
-            );
+            let Warned { line, part } = safety_list_warning();
             if allow {
                 warn = true;
+                parts.push(part);
                 warnings.push(line.clone());
                 reason = format!("{reason}; WARNING {line}: the person decides this landing");
             } else {
@@ -7435,15 +7560,11 @@ impl Door {
         let approved_in = event.as_ref().and_then(|v| v.approved_in);
         let mut approved_line = None;
         if !failures.is_empty() {
-            let line = match approved_in {
-                None => super::gate::acceptance_warning(&failures),
-                Some((_, pending)) => format!(
-                    "acceptance failed by construction, approved in pending {pending}: {}",
-                    failures.join("; ")
-                ),
-            };
+            let Warned { line, part } =
+                failed_warning(&failures, approved_in.map(|(_, pending)| pending));
             if allow {
                 warn = true;
+                parts.push(part);
                 warnings.push(line.clone());
                 reason = format!("{reason}; WARNING {line}: the person decides this landing");
             } else {
@@ -7456,10 +7577,11 @@ impl Door {
         // Issue 1530: a repository without CI is a warning under both modes, so only the person's
         // key lands it.
         if let Some(v) = event.as_ref().filter(|v| is_no_ci(&v.result)) {
-            let line = no_ci_warning(v);
+            let Warned { line, part } = no_ci_warning(&v.result, &v.publishes);
             if allow {
                 warn = true;
                 reason = format!("{reason}; WARNING {line}: the person decides this landing");
+                parts.push(part);
                 warnings.push(line);
             } else {
                 reason = format!("{reason}; {line}");
@@ -7484,7 +7606,7 @@ impl Door {
         // An order not known because GitHub could not be read (Issue 512), decided last.
         let mut order_unread: Option<String> = None;
         if order.holds() {
-            let line = merge_order_line(&repo, pr, &order);
+            let Warned { line, part } = order_warning(&repo, pr, &order);
             // Issue 512: with nothing known to hold it, an order that could not be read from
             // GitHub is not known; after every rule on the content, that is all that stands.
             if allow && let Some(why) = order.not_known() {
@@ -7499,6 +7621,7 @@ impl Door {
                 );
             } else if allow {
                 warn = true;
+                parts.push(part);
                 warnings.push(line.clone());
                 reason = format!("{reason}; WARNING {line}: the person decides this landing");
             } else {
@@ -7643,12 +7766,10 @@ impl Door {
             let approved = range_mode.as_deref().unwrap_or("human");
             if allow && !(approved == "acceptance" && mode == "acceptance") {
                 warn = true;
-                warnings.push(format!(
-                    "range {id} was approved under merge_approval_mode {approved} and the mode now is {mode}"
-                ));
-                reason = format!(
-                    "{reason}; WARNING range {id} was approved under merge_approval_mode {approved} and the mode now is {mode}: the person decides this landing"
-                );
+                let Warned { line, part } = range_warning(*id, approved, mode);
+                reason = format!("{reason}; WARNING {line}: the person decides this landing");
+                parts.push(part);
+                warnings.push(line);
             }
         }
         // Every answer is a record: a refusal decided before the git checks too (no base, no
@@ -7946,6 +8067,7 @@ impl Door {
             allow,
             warn,
             warnings,
+            parts,
             noted,
             stats,
             verdict,
@@ -8044,6 +8166,8 @@ struct Judged {
     warn: bool,
     /// Each warning of `warn`, one line each.
     warnings: Vec<String>,
+    /// The parts of each of `warnings`, in the same order (Issue 1603).
+    parts: Vec<Value>,
     /// The line of the helpers the base changed (Issue 1499): shown, asking nothing.
     noted: Option<String>,
     /// The `git diff --stat` lines of the paths of the Issue 513 warnings, for the entry's text.
@@ -8485,23 +8609,58 @@ fn change_list(items: &[super::gate::Change], names: &[&str]) -> String {
         .join("; ")
 }
 
+/// The paths and ids of `change_list` as a warning's parts (Issue 1603): `names` are the keys of
+/// the places the ids were read at.
+fn change_parts(items: &[super::gate::Change], names: &[&str]) -> Value {
+    items
+        .iter()
+        .map(|c| {
+            let ids: Vec<Value> = names
+                .iter()
+                .zip(&c.ids)
+                .map(|(n, id)| json!([n, id]))
+                .collect();
+            json!({"path": c.path, "ids": ids})
+        })
+        .collect()
+}
+
+/// The warnings of Issue 513 that ask the person, one per non-empty list.
+pub(crate) fn helper_warnings(
+    helpers_changed: &[super::gate::Change],
+    merged_tests: &[super::gate::Change],
+) -> Vec<Warned> {
+    let mut warnings = Vec::new();
+    if !helpers_changed.is_empty() {
+        warnings.push(Warned {
+            line: format!(
+                "test helpers changed after the test commit, which no rule can tell a fix from a weakening: {}",
+                change_list(helpers_changed, &["test commit", "head"])
+            ),
+            part: json!({"key": "helpers_changed",
+                         "changes": change_parts(helpers_changed, &["test_commit", "head"])}),
+        });
+    }
+    if !merged_tests.is_empty() {
+        warnings.push(Warned {
+            line: format!(
+                "declared tests that head holds as git's clean merge of the test commit and the base: {}",
+                change_list(merged_tests, &["test commit", "base", "head"])
+            ),
+            part: json!({"key": "merged_tests",
+                         "changes": change_parts(merged_tests, &["test_commit", "base", "head"])}),
+        });
+    }
+    warnings
+}
+
 /// The warning lines of Issue 513 that ask the person, for verdict `v`, one per non-empty list, each path with the
 /// object ids it was judged from (`none` for a missing entry).
 fn helper_lines(v: &super::gate::Verdict) -> Vec<String> {
-    let mut lines = Vec::new();
-    if !v.helpers_changed.is_empty() {
-        lines.push(format!(
-            "test helpers changed after the test commit, which no rule can tell a fix from a weakening: {}",
-            change_list(&v.helpers_changed, &["test commit", "head"])
-        ));
-    }
-    if !v.merged_tests.is_empty() {
-        lines.push(format!(
-            "declared tests that head holds as git's clean merge of the test commit and the base: {}",
-            change_list(&v.merged_tests, &["test commit", "base", "head"])
-        ));
-    }
-    lines
+    helper_warnings(&v.helpers_changed, &v.merged_tests)
+        .into_iter()
+        .map(|w| w.line)
+        .collect()
 }
 
 /// The lines a `tests` stop recorded, without those of `base_helpers_line`, which a stop written
@@ -8626,6 +8785,10 @@ fn merge_entry_context(
     });
     if let Some(a) = approval {
         context["approval"] = json!(a);
+    }
+    // Issue 1603: written with `warnings`, so a new reading replaces both together.
+    if !j.parts.is_empty() {
+        context["warning_parts"] = json!(j.parts);
     }
     Ok(context)
 }
