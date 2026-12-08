@@ -14,6 +14,9 @@ it is in the merge queue, as one with a merge act of makibad is not.
 Extended by Issue 585 (section 14): a landing of `scripts/acceptance-check.sh` alone changes what
 the checks check, and a record covers no base tip after a restart.
 
+Narrowed by Issue 1589 (section 16): a pull request with an open hand-merge request, on a base
+with a merge queue, is updated only on a conflict.
+
 ## 1. The rule
 
 The person's rule (Issue 475, narrowed on 2026-11-25), which this note states once; the code holds
@@ -548,3 +551,57 @@ head's first reading reads its peers, which reads the base whole whatever is cov
 **The declared test.** `tests/queue_ready_rule_mark.rs`: a `ready` record makibad wrote carries
 the mark, and after a restart, the base unmoved, the watching reader fetches the base and runs no
 `git merge-base` of the head; a `ready` record whose mark is one less is read whole after a restart.
+
+## 16. Issue 1589: a pull request waiting for the person's own merge
+
+Follow-up of Issue 1574. Approved on 2026-12-08, with both questions answered as proposed: without
+a merge queue the rule stays, and the pull-request skill says to ask early. Design review round 1,
+reader codex: passed, 0 blockers, 1 major, 1 minor, each answered below. Code is cited at b26b930.
+
+**The case.** A pull request with an open hand-merge request (Issue 1447) was updated right after
+its checks passed, since a landing counted (section 12). The new head withdrew the request, and the
+person waited for another CI run.
+
+**The rule.** A head is **kept for the person** when a hand-merge request for it waits (a `pending`
+row of kind `merge` with `hand`, `escalated`, for that repository, number and head, whichever run
+it belongs to: `door::hand_requested`) and its base branch is not known to have no merge queue. For
+a kept head makibad writes one thing, the `update` for a conflict. No `ready`, `hold`, `unknown`,
+landing `update` or `overlap_landed` update is written, and no reader reads it. The person lands it
+through the queue, which tests it against the base; a failure there drops the entry. This narrows
+sections 1 and 12, and queue-overlap.md section 3.5, for these pull requests only.
+
+**Where it holds.** A kept head stays a candidate, unlike a queued one (section 13), because a
+conflict must still update it. `PrWatch::readiness` skips the lifted hold and wants no reader;
+`decide_for` reads the request again inside its transaction, so one made while a reader read holds;
+`ready_done_against` drops a queued reading before it counts a `ready` record or moves `covered`.
+The secretary's `update` verb is unchanged.
+
+**The way back.** The request is read from the ledger each pass. Once it ends without a landing
+(withdrawn, passed, the gate allows the head), the head is judged with its newest record, and a
+landing made meanwhile is read and counts then, as after a stay in the queue (section 13).
+
+**The merge queue.** The membership read (Issue 476) also asks `isMergeQueueEnabled`, the field
+the merge act reads; no new call. `PrWatch` keeps it in memory by repository and number. `false`
+leaves the rule as it was, since nothing else tests the combination there. Not known (after a
+start, until the first read; or no read answers the field) keeps the head: waiting costs a pass, an
+update costs the person a CI run. While the read keeps failing, only a conflict updates such a head.
+
+**What is not covered.**
+
+- A request exists only once someone made it. The gate writes one only when it is asked, and
+  makibad asks only for a head told ready, so a head whose first judgement is `update` has none
+  (PR 1600). The pull-request skill has the secretary make the request as it records the pull
+  request, when it knows then. That is two calls: where CI already passed, an update can start
+  between them; it runs, and its new head withdraws the request (the design review's major).
+- A merge entry waiting for the person's key, a stop waiting for an answer, a hold without a
+  request, and a new head until the request is made again.
+- A kept head told ready before stays a peer (queue-overlap.md section 3.2), so a conflicting pull
+  request told ready later stays held behind it until it lands.
+- A held head's earlier notice still says makibad updates it when the other lands.
+
+**The declared test.** `tests/queue_ready_hand_request.rs`: a ready head with a request is left
+alone by a landing under `tools/` and updated once the request is withdrawn; a request made before
+the first judgement stops the update; a conflict still updates; without a merge queue the head is
+updated as before; while the queue is not known it is not; an update begun before the request runs
+and withdraws it. Unit tests in `prwatch.rs`: a decision, a lifted hold and a queued reading of a
+kept head write, count and cover nothing.
