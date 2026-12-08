@@ -24,6 +24,7 @@ pub mod door;
 pub mod exe;
 pub mod gate;
 pub mod gh;
+pub mod hook_refused;
 pub mod inbox;
 pub mod landing;
 pub mod language;
@@ -598,6 +599,7 @@ fn serve_until(
     let mut resumed = false;
     let mut park = park::Park::new(&org.to_string_lossy(), park::after_from_env());
     let mut auto_refused = auto_refused::AutoRefused::new(dir);
+    let hook_refused = hook_refused::HookRefused::new(dir);
     let mut restart = false;
     while !stop.load(Ordering::SeqCst) {
         // A test's stop of the tick while the process lives (Issue 563; debug builds only).
@@ -749,6 +751,11 @@ fn serve_until(
             clock.time("auto_refused", || {
                 if let Err(e) = auto_refused.pass(&w) {
                     eprintln!("makibad: auto refused: {e}");
+                }
+            });
+            clock.time("hook_refused", || {
+                if let Err(e) = hook_refused.pass(&w) {
+                    eprintln!("makibad: hook refused: {e}");
                 }
             });
             // Before the dispatch pass: a task the belt puts in is taken on the same tick.

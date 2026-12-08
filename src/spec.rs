@@ -132,6 +132,7 @@ pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
     "suite_released",
     "auto_mode_refused",
     "auto_mode_stopped",
+    "hook_refused",
 ];
 
 /// The kinds of a message (`messages.kind`, spec section 5).
