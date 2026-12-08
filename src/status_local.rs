@@ -104,6 +104,13 @@ pub fn read_here() -> Result<Value, String> {
     read(&crate::daemon::state_dir().join("state.db"))
 }
 
+/// The setup proposals the screen lists (Issue 1580, `daemon::door::setups`). `status` does not
+/// print them.
+pub fn setups(path: &Path) -> Result<Vec<Value>, String> {
+    let conn = open(path)?;
+    crate::daemon::door::setups(&conn).map_err(|e| format!("cannot read {}: {e}", path.display()))
+}
+
 /// Why a read of a pending merge entry gave no answer (Issue 1020): `state.db` could not be opened
 /// or read (`Unreadable`, which `makiba merge approve` answers `unavailable`), or it was read and the
 /// entry is not one to approve (`Refused`, answered `conflict`).
@@ -313,6 +320,9 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
         v["issue_words"] = json!(words);
     }
     v["makibad"]["behind"] = behind.unwrap_or(Value::Null);
+    let (version, can_upgrade) = recorded_upgrade(&conn);
+    v["makibad"]["version"] = json!(version);
+    v["makibad"]["can_upgrade"] = json!(can_upgrade);
     Mask::new(&conn).value(&mut v);
     Ok(v)
 }
@@ -411,6 +421,24 @@ fn recorded_session(conn: &Connection) -> Option<String> {
     )
     .ok()
     .flatten()
+}
+
+/// The version of the `makibad` of the dispatcher row and whether its door can upgrade it (Issue
+/// 1583), as its newest `dispatcher_started` at or after that row's start recorded them; none and
+/// false when it recorded none (a build before this one).
+fn recorded_upgrade(conn: &Connection) -> (Option<String>, bool) {
+    conn.query_row(
+        "SELECT json_extract(e.payload_json, '$.version'),
+                coalesce(json_extract(e.payload_json, '$.can_upgrade'), 0)
+         FROM events e JOIN dispatcher d ON d.id = 1
+         WHERE e.kind = 'dispatcher_started'
+           AND json_extract(e.payload_json, '$.pid') = d.pid
+           AND e.occurred_at >= d.started_at
+         ORDER BY e.id DESC LIMIT 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap_or((None, false))
 }
 
 /// The commit the `makibad` of the dispatcher row was built from, as its newest
@@ -847,10 +875,12 @@ fn owner_name(url: &str) -> Option<String> {
 }
 
 /// The open and escalated entries. An entry made from a screen (`prompt_text`) shows the first
-/// line of its question only: the screen may hold a message between two agents.
+/// line of its question only: the screen may hold a message between two agents. A hand-merge
+/// request whose pull request is with GitHub is left out (Issue 1585, `door::with_github`).
 fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
     // Issue 1414: the payload of the `acceptance_gate` event a merge entry's context names
     // (`gate_event`); `context_json` has no CHECK, so it is read only when it is valid JSON.
+    let held = json!(crate::daemon::door::with_github(conn)?).to_string();
     let mut out = rows(
         conn,
         "SELECT p.id, r.task_id, p.kind, p.question, p.status, p.created_at,
@@ -866,8 +896,10 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
                 END AS issue_title
          FROM pending p LEFT JOIN runs r ON r.id = p.run_id
          LEFT JOIN projects j ON j.id = r.project_id
-         WHERE p.status IN ('open', 'escalated') ORDER BY p.id",
-        [],
+         WHERE p.status IN ('open', 'escalated')
+           AND p.id NOT IN (SELECT value FROM json_each(?1))
+         ORDER BY p.id",
+        [held],
     )?;
     // Issue 1533: the words of the questions makibad wrote itself, in the person's language.
     let language = crate::daemon::language::conversation_language(conn)?;
@@ -937,6 +969,11 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         if merge.is_object() && parsed.hand() {
             merge["hand"] = json!(true);
             merge["cause"] = json!(parsed.cause());
+            // Issue 1574: what has to go first, as it stands now; no key when nothing does.
+            let after = hand_after(conn, &parsed, &words)?;
+            if !after.is_empty() {
+                merge["after"] = json!(after);
+            }
         }
         // Issue 1552: what stays in view of a merge entry in plain words.
         if merge.is_object()
@@ -961,6 +998,48 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         );
     }
     Ok(out)
+}
+
+/// What has to go before the pull request of a hand-merge request, each once, with the screen's
+/// words for a merge order: the pull requests it waited for that are still open, as the gate reads
+/// them (`door::open_other_numbers`), and the person's orders that have not landed.
+fn hand_after(
+    conn: &Connection,
+    entry: &PendingContext,
+    words: &crate::screen::Words,
+) -> rusqlite::Result<Vec<Value>> {
+    let (Some(repo), Some(pr)) = (entry.repo(), entry.pr()) else {
+        return Ok(Vec::new());
+    };
+    let mut named: Vec<(String, i64)> = Vec::new();
+    let waited = entry.after_prs();
+    if !waited.is_empty() {
+        let open = crate::daemon::door::open_other_numbers(conn, repo, pr)?;
+        named.extend(
+            waited
+                .into_iter()
+                .filter(|n| open.contains(n))
+                .map(|n| ("pr".to_string(), n)),
+        );
+    }
+    for order in crate::daemon::gate::person_orders(conn, repo, pr)? {
+        let one = (order.after, order.number);
+        if !order.landed && !named.contains(&one) {
+            named.push(one);
+        }
+    }
+    Ok(named
+        .into_iter()
+        .map(|(after, number)| {
+            let key = if after == "issue" {
+                "pr.order.issue"
+            } else {
+                "pr.order.pr"
+            };
+            let text = words.fill(key, &[("n", number.to_string())]);
+            json!({"after": after, "number": number, "words": text})
+        })
+        .collect())
 }
 
 /// The lines a merge entry's plain words keep in view (Issue 1552), from its `merge` object: the
@@ -1092,6 +1171,16 @@ fn pending_text(conn: &Connection) -> String {
                 plain => &plain["question"],
             })
         ));
+        // Issue 1574: what a hand-merge request waits for, on one line.
+        let after: Vec<&str> = p["merge"]["after"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a["words"].as_str())
+            .collect();
+        if !after.is_empty() {
+            text.push_str(&format!("    {}\n", after.join(", ")));
+        }
         // Issue 1529: the plain words, the files a yes lets be edited, and the question as it was
         // asked where the background is. Issue 1533: of makibad's own entry, also the other lines
         // a yes is about, and its own background stays below the question as it was asked.
@@ -1220,7 +1309,74 @@ fn pull_requests(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         }
         out.push(pull_request(conn, row, repo, pr)?);
     }
+    add_waiting(conn, &mut out)?;
     Ok(out)
+}
+
+/// Issue 1587: `waiting` on each open pull request whose CI passed and that nothing moves
+/// (`auto_merge::stalled`): `words`, and `for`, what it waits for where known, each with its own
+/// `words`, in the conversation language. No key on any other.
+fn add_waiting(conn: &Connection, prs: &mut [Value]) -> rusqlite::Result<()> {
+    let (at, passed): (Vec<usize>, Vec<(String, i64, String)>) = prs
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p["state"] == "open" && p["ci"] == "passed")
+        .filter_map(|(i, p)| {
+            let repo = p["repo"].as_str()?.to_string();
+            let head = p["head_oid"].as_str()?.to_string();
+            Some((i, (repo, p["pr"].as_i64()?, head)))
+        })
+        .unzip();
+    let passed: Vec<(&str, i64, &str)> = passed
+        .iter()
+        .map(|(repo, pr, head)| (repo.as_str(), *pr, head.as_str()))
+        .collect();
+    let stalled = crate::daemon::auto_merge::stalled(conn, &passed)
+        .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
+    let language = crate::daemon::language::conversation_language(conn)?;
+    let words = crate::screen::Words::new(language.as_deref().unwrap_or("en"));
+    for (i, waits) in at.into_iter().zip(stalled) {
+        let Some(mut waits) = waits else {
+            continue;
+        };
+        for w in &mut waits {
+            w["words"] = json!(crate::screen::waiting_words(&words, w));
+        }
+        prs[i]["waiting"] = json!({"words": words.get("pr.waiting"), "for": waits});
+    }
+    Ok(())
+}
+
+/// Issue 1587: the pull requests that wait with nothing moving them, one line each; empty when
+/// there is none.
+fn waiting_text(conn: &Connection) -> String {
+    let prs = pull_requests(conn).unwrap_or_default();
+    let mut lines = String::new();
+    for p in prs.iter().filter(|p| p["waiting"].is_object()) {
+        let mut said = vec![p["waiting"]["words"].as_str().unwrap_or_default()];
+        said.extend(
+            p["waiting"]["for"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| f["words"].as_str()),
+        );
+        lines.push_str(&format!(
+            "  {}#{} (task {}): {}\n",
+            p["repo"].as_str().unwrap_or_default(),
+            p["pr"],
+            p["task_id"].as_str().unwrap_or("-"),
+            said.join(", ")
+        ));
+    }
+    if lines.is_empty() {
+        return lines;
+    }
+    let language = crate::daemon::language::conversation_language(conn)
+        .ok()
+        .flatten();
+    let words = crate::screen::Words::new(language.as_deref().unwrap_or("en"));
+    Mask::new(conn).text(&format!("{}:\n{lines}", words.get("tab.prs")))
 }
 
 /// One entry of `pull_requests[]`: `repo`, `pr`, `task_id`; `title` (the newest recorded one);
@@ -1755,10 +1911,11 @@ fn report(path: &std::path::Path) -> Result<(String, bool), String> {
     let (Some(beat), Some(age)) = (beat, age) else {
         return Ok((
             format!(
-                "makibad: no heartbeat has ever been written\n{}{}{}{}",
+                "makibad: no heartbeat has ever been written\n{}{}{}{}{}",
                 mode_line(None, false, mode_here()),
                 projects_text(&conn),
                 pending_text(&conn),
+                waiting_text(&conn),
                 next_text(&conn)
             ),
             false,
@@ -1804,6 +1961,7 @@ fn report(path: &std::path::Path) -> Result<(String, bool), String> {
     }
     text.push_str(&projects_text(&conn));
     text.push_str(&pending_text(&conn));
+    text.push_str(&waiting_text(&conn));
     text.push_str(&next_text(&conn));
     Ok((text, fresh))
 }

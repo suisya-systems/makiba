@@ -1347,6 +1347,8 @@ pub(super) struct HandMerge<'a> {
     /// The gate's reason, or the secretary's one line.
     pub(super) reason: &'a str,
     pub(super) gate_event: Option<i64>,
+    /// The pull requests the gate's merge order waits for (Issue 1574).
+    pub(super) after_prs: &'a [i64],
 }
 
 impl HandMerge<'_> {
@@ -1378,6 +1380,8 @@ pub(super) fn hand_merge(w: &StateWriter, h: &HandMerge, more: Value) -> Result<
         // Only the case this reading names: `more` gives it, else a rewritten entry loses its own,
         // so that no `makiba pass` passes a case the text no longer shows.
         "key": null, "pass": null,
+        // As this reading says: a rewritten entry loses what it waited for before.
+        "after_prs": Some(h.after_prs).filter(|p| !p.is_empty()),
     });
     if let (Value::Object(c), Value::Object(m)) = (&mut context, &more) {
         c.extend(m.clone());
@@ -1428,19 +1432,26 @@ pub(super) fn hand_merge(w: &StateWriter, h: &HandMerge, more: Value) -> Result<
     Ok((w.conn().last_insert_rowid(), true))
 }
 
-/// The hand-merge request `h` outside a range: the entry, and a notice to the secretary.
-pub(super) fn hand_alone(w: &StateWriter, h: &HandMerge) -> Result<i64> {
+/// The hand-merge request `h` outside a range: the entry, and a notice to the secretary, which
+/// also names what goes first: the pull requests waited for, and `ordered`, the person's orders.
+pub(super) fn hand_alone(w: &StateWriter, h: &HandMerge, ordered: &[String]) -> Result<i64> {
     let (id, new) = hand_merge(w, h, json!({}))?;
     if new {
-        super::door::notice(
-            w,
-            crate::spec::AGENT_SECRETARY,
-            h.task,
-            &format!(
-                "A hand-merge request, pending entry {id}: {} Put it to the person with its link; the merge closes it.",
-                h.question()
-            ),
-        )?;
+        let mut body = format!(
+            "A hand-merge request, pending entry {id}: {} Put it to the person with its link; the merge closes it.",
+            h.question()
+        );
+        // One the person also ordered is said once, as the order: a close does not satisfy it.
+        for pr in h.after_prs {
+            let what = format!("pull request #{pr}");
+            if !ordered.contains(&what) {
+                body.push_str(&format!(" Not before {what} has landed or closed."));
+            }
+        }
+        for what in ordered {
+            body.push_str(&format!(" Not before {what} has landed."));
+        }
+        super::door::notice(w, crate::spec::AGENT_SECRETARY, h.task, &body)?;
     }
     Ok(id)
 }
@@ -4936,13 +4947,16 @@ fn run_item(c: &Connection, issue: i64, task: &str) -> rusqlite::Result<Option<V
             it["current_pr"] = json!(pr);
         }
     }
+    // Issue 1585: not a hand-merge request whose pull request is with GitHub.
+    let held = json!(super::door::with_github(c)?).to_string();
     let stop: Option<(String, String)> = c
         .query_row(
             "SELECT coalesce(json_extract(context_json, '$.stop_line'), 'decision') || ': '
                     || p.question, p.created_at
              FROM pending p WHERE p.run_id = ?1 AND p.status = 'escalated'
+               AND p.id NOT IN (SELECT value FROM json_each(?2))
              ORDER BY p.id LIMIT 1",
-            [run],
+            params![run, held],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -5324,7 +5338,9 @@ pub fn read_belt(c: &Connection) -> rusqlite::Result<Vec<Value>> {
             None => None,
         };
         let field = |name: &str| it.as_ref().map_or(Value::Null, |i| i[name].clone());
-        // The stop it waits on: the newest `belt_stopped` of the run whose entry is still escalated.
+        // The stop it waits on: the newest `belt_stopped` of the run whose entry is still escalated
+        // and is not a hand-merge request whose pull request is with GitHub (Issue 1585).
+        let held = json!(super::door::with_github(c)?).to_string();
         let stop: Option<(String, String, i64)> = c
             .query_row(
                 "SELECT json_extract(e.payload_json, '$.line'),
@@ -5333,8 +5349,9 @@ pub fn read_belt(c: &Connection) -> rusqlite::Result<Vec<Value>> {
                  FROM events e JOIN pending p
                       ON p.id = json_extract(e.payload_json, '$.pending_id')
                  WHERE e.run_id = ?1 AND e.kind = 'belt_stopped' AND p.status = 'escalated'
+                   AND p.id NOT IN (SELECT value FROM json_each(?2))
                  ORDER BY e.id DESC LIMIT 1",
-                [run],
+                params![run, held],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;

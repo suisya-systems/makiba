@@ -173,6 +173,168 @@ fn waiting_in(
     }))
 }
 
+/// Issue 1587 (docs/design/auto-merge.md section 11): for each `(repo, pr, head)` of `passed`,
+/// open pull requests whose CI passed at `head`, what it waits for when nothing moves it, as
+/// `{what, number?, state?}` (empty when nothing is known); `None` while something does. Read
+/// only: nothing is stored, asked or retried.
+pub(crate) fn stalled(
+    c: &Connection,
+    passed: &[(&str, i64, &str)],
+) -> Result<Vec<Option<Vec<Value>>>> {
+    if passed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let follows = super::prwatch::followed(c, None)?;
+    passed
+        .iter()
+        .map(|&(repo, pr, head)| stalled_one(c, &follows, repo, pr, head))
+        .collect()
+}
+
+/// `stalled` of one pull request, among the followed pull requests `follows`.
+fn stalled_one(
+    c: &Connection,
+    follows: &[super::prwatch::Followed],
+    repo: &str,
+    pr: i64,
+    head: &str,
+) -> Result<Option<Vec<Value>>> {
+    // Every run that follows it: one at work on it is enough for it to move.
+    let runs: Vec<_> = follows
+        .iter()
+        .filter(|f| !f.closed && f.pr == pr && f.repo.eq_ignore_ascii_case(repo))
+        .collect();
+    let (mut current, mut held) = (false, false);
+    for f in &runs {
+        current |=
+            super::prwatch::newest_head(c, &f.task)?.is_some_and(|h| h.eq_ignore_ascii_case(head));
+        let at_work: bool = c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM runs WHERE task_id = ?1
+               AND status IN ('queued', 'in_use', 'suspended'))",
+            [&f.task],
+            |q| q.get(0),
+        )?;
+        // An entry of the run or of the pull request: it is shown where entries are.
+        let entry: bool = c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pending p LEFT JOIN runs r ON r.id = p.run_id
+               WHERE p.status IN ('open', 'escalated')
+                 AND (r.task_id = ?1
+                      OR CASE WHEN json_valid(p.context_json) THEN
+                           lower(json_extract(p.context_json, '$.repo')) = lower(?2)
+                           AND json_extract(p.context_json, '$.pr') = ?3
+                         END))",
+            params![f.task, repo, pr],
+            |q| q.get(0),
+        )?;
+        if at_work || entry || f.act || super::prwatch::update_running(c, &f.task)?.is_some() {
+            return Ok(None);
+        }
+        held |= standing_hold(c, &f.task, &f.repo, pr, head)?.is_some();
+    }
+    if !current || door::act_awaiting(c, repo, pr)?.is_some() {
+        return Ok(None);
+    }
+    let readiness = super::prwatch::newest_readiness(c, repo, pr, head)?;
+    // The PR watch moves a held head, and one that waits for the entries ahead, by itself.
+    if readiness
+        .as_ref()
+        .is_some_and(|r| r.verdict == "hold" || r.waiting)
+    {
+        return Ok(None);
+    }
+    // makibad does not ask for it: a request was made, a hold stands, or it was judged not ready
+    // with no update running. A head it is still about to ask for is none of these.
+    let not_ready = readiness.is_some_and(|r| r.verdict == "update" || r.verdict == "unknown");
+    if !(held || not_ready || requested(c, repo, pr, head)?) {
+        return Ok(None);
+    }
+    Ok(Some(waits_for(c, follows, &runs, (repo, pr, head), held)?))
+}
+
+/// What is known now that `repo#pr` at `head` waits for.
+fn waits_for(
+    c: &Connection,
+    follows: &[super::prwatch::Followed],
+    runs: &[&super::prwatch::Followed],
+    (repo, pr, head): (&str, i64, &str),
+    held: bool,
+) -> Result<Vec<Value>> {
+    // The newest payload of the events `kind` of the pull request whose `key` is `head`.
+    let newest = |kind: &str, key: &str| -> Result<Value> {
+        let text: Option<String> = c
+            .query_row(
+                "SELECT payload_json FROM events WHERE kind = ?1
+                   AND lower(json_extract(payload_json, '$.repo')) = lower(?2)
+                   AND json_extract(payload_json, '$.pr') = ?3
+                 ORDER BY id DESC LIMIT 1",
+                params![kind, repo, pr],
+                |q| q.get(0),
+            )
+            .optional()?;
+        let payload: Value = text
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        let of_head = payload[key]
+            .as_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case(head));
+        Ok(if of_head { payload } else { Value::Null })
+    };
+    let gate = newest("acceptance_gate", "head")?;
+    let mut first: Vec<(String, i64)> = Vec::new();
+    for o in super::gate::person_orders(c, repo, pr)? {
+        if !o.landed {
+            first.push((o.after, o.number));
+        }
+    }
+    for w in gate["merge_order"]["waits_for"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|w| w["pr"].as_i64())
+    {
+        let open = follows
+            .iter()
+            .any(|f| !f.closed && f.pr == w && f.repo.eq_ignore_ascii_case(repo));
+        let one = ("pr".to_string(), w);
+        if open && !first.contains(&one) {
+            first.push(one);
+        }
+    }
+    let mut out: Vec<Value> = first
+        .into_iter()
+        .map(|(what, number)| json!({"what": what, "number": number}))
+        .collect();
+    if held {
+        out.push(json!({"what": "hold"}));
+    }
+    if let Some(state @ ("none" | "stale" | "not-established")) = gate["review"]["state"].as_str() {
+        // Heads, not record order: a passed review of this head ends the reason for good.
+        let mut reviewed = false;
+        for f in runs {
+            reviewed |= door::newest_diff_review(c, &f.task, true)?.is_some_and(|(_, r)| {
+                r["head"]
+                    .as_str()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(head))
+            });
+        }
+        if !reviewed {
+            out.push(json!({"what": "review", "state": state}));
+        }
+    }
+    let read = newest("pr_read", "head_oid")?;
+    if let Some(state @ ("conflict" | "behind" | "blocked" | "draft")) =
+        read["merge_state"].as_str()
+    {
+        out.push(json!({"what": "merge_state", "state": state}));
+    }
+    // A change to the language check that no answer can approve: only the web UI lands it.
+    let language = &gate["language_check"];
+    if language.is_object() && language["question"].is_null() && language["approved"].is_null() {
+        out.push(json!({"what": "web"}));
+    }
+    Ok(out)
+}
+
 /// The pass of makibad's own merge requests (docs/design/auto-merge.md section 3).
 pub struct AutoMerge {
     door: Arc<Door>,
@@ -392,10 +554,14 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
         "makibad asked for the merge of {repo}#{pr} at {short} itself: it was told ready for the queue (queue_readiness {}) {minutes} min ago and no merge request for that head came. {answer} https://github.com/{repo}/pull/{pr}",
         text(&auto["readiness"])
     );
-    if task.is_empty() {
-        door::notice_untasked(w, AGENT_SECRETARY, &body)?;
+    let told = if task.is_empty() {
+        door::notice_untasked(w, AGENT_SECRETARY, &body)?
     } else {
-        door::notice(w, AGENT_SECRETARY, task, &body)?;
+        door::notice(w, AGENT_SECRETARY, task, &body)?
+    };
+    // An allowed request asks nothing of the secretary (Issue 1571).
+    if status == "accepted" {
+        super::delivery::hold(w, told)?;
     }
     Ok(())
 }

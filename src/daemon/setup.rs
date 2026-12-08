@@ -13,14 +13,22 @@
 //!   host; a `rust-toolchain(.toml)`. Anything else, the lockfiles it does not read, and fetches
 //!   no file shows (web fonts at build time) are questions for the person, never a host.
 //! - Readiness (Issue 1438), read only: the default branch's rulesets and protection (the reader
-//!   of `required_checks`), the workflow files (listed, not read), `.github/acceptance-check` and
-//!   the goal ledger, each with what makiba does without it. A read that fails is a question,
-//!   never "none"; nothing of it is applied.
-//! - A repository where no CI is found (Issue 1537) is told once how makiba checks it there: here
-//!   while no project names it, and the `project` this applies carries `ci_reported`, so that the
-//!   first registration does not say it again.
-//! - Only `y` or `yes` applies. Each setting is set with `expect`, the value it was read as, so
-//!   the door refuses it when it changed in between (a set replaces the whole value).
+//!   of `required_checks`), the workflow files, `.github/acceptance-check` and the goal ledger,
+//!   each with what makiba does without it. A read that fails is a question, never "none";
+//!   nothing of it is applied. A workflow file is read only to see when it starts (Issue 1577),
+//!   by the object id the file list gave, and only where it can matter (`only_publishes`).
+//! - A repository where no CI is found (Issue 1537), or whose workflows only publish (Issue
+//!   1577), is told once how makiba checks it there: here while no project names it, and the
+//!   `project` this applies carries `ci_reported` (kept with the proposal), so that the first
+//!   registration does not say those words again. Where the file list is cut short or a workflow
+//!   could not be read, it does not carry it (Issue 1596).
+//! - Each run keeps its proposal at the door (`setup_proposed`, Issue 1580): its event id is the
+//!   read number, the newest of a repository replaces the older ones, and applying it
+//!   (`setup_applied`) ends it. The record is the door's (`door::setups`): this module, which the
+//!   person's command runs, reads no database.
+//! - Only `y` or `yes` applies, or `--read <n> --yes`. The door applies the whole read in one
+//!   transaction: the values come from the record, each setting with `expect`, the
+//!   value it was read as, and anything refused leaves nothing applied.
 
 use super::gh::{GhError, run_gh};
 use super::required_checks::{Protection, Readiness, readiness, rule_names};
@@ -57,27 +65,58 @@ const CRATES_IO_SOURCES: &[&str] = &[
 /// The hosts Cargo reaches for crates.io: the sparse index and the downloads.
 const CRATES_IO_HOSTS: &[&str] = &["index.crates.io", "static.crates.io"];
 
+/// Why a host is proposed: what the record keeps, so that each reader words it.
+pub(super) fn source(kind: &str, path: &str) -> Value {
+    json!({"kind": kind, "path": path})
+}
+
+/// A [`source`] as the terminal says it.
+fn source_words(s: &Value) -> String {
+    let path = text(s, "path");
+    match text(s, "kind") {
+        "npm" => {
+            let n = s["n"].as_u64().unwrap_or_default();
+            let packages = if n == 1 { "package" } else { "packages" };
+            format!("resolved in {path} ({n} {packages})")
+        }
+        "crates" => format!("crates.io, named in {path}"),
+        "git" => format!("a git source in {path}"),
+        _ => format!("rustup downloads the toolchain {path} pins"),
+    }
+}
+
 /// What the read derived for the network hosts.
 #[derive(Default)]
 struct Hosts {
-    /// Host to the sources that name it.
-    proposed: BTreeMap<String, BTreeSet<String>>,
+    /// Host to the sources that name it, each by its words.
+    proposed: BTreeMap<String, BTreeMap<String, Value>>,
     /// Host to the source and why it cannot be listed.
     refused: BTreeMap<String, (String, String)>,
     questions: Vec<String>,
+    /// The files whose hosts were not all read.
+    unread: BTreeSet<String>,
+    /// GitHub's file list was cut short.
+    cut: bool,
 }
 
 impl Hosts {
-    fn add(&mut self, host: &str, source: String) {
+    fn add(&mut self, host: &str, source: Value) {
         let host = host.to_ascii_lowercase();
+        let words = source_words(&source);
         match super::project::host_ok(&host) {
             Ok(()) => {
-                self.proposed.entry(host).or_default().insert(source);
+                self.proposed.entry(host).or_default().insert(words, source);
             }
             Err(why) => {
-                self.refused.entry(host).or_insert((source, why));
+                self.refused.entry(host).or_insert((words, why));
             }
         }
+    }
+
+    /// A question about the hosts of the file `path`.
+    fn ask_of(&mut self, path: &str, q: String) {
+        self.unread.insert(path.to_string());
+        self.ask(q);
     }
 
     fn ask(&mut self, q: String) {
@@ -90,7 +129,7 @@ impl Hosts {
 /// Text from the repository as it is printed: every control character (a newline included) and
 /// every bidirectional mark escaped, so a name cannot move the cursor, clear the screen, make a
 /// line of its own or reorder what the person reads before the answer.
-fn shown(s: &str) -> String {
+pub(super) fn shown(s: &str) -> String {
     s.chars()
         .map(|c| {
             let bidi = matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
@@ -136,16 +175,16 @@ fn npm_lock(path: &str, text: &str, hosts: &mut Hosts) {
     let v: Value = match serde_json::from_str(text) {
         Ok(v) => v,
         Err(e) => {
-            hosts.ask(ask(format!("not JSON makiba can read ({e})")));
+            hosts.ask_of(path, ask(format!("not JSON makiba can read ({e})")));
             return;
         }
     };
     if !matches!(v["lockfileVersion"].as_i64(), Some(2 | 3)) {
-        hosts.ask(ask("makiba reads only lockfileVersion 2 or 3".into()));
+        hosts.ask_of(path, ask("makiba reads only lockfileVersion 2 or 3".into()));
         return;
     }
     let Some(packages) = v["packages"].as_object() else {
-        hosts.ask(ask("it has no packages object".into()));
+        hosts.ask_of(path, ask("it has no packages object".into()));
         return;
     };
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -155,14 +194,15 @@ fn npm_lock(path: &str, text: &str, hosts: &mut Hosts) {
         };
         match resolved.as_str().and_then(https_host) {
             Some(h) => *counts.entry(h.to_ascii_lowercase()).or_default() += 1,
-            None => hosts.ask(format!(
+            None => hosts.ask_of(path, format!(
                 "{path}: package {key:?} is resolved from {resolved}, a form makiba does not read; which host does it need?"
             )),
         }
     }
     for (h, n) in counts {
-        let packages = if n == 1 { "package" } else { "packages" };
-        hosts.add(&h, format!("resolved in {path} ({n} {packages})"));
+        let mut s = source("npm", path);
+        s["n"] = n.into();
+        hosts.add(&h, s);
     }
 }
 
@@ -185,14 +225,17 @@ fn cargo_lock(path: &str, text: &str, hosts: &mut Hosts) {
         match (value, host) {
             (_, Some(None)) => {
                 for h in CRATES_IO_HOSTS {
-                    hosts.add(h, format!("crates.io, named in {path}"));
+                    hosts.add(h, source("crates", path));
                 }
             }
-            (_, Some(Some(h))) => hosts.add(h, format!("a git source in {path}")),
-            _ => hosts.ask(format!(
-                "{path}: {} is a source makiba does not read; which hosts does it need?",
-                shown(rest)
-            )),
+            (_, Some(Some(h))) => hosts.add(h, source("git", path)),
+            _ => hosts.ask_of(
+                path,
+                format!(
+                    "{path}: {} is a source makiba does not read; which hosts does it need?",
+                    shown(rest)
+                ),
+            ),
         }
     }
 }
@@ -249,17 +292,59 @@ struct Ready {
     check: Option<Result<String, String>>,
     /// The file list is whole, so what it does not name is not there.
     whole: bool,
+    /// The workflows only publish ([`only_publishes`]).
+    publishes: bool,
+    /// A workflow could not be read, so whether they only publish is not known.
+    unread: bool,
+}
+
+/// A required check was read. A read of the checks that failed is its own question and does not
+/// count as one.
+pub(super) fn required(branch: &Readiness) -> bool {
+    matches!(&branch.rules, Ok((n, _)) if !n.is_empty())
+        || matches!(&branch.protection, Ok(Protection::Checks(n)) if !n.is_empty())
 }
 
 impl Ready {
     /// No CI found (Issue 1537): the whole file list shows none, and no required check was read.
-    /// A read of the checks that failed is its own question and does not count as CI.
     fn no_ci(&self) -> bool {
-        let ruled = matches!(&self.branch.rules, Ok((n, _)) if !n.is_empty());
-        let protected =
-            matches!(&self.branch.protection, Ok(Protection::Checks(n)) if !n.is_empty());
-        self.whole && !self.ci_files && !ruled && !protected
+        self.whole && !self.ci_files && !required(&self.branch)
     }
+}
+
+/// Issue 1577: every entry of the file list under the workflows folder is a workflow that starts
+/// only once a change is in, as the merge gate judges it (`gate::publishes_on_push`, Issue 1539),
+/// there is one, and no other CI service's file is listed. Each is read by the object id the list
+/// gave, so a push in between cannot mix two states; an entry with no mode or id is not such a
+/// workflow. None when a read fails before one is found that is not: it is not known (Issue 1596).
+pub(super) fn only_publishes(
+    entries: &[&Value],
+    branch: &str,
+    mut blob: impl FnMut(&str) -> Result<String, String>,
+) -> Option<bool> {
+    let listed: Vec<(&str, &Value)> = entries
+        .iter()
+        .filter(|e| e["type"] != json!("tree"))
+        .filter_map(|e| Some((e["path"].as_str()?, *e)))
+        .collect();
+    let (under, other): (Vec<_>, Vec<_>) = listed
+        .into_iter()
+        .partition(|(p, _)| p.starts_with(WORKFLOWS));
+    if under.is_empty() || other.iter().any(|(p, _)| ci_file(p)) {
+        return Some(false);
+    }
+    for (path, e) in under {
+        if !is_workflow(path) || !matches!(e["mode"].as_str(), Some("100644" | "100755")) {
+            return Some(false);
+        }
+        let Some(sha) = e["sha"].as_str() else {
+            return Some(false);
+        };
+        if !super::gate::publishes_on_push(&blob(sha).ok()?, branch) {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 /// A workflow file: directly under `.github/workflows/`, `.yml` or `.yaml`.
@@ -278,7 +363,8 @@ fn list(names: &[String]) -> String {
 }
 
 /// The lines of the report's readiness section and its questions. `goals` is the door's answer
-/// to `goal show`; `say`, the words for a repository without CI, is None for a registered one.
+/// to `goal show`; `say`, the words for a repository without CI or whose workflows only publish,
+/// is None for a registered one.
 fn ready_lines(
     branch: &str,
     ready: &Ready,
@@ -323,7 +409,7 @@ fn ready_lines(
         let all = sorted(checks.iter().chain(&rulesets).collect());
         let then = if !all.is_empty() {
             ". makibad refuses to merge when one is lifted only if the project's required_checks names it"
-        } else if ready.no_ci() {
+        } else if ready.no_ci() || ready.publishes {
             ""
         } else {
             ". makibad still merges only a head whose CI passed, but a merge by hand can land without it"
@@ -334,12 +420,15 @@ fn ready_lines(
             list(&rulesets)
         ));
     }
-    if !ready.workflows.is_empty() {
+    if ready.publishes {
+        lines.push(format!("CI workflows: {}", list(&ready.workflows)));
+        lines.extend(say);
+    } else if !ready.workflows.is_empty() {
         lines.push(format!(
             "CI workflows: {}. makibad merges only a head whose CI passed: one of them must run the tests on pull_request, and on merge_group with a merge queue",
             list(&ready.workflows)
         ));
-        questions.push("Does a workflow run the repository's tests on pull_request? makiba does not read workflow files.".into());
+        questions.push("Does a workflow run the repository's tests on pull_request? makiba does not read what workflows do.".into());
     } else if ready.no_ci() {
         lines.push("CI workflows: none".into());
         lines.extend(say);
@@ -426,6 +515,7 @@ fn read_github(gh: &str, repo: &str) -> Result<(String, Hosts, Ready), Failure> 
     )
     .map_err(|e| unavailable(format!("{path}: the answer is not JSON: {e}")))?;
     if tree["truncated"] == json!(true) {
+        hosts.cut = true;
         hosts.ask(
             "GitHub's file list of the repository is cut short, so lockfiles past it were not read: which hosts do they need?".into(),
         );
@@ -452,27 +542,45 @@ fn read_github(gh: &str, repo: &str) -> Result<(String, Hosts, Ready), Failure> 
         );
         api(&["api", "-H", "Accept: application/vnd.github.raw", &path])
     });
+    let protected = readiness(gh, repo, &branch, &cancel);
+    // A required check, as another CI service's file, keeps the rules for CI: nothing to read.
+    let publishes = if whole && !required(&protected) {
+        let entries: Vec<&Value> = tree["tree"].as_array().into_iter().flatten().collect();
+        only_publishes(&entries, &branch, |sha| {
+            let path = format!("repos/{repo}/git/blobs/{}", path_part(sha));
+            api(&[
+                "api",
+                "-H",
+                "Accept: application/vnd.github.raw+json",
+                &path,
+            ])
+        })
+    } else {
+        Some(false)
+    };
     let ready = Ready {
-        branch: readiness(gh, repo, &branch, &cancel),
+        branch: protected,
         workflows,
         ci_files: files.iter().any(|p| ci_file(p)),
         check,
         whole,
+        publishes: publishes == Some(true),
+        unread: publishes.is_none(),
     };
     for p in files {
         let name = file_name(p);
         let pp = shown(p);
         if UNREAD_LOCKFILES.contains(&name) {
-            hosts.ask(format!(
-                "{pp}: makiba does not read this lockfile; which hosts does its install reach?"
-            ));
+            hosts.ask_of(
+                &pp,
+                format!(
+                    "{pp}: makiba does not read this lockfile; which hosts does its install reach?"
+                ),
+            );
             continue;
         }
         if name == "rust-toolchain" || name == "rust-toolchain.toml" {
-            hosts.add(
-                "static.rust-lang.org",
-                format!("rustup downloads the toolchain {pp} pins"),
-            );
+            hosts.add("static.rust-lang.org", source("rustup", &pp));
             continue;
         }
         let npm = name == "package-lock.json" || name == "npm-shrinkwrap.json";
@@ -487,10 +595,13 @@ fn read_github(gh: &str, repo: &str) -> Result<(String, Hosts, Ready), Failure> 
         let text = match api(&["api", "-H", "Accept: application/vnd.github.raw", &content]) {
             Ok(t) => t,
             Err(e) => {
-                hosts.ask(format!(
-                    "{pp}: cannot read it from GitHub ({}); which hosts does its install reach?",
-                    shown(&e)
-                ));
+                hosts.ask_of(
+                    &pp,
+                    format!(
+                        "{pp}: cannot read it from GitHub ({}); which hosts does its install reach?",
+                        shown(&e)
+                    ),
+                );
                 continue;
             }
         };
@@ -506,18 +617,202 @@ fn read_github(gh: &str, repo: &str) -> Result<(String, Hosts, Ready), Failure> 
     Ok((branch, hosts, ready))
 }
 
-/// One item proposed: its line and the door call that applies it.
-struct Item {
-    lines: Vec<String>,
-    verb: &'static str,
-    args: Value,
-}
-
 fn stored(v: &Value) -> String {
     v["value"].as_str().unwrap_or_default().to_string()
 }
 
-/// Read, propose, ask once, apply. `door` sends one request with the caller's key and gives its
+/// A project's repository as `status` gives it (`OWNER/NAME`, or another URL as it is), as
+/// `owner/name` in lower case, read as the door reads a recorded origin: an SSH or a `.git` origin
+/// is the same repository. One that is not a GitHub repository stays as it is.
+fn repo_named(repo: &str) -> String {
+    let url = if repo.is_empty() || repo.contains(':') {
+        repo.to_string()
+    } else {
+        format!("https://github.com/{repo}")
+    };
+    super::triage::owner_repo_from_url(&url).unwrap_or_else(|| repo.to_ascii_lowercase())
+}
+
+pub(super) fn text<'a>(v: &'a Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or_default()
+}
+
+/// The comma list `list`, split.
+pub(super) fn parts(list: &str) -> Vec<&str> {
+    list.split(',').filter(|p| !p.is_empty()).collect()
+}
+
+/// The comma list `list` with `more` after it.
+pub(super) fn with(list: &str, more: &[&str]) -> String {
+    let mut all = parts(list);
+    all.extend_from_slice(more);
+    all.join(",")
+}
+
+/// The owner of the record's repository, as `allowed_repo_owners` holds it.
+pub(super) fn owner_of(record: &Value) -> String {
+    text(record, "repo")
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+/// The new hosts of the record, by name.
+pub(super) fn new_hosts(record: &Value) -> Vec<&str> {
+    record["hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|h| h["host"].as_str())
+        .collect()
+}
+
+/// The items of a kept proposal as the terminal lists them, in the order they are applied: each
+/// its line and the lines under it.
+pub(super) fn item_lines(record: &Value) -> Vec<Vec<String>> {
+    let mut items = Vec::new();
+    let slug = text(record, "slug");
+    if record["add_owner"] == json!(true) {
+        let owner = owner_of(record);
+        let value = with(text(record, "owners_read"), &[&owner]);
+        items.push(vec![format!(
+            "allowed_repo_owners: {value} ({owner} added: the secretary may then register and fetch it again; this allows every repository of {owner})"
+        )]);
+    }
+    if record["register"] == json!(true) {
+        items.push(vec![format!(
+            "project {slug} for {} ({})",
+            text(record, "repo"),
+            text(record, "slug_why")
+        )]);
+    }
+    let new = new_hosts(record);
+    if !new.is_empty() {
+        let had = text(record, "hosts_read");
+        let mut lines = vec![format!("network_hosts of {slug}: {}", with(had, &new))];
+        if !parts(had).is_empty() {
+            lines.push(format!("   - {}: already listed", parts(had).join(", ")));
+        }
+        for h in record["hosts"].as_array().into_iter().flatten() {
+            let mut sources: Vec<String> = h["sources"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(source_words)
+                .collect();
+            sources.sort();
+            lines.push(format!("   - {}: {}", text(h, "host"), sources.join("; ")));
+        }
+        items.push(lines);
+    }
+    items
+}
+
+/// The numbered list of [`item_lines`].
+fn numbered(items: &[Vec<String>]) -> String {
+    let mut list = String::new();
+    for (i, lines) in items.iter().enumerate() {
+        list.push_str(&format!("{}. {}\n", i + 1, lines[0]));
+        for l in &lines[1..] {
+            list.push_str(&format!("{l}\n"));
+        }
+    }
+    list
+}
+
+/// Write the proposal out. One that cannot be written is neither asked about nor applied.
+fn show(report: &str, out: &mut dyn Write) -> Result<(), Failure> {
+    out.write_all(shown_lines(report).as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|e| {
+            (
+                ErrorKind::Unavailable,
+                format!("cannot show the proposal ({e}); nothing applied"),
+            )
+        })
+}
+
+/// Show `report` and the question about `count` items. A proposal the person could not see is not
+/// put to them: nothing is read or applied. True only on `y` or `yes`.
+fn asked(
+    mut report: String,
+    count: usize,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<bool, Failure> {
+    let which = if count == 1 {
+        "1".to_string()
+    } else {
+        format!("1 to {count}")
+    };
+    report.push_str(&format!("Apply {which}? [y/N] "));
+    show(&report, out)?;
+    let mut answer = String::new();
+    let yes = input.read_line(&mut answer).is_ok()
+        && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+    if !yes {
+        let _ = writeln!(out, "\nNothing applied.");
+    }
+    Ok(yes)
+}
+
+/// Have the door apply the read, all of it or none of it, and say which.
+fn apply(
+    repo: &str,
+    slug: Option<&str>,
+    read: i64,
+    count: usize,
+    door: &mut dyn FnMut(&str, Value) -> Result<Value, Failure>,
+    out: &mut dyn Write,
+) -> Result<(), Failure> {
+    let mut args = json!({"action": "apply", "repo": repo, "read": read});
+    if let Some(s) = slug {
+        args["slug"] = s.into();
+    }
+    if let Err((kind, e)) = door("setup", args) {
+        let _ = writeln!(
+            out,
+            "Not applied 1: {}: {e}\nNothing was applied. Run makiba setup again.",
+            kind.as_str()
+        );
+        return Err((kind, e));
+    }
+    for i in 1..=count {
+        let _ = writeln!(out, "Applied {i}.");
+    }
+    Ok(())
+}
+
+/// `makiba setup <repo> --slug <slug> --read <read> [--yes]` (Issue 1580): apply that read of the
+/// kept proposal, and nothing else. Nothing is read from GitHub; with `yes` nothing is asked.
+pub fn apply_read(
+    repo: &str,
+    slug: &str,
+    read: i64,
+    yes: bool,
+    door: &mut dyn FnMut(&str, Value) -> Result<Value, Failure>,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<(), Failure> {
+    let record = door(
+        "setup",
+        json!({"action": "show", "repo": repo, "read": read, "slug": slug}),
+    )?;
+    let items = item_lines(&record);
+    let report = format!(
+        "makiba setup {repo}: read {read}, as kept; nothing changed yet.\n\n{}",
+        numbered(&items)
+    );
+    if yes {
+        show(&report, out)?;
+    } else if !asked(report, items.len(), input, out)? {
+        return Ok(());
+    }
+    apply(repo, Some(slug), read, items.len(), door, out)
+}
+
+/// Read, propose, keep, ask once, apply. `door` sends one request with the caller's key and gives its
 /// result or its refusal; `gh` is the program that reads GitHub. Ok when nothing was refused.
 pub fn run(
     repo: &str,
@@ -552,7 +847,7 @@ pub fn run(
         .filter_map(|p| {
             Some((
                 p["slug"].as_str()?.to_string(),
-                p["repo"].as_str().unwrap_or_default().to_ascii_lowercase(),
+                repo_named(p["repo"].as_str().unwrap_or_default()),
             ))
         })
         // A project with no repository holds no other repository's slug: `project` gives it one.
@@ -564,9 +859,12 @@ pub fn run(
         .map(|(s, _)| s.clone());
 
     let mut questions = Vec::new();
+    // What the kept proposal says besides its items.
+    let mut notes: Vec<Value> = Vec::new();
     // The slug, and why; None when it cannot be chosen.
     let chosen: Option<(String, &str)> = match (slug, &registered) {
         (Some(s), Some(r)) if s != r => {
+            notes.push(json!({"kind": "other_name", "x": r}));
             questions.push(format!(
                 "{repo} is registered as project {r}, not {s}: which slug is meant?"
             ));
@@ -575,6 +873,7 @@ pub fn run(
         (_, Some(r)) => Some((r.clone(), "registered")),
         (Some(s), None) => match projects.iter().find(|(p, _)| p == s) {
             Some((_, other)) => {
+                notes.push(json!({"kind": "taken", "x": s}));
                 questions.push(format!(
                     "project {s} names {other}: name another slug with --slug"
                 ));
@@ -588,12 +887,14 @@ pub fn run(
             match (super::door::plain_name("slug", &s), taken) {
                 (Ok(()), None) => Some((s, "the slug is the repository's name")),
                 (Err(_), _) => {
+                    notes.push(json!({"kind": "invalid", "x": name}));
                     questions.push(format!(
                         "{name} cannot be a slug: name one with --slug (letters, digits, '.', '_' and '-')"
                     ));
                     None
                 }
                 (Ok(()), Some((_, other))) => {
+                    notes.push(json!({"kind": "taken", "x": s}));
                     questions.push(format!(
                         "project {s} names {other}: name another slug with --slug"
                     ));
@@ -616,65 +917,56 @@ pub fn run(
     questions.extend(hosts.questions.iter().cloned());
     let say = registered.is_none().then(|| {
         let lang = status["conversation_language"].as_str().unwrap_or("en");
-        crate::words::Words::new(lang).get("setup.no_ci")
+        crate::words::Words::new(lang).get(if ready.publishes {
+            "setup.publish_only"
+        } else {
+            "setup.no_ci"
+        })
     });
-    let ci_reported = ready.whole;
+    let ci_reported = ready.whole && !ready.unread;
     let (ready, ready_questions) = ready_lines(&branch, &ready, say, goals);
     questions.extend(ready_questions);
 
-    // The items.
-    let mut items: Vec<Item> = Vec::new();
-    let listed: Vec<&str> = owners.split(',').filter(|o| !o.is_empty()).collect();
-    if !listed.contains(&owner_lc.as_str()) {
-        let value = if owners.is_empty() {
-            owner_lc.clone()
-        } else {
-            format!("{owners},{owner_lc}")
-        };
-        items.push(Item {
-            lines: vec![format!(
-                "allowed_repo_owners: {value} ({owner_lc} added: the secretary may then register and fetch it again; this allows every repository of {owner_lc})"
-            )],
-            verb: "config",
-            args: json!({"action": "set", "key": "allowed_repo_owners", "value": value,
-                         "expect": owners}),
-        });
-    }
-    if let Some((s, why)) = &chosen {
-        if registered.is_none() {
-            items.push(Item {
-                lines: vec![format!("project {s} for {repo} ({why})")],
-                verb: "project",
-                args: json!({"slug": s, "repo": repo, "ci_reported": ci_reported}),
-            });
-        }
-        let had = stored_hosts.clone().unwrap_or_default();
-        let kept: Vec<&str> = had.split(',').filter(|h| !h.is_empty()).collect();
-        let new: Vec<(&String, &BTreeSet<String>)> = hosts
+    // The proposal, as it is kept.
+    let add_owner = !parts(&owners).contains(&owner_lc.as_str());
+    let had = stored_hosts.unwrap_or_default();
+    let new: Vec<Value> = match &chosen {
+        Some(_) => hosts
             .proposed
             .iter()
-            .filter(|(h, _)| !kept.contains(&h.as_str()))
-            .collect();
-        if !new.is_empty() {
-            let mut all: Vec<&str> = kept.clone();
-            all.extend(new.iter().map(|(h, _)| h.as_str()));
-            let value = all.join(",");
-            let mut lines = vec![format!("network_hosts of {s}: {value}")];
-            if !kept.is_empty() {
-                lines.push(format!("   - {}: already listed", kept.join(", ")));
-            }
-            for (h, sources) in &new {
-                let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
-                lines.push(format!("   - {h}: {}", sources.join("; ")));
-            }
-            items.push(Item {
-                lines,
-                verb: "config",
-                args: json!({"action": "set", "key": "network_hosts", "project": s,
-                             "value": value, "expect": had}),
-            });
-        }
+            .filter(|(h, _)| !parts(&had).contains(&h.as_str()))
+            .map(|(h, sources)| {
+                json!({"host": h, "sources": sources.values().cloned().collect::<Vec<_>>()})
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    let refused = hosts.refused.keys();
+    notes.extend(refused.map(|h| json!({"kind": "refused", "x": h})));
+    let unread = hosts.unread.iter();
+    notes.extend(unread.map(|p| json!({"kind": "unread", "path": p})));
+    if hosts.cut {
+        notes.push(json!({"kind": "cut"}));
     }
+    notes.push(json!({"kind": "more"}));
+    let record = json!({
+        "repo": repo,
+        "slug": chosen.as_ref().map(|(s, _)| s),
+        "slug_why": chosen.as_ref().map(|(_, why)| why),
+        "register": chosen.is_some() && registered.is_none(),
+        "ci_reported": ci_reported,
+        "add_owner": add_owner,
+        "owners_read": owners,
+        "hosts_read": had,
+        "hosts": new,
+        "notes": notes,
+    });
+    let items = item_lines(&record);
+    let mut args = record;
+    args["action"] = "propose".into();
+    let read = door("setup", args)?["read"]
+        .as_i64()
+        .ok_or_else(|| (ErrorKind::Internal, "the door gave no read number".into()))?;
 
     // The report.
     let mut text = format!(
@@ -685,12 +977,7 @@ pub fn run(
         text.push_str("Nothing to apply.\n");
     } else {
         text.push_str("Proposed, applied together on yes:\n");
-        for (i, item) in items.iter().enumerate() {
-            text.push_str(&format!("{}. {}\n", i + 1, item.lines[0]));
-            for l in &item.lines[1..] {
-                text.push_str(&format!("{l}\n"));
-            }
-        }
+        text.push_str(&numbered(&items));
     }
     if !hosts.refused.is_empty() {
         text.push_str("Not proposed:\n");
@@ -713,40 +1000,71 @@ pub fn run(
         let _ = out.flush();
         return Ok(());
     }
-    let which = if items.len() == 1 {
-        "1".to_string()
-    } else {
-        format!("1 to {}", items.len())
-    };
-    text.push_str(&format!("Apply {which}? [y/N] "));
-    // A proposal the person could not see is not put to them: nothing is read or applied.
-    out.write_all(shown_lines(&text).as_bytes())
-        .and_then(|()| out.flush())
-        .map_err(|e| {
-            (
-                ErrorKind::Unavailable,
-                format!("cannot show the proposal ({e}); nothing applied"),
-            )
-        })?;
-
-    let mut answer = String::new();
-    let yes = input.read_line(&mut answer).is_ok()
-        && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
-    if !yes {
-        let _ = writeln!(out, "\nNothing applied.");
+    if !asked(text, items.len(), input, out)? {
         return Ok(());
     }
-    for (i, item) in items.into_iter().enumerate() {
-        if let Err((kind, e)) = door(item.verb, item.args) {
-            let _ = writeln!(
-                out,
-                "Not applied {}: {}: {e}\nRun makiba setup again.",
-                i + 1,
-                kind.as_str()
-            );
-            return Err((kind, e));
-        }
-        let _ = writeln!(out, "Applied {}.", i + 1);
+    apply(repo, None, read, items.len(), door, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An output that takes nothing, or takes the bytes and loses them at the flush.
+    struct Broken {
+        at_write: bool,
     }
-    Ok(())
+
+    impl Write for Broken {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.at_write {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    #[test]
+    fn every_form_of_a_recorded_origin_names_its_repository() {
+        for recorded in [
+            "Acme/Shop",
+            "acme/shop.git",
+            "git@github.com:Acme/Shop.git",
+            "ssh://git@github.com/acme/shop",
+        ] {
+            assert_eq!(repo_named(recorded), "acme/shop", "{recorded}");
+        }
+        assert_eq!(repo_named(""), "");
+        assert_eq!(repo_named("/srv/git/Shop"), "/srv/git/shop");
+    }
+
+    #[test]
+    fn a_kept_read_that_cannot_be_shown_is_not_applied() {
+        for yes in [true, false] {
+            for at_write in [true, false] {
+                let mut asked_for = Vec::new();
+                let mut door = |_: &str, args: Value| -> Result<Value, Failure> {
+                    asked_for.push(args["action"].as_str().unwrap_or_default().to_string());
+                    Ok(json!({"repo": "acme/shop", "slug": "shop", "register": true}))
+                };
+                let (kind, why) = apply_read(
+                    "acme/shop",
+                    "shop",
+                    3,
+                    yes,
+                    &mut door,
+                    &mut "y\n".as_bytes(),
+                    &mut Broken { at_write },
+                )
+                .unwrap_err();
+                assert_eq!(kind, ErrorKind::Unavailable);
+                assert!(why.contains("nothing applied"), "{why}");
+                assert_eq!(asked_for, ["show"], "yes={yes} at_write={at_write}");
+            }
+        }
+    }
 }

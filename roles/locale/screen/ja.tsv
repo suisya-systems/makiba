@@ -181,6 +181,7 @@ merge.ci.not_read	未確認
 merge.ci.none	CI なし: 動かして確かめたのは作業者だけ
 merge.ci.publish	CI なし: 動かして確かめたのは作業者だけ。承認すると、自動処理は公開するだけと認めたことにもなる
 setup.no_ci	このリポジトリには CI が見つかりませんでした。変更は毎回、別の AI が確認し、あなたが「はい」と答えてから取り込みます。CI の追加は makiba に頼めます。
+setup.publish_only	このリポジトリで見つかった自動処理は、変更を取り込んだ後に動くものだけでした。取り込む前に、別の AI が変更を確認し、あなたに「はい」かを聞きます。「はい」と答えると、自動処理は公開だけを行うと認めたことにもなります。自動処理を書き換える変更は、この方法では取り込めません。CI の追加は makiba に頼めます。
 merge.review.passed	レビュー合格: {a}、{b}、{c}
 merge.review.found	レビュー指摘: {a}、{b}、{c}
 merge.review.passed_only	レビュー合格
@@ -203,9 +204,13 @@ merge.confirm.warnings	警告
 merge.confirm.no_warnings	なし
 merge.confirm.cancel	キャンセル
 merge.confirm.send	承認を送る
+merge.confirm.if_yes	承認すると
+merge.confirm.if_no	断ると
 issues.not_ready	まだ着手できない {n} 件
 projects.all	すべてのリポジトリ
 range.open_tasks	未完了のタスク {n} 件
+# Issue 1594: the button that folds an entry's summary.
+summary.open	概要
 # Issue 1186: the keys that had no Japanese row.
 act.abandon_confirm	このタスクを放棄します。作業はマージされず、あなたが放棄したと記録されます。
 answer.discuss_input	質問 {n}:
@@ -225,6 +230,7 @@ gap.missing	欠落: {x}
 hist.blocked	行き詰まりを報告
 list.not_recorded	ほかに一覧にない {n} 件
 pr.checks_passed	CI 通過
+pr.waiting	CI 通過・待機中
 pr.closed_outside	makiba の外で終了
 pr.merged_gate	ゲート経由
 pr.merged_hand	手作業・ゲート外
@@ -334,6 +340,24 @@ own.permission_unknown.if_yes	何も押されません。回答は作業者へ�
 own.permission_unknown.if_no	「はい」と同じで、何も押されません。この質問は一覧から消え、作業者は待ち続けます。
 own.permission_unknown.recommend	ここでは、どちらも答えないでください。
 own.permission_unknown.why	makiba がキーを押すのは、形が分かる確認だけです。
+setup.approve	このリポジトリを承認
+setup.owner	窓口は {x} のすべてのリポジトリを登録して取得できるようになります
+setup.host.npm	{path} がここからパッケージを取得します({n}件)
+setup.host.crates	{path} が crates.io を使います
+setup.host.git	{path} がここからソースコードを取得します
+setup.host.rustup	{path} が指定する Rust ツールチェーンをここから取得します
+setup.note.register	{repo} をプロジェクト {x} として登録し、このマシンに複製します
+setup.note.registered	{repo} は登録済みのプロジェクト {x} です
+setup.note.kept	許可済みの接続先はそのまま残ります: {x}
+setup.note.refused	{x} はワーカーに開放できないため追加しません
+setup.note.unread	{path} に必要な接続先を makiba は読み取れませんでした
+setup.note.cut	GitHub のファイル一覧が途中で切れたため、読んでいないファイルがあります
+setup.note.more	ビルドやテストが、makiba に見えないものを取得する可能性があります
+setup.note.other_name	{repo} は登録済みのプロジェクト {x} です。別の名前を指定せずに準備し直してください
+setup.note.taken	名前 {x} は別のリポジトリが使っています。別の名前で準備し直してください
+setup.note.invalid	{x} はプロジェクト名にできません。別の名前で準備し直してください
+setup.note.changed	読み取った後に設定が変わりました。準備し直してください
+setup.note.fetching	プロジェクト {x} を複製しています
 own.merge.question	{pr} をマージしますか?
 own.merge.if_yes	makiba がもう一度確認してから、マージするか GitHub のマージキューに入れます。確認で新しい指摘が出た場合や、確認か GitHub で断られた場合は、何もマージされません。
 own.merge.if_no	何もマージされません。窓口には、指示がない限りこのバージョンについて改めて尋ねないよう伝えます。断るには: {cmd}
@@ -345,3 +369,16 @@ own.merge_sign.if_no_screen	何もマージされません。窓口には、指�
 own.hand.question	{pr} はご自身で GitHub でマージしてください。
 own.hand.if_yes	マージすれば自動で次に進みます。
 own.hand.if_no	何もマージされません。この依頼には回答できません。この変更を取り込まない場合は、窓口に伝えてください。
+# Issue 1583: the update of makiba.
+update.button	最新リリースに更新
+update.confirm	makiba はいったん終了して起動し直します。進行中の作業は一時中断し、そのあと再開します。
+update.now	現在のバージョン: {version}
+update.next	新しいバージョン: {version}
+update.type	更新するには {id} と入力してください。
+update.cancel	キャンセル
+update.send	今すぐ更新
+update.running	makiba を更新しています…
+update.done	更新が完了しました。
+update.failed	更新できませんでした:
+update.check_failed	入力を確認できませんでした:
+update.mismatch	入力が {id} と違うため、何もしていません。

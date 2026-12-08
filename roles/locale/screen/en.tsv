@@ -158,6 +158,7 @@ stage.design_only	writing its design first
 stage.waits_landing	waits for #{n} to land
 pr.open	open
 pr.checks_passed	checks passed
+pr.waiting	checks passed · waiting
 pr.closed_outside	closed outside makiba
 pr.reopened	reopened · checks not watched
 pr.merged_gate	through the gate
@@ -218,6 +219,7 @@ merge.ci.not_read	not read
 merge.ci.none	no CI: only the worker has tried this
 merge.ci.publish	no CI: only the worker has tried this; a yes also says the automation only publishes
 setup.no_ci	makiba found no CI in this repository, so a second reader reads each change and you say yes. You can ask makiba to add CI.
+setup.publish_only	makiba found only automation that starts once a change is in. So while a change leaves it as it is and nothing else checks it, a second reader reads it and you say yes. A yes also says the automation only publishes. You can ask makiba to add CI.
 merge.review.passed	review passed: {a}, {b}, {c}
 merge.review.found	review found: {a}, {b}, {c}
 merge.review.passed_only	review passed
@@ -240,9 +242,13 @@ merge.confirm.warnings	Warnings
 merge.confirm.no_warnings	none
 merge.confirm.cancel	Cancel
 merge.confirm.send	Send approval
+merge.confirm.if_yes	If you approve
+merge.confirm.if_no	If you refuse
 issues.not_ready	not ready {n}
 projects.all	All repositories
 range.open_tasks	{n} tasks not closed
+# Issue 1594: the button that folds an entry's summary.
+summary.open	Summary
 # The questions makibad writes itself, in plain words (Issue 1533; the owner's words).
 # own.<case>.<part>; {n}, {pr} and {id} are filled from the pending entry, {cmd} with the command to type.
 own.up.question	makiba could not finish starting. Will you do what its messages say and start it again?
@@ -335,6 +341,24 @@ own.permission_unknown.if_yes	Nothing is pressed. Your yes only goes to the work
 own.permission_unknown.if_no	Nothing is pressed, the same as yes. This question leaves your list and the worker keeps waiting.
 own.permission_unknown.recommend	Give neither answer here.
 own.permission_unknown.why	makiba presses a key only for a request it recognizes.
+setup.approve	Approve this repository
+setup.owner	The secretary may then register and fetch every repository of {x}
+setup.host.npm	{path} downloads packages from it ({n})
+setup.host.crates	{path} uses crates.io
+setup.host.git	{path} takes source code from it
+setup.host.rustup	{path} pins a Rust toolchain downloaded from here
+setup.note.register	Registers {repo} as project {x} and copies it to this machine
+setup.note.registered	{repo} is already project {x}
+setup.note.kept	Addresses already allowed stay: {x}
+setup.note.refused	{x} is never opened to workers and is not added
+setup.note.unread	makiba could not read which addresses {path} needs
+setup.note.cut	GitHub cut the file list short, so some files were not read
+setup.note.more	A build or test may fetch more than makiba can see
+setup.note.other_name	{repo} is already project {x}: prepare again without another name
+setup.note.taken	The name {x} belongs to another repository: prepare again with another name
+setup.note.invalid	{x} cannot be a project name: prepare again with another name
+setup.note.changed	Settings changed since this was read: prepare again
+setup.note.fetching	Project {x} is being copied now
 own.merge.question	Should {pr} be merged?
 own.merge.if_yes	makiba checks it once more and then merges it, or puts it in GitHub's merge queue. If that check finds something new, or the check or GitHub refuses it, nothing is merged.
 own.merge.if_no	Nothing is merged, and the secretary is told not to ask again for this version unless you say so. To refuse: {cmd}
@@ -346,3 +370,16 @@ own.merge_sign.if_no_screen	Nothing is merged, and the secretary is told not to 
 own.hand.question	Please merge {pr} yourself on GitHub.
 own.hand.if_yes	Once merged, work goes on by itself.
 own.hand.if_no	Nothing is merged. This request takes no answer: if you do not want the change, tell the secretary.
+# Issue 1583: the update of makiba.
+update.button	Update to the latest release
+update.confirm	makiba shuts down and starts again. Work in progress pauses, then resumes.
+update.now	Current version: {version}
+update.next	New version: {version}
+update.type	Type {id} to update.
+update.cancel	Cancel
+update.send	Update now
+update.running	Updating makiba…
+update.done	Update finished.
+update.failed	Update failed:
+update.check_failed	Could not check what you typed:
+update.mismatch	What you typed is not {id}: nothing was done.

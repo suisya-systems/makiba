@@ -104,6 +104,10 @@ stored `args_json` and `result_json`:
   "The gate refused it (<verdict>): <reason>. Nothing runs.", "The door answered <kind>:
   <message>. Nothing runs." The notice asks nothing.
 
+Issue 1571: the notice whose answer is `accepted` is held (spec section 8, "Held messages"), and so
+is the "can be queued" notice of a head that waits (section 2) when it is written; every other
+answer and verdict is pushed at once.
+
 **A restart in between.** makibad stopped after the door committed its request and before the
 event was written: the command is in the ledger with no `merge_auto_requested`, so the next pass
 after the start writes the event and the notice from it; rule 3 keeps the head from being asked
@@ -128,8 +132,9 @@ needs no pull request, so it can be recorded from the dispatch on. Both given is
 `hand`. It stands until a `merge_hold_lifted`, a `pr_merged` or a `run_closed` of its run follows
 it. A new head (makibad's own update too), a close, a reopen or a replacement of the pull request
 does not end it. After any end it may be made again. `auto_merge::kept_hold` and `standing_hold`
-alone read it: the pass, the door's final check and the `hold` and `lift` actions; no status or
-screen reader lists holds.
+alone read it: the pass, the door's final check, the `hold` and `lift` actions, and the waiting
+rule of section 11, which is the one place a status or screen reader says that a pull request is
+held.
 
 **A hold with no `keep`** was recorded before Issue 1556 and keeps its old rule: it stands for a
 head while the newest `merge_held` of the pull request names that head and no lift of the pull
@@ -212,3 +217,30 @@ used-up rounds, or a weakened test it cannot see. The 15 minutes were the secret
 hold such a pull request; now it holds before it pushes the head, and nothing makes it remember.
 Under `acceptance` a forgotten hold means a merge; under `human` nothing lands without the person's
 key. The person chose this on the design of the Issue. Test: `tests/ask_at_once_1556.rs`.
+
+## 11. What nothing moves is shown as waiting (Issue 1587)
+
+makibad asks for a head once, so a refused request, a hold or a head judged not ready can leave a
+pull request whose CI passed with nothing to move it and no entry. `auto_merge::stalled` reads that
+at each `status`; nothing is stored, asked or retried. A pull request is **waiting** when all hold:
+
+1. it is open and its CI passed at `head_oid` (`pull_requests[]`);
+2. makibad follows it, and that head is a following run's newest recorded one;
+3. no run that follows it is `queued`, `in_use` or `suspended`;
+4. no `open` or `escalated` entry is of such a run or names the pull request;
+5. it has no merge act awaiting its landing and no stay in the merge queue;
+6. no `update` of such a run is running, and the head's newest readiness is neither `hold` nor a
+   wait for the entries ahead (the PR watch moves those itself);
+7. makibad does not ask for it: a merge request for the head is recorded, a hold stands, or the
+   head's newest readiness is `update` or `unknown`.
+
+What it waits for, only as far as it is known now: the merge orders (the person's not landed, and
+the open pull requests the head's newest gate record waited for), a standing hold, that record's
+missing or older review (until a passed diff review names the head), a merge state of the head that
+keeps it from merging, and a change to the language check that no answer approves (only the web UI
+lands it).
+
+Limits: a head never judged and never asked for (a draft, a project with no repository to read) is
+not shown; a worker idle in `in_use` hides the line; a repository without CI has none; while the
+secretary deals with a refusal the line is already there. Test:
+`tests/waiting_pull_request_1587.rs`.

@@ -75,16 +75,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      # The Rust build cache, one per job (#471).
+      # The Rust build cache, one per job (#471). It holds what the dependencies built: the job's
+      # last step removes makiba's own outputs before the save (#1598).
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-deps-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-${{ github.job }}-
+            ${{ runner.os }}-cargo-deps-${{ github.job }}-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -135,6 +136,13 @@ jobs:
       # The development tools' tests, and tests/db/ until M0-5 removes it.
       - run: python3 -m pytest -q tests
         if: github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true'
+      - name: Keep only the dependencies in the cache
+        # actions/cache saves after the last step. makiba's outputs (one executable per test file) are
+        # nearly all of target/, and a fresh checkout rebuilds them anyway (#1598).
+        if: github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true'
+        run: |
+          cargo clean --locked -p makiba
+          rm -rf target/tmp
   real-base:
     # The whole suite again on the real base (M0-3, #5): `tests/common/mod.rs` starts `hc` in a place of
     # its own when MAKIBA_TEST_REAL_BASE=1. A required check (#81): `tests/real_base_wire.rs` holds the
@@ -157,7 +165,8 @@ jobs:
         if: github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true'
         with:
           persist-credentials: false
-      # The Rust build cache, one per job (#471).
+      # The Rust build cache, one per job (#471). It holds what the dependencies built: the job's
+      # last step removes makiba's own outputs before the save (#1598).
       - uses: actions/cache@v4
         if: github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true'
         with:
@@ -165,9 +174,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-deps-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-${{ github.job }}-
+            ${{ runner.os }}-cargo-deps-${{ github.job }}-
       - name: Install the pinned herdr-core
         if: github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true'
         run: bash scripts/install-base.sh "$HOME/.makiba-base"
@@ -219,6 +228,12 @@ jobs:
             echo "base_fixture passed with no hc: it did not run on the real base"; exit 1
           fi
           grep -q "the real base is the pinned release" "$RUNNER_TEMP/negative.log" || { cat "$RUNNER_TEMP/negative.log"; echo "it failed for another reason"; exit 1; }
+      - name: Keep only the dependencies in the cache
+        # As in tests: actions/cache saves after the last step (#1598).
+        if: github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true'
+        run: |
+          cargo clean --locked -p makiba
+          rm -rf target/tmp
   lint:
     runs-on: ubuntu-latest
     steps:
