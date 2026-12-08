@@ -20,7 +20,7 @@ jobs:
     # choose its own scope; on every other event the answer is false and nothing is read. Only exit 0
     # with the first line exactly `test-commit <head sha>` writes test_commit=true and the targets;
     # anything else writes false (the full suite), and the step does not fail on the checker's answer.
-    # `tests`, `real-base` and `acceptance` read it as T: pull_request and test_commit == 'true'
+    # The test jobs and `acceptance` read it as T: pull_request and test_commit == 'true'
     # (docs/acceptance-check.md, At a test-commit head; tests/test_ci_test_commit_scope.py).
     runs-on: ubuntu-latest
     outputs:
@@ -66,33 +66,41 @@ jobs:
           { echo "test_commit=true"; echo "rs=${rs# }"; echo "py=${py# }"; } >> "$GITHUB_OUTPUT"
           echo "test commit: rs=${rs# } py=${py# }"
   tests:
-    # At a test-commit head (T) only the declared tests run, on the same checkout; under not T the
-    # whole suite, as before (docs/design/test-commit-scoped-ci.md, 3.2).
-    needs: scope
-    if: ${{ !cancelled() }}
+    # The verdict over `tests-shard` and `tests-py` (#1597). At a test-commit head (T) the shards
+    # are skipped and the declared tests run here (docs/design/test-commit-scoped-ci.md, 3.2).
+    needs: [scope, tests-shard, tests-py]
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
+      # A verdict runs even when the run is cancelled: skipped, it would pass the required check.
+      - name: A cancelled run never passes
+        if: cancelled()
+        run: exit 1
       - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request' && needs.scope.outputs.test_commit == 'true'
         with:
           persist-credentials: false
-      # The Rust build cache, one per job (#471). It holds what the dependencies built: the job's
-      # last step removes makiba's own outputs before the save (#1598).
+      # The Rust build cache, shared with tests-shard (#471).
       - uses: actions/cache@v4
+        if: github.event_name == 'pull_request' && needs.scope.outputs.test_commit == 'true'
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-deps-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-deps-tests-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-deps-${{ github.job }}-
+            ${{ runner.os }}-cargo-deps-tests-
       - uses: actions/setup-python@v5
+        if: github.event_name == 'pull_request' && needs.scope.outputs.test_commit == 'true'
         with:
           python-version: "3.11"
       # pyyaml: tests/test_ci_merge_group.py and tests/test_ci_test_commit_scope.py read this file.
       # pytest is pinned: the checker's tests rely on its private locate_config (Issue 605,
-      # docs/acceptance-check.md); an upgrade changes both jobs and tests/test_ci_pytest_pin.py.
+      # docs/acceptance-check.md); an upgrade changes every job that installs it and
+      # tests/test_ci_pytest_pin.py.
       - run: python3 -m pip install pytest==9.1.1 pyyaml
+        if: github.event_name == 'pull_request' && needs.scope.outputs.test_commit == 'true'
       - name: Test commit - only the declared tests
         # One Cargo call for every declared target (--no-fail-fast, so each one runs), then pytest on
         # the declared Python tests whatever Cargo returned; a kind with none declared is not run.
@@ -115,109 +123,379 @@ jobs:
           fi
           echo "cargo exited $cargo_status, pytest exited $pytest_status"
           [ "$cargo_status" -eq 0 ] && [ "$pytest_status" -eq 0 ]
-      - name: Install the pinned cargo-nextest
-        # Version and SHA-256 are pinned in the script; nothing is installed unless the digest matches.
-        if: github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true'
-        run: bash scripts/install-nextest.sh "$HOME/.cargo"
-      - name: Suite
-        # rustup installs the toolchain of rust-toolchain.toml on the first cargo call. nextest runs
-        # each test in a process of its own across all binaries, with the default profile of
-        # .config/nextest.toml (#642); cargo test runs the binaries one after another. Eight tests
-        # at once here, not the profile's one per core, as in real-base (#1593); set by the
-        # environment, so a local run stays as it is.
-        if: github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true'
-        env:
-          NEXTEST_TEST_THREADS: "8"
-        run: cargo nextest run --locked --no-fail-fast
-      - name: Doctests
-        # nextest runs no doctests, so `cargo test --doc` runs them.
-        if: github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true'
-        run: cargo test --locked --doc
-      # The development tools' tests, and tests/db/ until M0-5 removes it.
-      - run: python3 -m pytest -q tests
-        if: github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true'
-      - name: Keep only the dependencies in the cache
-        # actions/cache saves after the last step. makiba's outputs (one executable per test file) are
-        # nearly all of target/, and a fresh checkout rebuilds them anyway (#1598).
-        if: github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true'
-        run: |
-          cargo clean --locked -p makiba
-          rm -rf target/tmp
-  real-base:
-    # The whole suite again on the real base (M0-3, #5): `tests/common/mod.rs` starts `hc` in a place of
-    # its own when MAKIBA_TEST_REAL_BASE=1. A required check (#81): `tests/real_base_wire.rs` holds the
-    # wire checks that scripts/check-*-wire.sh made by hand. Each fixture gets a session and a place
-    # of its own (`makiba-test-{pid}-{n}`, `mk-{pid}-{n}`), so tests that run at once never share a
-    # base (#477). The suite runs under cargo-nextest, one process per test across all binaries, with
-    # the `ci` profile of .config/nextest.toml (#485, docs/design/real-base-speed.md option B1).
-    # At a test-commit head (T) it runs nothing and succeeds: the declared tests run in `tests`, and
-    # the real base runs at the fix (docs/design/test-commit-scoped-ci.md, 3.2). Every other step
-    # holds under not T, unchanged.
-    needs: scope
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Test commit - the real base runs at the fix
-        if: github.event_name == 'pull_request' && needs.scope.outputs.test_commit == 'true'
-        run: |
-          echo "test commit: the declared tests run in tests; the real base runs at the fix"
-      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
         if: github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true'
         with:
-          persist-credentials: false
-      # The Rust build cache, one per job (#471). It holds what the dependencies built: the job's
-      # last step removes makiba's own outputs before the save (#1598).
-      - uses: actions/cache@v4
+          pattern: tests-shard-*
+          path: shards
+      - name: Verdict over the shards
+        # Green only when every needed job succeeded and the shards' reports show each non-ignored
+        # test run by exactly one of them (tests/test_ci_shards.py). The same text in `tests` and
+        # `real-base`; it is here, not in a script, so that the protection of .github/ covers it.
         if: github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true'
+        env:
+          RESULTS: tests-shard=${{ needs.tests-shard.result }} tests-py=${{ needs.tests-py.result }}
+        run: |
+          python3 -I - shards <<'EOF'
+          import collections, json, os, re, sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          bad = []
+          results = os.environ.get("RESULTS", "").split()
+          if not results:
+              bad.append("no shard job's result was passed in")
+          for r in results:
+              if r.partition("=")[2] != "success":
+                  bad.append(f"job result {r!r} is not success")
+          root = Path(sys.argv[1])
+          folders = sorted({p.parent for n in ("shard", "list.json", "junit.xml") for p in root.rglob(n)})
+          shards, listed, assigned, ran, cases = [], None, collections.Counter(), collections.Counter(), []
+          for d in folders:
+              try:
+                  spec = (d / "shard").read_text().strip()
+                  m = re.fullmatch(r"slice:([0-9]+)/([0-9]+)", spec)
+                  if not m:
+                      raise ValueError(f"shard is {spec!r}, not slice:K/N")
+                  suites = json.loads((d / "list.json").read_text())["rust-suites"]
+                  found = list(ET.parse(d / "junit.xml").getroot().iter("testcase"))
+                  tests, mine = {}, collections.Counter()
+                  for binary, suite in suites.items():
+                      if suite["status"] != "listed":
+                          bad.append(f"{spec}: {binary} is {suite['status']}, not listed")
+                      for name, t in suite["testcases"].items():
+                          tests[binary, name] = t["ignored"]
+                          match = t["filter-match"]
+                          if t["ignored"]:
+                              continue
+                          if match == {"status": "matches"}:
+                              mine[binary, name] += 1
+                          elif match != {"status": "mismatch", "reason": "partition"}:
+                              bad.append(f"{spec}: {binary} {name} is filtered out: {match}")
+              except (OSError, ValueError, KeyError, TypeError, AttributeError, ET.ParseError) as e:
+                  bad.append(f"report {d}: {e!r}")
+                  continue
+              did = collections.Counter((c.get("classname"), c.get("name")) for c in found)
+              for c in found:
+                  if c.find("failure") is not None or c.find("error") is not None:
+                      print(f"FAILED {c.get('classname')} {c.get('name')} ({spec})")
+              if did != mine:
+                  bad.append(f"{spec}: ran {sum(did.values())} tests, assigned {sum(mine.values())};"
+                             f" not run {sorted(mine - did)[:5]}; not assigned {sorted(did - mine)[:5]}")
+              if listed is None:
+                  listed = tests
+              elif tests != listed:
+                  bad.append(f"{spec}: its list of tests differs from another shard's")
+              shards.append((int(m[1]), int(m[2])))
+              assigned += mine
+              ran += did
+              cases += found
+          totals = {n for _, n in shards}
+          if len(totals) != 1 or sorted(k for k, _ in shards) != list(range(1, max(totals) + 1)):
+              bad.append(f"the reports are not of shards 1 to N, each once: {sorted(shards)}")
+          want = collections.Counter(k for k, ignored in (listed or {}).items() if not ignored)
+          if not want:
+              bad.append("no test is listed")
+          for what, got in (("assigned to", assigned), ("run by", ran)):
+              if got != want:
+                  bad.append(f"not each test {what} exactly one shard: missing {sorted(want - got)[:5]};"
+                             f" twice or unknown {sorted(got - want)[:5]}")
+          if os.environ.get("REAL_BASE") == "1":
+              # The real base ran: real_base_wire's events test takes 16 s or more on it (two
+              # scripted terminal runs) and returns at once on the stand-in.
+              name = "events_subscribe_sends_a_snapshot_then_notices_and_heartbeats"
+              found = [c for c in cases
+                       if c.get("name") == name and c.get("classname", "").endswith("real_base_wire")]
+              if len(found) != 1:
+                  bad.append(f"real_base_wire::{name}: {len(found)} entries in the JUnit reports, not one")
+              else:
+                  took = float(found[0].get("time"))
+                  print(f"real_base_wire::{name} took {took:.1f} s")
+                  if took < 10:
+                      bad.append("under 10 s: the suite did not run on the real base")
+          for line in bad:
+              print(f"VERDICT: {line}")
+          if bad:
+              sys.exit(1)
+          print(f"VERDICT: {sum(want.values())} tests, each run by exactly one of {len(shards)} shards")
+          EOF
+  tests-shard:
+    needs: scope
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true') }}
+    # The number of shards is this list's length; nothing else names it.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # The Rust build cache, one for every shard (#471). It holds what the dependencies built: the
+      # job's last step removes makiba's own outputs before the save (#1598).
+      - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-deps-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-deps-tests-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-deps-${{ github.job }}-
-      - name: Install the pinned herdr-core
+            ${{ runner.os }}-cargo-deps-tests-
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      # pyyaml: tests/test_ci_merge_group.py and tests/test_ci_test_commit_scope.py read this file.
+      # pytest is pinned: the checker's tests rely on its private locate_config (Issue 605,
+      # docs/acceptance-check.md); an upgrade changes every job that installs it and
+      # tests/test_ci_pytest_pin.py.
+      - run: python3 -m pip install pytest==9.1.1 pyyaml
+      - name: Install the pinned cargo-nextest
+        # Version and SHA-256 are pinned in the script; nothing is installed unless the digest matches.
+        run: bash scripts/install-nextest.sh "$HOME/.cargo"
+      - name: Suite
+        # rustup installs the toolchain of rust-toolchain.toml on the first cargo call. nextest runs
+        # each test in a process of its own across all binaries (#642), with the `ci` profile of
+        # .config/nextest.toml, as real-base-shard, for its JUnit report. This shard runs its slice of the
+        # tests; the list, taken with the same slice, names every test and which are this shard's.
+        # The files of an earlier run (target/ is cached) are removed first. Eight tests at once
+        # here, not a local run's one per core, as in real-base (#1593).
+        env:
+          NEXTEST_TEST_THREADS: "8"
+          PARTITION: slice:${{ matrix.shard }}/${{ strategy.job-total }}
+        run: |
+          dir=target/nextest/ci
+          rm -f "$dir/shard" "$dir/list.json" "$dir/junit.xml"
+          # A failed test still leaves the list and the shard, so the verdict can name it.
+          status=0
+          cargo nextest run --locked --no-fail-fast --profile ci --partition "$PARTITION" || status=$?
+          cargo nextest list --locked --profile ci --partition "$PARTITION" --message-format json > "$dir/list.json"
+          echo "$PARTITION" > "$dir/shard"
+          exit "$status"
+      - name: Doctests
+        # nextest runs no doctests, so `cargo test --doc` runs them, in the first shard only.
+        env:
+          SHARD_INDEX: ${{ strategy.job-index }}
+        run: |
+          if [ "$SHARD_INDEX" = 0 ]; then cargo test --locked --doc; fi
+      - name: Keep the shard's report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tests-shard-${{ matrix.shard }}
+          path: |
+            target/nextest/ci/shard
+            target/nextest/ci/list.json
+            target/nextest/ci/junit.xml
+          if-no-files-found: warn
+          # A rerun of failed jobs uploads the same name again.
+          overwrite: true
+      - name: Keep only the dependencies in the cache
+        # actions/cache saves after the last step. makiba's outputs (one executable per test file) are
+        # nearly all of target/, and a fresh checkout rebuilds them anyway (#1598).
+        run: |
+          cargo clean --locked -p makiba
+          rm -rf target/tmp
+  tests-py:
+    # The development tools' tests, and tests/db/ until M0-5 removes it.
+    needs: scope
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      # pyyaml: tests/test_ci_merge_group.py and tests/test_ci_test_commit_scope.py read this file.
+      # pytest is pinned: the checker's tests rely on its private locate_config (Issue 605,
+      # docs/acceptance-check.md); an upgrade changes every job that installs it and
+      # tests/test_ci_pytest_pin.py.
+      - run: python3 -m pip install pytest==9.1.1 pyyaml
+      - run: python3 -m pytest -q tests
+  real-base:
+    # The verdict over `real-base-shard` (#1597): the whole suite on the real base, a required check
+    # (#81). At a test-commit head (T) the shards are skipped and it succeeds: the declared tests run
+    # in `tests`, and the real base runs at the fix (docs/design/test-commit-scoped-ci.md, 3.2).
+    needs: [scope, real-base-shard]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      # A verdict runs even when the run is cancelled: skipped, it would pass the required check.
+      - name: A cancelled run never passes
+        if: cancelled()
+        run: exit 1
+      - name: Test commit - the real base runs at the fix
+        if: github.event_name == 'pull_request' && needs.scope.outputs.test_commit == 'true'
+        run: |
+          echo "test commit: the declared tests run in tests; the real base runs at the fix"
+      - uses: actions/download-artifact@v4
         if: github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true'
+        with:
+          pattern: real-base-shard-*
+          path: shards
+      - name: Verdict over the shards
+        # Green only when every needed job succeeded and the shards' reports show each non-ignored
+        # test run by exactly one of them (tests/test_ci_shards.py). The same text in `tests` and
+        # `real-base`; it is here, not in a script, so that the protection of .github/ covers it.
+        if: github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true'
+        env:
+          RESULTS: real-base-shard=${{ needs.real-base-shard.result }}
+          REAL_BASE: "1"
+        run: |
+          python3 -I - shards <<'EOF'
+          import collections, json, os, re, sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          bad = []
+          results = os.environ.get("RESULTS", "").split()
+          if not results:
+              bad.append("no shard job's result was passed in")
+          for r in results:
+              if r.partition("=")[2] != "success":
+                  bad.append(f"job result {r!r} is not success")
+          root = Path(sys.argv[1])
+          folders = sorted({p.parent for n in ("shard", "list.json", "junit.xml") for p in root.rglob(n)})
+          shards, listed, assigned, ran, cases = [], None, collections.Counter(), collections.Counter(), []
+          for d in folders:
+              try:
+                  spec = (d / "shard").read_text().strip()
+                  m = re.fullmatch(r"slice:([0-9]+)/([0-9]+)", spec)
+                  if not m:
+                      raise ValueError(f"shard is {spec!r}, not slice:K/N")
+                  suites = json.loads((d / "list.json").read_text())["rust-suites"]
+                  found = list(ET.parse(d / "junit.xml").getroot().iter("testcase"))
+                  tests, mine = {}, collections.Counter()
+                  for binary, suite in suites.items():
+                      if suite["status"] != "listed":
+                          bad.append(f"{spec}: {binary} is {suite['status']}, not listed")
+                      for name, t in suite["testcases"].items():
+                          tests[binary, name] = t["ignored"]
+                          match = t["filter-match"]
+                          if t["ignored"]:
+                              continue
+                          if match == {"status": "matches"}:
+                              mine[binary, name] += 1
+                          elif match != {"status": "mismatch", "reason": "partition"}:
+                              bad.append(f"{spec}: {binary} {name} is filtered out: {match}")
+              except (OSError, ValueError, KeyError, TypeError, AttributeError, ET.ParseError) as e:
+                  bad.append(f"report {d}: {e!r}")
+                  continue
+              did = collections.Counter((c.get("classname"), c.get("name")) for c in found)
+              for c in found:
+                  if c.find("failure") is not None or c.find("error") is not None:
+                      print(f"FAILED {c.get('classname')} {c.get('name')} ({spec})")
+              if did != mine:
+                  bad.append(f"{spec}: ran {sum(did.values())} tests, assigned {sum(mine.values())};"
+                             f" not run {sorted(mine - did)[:5]}; not assigned {sorted(did - mine)[:5]}")
+              if listed is None:
+                  listed = tests
+              elif tests != listed:
+                  bad.append(f"{spec}: its list of tests differs from another shard's")
+              shards.append((int(m[1]), int(m[2])))
+              assigned += mine
+              ran += did
+              cases += found
+          totals = {n for _, n in shards}
+          if len(totals) != 1 or sorted(k for k, _ in shards) != list(range(1, max(totals) + 1)):
+              bad.append(f"the reports are not of shards 1 to N, each once: {sorted(shards)}")
+          want = collections.Counter(k for k, ignored in (listed or {}).items() if not ignored)
+          if not want:
+              bad.append("no test is listed")
+          for what, got in (("assigned to", assigned), ("run by", ran)):
+              if got != want:
+                  bad.append(f"not each test {what} exactly one shard: missing {sorted(want - got)[:5]};"
+                             f" twice or unknown {sorted(got - want)[:5]}")
+          if os.environ.get("REAL_BASE") == "1":
+              # The real base ran: real_base_wire's events test takes 16 s or more on it (two
+              # scripted terminal runs) and returns at once on the stand-in.
+              name = "events_subscribe_sends_a_snapshot_then_notices_and_heartbeats"
+              found = [c for c in cases
+                       if c.get("name") == name and c.get("classname", "").endswith("real_base_wire")]
+              if len(found) != 1:
+                  bad.append(f"real_base_wire::{name}: {len(found)} entries in the JUnit reports, not one")
+              else:
+                  took = float(found[0].get("time"))
+                  print(f"real_base_wire::{name} took {took:.1f} s")
+                  if took < 10:
+                      bad.append("under 10 s: the suite did not run on the real base")
+          for line in bad:
+              print(f"VERDICT: {line}")
+          if bad:
+              sys.exit(1)
+          print(f"VERDICT: {sum(want.values())} tests, each run by exactly one of {len(shards)} shards")
+          EOF
+  # The whole suite on the real base (M0-3, #5): `tests/common/mod.rs` starts `hc` in a place of
+  # its own when MAKIBA_TEST_REAL_BASE=1. `tests/real_base_wire.rs` holds the wire checks that
+  # scripts/check-*-wire.sh made by hand. Each fixture gets a session and a place of its own
+  # (`makiba-test-{pid}-{n}`, `mk-{pid}-{n}`), so tests that run at once never share a base (#477).
+  # The suite runs under cargo-nextest, one process per test across all binaries, with the `ci`
+  # profile of .config/nextest.toml (#485, docs/design/real-base-speed.md option B1).
+  real-base-shard:
+    needs: scope
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true') }}
+    # The number of shards is this list's length; nothing else names it.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # The Rust build cache, one for every shard (#471). It holds what the dependencies built: the
+      # job's last step removes makiba's own outputs before the save (#1598).
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-deps-real-base-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-deps-real-base-
+      - name: Install the pinned herdr-core
         run: bash scripts/install-base.sh "$HOME/.makiba-base"
       - name: Install the pinned cargo-nextest
-        if: github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true'
         # Version and SHA-256 are pinned in the script; nothing is installed unless the digest matches.
         run: bash scripts/install-nextest.sh "$HOME/.cargo"
       - name: Suite on the real base
-        if: github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true'
-        # nextest runs no doctests, so `cargo test --doc` runs them (none today; a later one is not
-        # dropped). Then the real base must have run: real_base_wire's events test takes 16 s or
-        # more on it (two scripted terminal runs) and returns at once on the stand-in, so a duration
-        # under 10 s in the JUnit report fails the step. The report of an earlier run (target/ is
-        # cached) is removed first, so the one checked and kept is this run's.
+        # This shard's slice of the suite; that the real base ran is judged by `real-base` from the
+        # reports. The files of an earlier run (target/ is cached) are removed first.
+        env:
+          PARTITION: slice:${{ matrix.shard }}/${{ strategy.job-total }}
         run: |
           export HC_BIN="$HOME/.makiba-base/bin/hc"
           "$HC_BIN" --version
-          rm -f target/nextest/ci/junit.xml
-          MAKIBA_TEST_REAL_BASE=1 cargo nextest run --locked --profile ci --no-fail-fast
-          cargo test --locked --doc
-          python3 -I - target/nextest/ci/junit.xml <<'EOF'
-          import sys, xml.etree.ElementTree as ET
-          name = "events_subscribe_sends_a_snapshot_then_notices_and_heartbeats"
-          found = [c for c in ET.parse(sys.argv[1]).iter("testcase")
-                   if c.get("name") == name and c.get("classname", "").endswith("real_base_wire")]
-          if len(found) != 1:
-              sys.exit(f"real_base_wire::{name}: {len(found)} entries in the JUnit report, not one")
-          took = float(found[0].get("time"))
-          print(f"real_base_wire::{name} took {took:.1f} s")
-          if took < 10:
-              sys.exit("under 10 s: the suite did not run on the real base")
-          EOF
-      - name: Keep the JUnit report
-        if: always() && (github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true')
+          dir=target/nextest/ci
+          rm -f "$dir/shard" "$dir/list.json" "$dir/junit.xml"
+          # A failed test still leaves the list and the shard, so the verdict can name it.
+          status=0
+          MAKIBA_TEST_REAL_BASE=1 cargo nextest run --locked --profile ci --no-fail-fast --partition "$PARTITION" || status=$?
+          cargo nextest list --locked --profile ci --partition "$PARTITION" --message-format json > "$dir/list.json"
+          echo "$PARTITION" > "$dir/shard"
+          exit "$status"
+      - name: Doctests
+        # nextest runs no doctests, so `cargo test --doc` runs them, in the first shard only.
+        env:
+          SHARD_INDEX: ${{ strategy.job-index }}
+        run: |
+          if [ "$SHARD_INDEX" = 0 ]; then cargo test --locked --doc; fi
+      - name: Keep the shard's report
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: real-base-junit
-          path: target/nextest/ci/junit.xml
+          name: real-base-shard-${{ matrix.shard }}
+          path: |
+            target/nextest/ci/shard
+            target/nextest/ci/list.json
+            target/nextest/ci/junit.xml
           if-no-files-found: warn
+          # A rerun of failed jobs uploads the same name again.
+          overwrite: true
       - name: The real base is what ran (a missing hc must fail the fixture)
-        if: github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true'
         # A pass is read as success, so a green run cannot tell the stand-in from the real base.
         # With HC_BIN pointing nowhere, only the real base can fail: the fixture's start-up
         # (tests/common/mod.rs, Real::start) panics when `hc --version` cannot run. This step
@@ -229,8 +507,8 @@ jobs:
           fi
           grep -q "the real base is the pinned release" "$RUNNER_TEMP/negative.log" || { cat "$RUNNER_TEMP/negative.log"; echo "it failed for another reason"; exit 1; }
       - name: Keep only the dependencies in the cache
-        # As in tests: actions/cache saves after the last step (#1598).
-        if: github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true'
+        # actions/cache saves after the last step. makiba's outputs (one executable per test file) are
+        # nearly all of target/, and a fresh checkout rebuilds them anyway (#1598).
         run: |
           cargo clean --locked -p makiba
           rm -rf target/tmp
