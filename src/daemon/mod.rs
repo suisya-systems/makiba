@@ -33,6 +33,7 @@ mod monitor;
 pub mod notify_gate;
 pub mod park;
 pub mod person_key;
+mod pr_open;
 pub mod prepare;
 mod project;
 mod prompts;

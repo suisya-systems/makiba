@@ -190,6 +190,11 @@ merge.review.none	レビューなし
 merge.review.stale	レビューは以前のコミットのもの
 merge.review.not_established	レビューの結果なし
 merge.review.not_read	レビュー未確認
+pr.open.review	作成時点: {s}
+pr.open.found	レビュー指摘
+pr.open.counts	（読み手: {r}、blocker {b}、major {m}、minor {n}）
+pr.open.messages	作成時点のコミットメッセージ:
+pr.open.cut	（以下省略）
 merge.blocker.one	ブロッカー {n}
 merge.blocker.many	ブロッカー {n}
 merge.major.one	メジャー {n}
