@@ -3792,7 +3792,7 @@ struct ReadyCand {
     /// When the head's newest `queue_readiness` is `hold` (held, Issue 573): that hold.
     held: Option<Held>,
     /// The followed pull requests before it in the queue's order (Issue 573,
-    /// docs/design/queue-overlap.md section 3.2), by number; none while it is in the queue.
+    /// docs/design/queue-overlap.md section 3.2), by number.
     peers: Vec<super::ready::Peer>,
     /// A hand-merge request for the head waits for the person (Issue 1589).
     hand: bool,
@@ -3929,9 +3929,10 @@ fn order_waits(c: &Connection, all: &[Followed], from: &Followed, to: &Followed)
 /// same repository, not read closed, at their newest recorded head, and in the merge queue, or
 /// told ready (their head's newest `queue_readiness`) before `x` was and not being updated (no
 /// `update` of their task `accepted`), one per pull request (the run that registered it last).
-/// None while `x` is itself in the queue. Out of the queue, the person's merge orders (Issue 1195)
-/// come before the order of the ready verdicts: a pull request that waits for `x` is no peer, and
-/// one `x` waits for is a peer once told ready, whenever that was.
+/// `x` is a candidate of `ready_candidates`, so it is not in the queue itself. Out of the queue,
+/// the person's merge orders (Issue 1195) come before the order of the ready verdicts: a pull
+/// request that waits for `x` is no peer, and one `x` waits for is a peer once told ready,
+/// whenever that was.
 fn peers_of(
     c: &Connection,
     all: &[Followed],
@@ -3939,9 +3940,6 @@ fn peers_of(
     ready_id: Option<i64>,
 ) -> Result<Vec<super::ready::Peer>> {
     let mut out = Vec::new();
-    if x.act {
-        return Ok(out);
-    }
     for (i, o) in all.iter().enumerate() {
         if o.task == x.task || o.pr == x.pr || o.closed || !o.repo.eq_ignore_ascii_case(&x.repo) {
             continue;
@@ -4189,10 +4187,10 @@ impl ReadyCand {
     }
 
     /// Whether its reader reads the head against its peers on its first reading (Issue 573): it
-    /// has peers, or it is held and not in the queue (a held head with no peers left is read so
-    /// that it is told ready).
+    /// has peers, or it is held (a held head with no peers left is read so that it is told
+    /// ready).
     fn reads_peers(&self) -> bool {
-        !self.f.act && (!self.peers.is_empty() || self.held.is_some())
+        !self.peers.is_empty() || self.held.is_some()
     }
 }
 
@@ -4385,7 +4383,7 @@ impl PrWatch {
             let kept = c.hand && !no_queue;
             // Issue 573 (queue-overlap.md section 3.5): a held head whose earlier pull request
             // landed is updated at once, from the ledger, whatever its merge state reads.
-            if let Some(h) = c.held.as_ref().filter(|_| !c.f.act && !kept)
+            if let Some(h) = c.held.as_ref().filter(|_| !kept)
                 && let Some((pr, head, merged)) = landed_peer(w.conn(), &c.f.repo, h)?
             {
                 let class = self
