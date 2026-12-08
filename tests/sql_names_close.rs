@@ -1,17 +1,20 @@
 //! A run's close names its kinds and its command fields through `src/spec.rs`, and the SQL of
-//! `src/` names only the kinds, payload paths and command paths `src/spec.rs` lists (Issue 961,
-//! docs/design/record-names.md section 4, step 2).
+//! `src/` names only the kinds, payload paths and command paths `src/spec.rs` lists (Issues 698
+//! and 961, docs/design/record-names.md sections 3 and 4).
 //!
-//! This extends the check of `tests/sql_names_spec.rs` (step 1, left as it is): every `.rs` and
-//! `.sql` file under `src/` is read as text, and
-//! - a path of `commands.args_json` or `commands.result_json` read in a `json_*` call must be in
-//!   `spec::COMMAND_ARGS_PATHS` or `spec::COMMAND_RESULT_PATHS`;
+//! Every `.rs` and `.sql` file under `src/` is read as text:
+//! - a literal compared with a `kind` column (`kind = 'x'`, `kind IN ('x', 'y')`, `NOT IN`, `<>`,
+//!   `!=`) must be a kind of one of the lists of `src/spec.rs`;
+//! - a path of `events.payload_json`, `commands.args_json` or `commands.result_json` read in a
+//!   `json_*` call must be in `spec::EVENT_PAYLOAD_PATHS`, `spec::COMMAND_ARGS_PATHS` or
+//!   `spec::COMMAND_RESULT_PATHS`;
 //! - a `format!` placeholder that stands for a whole path (`json_extract(r.payload_json,
 //!   '{path}')`) is resolved like a placeholder inside a path, and reported when it cannot be;
 //! - a kind compared through a placeholder (`kind = '{KIND_RUN_CLOSED}'`) is read from what fills
 //!   it.
 //!
-//! The reader is a copy of step 1's with these additions; its helpers live in this file.
+//! So a kind or a path misspelt in a query, or added with no line in `src/spec.rs`, fails here and
+//! not at a review. The reader's helpers live in this file.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -580,6 +583,52 @@ fn sql_in_src_names_only_what_spec_rs_lists() {
     assert!(missing.is_empty(), "{}", missing.join("\n"));
 }
 
+/// Whether a text of `src/` other than `src/spec.rs` names `kind` as a string: `src/spec.rs` lists
+/// every kind, so it cannot be the witness.
+fn named_outside_spec_rs(kind: &str, texts: &[(String, String)]) -> bool {
+    texts.iter().any(|(place, t)| {
+        place != "src/spec.rs"
+            && (t.contains(&format!("\"{kind}\"")) || t.contains(&format!("'{kind}'")))
+    })
+}
+
+/// The kinds of `EVENT_KINDS_OUT_OF_FOLDER` are event kinds: each is named in `src/` outside
+/// `src/spec.rs`, is listed once, in no other list of event kinds, and is not a payload field.
+#[test]
+fn every_kind_out_of_the_folder_is_an_event_kind_src_names() {
+    let texts = src_texts();
+    let mut seen = BTreeSet::new();
+    for k in spec::EVENT_KINDS_OUT_OF_FOLDER {
+        assert!(seen.insert(*k), "{k} is twice in EVENT_KINDS_OUT_OF_FOLDER");
+        assert!(
+            !spec::EVENT_KINDS_CARRIED.contains(k) && !spec::EVENT_KINDS_NEW.contains(k),
+            "{k} is in EVENT_KINDS_OUT_OF_FOLDER and in a list of the folder's kinds"
+        );
+        assert!(
+            named_outside_spec_rs(k, &texts),
+            "{k} is in EVENT_KINDS_OUT_OF_FOLDER but no text of src/ but src/spec.rs names it"
+        );
+        assert!(
+            !spec::EVENT_PAYLOAD_PATHS.contains(&format!("$.{k}").as_str()),
+            "{k} is a payload field, not an event kind"
+        );
+    }
+}
+
+/// A kind only `src/spec.rs` names is not named in `src/`; one another file names is.
+#[test]
+fn a_kind_named_only_in_spec_rs_is_not_named_in_src() {
+    let texts = vec![
+        (
+            "src/spec.rs".to_string(),
+            "\"only_listed\", \"both\"".to_string(),
+        ),
+        ("src/daemon/x.rs".to_string(), "kind = 'both'".to_string()),
+    ];
+    assert!(!named_outside_spec_rs("only_listed", &texts));
+    assert!(named_outside_spec_rs("both", &texts));
+}
+
 /// The SQL text of `fn close` of src/daemon/door.rs and of src/daemon/close.rs.
 fn close_texts() -> Vec<(String, String)> {
     let texts = src_texts();
@@ -677,8 +726,10 @@ fn the_reader_finds_kinds_in_every_form() {
     );
 }
 
-/// A list put into `kind IN ({...})` with `format!` is read from what fills that placeholder, as
-/// in step 1.
+/// A list put into `kind IN ({...})` with `format!` is read from what fills that placeholder: a
+/// `const`, a `let`, a closure's argument, or a `const` named in the `format!`'s arguments. A
+/// list of the same file that fills another placeholder is not read, and a placeholder whose
+/// text cannot be found is reported.
 #[test]
 fn the_reader_finds_kinds_of_a_list_put_in_with_format() {
     let with = "const ENDS: &str =\n    \"'g_kind', 'h_kind'\";\n\
@@ -687,6 +738,8 @@ fn the_reader_finds_kinds_of_a_list_put_in_with_format() {
                 newest(\"'l_kind', 'm_kind'\", \"head\");\n\
                 newest(\"'n_kind'\", \"title\");\n\
                 let marks = vec![\"?\"; n].join(\",\");\n\
+                let s = \"'suspended'\";\n\
+                format!(\"SELECT 1 FROM runs WHERE status IN ({s})\");\n\
                 format!(\"SELECT 1 FROM events WHERE e.kind IN ({ENDS}) OR kind IN ({ends}) OR kind IN ({marks})\");\n\
                 format!(\"SELECT 1 FROM events WHERE kind IN ({})\n  AND x = 1\", super::door::ENDS)";
     let mut n = Names::default();
@@ -699,6 +752,14 @@ fn the_reader_finds_kinds_of_a_list_put_in_with_format() {
         ]
     );
     assert!(n.unresolved.is_empty(), "{n:?}");
+
+    let lost = "format!(\"SELECT 1 FROM events WHERE kind IN ({gone})\")";
+    let mut n = Names::default();
+    read_alone(lost, "here", &mut n);
+    assert_eq!(
+        n.unresolved,
+        vec!["here: kind IN ({gone}): no value of {gone} found".to_string()]
+    );
 }
 
 #[test]
@@ -724,6 +785,59 @@ fn the_reader_finds_paths_of_every_column() {
         vec!["$.result.closed", "$.result.launch"]
     );
     assert!(n.unresolved.is_empty(), "{n:?}");
+}
+
+/// An alias with a digit and a call and column in mixed case are read; a placeholder inside a
+/// path that nothing fills is reported, not skipped.
+#[test]
+fn the_reader_finds_payload_paths_in_every_form() {
+    let text = "SELECT json_extract(e2.payload_json, '$.seven'), \
+                JSON_EXTRACT(Payload_Json, '$.eight'), json_extract(payload_json, '$.{field}')";
+    let mut n = Names::default();
+    read_alone(text, "here", &mut n);
+    assert_eq!(n.of(Column::Payload), vec!["$.eight", "$.seven"]);
+    assert_eq!(
+        n.unresolved,
+        vec!["here: path \"$.{field}\": no value of {field} found".to_string()]
+    );
+}
+
+/// A path put together with `format!` is read with each value its placeholder takes: the
+/// argument of each call of the function or closure whose parameter fills it. A call that
+/// passes something else than a string or a `const` is reported.
+#[test]
+fn the_reader_finds_payload_paths_put_in_with_format() {
+    let text = "pub(crate) fn current_pr_sql(alias: &str, field: &str) -> String {\n\
+                    format!(\"SELECT json_extract(cp.payload_json, '$.{field}') FROM events cp\")\n\
+                }\n\
+                let a = belt::current_pr_sql(\"r\", \"repo\");\n\
+                let b = current_pr_sql(\"q\", \"pr\");\n\
+                const FIELD: &str = \"merge_state\";\n\
+                let newest = |kinds: &str, field: &str| {\n\
+                    format!(\"SELECT json_extract(payload_json, '$.{field}') FROM events WHERE kind IN ({kinds})\")\n\
+                };\n\
+                newest(\"'pr_read'\", \"head_oid\");\n\
+                newest(\"'pr_read', 'pr_closed'\", FIELD);";
+    let mut n = Names::default();
+    read_alone(text, "here", &mut n);
+    assert_eq!(
+        n.of(Column::Payload),
+        vec!["$.head_oid", "$.merge_state", "$.pr", "$.repo"]
+    );
+    let kinds: Vec<&str> = n.kinds.keys().map(String::as_str).collect();
+    assert_eq!(kinds, vec!["pr_closed", "pr_read"]);
+    assert!(n.unresolved.is_empty(), "{n:?}");
+
+    let lost = format!("{text}\nnewest(list, name);");
+    let mut n = Names::default();
+    read_alone(&lost, "here", &mut n);
+    assert_eq!(
+        n.unresolved,
+        vec![
+            "here: kind IN ({kinds}): a call of newest passes list for kinds".to_string(),
+            "here: path \"$.{field}\": a call of newest passes name for field".to_string(),
+        ]
+    );
 }
 
 /// A placeholder that stands for a whole path is read like one inside a path: from a `const`, a
