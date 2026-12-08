@@ -2741,8 +2741,8 @@ pub(super) fn named(issues: &[i64]) -> String {
 
 /// The brief of a range task: the range's head, then the Issue's title, body and comments, then,
 /// for a task dispatched for its design only, what it waits for and what to do (belt.md 4.3), then
-/// the line naming the curated index (`index_line`).
-fn brief(head: &str, n: &Next) -> String {
+/// `early` (`early_line`), then the line naming the curated index (`index_line`).
+fn brief(head: &str, n: &Next, early: &str) -> String {
     let comments: Vec<Value> = serde_json::from_str(&n.comments).unwrap_or_default();
     let mut b = format!(
         "{}{}",
@@ -2759,8 +2759,41 @@ fn brief(head: &str, n: &Next) -> String {
             "\nDesign only: {what} {verb} not landed. Write the design and have it read as the brief head says, then report blocked with the design, and stop: no code and no commit. When {what} {verb} landed you are woken on this conversation, told what landed, and you bring your branch up to the base and build.\n"
         ));
     }
+    b.push_str(early);
     b.push_str(&index_line());
     b
+}
+
+/// What the brief of a new code task of `slug` says about everyday tests (Issue 1548,
+/// docs/design/phase.md), or nothing: only where the gate could let such an edit go on, that is,
+/// the project is in phase early, the mode is `acceptance`, and the list of safety tests can be
+/// read at the clone's `refs/remotes/origin/<default branch>`, the ref a run starts from.
+pub(super) fn early_line(c: &Connection, slug: &str) -> rusqlite::Result<String> {
+    let phase = super::language::get(c, slug, super::door::PHASE_KEY)?;
+    if phase.as_deref() != Some(super::door::PHASE_EARLY)
+        || super::gate::merge_approval_mode() != "acceptance"
+    {
+        return Ok(String::new());
+    }
+    let branch: Option<String> = c
+        .query_row(
+            "SELECT default_branch FROM projects WHERE slug = ?1",
+            [slug],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let clone = super::prepare::Places::from_env(Path::new(""))
+        .repos
+        .join(slug);
+    let base = format!(
+        "refs/remotes/origin/{}",
+        branch.as_deref().unwrap_or("main")
+    );
+    Ok(match super::design_approval::trust_list(&clone, &base) {
+        Some(_) => format!("\n{}\n", super::gate::everyday_words()),
+        None => String::new(),
+    })
 }
 
 /// The line that ends a range's brief and a one-off dispatch's brief that names an Issue: the
@@ -2836,7 +2869,7 @@ fn dispatch(
                 Some(m) => Some(m.to_string()),
                 None => model(w.conn(), id)?,
             },
-            brief(head, n),
+            brief(head, n, &early_line(w.conn(), slug)?),
             worktree
         ],
     )?;

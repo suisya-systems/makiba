@@ -2638,6 +2638,36 @@ fn named_for_safety(path: &str) -> bool {
         || parts.windows(2).any(|w| w[0] == "tests" && guards(w[1]))
 }
 
+/// What a new task of a project in phase early is told (Issue 1548): `everyday_only`'s definition
+/// and what the door's lift asks beside it, as one line. The names come from the constants the
+/// judgement reads; a change to a condition changes this text too.
+pub(super) fn everyday_words() -> String {
+    use super::design_approval::{BUILT_IN, TRUST_FILE};
+    let names = |l: &[&str]| format!("`{}`", l.join("`, `"));
+    format!(
+        "This project is in phase early: you need not ask before you edit an everyday test file. \
+For everyday test files only, this takes the place of a line above that tells you to stop and ask \
+before changing an existing test; a line above that names the file itself still holds, and for \
+every other test file you ask as before. A test file (for unit tests inside a source file: that \
+source file) is everyday only when all of this holds: `{TRUST_FILE}` on your base is there, every \
+line of it can be read, and no line of it covers the path; the path is none of, and under none of, \
+{built_in}; it is not test setup (named {setup}, or starting {setup_prefixes}); neither its name \
+nor that of the folder directly under `tests/` that holds it starts with {safety}, or holds \
+`hook`; your change keeps it a regular file (a removed, moved or renamed \
+test is not everyday); and your pull request changes nothing under `.github/`. If one test file \
+you would ask about is not everyday, the person is asked about all of them. Such an edit goes on, \
+noted, only when your last diff review passed with no Blocker and no Major, CI checked the \
+change, and no declared test of yours was changed by a merge of the base; otherwise the person is \
+asked at the landing. If makibad itself approved your design, the push still refuses an edit of \
+an existing test: ask as before. What your rules say about your commits, and about what stays \
+unchanged after the test commit, is as it was.",
+        built_in = names(BUILT_IN),
+        setup = names(INFRA_NAMES),
+        setup_prefixes = names(INFRA_PREFIXES),
+        safety = names(&SAFETY_PREFIXES),
+    )
+}
+
 /// Whether every path of `asked` (not empty) is an everyday test file of this pull request
 /// (docs/design/phase.md): `base` holds a readable list of safety tests that does not cover it
 /// (nor does a built-in trust boundary), its name does not say it guards safety

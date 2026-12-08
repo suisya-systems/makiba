@@ -67,7 +67,18 @@ the person's key decides.
   period it was made in. The answer of a set to `stable` carries the period that ends.
 - **Undone** with GitHub's revert of the pull request.
 
-## 5. Limits
+## 5. What a task is told (Issue 1548)
+
+The brief of a new code task, from a range or a one-off `dispatch`, holds one paragraph, written
+after the Issue's text and before the line of the lessons index, only when the project's phase is
+`early`, `merge_approval_mode` is `acceptance`, and the list of safety tests can be read at the
+clone's `refs/remotes/origin/<default branch>`. It says that the task need not ask before it edits
+an everyday test file, in place of a general line of its brief that says to ask (a line that names
+the file still holds), with the definition of section 2 (the names are those the gate reads), what
+section 3 asks beside it, and that the push still refuses such an edit when makibad's own approval
+is the task's only design approval. Otherwise the brief is as it was. The gate judges as before.
+
+## 6. Limits
 
 - A single test removed or switched off inside a file that stays counts as an edit: the gate does
   not read test cases, so it goes on, is listed, and the diff review is its only check.
@@ -77,7 +88,9 @@ the person's key decides.
   rule (everyday only what a project names so) and chose to keep this form: makiba itself stays
   `stable`, so its own safety tests are always asked. Set `early` only on a project whose safety
   tests are all marked.
-- Tasks are not told about the phase: they still ask before they edit a test, as their briefs say.
+- The paragraph of section 5 is fixed when the brief is written. A later change of the phase, the
+  mode or the list does not rewrite it: the gate still judges at the landing, so the person is asked
+  there instead of beforehand.
 - A pull request still in the merge queue is listed only once it has landed.
 - A pull request that more than one run follows has one landing record per run, so its row can
   appear more than once.
