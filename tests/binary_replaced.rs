@@ -1,4 +1,4 @@
-//! Issue 340: `makibad` shows when the executable it was started from is replaced under it.
+//! Issue 340 (incident I-19): `makibad` shows when the executable it was started from is replaced under it.
 //!
 //! Each test copies the `makiba` binary into a temporary folder and starts `makibad` from the
 //! copy (on the stand-in base), so that the file can be replaced without touching the test's own

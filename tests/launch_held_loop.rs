@@ -9,6 +9,8 @@
 //! Turned around from the reproduction (commit 9ee5b22, tests/curator_launch_silent.rs,
 //! `a_held_loop_fails_the_launch_before_the_dialog_step_answers`). The daemon runs in this
 //! process on `Local` with the test agent, as tests/curator.rs.
+//!
+//! Guards incident I-18.
 
 mod common;
 

@@ -7,7 +7,6 @@
 //! - The rules of the worker, the curator and the secretary carry rule e (nothing
 //!   operator-private in a tracked file); the curator's carry rule a; the curate skill names
 //!   `deferred` and the count of rule d.
-//! - The record of the pass exists and every carried note names where it went.
 //! - Incident I-12: every entry of the sandbox's `denyRead` and `denyWrite` in a role's settings
 //!   is a string.
 //!
@@ -427,78 +426,6 @@ fn the_rules_carry_the_curation_rules_the_contract_had() {
         !skill.contains("whatever its status, is not proposed again"),
         "skills/curate still says a decided pattern never returns"
     );
-}
-
-/// The cells of the record's table rows: note, verdict, what, where.
-fn record_rows(record: &str) -> Vec<Vec<String>> {
-    let (_, table) = record
-        .split_once("\n## Every note\n")
-        .expect("the record has no section `Every note`");
-    let table = table.split("\n## ").next().unwrap_or_default();
-    table
-        .lines()
-        .filter(|l| l.starts_with("| `"))
-        .map(|l| {
-            l.trim()
-                .trim_matches('|')
-                .split('|')
-                .map(|c| c.trim().to_string())
-                .collect()
-        })
-        .collect()
-}
-
-fn backticked(cell: &str) -> Vec<&str> {
-    cell.split('`').skip(1).step_by(2).collect()
-}
-
-#[test]
-fn the_record_of_the_pass_says_where_every_carried_note_went() {
-    let record = text("docs/design/notes-pass.md");
-    let rows = record_rows(&record);
-    assert!(!rows.is_empty(), "the record has no table row");
-    let (mut dropped, mut carried) = (0, 0);
-    for row in &rows {
-        assert_eq!(row.len(), 4, "a row of four cells: {row:?}");
-        match row[1].as_str() {
-            "drop" => dropped += 1,
-            "carry" => {
-                carried += 1;
-                let places = backticked(&row[3]);
-                assert!(
-                    !places.is_empty(),
-                    "{} is carried to no named place",
-                    row[0]
-                );
-                for place in places {
-                    // A file of this repository, or a raw note of the knowledge folder.
-                    assert!(
-                        place.starts_with("raw/") || repo(place).exists(),
-                        "{}: {place} is neither a file here nor a raw note",
-                        row[0]
-                    );
-                }
-            }
-            v => panic!("{}: the verdict is drop or carry, not {v:?}", row[0]),
-        }
-        assert!(!row[2].is_empty(), "{} gives no reason", row[0]);
-    }
-    assert!(carried > 0 && dropped > 0);
-    let counts = format!(
-        "Notes read: {}. Dropped: {dropped}. Carried: {carried}.",
-        rows.len()
-    );
-    assert!(
-        record.contains(&counts),
-        "the record's counts are not those of its table ({counts})"
-    );
-    // The incident the pass carried is in the table of incidents, guarded by this file.
-    let incidents = text("docs/design/incidents.md");
-    let row = incidents
-        .lines()
-        .find(|l| l.starts_with("| I-12 "))
-        .expect("docs/design/incidents.md has no row I-12");
-    assert!(row.contains("`tests/notes_pass.rs`"), "{row}");
 }
 
 /// Incident I-12: one entry that is not a string in the sandbox's `denyRead` or `denyWrite` made

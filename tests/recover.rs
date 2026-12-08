@@ -9,6 +9,8 @@
 //! - `lost`, with a run (`t-lost`): it is ended while the daemon is down.
 //! - `secretary`: role `secretary`, no task id. Legitimate, never reported.
 //! - `ghost`: role `worker` and a task id, but no run. Unknown: reported once, never ended.
+//!
+//! Guards incident I-10.
 
 mod common;
 

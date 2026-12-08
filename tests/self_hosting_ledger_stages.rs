@@ -4,11 +4,11 @@
 //! `register` refuses while none is placed there, and `rehearse` and `first-day` copy the placed
 //! one into their scratch place. `tests/tracked_ledger.rs` reads paths only; these run the script.
 //!
-//! The script and its `lib.sh` are copied alone into a scratch repository, beside the few files
-//! the preconditions read (an empty incidents pending list, a stand-in `tools/check_incidents.py`
-//! and the real `issues/M7-1.md`), so no state of this checkout decides the outcome. That
-//! repository also holds a decoy ledger under its own `goals/` folder, with other words: a script
-//! that read a ledger inside the repository again would copy the decoy or stop refusing. `hc`,
+//! The script and its `lib.sh` are copied alone into a scratch repository, beside the one file
+//! the preconditions read (the real `issues/M7-1.md`), so no state of this checkout decides the
+//! outcome, and no precondition may ask for another file (Issue 1131). That repository also holds
+//! a decoy ledger under its own `goals/` folder, with other words: a script that read a ledger
+//! inside the repository again would copy the decoy or stop refusing. `hc`,
 //! `claude`, `gh`, `cargo` and `makiba` are stand-ins on PATH (`MK` names the makiba one, so
 //! nothing is built); the stand-in makiba says the organization runs and already lists the
 //! project with the default hosts, so `register` reaches its ledger step without a state
@@ -48,14 +48,6 @@ impl Place {
             let bytes = fs::read(src.join(from)).unwrap();
             put(&repo.join(rel), &bytes);
         }
-        put(
-            &repo.join("docs/design/incidents-pending.txt"),
-            b"# empty for this test\n",
-        );
-        put(
-            &repo.join("tools/check_incidents.py"),
-            b"print('incident table ok')\n",
-        );
         put(
             &repo.join("goals/suisya-systems/makiba.md"),
             DECOY.as_bytes(),

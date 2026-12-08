@@ -1,4 +1,4 @@
-//! Issue 288: `makiba up` meets a ledger (`state.db`) whose write lock another process holds.
+//! Issue 288 (incident I-14): `makiba up` meets a ledger (`state.db`) whose write lock another process holds.
 //! A lock held longer than the 5 s busy timeout of a connection, but shorter than up's own bound,
 //! is waited for; one held past the bound ends `up` with "the ledger is busy", not an internal
 //! error.
