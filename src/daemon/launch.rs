@@ -38,6 +38,9 @@
 //! `WorkerPriority`): `nice -n <n>` in front of its argv and `CARGO_BUILD_JOBS` in its `env`, so
 //! that parallel builds leave `makibad` its share of the machine. Its `worker_spawned` records the
 //! values as `priority`. No other role gets it.
+//!
+//! Every launch's `worker_spawned` records as `rules` the version of the rules as placed when its
+//! terminal was started (Issue 1634, `agents::rules_version`).
 
 use crate::agents::{self, Agent, AgentLaunch, DoorAccess, Role};
 use crate::base::Terminal;
@@ -47,6 +50,7 @@ use crate::db::writer::{NewEvent, StateWriter};
 use crate::spec::{self, TAG_KEY, TAG_ORG, TAG_ROLE, TAG_SPAWN, TAG_TASK_ID};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -327,10 +331,16 @@ impl Launch {
             match outcome {
                 Outcome::Up => {
                     self.lock().insert(row.spawn.clone(), Pending::Up);
-                    let priority = (row.role == "worker")
-                        .then(|| self.priority.payload())
-                        .flatten();
-                    if record_with(w, &row, priority)? {
+                    let mut more = serde_json::Map::new();
+                    if row.role == "worker"
+                        && let Some(p) = self.priority.payload()
+                    {
+                        more.insert("priority".into(), p);
+                    }
+                    if let Some(v) = self.started_rules(w, &row)? {
+                        more.insert("rules".into(), v.into());
+                    }
+                    if record_with(w, &row, Some(more.into()))? {
                         super::crash::point("launched");
                         self.lock().remove(&row.spawn);
                         launched.push(row.name());
@@ -364,6 +374,48 @@ impl Launch {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Pending>> {
         self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Add the version of the rules as placed, for the attempt about to start `row` with the key
+    /// hashed `key`, to the file beside its settings, outside every agent's write surface (Issue
+    /// 1634). One line per attempt, so none replaces another's. A failure records no version and
+    /// holds no launch.
+    fn keep_rules(&self, row: &Row, prepared: std::io::Result<()>, key: &str) {
+        let settings = settings_file(&self.settings, row.task.as_deref(), &row.role, &row.spawn);
+        let kept = prepared
+            .and_then(|()| agents::rules_version())
+            .and_then(|v| {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .open(settings.with_extension("rules"))?
+                    // The newline first: a line cut short before does not take this one with it.
+                    .write_all(format!("\n{key} {v}").as_bytes())
+            });
+        if let Err(e) = kept {
+            let name = row.name();
+            eprintln!("makibad: the version of the rules of {name} is not recorded: {e}");
+        }
+    }
+
+    /// The version kept by the attempt that started the terminal of `row`, found by its key, the
+    /// one of the launch not revoked: also when a process that died made it. `None` when that
+    /// attempt kept none, or the key is not one.
+    fn started_rules(&self, w: &StateWriter, row: &Row) -> Result<Option<String>> {
+        let keys: Vec<String> = w
+            .conn()
+            .prepare("SELECT key_sha256 FROM agents WHERE spawn_id = ?1 AND revoked_at IS NULL")?
+            .query_map([&row.spawn], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        let [key] = &keys[..] else { return Ok(None) };
+        let path = settings_file(&self.settings, row.task.as_deref(), &row.role, &row.spawn)
+            .with_extension("rules");
+        let kept = std::fs::read_to_string(path).unwrap_or_default();
+        Ok(kept
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .find(|(k, v)| k == key && v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|(_, v)| v.to_string()))
     }
 
     /// The launch spec of `row` with `token` in its argv (spec sections 4, 6.3, 6.4).
@@ -547,6 +599,11 @@ impl Launch {
         {
             return Outcome::Down(format!("the secretary's skills: {e}"));
         }
+        // Asked before the settings gain the denies below (Issue 1634).
+        let prepared = agents::prepared_here(
+            &settings_file(&self.settings, row.task.as_deref(), &row.role, &row.spawn),
+            agent_role,
+        );
         // What the person's own settings open for writing is denied to the secretary (Issue 1085):
         // here, not when the launch is prepared, so that the configuration folder read is the one
         // `spec` gives it, also by a `makibad` started in between.
@@ -570,6 +627,8 @@ impl Launch {
             Err(why) => return Outcome::Down(why),
         };
         let hash = super::door::sha256_hex(&token);
+        // After the skills are placed and before the terminal exists.
+        self.keep_rules(row, prepared, &hash);
         match base.launch(&self.spec(row, agent_role, &*agent, token)) {
             Ok(_) => {
                 // The child carries this key: the ones a dead process left are dead keys.
@@ -664,9 +723,9 @@ fn record(w: &StateWriter, row: &Row) -> Result<bool> {
 }
 
 /// `worker_spawned` and stage `launched`, together, only over `settings_ready` (Issue 163):
-/// `false`, and nothing written, when the launch was moved meanwhile. `priority`, when given, is
-/// the payload's `priority` (Issue 626).
-fn record_with(w: &StateWriter, row: &Row, priority: Option<serde_json::Value>) -> Result<bool> {
+/// `false`, and nothing written, when the launch was moved meanwhile. The fields of `more`, when
+/// given, are the payload's too: `priority` (Issue 626) and `rules` (Issue 1634).
+fn record_with(w: &StateWriter, row: &Row, more: Option<serde_json::Value>) -> Result<bool> {
     super::crash::hold("launched");
     w.transaction(|w| {
         let n = w.conn().execute(
@@ -681,8 +740,12 @@ fn record_with(w: &StateWriter, row: &Row, priority: Option<serde_json::Value>) 
             "spawn_id": row.spawn,
             "prompt": prompt_of(row),
         });
-        if let Some(p) = &priority {
-            payload["priority"] = p.clone();
+        for (k, v) in more
+            .iter()
+            .filter_map(serde_json::Value::as_object)
+            .flatten()
+        {
+            payload[k] = v.clone();
         }
         w.append_event(&NewEvent {
             kind: "worker_spawned",

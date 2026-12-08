@@ -2,6 +2,7 @@
 //! lives in one module per program behind the trait `Agent` (spec section 9). `fake` is the test
 //! agent; `claude_code` is the interactive `claude` program.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -155,6 +156,128 @@ pub fn place_skills() -> io::Result<()> {
         std::fs::write(path, body)?;
     }
     Ok(())
+}
+
+/// Every file below `dir` into `files`, keyed by `prefix` and its path below it, links followed. A
+/// folder that is not there holds none; a link back to a folder of `above` is an error.
+fn read_tree(
+    dir: &Path,
+    prefix: &str,
+    above: &mut Vec<PathBuf>,
+    files: &mut BTreeMap<String, Vec<u8>>,
+) -> io::Result<()> {
+    let real = match std::fs::canonicalize(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        real => real?,
+    };
+    if above.contains(&real) {
+        return Err(io::Error::other(format!(
+            "{} links back on itself",
+            dir.display()
+        )));
+    }
+    above.push(real);
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = format!("{prefix}/{}", entry.file_name().to_string_lossy());
+        let path = entry.path();
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_dir() => read_tree(&path, &name, above, files)?,
+            Ok(m) if m.is_file() => {
+                files.insert(name, std::fs::read(&path)?);
+            }
+            // A link to nothing gives an agent nothing.
+            _ => {}
+        }
+    }
+    above.pop();
+    Ok(())
+}
+
+/// What the file beside a launch's settings (`.prepared`, Issue 1634) says of `text`, their
+/// content: the SHA-256 of the role's `settings.json` they were written on. `None` when it says
+/// nothing of this content, as after another binary wrote the settings again.
+fn written_on(path: &Path, text: &str) -> Option<String> {
+    let kept = std::fs::read_to_string(path.with_extension("prepared")).ok()?;
+    let (template, of) = kept.split_once(' ')?;
+    (of == crate::daemon::door::sha256_hex(text)).then(|| template.to_string())
+}
+
+/// Write the settings file `path`, and with `template` (the SHA-256 of the role's `settings.json`
+/// under it) what `written_on` reads. That file failing holds no preparation.
+fn write_settings(
+    path: &Path,
+    settings: &serde_json::Value,
+    template: Option<String>,
+) -> io::Result<()> {
+    let text = format!("{settings}\n");
+    std::fs::write(path, &text)?;
+    if let Some(template) = template {
+        let kept = format!("{template} {}", crate::daemon::door::sha256_hex(&text));
+        if let Err(e) = std::fs::write(path.with_extension("prepared"), kept) {
+            eprintln!(
+                "makibad: {}: {e}",
+                path.with_extension("prepared").display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// That the settings file `path` of a launch of `role` was written on this binary's
+/// `settings.json`, or does not exist. Asked before anything outside this module adds to it.
+pub fn prepared_here(path: &Path, role: Role) -> io::Result<()> {
+    let text = match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        text => text?,
+    };
+    let ours = role_files(role).map(|(_, t)| crate::daemon::door::sha256_hex(t));
+    if written_on(path, &text) != ours {
+        return Err(io::Error::other(
+            "the settings were not prepared on this binary's settings.json",
+        ));
+    }
+    Ok(())
+}
+
+/// The version of the rules as placed (Issue 1634): the hex SHA-256 over, in byte order of the
+/// path, `path NUL length NUL bytes` of each role's `rules.md` as placed, every file under the
+/// placed skills folder (a skill removed from `skills/` that stays placed included) and each
+/// role's `settings.json`, which is placed only merged into a launch's settings. A file not placed
+/// yet counts as the binary would place it.
+pub fn rules_version() -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut files: BTreeMap<String, Vec<u8>> = SKILLS
+        .iter()
+        .map(|(rel, body)| (format!("skills/{rel}"), body.to_vec()))
+        .collect();
+    for (name, role) in [
+        ("curator", Role::Curator),
+        ("secretary", Role::Secretary),
+        ("worker", Role::Worker),
+    ] {
+        let Some((rules, template)) = role_files(role) else {
+            continue;
+        };
+        let rules = match std::fs::read(rules_path(role)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => rules.into(),
+            read => read?,
+        };
+        files.insert(format!("roles/{name}/rules.md"), rules);
+        files.insert(format!("roles/{name}/settings.json"), template.into());
+    }
+    read_tree(
+        &plugin_dir().join("skills"),
+        "skills",
+        &mut Vec::new(),
+        &mut files,
+    )?;
+    let mut hash = Sha256::new();
+    for (path, bytes) in &files {
+        hash.update(format!("{path}\0{}\0", bytes.len()));
+        hash.update(bytes);
+    }
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// A path as a permission rule names it: `~/` as is, an absolute path in the `//` form.
@@ -398,7 +521,12 @@ fn write_sandbox_settings(path: &Path, task: &TaskSettings) -> io::Result<()> {
             GITHUB_HOSTS.iter().map(|h| h.to_string()).collect(),
         );
     }
-    std::fs::write(path, format!("{settings}\n"))
+    let template = task.role.and_then(role_files);
+    write_settings(
+        path,
+        &settings,
+        template.map(|(_, t)| crate::daemon::door::sha256_hex(t)),
+    )
 }
 
 /// The variables naming a launch's own temporary folder (Issue 243): the commands' and Claude
@@ -424,7 +552,7 @@ pub fn set_tmp_dir(path: &Path, tmp: &Path) -> io::Result<()> {
     for var in TMP_VARS {
         settings["env"][var] = tmp.display().to_string().into();
     }
-    std::fs::write(path, format!("{settings}\n"))
+    write_settings(path, &settings, written_on(path, &text))
 }
 
 /// Set the variable `var` to `value` in the `env` of the settings file at `path`, written by
@@ -436,7 +564,7 @@ pub fn set_env(path: &Path, var: &str, value: &str) -> io::Result<()> {
         settings["env"] = serde_json::json!({});
     }
     settings["env"][var] = value.into();
-    std::fs::write(path, format!("{settings}\n"))
+    write_settings(path, &settings, written_on(path, &text))
 }
 
 /// Set `autoMemoryDirectory` in the settings file at `path` to `dir` (Issue 930): the secretary's
@@ -464,7 +592,7 @@ pub fn set_memory_dir(path: &Path, dir: &Path) -> io::Result<()> {
             }
         }
     }
-    std::fs::write(path, format!("{settings}\n"))
+    write_settings(path, &settings, written_on(path, &text))
 }
 
 pub trait Agent: Send + Sync {
