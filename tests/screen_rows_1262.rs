@@ -379,8 +379,8 @@ fn a2_every_entry_of_every_part_carries_a_readable_row() {
     }
     assert_readable_row(&m["conv"]["row"], "conv");
     assert!(seen > 30, "{seen}");
-    // The ages that need words of their own are not sent yet.
-    assert_eq!(m["answers"]["entries"][0]["row"]["age_words"], Value::Null);
+    // The age's words (Issue 1272): the first entry was asked 30 minutes ago.
+    assert_eq!(m["answers"]["entries"][0]["row"]["age_words"], "30 min");
 }
 
 #[test]
@@ -831,7 +831,7 @@ fn a4_headings_and_the_large_numbers() {
     // The tiles agree with the top line's own numbers.
     assert_eq!(m["top"]["tiles"][0]["count"], m["top"]["needs_you"]);
     assert_eq!(m["top"]["tiles"][1]["count"], m["top"]["failed"]);
-    assert_eq!(m["top"]["updated_words"], Value::Null);
+    assert_eq!(m["top"]["updated_words"], "updated 3 s ago");
 }
 
 #[test]
