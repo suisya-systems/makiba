@@ -709,7 +709,7 @@ pub enum Command {
         #[arg(long)]
         design_first: bool,
         /// The Claude Code model every task of the range runs on (Issue 1258), unless the Issue has
-        /// a line `Model: sonnet`; none: its default.
+        /// a line `Model: opus` or `Model: sonnet`; none: its default.
         #[arg(long)]
         model: Option<String>,
         /// triage (the one lane): a triage lane beside the project's range, one worker on top of
