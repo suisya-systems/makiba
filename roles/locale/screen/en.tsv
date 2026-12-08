@@ -19,6 +19,7 @@ range.budget	budget: {n} of {m} used
 range.total	{n} tasks in all
 range.hold	Hold new tasks
 range.resume	Start new tasks again
+range.resume.replaces	Approved work #{n} ({x}) ends as replaced; its running tasks go on to their own end.
 range.end	End after running tasks
 range.approve	Approve exactly this
 range.change	Ask to change it
