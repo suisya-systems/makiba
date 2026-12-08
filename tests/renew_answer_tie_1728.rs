@@ -22,7 +22,9 @@ fn an_earlier_entry_answered_in_the_questions_millisecond_does_not_answer_it() {
              VALUES (1, 'secretary', 'delivered', 1);
              INSERT INTO pending (run_id, kind, question, status, answer, created_at, answered_at)
              VALUES (1, 'question', 'earlier', 'answered', 'yes',
-                     '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:01.000Z');
+                     '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:01.000Z'),
+                    (1, 'question', 'answered before', 'answered', 'yes',
+                     '2026-01-01T00:00:01.000Z', '2000-01-01T00:00:00.000Z');
              INSERT INTO run_launch (run_id, role, spawn_id, agent, brief, worktree, stage)
              VALUES (NULL, 'secretary', 'new', 'fake', 'b', 'f', 'verified');
              INSERT INTO commands (actor, verb, args_json, result_json)

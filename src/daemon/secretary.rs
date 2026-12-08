@@ -588,10 +588,10 @@ fn give_open_questions_again(w: &StateWriter) -> Result<()> {
              AND NOT EXISTS (SELECT 1 FROM pending p
                              WHERE p.run_id = r.id
                                AND (p.status IN ('open', 'escalated')
-                                    OR (p.answered_at IS NOT NULL
-                                        AND (julianday(p.answered_at) > julianday(e.occurred_at)
-                                             OR julianday(p.created_at)
-                                                >= julianday(e.occurred_at))))))",
+                                    OR julianday(p.answered_at) > julianday(e.occurred_at)
+                                    OR (julianday(p.answered_at) = julianday(e.occurred_at)
+                                        AND julianday(p.created_at)
+                                            >= julianday(e.occurred_at)))))",
         params![spec::AGENT_SECRETARY, spec::WORKER_AGENT_PREFIX],
     )?;
     Ok(())
