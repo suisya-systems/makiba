@@ -19,8 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-const REFUSED_BY_GIT: &str =
-    "makiba: refused by hook prepare-commit-msg (line L-K3 in docs/design/lines.md)";
+const REFUSED_BY_GIT: &str = "makiba: refused by hook prepare-commit-msg (line L-K3: No history destruction or skipped verification.)";
 
 /// A `makibad` that is killed when the test ends.
 struct Daemon(Child);
