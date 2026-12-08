@@ -2776,13 +2776,12 @@ fn brief(head: &str, n: &Next, early: &str) -> String {
 
 /// What the brief of a new code task of `slug` says about everyday tests (Issue 1548,
 /// docs/design/phase.md), or nothing: only where the gate could let such an edit go on, that is,
-/// the project is in phase early, the mode is `acceptance`, and the list of safety tests can be
-/// read at the clone's `refs/remotes/origin/<default branch>`, the ref a run starts from.
+/// the mode is `acceptance` and the list of safety tests can be read at the clone's
+/// `refs/remotes/origin/<default branch>`, the ref a run starts from. In phase early every edit of
+/// an everyday test; otherwise (Issue 1694) one the diff review finds to check the same.
 pub(super) fn early_line(c: &Connection, slug: &str) -> rusqlite::Result<String> {
     let phase = super::language::get(c, slug, super::door::PHASE_KEY)?;
-    if phase.as_deref() != Some(super::door::PHASE_EARLY)
-        || super::gate::project_mode(c, Some(slug))? != "acceptance"
-    {
+    if super::gate::project_mode(c, Some(slug))? != "acceptance" {
         return Ok(String::new());
     }
     let branch: Option<String> = c
@@ -2801,7 +2800,10 @@ pub(super) fn early_line(c: &Connection, slug: &str) -> rusqlite::Result<String>
         branch.as_deref().unwrap_or("main")
     );
     Ok(match super::design_approval::trust_list(&clone, &base) {
-        Some(_) => format!("\n{}\n", super::gate::everyday_words()),
+        Some(_) if phase.as_deref() == Some(super::door::PHASE_EARLY) => {
+            format!("\n{}\n", super::gate::everyday_words())
+        }
+        Some(_) => format!("\n{}\n", super::gate::same_checks_words()),
         None => String::new(),
     })
 }

@@ -6776,6 +6776,13 @@ fn gate_review(rows: &GateRows, clone: &Path, base: &str, head: &str, docs: bool
         Some("passed") => "passed",
         _ => "not-established",
     });
+    // Issue 1694: the verdict is the round's whose head the state was judged from.
+    if r["state"] == json!("passed")
+        && l["head"] == judged["head"]
+        && l["same_checks"] == json!(true)
+    {
+        r["same_checks"] = json!(true);
+    }
     // Issue 1103: the round judged from was asked to check a refactor-only claim.
     if passed && judged["refactor_claimed"] == json!(true) {
         r["refactor_claimed"] = json!(true);
@@ -7584,6 +7591,27 @@ impl Door {
                     return Err(internal(e));
                 }
             };
+        // Issue 1694: in any phase, under acceptance, the edits of everyday tests that another
+        // model's diff review of the head, with no blocker and no major, found to check the same
+        // go on and are noted. Not with a helper change or a merged test to ask about.
+        let same = !early
+            && mode == "acceptance"
+            && !edited.is_empty()
+            && event.as_ref().is_some_and(|v| {
+                v.everyday && v.helpers_changed.is_empty() && !is_no_ci(&v.result)
+            })
+            && review.as_ref().is_some_and(|rv| {
+                rv["state"] == "passed"
+                    && rv["findings"]["blocker"].as_i64() == Some(0)
+                    && rv["findings"]["major"].as_i64() == Some(0)
+                    && rv["same_checks"] == json!(true)
+                    && rv["reader"] != json!(super::review::FRESH)
+            });
+        let same_through: Vec<String> = if same && carried.is_none() && designed.is_none() {
+            edited.clone()
+        } else {
+            Vec::new()
+        };
         // What goes on by the phase alone: not what the person approved already.
         let mut let_through: Vec<String> = Vec::new();
         if early && carried.is_none() {
@@ -7598,7 +7626,10 @@ impl Door {
         }
         if !edited.is_empty() {
             let Warned { line, part } = edited_warning(&edited);
-            if allow && mode == "acceptance" && (carried.is_some() || designed.is_some() || early) {
+            if allow
+                && mode == "acceptance"
+                && (carried.is_some() || designed.is_some() || early || same)
+            {
                 reason = format!("{reason}; {line}");
             } else if allow && mode == "acceptance" {
                 allow = false;
@@ -7665,6 +7696,12 @@ impl Door {
             reason = format!(
                 "{reason}; phase early: these edits of everyday tests go on and are noted: {}",
                 let_through.join(", ")
+            );
+        }
+        if allow && !same_through.is_empty() {
+            reason = format!(
+                "{reason}; the diff review found that these edits of everyday tests check the same: they go on and are noted: {}",
+                same_through.join(", ")
             );
         }
         // Issue 1535: the list of safety tests says what an early project is not asked about, so a
@@ -7866,7 +7903,7 @@ impl Door {
             && verdict != "unavailable"
             && verdict != "tests_edited"
             && !(verdict == "language_check" && language_q.is_some())
-            && (edited.is_empty() || carried.is_some() || designed.is_some() || early)
+            && (edited.is_empty() || carried.is_some() || designed.is_some() || early || same)
             && (lists.is_empty() || carried.is_some() || early)
             && (language.is_empty() || language_ok.is_some())
             && (failures.is_empty() || approved_in.is_some())
@@ -8042,7 +8079,7 @@ impl Door {
         let mut pending_id = None;
         // Issue 843: edited tests the person approved at design are no stop of their own.
         // Issue 1535: nor are those an early project lets through, with their helpers.
-        let stop_edited: &[String] = if designed.is_some() || early {
+        let stop_edited: &[String] = if designed.is_some() || early || same {
             &[]
         } else {
             &edited
@@ -8233,6 +8270,7 @@ impl Door {
             pass,
             language: language_ok,
             let_through,
+            same_through,
         })
     }
 }
@@ -8347,6 +8385,9 @@ struct Judged {
     /// Issue 1535: the everyday test files this verdict lets through by the project's phase; an
     /// attempt that needs no person's key records them (`merge_attempted`'s `phase_passed`).
     let_through: Vec<String>,
+    /// Issue 1694: the edited tests this verdict lets through by the diff review's verdict;
+    /// recorded as `let_through` is (`merge_attempted`'s `same_checks_passed`).
+    same_through: Vec<String>,
 }
 
 // ---- the project's phase (Issue 1535, docs/design/phase.md) ------------------------------------
@@ -9510,6 +9551,9 @@ fn merge_attempt(
     // decision, so nothing of it is listed as let through.
     if approved_by.is_none() && j.pass.is_none() && !j.let_through.is_empty() {
         payload["phase_passed"] = json!(j.let_through);
+    }
+    if approved_by.is_none() && j.pass.is_none() && !j.same_through.is_empty() {
+        payload["same_checks_passed"] = json!(j.same_through);
     }
     // Issue 948: a pass is claimed once, in the attempt's transaction, before anything is sent.
     if let Some((event, _, _)) = &j.pass {
@@ -11754,6 +11798,10 @@ impl Door {
         // Issue 1427: a passed diff round says whether its reader ran the tests.
         if let Some(t) = a.tests.filter(|_| !design) {
             answer["tests"] = json!(t);
+        }
+        // Issue 1694: the reader's verdict on the tests the change touches.
+        if let Some(same) = a.same_checks {
+            answer["same_checks"] = json!(same);
         }
         // Issue 1103: the reader of this diff round was asked to check a refactor-only claim.
         if !design && snap.refactor.is_some() {
