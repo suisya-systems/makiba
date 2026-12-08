@@ -129,10 +129,11 @@ No new module, record or state: `src/daemon/gate.rs` judges from git, `src/daemo
 
 - `is_helper`: the checker's classification (`scripts/acceptance-check.sh` `is_helper`): under `tests/`, neither `tests/<name>.rs`, `tests/<name>/main.rs` nor a `test_*.py`. The route covers a helper that is not `is_infra`.
 - An entry is written as its blob id, `none` when missing, and `<id> (mode <m>)` for a mode other than 100644, so a mode change changes the line too.
-- `helpers_changed`: over the union of the paths of M's and head's trees, each route helper not declared and not changed by M whose entry differs between M and head and that head does not hold as the base does. Ids: M, head.
+- `helpers_changed`: over the union of the paths of M's and head's trees, each route helper not declared and not changed by M whose entry differs between M and head and that head does not hold as the base does, nor (Issue 1609) as every merge base of the base and the head does. Ids: M, head.
 - `base_helpers`: over the union of the paths of M^'s and the base's trees, each route helper not changed by M that the base holds differently from M^. Ids: M^, base. Issue 1445: where which of them the declared tests load cannot be read (`referred_helpers` answers false), the line gives their number and the first 32 hex of the SHA-256 of the list, which binds an approval as the ids do, and the diff stat is its heading and its last line.
 - `merged_tests` (`check_protected`): only when a protected path would be refused, one `git merge-tree --write-tree --name-only --no-messages -z M base` (exit 0 or 1; anything else refuses); a refused path that is declared or changed by M, is not infrastructure, is not among the conflicted paths and whose head entry equals that tree's is dropped from the refusal and listed. Ids: M, base, head.
 - `edited_tests`: with a test commit, a route helper is no edited test. Without one (no manifest) nothing changed.
+- Issue 1609: a path head holds as every merge base of the base and the head does (`left_by_pr`) is the base's, also when the base changed it again after the branch took it in. It is in neither `edited_tests` nor `helpers_changed`, and condition (a) does not refuse it where the test commit left it as its parent had it.
 - `diff_stat`: `git diff --no-renames --stat=200 <from> <to> -- <paths>` under a heading line.
 
 ### 8.3 door.rs and belt.rs

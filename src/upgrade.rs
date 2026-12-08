@@ -62,6 +62,12 @@ pub(crate) fn is_version(v: &str) -> bool {
     parse(v).is_some()
 }
 
+/// Whether the release `release` is no newer than `than`, both versions: false when either is
+/// not one (Issue 1588).
+pub(crate) fn not_newer(release: &str, than: &str) -> bool {
+    matches!((parse(release), parse(than)), (Some(new), Some(old)) if new <= old)
+}
+
 fn parse(v: &str) -> Option<(u64, u64, u64)> {
     let mut parts = v.split('.').map(|p| {
         (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))

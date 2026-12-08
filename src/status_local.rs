@@ -337,6 +337,7 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
     let (version, can_upgrade) = recorded_upgrade(&conn);
     v["makibad"]["version"] = json!(version);
     v["makibad"]["can_upgrade"] = json!(can_upgrade);
+    v["makibad"]["latest_release"] = json!(recorded_release(&conn));
     Mask::new(&conn).value(&mut v);
     Ok(v)
 }
@@ -453,6 +454,23 @@ fn recorded_upgrade(conn: &Connection) -> (Option<String>, bool) {
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
     .unwrap_or((None, false))
+}
+
+/// The newest release the `makibad` of the dispatcher row has read (Issue 1588), as its newest
+/// `release_read` at or after that row's start recorded it; none when it recorded none, or its
+/// last read gave no version.
+fn recorded_release(conn: &Connection) -> Option<String> {
+    conn.query_row(
+        "SELECT json_extract(e.payload_json, '$.version')
+         FROM events e JOIN dispatcher d ON d.id = 1
+         WHERE e.kind = 'release_read'
+           AND json_extract(e.payload_json, '$.pid') = d.pid
+           AND e.occurred_at >= d.started_at
+         ORDER BY e.id DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap_or(None)
 }
 
 /// The commit the `makibad` of the dispatcher row was built from, as its newest

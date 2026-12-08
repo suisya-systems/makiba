@@ -46,8 +46,8 @@ const HAND_YES: [&str; 2] = [
     "\u{30de}\u{30fc}\u{30b8}\u{3059}\u{308c}\u{3070}\u{81ea}\u{52d5}\u{3067}\u{6b21}\u{306b}\u{9032}\u{307f}\u{307e}\u{3059}\u{3002}",
 ];
 const HAND_NO: [&str; 2] = [
-    "Nothing is merged. This request takes no answer: if you do not want the change, tell the secretary.",
-    "\u{4f55}\u{3082}\u{30de}\u{30fc}\u{30b8}\u{3055}\u{308c}\u{307e}\u{305b}\u{3093}\u{3002}\u{3053}\u{306e}\u{4f9d}\u{983c}\u{306b}\u{306f}\u{56de}\u{7b54}\u{3067}\u{304d}\u{307e}\u{305b}\u{3093}\u{3002}\u{3053}\u{306e}\u{5909}\u{66f4}\u{3092}\u{53d6}\u{308a}\u{8fbc}\u{307e}\u{306a}\u{3044}\u{5834}\u{5408}\u{306f}\u{3001}\u{7a93}\u{53e3}\u{306b}\u{4f1d}\u{3048}\u{3066}\u{304f}\u{3060}\u{3055}\u{3044}\u{3002}",
+    "If you do not want this change in, tell the secretary.",
+    "\u{3053}\u{306e}\u{5909}\u{66f4}\u{3092}\u{53d6}\u{308a}\u{8fbc}\u{307e}\u{306a}\u{3044}\u{5834}\u{5408}\u{306f}\u{3001}\u{7a93}\u{53e3}\u{306b}\u{4f1d}\u{3048}\u{3066}\u{304f}\u{3060}\u{3055}\u{3044}\u{3002}",
 ];
 const MERGE_ASK: [&str; 2] = [
     "Should {pr} be merged?",

@@ -151,7 +151,7 @@ with the same `idem` is answered from `commands` as every verb is (`replay`, `do
 
 | Event | Written by | When | Payload |
 | --- | --- | --- | --- |
-| `merge_attempted` | the door, in the verb's transaction | before anything is sent to GitHub | `repo`, `pr`, `head`, `method`, `gate_event` (the `acceptance_gate` id), `command` (the `commands` id), `pending_id` (when approved from an entry), `approved_by` (`person` or none), `boot` (section 4.3), `task_id` |
+| `merge_attempted` | the door, in the verb's transaction | before anything is sent to GitHub | `repo`, `pr`, `head`, `method`, `gate_event` (the `acceptance_gate` id), `command` (the `commands` id), `pending_id` (when approved from an entry), `approved_by` (`person` or none), `boot` (section 4.3), `task_id`, `phase_passed` (only when the project's phase let test files through with no person's key: [phase.md](phase.md)) |
 | `merge_done` | the act's thread's outcome, written by the loop | GitHub answered that the pull request merged | `attempt`, `merge_commit`, `answer` (GitHub's message) |
 | `merge_enqueued` | same | GitHub answered that the pull request is in the queue | `attempt`, `entry` (the queue entry's id and position, when read) |
 | `merge_failed` | same | GitHub answered a refusal, or makibad found before sending that it cannot act | `attempt`, `sent` (bool), `exit`, `http_status` (when read), `stderr` (bounded, section 8), `state` (the pull request's state read right after) |

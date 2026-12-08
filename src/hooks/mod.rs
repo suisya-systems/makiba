@@ -173,7 +173,7 @@ pub fn main(args: &[String]) -> ExitCode {
     }
     // The record of a step auto mode refused (Issue 1473) prints nothing and never refuses.
     if name == Some("auto-refused") {
-        return auto_refused::main();
+        return auto_refused::main(args.get(1).map(String::as_str));
     }
     let Some(&(_, hook)) = HOOKS.iter().find(|(n, _)| Some(*n) == name) else {
         let names: Vec<&str> = HOOKS

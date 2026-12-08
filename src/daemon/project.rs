@@ -246,6 +246,8 @@ struct Job {
     repo: String,
     /// `setup` sent it, having told the person about CI itself.
     ci_reported: bool,
+    /// A command `setup`: a preparation the secretary asked for (Issue 1584), not a fetch.
+    prepare: bool,
     cancel: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     rx: Receiver<std::result::Result<Value, DoorError>>,
@@ -296,17 +298,21 @@ impl Projects {
             };
             let mut job = self.jobs.remove(i);
             job.stop();
-            finish(w, &job, r)?;
+            if job.prepare {
+                finish_prepare(w, &job, r)?;
+            } else {
+                finish(w, &job, r)?;
+            }
         }
-        let rows: Vec<(i64, String)> = {
+        let rows: Vec<(i64, String, String)> = {
             let mut st = w.conn().prepare(
-                "SELECT id, args_json FROM commands
-                 WHERE verb = 'project' AND status = 'accepted' ORDER BY id",
+                "SELECT id, verb, args_json FROM commands
+                 WHERE verb IN ('project', 'setup') AND status = 'accepted' ORDER BY id",
             )?;
-            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<std::result::Result<_, _>>()?
         };
-        for (id, args) in rows {
+        for (id, verb, args) in rows {
             if self.jobs.iter().any(|j| j.id == id) {
                 continue;
             }
@@ -315,7 +321,18 @@ impl Projects {
             let repo = args["repo"].as_str().unwrap_or_default().to_string();
             let cancel = Arc::new(AtomicBool::new(false));
             let (tx, rx) = channel();
-            let handle = {
+            let prepare = verb == "setup";
+            let handle = if prepare {
+                let known = Known::read(w, args["slug"].as_str(), &repo)?;
+                let asked = args["slug"].as_str().map(String::from);
+                let (gh, repo, cancel) = (self.gh.clone(), repo.clone(), Arc::clone(&cancel));
+                std::thread::spawn(move || {
+                    let r = read_for_secretary(&gh, &repo, asked.as_deref(), &known, &cancel);
+                    if !cancel.load(Ordering::SeqCst) {
+                        let _ = tx.send(r);
+                    }
+                })
+            } else {
                 let (repos, url, gh) = (self.repos.clone(), self.url.clone(), self.gh.clone());
                 let (slug, repo, cancel) = (slug.clone(), repo.clone(), Arc::clone(&cancel));
                 std::thread::spawn(move || {
@@ -330,6 +347,7 @@ impl Projects {
                 slug,
                 repo,
                 ci_reported: args["ci_reported"] == json!(true),
+                prepare,
                 cancel,
                 handle: Some(handle),
                 rx,
@@ -411,19 +429,135 @@ fn finish(w: &StateWriter, job: &Job, r: std::result::Result<Value, DoorError>) 
                 job.slug, job.repo, e.message
             ),
         };
-        w.conn().execute(
-            "UPDATE commands SET status = ?2, result_json = ?3, error_kind = ?4,
-               finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-             WHERE id = ?1 AND status = 'accepted'",
-            params![
-                job.id,
-                if r.is_ok() { "done" } else { "failed" },
-                line,
-                r.as_ref().err().map(|e| e.kind.as_str())
-            ],
-        )?;
-        super::door::notice_untasked(w, AGENT_SECRETARY, &body)?;
-        Ok(())
+        settle(w, job, &line, r.as_ref().err(), &body)
+    })
+}
+
+/// The command `done` or `failed` with its line, and the notice to the secretary.
+fn settle(
+    w: &StateWriter,
+    job: &Job,
+    line: &str,
+    failed: Option<&DoorError>,
+    body: &str,
+) -> Result<()> {
+    w.conn().execute(
+        "UPDATE commands SET status = ?2, result_json = ?3, error_kind = ?4,
+           finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+         WHERE id = ?1 AND status = 'accepted'",
+        params![
+            job.id,
+            if failed.is_none() { "done" } else { "failed" },
+            line,
+            failed.map(|e| e.kind.as_str())
+        ],
+    )?;
+    super::door::notice_untasked(w, AGENT_SECRETARY, body)?;
+    Ok(())
+}
+
+// ---- the preparation the secretary asks for (Issue 1584) --------------------------------------
+
+/// What [`super::setup::read_proposal`] asks the door, read on the loop before its thread starts.
+struct Known {
+    owners: String,
+    /// `status`'s `projects` and `conversation_language`.
+    status: Value,
+    /// `network_hosts` of every slug the reading can choose.
+    hosts: std::collections::HashMap<String, String>,
+}
+
+impl Known {
+    fn read(w: &StateWriter, slug: Option<&str>, repo: &str) -> Result<Known> {
+        let conn = w.conn();
+        let setting = |project: &str, key: &str| {
+            Ok::<_, rusqlite::Error>(super::language::get(conn, project, key)?.unwrap_or_default())
+        };
+        let projects: Vec<(String, Option<String>)> = {
+            let mut st =
+                conn.prepare("SELECT slug, origin_url FROM projects WHERE status = 'active'")?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<_, _>>()?
+        };
+        let name = parse_repo(repo).map(|(_, n)| n.to_ascii_lowercase());
+        let mut hosts = std::collections::HashMap::new();
+        let slugs = projects.iter().map(|(s, _)| s.as_str());
+        for s in slugs.chain(slug).chain(name.as_deref()) {
+            hosts.insert(s.to_string(), setting(s, HOSTS_KEY)?);
+        }
+        let listed: Vec<Value> = projects
+            .iter()
+            .map(|(s, url)| json!({"slug": s, "repo": url}))
+            .collect();
+        let lang = super::language::conversation_language(conn)?;
+        Ok(Known {
+            owners: setting("", OWNERS_KEY)?,
+            status: json!({"projects": listed, "conversation_language": lang}),
+            hosts,
+        })
+    }
+}
+
+/// The thread of a preparation: the proposal as `setup` reads it, with the word of how a change is
+/// checked there. The goal ledger is not read: only `setup`'s report says it.
+fn read_for_secretary(
+    gh: &str,
+    repo: &str,
+    slug: Option<&str>,
+    known: &Known,
+    cancel: &AtomicBool,
+) -> std::result::Result<Value, DoorError> {
+    let mut door = |verb: &str, args: Value| match (verb, args["key"].as_str()) {
+        ("config", Some(OWNERS_KEY)) => Ok(json!({"value": known.owners})),
+        ("config", Some(HOSTS_KEY)) => {
+            let project = args["project"].as_str().unwrap_or_default();
+            Ok(json!({"value": known.hosts.get(project)}))
+        }
+        ("status", _) => Ok(known.status.clone()),
+        _ => Err((ErrorKind::Unavailable, format!("{verb} is not read here"))),
+    };
+    let reading = super::setup::read_proposal(repo, slug, gh, &mut door, cancel)
+        .map_err(|(kind, why)| refuse(kind, why, ""))?;
+    let mut record = reading.record;
+    if let Some(word) = reading.ci_words {
+        record["ci_words"] = word.into();
+    }
+    Ok(record)
+}
+
+/// The proposal kept with the command `done`, or `failed`; and the notice. One transaction.
+fn finish_prepare(
+    w: &StateWriter,
+    job: &Job,
+    r: std::result::Result<Value, DoorError>,
+) -> Result<()> {
+    // Checked as the person's own `propose` is.
+    let r = r.and_then(|record| super::door::setup_checked(&record));
+    let repo = &job.repo;
+    w.transaction(|w| {
+        let (answer, body) = match &r {
+            Ok(record) => {
+                let read = super::door::keep_asked_setup(w, record)?;
+                let body = match record["slug"].as_str() {
+                    None => format!(
+                        "The preparation of {repo} (read {read}) could not choose a project name. The person's screen says why and offers no approval. Ask the person for a name and prepare again with slug."
+                    ),
+                    Some(_) if super::setup::item_lines(record).is_empty() => format!(
+                        "The preparation of {repo} found nothing to apply: nothing waits for the person."
+                    ),
+                    Some(slug) => format!(
+                        "The preparation of {repo} is ready (read {read}, project {slug}). Nothing is set or registered yet. Only the person approves it: on their screen, or with makiba setup {repo} --slug {slug} --read {read} in their own shell. Tell them it waits for their approval."
+                    ),
+                };
+                (Ok(json!({"read": read})), body)
+            }
+            Err(e) => (
+                Err(refuse(e.kind, e.message.clone(), "")),
+                format!("The preparation of {repo} failed: {}", e.message),
+            ),
+        };
+        let line = super::door::line(&answer).to_string();
+        settle(w, job, &line, answer.as_ref().err(), &body)
     })
 }
 
