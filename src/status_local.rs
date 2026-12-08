@@ -875,10 +875,12 @@ fn owner_name(url: &str) -> Option<String> {
 }
 
 /// The open and escalated entries. An entry made from a screen (`prompt_text`) shows the first
-/// line of its question only: the screen may hold a message between two agents.
+/// line of its question only: the screen may hold a message between two agents. A hand-merge
+/// request whose pull request is with GitHub is left out (Issue 1585, `door::with_github`).
 fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
     // Issue 1414: the payload of the `acceptance_gate` event a merge entry's context names
     // (`gate_event`); `context_json` has no CHECK, so it is read only when it is valid JSON.
+    let held = json!(crate::daemon::door::with_github(conn)?).to_string();
     let mut out = rows(
         conn,
         "SELECT p.id, r.task_id, p.kind, p.question, p.status, p.created_at,
@@ -894,8 +896,10 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
                 END AS issue_title
          FROM pending p LEFT JOIN runs r ON r.id = p.run_id
          LEFT JOIN projects j ON j.id = r.project_id
-         WHERE p.status IN ('open', 'escalated') ORDER BY p.id",
-        [],
+         WHERE p.status IN ('open', 'escalated')
+           AND p.id NOT IN (SELECT value FROM json_each(?1))
+         ORDER BY p.id",
+        [held],
     )?;
     // Issue 1533: the words of the questions makibad wrote itself, in the person's language.
     let language = crate::daemon::language::conversation_language(conn)?;
@@ -1305,7 +1309,74 @@ fn pull_requests(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         }
         out.push(pull_request(conn, row, repo, pr)?);
     }
+    add_waiting(conn, &mut out)?;
     Ok(out)
+}
+
+/// Issue 1587: `waiting` on each open pull request whose CI passed and that nothing moves
+/// (`auto_merge::stalled`): `words`, and `for`, what it waits for where known, each with its own
+/// `words`, in the conversation language. No key on any other.
+fn add_waiting(conn: &Connection, prs: &mut [Value]) -> rusqlite::Result<()> {
+    let (at, passed): (Vec<usize>, Vec<(String, i64, String)>) = prs
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p["state"] == "open" && p["ci"] == "passed")
+        .filter_map(|(i, p)| {
+            let repo = p["repo"].as_str()?.to_string();
+            let head = p["head_oid"].as_str()?.to_string();
+            Some((i, (repo, p["pr"].as_i64()?, head)))
+        })
+        .unzip();
+    let passed: Vec<(&str, i64, &str)> = passed
+        .iter()
+        .map(|(repo, pr, head)| (repo.as_str(), *pr, head.as_str()))
+        .collect();
+    let stalled = crate::daemon::auto_merge::stalled(conn, &passed)
+        .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
+    let language = crate::daemon::language::conversation_language(conn)?;
+    let words = crate::screen::Words::new(language.as_deref().unwrap_or("en"));
+    for (i, waits) in at.into_iter().zip(stalled) {
+        let Some(mut waits) = waits else {
+            continue;
+        };
+        for w in &mut waits {
+            w["words"] = json!(crate::screen::waiting_words(&words, w));
+        }
+        prs[i]["waiting"] = json!({"words": words.get("pr.waiting"), "for": waits});
+    }
+    Ok(())
+}
+
+/// Issue 1587: the pull requests that wait with nothing moving them, one line each; empty when
+/// there is none.
+fn waiting_text(conn: &Connection) -> String {
+    let prs = pull_requests(conn).unwrap_or_default();
+    let mut lines = String::new();
+    for p in prs.iter().filter(|p| p["waiting"].is_object()) {
+        let mut said = vec![p["waiting"]["words"].as_str().unwrap_or_default()];
+        said.extend(
+            p["waiting"]["for"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| f["words"].as_str()),
+        );
+        lines.push_str(&format!(
+            "  {}#{} (task {}): {}\n",
+            p["repo"].as_str().unwrap_or_default(),
+            p["pr"],
+            p["task_id"].as_str().unwrap_or("-"),
+            said.join(", ")
+        ));
+    }
+    if lines.is_empty() {
+        return lines;
+    }
+    let language = crate::daemon::language::conversation_language(conn)
+        .ok()
+        .flatten();
+    let words = crate::screen::Words::new(language.as_deref().unwrap_or("en"));
+    Mask::new(conn).text(&format!("{}:\n{lines}", words.get("tab.prs")))
 }
 
 /// One entry of `pull_requests[]`: `repo`, `pr`, `task_id`; `title` (the newest recorded one);
@@ -1840,10 +1911,11 @@ fn report(path: &std::path::Path) -> Result<(String, bool), String> {
     let (Some(beat), Some(age)) = (beat, age) else {
         return Ok((
             format!(
-                "makibad: no heartbeat has ever been written\n{}{}{}{}",
+                "makibad: no heartbeat has ever been written\n{}{}{}{}{}",
                 mode_line(None, false, mode_here()),
                 projects_text(&conn),
                 pending_text(&conn),
+                waiting_text(&conn),
                 next_text(&conn)
             ),
             false,
@@ -1889,6 +1961,7 @@ fn report(path: &std::path::Path) -> Result<(String, bool), String> {
     }
     text.push_str(&projects_text(&conn));
     text.push_str(&pending_text(&conn));
+    text.push_str(&waiting_text(&conn));
     text.push_str(&next_text(&conn));
     Ok((text, fresh))
 }

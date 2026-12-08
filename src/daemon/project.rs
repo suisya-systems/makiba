@@ -12,9 +12,9 @@
 //! fetched, LFS content is not downloaded, and only https and ssh are allowed. The request names
 //! `OWNER/NAME` only; `makibad` builds the URL.
 //!
-//! The first registration of a repository whose default branch holds no CI file puts in that
-//! notice the words the secretary tells the person (Issue 1537), unless `setup` has told them
-//! (`ci_reported`).
+//! The first registration of a repository whose default branch holds no CI file (Issue 1537), or
+//! whose workflows only publish (Issue 1596), puts in that notice the words the secretary tells the
+//! person, unless `setup` has told them (`ci_reported`).
 
 use super::door::Response;
 use crate::db::Result;
@@ -362,15 +362,27 @@ fn finish(w: &StateWriter, job: &Job, r: std::result::Result<Value, DoorError>) 
                     [&job.slug],
                     |r| r.get(0),
                 )?;
-                let no_ci = if first && !job.ci_reported && v["no_ci"] == json!(true) {
-                    let lang = super::language::conversation_language(w.conn())?;
-                    let words = crate::words::Words::new(lang.as_deref().unwrap_or("en"));
-                    format!(
-                        " Its default branch holds no CI file and this is its first registration. Tell the person once, in these words: {}",
-                        words.get("setup.no_ci")
-                    )
+                // The two exclude each other: only a repository with a workflow only publishes.
+                let found = if v["no_ci"] == json!(true) {
+                    Some(("Its default branch holds no CI file", "setup.no_ci"))
+                } else if v["publish_only"] == json!(true) {
+                    Some((
+                        "The workflows of its default branch start only once a change is in",
+                        "setup.publish_only",
+                    ))
                 } else {
-                    String::new()
+                    None
+                };
+                let tell = match found.filter(|_| first && !job.ci_reported) {
+                    Some((what, word)) => {
+                        let lang = super::language::conversation_language(w.conn())?;
+                        let words = crate::words::Words::new(lang.as_deref().unwrap_or("en"));
+                        format!(
+                            " {what} and this is its first registration. Tell the person once, in these words: {}",
+                            words.get(word)
+                        )
+                    }
+                    None => String::new(),
                 };
                 w.ensure_project(&job.slug, None, Some(&origin_of(owner, name)))?;
                 w.conn().execute(
@@ -382,7 +394,7 @@ fn finish(w: &StateWriter, job: &Job, r: std::result::Result<Value, DoorError>) 
                     ],
                 )?;
                 format!(
-                    "Project {} ({}) is {}: {} is at {}. You may dispatch into it.{no_ci}",
+                    "Project {} ({}) is {}: {} is at {}. You may dispatch into it.{tell}",
                     job.slug,
                     job.repo,
                     if v["action"] == "clone" {
@@ -520,11 +532,49 @@ fn fetch(
     };
     let default_branch = git.run(Some(&dest), &["symbolic-ref", "--short", "HEAD"])?;
     let head = git.run(Some(&dest), &["rev-parse", "HEAD"])?;
-    // A listing that fails fails the command, so the retry is still the first registration.
-    let files = git.run(Some(&dest), &["ls-tree", "-r", "-z", "--name-only", "HEAD"])?;
-    let no_ci = !files.split('\0').any(super::setup::ci_file);
+    // A read that fails fails the command, so the retry is still the first registration.
+    let listing = git.run(Some(&dest), &["ls-tree", "-r", "-z", "HEAD"])?;
+    let entries: Vec<Value> = listing
+        .split('\0')
+        .filter_map(|rec| {
+            let (meta, path) = rec.split_once('\t')?;
+            let mut f = meta.split_whitespace();
+            let (mode, kind, sha) = (f.next()?, f.next()?, f.next()?);
+            Some(json!({"path": path, "type": kind, "mode": mode, "sha": sha}))
+        })
+        .collect();
+    let no_ci = !entries
+        .iter()
+        .filter_map(|e| e["path"].as_str())
+        .any(super::setup::ci_file);
+    let mut unread = None;
+    let publishes = super::setup::only_publishes(
+        &entries.iter().collect::<Vec<_>>(),
+        &default_branch,
+        |sha| {
+            // Untrimmed: the form is judged on the file as it is, as the merge gate judges it.
+            git.raw(Some(&dest), &["cat-file", "blob", sha])
+                .map_err(|e| {
+                    let message = e.message.clone();
+                    unread = Some(e);
+                    message
+                })
+        },
+    );
+    if let Some(e) = unread {
+        return Err(e);
+    }
+    // A required check keeps the rules for CI, as `setup` reads it; a read that fails is none.
+    let publish_only = publishes == Some(true)
+        && !super::setup::required(&super::required_checks::readiness(
+            gh,
+            repo,
+            &default_branch,
+            cancel,
+        ));
     Ok(json!({"slug": slug, "repo": repo, "action": action,
-              "default_branch": default_branch, "head": head, "no_ci": no_ci}))
+              "default_branch": default_branch, "head": head, "no_ci": no_ci,
+              "publish_only": publish_only}))
 }
 
 struct Git<'a> {
@@ -537,6 +587,11 @@ struct Git<'a> {
 impl Git<'_> {
     /// One git call: stdout trimmed, or the failure with git's own words.
     fn run(&self, dir: Option<&Path>, args: &[&str]) -> std::result::Result<String, DoorError> {
+        self.raw(dir, args).map(|out| out.trim().to_string())
+    }
+
+    /// [`Git::run`] with stdout as git wrote it.
+    fn raw(&self, dir: Option<&Path>, args: &[&str]) -> std::result::Result<String, DoorError> {
         let failed = |m: String| refuse(ErrorKind::Unavailable, m, "");
         let mut c = Command::new("git");
         if let Some(d) = dir {
@@ -575,7 +630,7 @@ impl Git<'_> {
             std::thread::spawn(move || {
                 let mut s = Vec::new();
                 let _ = p.read_to_end(&mut s);
-                String::from_utf8_lossy(&s).trim().to_string()
+                String::from_utf8_lossy(&s).into_owned()
             })
         };
         let out = reader(Box::new(child.stdout.take().expect("piped")));
@@ -607,7 +662,7 @@ impl Git<'_> {
         if status.success() {
             Ok(out)
         } else {
-            Err(failed(format!("git {} failed: {err}", args[0])))
+            Err(failed(format!("git {} failed: {}", args[0], err.trim())))
         }
     }
 }
