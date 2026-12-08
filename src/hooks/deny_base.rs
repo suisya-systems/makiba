@@ -55,7 +55,7 @@ pub fn check(payload: &Value) -> Result<(), super::Refusal> {
             crate::lines::L_N2,
             format!("the command word {name}"),
             format!(
-                "`{name}` is the base's command; no agent role may run it (spec section 1). Ask through the door's tools instead"
+                "`{name}` is the base's command; no agent role may run it. Ask through the door's tools instead"
             ),
         )),
         Ok(None) => Ok(()),
