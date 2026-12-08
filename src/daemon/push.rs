@@ -587,8 +587,9 @@ enum BranchPr {
 }
 
 /// Issue 1575, in the job's thread, after the push: `None` where no pull request is makibad's to
-/// open (the default branch, an origin that is not one GitHub repository, no commit of the
-/// branch's own) or GitHub cannot be read, which leaves the push's notice as it is.
+/// open (the default branch, an origin that is not one GitHub repository or that pushes to
+/// another, no commit of the branch's own) or GitHub cannot be read, which leaves the push's
+/// notice as it is.
 fn branch_pr(dir: &Path, j: &Job, base: &str, sent: &str) -> Option<BranchPr> {
     use super::owner_repo_from_url;
     if j.branch == j.before.default_branch {
@@ -597,6 +598,14 @@ fn branch_pr(dir: &Path, j: &Job, base: &str, sent: &str) -> Option<BranchPr> {
     let origin = git(dir, &["config", "--get-all", "remote.origin.url"]).ok()?;
     let repo = owner_repo_from_url(&origin).filter(|_| origin.lines().count() == 1)?;
     if owner_repo_from_url(j.before.origin_url.as_deref()?).as_ref() != Some(&repo) {
+        return None;
+    }
+    // The commits are published where the push went: the URL fetched from, or one that names the
+    // same repository. A push URL of origin's own that names another opens nothing.
+    let to = push_url(dir).ok()?;
+    if git(dir, &["remote", "get-url", "origin"]).ok()? != to
+        && owner_repo_from_url(&to).as_ref() != Some(&repo)
+    {
         return None;
     }
     let log = git(
