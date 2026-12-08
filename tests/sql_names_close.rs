@@ -8,6 +8,8 @@
 //! - a path of `events.payload_json`, `commands.args_json` or `commands.result_json` read in a
 //!   `json_*` call must be in `spec::EVENT_PAYLOAD_PATHS`, `spec::COMMAND_ARGS_PATHS` or
 //!   `spec::COMMAND_RESULT_PATHS`;
+//! - a column read through `COALESCE` or `IFNULL` (`json_set(COALESCE(result_json, '{}'),
+//!   '$.error', ..)`) is read like the column itself (Issue 1069);
 //! - a `format!` placeholder that stands for a whole path (`json_extract(r.payload_json,
 //!   '{path}')`) is resolved like a placeholder inside a path, and reported when it cannot be;
 //! - a kind compared through a placeholder (`kind = '{KIND_RUN_CLOSED}'`) is read from what fills
@@ -144,6 +146,11 @@ fn to_brace(text: &str, from: usize) -> &str {
 /// The arguments of a call (`args` is the text inside its parentheses), split at its top-level
 /// commas: a comma inside a string or a nested call does not split.
 fn split_args(args: &str) -> Vec<&str> {
+    split_top(args, ',')
+}
+
+/// `args` split at each `sep` outside every string and bracket.
+fn split_top(args: &str, sep: char) -> Vec<&str> {
     let mut out = Vec::new();
     let (mut depth, mut in_str, mut esc, mut start) = (0i32, false, false, 0);
     for (i, c) in args.char_indices() {
@@ -161,7 +168,7 @@ fn split_args(args: &str) -> Vec<&str> {
             '"' => in_str = true,
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => depth -= 1,
-            ',' if depth == 0 => {
+            c if c == sep && depth == 0 => {
                 out.push(&args[start..i]);
                 start = i + 1;
             }
@@ -181,10 +188,69 @@ fn arg_values(arg: &str, src: &Src) -> Option<Vec<String>> {
     src.consts.get(a.rsplit("::").next()?).cloned()
 }
 
+/// The tuples the expression `e` can end in, each split into its elements, reached through
+/// blocks, `match` arms and `if`/`else`. `Err` for any other expression: what it gives is not
+/// read from the text.
+fn returned_tuples(e: &str) -> Result<Vec<Vec<&str>>, String> {
+    let e = e.trim();
+    let other = || format!("{e:?} is not a tuple");
+    if e.starts_with('(') {
+        let inner = to_close(e, 1);
+        if inner.len() + 2 != e.len() {
+            return Err(other());
+        }
+        let mut parts = split_args(inner);
+        if parts.last().is_some_and(|p| p.trim().is_empty()) {
+            parts.pop();
+        }
+        return Ok(vec![parts]);
+    }
+    if e.starts_with('{') {
+        let inner = to_brace(e, 1);
+        if inner.len() + 2 != e.len() {
+            return Err(other());
+        }
+        return returned_tuples(split_top(inner, ';').pop().unwrap_or_default());
+    }
+    // `match x { .. }` or `if c { .. } else ..`: the block starts at the first brace.
+    let open = e.find('{').ok_or_else(other)?;
+    let inner = to_brace(e, open + 1);
+    let rest = e.get(open + inner.len() + 2..).ok_or_else(other)?.trim();
+    if e.starts_with("if ") {
+        let other_branch = rest.strip_prefix("else").ok_or_else(other)?;
+        let mut out = returned_tuples(&e[open..open + inner.len() + 2])?;
+        out.extend(returned_tuples(other_branch)?);
+        return Ok(out);
+    }
+    if !e.starts_with("match ") || !rest.is_empty() {
+        return Err(other());
+    }
+    let mut out = Vec::new();
+    let mut arms = inner;
+    loop {
+        arms = arms.trim_start_matches(|c: char| c == ',' || c.is_whitespace());
+        if arms.is_empty() {
+            return Ok(out);
+        }
+        let arrow = arms.find("=>").ok_or_else(other)?;
+        let body = arms[arrow + 2..].trim_start();
+        // A block arm needs no comma after it.
+        let arm = if body.starts_with('{') {
+            body.get(..to_brace(body, 1).len() + 2).ok_or_else(other)?
+        } else {
+            split_args(body)[0]
+        };
+        out.extend(returned_tuples(arm)?);
+        arms = &body[arm.len()..];
+    }
+}
+
 /// The values a tuple `let (.., name, ..) = ...f(...);` of `text` between the last `fn` before
 /// `at` and `at` gives `name`: the
-/// string literal (or `const`) at its position in each tuple of that arity in the body of each
-/// `fn f` of every file. `None` when no such `let` is there.
+/// string literal (or `const`) at its position in each tuple returned by each `fn f` of every file
+/// whose return type holds a tuple of that arity. A `return`, a returned expression that is not a
+/// tuple, or an element that is neither is an error, not skipped. `None` when no such `let` is
+/// there.
 fn tuple_let_values(
     text: &str,
     at: usize,
@@ -220,22 +286,45 @@ fn tuple_let_values(
         )));
     };
     let def = Regex::new(&format!(r"\bfn\s+{}\s*\(", regex::escape(&f[1]))).unwrap();
+    // A string, or a comment to drop.
+    let comment = Regex::new(r#"("(?:[^"\\]|\\(?s:.))*")|//[^\n]*"#).unwrap();
+    let early = Regex::new(r"\breturn\b").unwrap();
     let mut found = Vec::new();
     for t in &src.texts {
         for d in def.find_iter(t) {
-            let Some(open) = t[d.end()..].find('{') else {
+            let after = d.end() + to_close(t, d.end()).len() + 1;
+            let Some(open) = t[after..].find('{') else {
                 continue;
             };
-            let body_at = d.end() + open + 1;
-            let body = to_brace(t, body_at);
-            for (i, _) in body.match_indices('(') {
-                let args = split_args(to_close(body, i + 1));
-                if args.len() != names.len() {
-                    continue;
-                }
-                if let Some(v) = arg_values(args[pos], src) {
-                    found.extend(v);
-                }
+            let returns = &t[after..after + open];
+            let Some(tuple_at) = returns.find('(') else {
+                continue;
+            };
+            if returns.contains(';')
+                || split_args(to_close(returns, tuple_at + 1)).len() != names.len()
+            {
+                continue;
+            }
+            let body = comment.replace_all(to_brace(t, after + open + 1), "$1");
+            let wrong = |why: String| Some(Err(format!("{{{name}}}: fn {}: {why}", &f[1])));
+            if early.is_match(&body) {
+                return wrong("has a `return`".to_string());
+            }
+            let tuples = match returned_tuples(split_top(&body, ';').pop().unwrap_or_default()) {
+                Ok(tuples) => tuples,
+                Err(why) => return wrong(why),
+            };
+            for tuple in tuples {
+                let Some(element) = tuple.get(pos).filter(|_| tuple.len() == names.len()) else {
+                    return wrong("returns a tuple of another size".to_string());
+                };
+                let Some(v) = arg_values(element, src) else {
+                    return wrong(format!(
+                        "returns {}, not a string or a const",
+                        element.trim()
+                    ));
+                };
+                found.extend(v);
             }
         }
     }
@@ -249,10 +338,25 @@ fn tuple_let_values(
     }
 }
 
+/// The argument `name = value` of the `format!` whose string holds byte `at` of `text`.
+fn named_arg<'a>(text: &'a str, at: usize, name: &str) -> Option<&'a str> {
+    let after = &text[at..];
+    let string_end = Regex::new(r#"^(?:[^"\\]|\\(?s:.))*""#).unwrap();
+    let from = string_end.find(after)?.end();
+    split_args(to_close(after, from))
+        .into_iter()
+        .skip(1)
+        .find_map(|a| {
+            let (n, v) = a.split_once('=')?;
+            (n.trim() == name && !v.starts_with('=')).then_some(v)
+        })
+}
+
 /// The values the `format!` placeholder `{name}` (`{}` when `name` is empty) whose `{` is at byte
 /// `at` of `text` may take:
 /// - for `{}`, the `format!`'s argument at the placeholder's position;
-/// - a `const` of that name in any file;
+/// - the `format!`'s argument `name = value`, which is what Rust puts there;
+/// - else a `const` of that name in any file;
 /// - a tuple `let` that binds the name before the placeholder (`let (path, id) = key.column();`):
 ///   the literals at its position in the tuples of the called function's body;
 /// - when the nearest closure (`let f = |...|`) or `fn` of `text` before the placeholder that
@@ -272,6 +376,10 @@ fn placeholder_values(text: &str, at: usize, name: &str, src: &Src) -> Result<Ve
         let arg = args.get(index + 1).ok_or("no argument for {}")?;
         return arg_values(arg, src)
             .ok_or_else(|| format!("{{}} takes {}, not a string or a const", arg.trim()));
+    }
+    if let Some(arg) = named_arg(text, at, name) {
+        return arg_values(arg, src)
+            .ok_or_else(|| format!("{{{name}}} takes {}, not a string or a const", arg.trim()));
     }
     if let Some(v) = src.consts.get(name) {
         return Ok(v.clone());
@@ -423,9 +531,10 @@ fn read(text: &str, place: &str, src: &Src, into: &mut Names) {
         }
     }
     // A `json_*` call on an event's payload or a command's arguments or result, with or without
-    // an alias, or with an alias put in with `format!` (`{alias}.args_json`).
+    // an alias, or with an alias put in with `format!` (`{alias}.args_json`), also through
+    // `COALESCE` or `IFNULL`.
     let call = Regex::new(&format!(
-        r"(?i)\bjson_[a-z_]+\({GAP}(?:(?:[a-z_][a-z0-9_]*|\{{[a-z_][a-z0-9_]*\}})\.)?(payload_json|args_json|result_json)\b"
+        r"(?i)\bjson_[a-z_]+\({GAP}((?:(?:coalesce|ifnull){GAP}\({GAP})*)(?:(?:[a-z_][a-z0-9_]*|\{{[a-z_][a-z0-9_]*\}})\.)?(payload_json|args_json|result_json)\b"
     ))
     .unwrap();
     // A path: a literal that starts with `$`, or one that holds a placeholder (a whole path put in
@@ -433,8 +542,12 @@ fn read(text: &str, place: &str, src: &Src, into: &mut Names) {
     let literal = Regex::new(r"'([^'\n]*)'").unwrap();
     let hole = Regex::new(HOLE).unwrap();
     for m in call.captures_iter(text) {
-        let column = Column::of(&m[1]);
-        let end = m.get(0).unwrap().end();
+        let column = Column::of(&m[2]);
+        let mut end = m.get(0).unwrap().end();
+        // Past each wrapper's closing parenthesis: its fallback is no path of the call.
+        for _ in m[1].matches('(') {
+            end += to_close(text, end).len() + 1;
+        }
         for p in literal.captures_iter(to_close(text, end)) {
             let template = &p[1];
             let paths = match hole.captures(template) {
@@ -659,6 +772,14 @@ fn close_texts() -> Vec<(String, String)> {
     ]
 }
 
+/// A literal of a name that a run's close takes from `src/spec.rs`.
+fn close_literal() -> Regex {
+    Regex::new(&format!(
+        r"(?i)'run_closed'|'report_done'|\bverb{GAP}(?:==|=|IN){GAP}\(?{GAP}'close'|'\$\.task_id'|'\$\.abandon'|'\$\.result\.closed'"
+    ))
+    .unwrap()
+}
+
 /// A run's close reads `run_closed`, `report_done` and its `close` commands through the named
 /// constants of `src/spec.rs`, and the close command's `args_json` and `result_json` through the
 /// accessors of `spec::close_command`: no literal of them is left in its SQL.
@@ -681,10 +802,7 @@ fn a_runs_close_reads_its_names_through_spec_rs() {
         spec::close_command::closed("c"),
         "json_extract(c.result_json, '$.result.closed')"
     );
-    let literal = Regex::new(&format!(
-        r"(?i)'run_closed'|'report_done'|\bverb{GAP}(?:=|IN){GAP}\(?{GAP}'close'|'\$\.task_id'|'\$\.abandon'|'\$\.result\.closed'"
-    ))
-    .unwrap();
+    let literal = close_literal();
     for (place, text) in close_texts() {
         let left: Vec<&str> = literal.find_iter(&text).map(|m| m.as_str()).collect();
         assert!(
@@ -921,5 +1039,106 @@ fn a_misspelt_kind_or_path_fails_and_a_listed_one_passes() {
             "path \"$.result.close\" is not in spec::COMMAND_RESULT_PATHS (named in {\"bad.rs\"})"
                 .to_string(),
         ]
+    );
+}
+
+/// The close's `verb` compared with a literal is found in each of SQLite's forms.
+#[test]
+fn the_close_literal_is_found_with_either_equals() {
+    let literal = close_literal();
+    for sql in ["c.verb = 'close'", "c.verb == 'close'", "verb IN ('close')"] {
+        assert!(literal.is_match(sql), "{sql}");
+    }
+    assert!(!literal.is_match("c.verb == ?1"));
+}
+
+/// A column read through `COALESCE` or `IFNULL` is read like the column itself; the wrapper's
+/// fallback is not a path of the call.
+#[test]
+fn the_reader_finds_paths_of_a_wrapped_column() {
+    let text = "UPDATE commands SET result_json = json_set(COALESCE(result_json, '{}'), \
+                '$.error', json(?2)), args_json = json_set(ifnull( c.args_json, '$.fallback'), \
+                '$.to', ?1); \
+                SELECT json_extract(coalesce(ifnull(e.payload_json, '{}'), '{}'), '$.outcome')";
+    let mut n = Names::default();
+    read_alone(text, "here", &mut n);
+    assert_eq!(n.of(Column::Result), vec!["$.error"]);
+    assert_eq!(n.of(Column::Args), vec!["$.to"]);
+    assert_eq!(n.of(Column::Payload), vec!["$.outcome"]);
+    assert!(n.unresolved.is_empty(), "{n:?}");
+}
+
+/// Only the tuples a function returns fill a tuple `let`: another call of the same size adds no
+/// value, and a returned value the reader cannot read is reported.
+#[test]
+fn the_reader_takes_a_tuple_let_only_from_what_is_returned() {
+    let user = "fn outcomes(c: &Connection, key: Key) {\n\
+                    let (path, id) = key.column();\n\
+                    c.prepare(&format!(\"SELECT json_extract(r.payload_json, '{path}') FROM events r\"));\n\
+                }\n";
+    let returned = "fn column(self) -> (&'static str, i64) {\n\
+                        let a = log(\"$.unrelated\", 1);\n\
+                        // A comment, with (a, b).\n\
+                        match self {\n\
+                            Key::Act(a) => { (\"$.attempt\", pick(a, \"x\")) }\n\
+                            Key::Stay(s) => if s > 0 { (\"$.stay\", s) } else { (\"$.held\", s) },\n\
+                        }\n\
+                    }";
+    let mut n = Names::default();
+    read_alone(&format!("{user}{returned}"), "here", &mut n);
+    assert_eq!(n.of(Column::Payload), vec!["$.attempt", "$.held", "$.stay"]);
+    assert!(n.unresolved.is_empty(), "{n:?}");
+
+    for (body, why) in [
+        (
+            "match self { Key::Act(a) => (\"$.attempt\", a), Key::Stay(s) => (name(s), s) }",
+            "returns name(s), not a string or a const",
+        ),
+        (
+            "match self { Key::Act(a) => (\"$.attempt\", a), Key::Stay(s) => other(s) }",
+            "\"other(s)\" is not a tuple",
+        ),
+        (
+            "if self.0 { return other(); } (\"$.attempt\", 1)",
+            "has a `return`",
+        ),
+    ] {
+        let text = format!("{user}fn column(self) -> (&'static str, i64) {{ {body} }}");
+        let mut n = Names::default();
+        read_alone(&text, "here", &mut n);
+        assert!(n.paths.is_empty(), "{n:?}");
+        assert_eq!(
+            n.unresolved,
+            vec![format!(
+                "here: path \"{{path}}\": {{path}}: fn column: {why}"
+            )]
+        );
+    }
+}
+
+/// A `format!`'s own `name = value` fills the placeholder, not a `const` of that name.
+#[test]
+fn the_reader_reads_a_named_argument_before_a_const() {
+    let text = "const FIELD: &str = \"$.stay\";\n\
+                const ENDS: &str = \"run_closed\";\n\
+                format!(\"SELECT json_extract(payload_json, '{FIELD}') FROM events \\\n\
+                WHERE kind = '{ENDS}'\", FIELD = \"$.sty\", ENDS = \"run_close\");\n\
+                format!(\"SELECT json_extract(args_json, '{FIELD}')\");";
+    let mut n = Names::default();
+    read_alone(text, "here", &mut n);
+    assert_eq!(n.of(Column::Payload), vec!["$.sty"]);
+    assert_eq!(n.of(Column::Args), vec!["$.stay"]);
+    let kinds: Vec<&str> = n.kinds.keys().map(String::as_str).collect();
+    assert_eq!(kinds, vec!["run_close"]);
+    assert!(n.unresolved.is_empty(), "{n:?}");
+
+    let computed = "const FIELD: &str = \"$.stay\";\n\
+                    format!(\"SELECT json_extract(args_json, '{FIELD}')\", FIELD = field());";
+    let mut n = Names::default();
+    read_alone(computed, "here", &mut n);
+    assert!(n.paths.is_empty(), "{n:?}");
+    assert_eq!(
+        n.unresolved,
+        vec!["here: path \"{FIELD}\": {FIELD} takes field(), not a string or a const".to_string()]
     );
 }
