@@ -32,6 +32,7 @@ use std::collections::{BTreeMap, HashSet};
 /// `row.bar_more_words`.
 /// 2, added (Issue 1532): `original` and `summary` of an entry whose title is the person's own.
 /// 2, added (Issue 1665): `resume`, a typed control, of the answer card of a paused range.
+/// 2, added (Issues 1673 and 1678): `answers.confirm_words` and `outcome_words`.
 pub const INTERFACE: i64 = 2;
 
 /// The places of a range's items, in the order the band and the counts show them (screen.md 3.3).
@@ -496,6 +497,8 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
     // Issue 1583: in every model, null where there is nothing to say.
     model["update"] = update(&c);
     model["build_words"] = build_words(&c);
+    // Issue 1678: the button that dismisses an outcome line.
+    model["outcome_words"] = json!({"dismiss": c.w.get("outcome.dismiss")});
     // Issue 1447: only when there is one.
     let hand = hand_merges(&c);
     if !hand.is_empty() {
@@ -998,10 +1001,42 @@ fn answers(c: &Ctx) -> Value {
         .count();
     // The card's "Discuss it first" and its mark "Discussing" (screen.md 3.4), the same on
     // every card.
+    // Issue 1673: the words of the confirmation the screen draws for an answer, of the card's
+    // buttons and of the outcome lines; `{id}` and `{text}` are the screen's to fill.
+    let confirm_words: Map<String, Value> = ANSWER_CONFIRM
+        .iter()
+        .map(|k| {
+            (
+                k.to_string(),
+                json!(c.w.get(&format!("answer.confirm.{k}"))),
+            )
+        })
+        .collect();
     json!({"entries": rows, "with_secretary": open,
            "words": {"discuss": c.w.get("answer.discuss"),
-                     "discussing": c.w.get("answer.discussing")}})
+                     "discussing": c.w.get("answer.discussing")},
+           "confirm_words": confirm_words})
 }
+
+/// The keys of `answers.confirm_words` (Issue 1673), each from the row `answer.confirm.<key>`.
+const ANSWER_CONFIRM: [&str; 16] = [
+    "line_yes",
+    "line_no",
+    "recommended_yes",
+    "recommended_no",
+    "note",
+    "note_sent",
+    "note_refused",
+    "cancel",
+    "send_yes",
+    "send_no",
+    "card_yes",
+    "card_no",
+    "running",
+    "ok_yes",
+    "ok_no",
+    "failed",
+];
 
 /// Issue 1414: an entry of `pending[]` that is a merge the person can approve.
 fn is_merge(p: &Value) -> bool {
