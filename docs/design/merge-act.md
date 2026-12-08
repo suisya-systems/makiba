@@ -281,6 +281,13 @@ the method, so an entry whose method changed cannot be approved with an old prev
 `makiba status` and among the pending entries as any other; the screen of 169 / 404 later shows it
 with an approve button that sends the same verb with the person key.
 
+Since Issue 1603 the context also holds `warning_parts`, one per warning in the same order: the
+sentence's key and its values. They are written with `warnings` and replaced with them. The screen
+model (`merges[].warning_lines`) and `makiba merge approve` (before it asks, when it differs from
+the English) word them in the conversation language from `roles/locale/warnings/`. A part is used
+only when its English sentence is the stored warning byte for byte; otherwise the warning is shown
+as written. The text, its sum and the warnings an approval is compared with stay the English ones.
+
 The `answer` verb refuses an entry of kind `merge` (`forbidden`: "approve it with makiba merge
 approve <id>"), so the secretary cannot answer it. A second `request` for the same pull request,
 head and method while the entry is open answers that entry again (as `pending add` does,

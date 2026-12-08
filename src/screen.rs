@@ -1064,6 +1064,19 @@ fn merges(c: &Ctx) -> Value {
                 "approval": m["approval"], "age_s": c.age_s(&p["created_at"]),
                 "approve": approve,
             });
+            // Issue 1603: the warnings in the model's language, for an entry that keeps their
+            // parts; `warnings` stays the English the approval is bound to.
+            if m["warning_parts"].is_array() {
+                let english: Vec<&str> = arr(&m["warnings"])
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                entry["warning_lines"] = json!(crate::warning_words::lines(
+                    &c.w.lang,
+                    &english,
+                    &m["warning_parts"]
+                ));
+            }
             add_issue(c, &mut entry, p);
             entry
         })

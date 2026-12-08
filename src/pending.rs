@@ -52,6 +52,7 @@ impl PendingContext {
         "text_sum",
         "to",
         "unavailable",
+        "warning_parts",
         "warnings",
         "why",
     ];
@@ -310,6 +311,12 @@ impl PendingContext {
             .flatten()
             .filter_map(|v| v.as_str().map(String::from))
             .collect()
+    }
+
+    /// The parts each of a merge entry's `warnings` was made of, in their order (Issue 1603,
+    /// `crate::warning_words`); `None` for an entry that keeps none.
+    pub fn warning_parts(&self) -> Option<&Value> {
+        self.0.get("warning_parts").filter(|v| v.is_array())
     }
 
     /// The test files a `tests` stop names; `None` unless every one is a string.

@@ -180,11 +180,25 @@ fn merge_entry_context(path: &Path, id: i64) -> Result<PendingContext, EntryErro
 }
 
 /// `merge_entry_text` of this organization's `state.db`, and the SHA-256 of that text, which
-/// `makiba merge approve` sends as `shown` (Issue 432).
-pub fn merge_entry_here(id: i64) -> Result<(String, String), EntryError> {
-    let text = merge_entry_text(&crate::daemon::state_dir().join("state.db"), id)?;
+/// `makiba merge approve` sends as `shown` (Issue 432). With them, from the same read of the
+/// entry, its warnings in `lang` (Issue 1603): empty when none is worded other than the English
+/// the text holds.
+pub fn merge_entry_here(id: i64, lang: &str) -> Result<(String, String, Vec<String>), EntryError> {
+    let context = merge_entry_context(&crate::daemon::state_dir().join("state.db"), id)?;
+    let text = context
+        .text()
+        .map(String::from)
+        .ok_or_else(|| EntryError::Refused(format!("pending merge entry {id} holds no text")))?;
     let sum = crate::daemon::door::sha256_hex(&text);
-    Ok((text, sum))
+    let warnings = context.warnings();
+    let english: Vec<&str> = warnings.iter().map(String::as_str).collect();
+    let mut lines = context.warning_parts().map_or_else(Vec::new, |parts| {
+        crate::warning_words::lines(lang, &english, parts)
+    });
+    if lines == warnings {
+        lines.clear();
+    }
+    Ok((text, sum, lines))
 }
 
 /// The `pass` object of the open or escalated pending entry `id` in the `state.db` at `path`,
@@ -960,6 +974,10 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
                    "head": parsed.head(), "method": parsed.method(),
                    "reason": parsed.reason(),
                    "warnings": parsed.warnings(), "approval": parsed.approval()});
+            // Issue 1603: what the screen words the warnings from; no key when none is kept.
+            if let Some(parts) = parsed.warning_parts() {
+                merge["warning_parts"] = parts.clone();
+            }
             merge_gate(conn, &parsed, &gate, &mut merge)?;
             merge
         } else {

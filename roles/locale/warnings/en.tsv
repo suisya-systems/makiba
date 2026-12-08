@@ -1,0 +1,23 @@
+# The merge gate's warnings as it words them (Issue 1603). A row must reproduce the gate's own
+# line: a warning whose English row does not is shown as the gate wrote it, in every language.
+warning.review_none	review of {head}: none (no diff review was run)
+warning.review_blockers	review of {head}: passed by {reader} but with {n} blocker(s) found
+warning.review_not_established	review of {head}: not established ({reason})
+warning.tests_edited	tests that were there before the test commit and are edited (after it and not declared, or in the test commit itself): {files}
+warning.helpers_changed	test helpers changed after the test commit, which no rule can tell a fix from a weakening: {files}
+warning.merged_tests	declared tests that head holds as git's clean merge of the test commit and the base: {files}
+warning.acceptance_ask	acceptance fails by construction: {records}
+warning.acceptance_approved	acceptance failed by construction, approved in pending {id}: {records}
+warning.no_ci	this repository has no CI: nothing but the worker has run this change
+warning.no_ci_publish	nothing checked this change before landing: only the worker has run it. Approving also says that this repository's automation only publishes ({files})
+warning.order	{pr} changes {paths} (it may add or tighten a check over tests/); open pull requests have test commits whose declared tests cannot change
+warning.order.waits	#{n} (task {task}, test commit {commit}: {files})
+warning.order.unread	#{n} (task {task}: {why})
+warning.order.unread_lead	not read, so held as if waiting
+warning.order.mutual	{list} may add a check too: the two hold each other, and the person decides their order
+warning.range_mode	range {id} was approved under merge_approval_mode {approved} and the mode now is {mode}
+warning.more	and {n} more
+warning.at.test_commit	test commit
+warning.at.base	base
+warning.at.head	head
+warning.at.none	none
