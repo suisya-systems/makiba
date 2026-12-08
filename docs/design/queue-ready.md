@@ -626,7 +626,9 @@ transaction is rolled back whole: no verdict record, pin, stop or counted refusa
 to have no merge queue, the task has a passed diff review (each cause needs one) and no merge hold
 stands. While it runs the head gets no landing-driven update and no reader; the next reading then
 decides. A read of GitHub that failed, an error or a panic writes no request, and the update
-follows.
+follows. A head whose hold lifts and that reads conflicting is updated at once, without the gate;
+where that read is not yet the one after the landing, a request may be written, and the conflict
+update that follows withdraws it with the new head.
 
 **What wins over the request.** It is committed only while, read again inside the transaction, the
 same pull request as followed and the same head are still a candidate with that request waiting,

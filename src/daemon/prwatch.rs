@@ -4397,7 +4397,9 @@ impl PrWatch {
                     merged,
                     files,
                 };
-                if !self.gate_first(w, &c.key())? {
+                // Issue 1611: a head that reads conflicting is updated at once; no request for
+                // the person's merge is written for it.
+                if class == "conflict" || !self.gate_first(w, &c.key())? {
                     decide_for(w, &self.repos, &c.key(), None, no_queue, &class, &d)?;
                 }
                 continue;
