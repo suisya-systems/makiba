@@ -44,6 +44,10 @@ use std::time::{Duration, Instant};
 pub const DESIGN_ALLOWED: i64 = 1;
 /// The diff review's rounds per task until the secretary or the person changes it (carried).
 pub const DIFF_ALLOWED: i64 = 3;
+/// The most diff rounds of a task without the person's yes (Issue 1394): past it no round starts
+/// without an allowance above it, and only the person, or the secretary naming the person's yes,
+/// sets one.
+pub const DIFF_CAP: i64 = 5;
 /// A reader still running after this is stopped; the round is not established. The tool call's
 /// own timeout (`agents::mcp_config`) is above it.
 pub const BOUND: Duration = Duration::from_secs(20 * 60);

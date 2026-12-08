@@ -82,7 +82,7 @@ fn an_old_cap_row_without_mode_raises_only_the_diff_allowance() {
     assert_eq!(rows[1]["previous"], 1, "{rows:?}");
 
     // The diff allowance is the old row's 5, not the default 3.
-    let v = set("diff", 6);
+    let v = set("diff", 4);
     assert_eq!(v["kind"], "diff", "{v}");
     let rows = cap_rows(&db);
     assert_eq!(rows.len(), 3, "{rows:?}");
