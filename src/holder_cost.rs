@@ -167,6 +167,51 @@ fn by_rules(events: &[Value], from: i64) -> Value {
         .collect()
 }
 
+/// Per line and step of `crate::lines` (Issue 274): the refusals of the Claude Code hooks in the
+/// events from `from` on, each under the line it names, so none is counted twice. `count` is null
+/// for a line no recorded refusal can name, so that a line held another way is not read as one
+/// that never refused; `counted_under` then gives the lines its recording hooks name instead.
+fn hook_refusals(events: &[Value], from: i64) -> Value {
+    use crate::hooks::lines_named;
+    use crate::lines::Holder;
+    let mut by: BTreeMap<&str, BTreeMap<&str, u64>> = BTreeMap::new();
+    for e in events {
+        let p = &e["payload"];
+        if id(e) >= from
+            && is_kind(e, "hook_refused")
+            && let (Some(line), Some(hook)) = (p["line"].as_str(), p["hook"].as_str())
+        {
+            *by.entry(line).or_default().entry(hook).or_default() += 1;
+        }
+    }
+    let named = lines_named(None);
+    crate::lines::ENTRIES
+        .iter()
+        .map(|entry| {
+            let line = entry.id.to_string();
+            let hooks = by.get(line.as_str());
+            let count = (named.contains(&entry.id) || hooks.is_some())
+                .then(|| hooks.map_or(0, |h| h.values().sum::<u64>()));
+            let mut row =
+                json!({"line": line, "count": count, "by_hook": hooks.cloned().unwrap_or_default()});
+            let under: BTreeSet<String> = entry
+                .holders
+                .iter()
+                .filter_map(|h| match h {
+                    Holder::Hook(name) => Some(lines_named(Some(name))),
+                    _ => None,
+                })
+                .flatten()
+                .map(|id| id.to_string())
+                .collect();
+            if count.is_none() && !under.is_empty() {
+                row["counted_under"] = json!(under);
+            }
+            row
+        })
+        .collect()
+}
+
 /// The report over `events` (the events of the span `from..=to`, oldest first, after any earlier
 /// ones read for it).
 pub fn report(events: &[Value], from: i64, to: i64) -> Value {
@@ -424,6 +469,7 @@ pub fn report(events: &[Value], from: i64, to: i64) -> Value {
         "stopped_landed": stopped,
         "approved_landings": approved,
         "by_rules": by_rules(events, from),
+        "hook_refusals": hook_refusals(events, from),
         "unknown": unknown,
     })
 }

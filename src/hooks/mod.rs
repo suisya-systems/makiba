@@ -32,6 +32,7 @@ pub mod git_hook;
 pub mod merge_gate;
 pub mod premise_check;
 pub mod re;
+pub mod refusal_record;
 pub mod secretary_boundary;
 pub mod shell;
 pub mod test_commit;
@@ -127,20 +128,70 @@ const FAIL_CLOSED: crate::lines::Id = crate::lines::L_K11;
 /// A hook: the payload in, `Err` to refuse.
 type Hook = fn(&Value) -> Result<(), Refusal>;
 
-const HOOKS: &[(&str, Hook)] = &[
-    ("deny-base", deny_base::check),
-    ("deny-push", deny_push::check),
-    ("deny-dangerous-git", deny_dangerous_git::check),
-    ("deny-no-verify", deny_no_verify::check),
-    ("deny-no-verify-code-run", deny_no_verify::check_code_run),
-    ("deny-workers-delete", deny_workers_delete::check),
-    ("deny-rm-expansion", deny_rm_expansion::check),
-    ("full-suite", full_suite::check),
-    ("worker-boundary", worker_boundary::check),
-    ("secretary-boundary", secretary_boundary::check),
-    ("deny-foreground-subagent", deny_foreground_subagent::check),
-    ("merge-gate", merge_gate::check),
+/// Each hook with the lines its refusals name, [`FAIL_CLOSED`] aside, which each may name.
+const HOOKS: &[(&str, Hook, &[crate::lines::Id])] = &[
+    ("deny-base", deny_base::check, &[crate::lines::L_N2]),
+    ("deny-push", deny_push::check, &[crate::lines::L_K2]),
+    (
+        "deny-dangerous-git",
+        deny_dangerous_git::check,
+        &[crate::lines::L_K3],
+    ),
+    (
+        "deny-no-verify",
+        deny_no_verify::check,
+        &[crate::lines::L_K3],
+    ),
+    (
+        "deny-no-verify-code-run",
+        deny_no_verify::check_code_run,
+        &[crate::lines::L_K3],
+    ),
+    (
+        "deny-workers-delete",
+        deny_workers_delete::check,
+        &[crate::lines::L_K6],
+    ),
+    (
+        "deny-rm-expansion",
+        deny_rm_expansion::check,
+        &[crate::lines::S_21],
+    ),
+    (
+        "full-suite",
+        full_suite::check,
+        &[crate::lines::S_1, crate::lines::S_2],
+    ),
+    (
+        "worker-boundary",
+        worker_boundary::check,
+        &[crate::lines::L_K4, crate::lines::L_K5],
+    ),
+    (
+        "secretary-boundary",
+        secretary_boundary::check,
+        &[crate::lines::L_K5],
+    ),
+    (
+        "deny-foreground-subagent",
+        deny_foreground_subagent::check,
+        &[crate::lines::L_K8],
+    ),
+    ("merge-gate", merge_gate::check, &[crate::lines::L_K9]),
 ];
+
+/// The lines the recorded refusals can name (Issue 274): those of the hook `name`, or, with
+/// none given, of every hook. Empty for a hook whose refusals are not recorded.
+pub fn lines_named(name: Option<&str>) -> Vec<crate::lines::Id> {
+    let of_hooks = HOOKS
+        .iter()
+        .filter(|(n, ..)| name.is_none_or(|name| *n == name))
+        .flat_map(|(_, _, lines)| lines.iter().copied());
+    match name {
+        Some(_) => of_hooks.collect(),
+        None => of_hooks.chain([FAIL_CLOSED]).collect(),
+    }
+}
 
 /// A Bash command longer than this (in bytes) is refused unchecked: the command checks recurse
 /// per character, and a crash would exit with a code other than 2, which Claude Code takes as a
@@ -177,10 +228,10 @@ pub fn main(args: &[String]) -> ExitCode {
     if name == Some("auto-refused") {
         return auto_refused::main(args.get(1).map(String::as_str));
     }
-    let Some(&(_, hook)) = HOOKS.iter().find(|(n, _)| Some(*n) == name) else {
+    let Some(&(_, hook, _)) = HOOKS.iter().find(|(n, ..)| Some(*n) == name) else {
         let names: Vec<&str> = HOOKS
             .iter()
-            .map(|(n, _)| *n)
+            .map(|(n, ..)| *n)
             .chain(git_hook::NAMES)
             .chain([git_hook::FLAG_HOOK])
             .chain(["premise-check", "conversation-language", "auto-refused"])
@@ -240,7 +291,14 @@ pub fn main(args: &[String]) -> ExitCode {
             }
         }
     };
-    verdict_exit(name.unwrap_or_default(), verdict)
+    let name = name.unwrap_or_default();
+    let refused = verdict.clone().err();
+    let exit = verdict_exit(name, verdict);
+    // After the refusal is said (Issue 274): the record changes nothing of it.
+    if let Some(refusal) = refused {
+        refusal_record::keep(name, &refusal);
+    }
+    exit
 }
 
 /// A refusal of a payload that cannot be read (line L-K11).
