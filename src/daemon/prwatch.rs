@@ -3606,7 +3606,7 @@ fn merge_sentence(seen: MergeSeen, repo: &str, pr: i64) -> String {
     match merge_class(status, draft).as_str() {
         "draft" => " It is a draft and cannot merge (DRAFT).".into(),
         "ready" => format!(" GitHub reads it as mergeable now ({status})."),
-        "behind" => " It is behind its base (BEHIND); that alone is no reason to update it: makibad tells you when it is ready for the queue, or updates it itself (docs/design/queue-ready.md).".into(),
+        "behind" => " It is behind its base (BEHIND); that alone is no reason to update it: makibad tells you when it is ready for the queue, or updates it itself.".into(),
         "conflict" => " It conflicts with its base and cannot merge (DIRTY): the base must be merged in and the conflict resolved.".into(),
         "blocked" => " GitHub blocks its merge (BLOCKED): find what blocks it (reviews, required checks, rules) before telling anyone it is ready.".into(),
         "unknown" => " Whether it can merge is not known yet (UNKNOWN); makibad tells you once GitHub has computed it.".into(),
@@ -5024,7 +5024,7 @@ fn decide_for(
                     )
                 };
                 format!(
-                    "{repo}#{pr} at {at} can be queued: its CI passed, the head holds {base} at {}, and no landing since changed what the checks check{tests} (docs/design/queue-ready.md). {link}",
+                    "{repo}#{pr} at {at} can be queued: its CI passed, the head holds {base} at {}, and no landing since changed what the checks check{tests}. {link}",
                     short(ci_base)
                 )
             }
@@ -5052,7 +5052,7 @@ fn decide_for(
                 let names: Vec<String> = holding.iter().map(|(p, _)| format!("#{}", p.pr)).collect();
                 let verb = if names.len() > 1 { "land" } else { "lands" };
                 format!(
-                    "{lead}{repo}#{pr} at {at} is held from the merge queue: {}. makibad updates it when {} {verb} (docs/design/queue-overlap.md). {link}",
+                    "{lead}{repo}#{pr} at {at} is held from the merge queue: {}. makibad updates it when {} {verb}. {link}",
                     with.join("; "),
                     names.join(" and ")
                 )
@@ -5125,7 +5125,8 @@ fn decide_for(
                 }
             }
             Decision::Unknown { reason } => format!(
-                "makibad cannot judge whether {repo}#{pr} at {at} is ready for the queue: {reason}. Judge it by hand by the rule of docs/design/queue-ready.md section 1. {link}"
+                "makibad cannot judge whether {repo}#{pr} at {at} is ready for the queue: {reason}. Judge it by hand by this rule: {}. {link}",
+                super::ready::RULE_TEXT
             ),
         };
         let told = super::door::notice(w, AGENT_SECRETARY, task, &body)?;

@@ -34,6 +34,13 @@ use std::time::{Duration, Instant};
 /// read whole once (Issue 585).
 pub const RULE: i64 = 1;
 
+/// The readiness rule in one sentence (Issue 1132), for the notice that asks for a judgement by
+/// hand. It states what `RULE` versions: a change of one changes the other.
+pub const RULE_TEXT: &str = "a head is ready when its CI passed, it does not conflict with its \
+base, and no landing since the newest base commit it holds changed a file under tools/, .github/ \
+or tests/common/ or the file scripts/acceptance-check.sh, or, where the head itself changes one of \
+these, added or changed a file under tests/";
+
 /// Where a test lies (Issue 567): any file under it, of any language, fixtures included.
 pub const TESTS: &str = "tests/";
 
