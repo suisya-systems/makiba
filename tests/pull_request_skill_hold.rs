@@ -1,6 +1,6 @@
 //! Issue 870: the pull-request skill says how the secretary uses `hold` and `lift` (Issue 844,
-//! docs/design/auto-merge.md section 4) and that makibad's "asked for ... itself" notice asks
-//! nothing of the secretary.
+//! src/daemon/auto_merge.rs) and that makibad's "asked for ... itself" notice asks nothing of
+//! the secretary.
 //!
 //! The skill text is read from `skills/pull-request/SKILL.md`; the section is the one whose
 //! heading names makibad's own merge request.
@@ -44,11 +44,11 @@ fn assert_has(text: &str, phrase: &str, why: &str) {
 }
 
 #[test]
-fn the_section_names_the_set_time_and_the_design() {
+fn the_section_names_the_set_time_and_the_code() {
     let s = the_section();
     assert_has(&s, "MAKIBA_AUTO_MERGE_AFTER_MS", "the set time");
     assert_has(&s, "at once", "no set time by default");
-    assert_has(&s, "docs/design/auto-merge.md", "the design");
+    assert_has(&s, "src/daemon/auto_merge.rs", "the code that holds it");
 }
 
 #[test]
