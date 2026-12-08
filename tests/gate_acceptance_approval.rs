@@ -463,9 +463,22 @@ fn an_invalid_record_is_refused() {
     ] {
         let line = format!("acceptance-check: approvable {record}");
         w.log(&[HUMAN, APPROVABLE, &line, "ACCEPTANCE: fail"]);
-        let why = refused(&w.judge(&head).0, "not approvable by section 5");
+        let why = refused(&w.judge(&head).0, "names a record not approvable");
         let path = record.split(' ').nth(1).unwrap();
         assert!(why.contains(path), "{path} not in {why}");
+        // Issue 1132: the refusal states its own order of precedence, and names no document.
+        assert!(!why.contains("docs/"), "a document is named: {why}");
+        let mut rest = why.as_str();
+        for stated in [
+            "a `changed` of scripts/acceptance-check.sh is approvable",
+            "under .github/ or of test infrastructure never is",
+            "only when the test commit declares or changed it",
+            "`ignored` only for a declared Cargo test target",
+        ] {
+            let at = rest.find(stated);
+            let at = at.unwrap_or_else(|| panic!("{stated:?} is not stated in order: {why}"));
+            rest = &rest[at + stated.len()..];
+        }
     }
 }
 
