@@ -6356,6 +6356,7 @@ esac"#,
             cause: "told",
             reason: "the person merges it",
             gate_event: None,
+            after_prs: &[],
         };
         super::super::belt::hand_merge(w, &h, json!({})).unwrap();
     }
