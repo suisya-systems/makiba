@@ -4,7 +4,8 @@
 //! `yes` itself, instead of escalating it to the person, only when all of these hold (`decide`):
 //! the entry names no `edits_tests` and carries no `owner` mark; its task was not dispatched
 //! `design_first`; the task has no design entry makibad answered already; the task's newest design
-//! review round passed with no blocker and no major; that round's note lists the design's files
+//! review round (also one started and not yet answered, Issue 1651) passed with no blocker and no
+//! major; that round's note lists the design's files
 //! in the strict form `Files:` then `- <path>` lines (`files_of`); and none of those files touches
 //! a trust boundary (`touches`), read at the round's base in the project's clone. Anything else
 //! escalates as before.
@@ -27,7 +28,7 @@ use std::process::{Command, Stdio};
 /// The project's trust list, read at a base.
 pub const TRUST_FILE: &str = ".github/trust-paths";
 /// Trust boundaries of every project, whatever its list says.
-const BUILT_IN: &[&str] = &[".github/", ".claude/", ".mcp.json"];
+pub(crate) const BUILT_IN: &[&str] = &[".github/", ".claude/", ".mcp.json"];
 /// Who answers a design entry it approves itself.
 pub const BY: &str = "makibad";
 
@@ -106,7 +107,7 @@ fn overlaps(a: &str, b: &str) -> bool {
 
 /// Whether `path` touches a trust boundary under `list`; `existing_test` says whether `path` is,
 /// or (a folder) holds, an existing test.
-fn touches(path: &str, list: &[String], existing_test: &dyn Fn(&str) -> bool) -> bool {
+pub(crate) fn touches(path: &str, list: &[String], existing_test: &dyn Fn(&str) -> bool) -> bool {
     BUILT_IN.iter().any(|b| overlaps(b, path))
         || list.iter().any(|e| overlaps(e, path))
         || existing_test(path)
@@ -198,6 +199,19 @@ pub fn decide(c: &Connection, repos: &Path, id: i64) -> rusqlite::Result<Option<
     let r = &result["result"];
     let zero = |k: &str| r["findings"][k].as_i64() == Some(0);
     if r["verdict"] != json!("passed") || !zero("blocker") || !zero("major") {
+        return Ok(None);
+    }
+    // Issue 1651: the newest round is the one judged. A round started after the one answered, still
+    // running or cut off, has found nothing yet: the person is asked.
+    let newer: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'codex_round_started'
+           AND json_extract(payload_json, '$.task') = ?1
+           AND json_extract(payload_json, '$.mode') = 'design'
+           AND json_extract(payload_json, '$.round') > ?2)",
+        rusqlite::params![task, r["round"].as_i64()],
+        |row| row.get(0),
+    )?;
+    if newer {
         return Ok(None);
     }
     let Some(note) = args["note"].as_str() else {

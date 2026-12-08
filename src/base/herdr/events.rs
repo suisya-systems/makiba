@@ -351,8 +351,9 @@ fn event_of(
             // A kept terminal is restarted with the machine's shell, not with makibad's program
             // (#560): the program is gone, with no exit code.
             match kind {
-                "finished" | "lost" => t.alive = false,
-                "restarted" => (t.alive, t.exit_code) = (false, None),
+                "finished" => (t.alive, t.replaced) = (false, false),
+                "lost" => t.alive = false,
+                "restarted" => (t.alive, t.replaced, t.exit_code) = (false, true, None),
                 _ => {}
             }
             if !mine(&t, org) {

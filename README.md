@@ -7,16 +7,16 @@ The terminals run on herdr-core, behind one module so that it can be replaced.
 
 To run it on your own repository, follow [Start on your own repository](docs/start-on-your-own-repository.md).
 
-## What 0.3.0 is for
+## What 0.4.0 is for
 
 - One person, on their own Linux or macOS machine, working on their own GitHub repositories. Under Windows, the Linux build runs in WSL.
 - You talk to the secretary in plain words. It writes the Issues, proposes a range of them to work on, and asks you what only you can decide.
-- `makibad` starts one worker per task, each a Claude Code session in a git worktree of its own. A code task is test-first: its first commit is a test that fails, and the fix comes after.
-- No agent pushes or merges by itself. `makibad` pushes a worker's branch, never forced, and lands a pull request only through its gate. The gate needs passed CI at the exact head and the test-first proof (see [docs/acceptance-check.md](docs/acceptance-check.md)).
+- `makibad` starts one worker per task, each a Claude Code session in a git worktree of its own. In a repository with CI, a code task is test-first: its first commit is a test that fails, and the fix comes after.
+- No agent pushes or merges by itself. `makibad` pushes a worker's branch, never forced, and lands a pull request only through its gate. In a repository with CI, the gate needs passed CI at the exact head and the test-first proof (see [docs/acceptance-check.md](docs/acceptance-check.md)). In a repository without CI, or whose workflows only publish, there is no test commit and a pull request lands only when you approve it ([docs/start-on-your-own-repository.md](docs/start-on-your-own-repository.md), section 5).
 - You approve with your own key, from your own shell: a range, a design `makibad` does not approve by itself, and a merge. Under the default merge approval mode, `human`, that is every merge. Under `acceptance` it is only a merge the gate warns about.
 - `makiba setup OWNER/NAME` prepares a repository with one answer.
 
-## What it is not for, at 0.3.0
+## What it is not for, at 0.4.0
 
 - Windows itself: the release targets are `linux-x86_64`, `linux-aarch64`, `macos-aarch64` and `macos-x86_64` ([docs/installing.md](docs/installing.md)).
 - Repositories outside GitHub: a project is always `OWNER/NAME` on github.com.
@@ -29,7 +29,7 @@ To run it on your own repository, follow [Start on your own repository](docs/sta
 - [docs/installing.md](docs/installing.md): install, update, and how a release is checked and made.
 - [docs/goals.md](docs/goals.md): makiba's own goal ledger, an example of the format.
 - [docs/acceptance-check.md](docs/acceptance-check.md): how a pull request proves it is test-first.
-- [docs/design/plan.md](docs/design/plan.md): the plan, and [docs/design/spec.md](docs/design/spec.md): the specification.
+- [makiba-records](https://github.com/suisya-systems/makiba-records/tree/moved-2026-12-08/docs/design): the design documents, kept as dated decision records in their own repository, among them [the plan](https://github.com/suisya-systems/makiba-records/blob/moved-2026-12-08/docs/design/plan.md) and [the specification](https://github.com/suisya-systems/makiba-records/blob/moved-2026-12-08/docs/design/spec.md). A `docs/design/...` path anywhere in this repository names a file there. The code and the tests, not these records, say what makiba does.
 
 ## License
 

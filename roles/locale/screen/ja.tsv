@@ -5,6 +5,11 @@ top.failed	失敗 {n}
 top.unattended	未対応 {n}
 top.running	稼働中・{n} 秒前に更新
 top.stopped	makiba が {n} 分応答なし
+top.updated	{n} 秒前に更新
+age.s	{n} 秒
+age.min	{n} 分
+age.h	{n} 時間
+age.d	{n} 日
 top.display	表示
 col.hand_over	仕事を渡す
 col.progress	進み具合
@@ -19,6 +24,7 @@ range.budget	予算 {m} 件中 {n} 件を使用
 range.total	タスク 計 {n} 件
 range.hold	新しい着手を止める
 range.resume	着手を再開する
+range.resume.replaces	再開すると、まとめて任せた仕事 #{n}（{x}）は終了します。実行中のタスクは、そのまま最後まで進みます。
 range.end	進行中の分で終える
 range.approve	この内容で承認する
 range.change	変更を頼む
@@ -181,7 +187,7 @@ merge.ci.not_read	未確認
 merge.ci.none	CI なし: 動かして確かめたのは作業者だけ
 merge.ci.publish	CI なし: 動かして確かめたのは作業者だけ。承認すると、自動処理は公開するだけと認めたことにもなる
 setup.no_ci	このリポジトリには CI が見つかりませんでした。変更は毎回、別の AI が確認し、あなたが「はい」と答えてから取り込みます。CI の追加は makiba に頼めます。
-setup.publish_only	このリポジトリで見つかった自動処理は、変更を取り込んだ後に動くものだけでした。取り込む前に、別の AI が変更を確認し、あなたに「はい」かを聞きます。「はい」と答えると、自動処理は公開だけを行うと認めたことにもなります。自動処理を書き換える変更は、この方法では取り込めません。CI の追加は makiba に頼めます。
+setup.publish_only	このリポジトリで見つかった自動処理は、変更を取り込んだ後に動くものだけでした。ほかに確認するものがない間は、取り込む前に、別の AI が変更を確認し、あなたに「はい」かを聞きます。「はい」と答えると、自動処理は公開だけを行うと認めたことにもなります。自動処理を書き換える変更は、この方法では取り込めません。CI の追加は makiba に頼めます。
 merge.review.passed	レビュー合格: {a}、{b}、{c}
 merge.review.found	レビュー指摘: {a}、{b}、{c}
 merge.review.passed_only	レビュー合格
@@ -190,6 +196,11 @@ merge.review.none	レビューなし
 merge.review.stale	レビューは以前のコミットのもの
 merge.review.not_established	レビューの結果なし
 merge.review.not_read	レビュー未確認
+pr.open.review	作成時点: {s}
+pr.open.found	レビュー指摘
+pr.open.counts	（読み手: {r}、blocker {b}、major {m}、minor {n}）
+pr.open.messages	作成時点のコミットメッセージ:
+pr.open.cut	（以下省略）
 merge.blocker.one	ブロッカー {n}
 merge.blocker.many	ブロッカー {n}
 merge.major.one	メジャー {n}
@@ -275,11 +286,16 @@ own.spent_hours.if_yes	窓口が残りの案を作り、あなたの承認を求
 own.spent_hours.if_no	指示があるまで、残りは取り込みません。
 own.spent_hours.recommend	推奨はありません。
 own.spent_hours.why	上限はあなたが決めたもので、広げられるのはあなただけです。
-own.pause.question	makiba は、まとめて任せた仕事 #{n} で新しいタスクを始めるのを止めました（理由は背景にあります）。実行中のタスクは続きます。新しいタスクの開始を再開しますか?
-own.pause.if_yes	回答だけでは再開しません。ご自身で {cmd} を実行してください。
-own.pause.if_no	そのコマンドを実行するか、この仕事を終了するまで、新しいタスクは始まりません。
-own.pause.recommend	推奨はありません。
-own.pause.why	止まった原因が解消したかを判断できるのは、あなただけです。
+own.pause_gate.question	マージ前の確認で 2 件続けて不合格になったため、makiba は、まとめて任せた仕事 #{n} で新しいタスクを始めるのを止めました。実行中のタスクは続きます。新しいタスクの開始を再開しますか?
+own.pause_gate.if_yes	回答だけでは再開しません。ご自身で {cmd} を実行してください。
+own.pause_gate.if_no	そのコマンドを実行するか、この仕事を終了するまで、新しいタスクは始まりません。
+own.pause_gate.recommend	推奨はありません。
+own.pause_gate.why	止まった原因が解消したかを判断できるのは、あなただけです。
+own.pause_launch.question	タスクの起動に 2 回続けて失敗したため、makiba は、まとめて任せた仕事 #{n} で新しいタスクを始めるのを止めました。実行中のタスクは続きます。新しいタスクの開始を再開しますか?
+own.pause_launch.if_yes	回答だけでは再開しません。ご自身で {cmd} を実行してください。
+own.pause_launch.if_no	そのコマンドを実行するか、この仕事を終了するまで、新しいタスクは始まりません。
+own.pause_launch.recommend	推奨はありません。
+own.pause_launch.why	止まった原因が解消したかを判断できるのは、あなただけです。
 own.fixes.question	変更 {pr} の修正回数が、あなたの決めた上限に達しました。作業を続けますか?
 own.fixes.if_yes	作業を続けます。同じ回数の修正が重なると、また確認します。
 own.fixes.if_no	窓口がタスクを打ち切るか、あなたが変更を引き取ります。
@@ -290,12 +306,12 @@ own.gate_read.if_yes	窓口が後でもう一度マージを依頼します。
 own.gate_read.if_no	そのまま待ちます。ご自身で GitHub でマージするか、閉じてください。
 own.gate_read.recommend	はい。
 own.gate_read.why	読み取りの失敗は、変更の良し悪しを示すものではありません。
-own.gate.question	マージ前の確認で {pr} は不合格でした（理由は背景にあります）。このまま取り込みますか?
+own.gate.question	マージ前の確認で {pr} は不合格でした（理由は下に示します）。このまま取り込みますか?
 own.gate.if_yes	回答だけではマージされません。ご自身で GitHub でマージしてください。
 own.gate.if_no	窓口が修正に差し戻し、直ったものを改めて確認します。
 own.gate.recommend	いいえ。
 own.gate.why	原因がなくなるまで、不合格のままです。
-own.gate_pass.question	マージ前の確認で {pr} は不合格でした（理由は背景にあります）。このまま取り込みますか?
+own.gate_pass.question	マージ前の確認で {pr} は不合格でした（理由は下に示します）。このまま取り込みますか?
 own.gate_pass.if_yes	回答だけでは通りません。ご自身で makiba pass {id} を実行してください。窓口がもう一度マージを依頼し、その一回だけ通ります。
 own.gate_pass.if_no	窓口が修正に差し戻し、直ったものを改めて確認します。
 own.gate_pass.recommend	いいえ。
@@ -330,14 +346,24 @@ own.auto_again.if_yes	窓口が新しいタスクを始め、このタスクを�
 own.auto_again.if_no	作業を残したまま、タスクは止まったままになります。
 own.auto_again.recommend	推奨はありません。
 own.auto_again.why	止められた理由は、makiba には分かりません。
+own.auto_secretary.question	窓口の操作を、Claude Code の安全確認が止めました（全文は下にあります）。同じ操作をもう一度試しますか?
+own.auto_secretary.if_yes	同じ操作を一回だけ試します。安全確認が改めて判断するため、また止まることがあります。
+own.auto_secretary.if_no	窓口はこの操作を試しません。
+own.auto_secretary.recommend	推奨はありません。
+own.auto_secretary.why	止められた理由は、makiba には分かりません。
+own.auto_secretary_again.question	窓口の同じ操作が、Claude Code の安全確認で再び止められました（全文は下にあります）。もう試しません。ご自身で行いますか?
+own.auto_secretary_again.if_yes	窓口は実行せず、あなたに任せます。権限は変わりません。
+own.auto_secretary_again.if_no	この操作は行われません。
+own.auto_secretary_again.recommend	推奨はありません。
+own.auto_secretary_again.why	止められた理由は、makiba には分かりません。
 own.permission.question	作業者が、作業中の一つの操作について許可を求めています（タスク {task}）。操作の内容はここには出ません。先に、その作業者の端末で要求の全文を確認してください。許可しますか?
 own.permission.if_yes	その操作を今回だけ許可します。それまでに要求が変わっていれば、何も押されません。
 own.permission.if_no	要求を取り消すキーを押します。その後の作業者の動きは、makiba は確認しません。それまでに要求が変わっていれば、何も押されません。
 own.permission.recommend	推奨はありません。
 own.permission.why	操作が安全かどうかは、makiba は判断しません。
 own.permission_unknown.question	作業者の端末に、makiba が対応していない形の許可の確認が出ています（タスク {task}）。ここで「はい」「いいえ」を答えても、確認への回答にはなりません。その作業者の端末で全文を読み、そこでご自身で答えてください。
-own.permission_unknown.if_yes	何も押されません。回答は作業者へのメッセージになるだけで、この質問は一覧から消え、確認は残ります。
-own.permission_unknown.if_no	「はい」と同じで、何も押されません。この質問は一覧から消え、作業者は待ち続けます。
+own.permission_unknown.if_yes	受け付けません。何も押されず、何も送られません。この質問は、作業者がその確認で待たなくなるまで一覧に残ります。
+own.permission_unknown.if_no	「はい」と同じで、受け付けません。
 own.permission_unknown.recommend	ここでは、どちらも答えないでください。
 own.permission_unknown.why	makiba がキーを押すのは、形が分かる確認だけです。
 setup.approve	このリポジトリを承認
@@ -346,6 +372,7 @@ setup.host.npm	{path} がここからパッケージを取得します({n}件)
 setup.host.crates	{path} が crates.io を使います
 setup.host.git	{path} がここからソースコードを取得します
 setup.host.rustup	{path} が指定する Rust ツールチェーンをここから取得します
+setup.note.secretary	窓口の依頼で makiba が読み取った内容です
 setup.note.register	{repo} をプロジェクト {x} として登録し、このマシンに複製します
 setup.note.registered	{repo} は登録済みのプロジェクト {x} です
 setup.note.kept	許可済みの接続先はそのまま残ります: {x}
@@ -368,7 +395,7 @@ own.merge_sign.if_no	何もマージされません。窓口には、指示が�
 own.merge_sign.if_no_screen	何もマージされません。窓口には、指示がない限りこのバージョンについて改めて尋ねないよう伝えます。
 own.hand.question	{pr} はご自身で GitHub でマージしてください。
 own.hand.if_yes	マージすれば自動で次に進みます。
-own.hand.if_no	何もマージされません。この依頼には回答できません。この変更を取り込まない場合は、窓口に伝えてください。
+own.hand.if_no	この変更を取り込まない場合は、窓口に伝えてください。
 # Issue 1583: the update of makiba.
 update.button	最新リリースに更新
 update.confirm	makiba はいったん終了して起動し直します。進行中の作業は一時中断し、そのあと再開します。
@@ -382,3 +409,26 @@ update.done	更新が完了しました。
 update.failed	更新できませんでした:
 update.check_failed	入力を確認できませんでした:
 update.mismatch	入力が {id} と違うため、何もしていません。
+# Issue 1673: the words of an answer's confirmation.
+answer.confirm.line_yes	判断待ち {id} に「はい」と回答
+answer.confirm.line_no	判断待ち {id} に「いいえ」と回答
+answer.confirm.recommended_yes	おすすめ: はい
+answer.confirm.recommended_no	おすすめ: いいえ
+answer.confirm.note	メモ（任意）
+answer.confirm.note_sent	一緒に送るメモ: {text}
+answer.confirm.note_refused	このメモは送れません。1 行で書き、先頭を「-」にしないでください。
+answer.confirm.cancel	キャンセル
+answer.confirm.send_yes	「はい」を送る
+answer.confirm.send_no	「いいえ」を送る
+answer.confirm.card_yes	はいと答える
+answer.confirm.card_no	いいえと答える
+answer.confirm.running	判断待ち {id} に回答しています…
+answer.confirm.ok_yes	判断待ち {id} に「はい」と回答しました。
+answer.confirm.ok_no	判断待ち {id} に「いいえ」と回答しました。
+answer.confirm.failed	回答できませんでした: {text}
+# Issue 1678: the button that dismisses an outcome line.
+outcome.dismiss	閉じる
+phase.early	段階: 初期
+phase.stable	段階: 安定
+unseen.count	あとで見る {n} 件
+unseen.mark	見たことにする

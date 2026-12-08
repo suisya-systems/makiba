@@ -1,7 +1,7 @@
 //! The lines and steps makiba keeps (Issue 1127, slice 1 of Issue 1114): what must not happen
 //! (lines L-K and L-N) and the steps decided for a task or a range (S-), each with a statement
 //! and what holds it outside the agent. The prose of each row (its history, known limits and
-//! choices) stays in docs/design/lines.md and docs/design/lines/ for now.
+//! choices) is in the records repository, under docs/design/lines.md and docs/design/lines/.
 //!
 //! An [`Id`] can be made only here, one constant per entry, so a hook that names an id this
 //! registry does not hold does not compile.
@@ -134,6 +134,8 @@ ids! {
     S_19 = Step 19,
     S_20 = Step 20,
     S_21 = Step 21,
+    S_22 = Step 22,
+    S_23 = Step 23,
 }
 
 /// What holds a line or a step.
@@ -281,6 +283,11 @@ pub const ENTRIES: &[Entry] = &[
             },
             Holder::Test {
                 file: "tests/push_verb.rs",
+                func: None,
+            },
+            // Issue 1575: the pull request opened after a first push, one attempt a branch.
+            Holder::Test {
+                file: "tests/push_opens_pr.rs",
                 func: None,
             },
             Holder::Test {
@@ -1226,11 +1233,15 @@ pub const ENTRIES: &[Entry] = &[
     },
     Entry {
         id: S_4,
-        statement: "A task whose brief asks for a design has it reviewed once before code.",
+        statement: "A task whose brief asks for a design has it reviewed before code, again after each Blocker or Major, three rounds without asking.",
         holders: &[
             Holder::Test {
                 file: "tests/review_gate.rs",
                 func: Some("a_review_over_the_allowance_is_refused_and_recorded"),
+            },
+            Holder::Test {
+                file: "tests/design_rounds_1651.rs",
+                func: Some("three_design_rounds_run_without_asking_and_a_fourth_does_not"),
             },
             Holder::Open(None),
         ],
@@ -1298,6 +1309,10 @@ pub const ENTRIES: &[Entry] = &[
             },
             Holder::Test {
                 file: "tests/gate_test_commit_edits_existing.rs",
+                func: None,
+            },
+            Holder::Test {
+                file: "tests/phase_setting_1535.rs",
                 func: None,
             },
         ],
@@ -1452,6 +1467,48 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/worker_rm_option_d.rs",
                 func: Some(
                     "a_quoted_shell_or_eval_body_passes_and_the_commands_own_words_are_refused",
+                ),
+            },
+        ],
+    },
+    Entry {
+        id: S_22,
+        statement: "A diff review goes past 5 rounds only with the person's yes.",
+        holders: &[
+            Holder::Test {
+                file: "tests/review_cap_1394.rs",
+                func: Some("the_secretary_raises_to_five_alone_and_not_past_it_without_an_entry"),
+            },
+            Holder::Test {
+                file: "tests/review_cap_1394.rs",
+                func: Some("only_the_persons_yes_of_the_same_task_for_that_many_passes_the_cap"),
+            },
+            Holder::Test {
+                file: "tests/review_cap_1394.rs",
+                func: Some("an_entry_whose_question_does_not_name_its_rounds_is_refused"),
+            },
+            Holder::Test {
+                file: "tests/review_cap_1394.rs",
+                func: Some("no_sixth_round_starts_without_the_persons_yes"),
+            },
+        ],
+    },
+    Entry {
+        id: S_23,
+        statement: "A design review goes past 3 rounds only with the person's yes.",
+        holders: &[
+            Holder::Test {
+                file: "tests/design_rounds_1651.rs",
+                func: Some("only_the_persons_yes_to_design_rounds_opens_a_fourth"),
+            },
+            Holder::Test {
+                file: "tests/design_rounds_1651.rs",
+                func: Some("a_question_for_more_design_rounds_says_what_it_asks"),
+            },
+            Holder::Test {
+                file: "tests/design_rounds_1651.rs",
+                func: Some(
+                    "an_older_design_allowance_past_three_counts_only_with_the_persons_word",
                 ),
             },
         ],

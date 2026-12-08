@@ -3,6 +3,8 @@
 //! the failed-launch notice says what was seen, the terminal's name and address, and what ends it.
 //!
 //! The daemon runs in this process on `Local` with the test agent, as tests/curator.rs.
+//!
+//! Guards incident I-18.
 
 mod common;
 

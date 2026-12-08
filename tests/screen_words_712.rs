@@ -6,8 +6,6 @@
 use makiba::screen::{self, Words};
 use serde_json::{Value, json};
 
-const SCREEN_MD: &str = include_str!("../docs/design/screen.md");
-
 /// 2026-11-24T10:00:00Z in milliseconds.
 const NOW_MS: i64 = 1_795_514_400_000;
 
@@ -83,23 +81,4 @@ fn t2_a_goal_clause_unreadable_entry_is_shown_by_its_word_not_its_kind() {
     let (_, en, ja) = WORDS[1];
     assert_eq!(not_ready_words("en", "dependency_unreadable"), en);
     assert_eq!(not_ready_words("ja", "dependency_unreadable"), ja);
-}
-
-#[test]
-fn t3_screen_md_section_2_4_has_a_row_for_each_key() {
-    let start = SCREEN_MD
-        .find("### 2.4")
-        .expect("screen.md has section 2.4");
-    let end = start
-        + SCREEN_MD[start..]
-            .find("### 2.5")
-            .expect("screen.md has section 2.5 after 2.4");
-    let section = &SCREEN_MD[start..end];
-    for (key, want_en, _) in WORDS {
-        let row = format!("| `{key}` | {want_en} |");
-        assert!(
-            section.lines().any(|l| l.starts_with(&row)),
-            "no row {row} in screen.md section 2.4"
-        );
-    }
 }

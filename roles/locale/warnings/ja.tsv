@@ -1,0 +1,23 @@
+# The merge gate's warnings in Japanese (Issue 1603), the owner's yes with the design.
+warning.review_none	{head} のレビュー: なし（差分レビューは実行されていません）
+warning.review_blockers	{head} のレビュー: {reader} は合格としましたが、ブロッカーが {n} 件見つかっています
+warning.review_not_established	{head} のレビュー: 結果が出ていません（{reason}）
+warning.tests_edited	テストコミットより前からあるテストが書き換えられています（テストコミットの後に宣言なしで、またはテストコミット自体で）: {files}
+warning.helpers_changed	テストコミットの後でテストの補助ファイルが変わっています。直したのか弱めたのかは、規則では見分けられません: {files}
+warning.merged_tests	宣言したテストが、最新コミットではテストコミットとベースを git が衝突なく統合した内容になっています: {files}
+warning.acceptance_ask	受け入れチェックは、この変更の性質上かならず失敗します: {records}
+warning.acceptance_approved	受け入れチェックが変更の性質上失敗することは、確認事項 {id} で承認済みです: {records}
+warning.no_ci	このリポジトリには CI がありません。この変更を動かしたのはワーカーだけです
+warning.no_ci_publish	取り込む前にこの変更を確かめたものはありません。動かしたのはワーカーだけです。承認すると、このリポジトリの自動処理は公開するだけだと認めることにもなります（{files}）
+warning.order	{pr} は {paths} を変えます（tests/ への検査を増やすか厳しくする可能性があります）。未マージのプルリクエストに、宣言したテストをもう変えられないテストコミットがあります
+warning.order.waits	#{n}（タスク {task}、テストコミット {commit}: {files}）
+warning.order.unread	#{n}（タスク {task}: {why}）
+warning.order.unread_lead	読めなかったので、待っているものとして扱います
+warning.order.mutual	{list} も検査を増やすかもしれません。互いに待ち合うので、順番はあなたが決めます
+warning.range_mode	承認済み作業 #{id} はマージ承認の設定 {approved} で承認されましたが、今の設定は {mode} です
+warning.safety_list	このプルリクエストは安全テストの一覧（{file}）を変えています
+warning.more	ほか {n} 件
+warning.at.test_commit	テストコミット
+warning.at.base	ベース
+warning.at.head	最新コミット
+warning.at.none	なし

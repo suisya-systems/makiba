@@ -405,17 +405,24 @@ fn waiting(w: &StateWriter) -> Result<Vec<Waiting>> {
 }
 
 /// The entries due under the setting `since`: waiting for the person, never called, fewer than
-/// `TRIES` failures under it, the newest of them at least `retry` old.
+/// `TRIES` failures under it, the newest of them at least `retry` old. A hand-merge request whose
+/// pull request is with GitHub is not due (Issue 1585); it is asked only when something is due, so
+/// an idle tick reads nothing more.
 fn due(w: &StateWriter, since: i64, retry: Duration) -> Result<Vec<Waiting>> {
     let records = records(w, since, retry)?;
-    Ok(waiting(w)?
+    let mut due: Vec<Waiting> = waiting(w)?
         .into_iter()
         .filter(|e| {
             records
                 .get(&e.id)
                 .is_none_or(|r| !r.called && r.failures < TRIES && !r.recent)
         })
-        .collect())
+        .collect();
+    if !due.is_empty() {
+        let held = super::door::with_github(w.conn())?;
+        due.retain(|e| !held.contains(&e.id));
+    }
+    Ok(due)
 }
 
 /// A call whose process runs.

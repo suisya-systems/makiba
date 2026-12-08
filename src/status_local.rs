@@ -6,9 +6,30 @@
 use crate::pending::PendingContext;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
+
+/// The ranges that resuming `range` replaces, from `status`'s `ranges[]`: the other active and
+/// paused ranges of its project and lane kind, each with its status, active first and then by id,
+/// as the door's `others_live` orders them. Read by `range resume`'s preview and by the screen's
+/// card (Issue 1676).
+pub fn replaced_by_resume(status: &Value, range: &Value) -> Vec<(i64, &'static str)> {
+    let mut live: Vec<(bool, i64)> = status["ranges"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["project"] == range["project"] && r["id"] != range["id"])
+        .filter(|r| r["lane"] == range["lane"])
+        .filter(|r| r["status"] == "active" || r["status"] == "paused")
+        .filter_map(|r| r["id"].as_i64().map(|n| (r["status"] != "active", n)))
+        .collect();
+    live.sort();
+    live.into_iter()
+        .map(|(paused, n)| (n, if paused { "paused" } else { "active" }))
+        .collect()
+}
 
 /// A heartbeat older than this means `makibad` is not running.
 pub const STALE: Duration = Duration::from_secs(30);
@@ -180,11 +201,25 @@ fn merge_entry_context(path: &Path, id: i64) -> Result<PendingContext, EntryErro
 }
 
 /// `merge_entry_text` of this organization's `state.db`, and the SHA-256 of that text, which
-/// `makiba merge approve` sends as `shown` (Issue 432).
-pub fn merge_entry_here(id: i64) -> Result<(String, String), EntryError> {
-    let text = merge_entry_text(&crate::daemon::state_dir().join("state.db"), id)?;
+/// `makiba merge approve` sends as `shown` (Issue 432). With them, from the same read of the
+/// entry, its warnings in `lang` (Issue 1603): empty when none is worded other than the English
+/// the text holds.
+pub fn merge_entry_here(id: i64, lang: &str) -> Result<(String, String, Vec<String>), EntryError> {
+    let context = merge_entry_context(&crate::daemon::state_dir().join("state.db"), id)?;
+    let text = context
+        .text()
+        .map(String::from)
+        .ok_or_else(|| EntryError::Refused(format!("pending merge entry {id} holds no text")))?;
     let sum = crate::daemon::door::sha256_hex(&text);
-    Ok((text, sum))
+    let warnings = context.warnings();
+    let english: Vec<&str> = warnings.iter().map(String::as_str).collect();
+    let mut lines = context.warning_parts().map_or_else(Vec::new, |parts| {
+        crate::warning_words::lines(lang, &english, parts)
+    });
+    if lines == warnings {
+        lines.clear();
+    }
+    Ok((text, sum, lines))
 }
 
 /// The `pass` object of the open or escalated pending entry `id` in the `state.db` at `path`,
@@ -282,8 +317,19 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
             let hosts = crate::daemon::hosts_of(&conn, &slug).unwrap_or_default();
             let goal = ledger(&conn, repo.as_deref());
             let checks = crate::daemon::required_checks::surface(&conn, &slug);
-            json!({"slug": slug, "repo": repo, "default_branch": branch, "network_hosts": hosts.join(","),
-                   "goal_ledger": goal, "required_checks": checks})
+            let set = crate::daemon::gate::set_mode(&conn, &slug).unwrap_or_default();
+            // Issue 1547: null while makibad's mode is not known, as the drafts below.
+            let effective = mode.as_deref().map(|m| set.unwrap_or(m));
+            let mut project = json!({"slug": slug, "repo": repo, "default_branch": branch,
+                "network_hosts": hosts.join(","), "goal_ledger": goal, "required_checks": checks,
+                "merge_approval_mode": effective, "merge_approval_mode_set": set,
+                "phase": crate::daemon::door::project_phase(&conn, &slug).unwrap_or_default()});
+            // Issue 1545: absent when there is nothing the person has not looked at.
+            let unseen = crate::daemon::door::phase_unseen(&conn, &slug).unwrap_or_default();
+            if !unseen.is_empty() {
+                project["unseen"] = unseen.into();
+            }
+            project
         })
         .collect();
     let sql = |e: rusqlite::Error| format!("cannot read {}: {e}", path.display());
@@ -300,11 +346,14 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
         "pull_requests": prs,
         "pull_request_history": pr_history});
     let mut ranges = crate::daemon::belt::read_ranges(&conn).map_err(sql)?;
-    // Issue 326: a draft shows the mode approving it now would fix, the one this reader knows as
-    // `makibad`'s (the same value as `merge_approval_mode`); every other range shows none.
+    // Issue 326: a draft shows the mode approving it now would fix, its project's (Issue 1547);
+    // every other range shows none.
     for r in &mut ranges {
         r["approves_under"] = if r["status"] == "proposed" {
-            json!(mode)
+            v["projects"]
+                .as_array()
+                .and_then(|a| a.iter().find(|p| p["slug"] == r["project"]))
+                .map_or_else(|| json!(mode), |p| p["merge_approval_mode"].clone())
         } else {
             Value::Null
         };
@@ -323,6 +372,7 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
     let (version, can_upgrade) = recorded_upgrade(&conn);
     v["makibad"]["version"] = json!(version);
     v["makibad"]["can_upgrade"] = json!(can_upgrade);
+    v["makibad"]["latest_release"] = json!(recorded_release(&conn));
     Mask::new(&conn).value(&mut v);
     Ok(v)
 }
@@ -439,6 +489,23 @@ fn recorded_upgrade(conn: &Connection) -> (Option<String>, bool) {
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
     .unwrap_or((None, false))
+}
+
+/// The newest release the `makibad` of the dispatcher row has read (Issue 1588), as its newest
+/// `release_read` at or after that row's start recorded it; none when it recorded none, or its
+/// last read gave no version.
+fn recorded_release(conn: &Connection) -> Option<String> {
+    conn.query_row(
+        "SELECT json_extract(e.payload_json, '$.version')
+         FROM events e JOIN dispatcher d ON d.id = 1
+         WHERE e.kind = 'release_read'
+           AND json_extract(e.payload_json, '$.pid') = d.pid
+           AND e.occurred_at >= d.started_at
+         ORDER BY e.id DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap_or(None)
 }
 
 /// The commit the `makibad` of the dispatcher row was built from, as its newest
@@ -875,10 +942,12 @@ fn owner_name(url: &str) -> Option<String> {
 }
 
 /// The open and escalated entries. An entry made from a screen (`prompt_text`) shows the first
-/// line of its question only: the screen may hold a message between two agents.
+/// line of its question only: the screen may hold a message between two agents. A hand-merge
+/// request whose pull request is with GitHub is left out (Issue 1585, `door::with_github`).
 fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
     // Issue 1414: the payload of the `acceptance_gate` event a merge entry's context names
     // (`gate_event`); `context_json` has no CHECK, so it is read only when it is valid JSON.
+    let held = json!(crate::daemon::door::with_github(conn)?).to_string();
     let mut out = rows(
         conn,
         "SELECT p.id, r.task_id, p.kind, p.question, p.status, p.created_at,
@@ -894,8 +963,10 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
                 END AS issue_title
          FROM pending p LEFT JOIN runs r ON r.id = p.run_id
          LEFT JOIN projects j ON j.id = r.project_id
-         WHERE p.status IN ('open', 'escalated') ORDER BY p.id",
-        [],
+         WHERE p.status IN ('open', 'escalated')
+           AND p.id NOT IN (SELECT value FROM json_each(?1))
+         ORDER BY p.id",
+        [held],
     )?;
     // Issue 1533: the words of the questions makibad wrote itself, in the person's language.
     let language = crate::daemon::language::conversation_language(conn)?;
@@ -956,6 +1027,10 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
                    "head": parsed.head(), "method": parsed.method(),
                    "reason": parsed.reason(),
                    "warnings": parsed.warnings(), "approval": parsed.approval()});
+            // Issue 1603: what the screen words the warnings from; no key when none is kept.
+            if let Some(parts) = parsed.warning_parts() {
+                merge["warning_parts"] = parts.clone();
+            }
             merge_gate(conn, &parsed, &gate, &mut merge)?;
             merge
         } else {
@@ -1649,6 +1724,34 @@ fn next_text(conn: &Connection) -> String {
     line
 }
 
+/// `text` as the time events are stamped with, `None` when it is no date or date and time (UTC
+/// unless it says), as `pending count` reads its bounds.
+pub fn period_bound(path: &Path, text: &str) -> Result<Option<String>, String> {
+    open(path)?
+        .query_row(
+            "SELECT CASE WHEN ?1 GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+               THEN strftime('%Y-%m-%dT%H:%M:%fZ', ?1) END",
+            [text],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))
+}
+
+/// What each pending entry of `ids` was answered: its answer, `withdrawn`, or `waiting`.
+pub fn stop_answers(path: &Path, ids: &[i64]) -> Result<BTreeMap<i64, String>, String> {
+    let conn = open(path)?;
+    let read = || -> rusqlite::Result<BTreeMap<i64, String>> {
+        conn.prepare(
+            "SELECT id, CASE status WHEN 'answered' THEN coalesce(answer, '-')
+                          WHEN 'withdrawn' THEN 'withdrawn' ELSE 'waiting' END
+             FROM pending WHERE id IN (SELECT value FROM json_each(?1))",
+        )?
+        .query_map([json!(ids).to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
+    };
+    read().map_err(|e| format!("cannot read {}: {e}", path.display()))
+}
+
 /// How many events `events` returns when not told, and at most.
 const EVENTS_LIMIT: u32 = 100;
 const EVENTS_MAX: u32 = 1000;
@@ -1865,6 +1968,12 @@ fn projects_text(conn: &Connection) -> String {
             None => text.push_str(&format!(
                 "  {slug}: repository not recorded (network hosts: {hosts}; {goal})\n"
             )),
+        }
+        // Issue 1547: only for a project the person set.
+        if let Ok(Some(m)) = crate::daemon::gate::set_mode(conn, &slug) {
+            text.push_str(&format!(
+                "    merge approval mode: {m} (the project's setting)\n"
+            ));
         }
         // Issue 621: only when the branch's required checks differ from the expected set.
         let checks = crate::daemon::required_checks::surface(conn, &slug);

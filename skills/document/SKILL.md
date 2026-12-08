@@ -33,4 +33,4 @@ When the maker reports done, do not close it yet. mcp__makiba__dispatch a second
 
 ## 4. Hand it over
 
-Only now tell the person the result: the path of each file in the maker's `out/`, a short summary, and anything left open. Then save a raw note if either worker's report had one (the curate skill), run the retro skill, and close both workers with mcp__makiba__close. `out/` stays after the close.
+Only now tell the person the result: the path of each file in the maker's `out/`, a short summary, and anything left open. Then save a raw note if either worker's report had one (the curate skill), and close both workers with mcp__makiba__close. `out/` stays after the close.

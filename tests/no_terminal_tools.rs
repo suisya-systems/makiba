@@ -3,7 +3,7 @@
 //! - No file under `skills/` or `roles/` names the base's command or a pane tool. The role
 //!   settings (`roles/<role>/settings.json`) are exempt: they are the deny rules for the base's
 //!   command and folders, so they must name them (M4-1; the comment on Issue 44).
-//! - Every tool or command a skill names is a verb of the table in spec section 12. A skill names
+//! - Every tool or command a skill names is a verb of `spec::VERBS`. A skill names
 //!   a tool in one of three forms, and only these count as names; any other word is prose:
 //!   `mcp__<server>__<tool>` (the server must be `makiba`), `` `makiba <verb>` `` (the person's
 //!   command) and `` `<tool>` tool``. The mailbox tools of the systems makiba replaces
@@ -11,19 +11,19 @@
 //! - The secretary's rules say when to send `typed` and that it never goes to the secretary
 //!   (spec section 7), and keep the two wrapper sentences of spec section 8.
 
+use makiba::spec::{VERBS, VerbSpec};
 use regex::Regex;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// The skills this Issue builds.
-const SKILLS: [&str; 8] = [
+const SKILLS: [&str; 7] = [
     "delegate",
     "escalation",
     "pull-request",
     "issue",
     "update-branch",
     "curate",
-    "retro",
     "document",
 ];
 
@@ -108,31 +108,19 @@ fn scan(base: &Path) -> Vec<String> {
     found
 }
 
-/// The verb table of spec section 12, one file per verb in `docs/design/spec/verbs/` (Issue 586):
-/// (the verbs of the command, the tools for agents).
+/// (the verbs of the command, the tools for agents), from `spec::VERBS` (Issue 1129).
 fn verb_table() -> (BTreeSet<String>, BTreeSet<String>) {
-    let dir = root().join("docs/design/spec/verbs");
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|x| x == "md"))
-        .collect();
-    paths.sort();
-    let text: String = paths.iter().map(|p| read(p) + "\n").collect();
-    let tick = Regex::new(r"^`([a-z]+)`").unwrap();
-    let (mut verbs, mut tools) = (BTreeSet::new(), BTreeSet::new());
-    for line in text.lines().filter(|l| l.starts_with("| ")) {
-        let cells: Vec<&str> = line.trim_matches('|').split(" | ").map(str::trim).collect();
-        if let Some(c) = tick.captures(cells[0]) {
-            verbs.insert(c[1].to_string());
-        }
-        if let Some(c) = tick.captures(cells[cells.len() - 1]) {
-            tools.insert(c[1].to_string());
-        }
-    }
+    let named = |keep: fn(&VerbSpec) -> bool| -> BTreeSet<String> {
+        VERBS
+            .iter()
+            .filter(|e| keep(e))
+            .map(|e| e.verb.as_str().to_string())
+            .collect()
+    };
+    let (verbs, tools) = (named(|e| !e.forms.is_empty()), named(|e| e.tool));
     assert!(
         verbs.contains("dispatch") && tools.contains("inbox"),
-        "section 12's table not read"
+        "spec::VERBS not read"
     );
     (verbs, tools)
 }

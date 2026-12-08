@@ -12,9 +12,9 @@
 //! fetched, LFS content is not downloaded, and only https and ssh are allowed. The request names
 //! `OWNER/NAME` only; `makibad` builds the URL.
 //!
-//! The first registration of a repository whose default branch holds no CI file puts in that
-//! notice the words the secretary tells the person (Issue 1537), unless `setup` has told them
-//! (`ci_reported`).
+//! The first registration of a repository whose default branch holds no CI file (Issue 1537), or
+//! whose workflows only publish (Issue 1596), puts in that notice the words the secretary tells the
+//! person, unless `setup` has told them (`ci_reported`).
 
 use super::door::Response;
 use crate::db::Result;
@@ -246,6 +246,8 @@ struct Job {
     repo: String,
     /// `setup` sent it, having told the person about CI itself.
     ci_reported: bool,
+    /// A command `setup`: a preparation the secretary asked for (Issue 1584), not a fetch.
+    prepare: bool,
     cancel: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     rx: Receiver<std::result::Result<Value, DoorError>>,
@@ -296,17 +298,21 @@ impl Projects {
             };
             let mut job = self.jobs.remove(i);
             job.stop();
-            finish(w, &job, r)?;
+            if job.prepare {
+                finish_prepare(w, &job, r)?;
+            } else {
+                finish(w, &job, r)?;
+            }
         }
-        let rows: Vec<(i64, String)> = {
+        let rows: Vec<(i64, String, String)> = {
             let mut st = w.conn().prepare(
-                "SELECT id, args_json FROM commands
-                 WHERE verb = 'project' AND status = 'accepted' ORDER BY id",
+                "SELECT id, verb, args_json FROM commands
+                 WHERE verb IN ('project', 'setup') AND status = 'accepted' ORDER BY id",
             )?;
-            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<std::result::Result<_, _>>()?
         };
-        for (id, args) in rows {
+        for (id, verb, args) in rows {
             if self.jobs.iter().any(|j| j.id == id) {
                 continue;
             }
@@ -315,7 +321,18 @@ impl Projects {
             let repo = args["repo"].as_str().unwrap_or_default().to_string();
             let cancel = Arc::new(AtomicBool::new(false));
             let (tx, rx) = channel();
-            let handle = {
+            let prepare = verb == "setup";
+            let handle = if prepare {
+                let known = Known::read(w, args["slug"].as_str(), &repo)?;
+                let asked = args["slug"].as_str().map(String::from);
+                let (gh, repo, cancel) = (self.gh.clone(), repo.clone(), Arc::clone(&cancel));
+                std::thread::spawn(move || {
+                    let r = read_for_secretary(&gh, &repo, asked.as_deref(), &known, &cancel);
+                    if !cancel.load(Ordering::SeqCst) {
+                        let _ = tx.send(r);
+                    }
+                })
+            } else {
                 let (repos, url, gh) = (self.repos.clone(), self.url.clone(), self.gh.clone());
                 let (slug, repo, cancel) = (slug.clone(), repo.clone(), Arc::clone(&cancel));
                 std::thread::spawn(move || {
@@ -330,6 +347,7 @@ impl Projects {
                 slug,
                 repo,
                 ci_reported: args["ci_reported"] == json!(true),
+                prepare,
                 cancel,
                 handle: Some(handle),
                 rx,
@@ -362,15 +380,27 @@ fn finish(w: &StateWriter, job: &Job, r: std::result::Result<Value, DoorError>) 
                     [&job.slug],
                     |r| r.get(0),
                 )?;
-                let no_ci = if first && !job.ci_reported && v["no_ci"] == json!(true) {
-                    let lang = super::language::conversation_language(w.conn())?;
-                    let words = crate::words::Words::new(lang.as_deref().unwrap_or("en"));
-                    format!(
-                        " Its default branch holds no CI file and this is its first registration. Tell the person once, in these words: {}",
-                        words.get("setup.no_ci")
-                    )
+                // The two exclude each other: only a repository with a workflow only publishes.
+                let found = if v["no_ci"] == json!(true) {
+                    Some(("Its default branch holds no CI file", "setup.no_ci"))
+                } else if v["publish_only"] == json!(true) {
+                    Some((
+                        "The workflows of its default branch start only once a change is in",
+                        "setup.publish_only",
+                    ))
                 } else {
-                    String::new()
+                    None
+                };
+                let tell = match found.filter(|_| first && !job.ci_reported) {
+                    Some((what, word)) => {
+                        let lang = super::language::conversation_language(w.conn())?;
+                        let words = crate::words::Words::new(lang.as_deref().unwrap_or("en"));
+                        format!(
+                            " {what} and this is its first registration. Tell the person once, in these words: {}",
+                            words.get(word)
+                        )
+                    }
+                    None => String::new(),
                 };
                 w.ensure_project(&job.slug, None, Some(&origin_of(owner, name)))?;
                 w.conn().execute(
@@ -382,7 +412,7 @@ fn finish(w: &StateWriter, job: &Job, r: std::result::Result<Value, DoorError>) 
                     ],
                 )?;
                 format!(
-                    "Project {} ({}) is {}: {} is at {}. You may dispatch into it.{no_ci}",
+                    "Project {} ({}) is {}: {} is at {}. You may dispatch into it.{tell}",
                     job.slug,
                     job.repo,
                     if v["action"] == "clone" {
@@ -399,19 +429,135 @@ fn finish(w: &StateWriter, job: &Job, r: std::result::Result<Value, DoorError>) 
                 job.slug, job.repo, e.message
             ),
         };
-        w.conn().execute(
-            "UPDATE commands SET status = ?2, result_json = ?3, error_kind = ?4,
-               finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-             WHERE id = ?1 AND status = 'accepted'",
-            params![
-                job.id,
-                if r.is_ok() { "done" } else { "failed" },
-                line,
-                r.as_ref().err().map(|e| e.kind.as_str())
-            ],
-        )?;
-        super::door::notice_untasked(w, AGENT_SECRETARY, &body)?;
-        Ok(())
+        settle(w, job, &line, r.as_ref().err(), &body)
+    })
+}
+
+/// The command `done` or `failed` with its line, and the notice to the secretary.
+fn settle(
+    w: &StateWriter,
+    job: &Job,
+    line: &str,
+    failed: Option<&DoorError>,
+    body: &str,
+) -> Result<()> {
+    w.conn().execute(
+        "UPDATE commands SET status = ?2, result_json = ?3, error_kind = ?4,
+           finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+         WHERE id = ?1 AND status = 'accepted'",
+        params![
+            job.id,
+            if failed.is_none() { "done" } else { "failed" },
+            line,
+            failed.map(|e| e.kind.as_str())
+        ],
+    )?;
+    super::door::notice_untasked(w, AGENT_SECRETARY, body)?;
+    Ok(())
+}
+
+// ---- the preparation the secretary asks for (Issue 1584) --------------------------------------
+
+/// What [`super::setup::read_proposal`] asks the door, read on the loop before its thread starts.
+struct Known {
+    owners: String,
+    /// `status`'s `projects` and `conversation_language`.
+    status: Value,
+    /// `network_hosts` of every slug the reading can choose.
+    hosts: std::collections::HashMap<String, String>,
+}
+
+impl Known {
+    fn read(w: &StateWriter, slug: Option<&str>, repo: &str) -> Result<Known> {
+        let conn = w.conn();
+        let setting = |project: &str, key: &str| {
+            Ok::<_, rusqlite::Error>(super::language::get(conn, project, key)?.unwrap_or_default())
+        };
+        let projects: Vec<(String, Option<String>)> = {
+            let mut st =
+                conn.prepare("SELECT slug, origin_url FROM projects WHERE status = 'active'")?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<_, _>>()?
+        };
+        let name = parse_repo(repo).map(|(_, n)| n.to_ascii_lowercase());
+        let mut hosts = std::collections::HashMap::new();
+        let slugs = projects.iter().map(|(s, _)| s.as_str());
+        for s in slugs.chain(slug).chain(name.as_deref()) {
+            hosts.insert(s.to_string(), setting(s, HOSTS_KEY)?);
+        }
+        let listed: Vec<Value> = projects
+            .iter()
+            .map(|(s, url)| json!({"slug": s, "repo": url}))
+            .collect();
+        let lang = super::language::conversation_language(conn)?;
+        Ok(Known {
+            owners: setting("", OWNERS_KEY)?,
+            status: json!({"projects": listed, "conversation_language": lang}),
+            hosts,
+        })
+    }
+}
+
+/// The thread of a preparation: the proposal as `setup` reads it, with the word of how a change is
+/// checked there. The goal ledger is not read: only `setup`'s report says it.
+fn read_for_secretary(
+    gh: &str,
+    repo: &str,
+    slug: Option<&str>,
+    known: &Known,
+    cancel: &AtomicBool,
+) -> std::result::Result<Value, DoorError> {
+    let mut door = |verb: &str, args: Value| match (verb, args["key"].as_str()) {
+        ("config", Some(OWNERS_KEY)) => Ok(json!({"value": known.owners})),
+        ("config", Some(HOSTS_KEY)) => {
+            let project = args["project"].as_str().unwrap_or_default();
+            Ok(json!({"value": known.hosts.get(project)}))
+        }
+        ("status", _) => Ok(known.status.clone()),
+        _ => Err((ErrorKind::Unavailable, format!("{verb} is not read here"))),
+    };
+    let reading = super::setup::read_proposal(repo, slug, gh, &mut door, cancel)
+        .map_err(|(kind, why)| refuse(kind, why, ""))?;
+    let mut record = reading.record;
+    if let Some(word) = reading.ci_words {
+        record["ci_words"] = word.into();
+    }
+    Ok(record)
+}
+
+/// The proposal kept with the command `done`, or `failed`; and the notice. One transaction.
+fn finish_prepare(
+    w: &StateWriter,
+    job: &Job,
+    r: std::result::Result<Value, DoorError>,
+) -> Result<()> {
+    // Checked as the person's own `propose` is.
+    let r = r.and_then(|record| super::door::setup_checked(&record));
+    let repo = &job.repo;
+    w.transaction(|w| {
+        let (answer, body) = match &r {
+            Ok(record) => {
+                let read = super::door::keep_asked_setup(w, record)?;
+                let body = match record["slug"].as_str() {
+                    None => format!(
+                        "The preparation of {repo} (read {read}) could not choose a project name. The person's screen says why and offers no approval. Ask the person for a name and prepare again with slug."
+                    ),
+                    Some(_) if super::setup::item_lines(record).is_empty() => format!(
+                        "The preparation of {repo} found nothing to apply: nothing waits for the person."
+                    ),
+                    Some(slug) => format!(
+                        "The preparation of {repo} is ready (read {read}, project {slug}). Nothing is set or registered yet. Only the person approves it: on their screen, or with makiba setup {repo} --slug {slug} --read {read} in their own shell. Tell them it waits for their approval."
+                    ),
+                };
+                (Ok(json!({"read": read})), body)
+            }
+            Err(e) => (
+                Err(refuse(e.kind, e.message.clone(), "")),
+                format!("The preparation of {repo} failed: {}", e.message),
+            ),
+        };
+        let line = super::door::line(&answer).to_string();
+        settle(w, job, &line, answer.as_ref().err(), &body)
     })
 }
 
@@ -520,11 +666,49 @@ fn fetch(
     };
     let default_branch = git.run(Some(&dest), &["symbolic-ref", "--short", "HEAD"])?;
     let head = git.run(Some(&dest), &["rev-parse", "HEAD"])?;
-    // A listing that fails fails the command, so the retry is still the first registration.
-    let files = git.run(Some(&dest), &["ls-tree", "-r", "-z", "--name-only", "HEAD"])?;
-    let no_ci = !files.split('\0').any(super::setup::ci_file);
+    // A read that fails fails the command, so the retry is still the first registration.
+    let listing = git.run(Some(&dest), &["ls-tree", "-r", "-z", "HEAD"])?;
+    let entries: Vec<Value> = listing
+        .split('\0')
+        .filter_map(|rec| {
+            let (meta, path) = rec.split_once('\t')?;
+            let mut f = meta.split_whitespace();
+            let (mode, kind, sha) = (f.next()?, f.next()?, f.next()?);
+            Some(json!({"path": path, "type": kind, "mode": mode, "sha": sha}))
+        })
+        .collect();
+    let no_ci = !entries
+        .iter()
+        .filter_map(|e| e["path"].as_str())
+        .any(super::setup::ci_file);
+    let mut unread = None;
+    let publishes = super::setup::only_publishes(
+        &entries.iter().collect::<Vec<_>>(),
+        &default_branch,
+        |sha| {
+            // Untrimmed: the form is judged on the file as it is, as the merge gate judges it.
+            git.raw(Some(&dest), &["cat-file", "blob", sha])
+                .map_err(|e| {
+                    let message = e.message.clone();
+                    unread = Some(e);
+                    message
+                })
+        },
+    );
+    if let Some(e) = unread {
+        return Err(e);
+    }
+    // A required check keeps the rules for CI, as `setup` reads it; a read that fails is none.
+    let publish_only = publishes == Some(true)
+        && !super::setup::required(&super::required_checks::readiness(
+            gh,
+            repo,
+            &default_branch,
+            cancel,
+        ));
     Ok(json!({"slug": slug, "repo": repo, "action": action,
-              "default_branch": default_branch, "head": head, "no_ci": no_ci}))
+              "default_branch": default_branch, "head": head, "no_ci": no_ci,
+              "publish_only": publish_only}))
 }
 
 struct Git<'a> {
@@ -537,6 +721,11 @@ struct Git<'a> {
 impl Git<'_> {
     /// One git call: stdout trimmed, or the failure with git's own words.
     fn run(&self, dir: Option<&Path>, args: &[&str]) -> std::result::Result<String, DoorError> {
+        self.raw(dir, args).map(|out| out.trim().to_string())
+    }
+
+    /// [`Git::run`] with stdout as git wrote it.
+    fn raw(&self, dir: Option<&Path>, args: &[&str]) -> std::result::Result<String, DoorError> {
         let failed = |m: String| refuse(ErrorKind::Unavailable, m, "");
         let mut c = Command::new("git");
         if let Some(d) = dir {
@@ -575,7 +764,7 @@ impl Git<'_> {
             std::thread::spawn(move || {
                 let mut s = Vec::new();
                 let _ = p.read_to_end(&mut s);
-                String::from_utf8_lossy(&s).trim().to_string()
+                String::from_utf8_lossy(&s).into_owned()
             })
         };
         let out = reader(Box::new(child.stdout.take().expect("piped")));
@@ -607,7 +796,7 @@ impl Git<'_> {
         if status.success() {
             Ok(out)
         } else {
-            Err(failed(format!("git {} failed: {err}", args[0])))
+            Err(failed(format!("git {} failed: {}", args[0], err.trim())))
         }
     }
 }

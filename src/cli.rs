@@ -345,10 +345,10 @@ fn sender_key() -> Result<Option<String>, String> {
     Ok(Some(key.to_string()))
 }
 
-/// The person's command: one subcommand per verb of spec section 12 that the person runs.
+/// The person's command: one subcommand per verb of `spec::VERBS` that has a command.
 /// `makiba --help` and each verb's help come from here; `tests/cli_secretary.rs` compares it with
-/// the table of section 12. `daemon`, `channel` and `hook` are not the person's verbs and are
-/// matched by `main.rs` before this parser.
+/// `spec::VERBS`. `daemon`, `channel` and `hook` are not the person's verbs and are matched by
+/// `main.rs` before this parser.
 #[derive(Parser, Debug)]
 #[command(
     name = "makiba",
@@ -416,6 +416,18 @@ pub enum Command {
         from: i64,
         #[arg(long)]
         to: i64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Counts of runs, pull requests, CI and stops over a period (Issue 273).
+    /// Read from state.db without makibad.
+    Metrics {
+        /// From this time (a date, or a date and time; UTC unless it says).
+        #[arg(long)]
+        from: Option<String>,
+        /// Before this time.
+        #[arg(long)]
+        to: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -812,6 +824,7 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
         | Command::Status { .. }
         | Command::Events { .. }
         | Command::HolderCost { .. }
+        | Command::Metrics { .. }
         | Command::Screen { .. }
         | Command::Setup { .. }
         | Command::ApprovalKey { .. } => {
@@ -1307,7 +1320,10 @@ fn approve_preview(id: i64, yes: bool) -> Result<(i64, Result<String, &'static s
         },
     );
     let here = status["merge_approval_mode_here"].as_str().unwrap_or("-");
-    if mode == here {
+    // Issue 1547: a project's own setting decides, whatever this shell says.
+    if let Some(slug) = set_for(&status, &range["project"]) {
+        println!("Merge approval mode: {mode} (project {slug}'s setting)");
+    } else if mode == here {
         println!("Merge approval mode: {mode} (makibad's)");
     } else {
         println!("Merge approval mode: {mode} (makibad's); this shell says {here}");
@@ -1382,6 +1398,14 @@ fn approve_preview(id: i64, yes: bool) -> Result<(i64, Result<String, &'static s
 /// `replaces` naming a range `active` or `paused` replaces it; one naming a range that has ended
 /// (or that `status` no longer lists) is ignored. The project's other active and paused ranges
 /// are replaced (Issue 798); its older drafts end.
+fn set_for<'a>(status: &'a Value, project: &Value) -> Option<&'a str> {
+    status["projects"]
+        .as_array()?
+        .iter()
+        .find(|p| p["slug"] == *project && p["merge_approval_mode_set"].is_string())?["slug"]
+        .as_str()
+}
+
 fn on_approval(status: &Value, range: &Value, id: i64) -> String {
     let all: Vec<&Value> = status["ranges"].as_array().into_iter().flatten().collect();
     let project = &range["project"];
@@ -1485,7 +1509,7 @@ fn resume_preview(id: i64, yes: bool) -> Result<(), Refusal> {
         .ok_or_else(|| conflict(format!("no range {id} in state.db")))?;
     let text = |k: &str| range[k].as_str().unwrap_or("-").to_string();
     println!("Range {id} of {} ({})", text("project"), text("status"));
-    println!("On resume: {}", on_resume(&status, range, id));
+    println!("On resume: {}", on_resume(&status, range));
     if yes {
         return Ok(());
     }
@@ -1502,24 +1526,14 @@ fn resume_preview(id: i64, yes: bool) -> Result<(), Refusal> {
     }
 }
 
-/// What resuming range `id` does to the project's other ranges: its other active and paused
-/// ranges are replaced, active first and then by id, as the door's `others_live` orders them.
-fn on_resume(status: &Value, range: &Value, id: i64) -> String {
-    let mut live: Vec<(bool, i64)> = status["ranges"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|r| r["project"] == range["project"] && r["id"] != json!(id))
-        .filter(|r| r["lane"] == range["lane"])
-        .filter(|r| r["status"] == "active" || r["status"] == "paused")
-        .filter_map(|r| r["id"].as_i64().map(|n| (r["status"] != "active", n)))
-        .collect();
-    live.sort();
+/// What resuming `range` does to the project's other ranges (`replaced_by_resume`).
+fn on_resume(status: &Value, range: &Value) -> String {
+    let live = crate::status_local::replaced_by_resume(status, range);
     if live.is_empty() {
         return "no other range of the project changes".to_string();
     }
     live.iter()
-        .map(|(paused, n)| ends_as_replaced(*n, if *paused { "paused" } else { "active" }))
+        .map(|(n, state)| ends_as_replaced(*n, state))
         .collect::<Vec<_>>()
         .join("; ")
 }
@@ -1530,14 +1544,46 @@ fn on_resume(status: &Value, range: &Value, id: i64) -> String {
 /// (`stale`) instead of approved unseen. A `state.db` that cannot be opened or read is
 /// `unavailable` (Issue 658, as Issue 638 for `range approve`), also in the entry's own read
 /// (Issue 1020); the entry's own state (no such
-/// entry, not a merge, not open, the person's no) is `conflict`.
+/// entry, not a merge, not open, the person's no) is `conflict`. Issue 1603: before the question,
+/// the warnings once more in the conversation language, from fixed sentences; they are no part
+/// of the text and its sum.
 fn merge_preview(id: i64, yes: bool) -> Result<(String, String), Refusal> {
     let status = crate::status_local::read_here().map_err(|e| (ErrorKind::Unavailable, e))?;
     let conflict = |e: String| (ErrorKind::Conflict, e);
-    let (text, shown) = crate::status_local::merge_entry_here(id).map_err(entry_refusal)?;
+    let lang = status["conversation_language"].as_str().unwrap_or("en");
+    let (text, shown, warnings) =
+        crate::status_local::merge_entry_here(id, lang).map_err(entry_refusal)?;
     print!("{text}");
-    let mode = status["merge_approval_mode"].as_str().unwrap_or("unknown");
-    println!("Merge approval mode: {mode} (makibad's)");
+    // Issue 1547: the mode of the project of the entry's task.
+    let row = |key: &str, field: &str, value: &Value| {
+        status[key]
+            .as_array()
+            .and_then(|a| a.iter().find(|v| v[field] == *value))
+    };
+    let project = row("pending", "id", &json!(id))
+        .and_then(|p| row("runs", "task_id", &p["task_id"]))
+        .map_or(Value::Null, |r| r["project"].clone());
+    match set_for(&status, &project) {
+        Some(slug) => {
+            let mode = row("projects", "slug", &project)
+                .and_then(|p| p["merge_approval_mode"].as_str())
+                .unwrap_or("unknown");
+            println!("Merge approval mode: {mode} (project {slug}'s setting)");
+        }
+        None => {
+            let mode = status["merge_approval_mode"].as_str().unwrap_or("unknown");
+            println!("Merge approval mode: {mode} (makibad's)");
+        }
+    }
+    if !warnings.is_empty() {
+        println!(
+            "{}",
+            crate::words::Words::new(lang).get("merge.confirm.warnings")
+        );
+        for line in &warnings {
+            println!("  {line}");
+        }
+    }
     if yes {
         return Ok((text, shown));
     }

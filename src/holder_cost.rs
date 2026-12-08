@@ -83,7 +83,137 @@ fn ids(es: &[&Value]) -> String {
         .join(", ")
 }
 
-/// The report over `events` (the events of the span `from..=to`, oldest first).
+/// What was counted under one version of the rules.
+#[derive(Default)]
+struct Version<'a> {
+    rules: Option<&'a str>,
+    tasks: Vec<&'a str>,
+    questions: u64,
+    review_rounds: u64,
+    fixes: u64,
+}
+
+/// The row of `rules`, `task` added to it; made at its first appearance.
+fn version<'v, 'a>(
+    versions: &'v mut Vec<Version<'a>>,
+    rules: Option<&'a str>,
+    task: &'a str,
+) -> &'v mut Version<'a> {
+    let i = match versions.iter().position(|v| v.rules == rules) {
+        Some(i) => i,
+        None => {
+            versions.push(Version {
+                rules,
+                ..Default::default()
+            });
+            versions.len() - 1
+        }
+    };
+    let v = &mut versions[i];
+    if !v.tasks.contains(&task) {
+        v.tasks.push(task);
+    }
+    v
+}
+
+/// Per version of the rules (Issue 1634): the blocked reports, the review rounds and the fixes of
+/// the events from `from` on, each under the `rules` of its task's newest `worker_spawned` before
+/// it. Earlier events only say which launch was in force and which heads were recorded. A fix is
+/// what a range's `budget_fixes` counts, at the head's first record.
+fn by_rules(events: &[Value], from: i64) -> Value {
+    let head = |e: &'_ Value| e["payload"]["head_oid"].as_str().map(str::to_string);
+    let merges: BTreeSet<(&str, String)> = events
+        .iter()
+        .filter(|e| is_kind(e, "fix_pushed") && e["payload"]["base_merge"] == true)
+        .filter_map(|e| Some((task_of(e)?, head(e)?)))
+        .collect();
+    let mut launched: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+    let mut heads: BTreeSet<(&str, String)> = BTreeSet::new();
+    let mut versions: Vec<Version> = Vec::new();
+    for e in events {
+        let Some(task) = task_of(e) else { continue };
+        let counted = id(e) >= from;
+        let rules = launched.get(task).copied().flatten();
+        match e["kind"].as_str() {
+            Some("worker_spawned") => {
+                let rules = e["payload"]["rules"].as_str();
+                launched.insert(task, rules);
+                if counted {
+                    version(&mut versions, rules, task);
+                }
+            }
+            Some("worker_reported") if counted && e["payload"]["state"] == "blocked" => {
+                version(&mut versions, rules, task).questions += 1;
+            }
+            Some("codex_round_started") if counted => {
+                version(&mut versions, rules, task).review_rounds += 1;
+            }
+            Some("fix_pushed") => {
+                let Some(h) = head(e) else { continue };
+                let key = (task, h);
+                if !merges.contains(&key) && heads.insert(key) && counted {
+                    version(&mut versions, rules, task).fixes += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    versions
+        .iter()
+        .map(|v| {
+            json!({"rules": v.rules, "tasks": v.tasks, "questions": v.questions,
+                   "review_rounds": v.review_rounds, "fixes": v.fixes})
+        })
+        .collect()
+}
+
+/// Per line and step of `crate::lines` (Issue 274): the refusals of the Claude Code hooks in the
+/// events from `from` on, each under the line it names, so none is counted twice. `count` is null
+/// for a line no recorded refusal can name, so that a line held another way is not read as one
+/// that never refused; `counted_under` then gives the lines its recording hooks name instead.
+fn hook_refusals(events: &[Value], from: i64) -> Value {
+    use crate::hooks::lines_named;
+    use crate::lines::Holder;
+    let mut by: BTreeMap<&str, BTreeMap<&str, u64>> = BTreeMap::new();
+    for e in events {
+        let p = &e["payload"];
+        if id(e) >= from
+            && is_kind(e, "hook_refused")
+            && let (Some(line), Some(hook)) = (p["line"].as_str(), p["hook"].as_str())
+        {
+            *by.entry(line).or_default().entry(hook).or_default() += 1;
+        }
+    }
+    let named = lines_named(None);
+    crate::lines::ENTRIES
+        .iter()
+        .map(|entry| {
+            let line = entry.id.to_string();
+            let hooks = by.get(line.as_str());
+            let count = (named.contains(&entry.id) || hooks.is_some())
+                .then(|| hooks.map_or(0, |h| h.values().sum::<u64>()));
+            let mut row =
+                json!({"line": line, "count": count, "by_hook": hooks.cloned().unwrap_or_default()});
+            let under: BTreeSet<String> = entry
+                .holders
+                .iter()
+                .filter_map(|h| match h {
+                    Holder::Hook(name) => Some(lines_named(Some(name))),
+                    _ => None,
+                })
+                .flatten()
+                .map(|id| id.to_string())
+                .collect();
+            if count.is_none() && !under.is_empty() {
+                row["counted_under"] = json!(under);
+            }
+            row
+        })
+        .collect()
+}
+
+/// The report over `events` (the events of the span `from..=to`, oldest first, after any earlier
+/// ones read for it).
 pub fn report(events: &[Value], from: i64, to: i64) -> Value {
     let mut unknown: Vec<Value> = Vec::new();
     let mut note = |count: String, missing: String| {
@@ -338,6 +468,8 @@ pub fn report(events: &[Value], from: i64, to: i64) -> Value {
         "unattributed": unattributed,
         "stopped_landed": stopped,
         "approved_landings": approved,
+        "by_rules": by_rules(events, from),
+        "hook_refusals": hook_refusals(events, from),
         "unknown": unknown,
     })
 }
@@ -418,6 +550,18 @@ pub fn text(r: &Value) -> String {
             a["approval_event"]
         );
     }
+    out += "by rules version:\n";
+    for v in r["by_rules"].as_array().into_iter().flatten() {
+        let rules = v["rules"].as_str();
+        out += &format!(
+            "  {} ({} tasks): blocked reports {}, review rounds {}, fixes {}\n",
+            rules.map_or("not recorded", |h| h.get(..12).unwrap_or(h)),
+            v["tasks"].as_array().map_or(0, Vec::len),
+            v["questions"],
+            v["review_rounds"],
+            v["fixes"]
+        );
+    }
     out += "unknown:\n";
     for u in r["unknown"].as_array().into_iter().flatten() {
         out += &format!(
@@ -437,13 +581,18 @@ pub fn main(from: i64, to: i64, as_json: bool) -> ExitCode {
     }
     let path = crate::daemon::state_dir().join("state.db");
     match span(&path, from, to).and_then(|events| {
-        // Issue 828: an approval recorded before the span may be of a landing in it.
-        if from <= 1 || !events.iter().any(|e| is_kind(e, "pr_merged")) {
+        // Issue 828: an approval recorded before the span may be of a landing in it. Issue 1634:
+        // a launch before it may be the one in force, and a head recorded before it is no new fix.
+        if from <= 1 {
             return Ok(events);
         }
         let mut all: Vec<Value> = span(&path, 1, from - 1)?
             .into_iter()
-            .filter(|e| is_kind(e, "acceptance_approved"))
+            .filter(|e| {
+                ["acceptance_approved", "worker_spawned", "fix_pushed"]
+                    .iter()
+                    .any(|k| is_kind(e, k))
+            })
             .collect();
         all.extend(events);
         Ok(all)

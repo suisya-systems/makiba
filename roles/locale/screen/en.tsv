@@ -1,10 +1,15 @@
-# The screen's words in English (docs/design/screen.md sections 2.2 and 2.4; Issue 169).
+# The screen's words in English (src/screen.rs; Issue 169).
 # One line per key: key<TAB>text. {n}, {m}, {x} and {repo} are filled by the screen.
 top.needs_you	Needs you {n}
 top.failed	Failed {n}
 top.unattended	unattended {n}
 top.running	Running · updated {n} s ago
 top.stopped	makiba has not responded for {n} min
+top.updated	updated {n} s ago
+age.s	{n} s
+age.min	{n} min
+age.h	{n} h
+age.d	{n} d
 top.display	Display
 col.hand_over	Hand over work
 col.progress	Progress
@@ -19,6 +24,7 @@ range.budget	budget: {n} of {m} used
 range.total	{n} tasks in all
 range.hold	Hold new tasks
 range.resume	Start new tasks again
+range.resume.replaces	Approved work #{n} ({x}) ends as replaced; its running tasks go on to their own end.
 range.end	End after running tasks
 range.approve	Approve exactly this
 range.change	Ask to change it
@@ -228,6 +234,11 @@ merge.review.none	no review
 merge.review.stale	review is of an older commit
 merge.review.not_established	review gave no result
 merge.review.not_read	review not read
+pr.open.review	At opening: {s}
+pr.open.found	review found
+pr.open.counts	 (reader: {r}; blocker {b}, major {m}, minor {n})
+pr.open.messages	Commit messages at opening:
+pr.open.cut	(cut)
 merge.blocker.one	{n} blocker
 merge.blocker.many	{n} blockers
 merge.major.one	{n} major
@@ -276,11 +287,16 @@ own.spent_hours.if_yes	The secretary drafts new work for the rest, for you to ap
 own.spent_hours.if_no	What is left stays out until you say so.
 own.spent_hours.recommend	No recommendation.
 own.spent_hours.why	You set the limit, and only you widen it.
-own.pause.question	makiba is no longer starting new tasks in approved work #{n} (why is in the background). Tasks already running go on. Should new tasks start again?
-own.pause.if_yes	Answering alone starts nothing: use the command {cmd} yourself.
-own.pause.if_no	No new task starts until you use that command, or you end this work.
-own.pause.recommend	No recommendation.
-own.pause.why	Only you can judge whether the cause of the stop is fixed.
+own.pause_gate.question	The check before merging refused two changes in a row, so makiba is no longer starting new tasks in approved work #{n}. Tasks already running go on. Should new tasks start again?
+own.pause_gate.if_yes	Answering alone starts nothing: use the command {cmd} yourself.
+own.pause_gate.if_no	No new task starts until you use that command, or you end this work.
+own.pause_gate.recommend	No recommendation.
+own.pause_gate.why	Only you can judge whether the cause of the stop is fixed.
+own.pause_launch.question	Starting a task failed twice in a row, so makiba is no longer starting new tasks in approved work #{n}. Tasks already running go on. Should new tasks start again?
+own.pause_launch.if_yes	Answering alone starts nothing: use the command {cmd} yourself.
+own.pause_launch.if_no	No new task starts until you use that command, or you end this work.
+own.pause_launch.recommend	No recommendation.
+own.pause_launch.why	Only you can judge whether the cause of the stop is fixed.
 own.fixes.question	The change {pr} has needed as many fixes as the limit you set. Should the work go on?
 own.fixes.if_yes	The work goes on, and you are asked again after as many more fixes.
 own.fixes.if_no	The secretary drops the task, or you take the change over yourself.
@@ -291,12 +307,12 @@ own.gate_read.if_yes	The secretary asks for the merge again later.
 own.gate_read.if_no	It waits: you merge it yourself on GitHub, or close it.
 own.gate_read.recommend	Yes.
 own.gate_read.why	A failed read says nothing about the change itself.
-own.gate.question	The check before merging refused {pr} (why is in the background). Should it go in as it is?
+own.gate.question	The check before merging refused {pr} (the reason is shown below). Should it go in as it is?
 own.gate.if_yes	Answering alone merges nothing: you merge it yourself on GitHub.
 own.gate.if_no	The secretary sends it back to be fixed, and it is checked again.
 own.gate.recommend	No.
 own.gate.why	A refusal stands until its cause is gone.
-own.gate_pass.question	The check before merging refused {pr} (why is in the background). Should it go in as it is?
+own.gate_pass.question	The check before merging refused {pr} (the reason is shown below). Should it go in as it is?
 own.gate_pass.if_yes	Answering alone lets nothing through: use the command makiba pass {id} yourself. The secretary then asks for the merge again, and that one goes through.
 own.gate_pass.if_no	The secretary sends it back to be fixed, and it is checked again.
 own.gate_pass.recommend	No.
@@ -331,14 +347,24 @@ own.auto_again.if_yes	The secretary starts a new task and closes this one; the w
 own.auto_again.if_no	The task stays held, with its work kept.
 own.auto_again.recommend	No recommendation.
 own.auto_again.why	makiba does not know why it was refused.
+own.auto_secretary.question	Claude Code's safety check refused a step of the secretary (shown whole below). Should the same step be tried once more?
+own.auto_secretary.if_yes	The same step is tried once. The safety check judges it again and may stop it again.
+own.auto_secretary.if_no	The secretary does not try this step.
+own.auto_secretary.recommend	No recommendation.
+own.auto_secretary.why	makiba does not know why it was refused.
+own.auto_secretary_again.question	Claude Code's safety check refused the same step of the secretary again (shown whole below). It is not tried again. Will you do it yourself?
+own.auto_secretary_again.if_yes	The secretary leaves it to you and does not do it. No permission changes.
+own.auto_secretary_again.if_no	The step is not done.
+own.auto_secretary_again.recommend	No recommendation.
+own.auto_secretary_again.why	makiba does not know why it was refused.
 own.permission.question	A worker asks your permission for one step of its work (task {task}). The step is not shown here: read the whole request in that worker's terminal first. Do you allow it?
 own.permission.if_yes	That one step is allowed, this time only. If the request has changed by then, nothing is pressed.
 own.permission.if_no	makiba presses the key that cancels the request, and does not check what the worker does next. If the request has changed by then, nothing is pressed.
 own.permission.recommend	No recommendation.
 own.permission.why	makiba does not judge whether a step is safe.
 own.permission_unknown.question	A worker shows a permission request that makiba does not recognize (task {task}). A yes or no here does not answer it: read the whole request in that worker's terminal and answer it there yourself.
-own.permission_unknown.if_yes	Nothing is pressed. Your yes only goes to the worker as a message; this question leaves your list and the request stays.
-own.permission_unknown.if_no	Nothing is pressed, the same as yes. This question leaves your list and the worker keeps waiting.
+own.permission_unknown.if_yes	Not accepted: nothing is pressed or sent. This question stays until the worker no longer waits on the request.
+own.permission_unknown.if_no	Not accepted, the same as yes.
 own.permission_unknown.recommend	Give neither answer here.
 own.permission_unknown.why	makiba presses a key only for a request it recognizes.
 setup.approve	Approve this repository
@@ -347,6 +373,7 @@ setup.host.npm	{path} downloads packages from it ({n})
 setup.host.crates	{path} uses crates.io
 setup.host.git	{path} takes source code from it
 setup.host.rustup	{path} pins a Rust toolchain downloaded from here
+setup.note.secretary	makiba read this because the secretary asked
 setup.note.register	Registers {repo} as project {x} and copies it to this machine
 setup.note.registered	{repo} is already project {x}
 setup.note.kept	Addresses already allowed stay: {x}
@@ -369,7 +396,7 @@ own.merge_sign.if_no	Nothing is merged, and the secretary is told not to ask aga
 own.merge_sign.if_no_screen	Nothing is merged, and the secretary is told not to ask again for this version unless you say so.
 own.hand.question	Please merge {pr} yourself on GitHub.
 own.hand.if_yes	Once merged, work goes on by itself.
-own.hand.if_no	Nothing is merged. This request takes no answer: if you do not want the change, tell the secretary.
+own.hand.if_no	If you do not want this change in, tell the secretary.
 # Issue 1583: the update of makiba.
 update.button	Update to the latest release
 update.confirm	makiba shuts down and starts again. Work in progress pauses, then resumes.
@@ -383,3 +410,26 @@ update.done	Update finished.
 update.failed	Update failed:
 update.check_failed	Could not check what you typed:
 update.mismatch	What you typed is not {id}: nothing was done.
+# Issue 1673: the words of an answer's confirmation.
+answer.confirm.line_yes	Answer entry {id}: yes
+answer.confirm.line_no	Answer entry {id}: no
+answer.confirm.recommended_yes	Recommended: yes
+answer.confirm.recommended_no	Recommended: no
+answer.confirm.note	Note (optional)
+answer.confirm.note_sent	Sent with the note: {text}
+answer.confirm.note_refused	This note cannot be sent. Use one line that does not start with “-”.
+answer.confirm.cancel	Cancel
+answer.confirm.send_yes	Send yes
+answer.confirm.send_no	Send no
+answer.confirm.card_yes	Answer yes
+answer.confirm.card_no	Answer no
+answer.confirm.running	Answering entry {id}…
+answer.confirm.ok_yes	Answered entry {id}: yes.
+answer.confirm.ok_no	Answered entry {id}: no.
+answer.confirm.failed	Answer failed: {text}
+# Issue 1678: the button that dismisses an outcome line.
+outcome.dismiss	Dismiss
+phase.early	Phase: early
+phase.stable	Phase: stable
+unseen.count	{n} to look at later
+unseen.mark	Mark seen

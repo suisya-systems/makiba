@@ -16,10 +16,10 @@
 //! 6. `base_resynced`, last, with `restart` saying whether step 0 judged a core restart.
 //!
 //! Step 0, first (Issue 579): a core stop and start replaces every kept terminal's program with
-//! the machine's shell (#560 reads each as not alive, with no exit code). The list is judged a
-//! core restart when no terminal of ours in it is alive, at least two are replaced (not alive, no
-//! exit code; one that exited with a code finished on its own and is not counted), and at least
-//! one of those has no `terminal_gone` recorded (it is newly lost). One lost program while
+//! the machine's shell (the base reads each as replaced, `Terminal::replaced`). The list is judged
+//! a core restart when no terminal of ours in it is alive, at least two are replaced (one that
+//! finished, killed or exited with a code, is not replaced and is not counted; Issue 632), and at
+//! least one of those has no `terminal_gone` recorded (it is newly lost). One lost program while
 //! another of ours runs is no restart, and its run fails as before; a lone terminal cannot be
 //! judged. On a restart, the runs at work (`down::AT_WORK`) and the suspended runs with a launch
 //! that had a terminal (the relaunch of an earlier restart) are suspended (`down::suspend_runs`,
@@ -49,7 +49,8 @@ fn key(t: &Terminal) -> Key {
 }
 
 /// Whether a gone is recorded for this terminal's task, role and identity, as `rebuild` asks it
-/// of a terminal that is not alive (Issue 1204: the stop's count of a refused `Resync`).
+/// of a terminal that is not alive (Issue 1204: the stop's count of a refused `Resync`; Issue
+/// 1653: the dialog step's wait).
 pub(super) fn recorded_gone(w: &StateWriter, t: &Terminal) -> Result<bool> {
     let (task, role, spawn) = key(t);
     gone_recorded(w, &task, Some(&role), &spawn)
@@ -80,14 +81,13 @@ fn gone_recorded(
 }
 
 /// Whether the list shows a core restart (step 0): none of our terminals alive, two or more
-/// replaced (not alive with no exit code, as #560 reads a shell in place of the program), and one
-/// of those newly lost. A terminal whose program exited with a code finished on its own: it
-/// neither counts nor stops the judgment.
+/// replaced (a shell in place of the program), and one of those newly lost. A terminal that
+/// finished, killed or exited with a code, neither counts nor stops the judgment.
 fn core_restarted(w: &StateWriter, ours: &[&Terminal]) -> Result<bool> {
     if ours.iter().any(|t| t.alive) {
         return Ok(false);
     }
-    let replaced: Vec<&&Terminal> = ours.iter().filter(|t| t.exit_code.is_none()).collect();
+    let replaced: Vec<&&Terminal> = ours.iter().filter(|t| t.replaced).collect();
     if replaced.len() < 2 {
         return Ok(false);
     }
@@ -103,12 +103,12 @@ fn core_restarted(w: &StateWriter, ours: &[&Terminal]) -> Result<bool> {
 /// The runs a restart suspends and resumes: those at work (`down::AT_WORK`), and every
 /// `suspended` run with a launch that had a terminal (the relaunch of an earlier restart). A
 /// suspended run whose launch has no terminal yet (`makiba up`'s own relaunch) goes on as it is,
-/// and so does a run whose newest launch's terminal in the list exited with a code (it finished on
-/// its own: its gone fails it as before). An earlier launch's exited terminal does not count.
+/// and so does a run whose newest launch's terminal in the list finished, killed or exited with a
+/// code (its gone fails it as before). An earlier launch's finished terminal does not count.
 fn restart_runs(w: &StateWriter, ours: &[&Terminal]) -> Result<Vec<i64>> {
-    let exited: Vec<[&String; 2]> = ours
+    let finished: Vec<[&String; 2]> = ours
         .iter()
-        .filter(|t| !t.alive && t.exit_code.is_some())
+        .filter(|t| !t.alive && !t.replaced)
         .filter_map(|t| {
             Some([
                 t.tags.get("makiba.task_id")?,
@@ -116,7 +116,7 @@ fn restart_runs(w: &StateWriter, ours: &[&Terminal]) -> Result<Vec<i64>> {
             ])
         })
         .collect();
-    let exited = json!(exited).to_string();
+    let finished = json!(finished).to_string();
     let ids = w
         .conn()
         .prepare(&format!(
@@ -131,7 +131,7 @@ fn restart_runs(w: &StateWriter, ours: &[&Terminal]) -> Result<Vec<i64>> {
              ORDER BY id",
             crate::down::AT_WORK
         ))?
-        .query_map([&exited], |r| r.get(0))?
+        .query_map([&finished], |r| r.get(0))?
         .collect::<std::result::Result<_, _>>()?;
     Ok(ids)
 }
@@ -405,6 +405,7 @@ mod tests {
             }),
             turn,
             alive,
+            replaced: false,
             exit_code: (!alive).then_some(1),
         }
     }
@@ -516,6 +517,7 @@ mod tests {
             status: None,
             turn: None,
             alive,
+            replaced: !alive,
             exit_code: None,
         }
     }
@@ -724,7 +726,7 @@ mod tests {
             .unwrap();
         let mut list = workers([false, false]);
         let mut exited = of("a3", "worker", Some("t3"), "t3-a", false);
-        exited.exit_code = Some(1);
+        (exited.replaced, exited.exit_code) = (false, Some(1));
         list.push(exited);
         Monitor::new("me")
             .handle(&w, BaseEvent::Resync(list))
@@ -775,7 +777,7 @@ mod tests {
         let list: Vec<Terminal> = workers([false, false])
             .into_iter()
             .map(|mut t| {
-                t.exit_code = Some(1);
+                (t.replaced, t.exit_code) = (false, Some(1));
                 t
             })
             .collect();

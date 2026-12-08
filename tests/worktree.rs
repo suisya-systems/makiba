@@ -4,6 +4,8 @@
 //! terminal. Preparation is run a second time for the same launch by putting its stage back to
 //! `planned` while its `run_taken` event stays, which is what a restart after a cut-short pass
 //! looks like.
+//!
+//! Guards incident I-9.
 
 mod common;
 

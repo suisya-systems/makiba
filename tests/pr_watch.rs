@@ -1,4 +1,4 @@
-//! M5-3: `makibad` owns the PR watches (spec section 5.6, incidents I-6 and I-8).
+//! M5-3: `makibad` owns the PR watches (spec section 5.6, incidents I-5, I-6 and I-8).
 //!
 //! The daemon runs in this process on the stand-in base, and `makiba pr` is the door's verb
 //! called through `Door::handle` with the secretary's key. `gh` is a stand-in script

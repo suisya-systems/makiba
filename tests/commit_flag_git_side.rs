@@ -28,8 +28,7 @@ use std::time::{Duration, Instant};
 
 const MAKIBA: &str = env!("CARGO_BIN_EXE_makiba");
 
-const REFUSED_BY_GIT: &str =
-    "makiba: refused by hook prepare-commit-msg (line L-K3 in docs/design/lines.md)";
+const REFUSED_BY_GIT: &str = "makiba: refused by hook prepare-commit-msg (line L-K3: No history destruction or skipped verification.)";
 
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -152,7 +151,7 @@ fn the_workers_bash_hook_lets_a_commit_message_holding_the_flags_letters_through
         let (code, err) = p.bash(&name, "git commit -n -m x");
         if code != 2
             || !err.contains("by hook deny-no-verify ")
-            || !err.contains("(line L-K3 in docs/design/lines.md)")
+            || !err.contains("(line L-K3: No history destruction or skipped verification.)")
             || !err.contains("-F")
         {
             wrong.push(format!(
@@ -428,7 +427,7 @@ fn the_roles_settings_deny_no_git_commit_text() {
 #[test]
 fn lines_md_names_the_git_side_holder_of_the_flag() {
     use makiba::lines::{self, Holder};
-    // The holders are kept in src/lines.rs (Issue 1127); the prose stays in the line's document.
+    // The holders are kept in src/lines.rs (Issue 1127).
     let held = lines::entry(lines::L_K3).holders;
     for needle in [
         Holder::Hook("prepare-commit-msg"),
@@ -440,17 +439,4 @@ fn lines_md_names_the_git_side_holder_of_the_flag() {
     ] {
         assert!(held.contains(&needle), "L-K3 does not name {needle}");
     }
-    let doc = read("docs/design/lines/L-K3.md");
-    assert!(
-        !doc.contains("Bash(git commit -n*)"),
-        "lines.md still names the removed deny rule"
-    );
-    let stale: Vec<&str> = doc
-        .split(". ")
-        .filter(|s| s.contains("git's flag") && s.contains("on the worker's side"))
-        .collect();
-    assert!(
-        stale.is_empty(),
-        "lines.md still says git's flag is not held on the worker's side: {stale:?}"
-    );
 }

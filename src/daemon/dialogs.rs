@@ -10,6 +10,10 @@
 //! exception is the status a dialog of the list is shown with (folder-trust: blocked, permission,
 //! "trust this folder"; P10's second run), and then only that dialog is answered.
 //!
+//! A terminal read as replaced (`Terminal::replaced`) is left alone until the monitor has told of
+//! its end (Issue 1653): the live list shows a core restart's shells before the reconnect's
+//! `Resync` lets `recover::rebuild` judge the restart.
+//!
 //! The matcher is ported from claude-org-runtime 0.1.58 (`dispatcher/spawn_prompt.py`, `decide`
 //! and its helpers); the press rule is paddock's (skills/org-escalation, inventory row L-N3).
 //! Differences from the source: option lines are matched whole and the dialog's whole menu must
@@ -322,6 +326,10 @@ impl Dialogs {
                 continue;
             };
             if !t.alive {
+                // Issue 1653: this may be a core restart the monitor has not judged yet.
+                if t.replaced && !end_told(w, t, &row.spawn)? {
+                    continue;
+                }
                 let screen = base.read(&t.id, 0).unwrap_or_default();
                 let sight = Sight::with_screen(&[t], screen, Some(&row.agent));
                 fail(w, base, &row, "the terminal ended at startup", &sight)?;
@@ -374,6 +382,21 @@ impl Dialogs {
         }
         Ok(())
     }
+}
+
+/// Whether the monitor has told of the end of `t`, the terminal of `spawn`: its `terminal_gone`,
+/// or the `observation_lost` of one the database refused, after which none may ever be written.
+fn end_told(w: &StateWriter, t: &Terminal, spawn: &str) -> Result<bool> {
+    if super::recover::recorded_gone(w, t)? {
+        return Ok(true);
+    }
+    Ok(w.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'observation_lost'
+           AND json_extract(payload_json, '$.kind') = 'terminal_gone'
+           AND json_extract(payload_json, '$.spawn_id') = ?1)",
+        [spawn],
+        |r| r.get(0),
+    )?)
 }
 
 /// Stage `dialog_passed`, only over `launched` (Issue 163): `false` when the launch was moved.
@@ -605,6 +628,7 @@ mod tests {
                 }),
                 turn: None,
                 alive: true,
+                replaced: false,
                 exit_code: None,
             }
         }
@@ -740,6 +764,7 @@ mod tests {
             }),
             turn: None,
             alive: true,
+            replaced: false,
             exit_code: None,
         };
         let shown = t(

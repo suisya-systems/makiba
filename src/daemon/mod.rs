@@ -24,6 +24,7 @@ pub mod door;
 pub mod exe;
 pub mod gate;
 pub mod gh;
+pub mod hook_refused;
 pub mod inbox;
 pub mod landing;
 pub mod language;
@@ -33,6 +34,7 @@ mod monitor;
 pub mod notify_gate;
 pub mod park;
 pub mod person_key;
+mod pr_open;
 pub mod prepare;
 mod project;
 mod prompts;
@@ -40,6 +42,7 @@ pub mod prwatch;
 mod push;
 pub mod ready;
 mod recover;
+mod release;
 pub mod required_checks;
 mod resume;
 pub mod review;
@@ -287,6 +290,12 @@ fn beat(w: &StateWriter) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
+/// Whether the door of this `makibad` can upgrade it (Issue 1583).
+fn can_upgrade() -> bool {
+    exe::started_path().is_some_and(|p| crate::upgrade::installed_bin(p).is_some())
+        && crate::up::agent_variable().is_none()
+}
+
 fn event(w: &StateWriter, kind: &str, base: &str, version: &str) -> crate::db::Result<()> {
     // The mode the gate reads (Issue 383): makibad's environment is fixed at exec and makibad never
     // sets the variable, so the value at start is the one of this process's life; the person's
@@ -299,9 +308,7 @@ fn event(w: &StateWriter, kind: &str, base: &str, version: &str) -> crate::db::R
                          // The version, and whether the door can upgrade this build (Issue 1583),
                          // which `status` and the screen read.
                          "version": env!("CARGO_PKG_VERSION"),
-                         "can_upgrade": exe::started_path()
-                             .is_some_and(|p| crate::upgrade::installed_bin(p).is_some())
-                             && crate::up::agent_variable().is_none(),
+                         "can_upgrade": can_upgrade(),
                          // The capacity the fill holds runs against, which the person's read of
                          // a range compares (Issue 613: `ranges[].slots`).
                          "max_concurrent_workers": dispatch::capacity_from_env()});
@@ -559,6 +566,8 @@ fn serve_until(
     let mut belt = belt::Belt::from_env(Places::from_env(dir).repos);
     let mut landing = landing::Landing::from_env(Places::from_env(dir).repos);
     let mut behind = behind::Behind::from_env(Places::from_env(dir).repos);
+    // Issue 1588: the newest release, which the screen names before the person updates.
+    let mut release = release::Release::from_env(can_upgrade());
     let mut required_checks = required_checks::RequiredChecks::from_env();
     let mut triage =
         triage::Triage::from_env(Places::from_env(dir).repos, dispatch::capacity_from_env());
@@ -570,19 +579,19 @@ fn serve_until(
     let mut merge = merge::Merge::new();
     // Issue 844: makibad's own merge request of a ready head nobody asked for, through a door of
     // its own on the same state.db (the merge verb serialises on the write transaction).
-    let mut auto_merge = auto_merge::AutoMerge::new(
-        Arc::new(door::Door::new(
-            open_state(&dir.join("state.db"))?,
-            Arc::clone(&events_base),
-            std::env::var(door::LAUNCH_AGENT_ENV)
-                .ok()
-                .filter(|a| a == "fake")
-                .unwrap_or_else(|| "claude_code".into()),
-        )),
-        auto_merge::after_from_env(),
-    )
-    // Issue 919: a `ready` record counts only once this process's PR watch wrote or covered it.
-    .counting(prwatch.counted());
+    let own_door = Arc::new(door::Door::new(
+        open_state(&dir.join("state.db"))?,
+        Arc::clone(&events_base),
+        std::env::var(door::LAUNCH_AGENT_ENV)
+            .ok()
+            .filter(|a| a == "fake")
+            .unwrap_or_else(|| "claude_code".into()),
+    ));
+    // Issue 1611: the PR watch asks the gate through it before a landing-driven update.
+    prwatch.judge_through(Arc::clone(&own_door));
+    let mut auto_merge = auto_merge::AutoMerge::new(own_door, auto_merge::after_from_env())
+        // Issue 919: a `ready` record counts only once this process's PR watch wrote or covered it.
+        .counting(prwatch.counted());
     let mut next_beat = Instant::now() + HEARTBEAT;
     let mut subscribed = false;
     // The subscription is recorded once; a refused write is tried again on the next tick.
@@ -590,6 +599,7 @@ fn serve_until(
     let mut resumed = false;
     let mut park = park::Park::new(&org.to_string_lossy(), park::after_from_env());
     let mut auto_refused = auto_refused::AutoRefused::new(dir);
+    let hook_refused = hook_refused::HookRefused::new(dir);
     let mut restart = false;
     while !stop.load(Ordering::SeqCst) {
         // A test's stop of the tick while the process lives (Issue 563; debug builds only).
@@ -743,6 +753,11 @@ fn serve_until(
                     eprintln!("makibad: auto refused: {e}");
                 }
             });
+            clock.time("hook_refused", || {
+                if let Err(e) = hook_refused.pass(&w) {
+                    eprintln!("makibad: hook refused: {e}");
+                }
+            });
             // Before the dispatch pass: a task the belt puts in is taken on the same tick.
             clock.time("belt", || {
                 if let Err(e) = belt.pass(&w) {
@@ -764,6 +779,11 @@ fn serve_until(
             clock.time("behind", || {
                 if let Err(e) = behind.pass(&w) {
                     eprintln!("makibad: build behind: {e}");
+                }
+            });
+            clock.time("release", || {
+                if let Err(e) = release.pass(&w) {
+                    eprintln!("makibad: newest release: {e}");
                 }
             });
             clock.time("dispatch", || {
@@ -922,6 +942,7 @@ fn serve_until(
     drop(belt);
     drop(landing);
     drop(required_checks);
+    drop(release);
     drop(projects);
     event(&w, "dispatcher_stopped", &info.name, &info.version).map_err(|e| e.to_string())?;
     w.write(|| {

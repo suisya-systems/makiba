@@ -7,6 +7,8 @@
 //! notifications in order, a `heartbeat` every 15 s, `missed` with a fresh snapshot); the exact
 //! field names are makiba's reading of them and are checked on the real base by
 //! scripts/check-events-wire.sh. Positions (`seq`) are compared only within one connection.
+//!
+//! Guards incidents I-4 and I-10.
 
 mod common;
 
@@ -170,6 +172,7 @@ fn terminal(id: &str, state: State, turn: u64, exit: Option<i32>) -> Terminal {
         }),
         turn: Some(turn),
         alive: exit.is_none(),
+        replaced: false,
         exit_code: exit,
     }
 }

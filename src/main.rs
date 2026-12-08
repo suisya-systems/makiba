@@ -50,6 +50,9 @@ fn main() -> ExitCode {
             json,
         } => makiba::status_local::events_main(after, limit, task.as_deref(), json),
         Command::HolderCost { from, to, json } => makiba::holder_cost::main(from, to, json),
+        Command::Metrics { from, to, json } => {
+            makiba::metrics::main(from.as_deref(), to.as_deref(), json)
+        }
         Command::Screen {
             part,
             task,

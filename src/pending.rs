@@ -12,6 +12,12 @@ use serde_json::Value;
 /// The texts of an entry's plain words (Issue 1529): the question as the person reads it.
 pub const PLAIN_PARTS: [&str; 5] = ["question", "if_yes", "if_no", "recommend", "why"];
 
+/// Why `makibad` paused a range, as its stop's question says it (Issue 1665): the writer
+/// (`daemon::belt`) and the reader of the card's words share these.
+pub(crate) const PAUSED_BY_REFUSALS: &str =
+    "the merge gate refused two pull requests of the range in a row";
+pub(crate) const PAUSED_BY_LAUNCHES: &str = "two launches of the range failed in a row";
+
 /// The parsed `context_json` of a pending entry. What it holds is what `serde_json` read; an
 /// unreadable text read with [`PendingContext::lossy`] holds `null`, and every getter of a field
 /// it does not hold, or holds with another type, gives `None`.
@@ -52,6 +58,7 @@ impl PendingContext {
         "text_sum",
         "to",
         "unavailable",
+        "warning_parts",
         "warnings",
         "why",
     ];
@@ -128,11 +135,13 @@ impl PendingContext {
                 "approval_key" => "up_key",
                 _ => return None,
             },
-            "makibad" => self.stop_case()?,
+            "makibad" => self.stop_case(question)?,
             _ => return None,
         };
         let n = match case {
-            "ended" | "spent_tasks" | "spent_hours" | "pause" => Some(self.0["range_id"].as_i64()?),
+            "ended" | "spent_tasks" | "spent_hours" | "pause_gate" | "pause_launch" => {
+                Some(self.0["range_id"].as_i64()?)
+            }
             "ahead" => Some(self.0["ahead_issue"].as_i64()?),
             _ => None,
         };
@@ -150,7 +159,14 @@ impl PendingContext {
         let shown = match case {
             "test_files" => self.list("helpers")?,
             // The approval is of the question word for word, and a refused step is in it.
-            "language" | "auto" | "auto_again" => question.lines().map(String::from).collect(),
+            // Issue 1665: the gate's reason is in the question, and the card says it in place.
+            "gate"
+            | "gate_pass"
+            | "language"
+            | "auto"
+            | "auto_again"
+            | "auto_secretary"
+            | "auto_secretary_again" => question.lines().map(String::from).collect(),
             _ => Vec::new(),
         };
         Some(serde_json::json!({
@@ -187,7 +203,7 @@ impl PendingContext {
     }
 
     /// The case of a stop `makibad` wrote (`belt::stop`), from its line and what its writer keeps.
-    fn stop_case(&self) -> Option<&'static str> {
+    fn stop_case(&self, question: &str) -> Option<&'static str> {
         use crate::daemon::auto_refused::LINE as AUTO;
         let key = self.str("key").unwrap_or_default();
         Some(match self.str("stop_line")? {
@@ -195,7 +211,9 @@ impl PendingContext {
             "budget" if key.starts_with("fixes:") => "fixes",
             "budget" if key.starts_with("budget_tasks:") => "spent_tasks",
             "budget" if key.starts_with("budget_hours:") => "spent_hours",
-            "pause" => "pause",
+            // Issue 1665: why makibad paused, which only the question keeps.
+            "pause" if question.contains(PAUSED_BY_REFUSALS) => "pause_gate",
+            "pause" if question.contains(PAUSED_BY_LAUNCHES) => "pause_launch",
             "gate" if self.0["unavailable"] == true => "gate_read",
             "gate" if key.starts_with("language:") => "language",
             "gate" if self.pass().is_some() => "gate_pass",
@@ -203,6 +221,11 @@ impl PendingContext {
             "tests" if self.list("helpers").is_some_and(|h| !h.is_empty()) => "test_files",
             "tests" => "tests",
             "decision" if self.0["ahead_issue"].is_i64() => "ahead",
+            // Issue 1586: of the secretary, which has no task to hold or end.
+            AUTO if self.str("subject") == Some("secretary") && self.0["again"] == true => {
+                "auto_secretary_again"
+            }
+            AUTO if self.str("subject") == Some("secretary") => "auto_secretary",
             AUTO if self.0["again"] == true => "auto_again",
             AUTO => "auto",
             _ => return None,
@@ -310,6 +333,12 @@ impl PendingContext {
             .flatten()
             .filter_map(|v| v.as_str().map(String::from))
             .collect()
+    }
+
+    /// The parts each of a merge entry's `warnings` was made of, in their order (Issue 1603,
+    /// `crate::warning_words`); `None` for an entry that keeps none.
+    pub fn warning_parts(&self) -> Option<&Value> {
+        self.0.get("warning_parts").filter(|v| v.is_array())
     }
 
     /// The test files a `tests` stop names; `None` unless every one is a string.

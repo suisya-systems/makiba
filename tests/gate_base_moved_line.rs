@@ -1,18 +1,17 @@
-//! Issue 1445: where the merge gate cannot read which of the test files the base changed after the
-//! test commit (Issue 513, `base_helpers`) the declared test loads, it says that the base moved
-//! and how many test files changed, in place of their list. Issue 1499: it asks nothing for it.
+//! Issue 1445: where the merge gate shows that the base changed test files after the test commit
+//! (Issue 513, `base_helpers`), it says that the base moved and how many test files changed, in
+//! place of their list. Issue 1499: it asks nothing for it. Issue 1510: it always says so, with no
+//! sum of the contents.
 //!
 //! - It is that one line, in the gate's answer and on the `Gate:` line of a merge entry that waits
 //!   for another cause (here the mode `human`); neither names a path, and the entry has no diff
 //!   stat for it. The `acceptance_gate` row keeps the paths. One file is `1 test file`.
-//! - The line ends in a sum of the contents: the same files changed again make another line, and
-//!   an approval shown the first still lands. A base that moves without them leaves it as it was.
-//! - A Rust declared test the gate can read keeps the list Issue 1137 narrows, by path.
+//! - The same files changed again leave the line as it was, and an approval shown it still lands.
+//!   So does a base that moves without them.
 //!
-//! The fixture is that of `tests/gate_base_helper_shown.rs` (a local origin publishing
-//! `refs/pull/<n>/head`, the project's clone, a stand-in `gh`, the door with the person's and the
-//! secretary's keys), with a JavaScript declared test. Every case runs under `human`, set here
-//! whatever the environment holds.
+//! The fixture is a local origin publishing `refs/pull/<n>/head`, the project's clone, a stand-in
+//! `gh` and the door with the person's and the secretary's keys, with a JavaScript declared test.
+//! Every case runs under `human`, set here whatever the environment holds.
 
 mod common;
 
@@ -446,20 +445,14 @@ fn shown_line(text: &str) -> String {
     found[0].to_string()
 }
 
-/// `line` is the one line for `files` ("3 test files"), whole; the sum it ends in.
-fn sum_of(line: &str, files: &str) -> String {
-    let start = format!(
-        "{WORDS}: the base moved since then and changed {files}, which the declared test may load and was never shown failing with (contents "
+/// `line` is the one line for `files` ("3 test files"), whole.
+fn is_the_line(line: &str, files: &str) {
+    assert_eq!(
+        line,
+        format!(
+            "{WORDS}: the base moved since then and changed {files}, which the declared test may load and was never shown failing with"
+        )
     );
-    let sum = line
-        .strip_prefix(&start)
-        .and_then(|l| l.strip_suffix(')'))
-        .unwrap_or_else(|| panic!("not the line for {files}: {line}"));
-    assert!(
-        sum.len() == 32 && sum.chars().all(|c| c.is_ascii_hexdigit()),
-        "{line}"
-    );
-    sum.to_string()
 }
 
 #[test]
@@ -468,7 +461,7 @@ fn the_number_of_changed_test_files_stands_for_their_list() {
     let v = shows(&c, &head, &THREE);
     let text = c.printed(c.request(&head));
     let line = shown_line(&text);
-    sum_of(&line, "3 test files");
+    is_the_line(&line, "3 test files");
     let reason = v["reason"].as_str().unwrap();
     assert!(reason.contains(&line), "{v}");
     for p in THREE {
@@ -482,22 +475,24 @@ fn one_changed_test_file_is_counted_as_one() {
     let (c, head) = after_base_change("bmone", &THREE[..1]);
     shows(&c, &head, &THREE[..1]);
     let text = c.printed(c.request(&head));
-    sum_of(&shown_line(&text), "1 test file");
+    is_the_line(&shown_line(&text), "1 test file");
     assert!(!text.contains(THREE[0]), "{text}");
 }
 
 #[test]
-fn the_same_files_changed_again_make_another_line_and_leave_an_approval() {
+fn the_same_files_changed_again_leave_the_line_and_an_approval() {
     let (c, head) = after_base_change("bmagain", &THREE);
     let id = c.request(&head);
     let shown = c.printed(id);
-    let first = sum_of(&shown_line(&shown), "3 test files");
+    let first = shown_line(&shown);
+    is_the_line(&first, "3 test files");
 
     c.land_on_base(&holding(&THREE[..1], "3;\n"));
     let v = shows(&c, &head, &THREE);
     let reason = v["reason"].as_str().unwrap();
     let at = reason.find(WORDS).unwrap_or_else(|| panic!("{v}"));
-    assert_ne!(sum_of(&reason[at..], "3 test files"), first, "{v}");
+    assert!(reason[at..].starts_with(&first), "{v}");
+    is_the_line(&reason[at..], "3 test files");
     let v = c
         .door
         .handle(
@@ -517,30 +512,9 @@ fn a_base_that_moves_without_the_files_leaves_the_line() {
     let reason = |v: &Value| v["reason"].as_str().unwrap().to_string();
     let first = shows(&c, &head, &THREE);
     let line = shown_line(&c.printed(c.request(&head)));
-    sum_of(&line, "3 test files");
+    is_the_line(&line, "3 test files");
     c.land_on_base(&[("README", Some("x\n"))]);
     let second = shows(&c, &head, &THREE);
     assert!(reason(&first).contains(&line), "{first}");
     assert!(reason(&second).contains(&line), "{second}");
-}
-
-#[test]
-fn a_rust_test_the_gate_can_read_keeps_its_narrowed_list() {
-    let (helper, cases) = ("tests/common/mod.rs", "tests/cases.json");
-    let c = Case::new(
-        "bmrust",
-        ("tests/declared.rs", "mod common;\n"),
-        &holding(&[helper, cases], "// 1\n"),
-    );
-    c.land_on_base(&holding(&[helper, cases], "// 2\n"));
-    let head = c.publish();
-    let v = shows(&c, &head, &[helper]);
-    let reason = v["reason"].as_str().unwrap();
-    let id = c.git(&["rev-parse", &format!("main:{helper}")]);
-    assert!(
-        reason.contains(WORDS) && reason.contains(helper) && reason.contains(&id),
-        "{v}"
-    );
-    assert!(!reason.contains("the base moved"), "{v}");
-    assert!(!reason.contains(cases), "{v}");
 }

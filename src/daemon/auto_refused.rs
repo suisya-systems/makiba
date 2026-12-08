@@ -1,4 +1,5 @@
-//! A step of a worker that Claude Code's auto mode refused (Issue 1473).
+//! A step that Claude Code's auto mode refused: a worker's (Issue 1473), below, or the
+//! secretary's (Issue 1586), at the end of this note.
 //!
 //! The worker's hook `auto-refused` leaves one file per refusal under
 //! `<state>/git-hooks/auto-refused/<task>/`. `AutoRefused::pass`:
@@ -20,6 +21,11 @@
 //! The same step refused again after that yes (Issue 1500, `again`) is not offered a third try: the
 //! stop asks whether to end the task and build it again as a new one. Its yes goes to the
 //! secretary, never to the worker, and the run stays held until it is closed.
+//!
+//! The secretary (Issue 1586) makes no report, so each of its refusals is the person's entry at
+//! once (`take_secretary`): no run, nothing held, both answers sent to the secretary. The same step
+//! asks once while an entry waits. Once the person has said yes to a step, no later entry of it
+//! offers a retry, and a refusal not later than that yes, taken in after it, asks nothing.
 
 use super::belt::{Stop, stop};
 use crate::db::Result;
@@ -47,6 +53,8 @@ pub const HELD: &str = "(coalesce((SELECT hp.status = 'escalated'
 
 pub struct AutoRefused {
     dir: PathBuf,
+    /// The secretary's records, of no task.
+    secretary: PathBuf,
     /// The newest message the stops were read through: with none newer and no refusal taken in
     /// since, there is nothing to read.
     through: Option<i64>,
@@ -149,10 +157,10 @@ fn named<'a>(refusals: &[&'a Refusal], said: &str) -> Option<&'a Refusal> {
 impl AutoRefused {
     /// The pass of the organization whose state folder is `state`.
     pub fn new(state: &Path) -> AutoRefused {
+        let hooks = state.join("git-hooks");
         AutoRefused {
-            dir: state
-                .join("git-hooks")
-                .join(crate::hooks::auto_refused::DIR),
+            dir: hooks.join(crate::hooks::auto_refused::DIR),
+            secretary: hooks.join(crate::hooks::auto_refused::SECRETARY_DIR),
             through: None,
         }
     }
@@ -164,6 +172,16 @@ impl AutoRefused {
                 .query_row("SELECT coalesce(max(id), 0) FROM messages", [], |r| {
                     r.get(0)
                 })?;
+        for (path, record) in records(&self.secretary) {
+            match &record {
+                Some(v) => w.transaction(|w| take_secretary(w, v))?,
+                None => eprintln!(
+                    "makibad: the refusal record {} cannot be read",
+                    path.display()
+                ),
+            }
+            remove(&path);
+        }
         if self.take_in(w)? {
             self.through = None;
         }
@@ -192,19 +210,7 @@ impl AutoRefused {
         // A folder that is not there, or cannot be read, holds nothing to take in.
         for task in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             let name = task.file_name().to_string_lossy().into_owned();
-            for f in std::fs::read_dir(task.path())
-                .into_iter()
-                .flatten()
-                .flatten()
-            {
-                let path = f.path();
-                if path.extension().is_none_or(|x| x != "json") {
-                    continue;
-                }
-                let record = std::fs::read(&path)
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                    .filter(|v| v["tool_use_id"].is_string() && v["at_ms"].is_u64());
+            for (path, record) in records(&task.path()) {
                 let known = match &record {
                     Some(v) => w.transaction(|w| take(w, &name, v))?,
                     None => false,
@@ -216,13 +222,132 @@ impl AutoRefused {
                     );
                 }
                 any = true;
-                if let Err(e) = std::fs::remove_file(&path) {
-                    eprintln!("makibad: the refusal record {}: {e}", path.display());
-                }
+                remove(&path);
             }
         }
         Ok(any)
     }
+}
+
+/// The record files of `dir`, each with its record when it can be read as one. A folder that is
+/// not there, or cannot be read, holds none.
+fn records(dir: &Path) -> Vec<(PathBuf, Option<Value>)> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|f| f.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .map(|path| {
+            let record = std::fs::read(&path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .filter(|v| v["tool_use_id"].is_string() && v["at_ms"].is_u64());
+            (path, record)
+        })
+        .collect()
+}
+
+fn remove(path: &Path) {
+    if let Err(e) = std::fs::remove_file(path) {
+        eprintln!("makibad: the refusal record {}: {e}", path.display());
+    }
+}
+
+/// When the record `v` says its refusal happened, as the records' times are written.
+fn happened(w: &StateWriter, v: &Value) -> Result<String> {
+    Ok(w.conn().query_row(
+        "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ?1 / 1000.0, 'unixepoch')",
+        [v["at_ms"].as_i64()],
+        |r| r.get(0),
+    )?)
+}
+
+/// The secretary's record `v` as an event and, unless one waits or a later yes covers it, the
+/// person's entry with one notice to the secretary, in the caller's transaction.
+fn take_secretary(w: &StateWriter, v: &Value) -> Result<()> {
+    let recorded: bool = w.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'auto_mode_refused'
+                          AND run_id IS NULL
+                          AND json_extract(payload_json, '$.tool_use_id') = ?1)",
+        [v["tool_use_id"].as_str()],
+        |r| r.get(0),
+    )?;
+    if recorded {
+        return Ok(());
+    }
+    let at = happened(w, v)?;
+    w.append_event(&NewEvent {
+        kind: "auto_mode_refused",
+        actor: Some("makibad"),
+        payload: Some(&json!({
+            "task_id": null, "agent": crate::spec::AGENT_SECRETARY, "tool": v["tool"],
+            "step": v["step"], "reason": v["reason"], "tool_use_id": v["tool_use_id"],
+        })),
+        occurred_at: Some(&at),
+        ..Default::default()
+    })?;
+    let r = Refusal { at, v: v.clone() };
+    let key = format!(
+        "{LINE}:secretary:{}",
+        super::door::sha256_hex(&format!("{}\0{}", r.text("tool"), r.text("step")))
+    );
+    // Of the step's entries: one waits; a yes was given at or after this refusal; a yes was given.
+    let (waits, covered, said_yes): (bool, bool, bool) = w.conn().query_row(
+        "SELECT coalesce(max(status IN ('open', 'escalated')), 0),
+                coalesce(max(status = 'answered' AND answer = 'yes' AND answered_at >= ?2), 0),
+                coalesce(max(status = 'answered' AND answer = 'yes'), 0)
+         FROM pending WHERE run_id IS NULL AND json_extract(context_json, '$.key') = ?1",
+        params![key, r.at],
+        |q| Ok((q.get(0)?, q.get(1)?, q.get(2)?)),
+    )?;
+    if waits || covered {
+        return Ok(());
+    }
+    let (ask, if_yes, if_no) = if said_yes {
+        (
+            "It is not tried again. Will you do it yourself?",
+            "The secretary leaves it to you and does not run it. No permission changes.",
+            "The step is not done.",
+        )
+    } else {
+        (
+            "Should the secretary try the same step once more?",
+            "The secretary runs the same step once; auto mode judges it again and may refuse it again.",
+            "The secretary does not run it.",
+        )
+    };
+    let question = question("the secretary", &r, said_yes, ask);
+    // The owner's decision: the door refuses every other answer (`door::auto_mode_refusal`).
+    let mut context = json!({
+        "by": "makibad", "stop_line": LINE, "subject": "secretary", "key": key, "owner": true,
+        "background": format!(
+            "Claude Code's auto mode refused it with the reason {}; makiba does not know more. Nothing waits for this answer.",
+            r.text("reason")
+        ),
+        "if_yes": if_yes, "if_no": if_no,
+        "recommend": RECOMMEND, "why": WHY, "recommend_answer": "none",
+    });
+    if said_yes {
+        context["again"] = json!(true);
+    }
+    w.conn().execute(
+        "INSERT INTO pending (run_id, kind, question, context_json, status)
+         VALUES (NULL, 'question', ?1, ?2, 'escalated')",
+        params![question, context.to_string()],
+    )?;
+    let id = w.conn().last_insert_rowid();
+    let never = if said_yes {
+        " Never run it, whatever the answer."
+    } else {
+        ""
+    };
+    let body = format!(
+        "Auto mode refused a step of yours; pending entry {id}: {} Do not run it again in any form and have nothing else run it. Put the entry to the person; the answer comes back to you.{never}",
+        question.lines().next().unwrap_or_default()
+    );
+    super::door::notice_untasked(w, crate::spec::AGENT_SECRETARY, &body)?;
+    Ok(())
 }
 
 /// The refusals of run `run`, oldest first.
@@ -259,11 +384,7 @@ fn take(w: &StateWriter, task: &str, v: &Value) -> Result<bool> {
     {
         return Ok(true);
     }
-    let at: String = w.conn().query_row(
-        "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ?1 / 1000.0, 'unixepoch')",
-        [v["at_ms"].as_i64()],
-        |r| r.get(0),
-    )?;
+    let at = happened(w, v)?;
     w.append_event(&NewEvent {
         kind: "auto_mode_refused",
         actor: Some("makibad"),
@@ -376,10 +497,14 @@ fn stopped_event(
     Ok(())
 }
 
-/// The question, which asks `ask` of a step refused, or refused `again`, with the whole step in
-/// front of the person: in it, or below it when it has more lines than one. A control character is
-/// shown escaped, so that a terminal hides nothing.
-fn question(task: &str, r: &Refusal, again: bool, ask: &str) -> String {
+/// The two parts of an entry that are the same whoever was refused.
+const RECOMMEND: &str = "None: makiba cannot tell why it was refused.";
+const WHY: &str = "The refusal names only its kind.";
+
+/// The question, which asks `ask` of a step of `whose` refused, or refused `again`, with the whole
+/// step in front of the person: in it, or below it when it has more lines than one. A control
+/// character is shown escaped, so that a terminal hides nothing.
+fn question(whose: &str, r: &Refusal, again: bool, ask: &str) -> String {
     let mut step = String::new();
     for c in r.text("step").trim().chars() {
         if c.is_control() && c != '\n' && c != '\t' {
@@ -395,7 +520,7 @@ fn question(task: &str, r: &Refusal, again: bool, ask: &str) -> String {
     };
     let after = if again { " again after your yes" } else { "" };
     format!(
-        "Auto mode refused a step of task {task}{after}: {}: {shown}. {ask}{below}",
+        "Auto mode refused a step of {whose}{after}: {}: {shown}. {ask}{below}",
         r.text("tool")
     )
 }
@@ -471,15 +596,15 @@ fn write_stop(
             task: Some(task),
             line: LINE,
             key: format!("{LINE}:{task}:{message}"),
-            question: question(task, r, again, &ask),
+            question: question(&format!("task {task}"), r, again, &ask),
             background: format!(
                 "Claude Code's auto mode refused it with the reason {}; makiba does not know more. The work is kept as it is and the rest of the range goes on.",
                 r.text("reason")
             ),
             if_yes,
             if_no: "The task stays held with its work kept.".into(),
-            recommend: "None: makiba cannot tell why it was refused.",
-            why: "The refusal names only its kind.",
+            recommend: RECOMMEND,
+            why: WHY,
             recommend_answer: "none",
             more,
         },

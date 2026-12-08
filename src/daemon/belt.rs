@@ -757,12 +757,25 @@ fn approve(w: &StateWriter, actor: &str, args: &Value) -> Response {
             "approval_mode is human or acceptance (the mode shown), not {shown_mode:?}"
         )));
     }
-    let mode = super::gate::merge_approval_mode();
+    let slug: String = w
+        .conn()
+        .query_row(
+            "SELECT slug FROM projects WHERE id = ?1",
+            [g.project_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| db(e.into()))?;
+    let set = super::gate::set_mode(w.conn(), &slug).map_err(|e| db(e.into()))?;
+    let mode = set.unwrap_or_else(super::gate::merge_approval_mode);
     if shown_mode != mode {
+        let whose = match set {
+            Some(_) => format!("project {slug}'s"),
+            None => "makibad's".into(),
+        };
         return Err(refuse(
             ErrorKind::Stale,
             format!(
-                "range {} was shown under merge_approval_mode {shown_mode} and makibad's mode now is {mode}",
+                "range {} was shown under merge_approval_mode {shown_mode} and {whose} mode now is {mode}",
                 g.id
             ),
             "look at the range again (makiba range approve shows it) and approve that",
@@ -2062,6 +2075,7 @@ fn gate_stop_with(
                     AND coalesce(json_extract(e.payload_json, '$.verdict'),
                                  json_extract(e.payload_json, '$.result'), '') != 'unavailable'
                     AND NOT coalesce(({WEB_UI_ONLY}), 0)
+                    AND NOT coalesce(json_extract(e.payload_json, '$.merge_order.waits'), 0)
                     AND json_extract(e.payload_json, '$.head') = coalesce(
                       (SELECT json_extract(p.payload_json, '$.head_oid') FROM events p
                        WHERE p.kind IN ('pr_opened', 'fix_pushed') AND p.id < e.id
@@ -2086,11 +2100,7 @@ fn gate_stop_with(
             .filter_map(|(_, pr)| pr)
             .collect();
         if refused.len() >= 2 {
-            pause(
-                w,
-                acting,
-                "the merge gate refused two pull requests of the range in a row",
-            )?;
+            pause(w, acting, crate::pending::PAUSED_BY_REFUSALS)?;
         }
     }
     Ok(Some(id))
@@ -2246,7 +2256,7 @@ pub(super) fn launch_failed(w: &StateWriter, task: &str) -> Result<()> {
         .query_map([acting], |r| r.get(0))?
         .collect::<std::result::Result<_, _>>()?;
     if last.len() == 2 && last.iter().all(|k| k == "worker_spawn_failed") {
-        pause(w, acting, "two launches of the range failed in a row")?;
+        pause(w, acting, crate::pending::PAUSED_BY_LAUNCHES)?;
     }
     Ok(())
 }
@@ -2741,8 +2751,8 @@ pub(super) fn named(issues: &[i64]) -> String {
 
 /// The brief of a range task: the range's head, then the Issue's title, body and comments, then,
 /// for a task dispatched for its design only, what it waits for and what to do (belt.md 4.3), then
-/// the line naming the curated index (`index_line`).
-fn brief(head: &str, n: &Next) -> String {
+/// `early` (`early_line`), then the line naming the curated index (`index_line`).
+fn brief(head: &str, n: &Next, early: &str) -> String {
     let comments: Vec<Value> = serde_json::from_str(&n.comments).unwrap_or_default();
     let mut b = format!(
         "{}{}",
@@ -2759,8 +2769,43 @@ fn brief(head: &str, n: &Next) -> String {
             "\nDesign only: {what} {verb} not landed. Write the design and have it read as the brief head says, then report blocked with the design, and stop: no code and no commit. When {what} {verb} landed you are woken on this conversation, told what landed, and you bring your branch up to the base and build.\n"
         ));
     }
+    b.push_str(early);
     b.push_str(&index_line());
     b
+}
+
+/// What the brief of a new code task of `slug` says about everyday tests (Issue 1548,
+/// docs/design/phase.md), or nothing: only where the gate could let such an edit go on, that is,
+/// the mode is `acceptance` and the list of safety tests can be read at the clone's
+/// `refs/remotes/origin/<default branch>`, the ref a run starts from. In phase early every edit of
+/// an everyday test; otherwise (Issue 1694) one the diff review finds to check the same.
+pub(super) fn early_line(c: &Connection, slug: &str) -> rusqlite::Result<String> {
+    let phase = super::language::get(c, slug, super::door::PHASE_KEY)?;
+    if super::gate::project_mode(c, Some(slug))? != "acceptance" {
+        return Ok(String::new());
+    }
+    let branch: Option<String> = c
+        .query_row(
+            "SELECT default_branch FROM projects WHERE slug = ?1",
+            [slug],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let clone = super::prepare::Places::from_env(Path::new(""))
+        .repos
+        .join(slug);
+    let base = format!(
+        "refs/remotes/origin/{}",
+        branch.as_deref().unwrap_or("main")
+    );
+    Ok(match super::design_approval::trust_list(&clone, &base) {
+        Some(_) if phase.as_deref() == Some(super::door::PHASE_EARLY) => {
+            format!("\n{}\n", super::gate::everyday_words())
+        }
+        Some(_) => format!("\n{}\n", super::gate::same_checks_words()),
+        None => String::new(),
+    })
 }
 
 /// The line that ends a range's brief and a one-off dispatch's brief that names an Issue: the
@@ -2836,7 +2881,7 @@ fn dispatch(
                 Some(m) => Some(m.to_string()),
                 None => model(w.conn(), id)?,
             },
-            brief(head, n),
+            brief(head, n, &early_line(w.conn(), slug)?),
             worktree
         ],
     )?;
@@ -4947,13 +4992,16 @@ fn run_item(c: &Connection, issue: i64, task: &str) -> rusqlite::Result<Option<V
             it["current_pr"] = json!(pr);
         }
     }
+    // Issue 1585: not a hand-merge request whose pull request is with GitHub.
+    let held = json!(super::door::with_github(c)?).to_string();
     let stop: Option<(String, String)> = c
         .query_row(
             "SELECT coalesce(json_extract(context_json, '$.stop_line'), 'decision') || ': '
                     || p.question, p.created_at
              FROM pending p WHERE p.run_id = ?1 AND p.status = 'escalated'
+               AND p.id NOT IN (SELECT value FROM json_each(?2))
              ORDER BY p.id LIMIT 1",
-            [run],
+            params![run, held],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -5335,7 +5383,9 @@ pub fn read_belt(c: &Connection) -> rusqlite::Result<Vec<Value>> {
             None => None,
         };
         let field = |name: &str| it.as_ref().map_or(Value::Null, |i| i[name].clone());
-        // The stop it waits on: the newest `belt_stopped` of the run whose entry is still escalated.
+        // The stop it waits on: the newest `belt_stopped` of the run whose entry is still escalated
+        // and is not a hand-merge request whose pull request is with GitHub (Issue 1585).
+        let held = json!(super::door::with_github(c)?).to_string();
         let stop: Option<(String, String, i64)> = c
             .query_row(
                 "SELECT json_extract(e.payload_json, '$.line'),
@@ -5344,8 +5394,9 @@ pub fn read_belt(c: &Connection) -> rusqlite::Result<Vec<Value>> {
                  FROM events e JOIN pending p
                       ON p.id = json_extract(e.payload_json, '$.pending_id')
                  WHERE e.run_id = ?1 AND e.kind = 'belt_stopped' AND p.status = 'escalated'
+                   AND p.id NOT IN (SELECT value FROM json_each(?2))
                  ORDER BY e.id DESC LIMIT 1",
-                [run],
+                params![run, held],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;

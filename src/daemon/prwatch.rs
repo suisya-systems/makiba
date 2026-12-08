@@ -1104,6 +1104,17 @@ pub struct PrWatch {
     /// The entries ahead each open wait's reads answered gone (`GoneSeen`). Memory only: lost
     /// at a restart, which then costs at most one more membership interval.
     gone_seen: GoneSeen,
+    /// Whether each followed pull request's base branch has a merge queue
+    /// (`isMergeQueueEnabled` of the membership read, Issue 1589), by repository lowercased and
+    /// number; no entry: not known. Memory only: a restart reads it again.
+    queue_enabled: HashMap<(String, i64), bool>,
+    /// The door the gate is asked through before a landing-driven update (Issue 1611); none: it
+    /// is not asked.
+    door: Option<Arc<super::door::Door>>,
+    /// The heads the gate was asked about for that (queue-ready.md section 17), as `told_key`:
+    /// the thread while it runs, `None` once it answered. Memory only: the ledger holds what it
+    /// found, and a restart asks again.
+    gates: HashMap<(String, i64, String), Option<JoinHandle<()>>>,
     /// Whether a stay queued outside makibad whose entry turns `UNMERGEABLE` is taken out of the
     /// queue too (`MAKIBA_UNMERGEABLE_HAND` is `dequeue`, Issue 575).
     hand: bool,
@@ -1178,6 +1189,11 @@ impl ReadyCounted {
 }
 
 impl PrWatch {
+    /// Ask the gate through `door` before a landing-driven update (Issue 1611).
+    pub fn judge_through(&mut self, door: Arc<super::door::Door>) {
+        self.door = Some(door);
+    }
+
     /// The `ready` records this process counts, as they are marked from now on.
     pub fn counted(&self) -> ReadyCounted {
         self.counted.clone()
@@ -1237,6 +1253,9 @@ impl PrWatch {
             member_queued: Vec::new(),
             member_seq: 0,
             gone_seen: HashMap::new(),
+            queue_enabled: HashMap::new(),
+            door: None,
+            gates: HashMap::new(),
             hand: std::env::var(HAND_ENV).is_ok_and(|v| v == "dequeue"),
         }
     }
@@ -1269,6 +1288,13 @@ impl PrWatch {
             self.member_queued.push(m);
         }
         for m in std::mem::take(&mut self.member_queued) {
+            let repo = m.m.repo.to_lowercase();
+            for (pr, v) in &m.waited {
+                // An answer without the field says nothing: what was known stays.
+                if let Some(enabled) = v["isMergeQueueEnabled"].as_bool() {
+                    self.queue_enabled.insert((repo.clone(), *pr), enabled);
+                }
+            }
             if let Err(e) =
                 apply_entered(w, &m.m).and_then(|()| apply_waits_seen(w, &m, &mut self.gone_seen))
             {
@@ -1299,6 +1325,11 @@ impl PrWatch {
         };
         self.told.retain(|k, _| still(k));
         self.ci_seen.retain(|k, _| still(k));
+        self.queue_enabled.retain(|(repo, pr), _| {
+            follows
+                .iter()
+                .any(|f| f.pr == *pr && f.repo.eq_ignore_ascii_case(repo))
+        });
         for (f, received) in std::mem::take(&mut self.queued) {
             let d = &f.done;
             let Some((sentence, class)) = self.merge_of(d, received, &follows) else {
@@ -2213,7 +2244,11 @@ fn removal_reason(v: &Value) -> Option<String> {
 /// The open stay of `repo#pr` in the merge queue that makibad did not make (Issue 476): its newest
 /// `merge_queue_entered`, when no `merge_dequeued`, `pr_merged` or `pr_closed` of the pull request
 /// (the repository in any case) is newer. Its event id and head.
-fn open_stay(c: &Connection, repo: &str, pr: i64) -> Result<Option<(i64, String)>> {
+pub(super) fn open_stay(
+    c: &Connection,
+    repo: &str,
+    pr: i64,
+) -> rusqlite::Result<Option<(i64, String)>> {
     let newest: Option<(i64, Option<String>)> = c
         .query_row(
             "SELECT id, json_extract(payload_json, '$.head') FROM events
@@ -2240,9 +2275,9 @@ fn open_stay(c: &Connection, repo: &str, pr: i64) -> Result<Option<(i64, String)
 }
 
 /// The fields of the membership read of one pull request (Issue 476; merge-act.md section 10
-/// claim 3 verified them, but for `baseRefName`, added for the base of a wait, Issue 575).
-const MEMBER_FIELDS: &str =
-    "number state headRefOid baseRefName isInMergeQueue mergeQueueEntry{id state position}";
+/// claim 3 verified them, but for `baseRefName`, added for the base of a wait, Issue 575, and
+/// `isMergeQueueEnabled`, which the merge act reads too, added for Issue 1589).
+const MEMBER_FIELDS: &str = "number state headRefOid baseRefName isMergeQueueEnabled isInMergeQueue mergeQueueEntry{id state position}";
 
 /// The membership read of `prs` of `repo` (Issue 476): one `gh api graphql` call, the pull
 /// request `prs[i]` under the alias `p<i>` with the variable `n<i>`. `None`: the call failed, its
@@ -2773,7 +2808,7 @@ fn apply_state(w: &StateWriter, d: &StateDone) -> Result<bool> {
                 let next = if closed {
                     "makibad closed the task: nothing is left open."
                 } else {
-                    "run the retro and close the task."
+                    "close the task."
                 };
                 // Every merge is told (Issue 424), whatever made it.
                 let notice = if via == "gate" {
@@ -3571,7 +3606,7 @@ fn merge_sentence(seen: MergeSeen, repo: &str, pr: i64) -> String {
     match merge_class(status, draft).as_str() {
         "draft" => " It is a draft and cannot merge (DRAFT).".into(),
         "ready" => format!(" GitHub reads it as mergeable now ({status})."),
-        "behind" => " It is behind its base (BEHIND); that alone is no reason to update it: makibad tells you when it is ready for the queue, or updates it itself (docs/design/queue-ready.md).".into(),
+        "behind" => " It is behind its base (BEHIND); that alone is no reason to update it: makibad tells you when it is ready for the queue, or updates it itself.".into(),
         "conflict" => " It conflicts with its base and cannot merge (DIRTY): the base must be merged in and the conflict resolved.".into(),
         "blocked" => " GitHub blocks its merge (BLOCKED): find what blocks it (reviews, required checks, rules) before telling anyone it is ready.".into(),
         "unknown" => " Whether it can merge is not known yet (UNKNOWN); makibad tells you once GitHub has computed it.".into(),
@@ -3757,8 +3792,23 @@ struct ReadyCand {
     /// When the head's newest `queue_readiness` is `hold` (held, Issue 573): that hold.
     held: Option<Held>,
     /// The followed pull requests before it in the queue's order (Issue 573,
-    /// docs/design/queue-overlap.md section 3.2), by number; none while it is in the queue.
+    /// docs/design/queue-overlap.md section 3.2), by number.
     peers: Vec<super::ready::Peer>,
+    /// A hand-merge request for the head waits for the person (Issue 1589).
+    hand: bool,
+}
+
+/// Where the readiness of `task`'s head is read: the project's clone, its default branch and the
+/// run's branch; `None` while it is no candidate (Issue 1663, for makibad's own merge request).
+pub(super) fn reading_of(
+    c: &Connection,
+    repos: &Path,
+    task: &str,
+) -> Result<Option<(PathBuf, String, String)>> {
+    Ok(ready_candidates(c, repos, Some(task))?
+        .into_iter()
+        .next()
+        .map(|c| (c.dir, c.base, c.branch)))
 }
 
 /// A head's newest `queue_readiness` `hold` (Issue 573): its event id, its base tip and the pull
@@ -3879,9 +3929,10 @@ fn order_waits(c: &Connection, all: &[Followed], from: &Followed, to: &Followed)
 /// same repository, not read closed, at their newest recorded head, and in the merge queue, or
 /// told ready (their head's newest `queue_readiness`) before `x` was and not being updated (no
 /// `update` of their task `accepted`), one per pull request (the run that registered it last).
-/// None while `x` is itself in the queue. Out of the queue, the person's merge orders (Issue 1195)
-/// come before the order of the ready verdicts: a pull request that waits for `x` is no peer, and
-/// one `x` waits for is a peer once told ready, whenever that was.
+/// `x` is a candidate of `ready_candidates`, so it is not in the queue itself. Out of the queue,
+/// the person's merge orders (Issue 1195) come before the order of the ready verdicts: a pull
+/// request that waits for `x` is no peer, and one `x` waits for is a peer once told ready,
+/// whenever that was.
 fn peers_of(
     c: &Connection,
     all: &[Followed],
@@ -3889,9 +3940,6 @@ fn peers_of(
     ready_id: Option<i64>,
 ) -> Result<Vec<super::ready::Peer>> {
     let mut out = Vec::new();
-    if x.act {
-        return Ok(out);
-    }
     for (i, o) in all.iter().enumerate() {
         if o.task == x.task || o.pr == x.pr || o.closed || !o.repo.eq_ignore_ascii_case(&x.repo) {
             continue;
@@ -4062,7 +4110,9 @@ fn ready_candidates(c: &Connection, repos: &Path, task: Option<&str>) -> Result<
             Some(_) => continue,
         };
         let peers = peers_of(c, &all, &f, ready_id)?;
+        let hand = super::door::hand_requested(c, &f.repo, f.pr, &head)?;
         out.push(ReadyCand {
+            hand,
             f,
             head,
             base,
@@ -4137,10 +4187,10 @@ impl ReadyCand {
     }
 
     /// Whether its reader reads the head against its peers on its first reading (Issue 573): it
-    /// has peers, or it is held and not in the queue (a held head with no peers left is read so
-    /// that it is told ready).
+    /// has peers, or it is held (a held head with no peers left is read so that it is told
+    /// ready).
     fn reads_peers(&self) -> bool {
-        !self.f.act && (!self.peers.is_empty() || self.held.is_some())
+        !self.peers.is_empty() || self.held.is_some()
     }
 }
 
@@ -4322,12 +4372,18 @@ impl PrWatch {
         };
         self.covered.retain(|k, _| still(k));
         self.read_failing.retain(|k, _| still(k));
+        self.gates.retain(|k, _| still(k));
         let mut wanted: Vec<ReadyCand> = Vec::new();
         for c in candidates {
             let key = told_key(&c.f.repo, c.f.pr, &c.head);
+            // Issue 1589 (queue-ready.md section 16): a head with a hand-merge request, on a base
+            // not known to have no merge queue, is kept for the person: only a conflict is
+            // written for it, and no reader reads it.
+            let no_queue = self.no_queue(&c.f.repo, c.f.pr);
+            let kept = c.hand && !no_queue;
             // Issue 573 (queue-overlap.md section 3.5): a held head whose earlier pull request
             // landed is updated at once, from the ledger, whatever its merge state reads.
-            if let Some(h) = c.held.as_ref().filter(|_| !c.f.act)
+            if let Some(h) = c.held.as_ref().filter(|_| !kept)
                 && let Some((pr, head, merged)) = landed_peer(w.conn(), &c.f.repo, h)?
             {
                 let class = self
@@ -4352,7 +4408,11 @@ impl PrWatch {
                     merged,
                     files,
                 };
-                decide(w, &self.repos, &c.key(), &class, &d)?;
+                // Issue 1611: a head that reads conflicting is updated at once; no request for
+                // the person's merge is written for it.
+                if class == "conflict" || !self.gate_first(w, &c.key())? {
+                    decide_for(w, &self.repos, &c.key(), None, no_queue, &class, &d)?;
+                }
                 continue;
             }
             let Some(r) = self.merges.get(&c.f.task).filter(|r| {
@@ -4380,10 +4440,13 @@ impl PrWatch {
                     own_checks: Vec::new(),
                     landings: Vec::new(),
                 };
-                decide(w, &self.repos, &c.key(), &class, &d)?;
+                decide_for(w, &self.repos, &c.key(), None, no_queue, &class, &d)?;
                 continue;
             }
-            wanted.push(c);
+            // Issue 1611: no reader while the gate is asked; its next reading decides.
+            if !kept && !self.gating(&key) {
+                wanted.push(c);
+            }
         }
         let tasks: Vec<String> = self.readers.keys().cloned().collect();
         for task in tasks {
@@ -4433,6 +4496,58 @@ impl PrWatch {
         Ok(())
     }
 
+    /// Whether the base branch of `repo#pr` is known to have no merge queue (Issue 1589).
+    fn no_queue(&self, repo: &str, pr: i64) -> bool {
+        self.queue_enabled.get(&(repo.to_lowercase(), pr)) == Some(&false)
+    }
+
+    /// Whether the gate is being asked about the head `key` now (Issue 1611).
+    fn gating(&self, key: &(String, i64, String)) -> bool {
+        self.gates
+            .get(key)
+            .is_some_and(|g| g.as_ref().is_some_and(|t| !t.is_finished()))
+    }
+
+    /// Issue 1611 (queue-ready.md section 17): whether a landing-driven update of `key`'s head
+    /// waits for the gate. The gate is asked once, on a thread of its own, about a head it could
+    /// leave to the person's merge alone: on a base not known to have no merge queue, with a
+    /// passed diff review of its task (each cause of a hand-merge request needs one) and no merge
+    /// hold. A request it writes keeps the head (Issue 1589); anything else, a failed read of
+    /// GitHub included, leaves the update to the next reading.
+    fn gate_first(&mut self, w: &StateWriter, key: &ReadKey) -> Result<bool> {
+        let Some(door) = self.door.clone() else {
+            return Ok(false);
+        };
+        let (f, head) = (&key.f, &key.head);
+        let k = told_key(&f.repo, f.pr, head);
+        if let Some(g) = self.gates.get_mut(&k) {
+            if g.as_ref().is_some_and(JoinHandle::is_finished)
+                && let Some(t) = g.take()
+            {
+                let _ = t.join();
+            }
+            return Ok(g.is_some());
+        }
+        if self.no_queue(&f.repo, f.pr)
+            || super::door::newest_diff_review(w.conn(), &f.task, true)?.is_none()
+            || super::auto_merge::standing_hold(w.conn(), &f.task, &f.repo, f.pr, head)?.is_some()
+        {
+            return Ok(false);
+        }
+        let (repos, f, head) = (self.repos.clone(), f.clone(), head.clone());
+        let thread = std::thread::spawn(move || {
+            let kept = |w: &StateWriter| hand_stands(w.conn(), &repos, &f, &head);
+            if let Err(e) = door.judge_for_hand(&f.repo, f.pr, &head, kept) {
+                eprintln!(
+                    "makibad: pr watch {}#{}: the gate did not answer before its update: {e}",
+                    f.repo, f.pr
+                );
+            }
+        });
+        self.gates.insert(k, Some(thread));
+        Ok(true)
+    }
+
     /// One reading, decided, its reader's peers not known: as `ready_done_against`.
     #[cfg(test)]
     fn ready_done(&mut self, w: &StateWriter, d: &ReadDone) -> Result<()> {
@@ -4451,6 +4566,13 @@ impl PrWatch {
     ) -> Result<()> {
         use super::ready::Reading;
         let key = told_key(&d.repo, d.pr, &d.head);
+        // Issue 1589: a reading of a head kept for the person is dropped whole, also one that
+        // would only count its `ready` record or move `covered`.
+        let no_queue = self.no_queue(&d.repo, d.pr);
+        if !no_queue && super::door::hand_requested(w.conn(), &d.repo, d.pr, &d.head)? {
+            self.read_failing.remove(&key);
+            return Ok(());
+        }
         let decision = match &d.result {
             // Issue 573: a held head is never `unknown`, which no later reading judges again: its
             // update when a pull request it names lands is read from the ledger, not from git.
@@ -4610,7 +4732,12 @@ impl PrWatch {
             return Ok(());
         };
         let decision = on_merge_state(decision, &class, self.covered.get(&key).cloned());
-        if decide_with(w, &self.repos, &d.key, read, &class, &decision)? {
+        if matches!(&decision, Decision::Update { reason, .. } if *reason != "conflict")
+            && self.gate_first(w, &d.key)?
+        {
+            return Ok(());
+        }
+        if decide_for(w, &self.repos, &d.key, read, no_queue, &class, &decision)? {
             self.read_failing.remove(&key);
             // Issue 919: a `ready` this process wrote counts, once committed. A failed read leaves
             // it uncounted (makibad does not ask for it) rather than deciding the reading again.
@@ -4623,6 +4750,24 @@ impl PrWatch {
         }
         Ok(())
     }
+}
+
+/// Whether the hand-merge request the gate has just written for `f` at `head`, in the caller's
+/// transaction, is committed (Issue 1611): the same pull request and head are still a candidate
+/// (not closed, replaced, pushed, queued or being updated, and not decided `update` or `unknown`
+/// meanwhile), the request waits for it, the run is not abandoned and no merge hold stands.
+fn hand_stands(c: &Connection, repos: &Path, f: &Followed, head: &str) -> crate::db::Result<bool> {
+    let candidate = ready_candidates(c, repos, Some(&f.task))?
+        .into_iter()
+        .any(|n| n.hand && n.f == *f && n.head.eq_ignore_ascii_case(head));
+    let abandoned: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM runs WHERE task_id = ?1 AND status = 'abandoned')",
+        [&f.task],
+        |q| q.get(0),
+    )?;
+    Ok(candidate
+        && !abandoned
+        && super::auto_merge::standing_hold(c, &f.task, &f.repo, f.pr, head)?.is_none())
 }
 
 /// A decision as the head's merge state `class` makes it: a conflict is an update, reason
@@ -4662,25 +4807,42 @@ fn on_merge_state(d: Decision, class: &str, covered: Option<String>) -> Decision
     }
 }
 
-/// Write one decision for `task` at `head` (queue-ready.md section 3.3): the `queue_readiness`
-/// event, for `update` the `update` command (when the run has a code worktree), and one notice,
-/// in one transaction, only while `head` is still a candidate in the same mode (`watched`).
-/// Whether it was written.
+/// As `decide_for`, with no peers read and the merge queue not known.
+#[cfg(test)]
 fn decide(w: &StateWriter, repos: &Path, key: &ReadKey, class: &str, d: &Decision) -> Result<bool> {
     decide_with(w, repos, key, None, class, d)
 }
 
-/// As `decide`, for a reading that was read against `read` (Issue 573; none: against no peers).
-/// A `ready`, `hold` or (Issue 631) `unknown` is written only while the candidate's peers are
-/// those it was read against (with none read, only while it has no peers and is not held), and an
-/// `unknown` read against peers records them (`peers`); a `hold` naming the same pull
-/// requests and heads as the candidate's hold writes nothing; and a lifted hold only while that
-/// hold is still the head's newest.
+/// As `decide_for`, with the merge queue not known.
+#[cfg(test)]
 fn decide_with(
     w: &StateWriter,
     repos: &Path,
     key: &ReadKey,
     read: Option<&[super::ready::Peer]>,
+    class: &str,
+    d: &Decision,
+) -> Result<bool> {
+    decide_for(w, repos, key, read, false, class, d)
+}
+
+/// Write one decision for `task` at `head` (queue-ready.md section 3.3): the `queue_readiness`
+/// event, for `update` the `update` command (when the run has a code worktree), and one notice,
+/// in one transaction, only while `head` is still a candidate in the same mode (`watched`).
+/// Whether it was written. For a head with a hand-merge request, unless its base is known to
+/// have no merge queue (`no_queue`), only an update for a conflict is written (Issue 1589).
+/// `read`: what the reading was read against (Issue 573; none: against no peers).
+/// A `ready`, `hold` or (Issue 631) `unknown` is written only while the candidate's peers are
+/// those it was read against (with none read, only while it has no peers and is not held), and an
+/// `unknown` read against peers records them (`peers`); a `hold` naming the same pull
+/// requests and heads as the candidate's hold writes nothing; and a lifted hold only while that
+/// hold is still the head's newest.
+fn decide_for(
+    w: &StateWriter,
+    repos: &Path,
+    key: &ReadKey,
+    read: Option<&[super::ready::Peer]>,
+    no_queue: bool,
     class: &str,
     d: &Decision,
 ) -> Result<bool> {
@@ -4692,6 +4854,17 @@ fn decide_with(
         else {
             return Ok(false);
         };
+        // Issue 1589: read inside the transaction, so a request made while a reader read holds.
+        let conflict = matches!(
+            d,
+            Decision::Update {
+                reason: "conflict",
+                ..
+            }
+        );
+        if c.hand && !no_queue && !conflict {
+            return Ok(false);
+        }
         let same_peers = match read {
             None => c.peers.is_empty() && c.held.is_none(),
             Some(p) => p == c.peers.as_slice(),
@@ -4862,7 +5035,7 @@ fn decide_with(
                     )
                 };
                 format!(
-                    "{repo}#{pr} at {at} can be queued: its CI passed, the head holds {base} at {}, and no landing since changed what the checks check{tests} (docs/design/queue-ready.md). {link}",
+                    "{repo}#{pr} at {at} can be queued: its CI passed, the head holds {base} at {}, and no landing since changed what the checks check{tests}. {link}",
                     short(ci_base)
                 )
             }
@@ -4890,7 +5063,7 @@ fn decide_with(
                 let names: Vec<String> = holding.iter().map(|(p, _)| format!("#{}", p.pr)).collect();
                 let verb = if names.len() > 1 { "land" } else { "lands" };
                 format!(
-                    "{lead}{repo}#{pr} at {at} is held from the merge queue: {}. makibad updates it when {} {verb} (docs/design/queue-overlap.md). {link}",
+                    "{lead}{repo}#{pr} at {at} is held from the merge queue: {}. makibad updates it when {} {verb}. {link}",
                     with.join("; "),
                     names.join(" and ")
                 )
@@ -4963,10 +5136,18 @@ fn decide_with(
                 }
             }
             Decision::Unknown { reason } => format!(
-                "makibad cannot judge whether {repo}#{pr} at {at} is ready for the queue: {reason}. Judge it by hand by the rule of docs/design/queue-ready.md section 1. {link}"
+                "makibad cannot judge whether {repo}#{pr} at {at} is ready for the queue: {reason}. Judge it by hand by this rule: {}. {link}",
+                super::ready::RULE_TEXT
             ),
         };
-        super::door::notice(w, AGENT_SECRETARY, task, &body)?;
+        let told = super::door::notice(w, AGENT_SECRETARY, task, &body)?;
+        // A ready head makibad will ask for itself leaves the secretary nothing to ask (Issue
+        // 1571).
+        if matches!(d, Decision::Ready { .. })
+            && super::auto_merge::waiting(w.conn(), repo, pr, &c.head, None)?.is_some()
+        {
+            super::delivery::hold(w, told)?;
+        }
         Ok(true)
     })
 }
@@ -6276,6 +6457,120 @@ esac"#,
             .unwrap()
             .map(|v| v.unwrap())
             .collect()
+    }
+
+    /// A hand-merge request for pull request 5 of `with_a_peer`, at `head`.
+    fn hand_for_5(w: &StateWriter, head: &str) {
+        let h = super::super::belt::HandMerge {
+            task: "t",
+            repo: "o/r",
+            pr: 5,
+            head,
+            cause: "told",
+            reason: "the person merges it",
+            gate_event: None,
+            after_prs: &[],
+        };
+        super::super::belt::hand_merge(w, &h, json!({})).unwrap();
+    }
+
+    fn record_of_5(w: &StateWriter, head: &str, payload: Value) -> i64 {
+        let mut p = json!({"repo": "o/r", "pr": 5, "head_oid": head});
+        for (k, v) in payload.as_object().unwrap() {
+            p[k.as_str()] = v.clone();
+        }
+        w.append_event(&NewEvent {
+            kind: "queue_readiness",
+            actor: Some("makibad"),
+            payload: Some(&p),
+            run_task_id: Some("t"),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    /// Issue 1589: a decision that arrives after the head got a hand-merge request is not written
+    /// (the queue not known), and is where the base is known to have no merge queue.
+    #[test]
+    fn a_decision_arriving_after_a_hand_merge_request_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (w, repos, head, c) = with_a_peer(dir.path());
+        let unknown = Decision::Unknown { reason: "x".into() };
+        hand_for_5(&w, &head);
+        let key = c.key();
+        assert!(!decide_with(&w, &repos, &key, Some(&c.peers), "clean", &unknown).unwrap());
+        assert_eq!(verdicts_of_5(&w), Vec::<String>::new());
+        assert!(decide_for(&w, &repos, &key, Some(&c.peers), true, "clean", &unknown).unwrap());
+        assert_eq!(verdicts_of_5(&w), vec!["unknown".to_string()]);
+    }
+
+    /// Issue 1589: the landing of a pull request a hold names updates no head kept for the
+    /// person; without a merge queue it does.
+    #[test]
+    fn a_lifted_hold_does_not_update_a_head_with_a_hand_merge_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let (w, repos, head, _) = with_a_peer(dir.path());
+        record_of_5(
+            &w,
+            &head,
+            json!({"verdict": "hold", "holds": [{"pr": 4, "head": "c".repeat(40), "files": []}]}),
+        );
+        w.append_event(&NewEvent {
+            kind: "pr_merged",
+            actor: Some("makibad"),
+            payload: Some(&json!({"repo": "o/r", "pr": 4, "head_oid": "c".repeat(40)})),
+            run_task_id: Some("u"),
+            ..Default::default()
+        })
+        .unwrap();
+        hand_for_5(&w, &head);
+        let mut p = PrWatch::from_env();
+        p.repos = repos;
+        p.readiness(&w).unwrap();
+        assert_eq!(verdicts_of_5(&w), vec!["hold".to_string()]);
+        p.queue_enabled.insert(("o/r".into(), 5), false);
+        p.readiness(&w).unwrap();
+        assert_eq!(
+            verdicts_of_5(&w),
+            vec!["hold".to_string(), "update".to_string()]
+        );
+    }
+
+    /// Issue 1589: a queued watched reading of a head kept for the person covers no tip and
+    /// counts no `ready` record.
+    #[test]
+    fn a_queued_reading_of_a_head_with_a_hand_merge_request_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (w, repos, head, _) = with_a_peer(dir.path());
+        let ready = record_of_5(&w, &head, json!({"verdict": "ready"}));
+        let key = ready_candidates(w.conn(), &repos, Some("t")).unwrap()[0].key();
+        hand_for_5(&w, &head);
+        let mut p = PrWatch::from_env();
+        p.repos = repos;
+        let reading = |result| ReadDone {
+            key: key.clone(),
+            task: "t".into(),
+            repo: "o/r".into(),
+            pr: 5,
+            head: head.clone(),
+            watch: true,
+            result: Ok(result),
+        };
+        let nothing = || super::super::ready::Reading::Read {
+            base_tip: "b".repeat(40),
+            ci_base: "c".repeat(40),
+            own_checks: Vec::new(),
+            landings: Vec::new(),
+        };
+        p.ready_done(&w, &reading(nothing())).unwrap();
+        p.ready_done(&w, &reading(super::super::ready::Reading::Unchanged))
+            .unwrap();
+        assert!(p.covered.is_empty());
+        assert!(!p.counted.holds(ready));
+        p.queue_enabled.insert(("o/r".into(), 5), false);
+        p.ready_done(&w, &reading(nothing())).unwrap();
+        assert!(!p.covered.is_empty());
+        assert!(p.counted.holds(ready));
     }
 
     /// Issue 631: a failure read against peers that are no longer the head's is dropped before

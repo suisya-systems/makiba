@@ -27,7 +27,8 @@
 //! paths can drop it from discovery. And it is not the bound: GitHub's branch protection is.
 //!
 //! Edited tests (Issue 282): a test that was there before the test commit, is not declared and
-//! differs at head is reported (`edited_tests`), and so (Issue 1233) is a declared test that was
+//! differs at head is reported (`edited_tests`), as is (Issue 1622) one a merge base holds and the
+//! pull request changed or deleted, and so (Issue 1233) is a declared test that was
 //! there before the test commit and that the test commit itself changed; under `acceptance` such
 //! a pull request is refused,
 //! under `human` the person is asked. Issue 694: a Rust source file outside a folder `tests` is
@@ -42,15 +43,12 @@
 //! Test helpers (Issue 513, docs/design/helper-fix.md option D): no rule tells a helper repaired
 //! from a helper weakened, so two lists ask the person's key under either mode, each path with
 //! the object ids it was judged from: `helpers_changed` (a helper the test commit left alone,
-//! changed, added or deleted after it) and `merged_tests` (a declared path head holds as git's
+//! changed, added or deleted after it; Issue 1674: or put back over the base's newer content, or
+//! added by the base and deleted) and `merged_tests` (a declared path head holds as git's
 //! clean merge of the test commit and the base: no condition (a) refusal). A third,
 //! `base_helpers` (a helper the base changed after the test commit's parent), is shown and asks
-//! nothing (Issue 1499: what the base changed has landed). A helper is no edited test; test
-//! infrastructure stays under condition (a). Issue 739: a base helper the repository's acceptance
-//! check showed the declared test still failing with, without the fix, is recorded as
-//! `base_helpers_shown` and not shown (`split_base_helpers`). Issue 1137: a base helper no
-//! declared test refers to is not shown either (`referred_helpers`). Issue 1445: where that cannot
-//! be read, the line gives how many helpers changed in place of their list.
+//! nothing (Issue 1499: what the base changed has landed); the line gives how many changed
+//! (Issues 1445, 1510). A helper is no edited test; test infrastructure stays under condition (a).
 //!
 //! Merge order (Issue 331, docs/design/merge-order.md): a pull request whose own changes touch
 //! `landing::CHECKS` may add or tighten a check over `tests/`; `merge_order` reads, git only,
@@ -259,6 +257,37 @@ pub fn merge_approval_mode() -> &'static str {
         eprintln!("makibad: {w}");
     }
     mode
+}
+
+/// The setting of one project (Issue 1547).
+pub const MODE_KEY: &str = "merge_approval_mode";
+
+/// The mode the person set for `project`; `None` when never set.
+pub fn set_mode(c: &rusqlite::Connection, project: &str) -> rusqlite::Result<Option<&'static str>> {
+    Ok(super::language::get(c, project, MODE_KEY)?.map(|v| mode_of(Some(&v)).0))
+}
+
+/// The mode of `project`: its setting, else the mode of makibad's environment.
+pub fn project_mode(
+    c: &rusqlite::Connection,
+    project: Option<&str>,
+) -> rusqlite::Result<&'static str> {
+    let set = match project {
+        Some(p) => set_mode(c, p)?,
+        None => None,
+    };
+    Ok(set.unwrap_or_else(merge_approval_mode))
+}
+
+/// The project of the run of `task`.
+pub fn project_of(c: &rusqlite::Connection, task: &str) -> rusqlite::Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    c.query_row(
+        "SELECT p.slug FROM runs r JOIN projects p ON p.id = r.project_id WHERE r.task_id = ?1",
+        [task],
+        |r| r.get(0),
+    )
+    .optional()
 }
 
 // ---- git -----------------------------------------------------------------------------------------
@@ -556,6 +585,31 @@ fn changed_by(repo: &Path, sha: &str) -> Result<BTreeSet<String>, Reject> {
     .collect())
 }
 
+/// The trees of every merge base of `base` and `head` (one in the ordinary case).
+fn merge_base_trees(repo: &Path, base: &str, head: &str) -> Result<Vec<Tree>, Reject> {
+    git(repo, &["merge-base", "--all", base, head])?
+        .split_whitespace()
+        .map(|b| tree(repo, b))
+        .collect()
+}
+
+/// Issue 1609: the pull request's own change leaves `path` alone: `at_head`, head's entry of it,
+/// is the entry of every merge base (`merge_base_trees`). What lands there is the base's.
+fn left_by_pr(bases: &[Tree], path: &str, at_head: Option<&(String, String)>) -> bool {
+    !bases.is_empty() && bases.iter().all(|t| t.get(path) == at_head)
+}
+
+/// Condition (a)'s exemption: the test commit left `path` as its parent had it (`pm`, `pp`), and
+/// head's entry `ph` is the base's: as its tip holds it (`pb`), or untouched by the pull
+/// request's own change (`left_by_pr`).
+fn base_brought(
+    path: &str,
+    [pp, pm, ph, pb]: [Option<&(String, String)>; 4],
+    bases: &[Tree],
+) -> bool {
+    pm == pp && (ph == pb || left_by_pr(bases, path, ph))
+}
+
 /// Condition (a): the protected entries are those of the manifest commit (the gate's routes call
 /// `check_protected_held`; this form is the unit tests').
 #[cfg(test)]
@@ -586,6 +640,9 @@ const PROTECTED_CHANGED: &str = "protected paths changed after the test commit";
 /// Issue 1169: a changed path of `approved` (the paths the person's yes named in `edits_tests`)
 /// that is a declared test the test commit held, not infrastructure, and a regular file at head is
 /// lifted, and returned second; when any other path is refused, the refusal names them all.
+/// Issue 1674: a protected path the test commit left as its parent had it is also changed when
+/// head holds that content over the base's newer one, and test setup by name that a merge base
+/// holds is read even when neither the test commit nor head holds it.
 fn check_protected_held(
     repo: &Path,
     msha: &str,
@@ -634,11 +691,15 @@ fn check_protected_held(
     let parent = format!("{msha}^");
     let ph = prot(&tree(repo, head)?);
     let (pp, pb) = (tree(repo, &parent)?, tree(repo, base)?);
-    let keys: BTreeSet<&String> = pm.keys().chain(ph.keys()).collect();
+    let bases = merge_base_trees(repo, base, head)?;
+    let setup = bases.iter().flat_map(|t| t.keys()).filter(|p| is_infra(p));
+    let keys: BTreeSet<&String> = pm.keys().chain(ph.keys()).chain(setup).collect();
     let changed: Vec<&str> = keys
         .into_iter()
         .filter(|p| {
-            pm.get(*p) != ph.get(*p) && !(pm.get(*p) == pp.get(*p) && ph.get(*p) == pb.get(*p))
+            let entries = [pp.get(*p), pm.get(*p), ph.get(*p), pb.get(*p)];
+            !base_brought(p, entries, &bases)
+                && (pm.get(*p) != ph.get(*p) || pm.get(*p) == pp.get(*p))
         })
         .map(String::as_str)
         .collect();
@@ -1380,12 +1441,6 @@ pub struct Verdict {
     pub helpers_changed: Vec<Change>,
     pub merged_tests: Vec<Change>,
     pub base_helpers: Vec<Change>,
-    /// Issue 1445: which of `base_helpers` the declared tests refer to could not be read
-    /// (`referred_helpers`), so the line gives their number, not the list.
-    pub base_helpers_unread: bool,
-    /// Issue 739: the base's helpers the repository's acceptance check showed the declared test
-    /// still failing with, at the test commit (`split_base_helpers`): recorded, not shown.
-    pub base_helpers_shown: Vec<Change>,
     /// `git diff --stat` of those asked for (test commit to head), for the pending merge entry's
     /// text.
     pub helper_stats: Vec<String>,
@@ -1425,6 +1480,12 @@ pub struct Verdict {
     /// test: `test_only`, or `refactor_only` (declared and checked by the passed diff review of
     /// the head). Set by the door; `None` on every other path.
     pub without_test: Option<&'static str>,
+    /// Issue 1535: every edited test and changed helper of this head is an everyday test file
+    /// (`everyday_only`), and no declared test is held as a merge of the base's; the door decides
+    /// what it means under the project's phase.
+    pub everyday: bool,
+    /// Issue 1535: the pull request's own change touches the list of safety tests.
+    pub list_changed: bool,
 }
 
 /// A path the gate names for the person's key, with the object ids it was judged from, in the
@@ -1468,7 +1529,11 @@ fn route_helper(path: &str) -> bool {
 /// Issue 513: the helpers the pull request changed after its test commit `msha`
 /// (`helpers_changed`) and those the base changed after the test commit's parent
 /// (`base_helpers`). Left out: infrastructure and paths the test commit changed; for
-/// `helpers_changed` also declared paths and a helper head holds as the base does.
+/// `helpers_changed` also declared paths, a helper head holds as the base does and (Issue 1609)
+/// one the pull request's own change leaves alone (`left_by_pr`). Issue 1674: `helpers_changed`
+/// reads the merge bases too, so a helper put back to the test commit's content over the base's
+/// newer one, and one the base added that the pull request deleted, are listed; a declared path
+/// covers only what the test commit or head holds.
 pub fn helper_changes(
     repo: &Path,
     base: &str,
@@ -1485,11 +1550,20 @@ pub fn helper_changes(
         tree(repo, base)?,
     );
     let mine = |p: &str| route_helper(p) && !touched.contains(p);
-    let keys: BTreeSet<&String> = tm.keys().chain(th.keys()).collect();
+    let bases = merge_base_trees(repo, base, head)?;
+    let keys: BTreeSet<&String> = tm
+        .keys()
+        .chain(th.keys())
+        .chain(bases.iter().flat_map(|t| t.keys()))
+        .collect();
+    let declared = |p: &str| {
+        manifest.iter().any(|m| under(p, m)) && (tm.contains_key(p) || th.contains_key(p))
+    };
     let changed: Vec<Change> = keys
         .into_iter()
-        .filter(|p| mine(p) && !manifest.iter().any(|m| under(p, m)))
-        .filter(|p| tm.get(*p) != th.get(*p) && th.get(*p) != tb.get(*p))
+        .filter(|p| mine(p) && !declared(p))
+        .filter(|p| th.get(*p) != tb.get(*p))
+        .filter(|p| !left_by_pr(&bases, p, th.get(*p)))
         .map(|p| Change {
             path: p.clone(),
             ids: vec![entry_id(tm.get(p)), entry_id(th.get(p))],
@@ -1505,252 +1579,6 @@ pub fn helper_changes(
         })
         .collect();
     Ok((changed, based))
-}
-
-/// Issue 1137: keep in `based` (the helpers the base changed, `base_helpers`) only those a
-/// declared test refers to. The declared files must be Rust test targets (`tests/<n>.rs`,
-/// `tests/<n>/main.rs`); from them the walk follows `mod <name>;` declarations by Rust's module
-/// file rules, in the trees of `head` and of `base`, reading declarations in the code alone
-/// (`code_only`: no comment, no literal's contents). A helper is referred to when the walk
-/// reaches it, or when its file name or its stem appears in the text of a file the walk read.
-/// References that cannot be read (another kind of declared path, a declared file missing at
-/// head, an entry that is no regular file, text that is not UTF-8, a comment or literal left
-/// open, an inline or macro-built module, an attribute naming `path`, `include!`, `include_str!`, `include_bytes!`, `concat!`, a
-/// folder listed or globbed, a module in neither tree, any symlink in either tree) and a git that
-/// fails keep every helper: the list is then as before. A data file name built in code is not
-/// seen (the approved known limit). `false` when the references could not be read (Issue 1445:
-/// the line then gives how many helpers changed).
-pub fn referred_helpers(
-    repo: &Path,
-    base: &str,
-    head: &str,
-    manifest: &[String],
-    based: &mut Vec<Change>,
-) -> bool {
-    if based.is_empty() {
-        return true;
-    }
-    let Some((seen, texts)) = module_walk(repo, base, head, manifest) else {
-        return false;
-    };
-    based.retain(|c| {
-        let name = c.path.rsplit('/').next().unwrap_or(&c.path);
-        let stem = name.split('.').next().unwrap_or(name);
-        seen.contains(&c.path)
-            || texts
-                .iter()
-                .any(|t| t.contains(name) || (!stem.is_empty() && t.contains(stem)))
-    });
-    true
-}
-
-/// The files the declared Rust tests reach through `mod` declarations and their texts; `None`
-/// when the references cannot be read or a git fails.
-fn module_walk(
-    repo: &Path,
-    base: &str,
-    head: &str,
-    manifest: &[String],
-) -> Option<(BTreeSet<String>, Vec<String>)> {
-    let roots: Vec<&String> = manifest
-        .iter()
-        .map(|m| {
-            let r = m.strip_prefix("tests/")?;
-            let target = match r.matches('/').count() {
-                0 => r.ends_with(".rs"),
-                1 => r.ends_with("/main.rs"),
-                _ => false,
-            };
-            target.then_some(m)
-        })
-        .collect::<Option<Vec<_>>>()?;
-    if roots.is_empty() {
-        return None;
-    }
-    let (th, tb) = (tree(repo, head).ok()?, tree(repo, base).ok()?);
-    if roots.iter().any(|r| !th.contains_key(*r)) {
-        return None;
-    }
-    // A symlink anywhere in the tree lets a name the text holds stand for another file:
-    // unreadable.
-    if [&th, &tb]
-        .iter()
-        .any(|t| t.values().any(|(mode, _)| mode == "120000"))
-    {
-        return None;
-    }
-    let unreadable = regex::Regex::new(
-        r#"\bmod\s+(r#)?[\p{XID_Start}_]\p{XID_Continue}*\s*\{|\bmod\s+\$|#\s*!?\s*\[[^\]]*\bpath\b|\binclude(_str|_bytes)?\s*!|\bconcat\s*!|\bread_dir\b|\bglob\b"#,
-    )
-    .expect("a valid pattern");
-    let decl = regex::Regex::new(r"\bmod\s+(?:r#)?([\p{XID_Start}_]\p{XID_Continue}*)\s*;")
-        .expect("a valid pattern");
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut texts: Vec<String> = Vec::new();
-    let mut queue: Vec<(String, bool)> = roots.iter().map(|r| ((*r).clone(), true)).collect();
-    while let Some((path, root)) = queue.pop() {
-        if !seen.insert(path.clone()) {
-            continue;
-        }
-        let mut codes = Vec::new();
-        for t in [&th, &tb] {
-            let Some((mode, obj)) = t.get(&path) else {
-                continue;
-            };
-            if mode != "100644" && mode != "100755" {
-                return None;
-            }
-            let text = git(repo, &["cat-file", "blob", obj]).ok()?;
-            if text.contains('\u{fffd}') {
-                return None;
-            }
-            let code = code_only(&text)?;
-            if unreadable.is_match(&code) {
-                return None;
-            }
-            codes.push(code);
-            texts.push(text);
-        }
-        // The folder a child module's file lies in (Rust's module file rules): beside a crate
-        // root or a `mod.rs`, else in the folder named after the file.
-        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
-        let folder = if root || name == "mod.rs" {
-            dir.to_string()
-        } else {
-            format!("{dir}/{}", name.trim_end_matches(".rs"))
-        };
-        for code in &codes {
-            for cap in decl.captures_iter(code) {
-                let mut found = false;
-                for child in [
-                    format!("{folder}/{}.rs", &cap[1]),
-                    format!("{folder}/{}/mod.rs", &cap[1]),
-                ] {
-                    if th.contains_key(&child) || tb.contains_key(&child) {
-                        found = true;
-                        queue.push((child, false));
-                    }
-                }
-                // A module whose file is in neither tree (behind a symlinked folder, say) cannot
-                // be read.
-                if !found {
-                    return None;
-                }
-            }
-        }
-    }
-    Some((seen, texts))
-}
-
-/// The code of Rust source `text`: line and (nested) block comments taken out, and the contents
-/// of string, raw string, byte string and character literals emptied (their quotes kept), so
-/// that what is left is read as code alone. `None` when a comment or a literal is left open.
-fn code_only(text: &str) -> Option<String> {
-    let c: Vec<char> = text.chars().collect();
-    let ident = |i: usize| i < c.len() && (c[i].is_alphanumeric() || c[i] == '_');
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < c.len() {
-        let next = c.get(i + 1).copied();
-        // A raw string: `r`, `br` or `cr`, then hashes and a quote, not inside an identifier.
-        let raw_at = if c[i] == 'r' && (i == 0 || !ident(i - 1)) {
-            Some(i + 1)
-        } else if (c[i] == 'b' || c[i] == 'c') && next == Some('r') && (i == 0 || !ident(i - 1)) {
-            Some(i + 2)
-        } else {
-            None
-        };
-        if let Some(mut j) = raw_at {
-            let start = j;
-            while j < c.len() && c[j] == '#' {
-                j += 1;
-            }
-            if j < c.len() && c[j] == '"' {
-                let hashes = j - start;
-                let mut k = j + 1;
-                loop {
-                    if k >= c.len() {
-                        return None;
-                    }
-                    if c[k] == '"'
-                        && c[k + 1..]
-                            .iter()
-                            .take(hashes)
-                            .filter(|h| **h == '#')
-                            .count()
-                            == hashes
-                    {
-                        break;
-                    }
-                    k += 1;
-                }
-                out.push_str("\"\"");
-                i = k + 1 + hashes;
-                continue;
-            }
-        }
-        match (c[i], next) {
-            ('/', Some('/')) => {
-                while i < c.len() && c[i] != '\n' {
-                    i += 1;
-                }
-            }
-            ('/', Some('*')) => {
-                let mut depth = 1;
-                i += 2;
-                while depth > 0 {
-                    match (c.get(i), c.get(i + 1)) {
-                        (None, _) => return None,
-                        (Some('/'), Some('*')) => {
-                            depth += 1;
-                            i += 2;
-                        }
-                        (Some('*'), Some('/')) => {
-                            depth -= 1;
-                            i += 2;
-                        }
-                        _ => i += 1,
-                    }
-                }
-                out.push(' ');
-            }
-            ('"', _) => {
-                i += 1;
-                loop {
-                    match c.get(i) {
-                        None => return None,
-                        Some('\\') => i += 2,
-                        Some('"') => break,
-                        _ => i += 1,
-                    }
-                }
-                out.push_str("\"\"");
-                i += 1;
-            }
-            // A character literal (`'x'`, `'\n'`, `'\u{..}'`); otherwise a lifetime or label.
-            ('\'', Some('\\')) => {
-                i += 2;
-                loop {
-                    match c.get(i) {
-                        None => return None,
-                        Some('\'') => break,
-                        _ => i += 1,
-                    }
-                }
-                out.push_str("''");
-                i += 1;
-            }
-            ('\'', Some(_)) if c.get(i + 2) == Some(&'\'') => {
-                out.push_str("''");
-                i += 3;
-            }
-            (ch, _) => {
-                out.push(ch);
-                i += 1;
-            }
-        }
-    }
-    Some(out)
 }
 
 /// `git diff --stat from to -- paths` under a heading line naming the range; nothing for no path.
@@ -1773,6 +1601,11 @@ pub fn diff_stat(
     let mut lines = vec![format!("git diff --stat {}..{}:", id(from)?, id(to)?)];
     lines.extend(out.lines().map(|l| l.trim_end().to_string()));
     Ok(lines)
+}
+
+/// Issue 1694: whether the Rust source `text` holds a test item.
+pub(super) fn holds_tests(text: &str) -> bool {
+    !test_items(text).is_empty()
 }
 
 /// A file under a folder `tests`: what the gate reports when a pull request edits it without
@@ -2495,10 +2328,14 @@ fn lex_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
 /// The tests a pull request edited after its test commit (Issue 282, belt.md section 5 line 5):
 /// every file under a folder `tests` that exists at `P` and is changed or gone at `head`, where
 /// `P` is the parent of the test commit `msha`, or the merge base of `base` and `head` when no
-/// test is declared. Left out: the declared paths and every other path the test commit changed,
-/// such as a helper it extended (condition (a) holds them; Issue 361), and a file `head`
-/// holds exactly as `base` does (the base brought that change, as in `check_protected`). A new
-/// test is not an edited one. A moved test is reported at the path it left. With a test commit, a
+/// test is declared. Issue 1622: also every such file a merge base of `base` and `head` holds and
+/// `head` changed or lost, so that one put back to `P`'s content over the base's newer one, and
+/// one the base added after `P`, count too. Left out: the declared paths (a path under one that
+/// neither the test commit nor `head` holds is not covered by it) and every other path the test commit changed,
+/// such as a helper it extended (condition (a) holds them; Issue 361), a file `head`
+/// holds exactly as `base` does (the base brought that change, as in `check_protected`) and
+/// (Issue 1609) a file the pull request's own change leaves alone (`left_by_pr`: the base changed
+/// it again after the branch took it in). A new test is not an edited one. A moved test is reported at the path it left. With a test commit, a
 /// test helper that is not infrastructure is left out too (Issue 513: `helper_changes`).
 /// Issue 694: a Rust source file outside `tests/` that those filters keep is an edited test, named
 /// by its path, when the pull request's own diff of it removes or rewrites a line inside a test
@@ -2507,8 +2344,9 @@ fn lex_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
 /// attribute `test_attribute` does not read (Issue 965: such as `#[cfg(not(not(test)))]`), are
 /// not seen.
 /// Issue 1233 (design-tests-approval.md section 8): with a test commit, a declared path that `P`
-/// holds, whose entry the test commit changes, and that `head` does not hold as `base` does, is
-/// an edited test too, as a whole file; a declared file the test commit adds is not.
+/// holds, whose entry the test commit changes, that `head` does not hold as `base` does and that
+/// the pull request's own change does not leave alone, is an edited test too, as a whole file; a
+/// declared file the test commit adds is not.
 pub fn edited_tests(
     repo: &Path,
     base: &str,
@@ -2528,14 +2366,26 @@ pub fn edited_tests(
         tree(repo, head)?,
         tree(repo, base)?,
     );
+    let bases = merge_base_trees(repo, base, head)?;
+    let tm = match msha {
+        Some(m) => tree(repo, m)?,
+        None => Tree::new(),
+    };
+    // Condition (a) reads what the test commit and head hold under a declared path, no more.
+    let declared = |p: &str| {
+        manifest.iter().any(|m| under(p, m)) && (tm.contains_key(p) || th.contains_key(p))
+    };
     // Issue 513: with a test commit, a test helper is no edited test (`helper_changes` reads it).
     let helper_route = msha.is_some();
-    let kept: Vec<&String> = tp
+    // Issue 1622: the merge bases' entries are read beside `P`'s.
+    let kept: BTreeSet<&String> = tp
         .iter()
+        .chain(bases.iter().flatten())
         .filter(|(p, _)| is_test(p) || p.ends_with(".rs"))
         .filter(|(p, _)| !(helper_route && is_test(p) && route_helper(p)))
-        .filter(|(p, _)| !manifest.iter().any(|m| under(p, m)) && !by_test_commit.contains(*p))
+        .filter(|(p, _)| !declared(p) && !by_test_commit.contains(*p))
         .filter(|(p, e)| th.get(*p) != Some(*e) && th.get(*p) != tb.get(*p))
+        .filter(|(p, _)| !left_by_pr(&bases, p, th.get(*p)))
         .map(|(p, _)| p)
         .collect();
     // Issue 694: a Rust source file is read against the merge base, the pull request's own diff.
@@ -2548,10 +2398,10 @@ pub fn edited_tests(
                 let t = tree(repo, &mb)?;
                 mb_tree = Some((mb, t));
             }
-            let Some((mb, tm)) = mb_tree.as_ref() else {
+            let Some((mb, at_mb)) = mb_tree.as_ref() else {
                 continue;
             };
-            match tm.get(p) {
+            match at_mb.get(p) {
                 Some(old) if unit_tests_edited(repo, mb, old, head, p)? => {}
                 _ => continue,
             }
@@ -2561,18 +2411,127 @@ pub fn edited_tests(
     // Issue 1233: a declared path the test commit's parent held and the test commit itself
     // changed (edited, rewritten or deleted) is an existing test edited, as a whole file, unless
     // head holds it as the base does. A declared file the test commit adds is not.
-    if let Some(m) = msha {
-        let tm = tree(repo, m)?;
+    if msha.is_some() {
         out.extend(
             tp.iter()
                 .filter(|(p, _)| manifest.iter().any(|d| under(p, d)))
                 .filter(|(p, e)| tm.get(*p) != Some(*e) && th.get(*p) != tb.get(*p))
+                .filter(|(p, _)| !left_by_pr(&bases, p, th.get(*p)))
                 .map(|(p, _)| p.clone()),
         );
         out.sort();
         out.dedup();
     }
     Ok(out)
+}
+
+// ---- everyday test files (Issue 1535) ----------------------------------------------------------
+
+/// The names that say a test guards safety, as the start of a name; so does `hook` anywhere in it.
+const SAFETY_PREFIXES: [&str; 6] = [
+    "gate_",
+    "acceptance_",
+    "test_acceptance",
+    "merge_",
+    "role_settings",
+    "secretary_surface",
+];
+
+/// Whether the name of `path`'s file, or of the folder directly under a `tests` folder that holds
+/// it (a test target that is a folder), says it guards safety. By name, so that a new such test is
+/// covered before anyone lists it.
+fn named_for_safety(path: &str) -> bool {
+    let guards = |n: &str| SAFETY_PREFIXES.iter().any(|p| n.starts_with(p)) || n.contains("hook");
+    let parts: Vec<&str> = path.split('/').collect();
+    parts.last().is_some_and(|n| guards(n))
+        || parts.windows(2).any(|w| w[0] == "tests" && guards(w[1]))
+}
+
+/// What a new task of a project in phase early is told (Issue 1548): `everyday_only`'s definition
+/// and what the door's lift asks beside it, as one line. The names come from the constants the
+/// judgement reads; a change to a condition changes this text too.
+pub(super) fn everyday_words() -> String {
+    format!(
+        "This project is in phase early: you need not ask before you edit an everyday test file. \
+For everyday test files only, this takes the place of a line above that tells you to stop and ask \
+before changing an existing test; a line above that names the file itself still holds, and for \
+every other test file you ask as before. {definition} Such an edit goes on, \
+noted, only when your last diff review passed with no Blocker and no Major, CI checked the \
+change, and no declared test of yours was changed by a merge of the base; otherwise the person is \
+asked at the landing. {AFTER_EVERYDAY}",
+        definition = everyday_definition(),
+    )
+}
+
+/// What a new task of any other project is told (Issue 1694): the edit that a diff review by
+/// another model's reader found to check the same.
+pub(super) fn same_checks_words() -> String {
+    format!(
+        "You need not ask before an edit of an existing everyday test file that leaves what it \
+checks as it was: every case, assertion and expected value that ran before still runs and is at \
+least as strict, fixtures included. A changed expected value or word is asked as before. For such \
+edits only, this takes the place of a line above that tells you to stop and ask before changing an \
+existing test; a line above that names the file itself still holds. {definition} Such an edit \
+goes on, noted, only when your last diff review passed with no Blocker and no Major, was read by \
+the other model's program (not a fresh session of your own model), was asked without a note (and \
+your commits hold no `{refactor}` trailer) and answered `SAME-CHECKS: yes`, CI checked the \
+change, you changed no test helper after the test commit, and no declared test of yours was \
+changed by a merge of the base; otherwise the person is asked at the landing. {AFTER_EVERYDAY}",
+        definition = everyday_definition(),
+        refactor = REFACTOR,
+    )
+}
+
+/// What ends both of the paragraphs above.
+const AFTER_EVERYDAY: &str = "If makibad itself approved your design, the push still refuses an \
+edit of an existing test: ask as before. What your rules say about your commits, and about what \
+stays unchanged after the test commit, is as it was.";
+
+/// `everyday_only`'s definition, as the briefs say it.
+fn everyday_definition() -> String {
+    use super::design_approval::{BUILT_IN, TRUST_FILE};
+    let names = |l: &[&str]| format!("`{}`", l.join("`, `"));
+    format!(
+        "A test file (for unit tests inside a source file: that \
+source file) is everyday only when all of this holds: `{TRUST_FILE}` on your base is there, every \
+line of it can be read, and no line of it covers the path; the path is none of, and under none of, \
+{built_in}; it is not test setup (named {setup}, or starting {setup_prefixes}); neither its name \
+nor that of the folder directly under `tests/` that holds it starts with {safety}, or holds \
+`hook`; your change keeps it a regular file (a removed, moved or renamed \
+test is not everyday); and your pull request changes nothing under `.github/`. If one test file \
+you would ask about is not everyday, the person is asked about all of them.",
+        built_in = names(BUILT_IN),
+        setup = names(INFRA_NAMES),
+        setup_prefixes = names(INFRA_PREFIXES),
+        safety = names(&SAFETY_PREFIXES),
+    )
+}
+
+/// Whether every path of `asked` (not empty) is an everyday test file of this pull request
+/// (docs/design/phase.md): `base` holds a readable list of safety tests that does not cover it
+/// (nor does a built-in trust boundary), its name does not say it guards safety
+/// (`named_for_safety`), it is no test setup by name, `head` still holds it as a regular file, and
+/// the pull request changes nothing under `.github/`. A read that fails is "no": the person is asked
+/// as before.
+pub fn everyday_only(repo: &Path, base: &str, head: &str, asked: &[&str]) -> bool {
+    if asked.is_empty() {
+        return false;
+    }
+    let Some(list) = super::design_approval::trust_list(repo, base) else {
+        return false;
+    };
+    let (Ok(own), Ok(at_head)) = (own_paths(repo, base, head), tree(repo, head)) else {
+        return false;
+    };
+    !own.iter().any(|p| p.starts_with(".github/"))
+        && asked.iter().all(|p| {
+            !super::design_approval::touches(p, &list, &|_| false)
+                && !is_infra(p)
+                && !named_for_safety(p)
+                && at_head
+                    .get(*p)
+                    .is_some_and(|(mode, _)| mode.starts_with("100"))
+        })
 }
 
 // ---- the language check (Issue 339) -----------------------------------------------------------
@@ -2647,16 +2606,31 @@ pub fn language_change(repo: &Path, base: &str, head: &str) -> Result<Vec<Langua
 
 /// The paths the PR's own changes (from the merge base of `base` and `head` to `head`) touch that
 /// may add or tighten a check over `tests/` (`landing::CHECKS`); empty: it is not check-adding.
+/// A deleted file adds no check (Issue 1663), unless it was under `tests/common/`: a helper taken
+/// away can fail an open declared test that uses it. A move is a deletion and an addition.
 pub fn check_paths(repo: &Path, base: &str, head: &str) -> Result<Vec<String>, Reject> {
     let mb = git(repo, &["merge-base", base, head])?;
-    Ok(git(
+    let out = git(
         repo,
-        &["diff", "--no-renames", "--name-only", "-z", mb.trim(), head],
-    )?
-    .split('\0')
-    .filter(|p| !p.is_empty() && super::landing::is_check_path(p))
-    .map(String::from)
-    .collect())
+        &[
+            "diff",
+            "--no-renames",
+            "--name-status",
+            "-z",
+            mb.trim(),
+            head,
+        ],
+    )?;
+    let mut fields = out.split('\0');
+    let mut paths = Vec::new();
+    while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
+        if super::landing::is_check_path(path)
+            && (status != "D" || path.starts_with("tests/common/"))
+        {
+            paths.push(path.to_string());
+        }
+    }
+    Ok(paths)
 }
 
 /// An open pull request whose test commit holds a check-adding one.
@@ -3203,69 +3177,6 @@ fn workflows(repo: &Path, sha: &str) -> Result<Tree, Reject> {
         .collect())
 }
 
-/// Issue 739 (the owner's answer: the second example only): the base's helpers (`base_helpers`)
-/// the machine showed the declared test still failing with, without the fix, move to
-/// `base_helpers_shown`, and are no longer shown. The machine is the repository's acceptance check
-/// as path 1 of condition (b) trusts it (named in `.github/acceptance-check` at `base`, with
-/// `.github/workflows/` at head as at the base): its one run at head, whose log holds exactly one
-/// record of the base's `scripts/acceptance-check.sh` at column 0, `acceptance-check: base
-/// helpers shown failing <base> <path>...`, naming `base` and exactly the paths of
-/// `base_helpers` in their order. The checker built the test commit with those paths taken from
-/// that base and saw every declared test fail there. Anything else (no check, several runs, a
-/// log that cannot be read, no record or several, `not shown`, another base, other paths) moves
-/// nothing: the line is shown as before. A read that fails is never an error here.
-pub fn split_base_helpers(
-    repo: &Path,
-    base: &str,
-    head: &str,
-    slug: &str,
-    ci: &mut Ci,
-    v: &mut Verdict,
-) {
-    if v.base_helpers.is_empty() {
-        return;
-    }
-    let Ok(Some(check)) = repo_check(repo, base) else {
-        return;
-    };
-    match (workflows(repo, base), workflows(repo, head)) {
-        (Ok(b), Ok(h)) if b == h => {}
-        _ => return,
-    }
-    let Ok(runs) = ci.check_run_ids(slug, head) else {
-        return;
-    };
-    let ids: Vec<i64> = runs
-        .iter()
-        .filter(|(k, _)| k.1 == check)
-        .map(|(_, (_, id))| *id)
-        .collect();
-    let [id] = ids.as_slice() else {
-        return;
-    };
-    let Ok(log) = ci.job_log(slug, *id) else {
-        return;
-    };
-    let records: Vec<&str> = checker_lines(&log)
-        .filter_map(|t| t.strip_prefix("base helpers "))
-        .collect();
-    let [record] = records.as_slice() else {
-        return;
-    };
-    let Some(rest) = record.strip_prefix("shown failing ") else {
-        return;
-    };
-    let mut words = rest.split(' ');
-    if words.next() != Some(base) {
-        return;
-    }
-    let paths: Vec<&str> = words.collect();
-    let asked: Vec<&str> = v.base_helpers.iter().map(|c| c.path.as_str()).collect();
-    if paths == asked {
-        v.base_helpers_shown = std::mem::take(&mut v.base_helpers);
-    }
-}
-
 /// The text of each line the acceptance checker printed in a downloaded job log, after
 /// `acceptance-check: ` (Issue 591, 4.1): a byte order mark at the start and a `\r` at a line's
 /// end are dropped, each line loses exactly one leading runner timestamp (RFC 3339, ending in
@@ -3413,15 +3324,17 @@ pub fn acceptance_warning(set: &[String]) -> String {
     format!("acceptance fails by construction: {}", set.join("; "))
 }
 
-/// Whether `path` changed after the test commit `msha` as the PR's own change, by condition
-/// (a)'s rule: it differs between the test commit and head, and not only as the base changed it.
+/// Whether `path` changed after the test commit `msha` as the PR's own change: it differs between
+/// the test commit and head, and not only as the base changed it (`base_brought`).
 fn own_change(repo: &Path, msha: &str, base: &str, head: &str, path: &str) -> Result<bool, Reject> {
     let at = |sha: &str| -> Result<Option<(String, String)>, Reject> {
         Ok(tree(repo, sha)?.remove(path))
     };
     let (pm, ph) = (at(msha)?, at(head)?);
     let (pp, pb) = (at(&format!("{msha}^"))?, at(base)?);
-    Ok(pm != ph && !(pm == pp && ph == pb))
+    let bases = merge_base_trees(repo, base, head)?;
+    let entries = [pp.as_ref(), pm.as_ref(), ph.as_ref(), pb.as_ref()];
+    Ok(pm != ph && !base_brought(path, entries, &bases))
 }
 
 /// The gate for a head whose repository's acceptance check failed (Issue 591,
@@ -3569,7 +3482,7 @@ fn approvable_held(
         };
         if !ok {
             return reject(format!(
-                "the acceptance job's log names a record not approvable by section 5 of docs/design/acceptance-approval.md: {record:?}"
+                "the acceptance job's log names a record not approvable: {record:?} (checked in this order: a `changed` of {CHECKER_PATH} is approvable; another `changed` path under .github/ or of test infrastructure never is; any other `changed` path is only when the test commit declares or changed it; `ignored` only for a declared Cargo test target)"
             ));
         }
         if let ["changed", p] = words.as_slice() {
@@ -4333,240 +4246,5 @@ mod tests {
     fn a_header_over_two_lines_is_one_item() {
         let text = "#[test]\npub(crate)\nfn t() {\n    assert!(true);\n}\n\npub fn p() {}\n";
         assert_eq!(test_items(text), vec![(1, 5)]);
-    }
-
-    /// Issue 1137: `files` committed in a new repository; the repository and its commit.
-    fn helper_tree(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, String) {
-        let (dir, path) = repo();
-        for (p, text) in files {
-            let dest = path.join(p);
-            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-            std::fs::write(dest, text).unwrap();
-        }
-        run(&path, &["add", "--all"]);
-        run(&path, &["commit", "-q", "-m", "c"]);
-        let sha = run(&path, &["rev-parse", "HEAD"]).trim().to_string();
-        (dir, path, sha)
-    }
-
-    /// The paths of `asked` that `referred_helpers` keeps for declared test `tests/declared.rs`.
-    fn kept(files: &[(&str, &str)], asked: &[&str], head: Option<&str>) -> Vec<String> {
-        let (_dir, path, sha) = helper_tree(files);
-        let mut based: Vec<Change> = asked
-            .iter()
-            .map(|p| Change {
-                path: p.to_string(),
-                ids: Vec::new(),
-            })
-            .collect();
-        let manifest = vec!["tests/declared.rs".to_string()];
-        referred_helpers(&path, &sha, head.unwrap_or(&sha), &manifest, &mut based);
-        based.into_iter().map(|c| c.path).collect()
-    }
-
-    /// Issue 1137: a helper no declared test refers to is dropped.
-    #[test]
-    fn a_helper_the_declared_test_does_not_reach_is_dropped() {
-        let files = [
-            ("tests/declared.rs", "#[test]\nfn t() {}\n"),
-            ("tests/common/mod.rs", "pub fn one() {}\n"),
-        ];
-        assert!(kept(&files, &["tests/common/mod.rs"], None).is_empty());
-    }
-
-    /// Issue 1137 (diff review round 3): a comment between `mod` and the name is still a
-    /// declaration, so the module it declares is reached.
-    #[test]
-    fn a_comment_inside_a_mod_declaration_still_reaches_the_module() {
-        let files = [
-            ("tests/declared.rs", "mod /* shared */ common;\n"),
-            (
-                "tests/common/mod.rs",
-                "pub mod // the stand-in\n    stand_in;\n",
-            ),
-            ("tests/common/stand_in.rs", "pub fn two() {}\n"),
-        ];
-        let asked = ["tests/common/stand_in.rs"];
-        assert_eq!(kept(&files, &asked, None), asked);
-    }
-
-    /// Issue 1137 (diff review round 3): a `lib.rs` or `main.rs` that is no crate root declares
-    /// its children in the folder named after it.
-    #[test]
-    fn a_nested_lib_rs_declares_children_in_its_own_folder() {
-        let files = [
-            ("tests/declared.rs", "mod common;\n"),
-            ("tests/common/mod.rs", "pub mod lib;\n"),
-            ("tests/common/lib.rs", "pub mod reader;\n"),
-            (
-                "tests/common/lib/reader.rs",
-                "pub const F: &str = \"tests/data/fixture_x.json\";\n",
-            ),
-            ("tests/data/fixture_x.json", "{}\n"),
-        ];
-        let asked = ["tests/data/fixture_x.json"];
-        assert_eq!(kept(&files, &asked, None), asked);
-    }
-
-    /// Issue 1137 (diff review round 3): a git that fails keeps every helper.
-    #[test]
-    fn a_git_that_fails_keeps_every_helper() {
-        let files = [
-            ("tests/declared.rs", "#[test]\nfn t() {}\n"),
-            ("tests/common/mod.rs", "pub fn one() {}\n"),
-        ];
-        let missing = "0123456789abcdef0123456789abcdef01234567";
-        let asked = ["tests/common/mod.rs"];
-        assert_eq!(kept(&files, &asked, Some(missing)), asked);
-    }
-
-    /// Issue 1137 (diff review round 4): a block comment marker inside a string, a conditional
-    /// `path` attribute and a module named outside ASCII each keep the helper they would hide.
-    #[test]
-    fn strings_conditional_paths_and_unicode_names_keep_the_helper() {
-        let stand = [
-            ("tests/common/mod.rs", "pub mod stand_in;\n"),
-            ("tests/common/stand_in.rs", "pub fn two() {}\n"),
-        ];
-        let asked = ["tests/common/stand_in.rs"];
-        for declared in [
-            "const S: &str = \"/*\";\nmod /* shared */ common;\n",
-            "#[cfg_attr(all(), path = \"alternate/mod.rs\")]\nmod other;\n",
-        ] {
-            let mut files = vec![("tests/declared.rs", declared)];
-            files.extend(stand);
-            assert_eq!(kept(&files, &asked, None), asked, "{declared}");
-        }
-        let files = [
-            ("tests/declared.rs", "mod café;\n"),
-            ("tests/café/mod.rs", "pub fn one() {}\n"),
-        ];
-        let asked = ["tests/café/mod.rs"];
-        assert_eq!(kept(&files, &asked, None), asked);
-    }
-
-    /// Issue 1137 (diff review round 5): a comment marker or a `]` inside a string does not hide a
-    /// declaration or a conditional `path`.
-    #[test]
-    fn markers_inside_strings_hide_nothing() {
-        let stand = [
-            ("tests/common/mod.rs", "pub mod stand_in;\n"),
-            ("tests/common/stand_in.rs", "pub fn two() {}\n"),
-        ];
-        let asked = ["tests/common/stand_in.rs"];
-        for declared in [
-            "const S: &str = \"//\"; mod // shared\n common;\n",
-            "const R: &str = r#\"/* \"# ; mod /* c */ common;\n",
-            "const Q: char = '\"'; mod common;\n",
-            "#[cfg_attr(all(), doc = \"]\", path = \"alternate/mod.rs\")]\nmod other;\n",
-            // Round 6: `r#path` is the attribute `path` (rustc 2024 builds it).
-            "#[r#path = \"common/mod.rs\"]\nmod other;\n",
-            // Round 7: a file name pieced together at compile time.
-            "const T: &str = include_str!(concat!(\"common/stand\", \"_\", \"in.rs\"));\n",
-            // Round 8: a name pieced together by `concat!` for a read at run time. Names built
-            // otherwise in code (`format!`, `+`, a join of pieces) are the approved known limit.
-            "fn t() {\n    let _ = std::fs::read(concat!(\"tests/common/stand\", \"_in.rs\"));\n}\n",
-            // Round 9: a module whose file is in neither tree (a symlinked folder, say).
-            "mod support;\n",
-        ] {
-            let mut files = vec![("tests/declared.rs", declared)];
-            files.extend(stand);
-            assert_eq!(kept(&files, &asked, None), asked, "{declared}");
-        }
-    }
-
-    /// Issue 1137 (diff review round 9): a module reached through a tracked symlinked folder is
-    /// not in git's tree, so the data file it names keeps its stop.
-    #[test]
-    fn a_module_behind_a_symlinked_folder_keeps_every_helper() {
-        let files = [
-            ("tests/declared.rs", "mod support;\n"),
-            (
-                "support/mod.rs",
-                "pub const F: &str = \"tests/data/cases.json\";\n",
-            ),
-            ("tests/data/cases.json", "{}\n"),
-        ];
-        let (_dir, path, _) = helper_tree(&files);
-        std::os::unix::fs::symlink("../support", path.join("tests/support")).unwrap();
-        run(&path, &["add", "--all"]);
-        run(&path, &["commit", "-q", "-m", "link"]);
-        let sha = run(&path, &["rev-parse", "HEAD"]).trim().to_string();
-        let mut based = vec![Change {
-            path: "tests/data/cases.json".into(),
-            ids: Vec::new(),
-        }];
-        let manifest = vec!["tests/declared.rs".to_string()];
-        referred_helpers(&path, &sha, &sha, &manifest, &mut based);
-        assert_eq!(based.len(), 1, "{based:?}");
-    }
-
-    /// Issue 1137 (diff review round 10): a data file read through a symlink under `tests/` keeps
-    /// the stop of the file it points to.
-    #[test]
-    fn a_symlink_under_tests_keeps_every_helper() {
-        let files = [
-            (
-                "tests/declared.rs",
-                "#[test]\nfn t() {\n    let _ = std::fs::read(\"tests/data/current.json\");\n}\n",
-            ),
-            ("tests/data/cases.json", "{}\n"),
-        ];
-        let (_dir, path, _) = helper_tree(&files);
-        std::os::unix::fs::symlink("cases.json", path.join("tests/data/current.json")).unwrap();
-        run(&path, &["add", "--all"]);
-        run(&path, &["commit", "-q", "-m", "link"]);
-        let sha = run(&path, &["rev-parse", "HEAD"]).trim().to_string();
-        let mut based = vec![Change {
-            path: "tests/data/cases.json".into(),
-            ids: Vec::new(),
-        }];
-        let manifest = vec!["tests/declared.rs".to_string()];
-        referred_helpers(&path, &sha, &sha, &manifest, &mut based);
-        assert_eq!(based.len(), 1, "{based:?}");
-    }
-
-    /// Issue 1137 (diff review round 11): a symlink outside `tests/` pointing into it keeps the
-    /// stop of the file it points to.
-    #[test]
-    fn a_symlink_outside_tests_keeps_every_helper() {
-        let files = [
-            (
-                "tests/declared.rs",
-                "#[test]\nfn t() {\n    let _ = std::fs::read(\"current.json\");\n}\n",
-            ),
-            ("tests/data/cases.json", "{}\n"),
-        ];
-        let (_dir, path, _) = helper_tree(&files);
-        std::os::unix::fs::symlink("tests/data/cases.json", path.join("current.json")).unwrap();
-        run(&path, &["add", "--all"]);
-        run(&path, &["commit", "-q", "-m", "link"]);
-        let sha = run(&path, &["rev-parse", "HEAD"]).trim().to_string();
-        let mut based = vec![Change {
-            path: "tests/data/cases.json".into(),
-            ids: Vec::new(),
-        }];
-        let manifest = vec!["tests/declared.rs".to_string()];
-        referred_helpers(&path, &sha, &sha, &manifest, &mut based);
-        assert_eq!(based.len(), 1, "{based:?}");
-    }
-
-    /// Issue 1137: `code_only` empties literals and drops comments, and refuses an open one.
-    #[test]
-    fn code_only_keeps_the_code_alone() {
-        assert_eq!(
-            code_only("let a = \"x // y\"; // c\nmod /* n /* m */ */ b;\n").as_deref(),
-            Some("let a = \"\"; \nmod   b;\n")
-        );
-        assert_eq!(
-            code_only("fn f<'a>(x: &'a str) -> char { 'z' }").as_deref(),
-            Some("fn f<'a>(x: &'a str) -> char { '' }")
-        );
-        assert_eq!(
-            code_only("let s = br##\"a\"#b\"##;").as_deref(),
-            Some("let s = \"\";")
-        );
-        assert_eq!(code_only("/* open"), None);
-        assert_eq!(code_only("\"open"), None);
     }
 }

@@ -158,7 +158,7 @@ Final count: 34 landed (12 with `pr_merged`, 22 added by hand), the hand-merged 
 
 Of the provisional list, every row marked landed is confirmed on `origin/main`; of the six pending, 347, 348, 349, 350 and 351 landed and 353 did not. Eleven landings were not on it: 359, 362 to 367, 370, 371, 373 and 376.
 
-Pull request 296 merged on `origin/main` at 2026-11-22T10:00Z, after the start file's time, but no event after N names it (no `pr_opened`, no `pr_merged`), so the rule above does not add it. It is the fix of Issue 295, which Issue 51 records as a repair that could only be made from claude-org-ja, and so it is not one of the twenty in any case. Its incident row is [I-21](../design/incidents.md).
+Pull request 296 merged on `origin/main` at 2026-11-22T10:00Z, after the start file's time, but no event after N names it (no `pr_opened`, no `pr_merged`), so the rule above does not add it. It is the fix of Issue 295, which Issue 51 records as a repair that could only be made from claude-org-ja, and so it is not one of the twenty in any case. Its incident row is [I-21](https://github.com/suisya-systems/makiba-records/blob/moved-2026-12-08/docs/design/incidents.md).
 
 Three range tasks (r3-299, r3-317 and r3-335) landed with no `pr_merged` event, although `pr_merged` is written for the tasks of a range. This is followed in Issue 385; no cause is stated here.
 

@@ -6,6 +6,11 @@
 //! `SLOW_PASS` (1 s) or longer writes one line to `makibad.log`:
 //! `makibad: close of <task>: <step> took <n> s`. A quicker step writes nothing.
 //!
+//! How long a step the test does not hold takes is the runner's speed: on a loaded one `keep` has
+//! taken over 1 s and written its own line (Issue 1689). So no test here counts the lines of such
+//! steps; every line written must read the threshold or more. The line gives one decimal, so a
+//! line wrongly written for a step of 0.95 s up to 1 s reads `1.0 s` and is not seen.
+//!
 //! What is real: the binary as `makiba daemon` on the stand-in base (`MAKIBA_BASE=stub`), its
 //! standard error in `<state>/makibad.log`; the run's own repository and work tree, made as
 //! tests/close_off_tick.rs makes them. The state database is prepared before the start with a
@@ -210,13 +215,24 @@ impl Org {
         );
     }
 
-    /// The lines of makibad.log that say a step of this task's close was slow.
-    fn slow_lines(&self) -> Vec<String> {
+    /// The steps makibad.log says were slow in this task's close, each with its seconds. Every
+    /// such line has the form of a slow-step line and reads the threshold or more.
+    fn slow_steps(&self) -> Vec<(String, f64)> {
         let mark = format!("close of {}: ", self.task);
+        let start = format!("makibad: {mark}");
         self.log()
             .lines()
             .filter(|l| l.contains(&mark) && l.contains(" took "))
-            .map(String::from)
+            .map(|line| {
+                let (step, secs) = line
+                    .strip_prefix(&start)
+                    .and_then(|r| r.strip_suffix(" s"))
+                    .and_then(|r| r.rsplit_once(" took "))
+                    .unwrap_or_else(|| panic!("not a slow-step line as it should be: {line}"));
+                let secs: f64 = secs.parse().unwrap();
+                assert!(secs >= SLOW_STEP_S, "the step's time is {secs}: {line}");
+                (step.to_string(), secs)
+            })
             .collect()
     }
 }
@@ -246,7 +262,7 @@ fn wait_for(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
 }
 
 /// A close held at its unsaved-work check for longer than the threshold writes exactly one slow
-/// step line, naming that check, with a time of at least the threshold.
+/// step line naming that check, with a time of at least the threshold.
 #[test]
 fn a_close_held_at_one_step_writes_one_line_naming_it() {
     let mut org = Org::new("s1");
@@ -266,32 +282,25 @@ fn a_close_held_at_one_step_writes_one_line_naming_it() {
     }
     org.finish();
 
-    let lines = org.slow_lines();
+    let held_lines = org
+        .slow_steps()
+        .into_iter()
+        .filter(|(step, _)| step == "the unsaved check")
+        .count();
     assert_eq!(
-        lines.len(),
+        held_lines,
         1,
-        "not one slow-step line of the close in makibad.log:\n{}",
+        "not one slow-step line of the unsaved check in makibad.log:\n{}",
         org.log()
     );
-    let line = &lines[0];
-    let secs = line
-        .strip_prefix("makibad: close of s1: the unsaved check took ")
-        .and_then(|r| r.strip_suffix(" s"))
-        .unwrap_or_else(|| panic!("the line does not name the unsaved check as it should: {line}"));
-    let secs: f64 = secs.parse().unwrap();
-    assert!(secs >= SLOW_STEP_S, "the step's time is {secs}: {line}");
 }
 
-/// A close with no held step finishes and writes no slow step line.
+/// A close with no held step finishes and writes no line for a step under the threshold.
 #[test]
-fn a_close_with_no_slow_step_writes_none() {
+fn a_close_with_no_hold_writes_no_line_under_the_threshold() {
     let mut org = Org::new("s2");
     org.start();
     org.finish();
-    let lines = org.slow_lines();
-    assert!(
-        lines.is_empty(),
-        "a slow-step line with no hold: {lines:?}\n{}",
-        org.log()
-    );
+    // Reading them checks each one.
+    org.slow_steps();
 }

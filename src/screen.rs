@@ -19,6 +19,7 @@ use crate::daemon::language;
 use crate::daemon::prwatch::parse_time;
 pub use crate::words::Words;
 use serde_json::{Map, Value, json};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 
 /// The version of the JSON `makiba screen` prints (Issue 939): every output carries it as
@@ -31,6 +32,9 @@ use std::collections::{BTreeMap, HashSet};
 /// 2, added (Issue 1406): a task entry's `row.bar` from the status read's `task_states`, and its
 /// `row.bar_more_words`.
 /// 2, added (Issue 1532): `original` and `summary` of an entry whose title is the person's own.
+/// 2, added (Issue 1665): `resume`, a typed control, of the answer card of a paused range.
+/// 2, added (Issues 1673 and 1678): `answers.confirm_words` and `outcome_words`.
+/// 2, filled (Issue 1272): `row.age_words` and `top.updated_words`, null before.
 pub const INTERFACE: i64 = 2;
 
 /// The places of a range's items, in the order the band and the counts show them (screen.md 3.3).
@@ -147,8 +151,8 @@ fn title_of(options: &[&Value]) -> Value {
 }
 
 /// Issue 1262 (makiba-screen#65's approved design): a three-layer row beside an entry's words.
-/// `state` is one of the screen's fixed state keys, or none (no tag, and no words); the age's
-/// words wait for words of their own, so `age_words` is null.
+/// `state` is one of the screen's fixed state keys, or none (no tag, and no words). `age_words`
+/// is null here; `age_words` below fills it for an entry that has an age.
 fn row(title: Value, detail: Value, state: Option<&str>, state_words: Value, bar: Value) -> Value {
     let state_words = if state.is_some() {
         state_words
@@ -250,6 +254,8 @@ struct Ctx<'a> {
     now: i64,
     w: &'a Words,
     projects: Vec<(String, Option<String>)>,
+    /// The ids of the entries another entry of their pull request stands for (`left_out`).
+    left_out: HashSet<i64>,
 }
 
 impl<'a> Ctx<'a> {
@@ -292,6 +298,13 @@ impl<'a> Ctx<'a> {
         arr(&self.st["pending"])
             .iter()
             .find(|p| p["task_id"] == task && p["status"] == "escalated")
+    }
+
+    /// Whether the entry `p` has a card of its own (Issue 1681).
+    fn drawn(&self, p: &Value) -> bool {
+        p["id"]
+            .as_i64()
+            .is_none_or(|id| !self.left_out.contains(&id))
     }
 
     fn launch_failed(&self, task: &str) -> bool {
@@ -409,6 +422,7 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
         now: now_ms,
         w: words,
         projects,
+        left_out: left_out(status),
     };
     let (band, failures) = failures(&c);
     let (ranges, others, others_more) = ranges(&c);
@@ -495,6 +509,8 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
     // Issue 1583: in every model, null where there is nothing to say.
     model["update"] = update(&c);
     model["build_words"] = build_words(&c);
+    // Issue 1678: the button that dismisses an outcome line.
+    model["outcome_words"] = json!({"dismiss": c.w.get("outcome.dismiss")});
     // Issue 1447: only when there is one.
     let hand = hand_merges(&c);
     if !hand.is_empty() {
@@ -505,17 +521,50 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
     if !setups.is_empty() {
         model["setups"] = json!(setups);
     }
+    age_words(&c, &mut model);
     model
 }
 
+/// Issue 1272: beside an entry's `age_s`, its row's `age_words`.
+fn age_words(c: &Ctx, v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            if let Some(s) = o.get("age_s").and_then(Value::as_i64)
+                && let Some(row) = o.get_mut("row")
+            {
+                let (key, count) = match s {
+                    ..60 => ("age.s", s),
+                    60..3600 => ("age.min", s / 60),
+                    3600..86400 => ("age.h", s / 3600),
+                    _ => ("age.d", s / 86400),
+                };
+                row["age_words"] = json!(c.w.fill(key, &[n(count)]));
+            }
+            o.values_mut().for_each(|e| age_words(c, e));
+        }
+        Value::Array(a) => a.iter_mut().for_each(|e| age_words(c, e)),
+        _ => {}
+    }
+}
+
 /// The update of makiba the screen offers (Issue 1583): only while a `makibad` that can do it
-/// runs. The release is not known here, so what is typed and confirmed is `latest`.
+/// runs. Where it read the newest release (Issue 1588), that version is named and is what is typed
+/// and confirmed, and nothing is offered when it is not newer than what runs; where it read none,
+/// what is typed and confirmed is `latest`.
 fn update(c: &Ctx) -> Value {
     let makibad = &c.st["makibad"];
     if makibad["running"] != true || makibad["can_upgrade"] != true {
         return Value::Null;
     }
-    let id = "latest";
+    let latest = str_of(&makibad["latest_release"]).filter(|v| crate::upgrade::is_version(v));
+    let running = str_of(&makibad["version"]);
+    if let (Some(latest), Some(running)) = (latest, running)
+        && crate::upgrade::not_newer(latest, running)
+    {
+        return Value::Null;
+    }
+    let id = latest.unwrap_or("latest");
+    let next = latest.map(|v| c.w.fill("update.next", &[("version", v.to_string())]));
     let filled = |key: &str| c.w.fill(key, &[("id", id.to_string())]);
     let word = |key: &str| c.w.get(key);
     let now =
@@ -535,7 +584,7 @@ fn update(c: &Ctx) -> Value {
             "mismatch": filled("update.mismatch"),
         },
         "now_words": now,
-        "next_words": null,
+        "next_words": next,
         "confirm": {"act": "update", "id": id},
     })
 }
@@ -643,7 +692,19 @@ fn project_rows(c: &Ctx, ranges: &Value, failures: &Value) -> Value {
                 let state = shown.and_then(|r| range_state(str_of(&r["status"]).unwrap_or("")));
                 column_line(slug, open, state, of("status_words"))
             };
+            // Issue 1545: the phase, and what it let through that the person has not looked at.
+            let read = arr(&c.st["projects"])
+                .iter()
+                .find(|p| p["slug"] == slug.as_str());
+            let phase = read.and_then(|p| str_of(&p["phase"]));
+            let phase_words = match phase {
+                Some("early") => json!(c.w.get("phase.early")),
+                Some("stable") => json!(c.w.get("phase.stable")),
+                _ => Value::Null,
+            };
+            let unseen = read.map_or(Value::Null, |p| unseen(c, slug, arr(&p["unseen"])));
             json!({"slug": slug, "repo": repo, "shared_with": others, "heading_words": heading,
+                   "phase": phase, "phase_words": phase_words, "unseen": unseen,
                    "no_repo_words": no_repo, "range_id": of("id"), "range_words": of("heading"),
                    "status_words": of("status_words"), "budget_words": of("budget_words"),
                    "total_words": of("total_words"),
@@ -651,6 +712,33 @@ fn project_rows(c: &Ctx, ranges: &Value, failures: &Value) -> Value {
         })
         .collect();
     json!(rows)
+}
+
+/// Issue 1545: null when there is nothing to look at. `mark` is the control that marks every row
+/// shown, and nothing that lands later.
+fn unseen(c: &Ctx, slug: &str, list: &[Value]) -> Value {
+    let Some(newest) = list.iter().filter_map(|r| r["mark"].as_i64()).max() else {
+        return Value::Null;
+    };
+    let rows: Vec<Value> = list
+        .iter()
+        .map(|r| {
+            let title = match (str_of(&r["repo"]), r["pr"].as_i64()) {
+                (Some(repo), Some(pr)) => json!(format!("{repo}#{pr}")),
+                _ => Value::Null,
+            };
+            json!({"title": title, "repo": r["repo"], "pr": r["pr"], "paths": r["paths"]})
+        })
+        .collect();
+    let line = if slug_ok(slug) {
+        json!(format!(
+            "makiba config set phase_seen {newest} --project {slug}"
+        ))
+    } else {
+        Value::Null
+    };
+    json!({"count": rows.len(), "words": c.w.fill("unseen.count", &[n(rows.len())]),
+           "rows": rows, "mark": control(c, "unseen.mark", line)})
 }
 
 /// The secretary's line, folded (screen.md 3.4): its terminal's state and age from the row of
@@ -784,7 +872,7 @@ fn top(c: &Ctx, rows: &[Value]) -> Value {
     ]);
     json!({
         "tiles": tiles,
-        "updated_words": null,
+        "updated_words": hb.as_i64().filter(|_| running).map(|s| c.w.fill("top.updated", &[n(s)])),
         "organization": c.st["organization"],
         "needs_you": needs_you,
         "needs_you_in": needs_in,
@@ -814,7 +902,9 @@ pub(crate) fn own_words(w: &Words, plain: &mut Value) {
         .collect();
     // A command to type is not a word of the screen: it is built here, as the controls' lines are.
     match case {
-        "pause" => values.push(("cmd", format!("makiba range resume {}", fixed["n"]))),
+        "pause_gate" | "pause_launch" => {
+            values.push(("cmd", format!("makiba range resume {}", fixed["n"])));
+        }
         "merge" | "merge_sign" => {
             values.push(("cmd", format!("makiba merge refuse {}", fixed["id"])));
         }
@@ -878,10 +968,45 @@ fn plain_words(w: &Words, entry: &mut Value, p: &Value) {
     }
 }
 
+/// Issue 1665: the card of the stop of a range `makibad` paused offers `resume`, behind the typed
+/// range id, while the range is paused. Yes and no stay beside it, so that a frame which draws no
+/// `resume` shows what it did before; neither of them resumes. Issue 1676: `replaces_words` says
+/// what `range resume` prints before it asks, one sentence per range replaced.
+fn offer_resume(c: &Ctx, entry: &mut Value, p: &Value) {
+    let fixed = &p["plain"]["fixed"];
+    let (Some("pause_gate" | "pause_launch"), Some(n)) =
+        (str_of(&fixed["case"]), fixed["n"].as_i64())
+    else {
+        return;
+    };
+    let Some(range) = c.range(&fixed["n"]).filter(|r| r["status"] == "paused") else {
+        return;
+    };
+    entry["resume"] = typed_control(
+        c,
+        "range.resume",
+        json!({"act": "resume", "id": n.to_string()}),
+    );
+    let replaces: Vec<String> = crate::status_local::replaced_by_resume(c.st, range)
+        .into_iter()
+        .map(|(n, status)| {
+            let state = match status {
+                "active" => "range.in_progress",
+                _ => "range.paused",
+            };
+            c.w.fill(
+                "range.resume.replaces",
+                &[("n", n.to_string()), ("x", c.w.get(state))],
+            )
+        })
+        .collect();
+    entry["resume"]["replaces_words"] = json!(replaces);
+}
+
 fn answers(c: &Ctx) -> Value {
     let mut entries: Vec<&Value> = arr(&c.st["pending"])
         .iter()
-        .filter(|p| p["status"] == "escalated" && !is_hand(p))
+        .filter(|p| p["status"] == "escalated" && !is_hand(p) && c.drawn(p))
         .collect();
     entries.sort_by_key(|p| {
         (
@@ -916,7 +1041,9 @@ fn answers(c: &Ctx) -> Value {
                 .as_str()
                 .filter(|a| *a == "yes" || *a == "no")
                 .map_or(Value::Null, |a| json!(a));
-            let lines = match p["id"].as_i64() {
+            // Issue 1562: the door takes no answer to a prompt that was not recognized.
+            let answerable = p["plain"]["fixed"]["case"] != "permission_unknown";
+            let lines = match p["id"].as_i64().filter(|_| answerable) {
                 Some(id) => json!({"yes": format!("makiba answer {id} yes"),
                                    "no": format!("makiba answer {id} no")}),
                 None => json!({"yes": null, "no": null}),
@@ -952,6 +1079,7 @@ fn answers(c: &Ctx) -> Value {
             });
             add_words(&mut entry, words, &original);
             plain_words(c.w, &mut entry, p);
+            offer_resume(c, &mut entry, p);
             add_issue(c, &mut entry, p);
             entry
         })
@@ -964,19 +1092,93 @@ fn answers(c: &Ctx) -> Value {
         .count();
     // The card's "Discuss it first" and its mark "Discussing" (screen.md 3.4), the same on
     // every card.
+    // Issue 1673: the words of the confirmation the screen draws for an answer, of the card's
+    // buttons and of the outcome lines; `{id}` and `{text}` are the screen's to fill.
+    let confirm_words: Map<String, Value> = ANSWER_CONFIRM
+        .iter()
+        .map(|k| {
+            (
+                k.to_string(),
+                json!(c.w.get(&format!("answer.confirm.{k}"))),
+            )
+        })
+        .collect();
     json!({"entries": rows, "with_secretary": open,
            "words": {"discuss": c.w.get("answer.discuss"),
-                     "discussing": c.w.get("answer.discussing")}})
+                     "discussing": c.w.get("answer.discussing")},
+           "confirm_words": confirm_words})
 }
+
+/// The keys of `answers.confirm_words` (Issue 1673), each from the row `answer.confirm.<key>`.
+const ANSWER_CONFIRM: [&str; 16] = [
+    "line_yes",
+    "line_no",
+    "recommended_yes",
+    "recommended_no",
+    "note",
+    "note_sent",
+    "note_refused",
+    "cancel",
+    "send_yes",
+    "send_no",
+    "card_yes",
+    "card_no",
+    "running",
+    "ok_yes",
+    "ok_no",
+    "failed",
+];
 
 /// Issue 1414: an entry of `pending[]` that is a merge the person can approve.
 fn is_merge(p: &Value) -> bool {
     p["kind"] == "merge" && p["status"] == "open" && p["id"].is_i64()
 }
 
+/// Issue 1681: of an entry of `pending[]` that asks the person about landing a pull request, that
+/// pull request (repository in lower case, number) and the entry's rank among those of it, the
+/// first the lowest: a hand-merge request; a refusal of the gate; a merge to approve, whose yes
+/// lands it; a stop about its tests; a read of GitHub that failed. `None` for every other entry.
+fn landing(p: &Value) -> Option<((String, i64), u8)> {
+    let m = &p["merge"];
+    if is_hand(p) || is_merge(p) {
+        let pr = (str_of(&m["repo"])?.to_ascii_lowercase(), m["pr"].as_i64()?);
+        let rank = if is_hand(p) { 0 } else { 2 };
+        return (is_merge(p) || p["status"] == "escalated").then_some((pr, rank));
+    }
+    // Only a stop makibad wrote has a case (`pending::PendingContext::own`).
+    let fixed = &p["plain"]["fixed"];
+    let rank = match str_of(&fixed["case"])? {
+        "gate" | "gate_pass" | "language" => 1,
+        "tests" | "test_files" => 3,
+        "gate_read" => 4,
+        _ => return None,
+    };
+    let (repo, number) = str_of(&fixed["pr"])?.rsplit_once('#')?;
+    let pr = (repo.to_ascii_lowercase(), number.parse().ok()?);
+    (p["status"] == "escalated").then_some((pr, rank))
+}
+
+/// Issue 1681: one pull request waiting for the person is one card. The ids of the entries that
+/// have none: all of a pull request's (`landing`) but the one of the lowest rank, the newest of it.
+fn left_out(status: &Value) -> HashSet<i64> {
+    let mut entries: Vec<((String, i64), u8, Reverse<i64>)> = arr(&status["pending"])
+        .iter()
+        .filter_map(|p| {
+            let (pr, rank) = landing(p)?;
+            Some((pr, rank, Reverse(p["id"].as_i64()?)))
+        })
+        .collect();
+    entries.sort();
+    entries
+        .windows(2)
+        .filter(|w| w[0].0 == w[1].0)
+        .map(|w| w[1].2.0)
+        .collect()
+}
+
 /// What waits for the person, in `project` or (with none given) in all of them, and the projects
 /// it is in: the escalated entries of `pending[]`, the merges to approve (Issue 1474) and the
-/// proposed ranges (Issue 1464). A pull request both to approve and to merge by hand is one.
+/// proposed ranges (Issue 1464). The entries of one pull request (`landing`) are one.
 fn waiting(c: &Ctx, project: Option<&str>) -> (usize, Vec<String>) {
     let here = |p: &Option<String>| project.is_none() || p.as_deref() == project;
     let entries: Vec<(&Value, Option<String>)> = arr(&c.st["pending"])
@@ -988,13 +1190,7 @@ fn waiting(c: &Ctx, project: Option<&str>) -> (usize, Vec<String>) {
     let mut prs = HashSet::new();
     let count = entries
         .iter()
-        .filter(|(p, _)| {
-            let m = &p["merge"];
-            match (str_of(&m["repo"]), m["pr"].as_i64()) {
-                (Some(repo), Some(pr)) => prs.insert((repo.to_ascii_lowercase(), pr)),
-                _ => true,
-            }
-        })
+        .filter(|(p, _)| landing(p).is_none_or(|(pr, _)| prs.insert(pr)))
         .count();
     let proposed: Vec<Option<String>> = arr(&c.st["ranges"])
         .iter()
@@ -1002,11 +1198,18 @@ fn waiting(c: &Ctx, project: Option<&str>) -> (usize, Vec<String>) {
         .map(|r| str_of(&r["project"]).map(String::from))
         .filter(here)
         .collect();
-    let count = count + proposed.len();
+    let setups: Vec<Option<String>> = arr(&c.st["setups"])
+        .iter()
+        .filter_map(setup_to_approve)
+        .map(|slug| Some(slug.to_string()))
+        .filter(here)
+        .collect();
+    let count = count + proposed.len() + setups.len();
     let mut places: Vec<String> = entries
         .into_iter()
         .map(|(_, at)| at)
         .chain(proposed)
+        .chain(setups)
         .flatten()
         .collect();
     places.sort();
@@ -1020,7 +1223,7 @@ fn waiting(c: &Ctx, project: Option<&str>) -> (usize, Vec<String>) {
 fn merges(c: &Ctx) -> Value {
     let mut entries: Vec<&Value> = arr(&c.st["pending"])
         .iter()
-        .filter(|p| is_merge(p))
+        .filter(|p| is_merge(p) && c.drawn(p))
         .collect();
     entries.sort_by_key(|p| {
         (
@@ -1064,6 +1267,19 @@ fn merges(c: &Ctx) -> Value {
                 "approval": m["approval"], "age_s": c.age_s(&p["created_at"]),
                 "approve": approve,
             });
+            // Issue 1603: the warnings in the model's language, for an entry that keeps their
+            // parts; `warnings` stays the English the approval is bound to.
+            if m["warning_parts"].is_array() {
+                let english: Vec<&str> = arr(&m["warnings"])
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                entry["warning_lines"] = json!(crate::warning_words::lines(
+                    &c.w.lang,
+                    &english,
+                    &m["warning_parts"]
+                ));
+            }
             add_issue(c, &mut entry, p);
             entry
         })
@@ -1155,7 +1371,7 @@ fn is_hand(p: &Value) -> bool {
 fn hand_merges(c: &Ctx) -> Vec<Value> {
     let mut entries: Vec<&Value> = arr(&c.st["pending"])
         .iter()
-        .filter(|p| p["status"] == "escalated" && is_hand(p))
+        .filter(|p| p["status"] == "escalated" && is_hand(p) && c.drawn(p))
         .collect();
     entries.sort_by_key(|p| {
         (
@@ -1253,6 +1469,12 @@ fn typed_control(c: &Ctx, key: &str, mut confirm: Value) -> Value {
     ctl
 }
 
+/// Issue 1629: the project name of a kept setup proposal that waits for the person's approval:
+/// one with a name that nothing blocks.
+fn setup_to_approve(s: &Value) -> Option<&str> {
+    str_of(&s["slug"]).filter(|_| s["blocked"].is_null())
+}
+
 /// Issue 1580: the kept setup proposals (`setups`, `daemon::door::setups`), each with its
 /// reasons and notes in the words' language, and its approval while it can be applied.
 fn setups(c: &Ctx) -> Vec<Value> {
@@ -1282,6 +1504,14 @@ fn setups(c: &Ctx) -> Vec<Value> {
                 })
                 .collect();
             let mut notes = Vec::new();
+            // Issue 1584: no shell showed a read the secretary asked for: the card says who
+            // asked and how a change is checked there.
+            if s["asked_by"] == "secretary" {
+                notes.push(c.w.get("setup.note.secretary").to_string());
+                if let Some(word) = str_of(&s["ci_words"]) {
+                    notes.push(c.w.get(&format!("setup.{word}")).to_string());
+                }
+            }
             if s["register"] == true {
                 notes.push(c.w.fill("setup.note.register", &of_repo));
             } else if slug.is_some() {
@@ -1305,13 +1535,22 @@ fn setups(c: &Ctx) -> Vec<Value> {
             if let Some(why) = blocked {
                 notes.push(c.w.fill(&format!("setup.note.{why}"), &of_repo));
             }
-            let approve = slug.filter(|_| blocked.is_none()).map(|slug| {
+            let to_approve = setup_to_approve(s);
+            let approve = to_approve.map(|slug| {
                 let mut ctl = control(c, "setup.approve", Value::Null);
                 ctl["confirm"] = json!({"act": "setup", "id": slug, "read_id": read});
                 ctl
             });
-            json!({"repo": repo, "slug": slug, "read": read, "owner": owner, "hosts": hosts,
-                   "notes": notes, "approve": approve})
+            // Issue 1629: the card's tag, only while it waits for the person.
+            let row = row(
+                json!(repo),
+                json!(slug),
+                to_approve.map(|_| "needs_you"),
+                json!(c.w.get("place.needs_you")),
+                Value::Null,
+            );
+            json!({"row": row, "repo": repo, "slug": slug, "read": read, "owner": owner,
+                   "hosts": hosts, "notes": notes, "approve": approve})
         })
         .collect()
 }
@@ -1354,7 +1593,8 @@ pub fn setup_line(control: &Value, kept: &[Value]) -> Value {
 /// The line of a control behind a typed confirmation (Issue 570), given only when `typed` equals
 /// the id the control shows, exactly: `makiba range approve <id> --read <read> --mode <mode>`
 /// (without `--yes`: the command prints the draft and asks), `makiba merge approve <id>` (Issue
-/// 1414, without `--yes` too: it prints the entry's text and asks) or `makiba close <task> --abandon`.
+/// 1414, without `--yes` too: it prints the entry's text and asks), `makiba range resume <id>`
+/// (Issue 1665, without `--yes` too) or `makiba close <task> --abandon`.
 /// It checks the syntax of what it builds from and nothing more: it cannot know that the control
 /// came from the model, so the caller passes the control it showed. Otherwise null.
 pub fn confirmed(control: &Value, typed: &str) -> Value {
@@ -1385,6 +1625,13 @@ pub fn confirmed(control: &Value, typed: &str) -> Value {
                 _ => Value::Null,
             }
         }
+        // Issue 1665: without `--yes` too: it prints what resuming replaces and asks.
+        Some("resume") => match id.parse::<i64>() {
+            Ok(n) if id.bytes().all(|b| b.is_ascii_digit()) => {
+                json!(format!("makiba range resume {n}"))
+            }
+            _ => Value::Null,
+        },
         Some("abandon") if task_ok(id) => json!(format!("makiba close {id} --abandon")),
         // Issue 1583.
         Some("update") if id == "latest" => json!("makiba upgrade"),
@@ -1493,7 +1740,13 @@ fn failures(c: &Ctx) -> (Value, Value) {
                 up["key"] = json!("act.up");
                 controls.push(up);
             } else {
-                if let Some(p) = pending {
+                // Issue 1681: only a question with a card can be shown.
+                let card = task.as_deref().and_then(|t| {
+                    arr(&c.st["pending"])
+                        .iter()
+                        .find(|p| p["task_id"] == t && p["status"] == "escalated" && c.drawn(p))
+                });
+                if let Some(p) = card {
                     let mut show = control(c, "act.show_question", Value::Null);
                     show["pending_id"] = p["id"].clone();
                     controls.push(show);

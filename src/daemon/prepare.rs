@@ -606,6 +606,13 @@ impl Prepare {
         if let Some(m) = &memory {
             write_dirs.push(m.clone());
         }
+        // Issue 1586: the record of a step auto mode refused the secretary is under the hooks
+        // path, which it cannot write whatever the person's own settings grant.
+        if role == Role::Secretary {
+            let hooks = self.hooks_dir()?;
+            std::fs::create_dir_all(&hooks).map_err(|e| format!("{}: {e}", hooks.display()))?;
+            deny_write_dirs.push(hooks);
+        }
         // Claude Code's own shared folder, which its sandbox adds to the write surface itself.
         deny_write_dirs.extend(agents::CLAUDE_SHARED_TMP.map(PathBuf::from));
         // No credential to push with or to write to GitHub (Issue 140, line L-K2).
@@ -663,6 +670,21 @@ impl Prepare {
             .write_task_settings(&settings_file, &settings)
             .map_err(|e| e.to_string())?;
         agents::set_tmp_dir(&settings_file, &tmp).map_err(|e| e.to_string())?;
+        // Issue 274: where this agent's hooks leave their refusals for makibad to count.
+        let agent_id = match l.task.as_deref() {
+            Some(task) => format!("{}{task}", crate::spec::WORKER_AGENT_PREFIX),
+            None => l.role.clone(),
+        };
+        let record = self
+            .hooks_dir()?
+            .join(crate::hooks::refusal_record::DIR)
+            .join(agent_id);
+        agents::set_env(
+            &settings_file,
+            crate::hooks::refusal_record::VAR,
+            &record.display().to_string(),
+        )
+        .map_err(|e| e.to_string())?;
         if let Some(m) = &memory {
             agents::set_memory_dir(&settings_file, m).map_err(|e| e.to_string())?;
         }

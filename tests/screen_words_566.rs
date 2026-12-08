@@ -1,13 +1,10 @@
-//! Issue 566: the nine words of the screen's drawing that had no key get one in
-//! docs/design/screen.md section 2.4, in both wording files (roles/locale/screen/) and in the
-//! drawing (docs/design/screen-draft.html). "stopped" is split: a failure nobody acts on is
-//! "stuck"; a stop that asks the person keeps "Stopped to ask you". The texts are the ones the
-//! owner approved (English, and the owner's Japanese).
+//! Issue 566: the nine words of the screen's drawing that had no key get one in both wording
+//! files (roles/locale/screen/). "stopped" is split: a failure nobody acts on is "stuck"; a stop
+//! that asks the person keeps "Stopped to ask you". The texts are the ones the owner approved
+//! (English, and the owner's Japanese).
 
 use makiba::screen::Words;
 
-const SCREEN_MD: &str = include_str!("../docs/design/screen.md");
-const DRAWING: &str = include_str!("../docs/design/screen-draft.html");
 const EN_TSV: &str = include_str!("../roles/locale/screen/en.tsv");
 
 /// The keys of Issue 566 with their approved English and Japanese texts. The Japanese is written
@@ -113,46 +110,4 @@ fn t2_only_a_stop_that_asks_you_or_a_prompt_says_stopped() {
             "term.blocked",
         ]
     );
-}
-
-#[test]
-fn t3_screen_md_section_2_4_has_a_row_for_each_key() {
-    let start = SCREEN_MD
-        .find("### 2.4")
-        .expect("screen.md has section 2.4");
-    let end = start
-        + SCREEN_MD[start..]
-            .find("### 2.5")
-            .expect("screen.md has section 2.5 after 2.4");
-    let section = &SCREEN_MD[start..end];
-    let keys = WORDS.iter().map(|(k, _, _)| *k).chain(["hist.asked"]);
-    for key in keys {
-        let row = format!("| `{key}` |");
-        assert!(
-            section.lines().any(|l| l.starts_with(&row)),
-            "no row {row} in screen.md section 2.4"
-        );
-    }
-}
-
-#[test]
-fn t4_the_drawing_uses_the_keys_words() {
-    for gone in [
-        "up to 2 fixes",
-        " stopped (",
-        "stopped, nobody on it",
-        "Runs an older copy",
-        "1 project unchecked",
-    ] {
-        assert!(!DRAWING.contains(gone), "the drawing still says {gone:?}");
-    }
-    for here in [
-        "stuck, nobody on it",
-        "goal G1",
-        "document task",
-        "projects not checked: 1",
-        "New Issues found on the way",
-    ] {
-        assert!(DRAWING.contains(here), "the drawing does not say {here:?}");
-    }
 }

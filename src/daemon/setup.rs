@@ -20,11 +20,15 @@
 //! - A repository where no CI is found (Issue 1537), or whose workflows only publish (Issue
 //!   1577), is told once how makiba checks it there: here while no project names it, and the
 //!   `project` this applies carries `ci_reported` (kept with the proposal), so that the first
-//!   registration does not say the words for no CI again.
+//!   registration does not say those words again. Where the file list is cut short or a workflow
+//!   could not be read, it does not carry it (Issue 1596).
 //! - Each run keeps its proposal at the door (`setup_proposed`, Issue 1580): its event id is the
 //!   read number, the newest of a repository replaces the older ones, and applying it
 //!   (`setup_applied`) ends it. The record is the door's (`door::setups`): this module, which the
 //!   person's command runs, reads no database.
+//! - The secretary may ask `makibad` to prepare (`project` with `prepare`, Issue 1584): it reads
+//!   with [`read_proposal`] and keeps the proposal. What only a shell would have said of CI goes
+//!   with it (`ci_words`).
 //! - Only `y` or `yes` applies, or `--read <n> --yes`. The door applies the whole read in one
 //!   transaction: the values come from the record, each setting with `expect`, the
 //!   value it was read as, and anything refused leaves nothing applied.
@@ -293,11 +297,13 @@ struct Ready {
     whole: bool,
     /// The workflows only publish ([`only_publishes`]).
     publishes: bool,
+    /// A workflow could not be read, so whether they only publish is not known.
+    unread: bool,
 }
 
 /// A required check was read. A read of the checks that failed is its own question and does not
 /// count as one.
-fn required(branch: &Readiness) -> bool {
+pub(super) fn required(branch: &Readiness) -> bool {
     matches!(&branch.rules, Ok((n, _)) if !n.is_empty())
         || matches!(&branch.protection, Ok(Protection::Checks(n)) if !n.is_empty())
 }
@@ -311,27 +317,37 @@ impl Ready {
 
 /// Issue 1577: every entry of the file list under the workflows folder is a workflow that starts
 /// only once a change is in, as the merge gate judges it (`gate::publishes_on_push`, Issue 1539),
-/// and there is one. Each is read by the object id the list gave, so a push in between cannot mix
-/// two states; a read that fails, or an entry with no mode or id, is not such a workflow.
-fn only_publishes(
+/// there is one, and no other CI service's file is listed. Each is read by the object id the list
+/// gave, so a push in between cannot mix two states; an entry with no mode or id is not such a
+/// workflow. None when a read fails before one is found that is not: it is not known (Issue 1596).
+pub(super) fn only_publishes(
     entries: &[&Value],
     branch: &str,
-    blob: impl Fn(&str) -> Result<String, String>,
-) -> bool {
-    let under: Vec<(&str, &Value)> = entries
+    mut blob: impl FnMut(&str) -> Result<String, String>,
+) -> Option<bool> {
+    let listed: Vec<(&str, &Value)> = entries
         .iter()
         .filter(|e| e["type"] != json!("tree"))
         .filter_map(|e| Some((e["path"].as_str()?, *e)))
-        .filter(|(p, _)| p.starts_with(WORKFLOWS))
         .collect();
-    !under.is_empty()
-        && under.iter().all(|(path, e)| {
-            is_workflow(path)
-                && matches!(e["mode"].as_str(), Some("100644" | "100755"))
-                && e["sha"].as_str().is_some_and(|sha| {
-                    blob(sha).is_ok_and(|text| super::gate::publishes_on_push(&text, branch))
-                })
-        })
+    let (under, other): (Vec<_>, Vec<_>) = listed
+        .into_iter()
+        .partition(|(p, _)| p.starts_with(WORKFLOWS));
+    if under.is_empty() || other.iter().any(|(p, _)| ci_file(p)) {
+        return Some(false);
+    }
+    for (path, e) in under {
+        if !is_workflow(path) || !matches!(e["mode"].as_str(), Some("100644" | "100755")) {
+            return Some(false);
+        }
+        let Some(sha) = e["sha"].as_str() else {
+            return Some(false);
+        };
+        if !super::gate::publishes_on_push(&blob(sha).ok()?, branch) {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 /// A workflow file: directly under `.github/workflows/`, `.yml` or `.yaml`.
@@ -481,9 +497,12 @@ fn ready_lines(
 }
 
 /// Read the repository's default branch, derive its hosts and read its readiness.
-fn read_github(gh: &str, repo: &str) -> Result<(String, Hosts, Ready), Failure> {
-    let cancel = AtomicBool::new(false);
-    let api = |args: &[&str]| run_gh(gh, args, &cancel).map_err(gh_error);
+fn read_github(
+    gh: &str,
+    repo: &str,
+    cancel: &AtomicBool,
+) -> Result<(String, Hosts, Ready), Failure> {
+    let api = |args: &[&str]| run_gh(gh, args, cancel).map_err(gh_error);
     let unavailable = |e: String| (ErrorKind::Unavailable, e);
     let path = format!("repos/{repo}");
     let info: Value = serde_json::from_str(
@@ -529,12 +548,9 @@ fn read_github(gh: &str, repo: &str) -> Result<(String, Hosts, Ready), Failure> 
         );
         api(&["api", "-H", "Accept: application/vnd.github.raw", &path])
     });
-    let protected = readiness(gh, repo, &branch, &cancel);
-    // Another CI service's file, or a required check, keeps the rules for CI: nothing to read.
-    let other_ci = files
-        .iter()
-        .any(|p| ci_file(p) && !p.starts_with(WORKFLOWS));
-    let publishes = whole && !other_ci && !required(&protected) && {
+    let protected = readiness(gh, repo, &branch, cancel);
+    // A required check, as another CI service's file, keeps the rules for CI: nothing to read.
+    let publishes = if whole && !required(&protected) {
         let entries: Vec<&Value> = tree["tree"].as_array().into_iter().flatten().collect();
         only_publishes(&entries, &branch, |sha| {
             let path = format!("repos/{repo}/git/blobs/{}", path_part(sha));
@@ -545,6 +561,8 @@ fn read_github(gh: &str, repo: &str) -> Result<(String, Hosts, Ready), Failure> 
                 &path,
             ])
         })
+    } else {
+        Some(false)
     };
     let ready = Ready {
         branch: protected,
@@ -552,7 +570,8 @@ fn read_github(gh: &str, repo: &str) -> Result<(String, Hosts, Ready), Failure> 
         ci_files: files.iter().any(|p| ci_file(p)),
         check,
         whole,
-        publishes,
+        publishes: publishes == Some(true),
+        unread: publishes.is_none(),
     };
     for p in files {
         let name = file_name(p);
@@ -787,10 +806,18 @@ pub fn apply_read(
         json!({"action": "show", "repo": repo, "read": read, "slug": slug}),
     )?;
     let items = item_lines(&record);
-    let report = format!(
-        "makiba setup {repo}: read {read}, as kept; nothing changed yet.\n\n{}",
-        numbered(&items)
-    );
+    let mut report = format!("makiba setup {repo}: read {read}, as kept; nothing changed yet.\n\n");
+    // Issue 1584: a read the secretary asked for was never shown in a shell, so the sentence of
+    // how a change is checked there is said before the question.
+    if let (Some("secretary"), Some(word)) =
+        (record["asked_by"].as_str(), record["ci_words"].as_str())
+    {
+        let status = door("status", json!({}))?;
+        let lang = status["conversation_language"].as_str().unwrap_or("en");
+        let said = crate::words::Words::new(lang).get(&format!("setup.{word}"));
+        report.push_str(&format!("{said}\n\n"));
+    }
+    report.push_str(&numbered(&items));
     if yes {
         show(&report, out)?;
     } else if !asked(report, items.len(), input, out)? {
@@ -799,16 +826,28 @@ pub fn apply_read(
     apply(repo, Some(slug), read, items.len(), door, out)
 }
 
-/// Read, propose, keep, ask once, apply. `door` sends one request with the caller's key and gives its
-/// result or its refusal; `gh` is the program that reads GitHub. Ok when nothing was refused.
-pub fn run(
+/// What [`read_proposal`] read: the proposal as it is kept, and what only the report says.
+pub(super) struct Reading {
+    pub record: Value,
+    /// The word for how a change is checked there (`no_ci` or `publish_only`), where the report
+    /// says it.
+    pub ci_words: Option<&'static str>,
+    branch: String,
+    refused: BTreeMap<String, (String, String)>,
+    ready: Vec<String>,
+    questions: Vec<String>,
+}
+
+/// Read the repository and derive the proposal, for `setup` and for the preparation `makibad`
+/// makes at the secretary's request (Issue 1584). `door` is asked only to read (`config get`,
+/// `status`, `goal show`): nothing is kept or applied here.
+pub(super) fn read_proposal(
     repo: &str,
     slug: Option<&str>,
     gh: &str,
     door: &mut dyn FnMut(&str, Value) -> Result<Value, Failure>,
-    input: &mut dyn BufRead,
-    out: &mut dyn Write,
-) -> Result<(), Failure> {
+    cancel: &AtomicBool,
+) -> Result<Reading, Failure> {
     let usage = |e: String| (ErrorKind::Usage, e);
     let Some((owner, name)) = super::project::parse_repo(repo) else {
         return Err(usage(format!(
@@ -900,7 +939,7 @@ pub fn run(
 
     let goals = door("goal", json!({"action": "show", "repo": repo}));
 
-    let (branch, hosts, ready) = read_github(gh, repo)?;
+    let (branch, hosts, ready) = read_github(gh, repo, cancel)?;
     questions.extend(hosts.questions.iter().cloned());
     let say = registered.is_none().then(|| {
         let lang = status["conversation_language"].as_str().unwrap_or("en");
@@ -910,7 +949,14 @@ pub fn run(
             "setup.no_ci"
         })
     });
-    let ci_reported = ready.whole;
+    let ci_reported = ready.whole && !ready.unread;
+    let ci_words = if registered.is_some() {
+        None
+    } else if ready.publishes {
+        Some("publish_only")
+    } else {
+        ready.no_ci().then_some("no_ci")
+    };
     let (ready, ready_questions) = ready_lines(&branch, &ready, say, goals);
     questions.extend(ready_questions);
 
@@ -948,6 +994,34 @@ pub fn run(
         "hosts": new,
         "notes": notes,
     });
+    Ok(Reading {
+        record,
+        ci_words,
+        branch,
+        refused: hosts.refused,
+        ready,
+        questions,
+    })
+}
+
+/// Read, propose, keep, ask once, apply. `door` sends one request with the caller's key and gives its
+/// result or its refusal; `gh` is the program that reads GitHub. Ok when nothing was refused.
+pub fn run(
+    repo: &str,
+    slug: Option<&str>,
+    gh: &str,
+    door: &mut dyn FnMut(&str, Value) -> Result<Value, Failure>,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<(), Failure> {
+    let Reading {
+        record,
+        ci_words: _,
+        branch,
+        refused,
+        ready,
+        questions,
+    } = read_proposal(repo, slug, gh, door, &AtomicBool::new(false))?;
     let items = item_lines(&record);
     let mut args = record;
     args["action"] = "propose".into();
@@ -966,9 +1040,9 @@ pub fn run(
         text.push_str("Proposed, applied together on yes:\n");
         text.push_str(&numbered(&items));
     }
-    if !hosts.refused.is_empty() {
+    if !refused.is_empty() {
         text.push_str("Not proposed:\n");
-        for (h, (source, why)) in &hosts.refused {
+        for (h, (source, why)) in &refused {
             text.push_str(&format!("- {h}: {source}; {why}\n"));
         }
     }

@@ -10,8 +10,11 @@
 //!   `refs/makiba/build-behind/<branch>` (hooks off, the child killed at makibad's stop), never
 //!   into `refs/remotes/origin/*`, which the landings and the updates fetch at the same time; its
 //!   tip is read once and every read is of that commit. The project the build is of is the one project whose
-//!   default branch holds the build commit; none, or more than one (forks), is no comparison. A
-//!   fetch that fails writes nothing.
+//!   default branch holds the build commit; none, or more than one (forks), is no comparison.
+//! - A fetch that fails is said in makibad's log at every scan (Issue 1696). The scan goes on, and
+//!   completes without that project when two others hold the build, or when one does and the failed
+//!   project's clone holds no first commit of the build's history (it is no fork). Otherwise the
+//!   failed project may hold the build: nothing is written, and the log says nothing is compared.
 //! - Read past the build: the tip, the landings (`--first-parent` commits) and those of them that
 //!   change `src/`, and the newest of these.
 //! - `build_behind` is written when the project, the branch or the tip differs from the last one
@@ -270,6 +273,7 @@ fn scan(
     cancel: &AtomicBool,
 ) -> Option<Option<Past>> {
     let mut found: Vec<Past> = Vec::new();
+    let mut unfetched: Vec<&str> = Vec::new();
     for (slug, branch) in projects {
         let clone = repos.join(slug);
         if !clone.join(".git").exists() && !clone.join("HEAD").exists() {
@@ -281,7 +285,7 @@ fn scan(
         let git = |args: &[&str]| git_in(&clone, args, cancel);
         // `--refmap=`: without it git also updates `refs/remotes/origin/<branch>` from the
         // remote's configured refspec. No `FETCH_HEAD` either: another fetch may be writing it.
-        git(&[
+        let fetched = git(&[
             "fetch",
             "--no-tags",
             "--quiet",
@@ -289,8 +293,21 @@ fn scan(
             "--no-write-fetch-head",
             "origin",
             &format!("+refs/heads/{branch}:{own}"),
-        ])
-        .ok()?;
+        ]);
+        if let Err(e) = fetched {
+            let why = match e {
+                GhError::Cancelled => return None,
+                GhError::Missing => "git is not there".to_string(),
+                // What git said, on one line; the message names only the exit status.
+                GhError::Failed(f) => match f.stderr.split_whitespace().collect::<Vec<_>>() {
+                    said if said.is_empty() => f.message,
+                    said => said.join(" "),
+                },
+            };
+            eprintln!("makibad: build behind: the fetch of {branch} of {slug} failed: {why}");
+            unfetched.push(slug);
+            continue;
+        }
         // The tip read once: every read below is of this commit.
         let tip = git(&["rev-parse", "--verify", &format!("{own}^{{commit}}")]).ok()?;
         let tip = tip.trim();
@@ -323,6 +340,21 @@ fn scan(
             newer: false,
         });
     }
+    // A project not fetched may hold the build too: with fewer than two holders read, the answer
+    // is known only when one holds it and no such project can be a fork of it.
+    if !unfetched.is_empty() && found.len() < 2 {
+        let apart = match found.first() {
+            Some(p) => share_no_history(repos, &p.project, build, &unfetched, cancel),
+            None => Some(false),
+        };
+        if apart != Some(true) {
+            eprintln!(
+                "makibad: build behind: nothing is compared: {} may hold the build",
+                unfetched.join(", ")
+            );
+            return None;
+        }
+    }
     if found.len() != 1 {
         return Some(None);
     }
@@ -350,6 +382,43 @@ fn scan(
         }
     };
     Some(Some(p))
+}
+
+/// Whether no clone of `others` holds a first commit of the build's history (read in `holder`'s
+/// clone), so that none of them is a fork of it. A shallow clone, the holder's or another, cannot
+/// say, nor one with no commit. `None`: not read.
+fn share_no_history(
+    repos: &Path,
+    holder: &str,
+    build: &str,
+    others: &[&str],
+    cancel: &AtomicBool,
+) -> Option<bool> {
+    let git = |slug: &str, args: &[&str]| git_in(&repos.join(slug), args, cancel);
+    for slug in others.iter().copied().chain([holder]) {
+        let shallow = git(slug, &["rev-parse", "--is-shallow-repository"]).ok()?;
+        if shallow.trim() != "false" {
+            return Some(false);
+        }
+    }
+    let roots = git(holder, &["rev-list", "--max-parents=0", build]).ok()?;
+    for slug in others {
+        // A clone with no commit (made while its repository was empty) cannot say either.
+        if git(slug, &["rev-list", "-n", "1", "--all"])
+            .ok()?
+            .trim()
+            .is_empty()
+        {
+            return Some(false);
+        }
+        for root in roots.lines() {
+            let commit = format!("{root}^{{commit}}");
+            if answer(git(slug, &["rev-parse", "--verify", "--quiet", &commit]))? {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
 }
 
 /// `git -C <clone>` with the hooks off, the child killed when `cancel` is set.

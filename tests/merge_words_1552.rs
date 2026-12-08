@@ -46,8 +46,8 @@ const HAND_YES: [&str; 2] = [
     "\u{30de}\u{30fc}\u{30b8}\u{3059}\u{308c}\u{3070}\u{81ea}\u{52d5}\u{3067}\u{6b21}\u{306b}\u{9032}\u{307f}\u{307e}\u{3059}\u{3002}",
 ];
 const HAND_NO: [&str; 2] = [
-    "Nothing is merged. This request takes no answer: if you do not want the change, tell the secretary.",
-    "\u{4f55}\u{3082}\u{30de}\u{30fc}\u{30b8}\u{3055}\u{308c}\u{307e}\u{305b}\u{3093}\u{3002}\u{3053}\u{306e}\u{4f9d}\u{983c}\u{306b}\u{306f}\u{56de}\u{7b54}\u{3067}\u{304d}\u{307e}\u{305b}\u{3093}\u{3002}\u{3053}\u{306e}\u{5909}\u{66f4}\u{3092}\u{53d6}\u{308a}\u{8fbc}\u{307e}\u{306a}\u{3044}\u{5834}\u{5408}\u{306f}\u{3001}\u{7a93}\u{53e3}\u{306b}\u{4f1d}\u{3048}\u{3066}\u{304f}\u{3060}\u{3055}\u{3044}\u{3002}",
+    "If you do not want this change in, tell the secretary.",
+    "\u{3053}\u{306e}\u{5909}\u{66f4}\u{3092}\u{53d6}\u{308a}\u{8fbc}\u{307e}\u{306a}\u{3044}\u{5834}\u{5408}\u{306f}\u{3001}\u{7a93}\u{53e3}\u{306b}\u{4f1d}\u{3048}\u{3066}\u{304f}\u{3060}\u{3055}\u{3044}\u{3002}",
 ];
 const MERGE_ASK: [&str; 2] = [
     "Should {pr} be merged?",
@@ -369,25 +369,26 @@ fn the_model_sends_what_yes_and_no_do_and_keeps_the_rest() {
 #[test]
 fn an_entry_that_lacks_what_its_words_need_is_shown_as_it_was_asked() {
     let org = Org::new();
-    let base = |more: Value| {
-        let mut c = json!({"repo": REPO, "pr": 7, "head": HEAD});
+    // A pull request each: the entries of one are one card (Issue 1681).
+    let base = |pr: i64, more: Value| {
+        let mut c = json!({"repo": REPO, "pr": pr, "head": HEAD});
         for (k, v) in more.as_object().unwrap() {
             c[k] = v.clone();
         }
         c
     };
     // No printed text: not an entry the door wrote.
-    let no_text = org.entry("open", "no text", &base(json!({})));
+    let no_text = org.entry("open", "no text", &base(7, json!({})));
     // A hand request is never read as a merge to approve, whatever else it holds.
     let held = json!({"hand": true, "text": "text words", "approval": APPROVAL});
-    let no_cause = org.entry("escalated", "no cause", &base(held.clone()));
-    let mut odd = base(held);
+    let no_cause = org.entry("escalated", "no cause", &base(8, held.clone()));
+    let mut odd = base(9, held);
     odd["cause"] = json!("another");
     let unknown = org.entry("escalated", "unknown cause", &odd);
     let no_line = org.entry(
         "escalated",
         "told, no line",
-        &base(json!({"hand": true, "cause": "told"})),
+        &base(10, json!({"hand": true, "cause": "told"})),
     );
     let status = org.status();
     for id in [no_text, no_cause, unknown, no_line] {

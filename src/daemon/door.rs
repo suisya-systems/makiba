@@ -18,8 +18,8 @@ use crate::cli::LINE_MAX;
 use crate::db::writer::{NewEvent, RunUpsert, StateWriter};
 use crate::pending::PendingContext;
 use crate::spec::{
-    DoorError, ErrorKind, KIND_REPORT_DONE, KIND_RUN_CLOSED, Role, Verb, close_command,
-    worker_agent_id,
+    AGENT_SECRETARY, DoorError, ErrorKind, KIND_REPORT_DONE, KIND_RUN_CLOSED, Role, Verb,
+    close_command, worker_agent_id,
 };
 use crate::transport::{self, Published, Stream};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -42,7 +42,7 @@ const IO_LIMIT: Duration = Duration::from_secs(5);
 /// MCP protocol versions answered as asked; any other gets the first.
 const PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 /// The settings `config` knows (spec section 12).
-const CONFIG_KEYS: [&str; 8] = [
+const CONFIG_KEYS: [&str; 10] = [
     "max_concurrent_workers",
     "merge_approval_mode",
     "conversation_language",
@@ -51,6 +51,8 @@ const CONFIG_KEYS: [&str; 8] = [
     super::project::HOSTS_KEY,
     super::call::KEY,
     super::required_checks::KEY,
+    PHASE_KEY,
+    PHASE_SEEN_KEY,
 ];
 
 /// What a request comes to: the response's `result`, or its `error`.
@@ -327,25 +329,9 @@ fn status_of(r: &Response) -> Option<&'static str> {
     }
 }
 
-/// A verb that has a tool for agents (spec section 12: all but `up`, `down`, `base`, `config`,
-/// `gate`, `events`, `approval-key`, `holder-cost`, `screen`, `pass`).
+/// A verb that has a tool for agents, as `spec::VERBS` says.
 pub fn has_tool(v: Verb) -> bool {
-    !matches!(
-        v,
-        Verb::Up
-            | Verb::Down
-            | Verb::Base
-            | Verb::Config
-            | Verb::Gate
-            | Verb::Events
-            | Verb::ApprovalKey
-            | Verb::HolderCost
-            | Verb::Screen
-            | Verb::Pass
-            | Verb::Restart
-            | Verb::Setup
-            | Verb::Upgrade
-    )
+    crate::spec::VERBS.iter().any(|e| e.verb == v && e.tool)
 }
 
 /// The tools a role is listed: its verbs (spec section 4) that have a tool.
@@ -1005,6 +991,9 @@ fn record(
     // `dispatch`, `close`, `push` and `update` return at `accepted` and finish later (spec section 5.2); a
     // close of a run closed already is `done` again.
     let status = match (verb, r) {
+        // Issue 1584: a request to prepare is finished here; its work is the command `setup`.
+        // Never `accepted` as a `project`, which the fetch pass clones and registers.
+        ("project", Ok(_)) if args["prepare"] == json!(true) => status_of(r),
         ("dispatch" | "project", Ok(_)) => Some("accepted"),
         ("close", Ok(v)) if v.get("closed").is_none() => Some("accepted"),
         // `makibad`'s secretary pass carries a renewal out (Issue 46).
@@ -1067,12 +1056,17 @@ fn run(
         Verb::Pr => pr(w, args, base_merge),
         Verb::Note => note(w, actor, args),
         Verb::Push => push(w, args),
-        Verb::Project => {
-            let slug = str_arg(args, "slug")?;
-            plain_name("slug", slug)?;
-            let hosts = args.get("hosts").and_then(Value::as_str);
-            super::project::accept(w, role, actor, slug, str_arg(args, "repo")?, hosts)
-        }
+        Verb::Project => match args.get("prepare") {
+            None | Some(Value::Bool(false)) => {
+                let slug = str_arg(args, "slug")?;
+                plain_name("slug", slug)?;
+                let hosts = args.get("hosts").and_then(Value::as_str);
+                super::project::accept(w, role, actor, slug, str_arg(args, "repo")?, hosts)
+            }
+            Some(Value::Bool(true)) => setup_request(w, role, actor, args),
+            // A "true" in quotes, or a null, must never fall through to a registration.
+            Some(_) => Err(usage("prepare is true or false")),
+        },
         Verb::Update => update(w, args),
         Verb::Range => super::belt::range(w, actor, role, args),
         Verb::Review => review_allowance(w, actor, args),
@@ -1560,6 +1554,18 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
             {
                 m.insert("plain".into(), plain);
             }
+            // Issue 1394: the review rounds in all that a yes to this question allows, of diff
+            // rounds unless review_kind says design (Issue 1651).
+            if let Some(rounds) = review_rounds_arg(args)?
+                && let Value::Object(m) = &mut context
+            {
+                m.insert("review_rounds".into(), rounds);
+            }
+            if let Some(kind) = review_kind_arg(args)?
+                && let Value::Object(m) = &mut context
+            {
+                m.insert("review_kind".into(), json!(kind));
+            }
             // Issue 1201: a decision the brief marks as the owner's, whose answer the operator may
             // not give. Only set, never cleared: an add of the same question without it keeps it.
             match args.get("owner") {
@@ -1587,6 +1593,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                 )
                 .optional()
                 .map_err(internal)?;
+            rounds_shown(c, open, q, &context)?;
             if let Some(id) = open {
                 c.execute(
                     "UPDATE pending SET context_json = json_patch(context_json, ?1) WHERE id = ?2",
@@ -1796,6 +1803,133 @@ fn decided<'a>(actor: &str, claim: Option<&'a str>) -> Option<&'a str> {
 /// The parts of a pending entry's context (Issue 255), each required to escalate an entry made
 /// by `add`.
 pub const CONTEXT_PARTS: [&str; 5] = ["background", "if_yes", "if_no", "recommend", "why"];
+
+/// `pending add`'s `review_rounds` (Issue 1394): the review rounds in all a yes allows, a whole
+/// number or "unlimited"; `None` when it is not given. `rounds_shown` holds the number above the
+/// cap of its kind.
+fn review_rounds_arg(args: &Value) -> Result<Option<Value>, DoorError> {
+    match args.get("review_rounds") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s == "unlimited" => Ok(Some(json!(s))),
+        Some(v) => v
+            .as_i64()
+            .map(|n| Some(json!(n)))
+            .ok_or_else(|| usage("review_rounds is a whole number, or \"unlimited\"")),
+    }
+}
+
+/// `pending add`'s `review_kind` (Issue 1651): which rounds `review_rounds` counts; `None` when it
+/// is not given, which an entry reads as diff.
+fn review_kind_arg(args: &Value) -> Result<Option<&str>, DoorError> {
+    match args.get("review_kind") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(k)) if k == "diff" || k == "design" => Ok(Some(k)),
+        Some(_) => Err(usage("review_kind is diff or design")),
+    }
+}
+
+/// Whether `line` names `rounds`: the number with no digit right before or after it, or the word
+/// itself.
+fn names_rounds(line: &str, rounds: &str) -> bool {
+    let part = |c: char| c.is_ascii_alphanumeric();
+    let digit = |c: char| c.is_ascii_digit();
+    let numeric = rounds.starts_with(digit);
+    line.match_indices(rounds).any(|(at, _)| {
+        let edge = |c: Option<char>| c.is_none_or(|c| !if numeric { digit(c) } else { part(c) });
+        edge(line[..at].chars().next_back()) && edge(line[at + rounds.len()..].chars().next())
+    })
+}
+
+/// Issue 1394: refuses an add after which an entry would ask for review rounds that the person is
+/// not shown: `question`'s first line names them, and so does the plain question when the entry
+/// has one. The number is above the cap of its kind. For design rounds (Issue 1651) the first line
+/// also says design, and the entry is no design stop: a yes to more rounds must never read as the
+/// person's approval of the design. `open` is the entry the add fills in, whose stored parts count
+/// where the add gives none.
+fn rounds_shown(
+    c: &Connection,
+    open: Option<i64>,
+    question: &str,
+    context: &Value,
+) -> Result<(), DoorError> {
+    let (mut rounds, mut plain, mut kind, mut stop) = (None, None, None, None);
+    if let Some(id) = open {
+        (rounds, plain, kind, stop) = c
+            .query_row(
+                "SELECT CAST(json_extract(context_json, '$.review_rounds') AS TEXT),
+                        json_extract(context_json, '$.plain.question'),
+                        json_extract(context_json, '$.review_kind'),
+                        json_extract(context_json, '$.kind')
+                 FROM pending WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .map_err(internal)?;
+    }
+    if let Some(given) = context["review_kind"].as_str() {
+        kind = Some(given.to_string());
+    }
+    if let Some(given) = context["kind"].as_str() {
+        stop = Some(given.to_string());
+    }
+    if let Some(given) = context.get("review_rounds") {
+        rounds = Some(
+            given
+                .as_str()
+                .map_or_else(|| given.to_string(), String::from),
+        );
+    }
+    if let Some(given) = context["plain"]["question"].as_str() {
+        plain = Some(given.to_string());
+    }
+    let Some(rounds) = rounds else {
+        return match kind {
+            Some(_) => Err(usage("review_kind is given only with review_rounds")),
+            None => Ok(()),
+        };
+    };
+    let design = kind.as_deref() == Some("design");
+    let cap = super::review::cap_of(if design { "design" } else { "diff" });
+    if rounds != "unlimited" && rounds.parse::<i64>().map_or(true, |n| n <= cap) {
+        return Err(usage(format!(
+            "review_rounds is a whole number above {cap}, or \"unlimited\""
+        )));
+    }
+    let first = question.lines().next().unwrap_or_default();
+    if design && stop.as_deref() == Some("design") {
+        return Err(refuse(
+            ErrorKind::Usage,
+            "an entry that asks for design rounds is no design stop",
+            "give it stop_kind other: a yes to more rounds does not approve the design",
+        ));
+    }
+    if design && !first.to_lowercase().contains("design") {
+        return Err(refuse(
+            ErrorKind::Usage,
+            "the question's first line does not say that the rounds are design rounds",
+            "write the word design where the person reads it",
+        ));
+    }
+    let missing = if !names_rounds(first, &rounds) {
+        "the question's first line"
+    } else if plain.is_some_and(|p| !names_rounds(&p, &rounds)) {
+        "the plain question"
+    } else {
+        return Ok(());
+    };
+    Err(refuse(
+        ErrorKind::Usage,
+        format!("{missing} does not name the review_rounds, {rounds}"),
+        "write the number of rounds in all (or unlimited) where the person reads it",
+    ))
+}
 
 /// Issue 843: `pending add`'s `edits_tests`, an array of non-blank paths, each of which the
 /// question's first line holds as a whole path; `None` when it is not given.
@@ -2103,21 +2237,33 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
         .get("note")
         .and_then(Value::as_str)
         .filter(|n| !n.is_empty());
-    let row: Option<(String, String, Option<String>, String, bool)> = w
+    let row: Option<(String, String, Option<String>, String, bool, bool)> = w
         .conn()
         .query_row(
             "SELECT p.kind, p.status, r.task_id, p.question,
                     coalesce(json_extract(p.context_json, '$.by') = 'makibad'
                              AND json_extract(p.context_json, '$.range_id') IS NOT NULL, 0)
                     OR (p.run_id IS NULL
-                        AND coalesce(json_extract(p.context_json, '$.by') = ?2, 0))
+                        AND coalesce(json_extract(p.context_json, '$.by') = ?2
+                                     OR json_extract(p.context_json, '$.stop_line') = 'auto_mode',
+                                     0)),
+                    p.prompt_text IS NOT NULL
              FROM pending p LEFT JOIN runs r ON r.id = p.run_id WHERE p.id = ?1",
             params![id, UP_BY],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()
         .map_err(internal)?;
-    let Some((kind, status, task, question, belt_stop)) = row else {
+    let Some((kind, status, task, question, belt_stop, screen)) = row else {
         return Err(refuse(
             ErrorKind::NotFound,
             format!("no pending entry {id}"),
@@ -2141,8 +2287,10 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
     }
     // Issue 1473: a yes to a step auto mode refused goes to its worker, also after a no. Issue
     // 1500: a yes to ending the task goes to the secretary, so that the worker never reads it as
-    // leave to run the step.
-    let retry = answer == "yes" && auto_mode_entry(w.conn(), id).map_err(internal)?;
+    // leave to run the step. The secretary's (Issue 1586), which has no task, is answered once, to
+    // the secretary, as a stop of makibad is.
+    let retry =
+        answer == "yes" && task.is_some() && auto_mode_entry(w.conn(), id).map_err(internal)?;
     let was_no = || -> Result<bool, DoorError> {
         w.conn()
             .query_row(
@@ -2190,6 +2338,17 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
     };
     if kind == "prompt" {
         return Ok(None);
+    }
+    // Issue 1562: a question made from a screen is a prompt that was not recognized. An answer
+    // would press nothing and close the only entry of a request that is still shown.
+    if screen {
+        return Err(refuse(
+            ErrorKind::Denied,
+            format!(
+                "pending entry {id} is a permission prompt makiba does not recognize, so it takes no yes or no"
+            ),
+            "answer the prompt in the worker's terminal; the entry is withdrawn once the worker is no longer blocked on it",
+        ));
     }
     Ok(Some(Question {
         id,
@@ -2935,11 +3094,16 @@ fn dispatch(
                 .ok_or_else(|| usage("issue is an Issue number"))?,
         ),
     };
+    // Issue 1548: what a code task of an early project is told, or nothing.
+    let early = match kind {
+        "code" => super::belt::early_line(w.conn(), project).map_err(internal)?,
+        _ => String::new(),
+    };
     // The brief the worker starts from, and what the answer says of the Issue's text.
     let (brief, issue_text) = match (issue, issue_read) {
         (Some(_), Some(Ok(read))) => (
             format!(
-                "{}{}{}",
+                "{}{}{early}{}",
                 brief.trim_end(),
                 read.text,
                 super::belt::index_line()
@@ -2953,14 +3117,15 @@ fn dispatch(
             };
             (
                 format!(
-                    "{}\n\nIssue #{n}: makibad could not read its text at dispatch ({why}). Ask the secretary for it.\n{}",
+                    "{}\n\nIssue #{n}: makibad could not read its text at dispatch ({why}). Ask the secretary for it.\n{early}{}",
                     brief.trim_end(),
                     super::belt::index_line()
                 ),
                 Some(format!("unreadable: {why}")),
             )
         }
-        (None, _) => (brief.to_string(), None),
+        (None, _) if early.is_empty() => (brief.to_string(), None),
+        (None, _) => (format!("{}\n{early}", brief.trim_end()), None),
     };
     // Issue 337: a task whose test commit waits for the person's approval of its design.
     let design_first = match args.get("design_first") {
@@ -5050,13 +5215,15 @@ fn show(w: &StateWriter, actor: &str, args: &Value) -> Response {
 }
 
 /// `config` (spec section 12, Issue 48). A set is a `config_set` event in the command's own
-/// transaction; `max_concurrent_workers` and `merge_approval_mode` are not stored yet. `config` is
+/// transaction; `max_concurrent_workers` is not stored yet. `config` is
 /// the person's verb alone, so each set is told to the secretary in the same transaction (Issue
 /// 612); a project's artifact language has its own notice, which says what to do with it.
 fn config(w: &StateWriter, actor: &str, args: &Value) -> Response {
     let r = config_value(w, actor, args)?;
     let key = r["key"].as_str().unwrap_or_default();
     let own_notice = super::language::kind_of(key).is_some_and(|(_, per_project)| per_project);
+    // Nor is a mark of what the person has looked at news for the secretary.
+    let own_notice = own_notice || key == PHASE_SEEN_KEY;
     if args.get("action").and_then(Value::as_str) == Some("set") && !own_notice {
         let project = r["project"].as_str().filter(|p| !p.is_empty());
         let of = project
@@ -5095,6 +5262,15 @@ fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
     }
     if key == super::required_checks::KEY {
         return required_checks(w, actor, action, args);
+    }
+    if key == PHASE_KEY {
+        return phase_setting(w, actor, action, args);
+    }
+    if key == PHASE_SEEN_KEY {
+        return phase_seen(w, actor, action, args);
+    }
+    if key == super::gate::MODE_KEY {
+        return mode_setting(w, actor, action, args);
     }
     let Some((kind, per_project)) = super::language::kind_of(key) else {
         return match action {
@@ -5331,15 +5507,26 @@ const SETUP_NOTES: &[&str] = &[
 /// The newest proposal of each repository (compared ignoring case) that no `setup_applied` names,
 /// oldest first. Each is its record with `read`, its event's id.
 fn setup_kept(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
-    let mut q = conn
-        .prepare("SELECT id, payload_json FROM events WHERE kind = 'setup_proposed' ORDER BY id")?;
-    let rows = q.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    let mut q = conn.prepare(
+        "SELECT id, payload_json, actor FROM events WHERE kind = 'setup_proposed' ORDER BY id",
+    )?;
+    let rows = q.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+        ))
+    })?;
     let mut newest: std::collections::BTreeMap<String, (i64, Value)> =
         std::collections::BTreeMap::new();
     for row in rows {
-        let (id, payload) = row?;
+        let (id, payload, actor) = row?;
         let mut record: Value = serde_json::from_str(&payload).unwrap_or_default();
         record["read"] = id.into();
+        // Issue 1584: the secretary asked for this read, so no shell showed it.
+        if actor.as_deref() == Some(AGENT_SECRETARY) {
+            record["asked_by"] = AGENT_SECRETARY.into();
+        }
         newest.insert(
             super::setup::text(&record, "repo").to_ascii_lowercase(),
             (id, record),
@@ -5430,7 +5617,7 @@ pub fn setups(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
 
 /// The record a `propose` keeps, built from the fields it knows, each checked: what `apply` writes
 /// comes from it alone, and repository text in it is escaped.
-fn setup_checked(args: &Value) -> Result<Value, DoorError> {
+pub(super) fn setup_checked(args: &Value) -> Result<Value, DoorError> {
     let bad = |what: &str| usage(format!("setup propose: {what}"));
     let repo = super::setup::text(args, "repo");
     if super::project::parse_repo(repo).is_none() {
@@ -5481,7 +5668,7 @@ fn setup_checked(args: &Value) -> Result<Value, DoorError> {
         }
         notes.push(note);
     }
-    Ok(json!({
+    let mut record = json!({
         "repo": repo,
         "slug": slug,
         "slug_why": args["slug_why"].as_str().map(super::setup::shown),
@@ -5492,7 +5679,73 @@ fn setup_checked(args: &Value) -> Result<Value, DoorError> {
         "hosts_read": super::setup::shown(super::setup::text(args, "hosts_read")),
         "hosts": hosts,
         "notes": notes,
-    }))
+    });
+    if let Some(w @ ("no_ci" | "publish_only")) = args["ci_words"].as_str() {
+        record["ci_words"] = w.into();
+    }
+    Ok(record)
+}
+
+/// Issue 1584: the door's half of the secretary's `project` with `prepare`: refuse at once, or
+/// record the command `setup`, `accepted`, which `makibad`'s project pass carries out. The
+/// `project` request itself is recorded `done`: nothing here is a registration.
+fn setup_request(w: &StateWriter, role: Role, actor: &str, args: &Value) -> Response {
+    if role != Role::Secretary {
+        return Err(refuse(
+            ErrorKind::Denied,
+            "only the secretary asks for a preparation",
+            "the person prepares a repository with makiba setup",
+        ));
+    }
+    let repo = str_arg(args, "repo")?;
+    if super::project::parse_repo(repo).is_none() {
+        return Err(usage(format!(
+            "repo is OWNER/NAME of a GitHub repository, not {repo:?}"
+        )));
+    }
+    if !args["hosts"].is_null() {
+        return Err(usage("a preparation takes no hosts: makibad reads them"));
+    }
+    let slug = match &args["slug"] {
+        Value::Null => None,
+        _ => Some(str_arg(args, "slug")?),
+    };
+    if let Some(s) = slug {
+        plain_name("slug", s)?;
+    }
+    let under_way: bool = w
+        .conn()
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM commands WHERE verb = 'setup' AND status = 'accepted'
+                              AND lower(json_extract(args_json, '$.repo')) = lower(?1))",
+            [repo],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if under_way {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!("{repo} is being prepared already"),
+            "wait for the notice that it is ready",
+        ));
+    }
+    let answer = json!({"repo": repo, "slug": slug, "status": "accepted"});
+    let request = json!({"repo": repo, "slug": slug});
+    let accepted: Response = Ok(answer.clone());
+    insert_command(w, actor, "setup", &request, None, "accepted", &accepted)
+        .ok_or_else(|| internal("the setup command was not recorded"))?;
+    Ok(answer)
+}
+
+/// Keep the checked proposal `record` that `makibad` read at the secretary's request: its read
+/// number.
+pub(super) fn keep_asked_setup(w: &StateWriter, record: &Value) -> crate::db::Result<i64> {
+    w.append_event(&NewEvent {
+        kind: "setup_proposed",
+        actor: Some(AGENT_SECRETARY),
+        payload: Some(record),
+        ..Default::default()
+    })
 }
 
 /// The kept proposal `read` of the request's repository: `stale` when it is not the current one,
@@ -5777,17 +6030,102 @@ fn is_no_ci(verdict: &str) -> bool {
     verdict == "no_ci" || verdict == "no_ci_publish"
 }
 
+/// A warning of the gate: the English line, which the approval is bound to, and the parts it was
+/// made of (Issue 1603), which `crate::warning_words` words in the person's language. Each
+/// function that composes a line gives both.
+pub(crate) struct Warned {
+    pub(crate) line: String,
+    pub(crate) part: Value,
+}
+
 /// The one warning of such a verdict. Issue 1539: for a repository whose workflows only publish
 /// it says what the person's yes also says, and names each with its id, so that the yes is of
 /// those contents (`merge approve` compares the warnings).
-fn no_ci_warning(v: &super::gate::Verdict) -> String {
-    if v.result == "no_ci" {
-        return NO_CI_WARNING.to_string();
+pub(crate) fn no_ci_warning(result: &str, publishes: &[String]) -> Warned {
+    if result == "no_ci" {
+        return Warned {
+            line: NO_CI_WARNING.to_string(),
+            part: json!({"key": "no_ci"}),
+        };
     }
-    format!(
-        "nothing checked this change before landing: only the worker has run it. Approving also says that this repository's automation only publishes ({})",
-        v.publishes.join(", ")
-    )
+    let files = publishes.join(", ");
+    Warned {
+        line: format!(
+            "nothing checked this change before landing: only the worker has run it. Approving also says that this repository's automation only publishes ({files})"
+        ),
+        part: json!({"key": "no_ci_publish", "files": files}),
+    }
+}
+
+/// The warning of a review state that asks the person (`none`, `not-established`, `blockers`).
+pub(crate) fn review_warning(r: &Value) -> Warned {
+    let head: String = r["head"]
+        .as_str()
+        .map(|s| s[..s.len().min(12)].to_string())
+        .unwrap_or_default();
+    let part = match r["state"].as_str().unwrap_or_default() {
+        "none" => json!({"key": "review_none", "head": head}),
+        "blockers" => json!({"key": "review_blockers", "head": head,
+                             "reader": r["reader"].as_str().unwrap_or("?"),
+                             "n": r["findings"]["blocker"].to_string()}),
+        "not-established" => json!({"key": "review_not_established", "head": head,
+                                    "reason": r["reason"].as_str().unwrap_or("no reason")}),
+        _ => Value::Null,
+    };
+    Warned {
+        line: gate_review_line(r),
+        part,
+    }
+}
+
+/// The warning of Issue 282: the existing tests `edited`.
+pub(crate) fn edited_warning(edited: &[String]) -> Warned {
+    let files = edited.join(", ");
+    Warned {
+        line: format!(
+            "tests that were there before the test commit and are edited (after it and not declared, or in the test commit itself): {files}"
+        ),
+        part: json!({"key": "tests_edited", "files": files}),
+    }
+}
+
+/// The warning of Issue 592: the failure set of an acceptance that failed by construction, with
+/// the pending entry that approved it when one did.
+pub(crate) fn failed_warning(failures: &[String], approved_in: Option<i64>) -> Warned {
+    let records = failures.join("; ");
+    match approved_in {
+        None => Warned {
+            line: super::gate::acceptance_warning(failures),
+            part: json!({"key": "acceptance_ask", "records": records}),
+        },
+        Some(pending) => Warned {
+            line: format!(
+                "acceptance failed by construction, approved in pending {pending}: {records}"
+            ),
+            part: json!({"key": "acceptance_approved", "id": pending.to_string(),
+                         "records": records}),
+        },
+    }
+}
+
+/// The warning of Issue 1535: the pull request changes the list of safety tests.
+pub(crate) fn safety_list_warning() -> Warned {
+    let file = super::design_approval::TRUST_FILE;
+    Warned {
+        line: format!("the pull request changes the list of safety tests ({file})"),
+        part: json!({"key": "safety_list", "file": file}),
+    }
+}
+
+/// The warning of Issue 282: a range approved under another mode than the one now.
+pub(crate) fn range_warning(id: i64, approved: &str, mode: &str) -> Warned {
+    Warned {
+        line: format!(
+            "range {id} was approved under merge_approval_mode {approved} and the mode now is {mode}"
+        ),
+        part: json!({"key": "range_mode", "id": id.to_string(), "approved": approved,
+                     "mode": mode}),
+    }
 }
 
 /// How many times a `merge` request or approval runs the gate while only the open pull requests of
@@ -5923,6 +6261,81 @@ fn open_others(c: &Connection, repo: &str, pr: i64) -> rusqlite::Result<Vec<Open
             gen_close: f.gen_close,
         })
         .collect())
+}
+
+/// Issue 1663: whether a `merge_order` refusal of `repo#pr` passes by itself once other pull
+/// requests land: it waits only for open pull requests that do not hold it in return. They hold
+/// each other, and the person is asked, when one it waits for may add a check too, or when this
+/// pull request is reached from one it waits for through the orders the person set and the waits
+/// the gate recorded last at each one's head. A read refused on what it answered, and an order
+/// after an Issue or after a pull request that is not open, are asked as well.
+fn order_waits(
+    w: &StateWriter,
+    repo: &str,
+    pr: i64,
+    order: &super::gate::MergeOrder,
+    open: &[OpenPr],
+) -> rusqlite::Result<bool> {
+    let is_open = |n: i64| open.iter().any(|o| o.pr == n);
+    if order.not_read.len() != order.unavailable.len()
+        || order.waits_for.iter().any(|x| x.check_adding)
+        || order
+            .after
+            .iter()
+            .any(|o| o.after != "pr" || !is_open(o.number))
+    {
+        return Ok(false);
+    }
+    let mut next: Vec<i64> = order
+        .waits_for
+        .iter()
+        .map(|x| x.pr)
+        .chain(order.not_read.iter().map(|x| x.0))
+        .chain(order.after.iter().map(|o| o.number))
+        .collect();
+    if next.is_empty() {
+        return Ok(false);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(n) = next.pop() {
+        if n == pr {
+            return Ok(false);
+        }
+        if !seen.insert(n) || !is_open(n) {
+            continue;
+        }
+        next.extend(
+            super::gate::person_orders(w.conn(), repo, n)?
+                .iter()
+                .filter(|o| !o.landed && o.after == "pr")
+                .map(|o| o.number),
+        );
+        let head = super::belt::recorded_head(w, repo, n)
+            .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
+        let last: Option<String> = w
+            .conn()
+            .query_row(
+                "SELECT payload_json FROM events WHERE kind = 'acceptance_gate'
+                   AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+                   AND json_extract(payload_json, '$.pr') = ?2
+                   AND json_extract(payload_json, '$.head') = ?3
+                 ORDER BY id DESC LIMIT 1",
+                params![repo, n, head],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let last: Value = last
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        next.extend(
+            last["merge_order"]["waits_for"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x["pr"].as_i64()),
+        );
+    }
+    Ok(true)
 }
 
 fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<GateRows> {
@@ -6390,6 +6803,13 @@ fn gate_review(rows: &GateRows, clone: &Path, base: &str, head: &str, docs: bool
         Some("passed") => "passed",
         _ => "not-established",
     });
+    // Issue 1694: the verdict is the round's whose head the state was judged from.
+    if r["state"] == json!("passed")
+        && l["head"] == judged["head"]
+        && l["same_checks"] == json!(true)
+    {
+        r["same_checks"] = json!(true);
+    }
     // Issue 1103: the round judged from was asked to check a refactor-only claim.
     if passed && judged["refactor_claimed"] == json!(true) {
         r["refactor_claimed"] = json!(true);
@@ -6467,6 +6887,40 @@ fn gate_review_line(r: &Value) -> String {
             short(&r["reviewed_head"])
         ),
         _ => review_line(r),
+    }
+}
+
+/// The warning of the merge order, with its parts (Issue 1603).
+pub(crate) fn order_warning(repo: &str, pr: i64, m: &super::gate::MergeOrder) -> Warned {
+    let short = |sha: &str| sha[..sha.len().min(7)].to_string();
+    let waits: Vec<Value> = m
+        .waits_for
+        .iter()
+        .map(|w| {
+            json!({"n": w.pr.to_string(), "task": w.task, "commit": short(&w.test_commit),
+                   "files": w.declared.join(", ")})
+        })
+        .collect();
+    let unread: Vec<Value> = m
+        .not_read
+        .iter()
+        .map(|(n, t, why)| json!({"n": n.to_string(), "task": t, "why": why}))
+        .collect();
+    let mutual: Vec<String> = m
+        .waits_for
+        .iter()
+        .filter(|w| w.check_adding)
+        .map(|w| format!("#{}", w.pr))
+        .collect();
+    Warned {
+        line: merge_order_line(repo, pr, m),
+        part: json!({
+            "key": "order", "pr": format!("{repo}#{pr}"),
+            "paths": &m.paths[..m.paths.len().min(10)],
+            "more": (m.paths.len() > 10).then(|| (m.paths.len() - 10).to_string()),
+            "waits": waits, "unread": unread,
+            "mutual": (!mutual.is_empty()).then(|| mutual.join(", ")),
+        }),
     }
 }
 
@@ -6705,17 +7159,10 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
     // Issue 513: helpers changed after the test commit and helpers the base changed after it,
     // with the diff stat of the first and of the declared paths the base merged in. A comparison that
     // cannot be made is never read as "none".
-    // Issue 739: a base helper the acceptance check showed the declared test still failing with
-    // is recorded and not shown (`split_base_helpers`).
     if let Some(m) = v.manifest_commit.clone() {
         let read = gate::helper_changes(&clone, &base, head, &m, &v.paths).and_then(|(c, b)| {
             v.helpers_changed = c;
             v.base_helpers = b;
-            gate::split_base_helpers(&clone, &base, head, repo, &mut ci, &mut v);
-            // Issue 1137: a base helper no declared test refers to is not shown. A scan that
-            // fails keeps the list as it is.
-            v.base_helpers_unread =
-                !gate::referred_helpers(&clone, &base, head, &v.paths, &mut v.base_helpers);
             let own: Vec<&gate::Change> = v
                 .helpers_changed
                 .iter()
@@ -6730,7 +7177,6 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
             Err(e) => {
                 v.helpers_changed.clear();
                 v.base_helpers.clear();
-                v.base_helpers_shown.clear();
                 if v.result != "rejected" {
                     v.result = "rejected".into();
                     v.reason = format!(
@@ -6777,6 +7223,28 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
             || gate::tests_carry(&clone, &base, &a.head, head, &a.tests, asked))
     {
         v.tests_carried = Some((a.id, a.head));
+    }
+    // Issue 1535: whether what this head asks about its tests is only about everyday test files,
+    // and whether it changes the list that says which are not.
+    let asked_files: Vec<&str> = v
+        .edited_tests
+        .iter()
+        .map(String::as_str)
+        .chain(v.helpers_changed.iter().map(|c| c.path.as_str()))
+        .collect();
+    let everyday =
+        v.merged_tests.is_empty() && gate::everyday_only(&clone, &base, head, &asked_files);
+    v.everyday = everyday;
+    match gate::own_paths(&clone, &base, head) {
+        Ok(own) => v.list_changed = own.iter().any(|p| p == super::design_approval::TRUST_FILE),
+        Err(e) if v.result != "rejected" => {
+            v.result = "rejected".into();
+            v.reason = format!(
+                "the gate could not read whether this pull request changes the list of safety tests: {}",
+                e.0
+            );
+        }
+        Err(_) => {}
     }
     // The merge order (Issue 331): read here, with no lock held, as every fetch of the gate. A
     // read that fails is never read as "not check-adding".
@@ -6877,6 +7345,36 @@ impl Door {
         r
     }
 
+    /// Issue 1611 (queue-ready.md section 17): the gate for `repo#pr` at `head`, asked by makibad
+    /// before the PR watch updates that head because of a landing. What it judged (the verdict, a
+    /// hand-merge request and its notice) is committed, as one act, only when `keep` says so inside
+    /// that transaction; otherwise nothing is written.
+    pub(super) fn judge_for_hand(
+        &self,
+        repo: &str,
+        pr: i64,
+        head: &str,
+        keep: impl Fn(&StateWriter) -> crate::db::Result<bool>,
+    ) -> Result<(), String> {
+        let args = json!({"repo": repo, "pr": pr, "head": head});
+        let (w, rows, found) = match self.gate_for_merge(
+            self.writer(),
+            "pr watch hand",
+            ("makibad", &args, None),
+            (repo, pr, head),
+        ) {
+            Ok(g) => g,
+            Err(r) => return r.map(drop).map_err(|e| format!("{e:?}")),
+        };
+        self.judge(&w, "makibad", repo, pr, head, &rows, found, "gate")
+            .map_err(|e| format!("{e:?}"))?;
+        let done = keep(&w).and_then(|keep| if keep { w.commit() } else { w.rollback() });
+        done.map_err(|e| {
+            let _ = w.rollback();
+            e.to_string()
+        })
+    }
+
     /// The gate's reads for a `merge` request or approval: the rows read, then GitHub and git with
     /// the lock released. Returns the lock with the transaction `label` begun, for `judge`, or the
     /// answer to give at once. Issue 1506: when all that changed meanwhile is the list of the other
@@ -6966,11 +7464,31 @@ impl Door {
                 return Err(internal(e));
             }
         };
-        let mode = super::gate::merge_approval_mode();
+        // Issue 1547: the mode of the project of the task, else of the repository's project.
+        let mode = (|| -> rusqlite::Result<&'static str> {
+            let project = match now.task.as_deref() {
+                Some(t) => super::gate::project_of(w.conn(), t)?,
+                None => {
+                    let repos = super::prepare::Places::from_env(Path::new("")).repos;
+                    super::gate::clone_of(&now.projects, &repos, &repo.to_lowercase())
+                        .and_then(|c| c.file_name().map(|n| n.to_string_lossy().into_owned()))
+                }
+            };
+            super::gate::project_mode(w.conn(), project.as_deref())
+        })();
+        let mode = match mode {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = w.rollback();
+                return Err(internal(e));
+            }
+        };
         let mut review = None;
         let mut warn = false;
         // Each WARNING the gate adds, as its own line (Issue 432: a pending merge entry shows them).
         let mut warnings: Vec<String> = Vec::new();
+        // Issue 1603: beside each, in the same order, the parts it was made of.
+        let mut parts: Vec<Value> = Vec::new();
         let (mut verdict, reason, mut allow, event) = match found {
             Found::Before(why) => ("rejected".to_string(), why, false, None),
             Found::Unavailable(why) => (
@@ -7022,7 +7540,7 @@ impl Door {
         // hook asks them. An earlier refusal keeps its own verdict; the review line is appended.
         let mut reason = reason;
         if let Some(rv) = &review {
-            let line = gate_review_line(rv);
+            let Warned { line, part } = review_warning(rv);
             let state = rv["state"].as_str().unwrap_or_default();
             let bad = ["none", "stale", "not-established", "blockers"].contains(&state);
             // Issue 344: a head the last diff review did not read is refused under either mode.
@@ -7040,6 +7558,7 @@ impl Door {
                 );
             } else if allow && bad {
                 warn = true;
+                parts.push(part);
                 warnings.push(line.clone());
                 reason = format!("{reason}; WARNING {line}: the person decides this landing");
             } else {
@@ -7054,7 +7573,13 @@ impl Door {
             .as_ref()
             .map(|v| v.edited_tests.clone())
             .unwrap_or_default();
-        let lists = event.as_ref().map(|v| helper_lines(v)).unwrap_or_default();
+        let (lists, list_parts): (Vec<String>, Vec<Value>) = event
+            .as_ref()
+            .map(|v| helper_warnings(&v.helpers_changed, &v.merged_tests))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|w| (w.line, w.part))
+            .unzip();
         // Issue 843: the person's design-stage yes that names every edited test.
         let designed: Option<Vec<i64>> = event.as_ref().and_then(|v| v.tests_designed.clone());
         // Issue 663: the person's yes to these test edits at this head or an earlier one holds for
@@ -7064,12 +7589,66 @@ impl Door {
             .as_ref()
             .and_then(|v| v.tests_carried.clone())
             .filter(|_| !edited.is_empty() || !lists.is_empty());
+        // Issue 1535 (docs/design/phase.md): in a project in phase early, under acceptance, the
+        // edits of everyday test files on a head whose diff review left no blocker and no major
+        // go on and are noted. All of what the head asks about its tests, or none of it. Not where
+        // nothing checked the change (`no_ci`): the person is asked there, and is shown it all.
+        let early = mode == "acceptance"
+            && event
+                .as_ref()
+                .is_some_and(|v| v.everyday && !is_no_ci(&v.result))
+            && review.as_ref().is_some_and(|rv| {
+                rv["state"] == "passed"
+                    && rv["findings"]["blocker"].as_i64() == Some(0)
+                    && rv["findings"]["major"].as_i64() == Some(0)
+            });
+        let early = early
+            && match task_phase(w.conn(), now.task.as_deref()) {
+                Ok(p) => p == PHASE_EARLY,
+                Err(e) => {
+                    let _ = w.rollback();
+                    return Err(internal(e));
+                }
+            };
+        // Issue 1694: in any phase, under acceptance, the edits of everyday tests that another
+        // model's diff review of the head, with no blocker and no major, found to check the same
+        // go on and are noted. Not with a helper change or a merged test to ask about.
+        let same = !early
+            && mode == "acceptance"
+            && !edited.is_empty()
+            && event.as_ref().is_some_and(|v| {
+                v.everyday && v.helpers_changed.is_empty() && !is_no_ci(&v.result)
+            })
+            && review.as_ref().is_some_and(|rv| {
+                rv["state"] == "passed"
+                    && rv["findings"]["blocker"].as_i64() == Some(0)
+                    && rv["findings"]["major"].as_i64() == Some(0)
+                    && rv["same_checks"] == json!(true)
+                    && rv["reader"] != json!(super::review::FRESH)
+            });
+        let same_through: Vec<String> = if same && carried.is_none() && designed.is_none() {
+            edited.clone()
+        } else {
+            Vec::new()
+        };
+        // What goes on by the phase alone: not what the person approved already.
+        let mut let_through: Vec<String> = Vec::new();
+        if early && carried.is_none() {
+            if designed.is_none() {
+                let_through.extend(edited.iter().cloned());
+            }
+            if let Some(v) = &event {
+                let_through.extend(v.helpers_changed.iter().map(|c| c.path.clone()));
+            }
+            let_through.sort();
+            let_through.dedup();
+        }
         if !edited.is_empty() {
-            let line = format!(
-                "tests that were there before the test commit and are edited (after it and not declared, or in the test commit itself): {}",
-                edited.join(", ")
-            );
-            if allow && mode == "acceptance" && (carried.is_some() || designed.is_some()) {
+            let Warned { line, part } = edited_warning(&edited);
+            if allow
+                && mode == "acceptance"
+                && (carried.is_some() || designed.is_some() || early || same)
+            {
                 reason = format!("{reason}; {line}");
             } else if allow && mode == "acceptance" {
                 allow = false;
@@ -7079,6 +7658,7 @@ impl Door {
                 );
             } else if allow {
                 warn = true;
+                parts.push(part);
                 warnings.push(line.clone());
                 reason = format!("{reason}; WARNING {line}: the person decides this landing");
             } else {
@@ -7091,11 +7671,12 @@ impl Door {
         // judged from, so an approval shown other contents is refused (`shown_warnings`). Issue
         // 728: under acceptance the person's yes carried here recorded these very lines (the carry
         // holds only when they are the same word for word), so it stands for them: no warning.
-        for line in &lists {
-            if allow && mode == "acceptance" && carried.is_some() {
+        for (line, part) in lists.iter().zip(&list_parts) {
+            if allow && mode == "acceptance" && (carried.is_some() || early) {
                 reason = format!("{reason}; {line}");
             } else if allow {
                 warn = true;
+                parts.push(part.clone());
                 warnings.push(line.clone());
                 reason = format!("{reason}; WARNING {line}: the person decides this landing");
             } else {
@@ -7130,6 +7711,31 @@ impl Door {
                 )
             };
         }
+        if allow && !let_through.is_empty() {
+            reason = format!(
+                "{reason}; phase early: these edits of everyday tests go on and are noted: {}",
+                let_through.join(", ")
+            );
+        }
+        if allow && !same_through.is_empty() {
+            reason = format!(
+                "{reason}; the diff review found that these edits of everyday tests check the same: they go on and are noted: {}",
+                same_through.join(", ")
+            );
+        }
+        // Issue 1535: the list of safety tests says what an early project is not asked about, so a
+        // change to it is the person's to decide, in either phase and mode.
+        if event.as_ref().is_some_and(|v| v.list_changed) {
+            let Warned { line, part } = safety_list_warning();
+            if allow {
+                warn = true;
+                parts.push(part);
+                warnings.push(line.clone());
+                reason = format!("{reason}; WARNING {line}: the person decides this landing");
+            } else {
+                reason = format!("{reason}; {line}");
+            }
+        }
         // Issue 592: a head whose acceptance failed by construction needs the person's signed
         // approval of its failure set (the ask), and a head landing on one names it; either is a
         // warning under both modes, so the person's key decides unless the approval authorizes.
@@ -7140,15 +7746,11 @@ impl Door {
         let approved_in = event.as_ref().and_then(|v| v.approved_in);
         let mut approved_line = None;
         if !failures.is_empty() {
-            let line = match approved_in {
-                None => super::gate::acceptance_warning(&failures),
-                Some((_, pending)) => format!(
-                    "acceptance failed by construction, approved in pending {pending}: {}",
-                    failures.join("; ")
-                ),
-            };
+            let Warned { line, part } =
+                failed_warning(&failures, approved_in.map(|(_, pending)| pending));
             if allow {
                 warn = true;
+                parts.push(part);
                 warnings.push(line.clone());
                 reason = format!("{reason}; WARNING {line}: the person decides this landing");
             } else {
@@ -7161,10 +7763,11 @@ impl Door {
         // Issue 1530: a repository without CI is a warning under both modes, so only the person's
         // key lands it.
         if let Some(v) = event.as_ref().filter(|v| is_no_ci(&v.result)) {
-            let line = no_ci_warning(v);
+            let Warned { line, part } = no_ci_warning(&v.result, &v.publishes);
             if allow {
                 warn = true;
                 reason = format!("{reason}; WARNING {line}: the person decides this landing");
+                parts.push(part);
                 warnings.push(line);
             } else {
                 reason = format!("{reason}; {line}");
@@ -7189,7 +7792,7 @@ impl Door {
         // An order not known because GitHub could not be read (Issue 512), decided last.
         let mut order_unread: Option<String> = None;
         if order.holds() {
-            let line = merge_order_line(&repo, pr, &order);
+            let Warned { line, part } = order_warning(&repo, pr, &order);
             // Issue 512: with nothing known to hold it, an order that could not be read from
             // GitHub is not known; after every rule on the content, that is all that stands.
             if allow && let Some(why) = order.not_known() {
@@ -7204,6 +7807,7 @@ impl Door {
                 );
             } else if allow {
                 warn = true;
+                parts.push(part);
                 warnings.push(line.clone());
                 reason = format!("{reason}; WARNING {line}: the person decides this landing");
             } else {
@@ -7318,8 +7922,8 @@ impl Door {
             && verdict != "unavailable"
             && verdict != "tests_edited"
             && !(verdict == "language_check" && language_q.is_some())
-            && (edited.is_empty() || carried.is_some() || designed.is_some())
-            && (lists.is_empty() || carried.is_some())
+            && (edited.is_empty() || carried.is_some() || designed.is_some() || early || same)
+            && (lists.is_empty() || carried.is_some() || early)
             && (language.is_empty() || language_ok.is_some())
             && (failures.is_empty() || approved_in.is_some())
             && now.latest_ci.as_ref() == Some(&("passed".to_string(), head.clone()));
@@ -7348,14 +7952,24 @@ impl Door {
             let approved = range_mode.as_deref().unwrap_or("human");
             if allow && !(approved == "acceptance" && mode == "acceptance") {
                 warn = true;
-                warnings.push(format!(
-                    "range {id} was approved under merge_approval_mode {approved} and the mode now is {mode}"
-                ));
-                reason = format!(
-                    "{reason}; WARNING range {id} was approved under merge_approval_mode {approved} and the mode now is {mode}: the person decides this landing"
-                );
+                let Warned { line, part } = range_warning(*id, approved, mode);
+                reason = format!("{reason}; WARNING {line}: the person decides this landing");
+                parts.push(part);
+                warnings.push(line);
             }
         }
+        // Issue 1663: a refusal that passes by itself once other pull requests land is asked of
+        // nobody: no stop, no count toward the pause, and makibad asks again.
+        let waits = !allow
+            && verdict == "merge_order"
+            && (language.is_empty() || language_ok.is_some())
+            && match order_waits(w, &repo, pr, &order, &now.others) {
+                Ok(yes) => yes,
+                Err(e) => {
+                    let _ = w.rollback();
+                    return Err(internal(e));
+                }
+            };
         // Every answer is a record: a refusal decided before the git checks too (no base, no
         // manifest: it is never the PR's pin).
         let mut payload = match &event {
@@ -7413,7 +8027,6 @@ impl Door {
                 ("helpers_changed", &v.helpers_changed),
                 ("merged_tests", &v.merged_tests),
                 ("base_helpers", &v.base_helpers),
-                ("base_helpers_shown", &v.base_helpers_shown),
             ] {
                 if !list.is_empty() {
                     payload[key] = json!(list.iter().map(|c| &c.path).collect::<Vec<_>>());
@@ -7442,6 +8055,9 @@ impl Door {
                         }))
                         .collect::<Vec<_>>()
                 );
+            }
+            if waits {
+                payload["merge_order"]["waits"] = json!(true);
             }
         }
         if let Some(t) = &now.task {
@@ -7480,7 +8096,13 @@ impl Door {
         // here, then the pause rule, then the fill (belt.md 3.4), all with the verdict's record.
         let mut pending_id = None;
         // Issue 843: edited tests the person approved at design are no stop of their own.
-        let stop_edited: &[String] = if designed.is_some() { &[] } else { &edited };
+        // Issue 1535: nor are those an early project lets through, with their helpers.
+        let stop_edited: &[String] = if designed.is_some() || early || same {
+            &[]
+        } else {
+            &edited
+        };
+        let stop_lists: &[String] = if early { &[] } else { &lists };
         // Issue 1447: the cause of a refusal only the person's own merge on GitHub passes, at the
         // recorded head whose CI and diff review passed (`belt::WEB_UI_ONLY`'s test, and a
         // protected path changed): it asks for that merge. A range's edited tests ask their own
@@ -7562,8 +8184,8 @@ impl Door {
                 }
             }
         }
-        if let Some(t) = now.task.as_deref().filter(|_| range.is_some())
-            && (!allow || !stop_edited.is_empty() || !lists.is_empty())
+        if let Some(t) = now.task.as_deref().filter(|_| range.is_some() && !waits)
+            && (!allow || !stop_edited.is_empty() || !stop_lists.is_empty())
         {
             let stop = super::belt::GateStop {
                 task: t,
@@ -7575,7 +8197,7 @@ impl Door {
                 unavailable: verdict == "unavailable",
                 reason: &reason,
                 edited_tests: stop_edited,
-                helpers: &lists,
+                helpers: stop_lists,
             };
             // A refusal for the language check asks the gate's own question (Issue 339), so the
             // person's answer to the stop is the approval.
@@ -7604,15 +8226,16 @@ impl Door {
             }
         }
         // An allowance of a head refused before: its gate stop is withdrawn with this verdict, and
-        // its tests stop too when no edited test is reported any more.
-        if allow
+        // its tests stop too when no edited test is reported any more. Issue 1663: a refusal that
+        // waits by itself withdraws the gate stop too, whose reason it no longer gives.
+        if (allow || waits)
             && range.is_some()
             && let Err(e) = super::belt::gate_allowed(
                 w,
                 &repo,
                 pr,
                 &head,
-                stop_edited.is_empty() && lists.is_empty(),
+                allow && stop_edited.is_empty() && stop_lists.is_empty(),
             )
         {
             let _ = w.rollback();
@@ -7640,11 +8263,15 @@ impl Door {
         if let Some(event) = pass_waits {
             answer["pass"] = json!(event);
         }
+        if waits {
+            answer["waits"] = json!(true);
+        }
         Ok(Judged {
             answer,
             allow,
             warn,
             warnings,
+            parts,
             noted,
             stats,
             verdict,
@@ -7660,6 +8287,8 @@ impl Door {
             tests_approved: carried,
             pass,
             language: language_ok,
+            let_through,
+            same_through,
         })
     }
 }
@@ -7742,6 +8371,8 @@ struct Judged {
     warn: bool,
     /// Each warning of `warn`, one line each.
     warnings: Vec<String>,
+    /// The parts of each of `warnings`, in the same order (Issue 1603).
+    parts: Vec<Value>,
     /// The line of the helpers the base changed (Issue 1499): shown, asking nothing.
     noted: Option<String>,
     /// The `git diff --stat` lines of the paths of the Issue 513 warnings, for the entry's text.
@@ -7769,6 +8400,267 @@ struct Judged {
     /// Issue 1371: the pending entry whose yes approved the change to the language check
     /// (`acceptance_gate`'s `language_check.approved`); an attempt claims its pass.
     language: Option<i64>,
+    /// Issue 1535: the everyday test files this verdict lets through by the project's phase; an
+    /// attempt that needs no person's key records them (`merge_attempted`'s `phase_passed`).
+    let_through: Vec<String>,
+    /// Issue 1694: the edited tests this verdict lets through by the diff review's verdict;
+    /// recorded as `let_through` is (`merge_attempted`'s `same_checks_passed`).
+    same_through: Vec<String>,
+}
+
+// ---- the project's phase (Issue 1535, docs/design/phase.md) ------------------------------------
+
+/// The setting and its two values; unset is `stable`.
+pub(super) const PHASE_KEY: &str = "phase";
+pub(super) const PHASE_EARLY: &str = "early";
+const PHASE_STABLE: &str = "stable";
+/// The person's mark of what they have looked at (Issue 1545): the id of a `pr_merged` event;
+/// the pull requests whose first landing record is at or before it are seen.
+const PHASE_SEEN_KEY: &str = "phase_seen";
+
+/// The project's phase, `stable` when unset.
+pub(crate) fn project_phase(c: &Connection, project: &str) -> rusqlite::Result<String> {
+    Ok(super::language::get(c, project, PHASE_KEY)?.unwrap_or_else(|| PHASE_STABLE.into()))
+}
+
+/// Issue 1545: the landed pull requests the phase let through, of every period, that the person has
+/// not marked seen: one row per pull request, oldest first. `mark` is the id of its first
+/// `pr_merged` event, what `phase_seen` is set to.
+pub(crate) fn phase_unseen(c: &Connection, project: &str) -> rusqlite::Result<Vec<Value>> {
+    let seen: i64 = super::language::get(c, project, PHASE_SEEN_KEY)?
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    // Every status read runs this, so each landing finds its attempt by the primary key: CROSS JOIN
+    // keeps the landings outside, where a search for each attempt's landings would read them all.
+    let mut landed = c.prepare(
+        "SELECT json_extract(a.payload_json, '$.repo'), json_extract(a.payload_json, '$.pr'),
+                json_extract(a.payload_json, '$.phase_passed'), m.id
+         FROM events m
+         CROSS JOIN events a ON a.id = json_extract(m.payload_json, '$.attempt')
+         JOIN runs r ON r.task_id = json_extract(a.payload_json, '$.task_id')
+         JOIN projects p ON p.id = r.project_id
+         WHERE m.kind = 'pr_merged' AND a.kind = 'merge_attempted' AND p.slug = ?1
+           AND json_extract(a.payload_json, '$.phase_passed') IS NOT NULL
+         ORDER BY m.id",
+    )?;
+    let mut rows = landed.query(params![project])?;
+    let mut known = std::collections::HashSet::new();
+    let mut by_pr: Vec<(String, i64, Value, i64)> = Vec::new();
+    while let Some(r) = rows.next()? {
+        let (repo, pr, paths, mark): (String, i64, String, i64) =
+            (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+        let paths = serde_json::from_str::<Value>(&paths).unwrap_or(Value::Null);
+        // A pull request that more than one run follows has one landing record per run: the first
+        // stands for it, so a later one does not bring back what was marked.
+        if known.insert((repo.clone(), pr)) {
+            by_pr.push((repo, pr, paths, mark));
+        }
+    }
+    Ok(by_pr
+        .into_iter()
+        .filter(|(.., mark)| *mark > seen)
+        .map(
+            |(repo, pr, paths, mark)| json!({"repo": repo, "pr": pr, "paths": paths, "mark": mark}),
+        )
+        .collect())
+}
+
+/// The phase of the project of `task`; `stable` with no task.
+fn task_phase(c: &Connection, task: Option<&str>) -> rusqlite::Result<String> {
+    let Some(task) = task else {
+        return Ok(PHASE_STABLE.into());
+    };
+    let project: Option<String> = c
+        .query_row(
+            "SELECT p.slug FROM runs r JOIN projects p ON p.id = r.project_id WHERE r.task_id = ?1",
+            [task],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let set = match project {
+        Some(p) => super::language::get(c, &p, PHASE_KEY)?,
+        None => None,
+    };
+    Ok(set.unwrap_or_else(|| PHASE_STABLE.into()))
+}
+
+/// What the project's current early period, or its last one when it is stable, let through and has
+/// landed: one row per pull request whose landing the PR watch tied to an attempt that carries
+/// `phase_passed`. A period starts at the first `early` set after a `stable` one; an attempt
+/// belongs to the period it was made in, whenever it landed.
+fn phase_let_through(c: &Connection, project: &str) -> rusqlite::Result<Vec<Value>> {
+    let mut sets = c.prepare(
+        "SELECT id, json_extract(payload_json, '$.value') FROM events
+         WHERE kind = 'config_set' AND json_extract(payload_json, '$.project') = ?1
+           AND json_extract(payload_json, '$.key') = ?2
+         ORDER BY id",
+    )?;
+    let mut open: Option<i64> = None;
+    let mut last: Option<(i64, i64)> = None;
+    let rows = sets.query_map(params![project, PHASE_KEY], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (id, value) = row?;
+        if value == PHASE_EARLY {
+            open.get_or_insert(id);
+        } else if let Some(start) = open.take() {
+            last = Some((start, id));
+        }
+    }
+    let Some((start, end)) = open.map(|s| (s, i64::MAX)).or(last) else {
+        return Ok(Vec::new());
+    };
+    let mut landed = c.prepare(
+        "SELECT json_extract(a.payload_json, '$.repo'), json_extract(a.payload_json, '$.pr'),
+                json_extract(a.payload_json, '$.phase_passed'),
+                json_extract(m.payload_json, '$.merged_at')
+         FROM events a
+         JOIN events m ON m.kind = 'pr_merged'
+           AND json_extract(m.payload_json, '$.attempt') = a.id
+         JOIN runs r ON r.task_id = json_extract(a.payload_json, '$.task_id')
+         JOIN projects p ON p.id = r.project_id
+         WHERE a.kind = 'merge_attempted' AND a.id > ?2 AND a.id < ?3 AND p.slug = ?1
+           AND json_extract(a.payload_json, '$.phase_passed') IS NOT NULL
+         ORDER BY m.id",
+    )?;
+    let rows = landed.query_map(params![project, start, end], |r| {
+        let paths: String = r.get(2)?;
+        Ok(json!({
+            "repo": r.get::<_, String>(0)?,
+            "pr": r.get::<_, i64>(1)?,
+            "paths": serde_json::from_str::<Value>(&paths).unwrap_or(Value::Null),
+            "landed_at": r.get::<_, Option<String>>(3)?,
+        }))
+    })?;
+    rows.collect()
+}
+
+/// `config get|set phase --project <slug>` (Issue 1535): how much the person is asked about the
+/// project's work, `early` or `stable`. `config` is the person's verb alone, so no agent sets it.
+/// A read, and a set to `stable`, answer with what was let through (`phase_let_through`).
+fn phase_setting(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {
+    let key = PHASE_KEY;
+    let project = args
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| usage(format!("{key} is a project's: name it with --project")))?;
+    plain_name("project", project)?;
+    let value = if action == "get" {
+        super::language::get(w.conn(), project, key)
+            .map_err(internal)?
+            .unwrap_or_else(|| PHASE_STABLE.into())
+    } else {
+        let value = str_arg(args, "value")?;
+        if ![PHASE_EARLY, PHASE_STABLE].contains(&value) {
+            return Err(usage(format!(
+                "{key} is one of {PHASE_EARLY}, {PHASE_STABLE}, not {value:?}"
+            )));
+        }
+        w.append_event(&NewEvent {
+            kind: "config_set",
+            actor: Some(actor),
+            payload: Some(&json!({"project": project, "key": key, "value": value})),
+            ..Default::default()
+        })
+        .map_err(internal)?;
+        value.to_string()
+    };
+    let mut answer = json!({"key": key, "project": project, "value": value});
+    if action == "get" || value == PHASE_STABLE {
+        answer["let_through"] = json!(phase_let_through(w.conn(), project).map_err(internal)?);
+    }
+    Ok(answer)
+}
+
+/// `config get|set phase_seen --project <slug>` (Issue 1545): the person's alone, as `config` is.
+fn phase_seen(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {
+    let key = PHASE_SEEN_KEY;
+    let project = args
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| usage(format!("{key} is a project's: name it with --project")))?;
+    plain_name("project", project)?;
+    if action == "get" {
+        let value = super::language::get(w.conn(), project, key).map_err(internal)?;
+        return Ok(json!({"key": key, "project": project, "value": value}));
+    }
+    let value = str_arg(args, "value")?;
+    let newest: i64 = w
+        .conn()
+        .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))
+        .map_err(internal)?;
+    // A mark past the newest event would hide what has not happened yet.
+    let Some(given) = value
+        .parse::<i64>()
+        .ok()
+        .filter(|v| (0..=newest).contains(v))
+    else {
+        return Err(usage(format!("{key} is an event id, not {value:?}")));
+    };
+    // The mark only moves forward: a line shown earlier and run later brings nothing back. Read
+    // and written in the command's one transaction.
+    let before = super::language::get(w.conn(), project, key)
+        .map_err(internal)?
+        .and_then(|v| v.parse::<i64>().ok());
+    let value = before.map_or(given, |b| b.max(given)).to_string();
+    w.append_event(&NewEvent {
+        kind: "config_set",
+        actor: Some(actor),
+        payload: Some(&json!({"project": project, "key": key, "value": value})),
+        ..Default::default()
+    })
+    .map_err(internal)?;
+    Ok(json!({"key": key, "project": project, "value": value}))
+}
+
+/// `config get|set merge_approval_mode --project <slug>` (Issue 1547). A project with no setting
+/// answers null and follows makibad's environment.
+fn mode_setting(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {
+    let key = super::gate::MODE_KEY;
+    let project = args
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| usage(format!("{key} is a project's: name it with --project")))?;
+    plain_name("project", project)?;
+    let value = if action == "get" {
+        super::language::get(w.conn(), project, key).map_err(internal)?
+    } else {
+        let value = str_arg(args, "value")?;
+        if !["human", "acceptance"].contains(&value) {
+            return Err(usage(format!(
+                "{key} is one of human, acceptance, not {value:?}"
+            )));
+        }
+        // A mistyped project would look set while the real one keeps landing under its old mode.
+        let registered: bool = w
+            .conn()
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM projects WHERE slug = ?1 AND status = 'active')",
+                [project],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if !registered {
+            return Err(refuse(
+                ErrorKind::NotFound,
+                format!("no active project {project:?}"),
+                "",
+            ));
+        }
+        w.append_event(&NewEvent {
+            kind: "config_set",
+            actor: Some(actor),
+            payload: Some(&json!({"project": project, "key": key, "value": value})),
+            ..Default::default()
+        })
+        .map_err(internal)?;
+        Some(value.to_string())
+    };
+    Ok(json!({"key": key, "project": project, "value": value}))
 }
 
 // ---- merge (Issue 431, docs/design/merge-act.md) ------------------------------------------------
@@ -8064,23 +8956,58 @@ fn change_list(items: &[super::gate::Change], names: &[&str]) -> String {
         .join("; ")
 }
 
+/// The paths and ids of `change_list` as a warning's parts (Issue 1603): `names` are the keys of
+/// the places the ids were read at.
+fn change_parts(items: &[super::gate::Change], names: &[&str]) -> Value {
+    items
+        .iter()
+        .map(|c| {
+            let ids: Vec<Value> = names
+                .iter()
+                .zip(&c.ids)
+                .map(|(n, id)| json!([n, id]))
+                .collect();
+            json!({"path": c.path, "ids": ids})
+        })
+        .collect()
+}
+
+/// The warnings of Issue 513 that ask the person, one per non-empty list.
+pub(crate) fn helper_warnings(
+    helpers_changed: &[super::gate::Change],
+    merged_tests: &[super::gate::Change],
+) -> Vec<Warned> {
+    let mut warnings = Vec::new();
+    if !helpers_changed.is_empty() {
+        warnings.push(Warned {
+            line: format!(
+                "test helpers changed after the test commit, which no rule can tell a fix from a weakening: {}",
+                change_list(helpers_changed, &["test commit", "head"])
+            ),
+            part: json!({"key": "helpers_changed",
+                         "changes": change_parts(helpers_changed, &["test_commit", "head"])}),
+        });
+    }
+    if !merged_tests.is_empty() {
+        warnings.push(Warned {
+            line: format!(
+                "declared tests that head holds as git's clean merge of the test commit and the base: {}",
+                change_list(merged_tests, &["test commit", "base", "head"])
+            ),
+            part: json!({"key": "merged_tests",
+                         "changes": change_parts(merged_tests, &["test_commit", "base", "head"])}),
+        });
+    }
+    warnings
+}
+
 /// The warning lines of Issue 513 that ask the person, for verdict `v`, one per non-empty list, each path with the
 /// object ids it was judged from (`none` for a missing entry).
 fn helper_lines(v: &super::gate::Verdict) -> Vec<String> {
-    let mut lines = Vec::new();
-    if !v.helpers_changed.is_empty() {
-        lines.push(format!(
-            "test helpers changed after the test commit, which no rule can tell a fix from a weakening: {}",
-            change_list(&v.helpers_changed, &["test commit", "head"])
-        ));
-    }
-    if !v.merged_tests.is_empty() {
-        lines.push(format!(
-            "declared tests that head holds as git's clean merge of the test commit and the base: {}",
-            change_list(&v.merged_tests, &["test commit", "base", "head"])
-        ));
-    }
-    lines
+    helper_warnings(&v.helpers_changed, &v.merged_tests)
+        .into_iter()
+        .map(|w| w.line)
+        .collect()
 }
 
 /// The lines a `tests` stop recorded, without those of `base_helpers_line`, which a stop written
@@ -8093,33 +9020,19 @@ fn asked_before(recorded: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// How both forms of `base_helpers_line` start.
+/// How each form of `base_helpers_line` ever started.
 const BASE_HELPERS: &str = "test helpers the base changed after the test commit was made";
 
-/// The line of the helpers the base changed after the test commit (Issue 513). Issue 1499: it is
-/// shown and asks nothing: what the base changed has landed already.
+/// The line of the helpers the base changed after the test commit (Issue 513): how many (Issue
+/// 1445). Issue 1499: it is shown and asks nothing: what the base changed has landed already.
 fn base_helpers_line(v: &super::gate::Verdict) -> Option<String> {
-    if v.base_helpers.is_empty() {
+    let n = v.base_helpers.len();
+    if n == 0 {
         return None;
     }
-    if v.base_helpers_unread {
-        // Issue 1445: the number stands for the list, and the sum over it for the contents, as the
-        // object ids of a list do.
-        let n = v.base_helpers.len();
-        let all = change_list(&v.base_helpers, &["test commit's parent", "base"]);
-        let sum: String = Sha256::digest(all.as_bytes())
-            .iter()
-            .take(16)
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        return Some(format!(
-            "test helpers the base changed after the test commit was made: the base moved since then and changed {n} test file{}, which the declared test may load and was never shown failing with (contents {sum})",
-            if n == 1 { "" } else { "s" }
-        ));
-    }
     Some(format!(
-        "test helpers the base changed after the test commit was made, with which the declared test was never shown failing: {}",
-        change_list(&v.base_helpers, &["test commit's parent", "base"])
+        "{BASE_HELPERS}: the base moved since then and changed {n} test file{}, which the declared test may load and was never shown failing with",
+        if n == 1 { "" } else { "s" }
     ))
 }
 
@@ -8206,6 +9119,10 @@ fn merge_entry_context(
     if let Some(a) = approval {
         context["approval"] = json!(a);
     }
+    // Issue 1603: written with `warnings`, so a new reading replaces both together.
+    if !j.parts.is_empty() {
+        context["warning_parts"] = json!(j.parts);
+    }
     Ok(context)
 }
 
@@ -8236,6 +9153,25 @@ fn hand_refusal(id: i64, c: &PendingContext) -> DoorError {
     )
 }
 
+/// Whether a hand-merge request for `repo#pr` at `head` waits for the person (Issue 1589: the PR
+/// watch then updates that head only on a conflict, where its base has a merge queue).
+pub(super) fn hand_requested(
+    c: &Connection,
+    repo: &str,
+    pr: i64,
+    head: &str,
+) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pending WHERE status = 'escalated' AND kind = 'merge'
+           AND json_extract(context_json, '$.hand') = 1
+           AND lower(json_extract(context_json, '$.repo')) = lower(?1)
+           AND json_extract(context_json, '$.pr') = ?2
+           AND lower(json_extract(context_json, '$.head')) = lower(?3))",
+        params![repo, pr, head],
+        |r| r.get(0),
+    )
+}
+
 /// The hand-merge requests that wait for the person (Issue 1447), oldest first.
 fn hand_merges(w: &StateWriter) -> rusqlite::Result<Vec<MergeEntry>> {
     let mut st = w.conn().prepare(
@@ -8252,6 +9188,33 @@ fn hand_merges(w: &StateWriter) -> rusqlite::Result<Vec<MergeEntry>> {
         })
     })?
     .collect()
+}
+
+/// Issue 1585: the hand-merge requests whose pull request is with GitHub now: a merge act of
+/// makibad awaits its landing (`act_awaiting`), or it has an open stay in the merge queue that
+/// makibad did not make (`prwatch::open_stay`). What the person is shown, counts or is called
+/// about leaves them out; nothing is written, and the entries stand.
+pub(crate) fn with_github(c: &Connection) -> rusqlite::Result<Vec<i64>> {
+    // `context_json` has no CHECK, and the read surface must not fail on a row it cannot make
+    // sense of: it is read leniently, as `pending[]` reads it, never by a typed SQL column.
+    let merges: Vec<(i64, Option<String>)> = c
+        .prepare(
+            "SELECT id, context_json FROM pending WHERE kind = 'merge' AND status = 'escalated'",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::new();
+    for (id, context) in merges {
+        let context = PendingContext::lossy(context.as_deref().unwrap_or("{}"));
+        let (true, Some(repo), Some(pr)) = (context.hand(), context.repo(), context.pr()) else {
+            continue;
+        };
+        if act_awaiting(c, repo, pr)?.is_some() || super::prwatch::open_stay(c, repo, pr)?.is_some()
+        {
+            out.push(id);
+        }
+    }
+    Ok(out)
 }
 
 /// makibad's withdrawal of the hand-merge requests `gone` picks, because `why` (Issue 1447), with
@@ -8680,6 +9643,14 @@ fn merge_attempt(
     if let Some((id, at)) = &j.tests_approved {
         payload["tests_approved"] = json!({"pending_id": id, "head": at});
     }
+    // Issue 1535: what went on without the person's key. An approval or a pass is the person's
+    // decision, so nothing of it is listed as let through.
+    if approved_by.is_none() && j.pass.is_none() && !j.let_through.is_empty() {
+        payload["phase_passed"] = json!(j.let_through);
+    }
+    if approved_by.is_none() && j.pass.is_none() && !j.same_through.is_empty() {
+        payload["same_checks_passed"] = json!(j.same_through);
+    }
     // Issue 948: a pass is claimed once, in the attempt's transaction, before anything is sent.
     if let Some((event, _, _)) = &j.pass {
         let claimed: bool = w
@@ -8972,7 +9943,12 @@ fn auto_still_waits(
     pr: i64,
     head: &str,
 ) -> Result<(), DoorError> {
-    let Some(wt) = super::auto_merge::waiting(w.conn(), repo, pr, head).map_err(internal)? else {
+    // Issue 1663: after a merge-order wait, read from that wait's record, not the one this
+    // request's gate has just written.
+    let after_gate = args["auto"]["after_gate"].as_i64();
+    let Some(wt) =
+        super::auto_merge::waiting(w.conn(), repo, pr, head, after_gate).map_err(internal)?
+    else {
         return Err(refuse(
             ErrorKind::Conflict,
             format!(
@@ -9147,10 +10123,19 @@ impl Door {
                 return if auto { Err(e) } else { fail(&w, Err(e)) };
             }
         };
+        // Issue 1663: makibad's request after a merge-order wait that GitHub could not be read
+        // for records nothing, so the head still waits and is asked again.
+        if auto && args["auto"]["after_gate"].is_i64() && j.verdict == "unavailable" {
+            let _ = w.rollback();
+            return Err(refuse(ErrorKind::Conflict, j.reason, ""));
+        }
         if !j.allow {
             let (status, recorded) = merge_refusal(&j.verdict);
             let mut answer = json!({"status": status, "verdict": j.verdict, "allow": false, "reason": j.reason,
                                     "mode": j.mode, "repo": repo, "pr": pr, "head": head});
+            if let Some(waits) = j.answer.get("waits") {
+                answer["waits"] = waits.clone();
+            }
             if let Some(rv) = &j.review {
                 answer["review"] = rv.clone();
             }
@@ -9319,12 +10304,7 @@ impl Door {
     pub fn merge_by_makibad(&self, repo: &str, pr: i64, head: &str, auto: Value) -> Response {
         let args = json!({"action": "request", "repo": repo, "pr": pr, "head": head,
                           "method": "squash", "auto": auto});
-        let idem = format!(
-            "{}{}#{pr}@{}",
-            super::auto_merge::IDEM_PREFIX,
-            repo.to_ascii_lowercase(),
-            head.to_ascii_lowercase()
-        );
+        let idem = super::auto_merge::idem(repo, pr, head, args["auto"]["after_gate"].as_i64());
         let w = self.writer();
         self.merge(w, "makibad", Role::Secretary, &args, Some(&idem), true)
     }
@@ -10219,29 +11199,41 @@ fn head_read(w: &StateWriter, task: &str, head: &str) -> rusqlite::Result<bool> 
 }
 
 /// A task's allowance of `mode` (`diff` or `design`): the last `codex_round_cap_changed` of that
-/// mode (a row without a mode is `diff`), else the mode's default; `None` is unlimited.
+/// mode (a row without a mode is `diff`), else the mode's default; `None` is unlimited. A design
+/// allowance above `DESIGN_CAP` counts only when the person set it or it names their yes
+/// (`pending`); any other reads as the cap (Issue 1651).
 fn rounds_allowed(w: &StateWriter, task: &str, mode: &str) -> rusqlite::Result<Option<i64>> {
-    let last: Option<Value> = w
+    let last: Option<(Value, bool)> = w
         .conn()
         .query_row(
-            "SELECT json_extract(payload_json, '$.allowed') FROM events
+            "SELECT json_extract(payload_json, '$.allowed'),
+                    COALESCE(actor = ?3, 0) OR json_extract(payload_json, '$.pending') IS NOT NULL
+             FROM events
              WHERE kind = 'codex_round_cap_changed' AND json_extract(payload_json, '$.task') = ?1
                AND COALESCE(json_extract(payload_json, '$.mode'), 'diff') = ?2
              ORDER BY id DESC LIMIT 1",
-            params![task, mode],
-            |r| r.get::<_, Option<rusqlite::types::Value>>(0),
+            params![task, mode, crate::spec::AGENT_PERSON],
+            |r| {
+                let v = match r.get::<_, Option<rusqlite::types::Value>>(0)? {
+                    Some(rusqlite::types::Value::Integer(n)) => json!(n),
+                    Some(rusqlite::types::Value::Text(t)) => json!(t),
+                    _ => Value::Null,
+                };
+                Ok((v, r.get(1)?))
+            },
         )
         .optional()?
-        .flatten()
-        .map(|v| match v {
-            rusqlite::types::Value::Integer(n) => json!(n),
-            rusqlite::types::Value::Text(t) => json!(t),
-            _ => Value::Null,
-        });
+        .filter(|(v, _)| !v.is_null());
+    let design = mode == "design";
     Ok(match last {
-        None if mode == "design" => Some(super::review::DESIGN_ALLOWED),
+        None if design => Some(super::review::DESIGN_ALLOWED),
         None => Some(super::review::DIFF_ALLOWED),
-        Some(v) => v.as_i64(),
+        Some((v, persons)) => match v.as_i64() {
+            a if design && !persons && a.is_none_or(|a| a > super::review::DESIGN_CAP) => {
+                Some(super::review::DESIGN_CAP)
+            }
+            a => a,
+        },
     })
 }
 
@@ -10249,8 +11241,95 @@ fn allowed_json(a: Option<i64>) -> Value {
     a.map_or(json!("unlimited"), |n| json!(n))
 }
 
+/// Issue 1394: refuses an allowance of `mode` of `allowed` (`None` is unlimited), above the mode's
+/// cap, unless `pending` names an entry of `task` that the person themself answered yes, whose
+/// `review_kind` is the mode (none is diff, Issue 1651) and whose `review_rounds` covers it. Another's answer, or the secretary's claim of who decided, is not
+/// the person's.
+fn cap_passed(
+    w: &StateWriter,
+    task: &str,
+    mode: &str,
+    allowed: Option<i64>,
+    pending: Option<i64>,
+) -> Result<(), DoorError> {
+    type Entry = (
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<rusqlite::types::Value>,
+        String,
+    );
+    let entry: Option<Entry> = match pending {
+        None => None,
+        Some(id) => w
+            .conn()
+            .query_row(
+                "SELECT r.task_id, p.status, p.answer, p.answered_by,
+                        json_extract(p.context_json, '$.review_rounds'),
+                        COALESCE(json_extract(p.context_json, '$.review_kind'), 'diff')
+                 FROM pending p LEFT JOIN runs r ON r.id = p.run_id WHERE p.id = ?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(internal)?,
+    };
+    let why = match (pending, entry) {
+        (None, _) => "the call names no pending entry".to_string(),
+        (Some(id), None) => format!("there is no pending entry {id}"),
+        (Some(id), Some((of, status, answer, by, rounds, kind))) => {
+            use rusqlite::types::Value as Sql;
+            if of.as_deref() != Some(task) {
+                format!("pending entry {id} is not of task {task}")
+            } else if status != "answered" {
+                format!("pending entry {id} is {status}, not answered")
+            } else if answer.as_deref() != Some("yes") {
+                format!("pending entry {id} was not answered yes")
+            } else if by.as_deref() != Some(crate::spec::AGENT_PERSON) {
+                format!(
+                    "pending entry {id} was answered by {}, not by the person",
+                    by.as_deref().unwrap_or("nobody")
+                )
+            } else if rounds.is_some() && kind != mode {
+                format!("pending entry {id} asks for {kind} rounds, not {mode} rounds")
+            } else {
+                match rounds {
+                    Some(Sql::Text(t)) if t == "unlimited" => return Ok(()),
+                    Some(Sql::Integer(n)) if allowed.is_some_and(|a| a <= n) => return Ok(()),
+                    Some(Sql::Integer(n)) => {
+                        format!(
+                            "pending entry {id} asks for {n} rounds, not {}",
+                            allowed_json(allowed)
+                        )
+                    }
+                    _ => format!("pending entry {id} asks for no review rounds"),
+                }
+            }
+        }
+    };
+    Err(refuse(
+        ErrorKind::Denied,
+        format!(
+            "a {mode} allowance past {} {mode} rounds needs the person's yes: {why}",
+            super::review::cap_of(mode)
+        ),
+        "add a pending entry of the task with review_rounds (the rounds in all, or unlimited) and, for design rounds, review_kind design; escalate it, and once the person has answered it yes themself call review with pending (its id)",
+    ))
+}
+
 /// `review` by the secretary or the person: set a task's diff or design allowance (`kind`, `diff`
-/// when absent), with a reason.
+/// when absent), with a reason. An allowance above its kind's cap set by another than the person
+/// names the person's yes (`cap_passed`).
 fn review_allowance(w: &StateWriter, actor: &str, args: &Value) -> Response {
     let task = str_arg(args, "task")
         .map_err(|_| usage("the secretary sets a task's allowance: task, allowed and reason"))?;
@@ -10274,9 +11353,24 @@ fn review_allowance(w: &StateWriter, actor: &str, args: &Value) -> Response {
     if !run_exists(w, task)? {
         return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
     }
+    let pending = match args.get("pending") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_i64()
+                .ok_or_else(|| usage("pending is a pending entry's id"))?,
+        ),
+    };
+    let capped = actor != crate::spec::AGENT_PERSON
+        && allowed.is_none_or(|a| a > super::review::cap_of(mode));
+    if capped {
+        cap_passed(w, task, mode, allowed, pending)?;
+    }
     let previous = rounds_allowed(w, task, mode).map_err(internal)?;
-    let payload = json!({"task": task, "mode": mode, "allowed": allowed_json(allowed),
-                         "previous": allowed_json(previous), "reason": reason});
+    let mut payload = json!({"task": task, "mode": mode, "allowed": allowed_json(allowed),
+                             "previous": allowed_json(previous), "reason": reason});
+    if capped {
+        payload["pending"] = json!(pending);
+    }
     w.append_event(&NewEvent {
         kind: "codex_round_cap_changed",
         actor: Some(actor),
@@ -10714,7 +11808,8 @@ impl Door {
             let counted = (|| -> rusqlite::Result<(i64, Option<i64>, bool)> {
                 let used = rounds_used(&w, &task, mode)?;
                 let allowed = rounds_allowed(&w, &task, mode)?;
-                // Issue 1029: a diff round on a head no round has read is never refused.
+                // Issue 1029: a diff round on a head no round has read is run past the
+                // allowance, once; Issue 1394: not past `DIFF_CAP` rounds in all.
                 let unread = !design && !head_read(&w, &task, &snap.head)?;
                 Ok((used, allowed, unread))
             })();
@@ -10725,7 +11820,9 @@ impl Door {
                     return Err(internal(e));
                 }
             };
-            let over = allowed.is_some_and(|a| used >= a) && !unread;
+            // Issue 1394: an allowance above the cap is where the rounds stop.
+            let over =
+                allowed.is_some_and(|a| used >= a && (!unread || used >= super::review::DIFF_CAP));
             let mut payload = json!({"task": task, "mode": mode, "allowed": allowed_json(allowed),
                                      "base": snap.base, "head": snap.head});
             if over {
@@ -10755,8 +11852,12 @@ impl Door {
                         "REVIEW_ROUND_DENIED (kind={mode} used={used} allowed={}): do not call review again; report the remaining findings and your judgment to the secretary and stop",
                         allowed_json(allowed)
                     ),
-                    if design {
+                    if design && used >= super::review::DESIGN_CAP {
+                        "no more design rounds without the person's yes: report to the secretary with your design and findings"
+                    } else if design {
                         "only the secretary raises the allowance"
+                    } else if used >= super::review::DIFF_CAP {
+                        "no more diff rounds without the person's yes: report to the secretary with your findings so far"
                     } else {
                         "only the secretary raises the allowance; a new commit no diff round has read gets one more round"
                     },
@@ -10793,6 +11894,10 @@ impl Door {
         // Issue 1427: a passed diff round says whether its reader ran the tests.
         if let Some(t) = a.tests.filter(|_| !design) {
             answer["tests"] = json!(t);
+        }
+        // Issue 1694: the reader's verdict on the tests the change touches.
+        if let Some(same) = a.same_checks {
+            answer["same_checks"] = json!(same);
         }
         // Issue 1103: the reader of this diff round was asked to check a refactor-only claim.
         if !design && snap.refactor.is_some() {
@@ -11206,7 +12311,7 @@ fn tool(v: Verb) -> Value {
             &[],
         ),
         Verb::Dispatch => (
-            "Dispatch a task: a queued run and its first launch. kind is code or document; project is required for code. The brief is the task text itself. issue: the Issue number the task works on, so that a range does not dispatch it again. model: the Claude Code model the task runs on; none: the Issue's line Model: sonnet, else the default. design_first: true when the person must approve the task's design first (a trust boundary: git, the sandbox, keys, the push line, the merge gate): makibad then refuses the task's test commit (Acceptance-Test), at the push and in the worker's commit hook, until a pending entry of the task with stop_kind design is answered yes by the person.",
+            "Dispatch a task: a queued run and its first launch. kind is code or document; project is required for code. The brief is the task text itself. issue: the Issue number the task works on, so that a range does not dispatch it again. model: the Claude Code model the task runs on; none: the Issue's line Model: sonnet, else the default. design_first: true only when the person asked to see the task's design themselves (a trust boundary alone is no reason): makibad then refuses the task's test commit (Acceptance-Test), at the push and in the worker's commit hook, until a pending entry of the task with stop_kind design is answered yes by the person.",
             Map::from_iter([
                 (
                     "kind".into(),
@@ -11237,7 +12342,7 @@ fn tool(v: Verb) -> Value {
             &["task_id"],
         ),
         Verb::Pending => (
-            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true when the brief marks the decision as the owner's (screen words, reversing a recorded rule): the operator's answer to it is refused, and an add never clears the mark. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them.",
+            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it lets review set such an allowance. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them.",
             Map::from_iter(
                 [
                     (
@@ -11260,6 +12365,14 @@ fn tool(v: Verb) -> Value {
                     (
                         "edits_tests".into(),
                         json!({"type": "array", "items": {"type": "string"}}),
+                    ),
+                    (
+                        "review_kind".into(),
+                        json!({"type": "string", "enum": ["diff", "design"]}),
+                    ),
+                    (
+                        "review_rounds".into(),
+                        json!({"type": ["integer", "string"]}),
                     ),
                     ("owner".into(), json!({"type": "boolean"})),
                     (
@@ -11312,9 +12425,13 @@ fn tool(v: Verb) -> Value {
             &["task", "topic", "text"],
         ),
         Verb::Project => (
-            "Register a project and have makibad clone its GitHub repository, or fetch it and fast-forward its default branch when the clone exists. repo is OWNER/NAME only. Answers accepted; a notice says when it is done or why it failed. Dispatch into the project after that notice.",
-            Map::from_iter([("slug".into(), text.clone()), ("repo".into(), text.clone())]),
-            &["slug", "repo"],
+            "Register a project and have makibad clone its GitHub repository, or fetch it and fast-forward its default branch when the clone exists (slug and repo). repo is OWNER/NAME only. Answers accepted; a notice says when it is done or why it failed. Dispatch into the project after that notice. With prepare true instead: have makibad read the repository, of any owner, and put up a proposal for the person to approve on the screen; slug is then optional (a name the person chose). It sets, copies and registers nothing, and only the person approves it; a notice says when it is ready or why it failed. Use it whenever the person asks to set up or prepare a repository.",
+            Map::from_iter([
+                ("slug".into(), text.clone()),
+                ("repo".into(), text.clone()),
+                ("prepare".into(), json!({"type": "boolean"})),
+            ]),
+            &["repo"],
         ),
         Verb::Candidate => (
             "Record the person's decision on a skill candidate: makibad writes status (approved, rejected, deferred, or merged-into-<skill> for into-<skill>), decided (today) and reason into the open entry of pattern (pending or deferred) in <knowledge>/skill-candidates.md, changing nothing else. deferred holds a pending entry; it is decided later with one of the other three. reason is one line. An unknown pattern is not_found; a pattern with no open entry, or a deferred entry deferred again, is conflict.",
@@ -11338,7 +12455,7 @@ fn tool(v: Verb) -> Value {
             &["action", "repo"],
         ),
         Verb::Range => (
-            "Ranges of work the person approves once; makibad then dispatches each range's next Issue itself when a slot frees. propose (project, issues and/or takes, at_once, budget_tasks, brief_head, replaces; budget_hours: hours from approval after which nothing new goes in; budget_fixes: fixes pushed to a task's pull request after its first head before it is a stop, default 3 (a head that is a merge commit of the base onto the head recorded before is no fix, also one that resolved a conflict); follow_ups: inside (default: an Issue created after the approval with a line Follow-up of #<n> naming an Issue of the range is in it, unless a line Needs host: names a host the project does not list or a line Stop line: names one) or ask; design_ahead: true lets a candidate whose open dependencies are range tasks with a pull request go in for its design only, parked until they land; design_first: true when the Issues touch a trust boundary: each task's test commit is refused, at the push and in the worker's commit hook, until a pending entry of the task with stop_kind design is answered yes by the person; model: the Claude Code model every task of the range runs on, a plain name such as sonnet, none for Claude Code's default, unless the Issue has a line Model: sonnet; lane: triage, the person's alone, makes a triage lane: at_once 1, beside the project's range, one worker on top of max_concurrent_workers, taking only Issues whose Goal clause names a clause of the project's goal ledger, in the ledger's order; issues and takes may be empty and only narrow it): a draft, read by makibad. pause, end (id), skip (id, issue, reason). words (project, words: a list of at most 100 of issue, for_title, title, summary) keeps, in makiba only, a title (one line, at most 120 characters) and a summary (at most 3 lines, 400 characters) of an Issue in the person's conversation language, shown to the person in place of its title on GitHub, which is for_title; a title changed since is shown as it is on GitHub. Its answer's missing lists the candidates (issue, title) that still have none for that title: pass that title as for_title; an empty words only asks. Refused as a conflict when the project's Issues are in the conversation language already. approve and resume are the person's alone (approve: id, read and approval_mode, the read and the merge approval mode shown; one that is no longer the newest read or makibad's mode is stale). makibad pauses a range itself after two failed launches or two refused pull requests in a row, and writes the stops of the gate and the budgets as pending entries for the person.",
+            "Ranges of work the person approves once; makibad then dispatches each range's next Issue itself when a slot frees. propose (project, issues and/or takes, at_once, budget_tasks, brief_head, replaces; budget_hours: hours from approval after which nothing new goes in; budget_fixes: fixes pushed to a task's pull request after its first head before it is a stop, default 3 (a head that is a merge commit of the base onto the head recorded before is no fix, also one that resolved a conflict); follow_ups: inside (default: an Issue created after the approval with a line Follow-up of #<n> naming an Issue of the range is in it, unless a line Needs host: names a host the project does not list or a line Stop line: names one) or ask; design_ahead: true lets a candidate whose open dependencies are range tasks with a pull request go in for its design only, parked until they land; design_first: true only when the person asked to see the designs themselves (a trust boundary alone is no reason): each task's test commit is refused, at the push and in the worker's commit hook, until a pending entry of the task with stop_kind design is answered yes by the person; model: the Claude Code model every task of the range runs on, a plain name such as sonnet, none for Claude Code's default, unless the Issue has a line Model: sonnet; lane: triage, the person's alone, makes a triage lane: at_once 1, beside the project's range, one worker on top of max_concurrent_workers, taking only Issues whose Goal clause names a clause of the project's goal ledger, in the ledger's order; issues and takes may be empty and only narrow it): a draft, read by makibad. pause, end (id), skip (id, issue, reason). words (project, words: a list of at most 100 of issue, for_title, title, summary) keeps, in makiba only, a title (one line, at most 120 characters) and a summary (at most 3 lines, 400 characters) of an Issue in the person's conversation language, shown to the person in place of its title on GitHub, which is for_title; a title changed since is shown as it is on GitHub. Its answer's missing lists the candidates (issue, title) that still have none for that title: pass that title as for_title; an empty words only asks. Refused as a conflict when the project's Issues are in the conversation language already. approve and resume are the person's alone (approve: id, read and approval_mode, the read and the merge approval mode shown; one that is no longer the newest read or the project's mode is stale). makibad pauses a range itself after two failed launches or two refused pull requests in a row, and writes the stops of the gate and the budgets as pending entries for the person.",
             Map::from_iter([
                 (
                     "action".into(),
@@ -11383,7 +12500,7 @@ fn tool(v: Verb) -> Value {
             &["action"],
         ),
         Verb::Review => (
-            "A worker: have a second reader review your task, once with kind design (the design as note) before code, and with kind diff after your last commit, before report done; a note with kind diff is put to the reader as your question (at most 32 KiB) and the answer addresses it. makibad runs the reader (another model's program when usable, else the same model in a fresh session) on your committed head and answers with verdict (passed or not-established), reader, round, allowed, findings (blocker, major, minor) and text. Rounds are capped: design 1, diff 3; over the cap it is refused with REVIEW_ROUND_DENIED, except that a diff round on a committed head no diff round has read is always run, once. A worker may name its task in task; when given, task must be the worker's own task, and another task is refused. The secretary: set a task's diff or design allowance with task, kind (diff when absent), allowed (a number or unlimited) and reason.",
+            "A worker: have a second reader review your task, with kind design (the design as note) before code, again with the whole fixed design after a Blocker or Major, and with kind diff after your last commit, before report done; a note with kind diff is put to the reader as your question (at most 32 KiB) and the answer addresses it. makibad runs the reader (another model's program when usable, else the same model in a fresh session) on your committed head and answers with verdict (passed or not-established), reader, round, allowed, findings (blocker, major, minor) and text. Rounds are capped: design 3, diff 3; over the cap it is refused with REVIEW_ROUND_DENIED, except that a diff round on a committed head no diff round has read is run once, while the task has had fewer than 5 diff rounds. No task has more than 3 design rounds or 5 diff rounds without the person's yes. A worker may name its task in task; when given, task must be the worker's own task, and another task is refused. The secretary: set a task's diff or design allowance with task, kind (diff when absent), allowed (a number or unlimited) and reason. A diff allowance above 5, a design allowance above 3, or unlimited, is refused unless pending names a pending entry of the task that the person themself answered yes, whose review_rounds covers it and whose review_kind is that kind (none is diff).",
             Map::from_iter([
                 (
                     "kind".into(),
@@ -11393,6 +12510,7 @@ fn tool(v: Verb) -> Value {
                 ("task".into(), text.clone()),
                 ("allowed".into(), json!({"type": ["integer", "string"]})),
                 ("reason".into(), text.clone()),
+                ("pending".into(), json!({"type": "integer"})),
             ]),
             &[],
         ),

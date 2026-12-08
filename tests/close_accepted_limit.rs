@@ -6,6 +6,8 @@
 //! `tests/close_gate.rs` does. The worker's last diff review is a `commands` row as the door's
 //! `review` records it, a merge is a `pr_opened` and a `pr_merged` event of the run as the PR watch
 //! writes them, and the person's word is a pending question answered `yes` by the person's key.
+//!
+//! Guards incidents I-16 and I-20.
 
 use makiba::base::stub::Stub;
 use makiba::base::{Base, LaunchSpec};

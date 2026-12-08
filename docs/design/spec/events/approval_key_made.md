@@ -1,3 +1,0 @@
-| Kind | Written when | Payload |
-| --- | --- | --- |
-| `approval_key_made` | The person's `makiba approval-key --make` made the approval key (Issue 673, section 12), actor `person`; written by the command itself; or by `makibad` at its start (Issue 701), or by `makiba up` beside a running `makibad` (Issue 1034), from a line of `approval-key.log` no event holds yet, the file left as it is | `path` (the key's path), `scan` (why `makiba up`'s scan would not have made it, or null), `public` (its line for `.github/acceptance-approvers`, or null with `public_error`); taken from the file, also the line's `at` and `ledger_error`, and `from_log` (`file`, the log's path; `line`, the line's exact text, by which a line is taken once) |
