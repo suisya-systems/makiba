@@ -5817,7 +5817,7 @@ fn set_asking(
 
 /// At the registration of `repo` as project `slug`: while its `merge_approval_mode` was never set,
 /// set what the person last answered in `setup` for this repository under this name. The answer is
-/// in the `project` command `setup` recorded; only one the person's key sent counts, whatever
+/// in the `project` command `setup` recorded; only one the person's key sent and the door took counts, whatever
 /// another's request holds. A fetch that failed keeps it for the next. A phase the person set since
 /// the answer stays.
 pub(super) fn set_kept_asking(w: &StateWriter, slug: &str, repo: &str) -> crate::db::Result<()> {
@@ -5825,21 +5825,36 @@ pub(super) fn set_kept_asking(w: &StateWriter, slug: &str, repo: &str) -> crate:
         return Ok(());
     }
     let person = crate::spec::AGENT_PERSON;
-    let sent: Vec<String> = {
+    let sent: Vec<(i64, String)> = {
         let mut q = w.conn().prepare(
-            "SELECT args_json FROM commands WHERE verb = 'project' AND actor = ?1
+            "SELECT id, args_json FROM commands WHERE verb = 'project' AND actor = ?1
              ORDER BY id DESC",
         )?;
-        q.query_map([person], |r| r.get(0))?
+        q.query_map([person], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
-    let answer = sent
-        .iter()
-        .filter_map(|args| serde_json::from_str::<Value>(args).ok())
-        .filter(|a| {
-            a["slug"] == json!(slug) && super::setup::text(a, "repo").eq_ignore_ascii_case(repo)
-        })
-        .find_map(|a| Some((asking_of(&a["asking"])?, a["read"].clone())));
+    let mut answer = None;
+    for (id, args) in sent {
+        let a: Value = serde_json::from_str(&args).unwrap_or_default();
+        let here =
+            a["slug"] == json!(slug) && super::setup::text(&a, "repo").eq_ignore_ascii_case(repo);
+        let Some(found) = asking_of(&a["asking"]).filter(|_| here) else {
+            continue;
+        };
+        // Both a request the door refused and a fetch that failed end `failed`: only the event of
+        // its receipt tells them apart.
+        let accepted: bool = w.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'command_received'
+               AND json_extract(payload_json, '$.command_id') = ?1
+               AND json_extract(payload_json, '$.status') = 'accepted')",
+            [id],
+            |r| r.get(0),
+        )?;
+        if accepted {
+            answer = Some((found, a["read"].clone()));
+            break;
+        }
+    }
     let Some(((_, mode, phase), read)) = answer else {
         return Ok(());
     };
