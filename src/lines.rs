@@ -283,6 +283,11 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/push_verb.rs",
                 func: None,
             },
+            // Issue 1575: the pull request opened after a first push, one attempt a branch.
+            Holder::Test {
+                file: "tests/push_opens_pr.rs",
+                func: None,
+            },
             Holder::Test {
                 file: "tests/merge_act.rs",
                 func: None,
@@ -1298,6 +1303,10 @@ pub const ENTRIES: &[Entry] = &[
             },
             Holder::Test {
                 file: "tests/gate_test_commit_edits_existing.rs",
+                func: None,
+            },
+            Holder::Test {
+                file: "tests/phase_setting_1535.rs",
                 func: None,
             },
         ],

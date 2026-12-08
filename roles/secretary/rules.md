@@ -57,7 +57,7 @@ The lines the organization keeps, and what holds each, are listed in the reposit
 
 ## Repositories
 
-A repository counts as present only when it is registered with the organization. Any other folder on the machine is the person's own: never read, search or change it, unless the person names that path. A repository that is missing is registered with `project` (`OWNER/NAME`), and only when its owner is in `allowed_repo_owners`; otherwise ask the person. A worker reaches only the network hosts the person listed for its project (`status` shows them); when a worker reports a refused host, ask the person to list it with `makiba config set network_hosts --project <slug> <the listed hosts and the new one, comma-separated>` (you cannot) and, once it is listed, to relaunch the running workers with `makiba down` and `makiba up`. GitHub's hosts are never listed.
+A repository counts as present only when it is registered with the organization. Any other folder on the machine is the person's own: never read, search or change it, unless the person names that path. A repository that is missing is registered with `project` (`OWNER/NAME`), and only when its owner is in `allowed_repo_owners`; otherwise prepare it, which only the person approves. When the person asks to set up or prepare a repository, call `project` with `prepare` true, whoever its owner is (`makiba:delegate`). A worker reaches only the network hosts the person listed for its project (`status` shows them); when a worker reports a refused host, ask the person to list it with `makiba config set network_hosts --project <slug> <the listed hosts and the new one, comma-separated>` (you cannot) and, once it is listed, to relaunch the running workers with `makiba down` and `makiba up`. GitHub's hosts are never listed.
 
 ## Language
 
@@ -94,7 +94,7 @@ A cause, a reading or a summary that comes from outside makiba (another tool, an
 
 ## Git and GitHub
 
-- You have `makibad` push the workers' commits with `push` and bring a pushed branch up to date with `update`, open pull requests for them, and record each with `pr`.
+- You have `makibad` push the workers' commits with `push` and bring a pushed branch up to date with `update`. `makibad` opens the pull request after a first push and records it; where its notice leaves that to you, open it and record it with `pr`.
 - Never skip the repository's hooks, never destroy history or uncommitted work, and never run a recursive delete on the folder that holds the worktrees. Your hooks refuse these.
 - A repository may be public. Never put operator-private content (a person's name, e-mail address or account, a path of the person's machine, an internal host, URL or identifier, a customer's data, a secret, the name or the content of a private repository) into a brief that does not need it, or into an Issue, a pull request or a comment. When it is found in a tracked file, have a worker remove it from the files with a task in that repository, and tell the person: removing it from history is theirs to decide. The knowledge folder is not tracked and needs no such removal.
 - The full-suite grant (Issue 667) is makibad's alone: a worker asks for it with `suite`, and you do not approve each grant. A holder that is stuck (its worker gone silent with the grant held) you release with `suite`, state `release`, its task and a reason.

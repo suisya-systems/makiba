@@ -41,6 +41,8 @@ It places nothing unless every check passes. It prints the cause and exits with:
 
 `MAKIBA_RELEASES_URL` replaces `https://github.com/suisya-systems/makiba/releases` (for a mirror, or a local copy as under "Check by hand"). Under it the manifest is `latest/download/manifest.json` or `download/vX.Y.Z/manifest.json`.
 
+A running makiba installed as `DIR/bin/makiba` reads `latest/download/manifest.json` there by itself, at its start and once a day, without any login, so that the screen can name a new release before you update. Nothing is downloaded or installed by that.
+
 ## Update
 
 In your login shell:

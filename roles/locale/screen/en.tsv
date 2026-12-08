@@ -228,6 +228,11 @@ merge.review.none	no review
 merge.review.stale	review is of an older commit
 merge.review.not_established	review gave no result
 merge.review.not_read	review not read
+pr.open.review	At opening: {s}
+pr.open.found	review found
+pr.open.counts	 (reader: {r}; blocker {b}, major {m}, minor {n})
+pr.open.messages	Commit messages at opening:
+pr.open.cut	(cut)
 merge.blocker.one	{n} blocker
 merge.blocker.many	{n} blockers
 merge.major.one	{n} major
@@ -331,6 +336,16 @@ own.auto_again.if_yes	The secretary starts a new task and closes this one; the w
 own.auto_again.if_no	The task stays held, with its work kept.
 own.auto_again.recommend	No recommendation.
 own.auto_again.why	makiba does not know why it was refused.
+own.auto_secretary.question	Claude Code's safety check refused a step of the secretary (shown whole below). Should the same step be tried once more?
+own.auto_secretary.if_yes	The same step is tried once. The safety check judges it again and may stop it again.
+own.auto_secretary.if_no	The secretary does not try this step.
+own.auto_secretary.recommend	No recommendation.
+own.auto_secretary.why	makiba does not know why it was refused.
+own.auto_secretary_again.question	Claude Code's safety check refused the same step of the secretary again (shown whole below). It is not tried again. Will you do it yourself?
+own.auto_secretary_again.if_yes	The secretary leaves it to you and does not do it. No permission changes.
+own.auto_secretary_again.if_no	The step is not done.
+own.auto_secretary_again.recommend	No recommendation.
+own.auto_secretary_again.why	makiba does not know why it was refused.
 own.permission.question	A worker asks your permission for one step of its work (task {task}). The step is not shown here: read the whole request in that worker's terminal first. Do you allow it?
 own.permission.if_yes	That one step is allowed, this time only. If the request has changed by then, nothing is pressed.
 own.permission.if_no	makiba presses the key that cancels the request, and does not check what the worker does next. If the request has changed by then, nothing is pressed.
@@ -347,6 +362,7 @@ setup.host.npm	{path} downloads packages from it ({n})
 setup.host.crates	{path} uses crates.io
 setup.host.git	{path} takes source code from it
 setup.host.rustup	{path} pins a Rust toolchain downloaded from here
+setup.note.secretary	makiba read this because the secretary asked
 setup.note.register	Registers {repo} as project {x} and copies it to this machine
 setup.note.registered	{repo} is already project {x}
 setup.note.kept	Addresses already allowed stay: {x}

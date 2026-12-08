@@ -106,7 +106,7 @@ fn overlaps(a: &str, b: &str) -> bool {
 
 /// Whether `path` touches a trust boundary under `list`; `existing_test` says whether `path` is,
 /// or (a folder) holds, an existing test.
-fn touches(path: &str, list: &[String], existing_test: &dyn Fn(&str) -> bool) -> bool {
+pub(crate) fn touches(path: &str, list: &[String], existing_test: &dyn Fn(&str) -> bool) -> bool {
     BUILT_IN.iter().any(|b| overlaps(b, path))
         || list.iter().any(|e| overlaps(e, path))
         || existing_test(path)
