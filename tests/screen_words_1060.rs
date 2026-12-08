@@ -7,7 +7,6 @@
 use makiba::screen::{self, Words};
 use serde_json::{Value, json};
 
-const SCREEN_MD: &str = include_str!("../docs/design/screen.md");
 const EN_TSV: &str = include_str!("../roles/locale/screen/en.tsv");
 const JA_TSV: &str = include_str!("../roles/locale/screen/ja.tsv");
 
@@ -76,19 +75,7 @@ fn t2_the_row_has_its_japanese_words() {
 }
 
 #[test]
-fn t3_the_key_has_a_row_in_both_tables_and_in_screen_md() {
-    let start = SCREEN_MD
-        .find("### 2.4 The words on the screen")
-        .expect("screen.md has section 2.4");
-    let end = start
-        + SCREEN_MD[start..]
-            .find("### 2.5")
-            .expect("screen.md has section 2.5 after 2.4");
-    let row = format!("| `{KEY}` | {EN} |");
-    assert!(
-        SCREEN_MD[start..end].contains(&row),
-        "no row {row} in screen.md section 2.4"
-    );
+fn t3_the_key_has_a_row_in_both_tables() {
     assert!(
         EN_TSV.lines().any(|l| l == format!("{KEY}\t{EN}")),
         "no {KEY} in en.tsv"

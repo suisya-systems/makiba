@@ -9,6 +9,8 @@
 //! the development-channel dialog with no status. A key is allowed only with no status, or with
 //! that status while the folder-trust dialog is shown and matched whole (the owner's decision on
 //! Issue 28, 2026-11-19).
+//!
+//! Guards incidents I-2 and I-9.
 
 mod common;
 
