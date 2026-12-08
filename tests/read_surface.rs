@@ -4,9 +4,7 @@
 //! with `makibad` stopped; `makiba events --after <id>` returns the events after an id, in order;
 //! the door gives a holder of the person key the same read without recording it, and refuses an
 //! agent's key; no output carries a key, a token or a message body between two agents; and the
-//! shapes written in `docs/design/spec.md` section 12 are the shapes the code prints: the status
-//! fields one file per field in `docs/design/spec/status/` (Issue 586), the event fields in the
-//! section itself.
+//! paths printed are those of `spec::STATUS_FIELDS` and `spec::EVENT_FIELDS` (Issue 1130).
 //!
 //! No `makibad` runs here: the state is written with `StateWriter`, and the door is called in this
 //! process, so no socket is needed.
@@ -14,7 +12,7 @@
 use makiba::base::stub::Stub;
 use makiba::daemon::door::{Door, issue_key};
 use makiba::db::writer::{NewEvent, StateWriter};
-use makiba::spec::Role;
+use makiba::spec::{EVENT_FIELDS, Role, STATUS_FIELDS};
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -23,7 +21,6 @@ use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 
 const MAKIBA: &str = env!("CARGO_BIN_EXE_makiba");
-const SPEC: &str = include_str!("../docs/design/spec.md");
 
 /// A message from the secretary to the worker; it is also on a captured screen.
 const BODY: &str = "private-body-between-two-agents-7f3a";
@@ -392,70 +389,11 @@ fn no_output_holds_a_key_a_token_or_a_message_body() {
     assert!(events.contains("worker_spawn_failed"), "{events}");
 }
 
-// ---- the documented shapes -----------------------------------------------------------------
+// ---- the listed shapes ---------------------------------------------------------------------
 
-/// The text of `## <n>. ...` up to the next `## ` heading.
-fn section(doc: &str, n: u32) -> &str {
-    let start = doc
-        .find(&format!("\n## {n}. "))
-        .unwrap_or_else(|| panic!("spec.md has no section {n}"));
-    let rest = &doc[start + 1..];
-    match rest[3..].find("\n## ") {
-        Some(end) => &rest[..end + 3],
-        None => rest,
-    }
-}
-
-/// The files of `docs/design/spec/status/`, by name, in name order: each a table of one row with
-/// the header `| Status field | Source |`.
-fn status_files() -> Vec<(String, String)> {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/spec/status");
-    let mut out: Vec<(String, String)> = std::fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|x| x == "md"))
-        .map(|p| {
-            let name = p.file_name().unwrap().to_string_lossy().into_owned();
-            (name, std::fs::read_to_string(&p).unwrap())
-        })
-        .collect();
-    out.sort();
-    out
-}
-
-/// The status files' texts, each followed by a blank line, leaving out the file named `skip`.
-fn status_doc(skip: &str) -> String {
-    status_files()
-        .into_iter()
-        .filter(|(name, _)| name != skip)
-        .map(|(_, text)| format!("{text}\n"))
-        .collect()
-}
-
-/// The first backticked word of the first cell of each row of every table of `text` whose header
-/// starts with `first`.
-fn documented(text: &str, first: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let mut inside = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if !line.starts_with('|') {
-            inside = false;
-            continue;
-        }
-        let cell = line.trim_matches('|').split('|').next().unwrap().trim();
-        if cell == first {
-            inside = true;
-            continue;
-        }
-        if !inside || cell.chars().all(|c| c == '-' || c == ':') {
-            continue;
-        }
-        let name = cell.split('`').nth(1).unwrap_or_else(|| panic!("{line}"));
-        out.insert(name.to_string());
-    }
-    assert!(!out.is_empty(), "no table {first:?}");
-    out
+/// The paths of a list of `spec`.
+fn listed(fields: &[(&str, &str)]) -> BTreeSet<String> {
+    fields.iter().map(|(path, _)| path.to_string()).collect()
 }
 
 /// The field paths of a printed value: `a.b`, `a[].b`; `payload` is opaque.
@@ -497,43 +435,18 @@ fn the_documented_shapes_are_the_printed_ones() {
     let org = org();
     let status = org.json(&["status", "--json"]);
     let events = org.json(&["events", "--after", "0", "--json"]);
-    let status_text = status_doc("");
-    let s12 = section(SPEC, 12);
-    assert_eq!(
-        documented(&status_text, "Status field"),
-        printed(&status),
-        "Status field"
-    );
-    assert_eq!(
-        documented(s12, "Event field"),
-        printed(&events),
-        "Event field"
-    );
+    assert_eq!(listed(STATUS_FIELDS), printed(&status), "STATUS_FIELDS");
+    assert_eq!(listed(EVENT_FIELDS), printed(&events), "EVENT_FIELDS");
 
-    // A field added to the document only, removed from it (its file deleted), or printed only,
-    // makes them differ.
-    let row = "| `runs[].task_id` |";
-    assert!(
-        status_text.contains(row),
-        "spec/status/ no longer has {row}"
-    );
-    let more = status_text.replacen(row, "| `runs[].owner` | x |\n| `runs[].task_id` |", 1);
-    assert_ne!(documented(&more, "Status field"), printed(&status));
-    for (name, _) in status_files() {
-        assert_ne!(
-            documented(&status_doc(&name), "Status field"),
-            printed(&status),
-            "leaving out spec/status/{name} went unnoticed"
-        );
-    }
+    // A field that is no longer printed makes them differ.
     let mut less = status.clone();
     for r in less["runs"].as_array_mut().unwrap() {
         r.as_object_mut().unwrap().remove("stage");
     }
-    assert_ne!(documented(&status_text, "Status field"), printed(&less));
+    assert_ne!(listed(STATUS_FIELDS), printed(&less));
     let mut less = events.clone();
     for e in less["events"].as_array_mut().unwrap() {
         e.as_object_mut().unwrap().remove("actor");
     }
-    assert_ne!(documented(s12, "Event field"), printed(&less));
+    assert_ne!(listed(EVENT_FIELDS), printed(&less));
 }
