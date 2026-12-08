@@ -150,7 +150,9 @@ impl PendingContext {
         let shown = match case {
             "test_files" => self.list("helpers")?,
             // The approval is of the question word for word, and a refused step is in it.
-            "language" | "auto" | "auto_again" => question.lines().map(String::from).collect(),
+            "language" | "auto" | "auto_again" | "auto_secretary" | "auto_secretary_again" => {
+                question.lines().map(String::from).collect()
+            }
             _ => Vec::new(),
         };
         Some(serde_json::json!({
@@ -203,6 +205,11 @@ impl PendingContext {
             "tests" if self.list("helpers").is_some_and(|h| !h.is_empty()) => "test_files",
             "tests" => "tests",
             "decision" if self.0["ahead_issue"].is_i64() => "ahead",
+            // Issue 1586: of the secretary, which has no task to hold or end.
+            AUTO if self.str("subject") == Some("secretary") && self.0["again"] == true => {
+                "auto_secretary_again"
+            }
+            AUTO if self.str("subject") == Some("secretary") => "auto_secretary",
             AUTO if self.0["again"] == true => "auto_again",
             AUTO => "auto",
             _ => return None,

@@ -397,6 +397,7 @@ The table is the English column of the wording table of 2.2: one key per thing s
 | `own.tests.*`, `own.test_files.*` | the same five | A stop of line `tests`; `test_files` has `helpers`; the files stay in view | Answer card, `makiba status` | |
 | `own.ahead.*` | the same five | A stop of line `decision` with `ahead_issue`, which is `{n}` | Answer card, `makiba status` | |
 | `own.auto.*`, `own.auto_again.*` | the same five | A stop of line `auto_mode`; `auto_again` has `again`; the question as asked, with the whole step, stays in view | Answer card, `makiba status` | |
+| `own.auto_secretary.*`, `own.auto_secretary_again.*` | the same five | A stop of line `auto_mode` whose `subject` is `secretary` (Issue 1586); `auto_secretary_again` has `again`; the question as asked, with the whole step, stays in view | Answer card, `makiba status` | |
 | `own.permission.*` | the same five | An entry made from a worker's recognized prompt (kind `prompt`, Issue 1553); `{task}` is its task. Nothing of the worker's screen is added | Answer card, `makiba status` | |
 | `own.permission_unknown.*` | the same five | An entry of a prompt makiba does not recognize (kind `question` with `prompt_text`, Issue 1553), whose yes and no press no key; `{task}` is its task | Answer card, `makiba status` | |
 | `setup.approve` | Approve this repository | The control of a kept `setup` proposal (`model.setups`, Issue 1580): one press, no typed text, and the frame sends the line `screen confirm` gives | Repository card | |

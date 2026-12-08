@@ -331,6 +331,16 @@ own.auto_again.if_yes	The secretary starts a new task and closes this one; the w
 own.auto_again.if_no	The task stays held, with its work kept.
 own.auto_again.recommend	No recommendation.
 own.auto_again.why	makiba does not know why it was refused.
+own.auto_secretary.question	Claude Code's safety check refused a step of the secretary (shown whole below). Should the same step be tried once more?
+own.auto_secretary.if_yes	The same step is tried once. The safety check judges it again and may stop it again.
+own.auto_secretary.if_no	The secretary does not try this step.
+own.auto_secretary.recommend	No recommendation.
+own.auto_secretary.why	makiba does not know why it was refused.
+own.auto_secretary_again.question	Claude Code's safety check refused the same step of the secretary again (shown whole below). It is not tried again. Will you do it yourself?
+own.auto_secretary_again.if_yes	The secretary leaves it to you and does not do it. No permission changes.
+own.auto_secretary_again.if_no	The step is not done.
+own.auto_secretary_again.recommend	No recommendation.
+own.auto_secretary_again.why	makiba does not know why it was refused.
 own.permission.question	A worker asks your permission for one step of its work (task {task}). The step is not shown here: read the whole request in that worker's terminal first. Do you allow it?
 own.permission.if_yes	That one step is allowed, this time only. If the request has changed by then, nothing is pressed.
 own.permission.if_no	makiba presses the key that cancels the request, and does not check what the worker does next. If the request has changed by then, nothing is pressed.

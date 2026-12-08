@@ -330,6 +330,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.title",
     "$.through_close_id",
     "$.to",
+    "$.tool_use_id",
     "$.trigger",
     "$.turn",
     "$.typed",
