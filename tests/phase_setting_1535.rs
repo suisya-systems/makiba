@@ -13,7 +13,6 @@ use makiba::base::stub::Stub;
 use makiba::daemon::door::{Door, issue_key};
 use makiba::daemon::gate;
 use makiba::db::writer::{NewEvent, RunUpsert, StateWriter};
-use makiba::lines::{ENTRIES, Holder};
 use makiba::spec::{DoorError, Role};
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -659,46 +658,4 @@ fn a_landing_the_person_decided_is_not_listed() {
     assert_refused_for_tests(&c, &v);
     c.landed(&head, "hand", None);
     assert_eq!(c.phase()["let_through"], json!([]));
-}
-
-#[test]
-fn makibas_own_list_names_the_tests_that_guard_safety() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let list = std::fs::read_to_string(root.join(LIST)).unwrap();
-    let listed = |p: &str| {
-        list.lines()
-            .any(|l| l == p || (l.ends_with('/') && p.starts_with(l)))
-    };
-    let named = ENTRIES
-        .iter()
-        .flat_map(|e| e.holders)
-        .filter_map(|h| match h {
-            Holder::Test { file, .. } => Some(file.to_string()),
-            _ => None,
-        });
-    let by_name = std::fs::read_dir(root.join("tests"))
-        .unwrap()
-        .map(|e| e.unwrap())
-        .filter(|e| e.file_type().unwrap().is_file())
-        .map(|e| e.file_name().into_string().unwrap())
-        .filter(|n| {
-            [
-                "gate_",
-                "acceptance_",
-                "test_acceptance",
-                "merge_",
-                "role_settings",
-                "secretary_surface",
-            ]
-            .iter()
-            .any(|p| n.starts_with(p))
-                || n.contains("hook")
-        })
-        .map(|n| format!("tests/{n}"));
-    let missing: std::collections::BTreeSet<String> =
-        named.chain(by_name).filter(|p| !listed(p)).collect();
-    assert!(
-        missing.is_empty(),
-        "tests that guard safety and are not in {LIST}: {missing:?}"
-    );
 }

@@ -2583,11 +2583,32 @@ pub fn edited_tests(
 
 // ---- everyday test files (Issue 1535) ----------------------------------------------------------
 
+/// The names that say a test guards safety, as the start of a name; so does `hook` anywhere in it.
+const SAFETY_PREFIXES: [&str; 6] = [
+    "gate_",
+    "acceptance_",
+    "test_acceptance",
+    "merge_",
+    "role_settings",
+    "secretary_surface",
+];
+
+/// Whether the name of `path`'s file, or of the folder directly under a `tests` folder that holds
+/// it (a test target that is a folder), says it guards safety. By name, so that a new such test is
+/// covered before anyone lists it.
+fn named_for_safety(path: &str) -> bool {
+    let guards = |n: &str| SAFETY_PREFIXES.iter().any(|p| n.starts_with(p)) || n.contains("hook");
+    let parts: Vec<&str> = path.split('/').collect();
+    parts.last().is_some_and(|n| guards(n))
+        || parts.windows(2).any(|w| w[0] == "tests" && guards(w[1]))
+}
+
 /// Whether every path of `asked` (not empty) is an everyday test file of this pull request
 /// (docs/design/phase.md): `base` holds a readable list of safety tests that does not cover it
-/// (nor does a built-in trust boundary), it is no test setup by name, `head` still holds it as a
-/// regular file, and the pull request changes nothing under `.github/`. A read that fails is "no":
-/// the person is asked as before.
+/// (nor does a built-in trust boundary), its name does not say it guards safety
+/// (`named_for_safety`), it is no test setup by name, `head` still holds it as a regular file, and
+/// the pull request changes nothing under `.github/`. A read that fails is "no": the person is asked
+/// as before.
 pub fn everyday_only(repo: &Path, base: &str, head: &str, asked: &[&str]) -> bool {
     if asked.is_empty() {
         return false;
@@ -2602,6 +2623,7 @@ pub fn everyday_only(repo: &Path, base: &str, head: &str, asked: &[&str]) -> boo
         && asked.iter().all(|p| {
             !super::design_approval::touches(p, &list, &|_| false)
                 && !is_infra(p)
+                && !named_for_safety(p)
                 && at_head
                     .get(*p)
                     .is_some_and(|(mode, _)| mode.starts_with("100"))

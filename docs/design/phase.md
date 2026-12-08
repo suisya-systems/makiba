@@ -25,12 +25,17 @@ request's base. A test file is everyday only when all of this holds:
 - neither a line of the list nor a built-in trust boundary (`.github/`, `.claude/`, `.mcp.json`)
   covers its path;
 - its name is not test setup (the gate's names and prefixes);
+- its name does not say it guards safety: it starts with `gate_`, `acceptance_`, `test_acceptance`,
+  `merge_`, `role_settings` or `secretary_surface`, or holds `hook` (the file's name, or that of the
+  folder directly under `tests/` that holds it). This holds in every project, whatever its list says,
+  so a new such test is covered before anyone lists it;
 - the head still holds it as a regular file (a removed or moved test file is not everyday);
 - the pull request changes nothing under `.github/`.
 
-A project with no readable list is asked as before. makiba's own list names every test the lines
-registry names and the tests of the merge gate, acceptance, merges, hooks, role settings and the
-secretary's surface; `tests/phase_setting_1535.rs` fails when one of these is missing.
+A project with no readable list is asked as before. makiba's own list names the tests the lines
+registry named when the list was written, and those of the names above. Nothing checks that the list
+stays complete: a check of that would stop every pull request that adds such a test until the person
+had changed the list first.
 
 ## 3. The lift
 
@@ -66,7 +71,8 @@ the person's key decides.
 
 - A single test removed or switched off inside a file that stays counts as an edit: the gate does
   not read test cases, so it goes on, is listed, and the diff review is its only check.
-- A safety test the list does not name counts as everyday.
+- A safety test that neither the list nor its name marks counts as everyday, also a new one the
+  lines registry names, until someone adds it to the list.
 - Tasks are not told about the phase: they still ask before they edit a test, as their briefs say.
 - A pull request still in the merge queue is listed only once it has landed.
 - A pull request that more than one run follows has one landing record per run, so its row can
