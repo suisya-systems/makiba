@@ -49,7 +49,8 @@ fn key(t: &Terminal) -> Key {
 }
 
 /// Whether a gone is recorded for this terminal's task, role and identity, as `rebuild` asks it
-/// of a terminal that is not alive (Issue 1204: the stop's count of a refused `Resync`).
+/// of a terminal that is not alive (Issue 1204: the stop's count of a refused `Resync`; Issue
+/// 1653: the dialog step's wait).
 pub(super) fn recorded_gone(w: &StateWriter, t: &Terminal) -> Result<bool> {
     let (task, role, spawn) = key(t);
     gone_recorded(w, &task, Some(&role), &spawn)
