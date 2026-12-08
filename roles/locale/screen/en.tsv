@@ -1,4 +1,4 @@
-# The screen's words in English (docs/design/screen.md sections 2.2 and 2.4; Issue 169).
+# The screen's words in English (src/screen.rs; Issue 169).
 # One line per key: key<TAB>text. {n}, {m}, {x} and {repo} are filled by the screen.
 top.needs_you	Needs you {n}
 top.failed	Failed {n}
