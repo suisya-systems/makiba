@@ -20,13 +20,12 @@ use std::sync::{Arc, OnceLock};
 
 const HEADING: &str = "Readiness (read only, nothing here is applied):";
 const NONE_CHECK: &str = "- .github/acceptance-check: none (optional). A test-first pull request needs a CI job that failed at its test commit and passes at its newest commit";
-const NONE_CI: &str = "- CI workflows: none. makibad merges only a head whose CI passed: without other CI you merge each pull request yourself";
+const NONE_CI: &str = "- CI workflows: none";
+const SAID: &str = "- makiba found no CI in this repository, so a second reader reads each change and you say yes. You can ask makiba to add CI.";
 const NONE_GOALS: &str = "- goal ledger: none (optional). Without it work discovery proposes no Issue and a triage lane is refused";
 const HELD: &str = "- history rules of main: \"Restrict deletions\" and \"Block force pushes\" are active (whether your login may bypass them is not read)";
 const LIFTED: &str =
     "makibad refuses to merge when one is lifted only if the project's required_checks names it";
-const BY_HAND: &str =
-    "makibad still merges only a head whose CI passed, but a merge by hand can land without it";
 
 /// The goals folder of every case.
 fn goals() -> &'static Path {
@@ -128,6 +127,20 @@ impl Org {
         let f = goals().join(format!("{}.md", self.repo));
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
         std::fs::write(f, text).unwrap();
+    }
+
+    /// The person's conversation language English, whatever the runner's locale.
+    fn english(&self) {
+        self.door
+            .handle(
+                Some(&self.person),
+                "config",
+                json!({"action": "set", "key": "conversation_language", "value": "en"}),
+                None,
+                false,
+            )
+            .map_err(|e| e.message)
+            .unwrap();
     }
 
     fn writer(&self) -> StateWriter {
@@ -259,19 +272,19 @@ fn what_is_there_is_reported() {
 #[test]
 fn what_is_not_there_says_what_makiba_does_without_it() {
     let org = Org::new("bare", &["README.md"]);
+    org.english();
     org.rules(&[json!([])]);
     org.fail(PROTECTION, "gh: Branch not protected (HTTP 404)\n");
     let out = org.setup(true);
-    let checks = format!(
-        "- required checks of main: none (branch protection: not set; rulesets: none). {BY_HAND}"
-    );
+    let checks = "- required checks of main: none (branch protection: not set; rulesets: none)";
     has_lines(
         &out,
         &[
             HEADING,
             "- history rules of main: no active ruleset rule \"Restrict deletions\" and \"Block force pushes\"; the person adds a ruleset with \"Restrict deletions\" and \"Block force pushes\". Without it makibad still works on the project, tells the secretary and shows it in makiba status",
-            &checks,
+            checks,
             NONE_CI,
+            SAID,
             NONE_CHECK,
             NONE_GOALS,
         ],
@@ -398,6 +411,7 @@ fn a_file_list_cut_short_is_not_none() {
 #[test]
 fn a_protection_without_checks_and_a_check_file_naming_two() {
     let org = Org::new("partial", &[CHECK_FILE]);
+    org.english();
     org.rules(&[json!([])]);
     org.fail(
         PROTECTION,
@@ -405,13 +419,12 @@ fn a_protection_without_checks_and_a_check_file_naming_two() {
     );
     org.check_file("one\ntwo\n");
     let out = org.setup(true);
-    let checks = format!(
-        "- required checks of main: none (branch protection: no required checks; rulesets: none). {BY_HAND}"
-    );
+    let checks =
+        "- required checks of main: none (branch protection: no required checks; rulesets: none)";
     has_lines(
         &out,
         &[
-            &checks,
+            checks,
             "- .github/acceptance-check: must name exactly one check, found 2. No test-first pull request passes until it does",
         ],
     );

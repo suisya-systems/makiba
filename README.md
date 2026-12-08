@@ -22,7 +22,7 @@ To run it on your own repository, follow [Start on your own repository](docs/sta
 - Repositories outside GitHub: a project is always `OWNER/NAME` on github.com.
 - Agents other than Claude Code, or a machine without the GitHub CLI logged in.
 - Several people sharing one organization: there is one person, with one key.
-- A repository without CI: `makibad` merges nothing without passed CI at the head, so such pull requests are merged by you in the GitHub web UI.
+- Merging in a repository without CI on its own: such a pull request lands only when you approve it ([docs/start-on-your-own-repository.md](docs/start-on-your-own-repository.md), section 5).
 
 ## Reading on
 
