@@ -263,6 +263,37 @@ pub fn merge_approval_mode() -> &'static str {
     mode
 }
 
+/// The setting of one project (Issue 1547).
+pub const MODE_KEY: &str = "merge_approval_mode";
+
+/// The mode the person set for `project`; `None` when never set.
+pub fn set_mode(c: &rusqlite::Connection, project: &str) -> rusqlite::Result<Option<&'static str>> {
+    Ok(super::language::get(c, project, MODE_KEY)?.map(|v| mode_of(Some(&v)).0))
+}
+
+/// The mode of `project`: its setting, else the mode of makibad's environment.
+pub fn project_mode(
+    c: &rusqlite::Connection,
+    project: Option<&str>,
+) -> rusqlite::Result<&'static str> {
+    let set = match project {
+        Some(p) => set_mode(c, p)?,
+        None => None,
+    };
+    Ok(set.unwrap_or_else(merge_approval_mode))
+}
+
+/// The project of the run of `task`.
+pub fn project_of(c: &rusqlite::Connection, task: &str) -> rusqlite::Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    c.query_row(
+        "SELECT p.slug FROM runs r JOIN projects p ON p.id = r.project_id WHERE r.task_id = ?1",
+        [task],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
 // ---- git -----------------------------------------------------------------------------------------
 
 /// No git the gate runs in the clone runs a hook (Issue 236).

@@ -588,6 +588,14 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
     ),
     ("projects[].repo", "the project's repository as OWNER/NAME"),
     (
+        "projects[].merge_approval_mode",
+        "the merge approval mode of the project, null when makibad's is not known",
+    ),
+    (
+        "projects[].merge_approval_mode_set",
+        "the merge approval mode the person set for the project, null when unset",
+    ),
+    (
         "projects[].required_checks.branch",
         "the branch the required checks were read of",
     ),

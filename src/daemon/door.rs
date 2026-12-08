@@ -5193,7 +5193,7 @@ fn show(w: &StateWriter, actor: &str, args: &Value) -> Response {
 }
 
 /// `config` (spec section 12, Issue 48). A set is a `config_set` event in the command's own
-/// transaction; `max_concurrent_workers` and `merge_approval_mode` are not stored yet. `config` is
+/// transaction; `max_concurrent_workers` is not stored yet. `config` is
 /// the person's verb alone, so each set is told to the secretary in the same transaction (Issue
 /// 612); a project's artifact language has its own notice, which says what to do with it.
 fn config(w: &StateWriter, actor: &str, args: &Value) -> Response {
@@ -5241,6 +5241,9 @@ fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
     }
     if key == PHASE_KEY {
         return phase_setting(w, actor, action, args);
+    }
+    if key == super::gate::MODE_KEY {
+        return mode_setting(w, actor, action, args);
     }
     let Some((kind, per_project)) = super::language::kind_of(key) else {
         return match action {
@@ -7435,7 +7438,25 @@ impl Door {
                 return Err(internal(e));
             }
         };
-        let mode = super::gate::merge_approval_mode();
+        // Issue 1547: the mode of the project of the task, else of the repository's project.
+        let mode = (|| -> rusqlite::Result<&'static str> {
+            let project = match now.task.as_deref() {
+                Some(t) => super::gate::project_of(w.conn(), t)?,
+                None => {
+                    let repos = super::prepare::Places::from_env(Path::new("")).repos;
+                    super::gate::clone_of(&now.projects, &repos, &repo.to_lowercase())
+                        .and_then(|c| c.file_name().map(|n| n.to_string_lossy().into_owned()))
+                }
+            };
+            super::gate::project_mode(w.conn(), project.as_deref())
+        })();
+        let mode = match mode {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = w.rollback();
+                return Err(internal(e));
+            }
+        };
         let mut review = None;
         let mut warn = false;
         // Each WARNING the gate adds, as its own line (Issue 432: a pending merge entry shows them).
@@ -8442,6 +8463,53 @@ fn phase_setting(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Re
         answer["let_through"] = json!(phase_let_through(w.conn(), project).map_err(internal)?);
     }
     Ok(answer)
+}
+
+/// `config get|set merge_approval_mode --project <slug>` (Issue 1547). A project with no setting
+/// answers null and follows makibad's environment.
+fn mode_setting(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {
+    let key = super::gate::MODE_KEY;
+    let project = args
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| usage(format!("{key} is a project's: name it with --project")))?;
+    plain_name("project", project)?;
+    let value = if action == "get" {
+        super::language::get(w.conn(), project, key).map_err(internal)?
+    } else {
+        let value = str_arg(args, "value")?;
+        if !["human", "acceptance"].contains(&value) {
+            return Err(usage(format!(
+                "{key} is one of human, acceptance, not {value:?}"
+            )));
+        }
+        // A mistyped project would look set while the real one keeps landing under its old mode.
+        let registered: bool = w
+            .conn()
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM projects WHERE slug = ?1 AND status = 'active')",
+                [project],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if !registered {
+            return Err(refuse(
+                ErrorKind::NotFound,
+                format!("no active project {project:?}"),
+                "",
+            ));
+        }
+        w.append_event(&NewEvent {
+            kind: "config_set",
+            actor: Some(actor),
+            payload: Some(&json!({"project": project, "key": key, "value": value})),
+            ..Default::default()
+        })
+        .map_err(internal)?;
+        Some(value.to_string())
+    };
+    Ok(json!({"key": key, "project": project, "value": value}))
 }
 
 // ---- merge (Issue 431, docs/design/merge-act.md) ------------------------------------------------
@@ -12243,7 +12311,7 @@ fn tool(v: Verb) -> Value {
             &["action", "repo"],
         ),
         Verb::Range => (
-            "Ranges of work the person approves once; makibad then dispatches each range's next Issue itself when a slot frees. propose (project, issues and/or takes, at_once, budget_tasks, brief_head, replaces; budget_hours: hours from approval after which nothing new goes in; budget_fixes: fixes pushed to a task's pull request after its first head before it is a stop, default 3 (a head that is a merge commit of the base onto the head recorded before is no fix, also one that resolved a conflict); follow_ups: inside (default: an Issue created after the approval with a line Follow-up of #<n> naming an Issue of the range is in it, unless a line Needs host: names a host the project does not list or a line Stop line: names one) or ask; design_ahead: true lets a candidate whose open dependencies are range tasks with a pull request go in for its design only, parked until they land; design_first: true only when the person asked to see the designs themselves (a trust boundary alone is no reason): each task's test commit is refused, at the push and in the worker's commit hook, until a pending entry of the task with stop_kind design is answered yes by the person; model: the Claude Code model every task of the range runs on, a plain name such as sonnet, none for Claude Code's default, unless the Issue has a line Model: sonnet; lane: triage, the person's alone, makes a triage lane: at_once 1, beside the project's range, one worker on top of max_concurrent_workers, taking only Issues whose Goal clause names a clause of the project's goal ledger, in the ledger's order; issues and takes may be empty and only narrow it): a draft, read by makibad. pause, end (id), skip (id, issue, reason). words (project, words: a list of at most 100 of issue, for_title, title, summary) keeps, in makiba only, a title (one line, at most 120 characters) and a summary (at most 3 lines, 400 characters) of an Issue in the person's conversation language, shown to the person in place of its title on GitHub, which is for_title; a title changed since is shown as it is on GitHub. Its answer's missing lists the candidates (issue, title) that still have none for that title: pass that title as for_title; an empty words only asks. Refused as a conflict when the project's Issues are in the conversation language already. approve and resume are the person's alone (approve: id, read and approval_mode, the read and the merge approval mode shown; one that is no longer the newest read or makibad's mode is stale). makibad pauses a range itself after two failed launches or two refused pull requests in a row, and writes the stops of the gate and the budgets as pending entries for the person.",
+            "Ranges of work the person approves once; makibad then dispatches each range's next Issue itself when a slot frees. propose (project, issues and/or takes, at_once, budget_tasks, brief_head, replaces; budget_hours: hours from approval after which nothing new goes in; budget_fixes: fixes pushed to a task's pull request after its first head before it is a stop, default 3 (a head that is a merge commit of the base onto the head recorded before is no fix, also one that resolved a conflict); follow_ups: inside (default: an Issue created after the approval with a line Follow-up of #<n> naming an Issue of the range is in it, unless a line Needs host: names a host the project does not list or a line Stop line: names one) or ask; design_ahead: true lets a candidate whose open dependencies are range tasks with a pull request go in for its design only, parked until they land; design_first: true only when the person asked to see the designs themselves (a trust boundary alone is no reason): each task's test commit is refused, at the push and in the worker's commit hook, until a pending entry of the task with stop_kind design is answered yes by the person; model: the Claude Code model every task of the range runs on, a plain name such as sonnet, none for Claude Code's default, unless the Issue has a line Model: sonnet; lane: triage, the person's alone, makes a triage lane: at_once 1, beside the project's range, one worker on top of max_concurrent_workers, taking only Issues whose Goal clause names a clause of the project's goal ledger, in the ledger's order; issues and takes may be empty and only narrow it): a draft, read by makibad. pause, end (id), skip (id, issue, reason). words (project, words: a list of at most 100 of issue, for_title, title, summary) keeps, in makiba only, a title (one line, at most 120 characters) and a summary (at most 3 lines, 400 characters) of an Issue in the person's conversation language, shown to the person in place of its title on GitHub, which is for_title; a title changed since is shown as it is on GitHub. Its answer's missing lists the candidates (issue, title) that still have none for that title: pass that title as for_title; an empty words only asks. Refused as a conflict when the project's Issues are in the conversation language already. approve and resume are the person's alone (approve: id, read and approval_mode, the read and the merge approval mode shown; one that is no longer the newest read or the project's mode is stale). makibad pauses a range itself after two failed launches or two refused pull requests in a row, and writes the stops of the gate and the budgets as pending entries for the person.",
             Map::from_iter([
                 (
                     "action".into(),

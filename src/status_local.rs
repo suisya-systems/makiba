@@ -316,8 +316,12 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
             let hosts = crate::daemon::hosts_of(&conn, &slug).unwrap_or_default();
             let goal = ledger(&conn, repo.as_deref());
             let checks = crate::daemon::required_checks::surface(&conn, &slug);
+            let set = crate::daemon::gate::set_mode(&conn, &slug).unwrap_or_default();
+            // Issue 1547: null while makibad's mode is not known, as the drafts below.
+            let effective = mode.as_deref().map(|m| set.unwrap_or(m));
             json!({"slug": slug, "repo": repo, "default_branch": branch, "network_hosts": hosts.join(","),
-                   "goal_ledger": goal, "required_checks": checks})
+                   "goal_ledger": goal, "required_checks": checks,
+                   "merge_approval_mode": effective, "merge_approval_mode_set": set})
         })
         .collect();
     let sql = |e: rusqlite::Error| format!("cannot read {}: {e}", path.display());
@@ -334,11 +338,14 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
         "pull_requests": prs,
         "pull_request_history": pr_history});
     let mut ranges = crate::daemon::belt::read_ranges(&conn).map_err(sql)?;
-    // Issue 326: a draft shows the mode approving it now would fix, the one this reader knows as
-    // `makibad`'s (the same value as `merge_approval_mode`); every other range shows none.
+    // Issue 326: a draft shows the mode approving it now would fix, its project's (Issue 1547);
+    // every other range shows none.
     for r in &mut ranges {
         r["approves_under"] = if r["status"] == "proposed" {
-            json!(mode)
+            v["projects"]
+                .as_array()
+                .and_then(|a| a.iter().find(|p| p["slug"] == r["project"]))
+                .map_or_else(|| json!(mode), |p| p["merge_approval_mode"].clone())
         } else {
             Value::Null
         };
@@ -1925,6 +1932,12 @@ fn projects_text(conn: &Connection) -> String {
             None => text.push_str(&format!(
                 "  {slug}: repository not recorded (network hosts: {hosts}; {goal})\n"
             )),
+        }
+        // Issue 1547: only for a project the person set.
+        if let Ok(Some(m)) = crate::daemon::gate::set_mode(conn, &slug) {
+            text.push_str(&format!(
+                "    merge approval mode: {m} (the project's setting)\n"
+            ));
         }
         // Issue 621: only when the branch's required checks differ from the expected set.
         let checks = crate::daemon::required_checks::surface(conn, &slug);

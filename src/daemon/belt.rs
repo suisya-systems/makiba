@@ -757,12 +757,25 @@ fn approve(w: &StateWriter, actor: &str, args: &Value) -> Response {
             "approval_mode is human or acceptance (the mode shown), not {shown_mode:?}"
         )));
     }
-    let mode = super::gate::merge_approval_mode();
+    let slug: String = w
+        .conn()
+        .query_row(
+            "SELECT slug FROM projects WHERE id = ?1",
+            [g.project_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| db(e.into()))?;
+    let set = super::gate::set_mode(w.conn(), &slug).map_err(|e| db(e.into()))?;
+    let mode = set.unwrap_or_else(super::gate::merge_approval_mode);
     if shown_mode != mode {
+        let whose = match set {
+            Some(_) => format!("project {slug}'s"),
+            None => "makibad's".into(),
+        };
         return Err(refuse(
             ErrorKind::Stale,
             format!(
-                "range {} was shown under merge_approval_mode {shown_mode} and makibad's mode now is {mode}",
+                "range {} was shown under merge_approval_mode {shown_mode} and {whose} mode now is {mode}",
                 g.id
             ),
             "look at the range again (makiba range approve shows it) and approve that",
@@ -2768,7 +2781,7 @@ fn brief(head: &str, n: &Next, early: &str) -> String {
 pub(super) fn early_line(c: &Connection, slug: &str) -> rusqlite::Result<String> {
     let phase = super::language::get(c, slug, super::door::PHASE_KEY)?;
     if phase.as_deref() != Some(super::door::PHASE_EARLY)
-        || super::gate::merge_approval_mode() != "acceptance"
+        || super::gate::project_mode(c, Some(slug))? != "acceptance"
     {
         return Ok(String::new());
     }

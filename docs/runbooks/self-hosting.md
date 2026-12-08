@@ -237,7 +237,7 @@ Place: **`<state>/secretary/handover-owner.md`**, mode 0600 (`<state>` is `$MAKI
 
 The first range runs under the `human` mode, the owner's decision of 2026-11-22. The purpose is to gather what is needed to decide on `acceptance`: (1) to see, on the first real code pull request, that the agent host shows the landing gate's question to the person (only the human mode can show it; `first-day` proved the hook's answer, not what Claude Code shows: section 10, check 4); (2) to judge the secretary's recommendations from the stops on record. After ten recorded stops the owner decides, from how many answers matched the recommendation, whether to switch to `acceptance`.
 
-Where it is set: **only** the environment variable `MAKIBA_MERGE_APPROVAL_MODE`, read by `makibad` from its own environment before every answer of the gate (`src/daemon/gate.rs`), which `makiba up` passes on from the shell that runs it. `config set merge_approval_mode` is "not built yet" and `config get` always answers null, so there is no second place and nothing to win over it. Unset, `human`, or any value but `acceptance` is `human`. `makiba status` and `makiba range approve` print `makibad`'s, as it recorded it at start, and the value of their own shell beside it when the two differ (Issue 383); the stage prints `makibad`'s from `/proc` after `up`. The stage refuses to go on when this shell holds a value that is not `human`, and says the one line that clears it: `unset MAKIBA_MERGE_APPROVAL_MODE`.
+Where it is set: for a project with no setting of its own, the environment variable `MAKIBA_MERGE_APPROVAL_MODE`, read by `makibad` from its own environment before every answer of the gate (`src/daemon/gate.rs`), which `makiba up` passes on from the shell that runs it. Unset, `human`, or any value but `acceptance` is `human`. A project's own setting (`makiba config set merge_approval_mode human|acceptance --project <slug>`) wins over the variable, and nothing takes a project back to following it. `makiba status` and `makiba range approve` print `makibad`'s, as it recorded it at start, and the value of their own shell beside it when the two differ (Issue 383); for a project with a setting they print that setting instead (`status` under the project's row). The stage prints `makibad`'s from `/proc` after `up`. The stage refuses to go on when this shell holds a value that is not `human`, and says the one line that clears it: `unset MAKIBA_MERGE_APPROVAL_MODE`; it also refuses, before it stops anything and after `up`, while a project is set to `acceptance`, and says the line that sets it to `human`.
 
 The change to `acceptance` is the owner's, and it is this one line, typed when nothing is in work:
 
@@ -245,7 +245,7 @@ The change to `acceptance` is the owner's, and it is this one line, typed when n
 makiba down --secretary && MAKIBA_MERGE_APPROVAL_MODE=acceptance makiba up
 ```
 
-A range approved under `human` does not widen when the mode changes: it needs its own approval again (`range` records the mode it was approved under).
+This changes only projects with no setting; a project set to `human` changes with `makiba config set merge_approval_mode acceptance --project <slug>`. A range approved under `human` does not widen when the mode changes: it needs its own approval again (`range` records the mode it was approved under).
 
 ### 11.5 The record for Issue 51
 
