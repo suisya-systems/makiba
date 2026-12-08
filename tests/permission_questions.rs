@@ -41,15 +41,15 @@ const RECOGNIZED_JA: [&str; 5] = [
 ];
 const UNKNOWN_EN: [&str; 5] = [
     "A worker shows a permission request that makiba does not recognize (task r1-5). A yes or no here does not answer it: read the whole request in that worker's terminal and answer it there yourself.",
-    "Nothing is pressed. Your yes only goes to the worker as a message; this question leaves your list and the request stays.",
-    "Nothing is pressed, the same as yes. This question leaves your list and the worker keeps waiting.",
+    "Not accepted: nothing is pressed or sent. This question stays until the worker no longer waits on the request.",
+    "Not accepted, the same as yes.",
     "Give neither answer here.",
     "makiba presses a key only for a request it recognizes.",
 ];
 const UNKNOWN_JA: [&str; 5] = [
     "\u{4f5c}\u{696d}\u{8005}\u{306e}\u{7aef}\u{672b}\u{306b}\u{3001}makiba \u{304c}\u{5bfe}\u{5fdc}\u{3057}\u{3066}\u{3044}\u{306a}\u{3044}\u{5f62}\u{306e}\u{8a31}\u{53ef}\u{306e}\u{78ba}\u{8a8d}\u{304c}\u{51fa}\u{3066}\u{3044}\u{307e}\u{3059}\u{ff08}\u{30bf}\u{30b9}\u{30af} r1-5\u{ff09}\u{3002}\u{3053}\u{3053}\u{3067}\u{300c}\u{306f}\u{3044}\u{300d}\u{300c}\u{3044}\u{3044}\u{3048}\u{300d}\u{3092}\u{7b54}\u{3048}\u{3066}\u{3082}\u{3001}\u{78ba}\u{8a8d}\u{3078}\u{306e}\u{56de}\u{7b54}\u{306b}\u{306f}\u{306a}\u{308a}\u{307e}\u{305b}\u{3093}\u{3002}\u{305d}\u{306e}\u{4f5c}\u{696d}\u{8005}\u{306e}\u{7aef}\u{672b}\u{3067}\u{5168}\u{6587}\u{3092}\u{8aad}\u{307f}\u{3001}\u{305d}\u{3053}\u{3067}\u{3054}\u{81ea}\u{8eab}\u{3067}\u{7b54}\u{3048}\u{3066}\u{304f}\u{3060}\u{3055}\u{3044}\u{3002}",
-    "\u{4f55}\u{3082}\u{62bc}\u{3055}\u{308c}\u{307e}\u{305b}\u{3093}\u{3002}\u{56de}\u{7b54}\u{306f}\u{4f5c}\u{696d}\u{8005}\u{3078}\u{306e}\u{30e1}\u{30c3}\u{30bb}\u{30fc}\u{30b8}\u{306b}\u{306a}\u{308b}\u{3060}\u{3051}\u{3067}\u{3001}\u{3053}\u{306e}\u{8cea}\u{554f}\u{306f}\u{4e00}\u{89a7}\u{304b}\u{3089}\u{6d88}\u{3048}\u{3001}\u{78ba}\u{8a8d}\u{306f}\u{6b8b}\u{308a}\u{307e}\u{3059}\u{3002}",
-    "\u{300c}\u{306f}\u{3044}\u{300d}\u{3068}\u{540c}\u{3058}\u{3067}\u{3001}\u{4f55}\u{3082}\u{62bc}\u{3055}\u{308c}\u{307e}\u{305b}\u{3093}\u{3002}\u{3053}\u{306e}\u{8cea}\u{554f}\u{306f}\u{4e00}\u{89a7}\u{304b}\u{3089}\u{6d88}\u{3048}\u{3001}\u{4f5c}\u{696d}\u{8005}\u{306f}\u{5f85}\u{3061}\u{7d9a}\u{3051}\u{307e}\u{3059}\u{3002}",
+    "\u{53d7}\u{3051}\u{4ed8}\u{3051}\u{307e}\u{305b}\u{3093}\u{3002}\u{4f55}\u{3082}\u{62bc}\u{3055}\u{308c}\u{305a}\u{3001}\u{4f55}\u{3082}\u{9001}\u{3089}\u{308c}\u{307e}\u{305b}\u{3093}\u{3002}\u{3053}\u{306e}\u{8cea}\u{554f}\u{306f}\u{3001}\u{4f5c}\u{696d}\u{8005}\u{304c}\u{305d}\u{306e}\u{78ba}\u{8a8d}\u{3067}\u{5f85}\u{305f}\u{306a}\u{304f}\u{306a}\u{308b}\u{307e}\u{3067}\u{4e00}\u{89a7}\u{306b}\u{6b8b}\u{308a}\u{307e}\u{3059}\u{3002}",
+    "\u{300c}\u{306f}\u{3044}\u{300d}\u{3068}\u{540c}\u{3058}\u{3067}\u{3001}\u{53d7}\u{3051}\u{4ed8}\u{3051}\u{307e}\u{305b}\u{3093}\u{3002}",
     "\u{3053}\u{3053}\u{3067}\u{306f}\u{3001}\u{3069}\u{3061}\u{3089}\u{3082}\u{7b54}\u{3048}\u{306a}\u{3044}\u{3067}\u{304f}\u{3060}\u{3055}\u{3044}\u{3002}",
     "makiba \u{304c}\u{30ad}\u{30fc}\u{3092}\u{62bc}\u{3059}\u{306e}\u{306f}\u{3001}\u{5f62}\u{304c}\u{5206}\u{304b}\u{308b}\u{78ba}\u{8a8d}\u{3060}\u{3051}\u{3067}\u{3059}\u{3002}",
 ];
@@ -246,12 +246,14 @@ fn a_permission_request_is_worded_in_the_persons_language_and_shows_no_more_of_t
                     json!(format!("{} \u{b7} T", w.get("answer.kind_permission"))),
                     "{card}"
                 );
-                assert_eq!(
-                    card["lines"],
+                // Issue 1562: a request makiba does not recognize takes no yes or no.
+                let offered = if e.case == "permission_unknown" {
+                    json!({"yes": null, "no": null})
+                } else {
                     json!({"yes": format!("makiba answer {} yes", e.id),
-                           "no": format!("makiba answer {} no", e.id)}),
-                    "{card}"
-                );
+                           "no": format!("makiba answer {} no", e.id)})
+                };
+                assert_eq!(card["lines"], offered, "{card}");
             }
         }
     }

@@ -2236,7 +2236,7 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
         .get("note")
         .and_then(Value::as_str)
         .filter(|n| !n.is_empty());
-    let row: Option<(String, String, Option<String>, String, bool)> = w
+    let row: Option<(String, String, Option<String>, String, bool, bool)> = w
         .conn()
         .query_row(
             "SELECT p.kind, p.status, r.task_id, p.question,
@@ -2245,14 +2245,24 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
                     OR (p.run_id IS NULL
                         AND coalesce(json_extract(p.context_json, '$.by') = ?2
                                      OR json_extract(p.context_json, '$.stop_line') = 'auto_mode',
-                                     0))
+                                     0)),
+                    p.prompt_text IS NOT NULL
              FROM pending p LEFT JOIN runs r ON r.id = p.run_id WHERE p.id = ?1",
             params![id, UP_BY],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()
         .map_err(internal)?;
-    let Some((kind, status, task, question, belt_stop)) = row else {
+    let Some((kind, status, task, question, belt_stop, screen)) = row else {
         return Err(refuse(
             ErrorKind::NotFound,
             format!("no pending entry {id}"),
@@ -2327,6 +2337,17 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
     };
     if kind == "prompt" {
         return Ok(None);
+    }
+    // Issue 1562: a question made from a screen is a prompt that was not recognized. An answer
+    // would press nothing and close the only entry of a request that is still shown.
+    if screen {
+        return Err(refuse(
+            ErrorKind::Denied,
+            format!(
+                "pending entry {id} is a permission prompt makiba does not recognize, so it takes no yes or no"
+            ),
+            "answer the prompt in the worker's terminal; the entry is withdrawn once the worker is no longer blocked on it",
+        ));
     }
     Ok(Some(Question {
         id,
