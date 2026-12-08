@@ -174,8 +174,10 @@ fn read_tree(dir: &Path, prefix: &str, files: &mut BTreeMap<String, Vec<u8>>) ->
 /// path, `path NUL length NUL bytes` of each role's `rules.md` as placed, every file under the
 /// placed skills folder (a skill removed from `skills/` that stays placed included) and each
 /// role's `settings.json`, which is placed only merged into a launch's settings. A file not placed
-/// yet counts as the binary would place it.
-pub fn rules_version() -> io::Result<String> {
+/// yet counts as the binary would place it. For `launched`, the role of the launch whose settings
+/// file is `settings`, its `settings.json` is the one kept when those settings were prepared, which
+/// another binary may have done; settings with none kept are an error.
+pub fn rules_version(launched: Role, settings: &Path) -> io::Result<String> {
     use sha2::{Digest, Sha256};
     let mut files: BTreeMap<String, Vec<u8>> = SKILLS
         .iter()
@@ -186,7 +188,7 @@ pub fn rules_version() -> io::Result<String> {
         ("secretary", Role::Secretary),
         ("worker", Role::Worker),
     ] {
-        let Some((rules, settings)) = role_files(role) else {
+        let Some((rules, template)) = role_files(role) else {
             continue;
         };
         let rules = match std::fs::read(rules_path(role)) {
@@ -194,7 +196,13 @@ pub fn rules_version() -> io::Result<String> {
             read => read?,
         };
         files.insert(format!("roles/{name}/rules.md"), rules);
-        files.insert(format!("roles/{name}/settings.json"), settings.into());
+        let template = match std::fs::read(settings.with_extension("template")) {
+            _ if role != launched => template.into(),
+            // No settings, so none were prepared by another binary.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !settings.exists() => template.into(),
+            kept => kept?,
+        };
+        files.insert(format!("roles/{name}/settings.json"), template);
     }
     read_tree(&plugin_dir().join("skills"), "skills", &mut files)?;
     let mut hash = Sha256::new();
@@ -446,7 +454,12 @@ fn write_sandbox_settings(path: &Path, task: &TaskSettings) -> io::Result<()> {
             GITHUB_HOSTS.iter().map(|h| h.to_string()).collect(),
         );
     }
-    std::fs::write(path, format!("{settings}\n"))
+    std::fs::write(path, format!("{settings}\n"))?;
+    // The role's settings these were written on, for `rules_version` (Issue 1634).
+    match task.role.and_then(role_files) {
+        Some((_, template)) => std::fs::write(path.with_extension("template"), template),
+        None => Ok(()),
+    }
 }
 
 /// The variables naming a launch's own temporary folder (Issue 243): the commands' and Claude

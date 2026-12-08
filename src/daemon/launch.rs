@@ -50,6 +50,7 @@ use crate::db::writer::{NewEvent, StateWriter};
 use crate::spec::{self, TAG_KEY, TAG_ORG, TAG_ROLE, TAG_SPAWN, TAG_TASK_ID};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -336,7 +337,7 @@ impl Launch {
                     {
                         more.insert("priority".into(), p);
                     }
-                    if let Some(v) = self.started_rules(&row) {
+                    if let Some(v) = self.started_rules(w, &row)? {
                         more.insert("rules".into(), v.into());
                     }
                     if record_with(w, &row, Some(more.into()))? {
@@ -375,30 +376,44 @@ impl Launch {
         self.pending.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Where the version of the rules a launch was started with is kept until its record (Issue
-    /// 1634): beside its settings file, outside every agent's write surface.
-    fn rules_file(&self, row: &Row) -> PathBuf {
-        settings_file(&self.settings, row.task.as_deref(), &row.role, &row.spawn)
-            .with_extension("rules")
-    }
-
-    /// Keep the version of the rules as placed for the start of `row` that follows. A failure
-    /// records no version and holds no launch.
-    fn keep_rules(&self, row: &Row) {
-        let kept = agents::rules_version()
-            .and_then(|v| std::fs::write(self.rules_file(row), format!("{} {v}", row.spawn)));
+    /// Add the version of the rules as placed, for the attempt about to start `row` with the key
+    /// hashed `key`, to the file beside its settings, outside every agent's write surface (Issue
+    /// 1634). One line per attempt, so none replaces another's. A failure records no version and
+    /// holds no launch.
+    fn keep_rules(&self, row: &Row, role: Role, key: &str) {
+        let settings = settings_file(&self.settings, row.task.as_deref(), &row.role, &row.spawn);
+        let kept = agents::rules_version(role, &settings).and_then(|v| {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(settings.with_extension("rules"))?
+                // The newline first: a line cut short before does not take this one with it.
+                .write_all(format!("\n{key} {v}").as_bytes())
+        });
         if let Err(e) = kept {
             let name = row.name();
             eprintln!("makibad: the version of the rules of {name} is not recorded: {e}");
         }
     }
 
-    /// The version kept for this launch, also by a process that started it and died: `None` when
-    /// its start kept none.
-    fn started_rules(&self, row: &Row) -> Option<String> {
-        let kept = std::fs::read_to_string(self.rules_file(row)).ok()?;
-        let (spawn, version) = kept.split_once(' ')?;
-        (spawn == row.spawn).then(|| version.to_string())
+    /// The version kept by the attempt that started the terminal of `row`, found by its key, the
+    /// one of the launch not revoked: also when a process that died made it. `None` when that
+    /// attempt kept none, or the key is not one.
+    fn started_rules(&self, w: &StateWriter, row: &Row) -> Result<Option<String>> {
+        let keys: Vec<String> = w
+            .conn()
+            .prepare("SELECT key_sha256 FROM agents WHERE spawn_id = ?1 AND revoked_at IS NULL")?
+            .query_map([&row.spawn], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        let [key] = &keys[..] else { return Ok(None) };
+        let path = settings_file(&self.settings, row.task.as_deref(), &row.role, &row.spawn)
+            .with_extension("rules");
+        let kept = std::fs::read_to_string(path).unwrap_or_default();
+        Ok(kept
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .find(|(k, v)| k == key && v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|(_, v)| v.to_string()))
     }
 
     /// The launch spec of `row` with `token` in its argv (spec sections 4, 6.3, 6.4).
@@ -606,7 +621,7 @@ impl Launch {
         };
         let hash = super::door::sha256_hex(&token);
         // After the skills are placed and before the terminal exists.
-        self.keep_rules(row);
+        self.keep_rules(row, agent_role, &hash);
         match base.launch(&self.spec(row, agent_role, &*agent, token)) {
             Ok(_) => {
                 // The child carries this key: the ones a dead process left are dead keys.
