@@ -18,7 +18,6 @@ scripts/
 tools/
 roles/
 skills/
-docs/design/lines.md
 tests/common/
 
 # Keys, the sandbox, settings, hooks, the database, the command line
@@ -335,6 +334,7 @@ tests/hand_merge_order_1574.rs
 tests/hand_merge_request_1447.rs
 tests/hand_merge_rewritten_1447.rs
 tests/owner_lift_cause_on_gate_row.rs
+tests/paused_range_card_1665.rs
 tests/pr_hand_merge.rs
 tests/pr_rerun_seen.rs
 tests/pr_rerun_watch.rs
@@ -362,6 +362,7 @@ tests/web_ui_refusals_do_not_pause.rs
 tests/web_ui_test_only_edits.rs
 # The push, the pull request, the review and design approval
 tests/design_auto_approval.rs
+tests/design_rounds_1651.rs
 tests/phase_safety_names_1535.rs
 tests/pr_before_ci_review.rs
 tests/pr_head_branch_github.rs
@@ -377,6 +378,7 @@ tests/push_test_commit.rs
 tests/review_allowance_old_row.rs
 tests/review_answer_turn.rs
 tests/review_base.rs
+tests/review_cap_1394.rs
 tests/review_design_note.rs
 tests/review_design_note_floor.rs
 tests/review_design_note_paths.rs
@@ -398,7 +400,6 @@ tests/sandbox_stubs_hidden.rs
 tests/stage_guard.rs
 tests/worktree_snapshot_review.rs
 # CI's own workflows and checks
-tests/test_check_incidents.py
 tests/test_ci_acceptance_approval.py
 tests/test_ci_acceptance_failed_reads.py
 tests/test_ci_checkout_credentials.py
