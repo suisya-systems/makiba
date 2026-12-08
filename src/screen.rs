@@ -19,6 +19,7 @@ use crate::daemon::language;
 use crate::daemon::prwatch::parse_time;
 pub use crate::words::Words;
 use serde_json::{Map, Value, json};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 
 /// The version of the JSON `makiba screen` prints (Issue 939): every output carries it as
@@ -251,6 +252,8 @@ struct Ctx<'a> {
     now: i64,
     w: &'a Words,
     projects: Vec<(String, Option<String>)>,
+    /// The ids of the entries another entry of their pull request stands for (`left_out`).
+    left_out: HashSet<i64>,
 }
 
 impl<'a> Ctx<'a> {
@@ -293,6 +296,13 @@ impl<'a> Ctx<'a> {
         arr(&self.st["pending"])
             .iter()
             .find(|p| p["task_id"] == task && p["status"] == "escalated")
+    }
+
+    /// Whether the entry `p` has a card of its own (Issue 1681).
+    fn drawn(&self, p: &Value) -> bool {
+        p["id"]
+            .as_i64()
+            .is_none_or(|id| !self.left_out.contains(&id))
     }
 
     fn launch_failed(&self, task: &str) -> bool {
@@ -410,6 +420,7 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
         now: now_ms,
         w: words,
         projects,
+        left_out: left_out(status),
     };
     let (band, failures) = failures(&c);
     let (ranges, others, others_more) = ranges(&c);
@@ -914,7 +925,7 @@ fn offer_resume(c: &Ctx, entry: &mut Value, p: &Value) {
 fn answers(c: &Ctx) -> Value {
     let mut entries: Vec<&Value> = arr(&c.st["pending"])
         .iter()
-        .filter(|p| p["status"] == "escalated" && !is_hand(p))
+        .filter(|p| p["status"] == "escalated" && !is_hand(p) && c.drawn(p))
         .collect();
     entries.sort_by_key(|p| {
         (
@@ -1008,9 +1019,51 @@ fn is_merge(p: &Value) -> bool {
     p["kind"] == "merge" && p["status"] == "open" && p["id"].is_i64()
 }
 
+/// Issue 1681: of an entry of `pending[]` that asks the person about landing a pull request, that
+/// pull request (repository in lower case, number) and the entry's rank among those of it, the
+/// first the lowest: a hand-merge request; a refusal of the gate; a merge to approve, whose yes
+/// lands it; a stop about its tests; a read of GitHub that failed. `None` for every other entry.
+fn landing(p: &Value) -> Option<((String, i64), u8)> {
+    let m = &p["merge"];
+    if is_hand(p) || is_merge(p) {
+        let pr = (str_of(&m["repo"])?.to_ascii_lowercase(), m["pr"].as_i64()?);
+        let rank = if is_hand(p) { 0 } else { 2 };
+        return (is_merge(p) || p["status"] == "escalated").then_some((pr, rank));
+    }
+    // Only a stop makibad wrote has a case (`pending::PendingContext::own`).
+    let fixed = &p["plain"]["fixed"];
+    let rank = match str_of(&fixed["case"])? {
+        "gate" | "gate_pass" | "language" => 1,
+        "tests" | "test_files" => 3,
+        "gate_read" => 4,
+        _ => return None,
+    };
+    let (repo, number) = str_of(&fixed["pr"])?.rsplit_once('#')?;
+    let pr = (repo.to_ascii_lowercase(), number.parse().ok()?);
+    (p["status"] == "escalated").then_some((pr, rank))
+}
+
+/// Issue 1681: one pull request waiting for the person is one card. The ids of the entries that
+/// have none: all of a pull request's (`landing`) but the one of the lowest rank, the newest of it.
+fn left_out(status: &Value) -> HashSet<i64> {
+    let mut entries: Vec<((String, i64), u8, Reverse<i64>)> = arr(&status["pending"])
+        .iter()
+        .filter_map(|p| {
+            let (pr, rank) = landing(p)?;
+            Some((pr, rank, Reverse(p["id"].as_i64()?)))
+        })
+        .collect();
+    entries.sort();
+    entries
+        .windows(2)
+        .filter(|w| w[0].0 == w[1].0)
+        .map(|w| w[1].2.0)
+        .collect()
+}
+
 /// What waits for the person, in `project` or (with none given) in all of them, and the projects
 /// it is in: the escalated entries of `pending[]`, the merges to approve (Issue 1474) and the
-/// proposed ranges (Issue 1464). A pull request both to approve and to merge by hand is one.
+/// proposed ranges (Issue 1464). The entries of one pull request (`landing`) are one.
 fn waiting(c: &Ctx, project: Option<&str>) -> (usize, Vec<String>) {
     let here = |p: &Option<String>| project.is_none() || p.as_deref() == project;
     let entries: Vec<(&Value, Option<String>)> = arr(&c.st["pending"])
@@ -1022,13 +1075,7 @@ fn waiting(c: &Ctx, project: Option<&str>) -> (usize, Vec<String>) {
     let mut prs = HashSet::new();
     let count = entries
         .iter()
-        .filter(|(p, _)| {
-            let m = &p["merge"];
-            match (str_of(&m["repo"]), m["pr"].as_i64()) {
-                (Some(repo), Some(pr)) => prs.insert((repo.to_ascii_lowercase(), pr)),
-                _ => true,
-            }
-        })
+        .filter(|(p, _)| landing(p).is_none_or(|(pr, _)| prs.insert(pr)))
         .count();
     let proposed: Vec<Option<String>> = arr(&c.st["ranges"])
         .iter()
@@ -1061,7 +1108,7 @@ fn waiting(c: &Ctx, project: Option<&str>) -> (usize, Vec<String>) {
 fn merges(c: &Ctx) -> Value {
     let mut entries: Vec<&Value> = arr(&c.st["pending"])
         .iter()
-        .filter(|p| is_merge(p))
+        .filter(|p| is_merge(p) && c.drawn(p))
         .collect();
     entries.sort_by_key(|p| {
         (
@@ -1209,7 +1256,7 @@ fn is_hand(p: &Value) -> bool {
 fn hand_merges(c: &Ctx) -> Vec<Value> {
     let mut entries: Vec<&Value> = arr(&c.st["pending"])
         .iter()
-        .filter(|p| p["status"] == "escalated" && is_hand(p))
+        .filter(|p| p["status"] == "escalated" && is_hand(p) && c.drawn(p))
         .collect();
     entries.sort_by_key(|p| {
         (
@@ -1578,7 +1625,13 @@ fn failures(c: &Ctx) -> (Value, Value) {
                 up["key"] = json!("act.up");
                 controls.push(up);
             } else {
-                if let Some(p) = pending {
+                // Issue 1681: only a question with a card can be shown.
+                let card = task.as_deref().and_then(|t| {
+                    arr(&c.st["pending"])
+                        .iter()
+                        .find(|p| p["task_id"] == t && p["status"] == "escalated" && c.drawn(p))
+                });
+                if let Some(p) = card {
                     let mut show = control(c, "act.show_question", Value::Null);
                     show["pending_id"] = p["id"].clone();
                     controls.push(show);

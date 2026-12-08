@@ -150,12 +150,14 @@ impl Org {
                 .unwrap();
             w.conn().last_insert_rowid()
         };
+        let question = add("question", "escalated", json!({}));
         (
-            add("question", "escalated", json!({})),
+            question,
             add(
                 "merge",
                 "open",
-                json!({"repo": "acme/widget", "pr": 5, "head": "a".repeat(40),
+                // A pull request of its own: the entries of one are one card (Issue 1681).
+                json!({"repo": "acme/widget", "pr": question, "head": "a".repeat(40),
                        "method": "squash", "reason": "passed", "warnings": []}),
             ),
         )
