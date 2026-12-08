@@ -26,7 +26,7 @@ To run it on your own repository, follow [Start on your own repository](docs/sta
 
 ## The screen
 
-makiba has a screen for you: [makiba-screen](https://github.com/suisya-systems/makiba-screen), a mod of herdr-app. It shows what waits for you, the approved work and how far each Issue is, the pull requests, the failures, the Issues that could start, and your conversation with the secretary. On it you can answer a question, approve a range, a merge or a prepared repository, ask the secretary to take up an Issue, talk with the secretary and update makiba. makiba works without it. Its README holds the install steps.
+makiba has a screen for you: [makiba-screen](https://github.com/suisya-systems/makiba-screen), a mod of [herdr-app](https://github.com/herdrdev/herdr-app). It shows what waits for your answer, the merges and ranges, the Issues ready to start, task history and the secretary's terminal. On your press, and only then, it can answer a question, approve a range or a merge, register a proposed repository, send the secretary a request, resume a paused range, and restart or update makiba. makiba works without it. Its README holds the install steps: they have been tried for herdr-app on Windows with makiba in WSL; the Linux and macOS steps have not been tried on a real host.
 
 ## Reading on
 

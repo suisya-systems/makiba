@@ -54,15 +54,16 @@ makiba status
 
 ### The screen
 
-makiba also has a screen for you: [makiba-screen](https://github.com/suisya-systems/makiba-screen), a mod of herdr-app. It is optional, and its README holds the install steps. It shows:
+makiba also has a screen for you: [makiba-screen](https://github.com/suisya-systems/makiba-screen), a mod of [herdr-app](https://github.com/herdrdev/herdr-app). It is optional. It shows, among other things:
 
-- what waits for your answer or approval;
-- the approved work (your ranges) and how far each Issue is;
-- the pull requests, the failures, the one-off tasks and a task's history;
-- the Issues that could start, and those not ready yet;
-- your conversation with the secretary.
+- what waits for your answer, and the merges that wait for you;
+- your ranges, and the Issues ready to start;
+- a task's history, and each project's phase and the landings you have not seen;
+- the secretary, with a panel under the screen that shows its terminal.
 
-On it you can answer a question, approve a range, a merge or a prepared repository (section 4), ask the secretary to take up an Issue, talk with the secretary, and update makiba. The rest of this page does not need it: it gives the commands for your shell.
+It acts only on your press. You can then answer a pending entry yes or no, with a note if you like; approve a proposed range or a pending merge, by typing its id; register a proposed repository (section 4); ask the secretary to look, to discuss, to change a range or to start an Issue; resume a paused range; restart makiba or update it to the latest release; and mark a project's landings as seen. For a merge you do by hand, it opens the pull request's page on GitHub.
+
+Its README holds the install steps. They have been tried for herdr-app on Windows with makiba in WSL. The steps for Linux and macOS have not been tried on a real host, and how to set up the conversation panel there is not established. The rest of this page does not need the screen: it gives the commands for your shell.
 
 ## 4. Prepare and register your repository
 
