@@ -8236,6 +8236,25 @@ fn hand_refusal(id: i64, c: &PendingContext) -> DoorError {
     )
 }
 
+/// Whether a hand-merge request for `repo#pr` at `head` waits for the person (Issue 1589: the PR
+/// watch then updates that head only on a conflict, where its base has a merge queue).
+pub(super) fn hand_requested(
+    c: &Connection,
+    repo: &str,
+    pr: i64,
+    head: &str,
+) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pending WHERE status = 'escalated' AND kind = 'merge'
+           AND json_extract(context_json, '$.hand') = 1
+           AND lower(json_extract(context_json, '$.repo')) = lower(?1)
+           AND json_extract(context_json, '$.pr') = ?2
+           AND lower(json_extract(context_json, '$.head')) = lower(?3))",
+        params![repo, pr, head],
+        |r| r.get(0),
+    )
+}
+
 /// The hand-merge requests that wait for the person (Issue 1447), oldest first.
 fn hand_merges(w: &StateWriter) -> rusqlite::Result<Vec<MergeEntry>> {
     let mut st = w.conn().prepare(
