@@ -6233,6 +6233,81 @@ fn open_others(c: &Connection, repo: &str, pr: i64) -> rusqlite::Result<Vec<Open
         .collect())
 }
 
+/// Issue 1663: whether a `merge_order` refusal of `repo#pr` passes by itself once other pull
+/// requests land: it waits only for open pull requests that do not hold it in return. They hold
+/// each other, and the person is asked, when one it waits for may add a check too, or when this
+/// pull request is reached from one it waits for through the orders the person set and the waits
+/// the gate recorded last at each one's head. A read refused on what it answered, and an order
+/// after an Issue or after a pull request that is not open, are asked as well.
+fn order_waits(
+    w: &StateWriter,
+    repo: &str,
+    pr: i64,
+    order: &super::gate::MergeOrder,
+    open: &[OpenPr],
+) -> rusqlite::Result<bool> {
+    let is_open = |n: i64| open.iter().any(|o| o.pr == n);
+    if order.not_read.len() != order.unavailable.len()
+        || order.waits_for.iter().any(|x| x.check_adding)
+        || order
+            .after
+            .iter()
+            .any(|o| o.after != "pr" || !is_open(o.number))
+    {
+        return Ok(false);
+    }
+    let mut next: Vec<i64> = order
+        .waits_for
+        .iter()
+        .map(|x| x.pr)
+        .chain(order.not_read.iter().map(|x| x.0))
+        .chain(order.after.iter().map(|o| o.number))
+        .collect();
+    if next.is_empty() {
+        return Ok(false);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(n) = next.pop() {
+        if n == pr {
+            return Ok(false);
+        }
+        if !seen.insert(n) || !is_open(n) {
+            continue;
+        }
+        next.extend(
+            super::gate::person_orders(w.conn(), repo, n)?
+                .iter()
+                .filter(|o| !o.landed && o.after == "pr")
+                .map(|o| o.number),
+        );
+        let head = super::belt::recorded_head(w, repo, n)
+            .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
+        let last: Option<String> = w
+            .conn()
+            .query_row(
+                "SELECT payload_json FROM events WHERE kind = 'acceptance_gate'
+                   AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+                   AND json_extract(payload_json, '$.pr') = ?2
+                   AND json_extract(payload_json, '$.head') = ?3
+                 ORDER BY id DESC LIMIT 1",
+                params![repo, n, head],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let last: Value = last
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        next.extend(
+            last["merge_order"]["waits_for"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x["pr"].as_i64()),
+        );
+    }
+    Ok(true)
+}
+
 fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<GateRows> {
     let c = w.conn();
     let ci = ci_rows(c, repo, pr)?;
@@ -7806,6 +7881,18 @@ impl Door {
                 warnings.push(line);
             }
         }
+        // Issue 1663: a refusal that passes by itself once other pull requests land is asked of
+        // nobody: no stop, no count toward the pause, and makibad asks again.
+        let waits = !allow
+            && verdict == "merge_order"
+            && (language.is_empty() || language_ok.is_some())
+            && match order_waits(w, &repo, pr, &order, &now.others) {
+                Ok(yes) => yes,
+                Err(e) => {
+                    let _ = w.rollback();
+                    return Err(internal(e));
+                }
+            };
         // Every answer is a record: a refusal decided before the git checks too (no base, no
         // manifest: it is never the PR's pin).
         let mut payload = match &event {
@@ -7892,6 +7979,9 @@ impl Door {
                         }))
                         .collect::<Vec<_>>()
                 );
+            }
+            if waits {
+                payload["merge_order"]["waits"] = json!(true);
             }
         }
         if let Some(t) = &now.task {
@@ -8018,7 +8108,7 @@ impl Door {
                 }
             }
         }
-        if let Some(t) = now.task.as_deref().filter(|_| range.is_some())
+        if let Some(t) = now.task.as_deref().filter(|_| range.is_some() && !waits)
             && (!allow || !stop_edited.is_empty() || !stop_lists.is_empty())
         {
             let stop = super::belt::GateStop {
@@ -8060,15 +8150,16 @@ impl Door {
             }
         }
         // An allowance of a head refused before: its gate stop is withdrawn with this verdict, and
-        // its tests stop too when no edited test is reported any more.
-        if allow
+        // its tests stop too when no edited test is reported any more. Issue 1663: a refusal that
+        // waits by itself withdraws the gate stop too, whose reason it no longer gives.
+        if (allow || waits)
             && range.is_some()
             && let Err(e) = super::belt::gate_allowed(
                 w,
                 &repo,
                 pr,
                 &head,
-                stop_edited.is_empty() && stop_lists.is_empty(),
+                allow && stop_edited.is_empty() && stop_lists.is_empty(),
             )
         {
             let _ = w.rollback();
@@ -8095,6 +8186,9 @@ impl Door {
         }
         if let Some(event) = pass_waits {
             answer["pass"] = json!(event);
+        }
+        if waits {
+            answer["waits"] = json!(true);
         }
         Ok(Judged {
             answer,
@@ -9641,7 +9735,12 @@ fn auto_still_waits(
     pr: i64,
     head: &str,
 ) -> Result<(), DoorError> {
-    let Some(wt) = super::auto_merge::waiting(w.conn(), repo, pr, head).map_err(internal)? else {
+    // Issue 1663: after a merge-order wait, read from that wait's record, not the one this
+    // request's gate has just written.
+    let after_gate = args["auto"]["after_gate"].as_i64();
+    let Some(wt) =
+        super::auto_merge::waiting(w.conn(), repo, pr, head, after_gate).map_err(internal)?
+    else {
         return Err(refuse(
             ErrorKind::Conflict,
             format!(
@@ -9816,10 +9915,19 @@ impl Door {
                 return if auto { Err(e) } else { fail(&w, Err(e)) };
             }
         };
+        // Issue 1663: makibad's request after a merge-order wait that GitHub could not be read
+        // for records nothing, so the head still waits and is asked again.
+        if auto && args["auto"]["after_gate"].is_i64() && j.verdict == "unavailable" {
+            let _ = w.rollback();
+            return Err(refuse(ErrorKind::Conflict, j.reason, ""));
+        }
         if !j.allow {
             let (status, recorded) = merge_refusal(&j.verdict);
             let mut answer = json!({"status": status, "verdict": j.verdict, "allow": false, "reason": j.reason,
                                     "mode": j.mode, "repo": repo, "pr": pr, "head": head});
+            if let Some(waits) = j.answer.get("waits") {
+                answer["waits"] = waits.clone();
+            }
             if let Some(rv) = &j.review {
                 answer["review"] = rv.clone();
             }
@@ -9988,12 +10096,7 @@ impl Door {
     pub fn merge_by_makibad(&self, repo: &str, pr: i64, head: &str, auto: Value) -> Response {
         let args = json!({"action": "request", "repo": repo, "pr": pr, "head": head,
                           "method": "squash", "auto": auto});
-        let idem = format!(
-            "{}{}#{pr}@{}",
-            super::auto_merge::IDEM_PREFIX,
-            repo.to_ascii_lowercase(),
-            head.to_ascii_lowercase()
-        );
+        let idem = super::auto_merge::idem(repo, pr, head, args["auto"]["after_gate"].as_i64());
         let w = self.writer();
         self.merge(w, "makibad", Role::Secretary, &args, Some(&idem), true)
     }
