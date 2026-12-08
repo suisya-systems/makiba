@@ -5,8 +5,9 @@
 //! the conversation language's to the secretary's, with the projects whose artifact language is not
 //! English, and the project's artifact language (default `en`) to a worker's.
 //!
-//! Issue 1532: the words of an Issue, a title and a summary the secretary writes for the person in
-//! the conversation language where the project's artifact language is another one. They are the
+//! Issue 1532: the words of an Issue, a title and a summary for the person in the conversation
+//! language where the project's artifact language is another one. `makibad` has a light model
+//! write them (Issue 1569, `translate`); the secretary writes them only to correct them. They are the
 //! newest `issue_words_set` event of their (repository, Issue, language). Only what the person
 //! reads shows them, and only for the title they were written for; no rule, brief or gate does.
 
@@ -227,7 +228,7 @@ fn one_line<'a>(item: &'a Value, name: &str) -> Result<&'a str, DoorError> {
 }
 
 /// The payload of one item of `range` `words`, checked.
-fn words_of(item: &Value, repo: &str, language: &str) -> Result<Value, DoorError> {
+pub(super) fn words_of(item: &Value, repo: &str, language: &str) -> Result<Value, DoorError> {
     let issue = item["issue"]
         .as_i64()
         .filter(|n| *n > 0)
@@ -326,6 +327,60 @@ fn recorded_titles(
     project: i64,
     repo: &str,
 ) -> rusqlite::Result<BTreeMap<i64, String>> {
+    let read = read_titles(c, project, repo, &["candidates"])?;
+    Ok(read.into_iter().map(|(_, n, t)| (n, t)).collect())
+}
+
+/// The Issues of `project` that `status` names with a title (Issue 1569), each with the one title
+/// it is given words for and the event that read it: the candidates and left-out Issues of the
+/// newest scan and the candidates of the ranges not ended, the title read last; for an Issue none
+/// of those has, the Issue's title of a run not closed, with the event 0. That title is the one a
+/// pending entry shows (`pending[].issue`): a range's run's own, else the one its dispatch read
+/// (a one-off task's own title may differ from the Issue's), else the run's.
+pub(super) fn named_titles(
+    c: &Connection,
+    project: i64,
+    slug: &str,
+    repo: &str,
+) -> rusqlite::Result<BTreeMap<i64, (i64, String)>> {
+    let mut st = c.prepare(
+        "SELECT CASE WHEN r.range_id IS NOT NULL THEN r.title ELSE COALESCE(
+                  (SELECT json_extract(e.payload_json, '$.issue_title') FROM events e
+                   WHERE e.run_id = r.id AND e.kind = 'delegate_sent' ORDER BY e.id LIMIT 1),
+                  r.title) END,
+                r.issue_refs FROM runs r
+         WHERE r.project_id = ?1 AND r.status NOT IN ('completed', 'abandoned') ORDER BY r.id",
+    )?;
+    let runs: Vec<(Option<String>, Option<String>)> = st
+        .query_map([project], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut all = BTreeMap::new();
+    for (title, refs) in runs {
+        // The Issue of a run, as `status` reads it: the first `<project>#<N>` of its refs.
+        let refs: Vec<String> =
+            serde_json::from_str(refs.as_deref().unwrap_or_default()).unwrap_or_default();
+        let issue = refs.iter().find_map(|r| {
+            let (s, n) = r.rsplit_once('#')?;
+            (s == slug).then(|| n.parse::<i64>().ok()).flatten()
+        });
+        if let (Some(n), Some(t)) = (issue, title.filter(|t| !t.trim().is_empty())) {
+            all.insert(n, (0, t));
+        }
+    }
+    for (read, n, t) in read_titles(c, project, repo, &["candidates", "left_out"])? {
+        all.insert(n, (read, t));
+    }
+    Ok(all)
+}
+
+/// (the event of the read, the Issue, its title), oldest read first: the candidates of the
+/// project's ranges not ended and the `lists` of the newest scan.
+fn read_titles(
+    c: &Connection,
+    project: i64,
+    repo: &str,
+    lists: &[&str],
+) -> rusqlite::Result<Vec<(i64, i64, String)>> {
     // (the event of the read, the Issue, its title)
     let mut st = c.prepare(
         "SELECT k.read_id, k.issue, k.title FROM range_candidates k
@@ -345,7 +400,10 @@ fn recorded_titles(
         .optional()?;
     if let Some((id, payload)) = scan {
         let scan: Value = serde_json::from_str(&payload).unwrap_or_default();
-        for k in scan["candidates"].as_array().into_iter().flatten() {
+        for k in lists
+            .iter()
+            .flat_map(|l| scan[*l].as_array().into_iter().flatten())
+        {
             if let (Some(r), Some(n), Some(t)) =
                 (k["repo"].as_str(), k["issue"].as_i64(), k["title"].as_str())
                 && r.eq_ignore_ascii_case(repo)
@@ -356,5 +414,5 @@ fn recorded_titles(
     }
     read.retain(|(_, _, t)| !t.trim().is_empty());
     read.sort();
-    Ok(read.into_iter().map(|(_, n, t)| (n, t)).collect())
+    Ok(read)
 }

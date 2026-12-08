@@ -59,6 +59,10 @@ sh install.sh
 makiba up
 ```
 
+## Issue titles in your language
+
+Where your conversation language differs from a project's, makibad sends the title and body of that project's Issues to a light model to write them in your language. `MAKIBA_WORDS_MODEL` names the model (default `haiku`); `off` turns it off. Set it where you run `makiba up`.
+
 ## Check by hand
 
 Each release's `manifest.json` lists, per target, the archive's `url` and `sha256`:
