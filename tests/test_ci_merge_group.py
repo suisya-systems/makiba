@@ -28,7 +28,7 @@ JUDGED_LINE = "ACCEPTANCE: judged at the pull request's head"
 FAIL_LINE = "ACCEPTANCE: fail"
 # The terms a condition may use: the event, `!cancelled()` and the scope job's answer.
 TOKEN = re.compile(
-    r"""\s*(?:(?P<paren>[()])|(?P<op>&&|\|\|)|(?P<cancelled>!cancelled\(\))"""
+    r"""\s*(?:(?P<paren>[()])|(?P<op>&&|\|\|)|(?P<cancelled>!cancelled\(\)|always\(\))"""
     r"""|github\.event_name\s*==\s*'(?P<event>[a-z_]+)'"""
     r"""|needs\.scope\.outputs\.test_commit\s*(?P<cmp>==|!=)\s*'true')"""
 )
@@ -44,7 +44,7 @@ def triggers(doc):
 
 def holds(cond, event, scope):
     """Whether an `if:` holds for event, with the scope job's answer scope (True: the head is its
-    test commit alone). Understood: `github.event_name == '<e>'`, `!cancelled()` (read as true),
+    test commit alone). Understood: `github.event_name == '<e>'`, `!cancelled()` and `always()` (read as true),
     `needs.scope.outputs.test_commit == 'true'` and `!= 'true'`, joined by `&&` and `||` with
     parentheses (`&&` first); anything else raises, so a condition the check cannot read is a
     problem."""

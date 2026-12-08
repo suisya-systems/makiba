@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 # The jobs that check the repository out today; each must have exactly one checkout, so the test
 # cannot pass by finding none.
-JOBS = ("scope", "tests", "real-base", "lint", "acceptance")
+JOBS = ("scope", "tests", "tests-shard", "tests-py", "real-base-shard", "lint", "acceptance")
 
 
 def is_checkout(step):
