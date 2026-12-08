@@ -437,6 +437,8 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
                                "none": empty(&one_off, "one_off.none")});
     let pull_requests_words = json!({"heading": c.w.get("tab.prs"),
                                      "none": empty(&pull_requests, "pr.none")});
+    // Issue 1594: the button that folds an entry's `summary` and `original`.
+    let summary_words = json!({"open": c.w.get("summary.open")});
     // Issue 1508: the labels and buttons of the confirmation the screen draws for a merge.
     let merges_words = json!({
         "pull_request": c.w.get("merge.confirm.pull_request"),
@@ -481,6 +483,7 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
         "one_off_words": one_off_words,
         "pull_requests": pull_requests,
         "pull_requests_words": pull_requests_words,
+        "summary_words": summary_words,
         "views": views,
         "views_words": views_words,
         "projects": projects,
@@ -1134,13 +1137,23 @@ fn hand_merges(c: &Ctx) -> Vec<Value> {
                 Some("told") | None => m["reason"].clone(),
                 Some(cause) => json!(c.w.get(&format!("hand.{cause}"))),
             };
+            let mut detail = vec![
+                json!(project),
+                p["task_id"].clone(),
+                json!(c.w.get("hand.title")),
+            ];
+            // Issue 1574: what goes first, in this screen's own language.
+            detail.extend(arr(&m["after"]).iter().filter_map(|a| {
+                let key = if a["after"] == "issue" {
+                    "pr.order.issue"
+                } else {
+                    "pr.order.pr"
+                };
+                Some(json!(c.w.fill(key, &[n(a["number"].as_i64()?)])))
+            }));
             let row = row(
                 title_of(&[&title, &name]),
-                joined(&[
-                    json!(project),
-                    p["task_id"].clone(),
-                    json!(c.w.get("hand.title")),
-                ]),
+                joined(&detail),
                 Some("needs_you"),
                 json!(c.w.get("place.needs_you")),
                 Value::Null,
