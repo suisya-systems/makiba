@@ -1002,11 +1002,18 @@ fn waiting(c: &Ctx, project: Option<&str>) -> (usize, Vec<String>) {
         .map(|r| str_of(&r["project"]).map(String::from))
         .filter(here)
         .collect();
-    let count = count + proposed.len();
+    let setups: Vec<Option<String>> = arr(&c.st["setups"])
+        .iter()
+        .filter_map(setup_to_approve)
+        .map(|slug| Some(slug.to_string()))
+        .filter(here)
+        .collect();
+    let count = count + proposed.len() + setups.len();
     let mut places: Vec<String> = entries
         .into_iter()
         .map(|(_, at)| at)
         .chain(proposed)
+        .chain(setups)
         .flatten()
         .collect();
     places.sort();
@@ -1253,6 +1260,12 @@ fn typed_control(c: &Ctx, key: &str, mut confirm: Value) -> Value {
     ctl
 }
 
+/// Issue 1629: the project name of a kept setup proposal that waits for the person's approval:
+/// one with a name that nothing blocks.
+fn setup_to_approve(s: &Value) -> Option<&str> {
+    str_of(&s["slug"]).filter(|_| s["blocked"].is_null())
+}
+
 /// Issue 1580: the kept setup proposals (`setups`, `daemon::door::setups`), each with its
 /// reasons and notes in the words' language, and its approval while it can be applied.
 fn setups(c: &Ctx) -> Vec<Value> {
@@ -1305,13 +1318,22 @@ fn setups(c: &Ctx) -> Vec<Value> {
             if let Some(why) = blocked {
                 notes.push(c.w.fill(&format!("setup.note.{why}"), &of_repo));
             }
-            let approve = slug.filter(|_| blocked.is_none()).map(|slug| {
+            let to_approve = setup_to_approve(s);
+            let approve = to_approve.map(|slug| {
                 let mut ctl = control(c, "setup.approve", Value::Null);
                 ctl["confirm"] = json!({"act": "setup", "id": slug, "read_id": read});
                 ctl
             });
-            json!({"repo": repo, "slug": slug, "read": read, "owner": owner, "hosts": hosts,
-                   "notes": notes, "approve": approve})
+            // Issue 1629: the card's tag, only while it waits for the person.
+            let row = row(
+                json!(repo),
+                json!(slug),
+                to_approve.map(|_| "needs_you"),
+                json!(c.w.get("place.needs_you")),
+                Value::Null,
+            );
+            json!({"row": row, "repo": repo, "slug": slug, "read": read, "owner": owner,
+                   "hosts": hosts, "notes": notes, "approve": approve})
         })
         .collect()
 }
