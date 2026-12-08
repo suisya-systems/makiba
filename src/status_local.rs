@@ -10,6 +10,26 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
+/// The ranges that resuming `range` replaces, from `status`'s `ranges[]`: the other active and
+/// paused ranges of its project and lane kind, each with its status, active first and then by id,
+/// as the door's `others_live` orders them. Read by `range resume`'s preview and by the screen's
+/// card (Issue 1676).
+pub fn replaced_by_resume(status: &Value, range: &Value) -> Vec<(i64, &'static str)> {
+    let mut live: Vec<(bool, i64)> = status["ranges"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["project"] == range["project"] && r["id"] != range["id"])
+        .filter(|r| r["lane"] == range["lane"])
+        .filter(|r| r["status"] == "active" || r["status"] == "paused")
+        .filter_map(|r| r["id"].as_i64().map(|n| (r["status"] != "active", n)))
+        .collect();
+    live.sort();
+    live.into_iter()
+        .map(|(paused, n)| (n, if paused { "paused" } else { "active" }))
+        .collect()
+}
+
 /// A heartbeat older than this means `makibad` is not running.
 pub const STALE: Duration = Duration::from_secs(30);
 

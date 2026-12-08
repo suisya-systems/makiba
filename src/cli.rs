@@ -1485,7 +1485,7 @@ fn resume_preview(id: i64, yes: bool) -> Result<(), Refusal> {
         .ok_or_else(|| conflict(format!("no range {id} in state.db")))?;
     let text = |k: &str| range[k].as_str().unwrap_or("-").to_string();
     println!("Range {id} of {} ({})", text("project"), text("status"));
-    println!("On resume: {}", on_resume(&status, range, id));
+    println!("On resume: {}", on_resume(&status, range));
     if yes {
         return Ok(());
     }
@@ -1502,24 +1502,14 @@ fn resume_preview(id: i64, yes: bool) -> Result<(), Refusal> {
     }
 }
 
-/// What resuming range `id` does to the project's other ranges: its other active and paused
-/// ranges are replaced, active first and then by id, as the door's `others_live` orders them.
-fn on_resume(status: &Value, range: &Value, id: i64) -> String {
-    let mut live: Vec<(bool, i64)> = status["ranges"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|r| r["project"] == range["project"] && r["id"] != json!(id))
-        .filter(|r| r["lane"] == range["lane"])
-        .filter(|r| r["status"] == "active" || r["status"] == "paused")
-        .filter_map(|r| r["id"].as_i64().map(|n| (r["status"] != "active", n)))
-        .collect();
-    live.sort();
+/// What resuming `range` does to the project's other ranges (`replaced_by_resume`).
+fn on_resume(status: &Value, range: &Value) -> String {
+    let live = crate::status_local::replaced_by_resume(status, range);
     if live.is_empty() {
         return "no other range of the project changes".to_string();
     }
     live.iter()
-        .map(|(paused, n)| ends_as_replaced(*n, if *paused { "paused" } else { "active" }))
+        .map(|(n, state)| ends_as_replaced(*n, state))
         .collect::<Vec<_>>()
         .join("; ")
 }

@@ -19,6 +19,7 @@ range.budget	budget: {n} of {m} used
 range.total	{n} tasks in all
 range.hold	Hold new tasks
 range.resume	Start new tasks again
+range.resume.replaces	Approved work #{n} ({x}) ends as replaced; its running tasks go on to their own end.
 range.end	End after running tasks
 range.approve	Approve exactly this
 range.change	Ask to change it
@@ -404,3 +405,22 @@ update.done	Update finished.
 update.failed	Update failed:
 update.check_failed	Could not check what you typed:
 update.mismatch	What you typed is not {id}: nothing was done.
+# Issue 1673: the words of an answer's confirmation.
+answer.confirm.line_yes	Answer entry {id}: yes
+answer.confirm.line_no	Answer entry {id}: no
+answer.confirm.recommended_yes	Recommended: yes
+answer.confirm.recommended_no	Recommended: no
+answer.confirm.note	Note (optional)
+answer.confirm.note_sent	Sent with the note: {text}
+answer.confirm.note_refused	This note cannot be sent. Use one line that does not start with “-”.
+answer.confirm.cancel	Cancel
+answer.confirm.send_yes	Send yes
+answer.confirm.send_no	Send no
+answer.confirm.card_yes	Answer yes
+answer.confirm.card_no	Answer no
+answer.confirm.running	Answering entry {id}…
+answer.confirm.ok_yes	Answered entry {id}: yes.
+answer.confirm.ok_no	Answered entry {id}: no.
+answer.confirm.failed	Answer failed: {text}
+# Issue 1678: the button that dismisses an outcome line.
+outcome.dismiss	Dismiss
