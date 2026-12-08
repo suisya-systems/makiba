@@ -2,12 +2,12 @@
 //!
 //! - A range's task of an Issue with the line is launched on `sonnet`, over the range's model; one
 //!   of an Issue without it as before: on the range's model, else Claude Code's default.
-//! - `sonnet` alone on the body's `Model:` lines, in any case, is read; another name, more than one,
-//!   a mention inside a sentence or a line in a comment is as no line.
+//! - `opus` (Issue 1698) or `sonnet` alone on the body's `Model:` lines, in any case, is read;
+//!   another name, more than one, a mention inside a sentence or a line in a comment is as no line.
 //! - A dispatch that names an Issue and no model reads the line too; a model it names wins.
 //! - The person sees it when approving the range: `ranges[].candidates[].model`, and the preview
 //!   of `makiba range approve`.
-//! - The issue skill, as the binary carries it, holds the line and the checklist for it.
+//! - The issue skill, as the binary carries it, holds the line and how its name is chosen.
 //!
 //! Each test opens a state of its own with a project of its own (GitHub `o/<slug>`) and a door on
 //! the stand-in base, in this process. The read and the dispatch are the belt's own pass with `gh`
@@ -379,11 +379,11 @@ fn the_line_wins_over_the_ranges_model() {
 
 /// T3: what is read as the line, and what is as no line.
 #[test]
-fn only_sonnet_alone_on_the_bodys_model_lines_is_read() {
+fn only_opus_or_sonnet_alone_on_the_bodys_model_lines_is_read() {
     let cases = [
         (5, LINE, "", "sonnet"),
         (6, "model:  Sonnet\nDo it.", "", "sonnet"),
-        (7, "Model: opus", "", "haiku"),
+        (7, "Model: opus", "", "opus"),
         (8, "Model: sonnet opus", "", "haiku"),
         (9, "Model: sonnet\nModel: opus", "", "haiku"),
         (10, "Run it on Model: sonnet please.", "", "haiku"),
@@ -482,12 +482,12 @@ fn the_issue_skill_holds_the_checklist() {
     let text = std::fs::read_to_string(&path).unwrap();
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     for phrase in [
-        "may carry `Model: sonnet`, on a line of its own",
-        "Write it only when every item holds",
-        "the change is small and in one place",
-        "it touches nothing of the merge gate, the keys, the hooks or the review rules",
-        "it is no screen or design work, or it is a screen change of words only",
-        "or you are not sure, write no line",
+        "Every Issue carries one line `Model: opus` or `Model: sonnet`, on a line of its own",
+        "Write `Model: opus` only when one of these holds",
+        "it is about the look of a screen (a change of a screen's words only is not)",
+        "it needs a large design",
+        "it touches the landing checks, the keys, the hooks or the review rules",
+        "Otherwise, and when you are not sure, write `Model: sonnet`",
     ] {
         assert!(text.contains(phrase), "{phrase:?} is not in the skill");
     }

@@ -4181,11 +4181,12 @@ fn values_on_lines(body: &str, prefix: &str) -> Vec<String> {
         .collect()
 }
 
-/// The model an Issue's body chooses for its task (Issue 1513): `sonnet`, when that is the one
-/// value on its `Model:` lines. Anything else is no choice: the text comes from GitHub, so no
-/// other name reaches `--model`.
+/// The model an Issue's body chooses for its task (Issues 1513 and 1698): `opus` or `sonnet`,
+/// when that is the one value on its `Model:` lines. Anything else is no choice: the text comes
+/// from GitHub, so no other name reaches `--model`.
 pub(super) fn issue_model(body: &str) -> Option<&'static str> {
-    (values_on_lines(body, "model:") == ["sonnet"]).then_some("sonnet")
+    let values = values_on_lines(body, "model:");
+    ["opus", "sonnet"].into_iter().find(|m| values == [*m])
 }
 
 /// Whether a worker of the project may reach `host`: it is listed, or a listed `*.name` covers
