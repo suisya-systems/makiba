@@ -284,8 +284,9 @@ pub fn flag_main(args: &[String]) -> ExitCode {
 /// The shell text of a refusal by the script of hook `name`, as `Refusal::message` writes it;
 /// `reason` and `matched` may hold shell expansions (inside double quotes).
 fn script_refusal(name: &str, reason: &str, matched: &str) -> String {
+    let statement = crate::lines::statement(LINE);
     format!(
-        "echo \"makiba: refused by hook {name} (line {LINE} in docs/design/lines.md): {reason}. Matched: \\\"{matched}\\\"\" >&2"
+        "echo \"makiba: refused by hook {name} (line {LINE}: {statement}): {reason}. Matched: \\\"{matched}\\\"\" >&2"
     )
 }
 
