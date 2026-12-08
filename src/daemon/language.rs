@@ -334,7 +334,9 @@ fn recorded_titles(
 /// The Issues of `project` that `status` names with a title (Issue 1569), each with the one title
 /// it is given words for and the event that read it: the candidates and left-out Issues of the
 /// newest scan and the candidates of the ranges not ended, the title read last; for an Issue none
-/// of those has, the title of a run not closed, with the event 0.
+/// of those has, the Issue's title of a run not closed, with the event 0. That title is the one a
+/// pending entry shows (`pending[].issue`): a range's run's own, else the one its dispatch read
+/// (a one-off task's own title may differ from the Issue's), else the run's.
 pub(super) fn named_titles(
     c: &Connection,
     project: i64,
@@ -342,8 +344,12 @@ pub(super) fn named_titles(
     repo: &str,
 ) -> rusqlite::Result<BTreeMap<i64, (i64, String)>> {
     let mut st = c.prepare(
-        "SELECT title, issue_refs FROM runs
-         WHERE project_id = ?1 AND status NOT IN ('completed', 'abandoned') ORDER BY id",
+        "SELECT CASE WHEN r.range_id IS NOT NULL THEN r.title ELSE COALESCE(
+                  (SELECT json_extract(e.payload_json, '$.issue_title') FROM events e
+                   WHERE e.run_id = r.id AND e.kind = 'delegate_sent' ORDER BY e.id LIMIT 1),
+                  r.title) END,
+                r.issue_refs FROM runs r
+         WHERE r.project_id = ?1 AND r.status NOT IN ('completed', 'abandoned') ORDER BY r.id",
     )?;
     let runs: Vec<(Option<String>, Option<String>)> = st
         .query_map([project], |r| Ok((r.get(0)?, r.get(1)?)))?
