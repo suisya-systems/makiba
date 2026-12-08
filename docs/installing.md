@@ -51,6 +51,8 @@ makiba upgrade
 
 It takes the latest release, or the one `--version X.Y.Z` names. It downloads and checks the release as the installer does, stops makiba as `makiba down` does, replaces the installed file in one step, starts makiba as `makiba up` does, and prints the new build's commit. A release that is refused changes nothing and makiba keeps running; when a later step fails, the message names the step and the command to run.
 
+The screen can start the same update: makiba does it for the person's key, refuses before stopping anything a release it could not finish (one not newer than what runs, or one that needs `makiba base upgrade`, which asks at a terminal), and starts the old makiba again when a step fails before the new one is in place. A release made before this was added cannot be taken from the screen.
+
 A makiba without this command (0.2.0 and older) is updated by hand: download the installer as under "Install", then:
 
 ```sh
@@ -58,6 +60,10 @@ makiba down
 sh install.sh
 makiba up
 ```
+
+## Issue titles in your language
+
+Where your conversation language differs from a project's, makibad sends the title and body of that project's Issues to a light model to write them in your language. `MAKIBA_WORDS_MODEL` names the model (default `haiku`); `off` turns it off. Set it where you run `makiba up`.
 
 ## Check by hand
 

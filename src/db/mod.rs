@@ -151,7 +151,11 @@ fn ddl_of(table: &str) -> String {
     ddl
 }
 
-/// Whether every step of `migrate` is already done: versions 1 to 13 recorded, the session row and
+/// The newest schema version this build knows: an upgrade refuses a release whose own is older
+/// than the ledger's (Issue 1583).
+pub const SCHEMA_VERSION: i64 = 13;
+
+/// Whether every step of `migrate` is already done: versions 1 to `SCHEMA_VERSION` recorded, the session row and
 /// the delivery ledger present. It only reads, so a current ledger is opened without the write
 /// lock (Issue 288).
 fn is_current(conn: &Connection) -> Result<bool> {
@@ -161,12 +165,12 @@ fn is_current(conn: &Connection) -> Result<bool> {
         }
     }
     let (versions, session): (i64, i64) = conn.query_row(
-        "SELECT (SELECT COUNT(DISTINCT version) FROM schema_migrations WHERE version BETWEEN 1 AND 13),
+        "SELECT (SELECT COUNT(DISTINCT version) FROM schema_migrations WHERE version BETWEEN 1 AND ?1),
                 (SELECT COUNT(*) FROM org_sessions WHERE id = 1)",
-        [],
+        [SCHEMA_VERSION],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    Ok(versions == 13 && session == 1)
+    Ok(versions == SCHEMA_VERSION && session == 1)
 }
 
 /// Bring a database to v9: apply v3 to an empty one, upgrade an older one in place, then add v4 to v9.
@@ -439,6 +443,8 @@ mod tests {
         migrate(&mut conn).unwrap();
         let n = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
         assert_eq!(n("SELECT MAX(version) FROM schema_migrations"), 13);
+        // Issue 1583: the version `upgrade --preflight` compares a ledger with.
+        assert_eq!(SCHEMA_VERSION, 13);
         assert_eq!(n("PRAGMA foreign_keys"), 1);
         assert_eq!(n("SELECT count(*) FROM pragma_foreign_key_check"), 0);
         let row: (String, i64, i64, String, String, Option<f64>, i64) = conn

@@ -320,6 +320,9 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
         v["issue_words"] = json!(words);
     }
     v["makibad"]["behind"] = behind.unwrap_or(Value::Null);
+    let (version, can_upgrade) = recorded_upgrade(&conn);
+    v["makibad"]["version"] = json!(version);
+    v["makibad"]["can_upgrade"] = json!(can_upgrade);
     Mask::new(&conn).value(&mut v);
     Ok(v)
 }
@@ -418,6 +421,24 @@ fn recorded_session(conn: &Connection) -> Option<String> {
     )
     .ok()
     .flatten()
+}
+
+/// The version of the `makibad` of the dispatcher row and whether its door can upgrade it (Issue
+/// 1583), as its newest `dispatcher_started` at or after that row's start recorded them; none and
+/// false when it recorded none (a build before this one).
+fn recorded_upgrade(conn: &Connection) -> (Option<String>, bool) {
+    conn.query_row(
+        "SELECT json_extract(e.payload_json, '$.version'),
+                coalesce(json_extract(e.payload_json, '$.can_upgrade'), 0)
+         FROM events e JOIN dispatcher d ON d.id = 1
+         WHERE e.kind = 'dispatcher_started'
+           AND json_extract(e.payload_json, '$.pid') = d.pid
+           AND e.occurred_at >= d.started_at
+         ORDER BY e.id DESC LIMIT 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap_or((None, false))
 }
 
 /// The commit the `makibad` of the dispatcher row was built from, as its newest

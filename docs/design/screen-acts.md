@@ -87,6 +87,8 @@ A typed confirmation is checked by the screen only: the door cannot know it happ
 
 Approve names the read the screen showed. `makiba range approve <id> --read <read id>` exists since Issue 408 (`src/cli.rs`): the named read goes to the door as named, and a newer read makes the approval `stale` (`tests/range_approve_read.rs`). The approval also fixes the merge approval mode the person was shown (Issue 326): `--mode human|acceptance` sends the mode the screen showed (`merge_approval_mode` of `status --json`), and a mode `makibad` no longer has is `stale`. The screen therefore never sends approve without `--read` and `--mode`, and shows the mode beside the read. screen.md sections 4 and 10 still say the command has no `--read`; they were written before Issue 408 and are out of date on that point.
 
+Update to the latest release (Issue 1583) is typed too: the person types the id shown (`latest`), and `screen confirm` then gives `makiba upgrade`, or `makiba upgrade --version <X.Y.Z>` for an id that is a version. It is not sent with `--via`: the command itself asks the door `upgrade` with the person key (spec section 12). The model gives `update` only while a `makibad` that can do it runs, so the screen keeps its own words of the running update across the restart; `build_words` names the running build.
+
 ### The conversation's acts (Issue 713, 2026-11-29)
 
 The owner's decision on the conversation region (screen.md section 3.4) adds acts that move only inside the screen, or ask the frame that draws the panel. None is a verb of the door. None sends anything, carries a key or is recorded in `commands`, so decisions 1 to 5 do not reach them and they are the same under every outcome of section 3.
