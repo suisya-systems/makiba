@@ -155,7 +155,7 @@ Tell the secretary in plain words what you want done in `<OWNER/NAME>`. It write
 makiba range approve <id>
 ```
 
-It prints the range and `makibad`'s newest reading of it: each Issue, admitted or left out with the reason, in the order they would go in. It also prints the merge approval mode, then asks `Approve range <id>? [y/N]`. It also prints whether the range was proposed with `--design-first` (section 8). The mode is `human` unless `makibad` was started with `MAKIBA_MERGE_APPROVAL_MODE=acceptance`. Under `human` you approve every merge (section 8). Under `acceptance` a pull request the gate passes without a warning lands without you.
+It prints the range and `makibad`'s newest reading of it: each Issue, admitted or left out with the reason, in the order they would go in. It also prints the merge approval mode, then asks `Approve range <id>? [y/N]`. It also prints whether the range was proposed with `--design-first` (section 8). The mode is `human` unless `makibad` was started with `MAKIBA_MERGE_APPROVAL_MODE=acceptance`. A makiba newer than 0.4.0 also takes a mode per project, which wins over that: `makiba config set merge_approval_mode human|acceptance --project <slug>`. Under `human` you approve every merge (section 8). Under `acceptance` a pull request the gate passes without a warning lands without you.
 
 From then on `makibad` starts a worker for each Issue as a slot frees. Each worker's pull request is reviewed, pushed and landed through the gate, and the secretary tells you what landed.
 

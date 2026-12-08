@@ -234,7 +234,8 @@ impl Before {
         Ok(Before {
             bare: prs.is_empty(),
             origin_url,
-            acceptance: gate::merge_approval_mode() == "acceptance",
+            acceptance: gate::project_mode(c, gate::project_of(c, task)?.as_deref())?
+                == "acceptance",
             refactor_reviewed,
             default_branch,
             failed,

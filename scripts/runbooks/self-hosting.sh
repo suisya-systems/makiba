@@ -742,7 +742,10 @@ for p in v["pending"]:
     print("work pending entry %s of %s: %s" % (p["id"], p["task_id"] or "-", q[0] if q else "-"))
 for t in v["terminals"]:
     if t["role"] == "secretary":
-        print("secretary %s" % (t["state"] or "no state yet"))'
+        print("secretary %s" % (t["state"] or "no state yet"))
+for p in v["projects"]:
+    if p.get("merge_approval_mode_set") == "acceptance":
+        print("accepts %s" % p["slug"])'
 }
 
 # sw_fail <what failed> <the one line that recovers>: the organization may be down; the next line is named.
@@ -753,11 +756,11 @@ sw_fail() {
   exit 1
 }
 
-# The merge approval mode (spec section 2): only the environment variable MAKIBA_MERGE_APPROVAL_MODE sets it
-# (`config set merge_approval_mode` is "not built yet" and `config get` always answers null), read by makibad
-# from its own environment, which makiba up passes on from the shell that runs it. Trimmed, any case; anything
-# that is not "acceptance" is read as human. The first range runs under human (the owner's decision of 2026-11-22),
-# so the switch accepts only unset or human here, and refuses everything else before anything is stopped.
+# The merge approval mode (spec section 2): the environment variable MAKIBA_MERGE_APPROVAL_MODE, read by makibad
+# from its own environment, which makiba up passes on from the shell that runs it, sets the mode of a project with
+# no merge_approval_mode setting of its own. Trimmed, any case; anything that is not "acceptance" is read as human.
+# The first range runs under human (the owner's decision of 2026-11-22), so the switch accepts only unset or human
+# here and no project set to acceptance, and refuses everything else before anything is stopped.
 sw_mode_ok() {
   local m; m=$(printf '%s' "${MAKIBA_MERGE_APPROVAL_MODE-human}" | tr 'A-Z' 'a-z' | tr -d '[:space:]')
   [ "$m" = human ]
@@ -797,7 +800,7 @@ stage_switch() {
   sw_preflight
   say "+ the merge approval mode of this shell: MAKIBA_MERGE_APPROVAL_MODE=${MAKIBA_MERGE_APPROVAL_MODE-<unset>} (makibad reads it from the shell that runs makiba up; the first range runs under human)"
   if [ "$DRY" != 1 ] && ! sw_mode_ok; then
-    refuse "MAKIBA_MERGE_APPROVAL_MODE is '$MAKIBA_MERGE_APPROVAL_MODE' in this shell; the first range starts under the human mode (owner's decision of 2026-11-22), and makibad would read this value from the shell that runs makiba up" "unset MAKIBA_MERGE_APPROVAL_MODE   (then run this line again; only this variable sets the mode: config set merge_approval_mode is not built)"
+    refuse "MAKIBA_MERGE_APPROVAL_MODE is '$MAKIBA_MERGE_APPROVAL_MODE' in this shell; the first range starts under the human mode (owner's decision of 2026-11-22), and makibad would read this value from the shell that runs makiba up" "unset MAKIBA_MERGE_APPROVAL_MODE   (then run this line again; this variable sets the mode of a project with no merge_approval_mode setting of its own)"
   fi
 
   say "== what is read first (nothing is changed before you confirm)"
@@ -813,6 +816,8 @@ stage_switch() {
       printf '%s\n' "$work" | while IFS= read -r l; do say "  - $l"; done
       refuse "the organization has work in it (a run in use or a pending entry unanswered); a restart would suspend or strand it" "let the secretary finish or close them (and answer the pending entries), then run this line again"
     fi
+    l=$(printf '%s\n' "$st" | sed -n 's/^accepts //p' | head -n 1)
+    [ -z "$l" ] || refuse "a project's merge_approval_mode setting is acceptance, not human" "$MK config set merge_approval_mode human --project $l"
     printf '%s\n' "$st" | sed -n 's/^wait //p' | while IFS= read -r l; do say "  note: $l (not in use; makiba up brings a suspended run back on the new build)"; done
     check organization INFO "makibad $(printf '%s\n' "$st" | head -n 1); no run in use, no pending entry unanswered"
     [ "$(git -C "$REPO" rev-parse --abbrev-ref HEAD)" = main ] || refuse "$REPO is not on main" "git -C $REPO switch main"
@@ -876,6 +881,8 @@ Kept as they are: the goal ledger already placed, the project registration, the 
       unreadable) check merge-approval-mode INFO "makibad's environment cannot be read here; this shell held no value but human, which makiba up passed on; makiba range approve prints the mode it sees"; mode=human ;;
       *) sw_fail "makibad runs with MAKIBA_MERGE_APPROVAL_MODE=$mode, not human" "makiba down --secretary ; then unset MAKIBA_MERGE_APPROVAL_MODE ; then $MK up" ;;
     esac
+    local accepts; accepts=$(sw_status | sed -n 's/^accepts //p' | head -n 1)
+    [ -z "$accepts" ] || sw_fail "a project's merge_approval_mode setting is acceptance, not human" "$MK config set merge_approval_mode human --project $accepts"
   fi
 
   say "== the read surface and the verbs of the new binary"
@@ -942,7 +949,7 @@ switch_next_steps() { # switch_next_steps <handover path> <start file> <mode>
   say "    Propose the first range for makiba: $issues, 2 at once, 20 tasks in all, the brief head of our usual conventions. Show me what it admits and what it leaves out, with the reason."
   say "== NEXT 4: the merge approval mode in force for makibad: $mode (the first range runs under human; the change to acceptance is the owner's, later)"
   say "    Why human first (the owner's decision of 2026-11-22): on the first real code pull request, see that the agent host shows the landing gate's question to the person (only the human mode can show it; the stage 'first-day' proved the hook, not what Claude Code shows); and judge the secretary's recommendations from the stops on record. After ten recorded stops the owner decides, from how many answers matched the recommendation, whether to switch to acceptance."
-  say "    Where it is set: only the environment variable MAKIBA_MERGE_APPROVAL_MODE, read by makibad from its own environment (config set merge_approval_mode is not built; config get always answers null). 'makiba status' and 'makiba range approve' print the value of THEIR shell as 'Merge approval mode'; makibad records its own at approve. The switch to acceptance, when the owner decides it and nothing is in work, is this one line: makiba down --secretary && MAKIBA_MERGE_APPROVAL_MODE=acceptance makiba up   (a range approved under human does not widen: it needs its own approval again)."
+  say "    Where it is set: the environment variable MAKIBA_MERGE_APPROVAL_MODE, read by makibad from its own environment, for a project with no setting of its own (makiba config set merge_approval_mode human|acceptance --project <slug>). 'makiba status' and 'makiba range approve' print the value of THEIR shell as 'Merge approval mode'; makibad records its own at approve. The switch to acceptance, when the owner decides it and nothing is in work, is this one line: makiba down --secretary && MAKIBA_MERGE_APPROVAL_MODE=acceptance makiba up   (a range approved under human does not widen: it needs its own approval again). A project set to human changes with makiba config set merge_approval_mode acceptance --project <slug>."
   say "== NEXT 5: when the secretary names the range id, approve it in your own shell (only your key can)"
   say "    makiba range approve <id>"
   say "    It prints the draft and makibad's newest read, then asks [y/N]. Check before you type y: 'Merge approval mode' is the one you meant; 'Takes' and the Issues are what you decided; 'At once: 2; tasks in all: 20'; each line '#<n> <title> - admitted' or 'left out: <why>' (read the order; an Issue at a trust boundary should say 'stop after the design' in the Brief head). 'has no complete read yet' means wait; 'stale' means makibad read it again after the preview: run the line again."
