@@ -124,17 +124,47 @@ fn the_version_recorded_is_the_attempts_and_the_prepared_settings() {
     pass();
     assert_eq!(rules(&w, "a"), None);
 
-    // The settings the launch was prepared with count, not the starting binary's.
-    prepare(&settings.join("b.json"));
-    std::fs::write(settings.join("b.template"), "{\"other\": true}").unwrap();
+    // What the preparation adds after writing the settings keeps them this binary's.
+    let b = settings.join("b.json");
+    prepare(&b);
+    agents::set_tmp_dir(&b, &root).unwrap();
+    agents::set_env(&b, "SOME", "value").unwrap();
     queue(&w, &root, "b");
     pass();
-    let other = rules(&w, "b").expect("a version");
-    assert_ne!(other, first);
+    assert_eq!(rules(&w, "b"), Some(first.clone()));
 
-    // Settings prepared by a binary that kept no template: no version.
-    std::fs::write(settings.join("c.json"), json!({}).to_string()).unwrap();
-    queue(&w, &root, "c");
-    assert_eq!(pass(), ["w-c"]);
-    assert_eq!(rules(&w, "c"), None);
+    // Settings another binary wrote again over this one's, or alone: the `settings.json` under
+    // them is not known to be this binary's, so no version.
+    for task in ["c", "g"] {
+        let file = settings.join(format!("{task}.json"));
+        if task == "c" {
+            prepare(&file);
+        }
+        std::fs::write(&file, json!({"env": {}}).to_string()).unwrap();
+        queue(&w, &root, task);
+        pass();
+        assert_eq!(rules(&w, task), None, "{task}");
+    }
+
+    // A skill folder that is a link counts, with what it holds.
+    let linked = root.join("linked");
+    std::fs::create_dir_all(&linked).unwrap();
+    std::fs::write(linked.join("SKILL.md"), "one\n").unwrap();
+    let skills = root.join("share/plugins/makiba/skills");
+    std::fs::create_dir_all(&skills).unwrap();
+    std::os::unix::fs::symlink(&linked, skills.join("mine")).unwrap();
+    for task in ["d", "e"] {
+        prepare(&settings.join(format!("{task}.json")));
+        queue(&w, &root, task);
+        pass();
+        std::fs::write(linked.join("SKILL.md"), "two\n").unwrap();
+    }
+    assert_ne!(rules(&w, "d"), Some(first));
+    assert_ne!(rules(&w, "d"), rules(&w, "e"));
+
+    // One that links back on itself records no version and holds no launch.
+    std::os::unix::fs::symlink(&skills, linked.join("loop")).unwrap();
+    queue(&w, &root, "f");
+    assert_eq!(pass(), ["w-f"]);
+    assert_eq!(rules(&w, "f"), None);
 }

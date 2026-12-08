@@ -380,16 +380,18 @@ impl Launch {
     /// hashed `key`, to the file beside its settings, outside every agent's write surface (Issue
     /// 1634). One line per attempt, so none replaces another's. A failure records no version and
     /// holds no launch.
-    fn keep_rules(&self, row: &Row, role: Role, key: &str) {
+    fn keep_rules(&self, row: &Row, prepared: std::io::Result<()>, key: &str) {
         let settings = settings_file(&self.settings, row.task.as_deref(), &row.role, &row.spawn);
-        let kept = agents::rules_version(role, &settings).and_then(|v| {
-            std::fs::OpenOptions::new()
-                .append(true)
-                .create(true)
-                .open(settings.with_extension("rules"))?
-                // The newline first: a line cut short before does not take this one with it.
-                .write_all(format!("\n{key} {v}").as_bytes())
-        });
+        let kept = prepared
+            .and_then(|()| agents::rules_version())
+            .and_then(|v| {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .open(settings.with_extension("rules"))?
+                    // The newline first: a line cut short before does not take this one with it.
+                    .write_all(format!("\n{key} {v}").as_bytes())
+            });
         if let Err(e) = kept {
             let name = row.name();
             eprintln!("makibad: the version of the rules of {name} is not recorded: {e}");
@@ -597,6 +599,11 @@ impl Launch {
         {
             return Outcome::Down(format!("the secretary's skills: {e}"));
         }
+        // Asked before the settings gain the denies below (Issue 1634).
+        let prepared = agents::prepared_here(
+            &settings_file(&self.settings, row.task.as_deref(), &row.role, &row.spawn),
+            agent_role,
+        );
         // What the person's own settings open for writing is denied to the secretary (Issue 1085):
         // here, not when the launch is prepared, so that the configuration folder read is the one
         // `spec` gives it, also by a `makibad` started in between.
@@ -621,7 +628,7 @@ impl Launch {
         };
         let hash = super::door::sha256_hex(&token);
         // After the skills are placed and before the terminal exists.
-        self.keep_rules(row, agent_role, &hash);
+        self.keep_rules(row, prepared, &hash);
         match base.launch(&self.spec(row, agent_role, &*agent, token)) {
             Ok(_) => {
                 // The child carries this key: the ones a dead process left are dead keys.
