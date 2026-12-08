@@ -364,6 +364,9 @@ pub struct Terminal {
     /// The program makiba launched runs. A kept terminal whose program the base replaced with
     /// the machine's shell is not alive, though the base lists it as live (#560).
     pub alive: bool,
+    /// The base keeps the terminal and runs another program in place of the one launched. Never
+    /// true for a terminal that finished (killed or exited), which is not alive either (#632).
+    pub replaced: bool,
     pub exit_code: Option<i32>,
 }
 
