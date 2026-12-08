@@ -322,7 +322,14 @@ fn no_other_task_is_told() {
         ("p1548badlist", Some("tests/a b.py\n"), Some("early")),
     ] {
         let org = Org::new(slug, list, phase);
-        assert_eq!(org.dispatch("t1", "code", None), BRIEF, "{slug}");
+        let brief = org.dispatch("t1", "code", None);
+        if list.is_some() && phase != Some("early") {
+            // Issue 1694: such a task is told something else, never the early paragraph.
+            assert!(brief.starts_with(BRIEF), "{slug}: {brief}");
+            assert!(!brief.contains(OPENING), "{slug}: {brief}");
+        } else {
+            assert_eq!(brief, BRIEF, "{slug}");
+        }
         let range = org.range();
         assert!(!range.contains(OPENING), "{slug}: {range}");
     }
