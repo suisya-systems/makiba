@@ -11,6 +11,10 @@ fn main() -> ExitCode {
         Some("hook") => return makiba::hooks::main(&args[1..]),
         _ => {}
     }
+    // Nor is the run `makibad` starts for an upgrade, nor a release's check of itself.
+    if let Some(code) = makiba::upgrade::internal(&args) {
+        return code;
+    }
     let parsed = match Makiba::try_parse_from(std::env::args()) {
         Ok(m) => m,
         Err(e) => {

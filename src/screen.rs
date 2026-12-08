@@ -440,6 +440,7 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
     // Issue 1594: the button that folds an entry's `summary` and `original`.
     let summary_words = json!({"open": c.w.get("summary.open")});
     // Issue 1508: the labels and buttons of the confirmation the screen draws for a merge.
+    // Issue 1602: `if_yes` and `if_no` label a card's `if_yes_words` and `if_no_words`.
     let merges_words = json!({
         "pull_request": c.w.get("merge.confirm.pull_request"),
         "head": c.w.get("merge.confirm.head"),
@@ -449,6 +450,8 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
         "no_warnings": c.w.get("merge.confirm.no_warnings"),
         "cancel": c.w.get("merge.confirm.cancel"),
         "send": c.w.get("merge.confirm.send"),
+        "if_yes": c.w.get("merge.confirm.if_yes"),
+        "if_no": c.w.get("merge.confirm.if_no"),
     });
     let others_words = json!({"more": match others_more.as_u64() {
         Some(k) if k > 0 => json!(c.w.fill("list.more", &[n(k)])),
@@ -489,6 +492,9 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
         "projects": projects,
         "projects_words": projects_words,
     });
+    // Issue 1583: in every model, null where there is nothing to say.
+    model["update"] = update(&c);
+    model["build_words"] = build_words(&c);
     // Issue 1447: only when there is one.
     let hand = hand_merges(&c);
     if !hand.is_empty() {
@@ -500,6 +506,49 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
         model["setups"] = json!(setups);
     }
     model
+}
+
+/// The update of makiba the screen offers (Issue 1583): only while a `makibad` that can do it
+/// runs. The release is not known here, so what is typed and confirmed is `latest`.
+fn update(c: &Ctx) -> Value {
+    let makibad = &c.st["makibad"];
+    if makibad["running"] != true || makibad["can_upgrade"] != true {
+        return Value::Null;
+    }
+    let id = "latest";
+    let filled = |key: &str| c.w.fill(key, &[("id", id.to_string())]);
+    let word = |key: &str| c.w.get(key);
+    let now =
+        str_of(&makibad["version"]).map(|v| c.w.fill("update.now", &[("version", v.to_string())]));
+    json!({
+        "key": "update.latest",
+        "words": {
+            "button": word("update.button"),
+            "confirm": word("update.confirm"),
+            "type_words": filled("update.type"),
+            "cancel": word("update.cancel"),
+            "send": word("update.send"),
+            "running": word("update.running"),
+            "done": word("update.done"),
+            "failed": word("update.failed"),
+            "check_failed": word("update.check_failed"),
+            "mismatch": filled("update.mismatch"),
+        },
+        "now_words": now,
+        "next_words": null,
+        "confirm": {"act": "update", "id": id},
+    })
+}
+
+/// The running build (Issue 1583): its version and the first digits of its commit.
+fn build_words(c: &Ctx) -> Value {
+    let Some(version) = str_of(&c.st["makibad"]["version"]) else {
+        return Value::Null;
+    };
+    match str_of(&c.st["makibad"]["build_commit"]) {
+        Some(commit) => json!(format!("{version} ({})", crate::build::short(commit))),
+        None => json!(version),
+    }
 }
 
 /// The range a project's entry shows (Issue 1192; screen.md section 2): the first of its ranges
@@ -1337,6 +1386,11 @@ pub fn confirmed(control: &Value, typed: &str) -> Value {
             }
         }
         Some("abandon") if task_ok(id) => json!(format!("makiba close {id} --abandon")),
+        // Issue 1583.
+        Some("update") if id == "latest" => json!("makiba upgrade"),
+        Some("update") if crate::upgrade::is_version(id) => {
+            json!(format!("makiba upgrade --version {id}"))
+        }
         _ => Value::Null,
     }
 }
