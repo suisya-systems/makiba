@@ -52,6 +52,18 @@ makiba status
 
 `makiba status` shows the organization. Its `secretary:` line ends with `attach with <command>`. Type that command to open the secretary's terminal. That terminal is where you talk to makiba from now on. Leave it running, and use another shell for the `makiba` commands below.
 
+### The screen
+
+makiba also has a screen for you: [makiba-screen](https://github.com/suisya-systems/makiba-screen), a mod of herdr-app. It is optional, and its README holds the install steps. It shows:
+
+- what waits for your answer or approval;
+- the approved work (your ranges) and how far each Issue is;
+- the pull requests, the failures, the one-off tasks and a task's history;
+- the Issues that could start, and those not ready yet;
+- your conversation with the secretary.
+
+On it you can answer a question, approve a range, a merge or a prepared repository (section 4), ask the secretary to take up an Issue, talk with the secretary, and update makiba. The rest of this page does not need it: it gives the commands for your shell.
+
 ## 4. Prepare and register your repository
 
 You can ask the secretary to prepare it: `makibad` reads the repository and the proposal appears on your screen, with a line saying the secretary asked, and you approve it there. Preparing changes nothing, and only you can approve. The screen shows what is proposed and what to know about it, not the readiness report below. Or prepare it yourself:
@@ -74,7 +86,7 @@ What it cannot read is printed under `Questions for you (not guessed)`: another 
 
 `setup` leaves three things to you, on GitHub and in makiba.
 
-**Protect the default branch.** In the repository's settings, under Rules and then Rulesets, add a ruleset for the default branch. Give it the rules "Restrict deletions" and "Block force pushes", set its enforcement to Active, and leave its bypass list empty. The secretary works with your own GitHub login, so a ruleset your login may bypass does not protect the branch from it. `makibad` reads the branch's rules when it registers the project. While a rule is missing it tells the secretary, and `makiba status` shows a line under the project: `history rules of <branch>: no active ruleset rule ...; the person adds a ruleset with ...`. Adding the ruleset does not clear that line at once. In 0.2.0, run `makiba down` and then `makiba up` before your first request, so that `makibad` reads the rules again. A later version clears the line by itself, normally within ten minutes. It does not yet read whether your login may bypass the ruleset (Issue 703).
+**Protect the default branch.** In the repository's settings, under Rules and then Rulesets, add a ruleset for the default branch. Give it the rules "Restrict deletions" and "Block force pushes", set its enforcement to Active, and leave its bypass list empty. The secretary works with your own GitHub login, so a ruleset your login may bypass does not protect the branch from it. `makibad` reads the branch's rules when it registers the project. While a rule is missing it tells the secretary, and `makiba status` shows a line under the project: `history rules of <branch>: no active ruleset rule ...; the person adds a ruleset with ...`. Adding the ruleset does not clear that line at once: `makibad` reads the rules again and clears it by itself, normally within ten minutes. It does not yet read whether your login may bypass the ruleset (Issue 703).
 
 **Name the checks you require.** If the default branch requires status checks, tell makiba which ones, comma-separated:
 
@@ -155,7 +167,7 @@ Tell the secretary in plain words what you want done in `<OWNER/NAME>`. It write
 makiba range approve <id>
 ```
 
-It prints the range and `makibad`'s newest reading of it: each Issue, admitted or left out with the reason, in the order they would go in. It also prints the merge approval mode, then asks `Approve range <id>? [y/N]`. It also prints whether the range was proposed with `--design-first` (section 8). The mode is `human` unless `makibad` was started with `MAKIBA_MERGE_APPROVAL_MODE=acceptance`. A makiba newer than 0.4.0 also takes a mode per project, which wins over that: `makiba config set merge_approval_mode human|acceptance --project <slug>`. Under `human` you approve every merge (section 8). Under `acceptance` a pull request the gate passes without a warning lands without you.
+It prints the range and `makibad`'s newest reading of it: each Issue, admitted or left out with the reason, in the order they would go in. It also prints the merge approval mode, then asks `Approve range <id>? [y/N]`. It also prints whether the range was proposed with `--design-first` (section 8). The mode is `human` unless `makibad` was started with `MAKIBA_MERGE_APPROVAL_MODE=acceptance`. A mode set for the project wins over that: `makiba config set merge_approval_mode human|acceptance --project <slug>`. Under `human` you approve every merge (section 8). Under `acceptance` a pull request the gate passes without a warning lands without you.
 
 From then on `makibad` starts a worker for each Issue as a slot frees. Each worker's pull request is reviewed, pushed and landed through the gate, and the secretary tells you what landed.
 
@@ -197,4 +209,4 @@ makiba down
 makiba up
 ```
 
-`makiba down` records the state and ends the workers' terminals; `makiba up` brings the work back. `makiba down --secretary` also ends the secretary, and `--stop-base` the base. To update makiba, run `makiba down`, the install command of section 2 again (`sh install.sh`), then `makiba up` ([installing.md](installing.md), "Update").
+`makiba down` records the state and ends the workers' terminals; `makiba up` brings the work back. `makiba down --secretary` also ends the secretary, and `--stop-base` the base. To update makiba, run `makiba upgrade` ([installing.md](installing.md), "Update").
