@@ -6877,6 +6877,36 @@ impl Door {
         r
     }
 
+    /// Issue 1611 (queue-ready.md section 17): the gate for `repo#pr` at `head`, asked by makibad
+    /// before the PR watch updates that head because of a landing. What it judged (the verdict, a
+    /// hand-merge request and its notice) is committed, as one act, only when `keep` says so inside
+    /// that transaction; otherwise nothing is written.
+    pub(super) fn judge_for_hand(
+        &self,
+        repo: &str,
+        pr: i64,
+        head: &str,
+        keep: impl Fn(&StateWriter) -> crate::db::Result<bool>,
+    ) -> Result<(), String> {
+        let args = json!({"repo": repo, "pr": pr, "head": head});
+        let (w, rows, found) = match self.gate_for_merge(
+            self.writer(),
+            "pr watch hand",
+            ("makibad", &args, None),
+            (repo, pr, head),
+        ) {
+            Ok(g) => g,
+            Err(r) => return r.map(drop).map_err(|e| format!("{e:?}")),
+        };
+        self.judge(&w, "makibad", repo, pr, head, &rows, found, "gate")
+            .map_err(|e| format!("{e:?}"))?;
+        let done = keep(&w).and_then(|keep| if keep { w.commit() } else { w.rollback() });
+        done.map_err(|e| {
+            let _ = w.rollback();
+            e.to_string()
+        })
+    }
+
     /// The gate's reads for a `merge` request or approval: the rows read, then GitHub and git with
     /// the lock released. Returns the lock with the transaction `label` begun, for `judge`, or the
     /// answer to give at once. Issue 1506: when all that changed meanwhile is the list of the other

@@ -570,19 +570,19 @@ fn serve_until(
     let mut merge = merge::Merge::new();
     // Issue 844: makibad's own merge request of a ready head nobody asked for, through a door of
     // its own on the same state.db (the merge verb serialises on the write transaction).
-    let mut auto_merge = auto_merge::AutoMerge::new(
-        Arc::new(door::Door::new(
-            open_state(&dir.join("state.db"))?,
-            Arc::clone(&events_base),
-            std::env::var(door::LAUNCH_AGENT_ENV)
-                .ok()
-                .filter(|a| a == "fake")
-                .unwrap_or_else(|| "claude_code".into()),
-        )),
-        auto_merge::after_from_env(),
-    )
-    // Issue 919: a `ready` record counts only once this process's PR watch wrote or covered it.
-    .counting(prwatch.counted());
+    let own_door = Arc::new(door::Door::new(
+        open_state(&dir.join("state.db"))?,
+        Arc::clone(&events_base),
+        std::env::var(door::LAUNCH_AGENT_ENV)
+            .ok()
+            .filter(|a| a == "fake")
+            .unwrap_or_else(|| "claude_code".into()),
+    ));
+    // Issue 1611: the PR watch asks the gate through it before a landing-driven update.
+    prwatch.judge_through(Arc::clone(&own_door));
+    let mut auto_merge = auto_merge::AutoMerge::new(own_door, auto_merge::after_from_env())
+        // Issue 919: a `ready` record counts only once this process's PR watch wrote or covered it.
+        .counting(prwatch.counted());
     let mut next_beat = Instant::now() + HEARTBEAT;
     let mut subscribed = false;
     // The subscription is recorded once; a refused write is tried again on the next tick.
