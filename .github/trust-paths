@@ -404,6 +404,7 @@ tests/test_ci_acceptance_approval.py
 tests/test_ci_acceptance_failed_reads.py
 tests/test_ci_checkout_credentials.py
 tests/test_ci_pytest_pin.py
+tests/test_ci_reach.py
 tests/test_ci_test_commit_scope.py
 tests/test_release_checkout_credentials.py
 # Named for what they guard, listed as the earlier ones are
