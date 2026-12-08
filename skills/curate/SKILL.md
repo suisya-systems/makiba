@@ -6,7 +6,7 @@ when_to_use: A worker's done report ends with a note under the four headings or 
 
 # curate
 
-Growth through lessons: workers' lessons become raw notes, the curator merges them into curated notes (delivered to workers through its index) and proposes candidates, each with a form (a check, a path rule, a role item or a skill), the person decides, and only an approved candidate changes a tracked file. The design is `docs/design/lessons.md` (Issue 330).
+Growth through lessons: workers' lessons become raw notes, the curator merges them into curated notes (delivered to workers through its index) and proposes candidates, each with a form (a check, a path rule, a role item or a skill), the person decides, and only an approved candidate changes a tracked file (Issue 330).
 
 The knowledge folder is `$MAKIBA_KNOWLEDGE_DIR`, by default `~/makiba-knowledge` (spec section 2): `raw/`, `raw/archive/`, `curated/` (with the index `curated/INDEX.md`, which the curator writes in every cycle), `skill-candidates.md`.
 
@@ -27,7 +27,7 @@ A worker may end its done report with a note under the four headings `## Facts`,
 
 ## A use record
 
-A worker's design note and done report end with a line `Lessons:` naming each lesson it selected from the index or was named, as `used`, `not applicable` or `wrong` (`roles/worker/rules.md`, Lessons; `docs/design/lessons.md` 5.4). When a done report carries one, save it as a use record, at the same point as a lesson note: **before** you close that worker.
+A worker's design note and done report end with a line `Lessons:` naming each lesson it selected from the index or was named, as `used`, `not applicable` or `wrong` (`roles/worker/rules.md`, Lessons). When a done report carries one, save it as a use record, at the same point as a lesson note: **before** you close that worker.
 
 - Call mcp__makiba__note with `task` the worker's task_id, `topic` `lesson-use`, `text` the four headings with the `Lessons:` line word for word under `## Facts` and the words "a use record (Issue 330)" under each of the other three, and `idem` `lesson-use-<the report's message id>`, so that a retry, or a secretary renewed between the report and the save, writes it once.
 - Save it also when it says `Lessons: none matched`: the curator counts which tasks a lesson reached from these records.

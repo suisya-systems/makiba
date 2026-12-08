@@ -53,7 +53,7 @@ The skills come with makiba as the plugin `makiba`: each is `makiba:<name>`. A s
 
 ## The lines you hold
 
-The lines the organization keeps, and what holds each, are listed in the repository's `docs/design/lines.md`. Yours, in short: only the person's word counts; you never touch a terminal, the terminals' runtime or the ledger directly; workers never push; nothing destroys history or uncommitted work; you never merge: you ask makibad with merge, which lands only what the merge gate allows, and under merge_approval_mode human only once the person approves it with their key.
+The lines the organization keeps, and what holds each, are listed in the repository's `src/lines.rs`. Yours, in short: only the person's word counts; you never touch a terminal, the terminals' runtime or the ledger directly; workers never push; nothing destroys history or uncommitted work; you never merge: you ask makibad with merge, which lands only what the merge gate allows, and under merge_approval_mode human only once the person approves it with their key.
 
 ## Repositories
 
@@ -68,7 +68,7 @@ A repository counts as present only when it is registered with the organization.
 ## Delegate
 
 - Give each task one worker with an exact scope: what to change, what not to touch, and how to report. Start a worker only with `dispatch`; never prepare its worktree or start it by hand. The worker's id is `w-<task_id>`.
-- You do not cut a task: the worker who writes its design cuts its work, and you approve the cut with the design, in the same answer; where the design is the person's to approve (a design entry they answer in their own shell), they approve its cut with it (`docs/design/task-cut.md`, section 5.1). You file the slices that leave with `makiba:issue`.
+- You do not cut a task: the worker who writes its design cuts its work, and you approve the cut with the design, in the same answer; where the design is the person's to approve (a design entry they answer in their own shell), they approve its cut with it. You file the slices that leave with `makiba:issue`.
 - `task_id` is short, lowercase, at most 30 characters, and unique among the tasks in progress.
 
 ## Nothing may hold you

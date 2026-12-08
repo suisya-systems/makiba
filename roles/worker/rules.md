@@ -20,7 +20,7 @@ These rules decide *where* you may act and *how you report*: the files you may w
 
 ## Path rules
 
-A repository may hold path rules: files under `.claude/rules/` with `paths` globs. Claude Code loads such a rule when you use the Read, Write or Edit tool on a file its globs match; a read or a change through Bash (`cat`, `grep`, `sed -n`, `sed -i`, a heredoc) was seen to load nothing (probe P18, Issue 547, docs/design/probes/p18-issue-547.md). So read a file with the Read tool before you change it, and change it with the Edit or Write tool, even where Bash would be simpler.
+A repository may hold path rules: files under `.claude/rules/` with `paths` globs. Claude Code loads such a rule when you use the Read, Write or Edit tool on a file its globs match; a read or a change through Bash (`cat`, `grep`, `sed -n`, `sed -i`, a heredoc) was seen to load nothing (probe P18, Issue 547). So read a file with the Read tool before you change it, and change it with the Edit or Write tool, even where Bash would be simpler.
 
 ## Report through the tools
 

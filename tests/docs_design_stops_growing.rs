@@ -137,8 +137,8 @@ fn the_secretary_is_told_to_ask_for_no_update_there() {
         ("skills/conveyor/SKILL.md", "A brief head of a range"),
     ] {
         let told = format!(
-            "{what} in this repository (makiba) asks for no update of a document under \
-             `docs/design`"
+            "{what} in this repository (makiba) asks for no update of a design document that \
+             `tests/docs_design_stops_growing.rs` freezes"
         );
         assert!(text(skill).contains(&told), "{skill} lacks: {told}");
     }
