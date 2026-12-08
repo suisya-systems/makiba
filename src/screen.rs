@@ -896,7 +896,8 @@ fn plain_words(w: &Words, entry: &mut Value, p: &Value) {
 
 /// Issue 1665: the card of the stop of a range `makibad` paused offers `resume`, behind the typed
 /// range id, while the range is paused. Yes and no stay beside it, so that a frame which draws no
-/// `resume` shows what it did before; neither of them resumes.
+/// `resume` shows what it did before; neither of them resumes. Issue 1676: `replaces_words` says
+/// what `range resume` prints before it asks, one sentence per range replaced.
 fn offer_resume(c: &Ctx, entry: &mut Value, p: &Value) {
     let fixed = &p["plain"]["fixed"];
     let (Some("pause_gate" | "pause_launch"), Some(n)) =
@@ -904,14 +905,28 @@ fn offer_resume(c: &Ctx, entry: &mut Value, p: &Value) {
     else {
         return;
     };
-    if c.range(&fixed["n"]).is_none_or(|r| r["status"] != "paused") {
+    let Some(range) = c.range(&fixed["n"]).filter(|r| r["status"] == "paused") else {
         return;
-    }
+    };
     entry["resume"] = typed_control(
         c,
         "range.resume",
         json!({"act": "resume", "id": n.to_string()}),
     );
+    let replaces: Vec<String> = crate::status_local::replaced_by_resume(c.st, range)
+        .into_iter()
+        .map(|(n, status)| {
+            let state = match status {
+                "active" => "range.in_progress",
+                _ => "range.paused",
+            };
+            c.w.fill(
+                "range.resume.replaces",
+                &[("n", n.to_string()), ("x", c.w.get(state))],
+            )
+        })
+        .collect();
+    entry["resume"]["replaces_words"] = json!(replaces);
 }
 
 fn answers(c: &Ctx) -> Value {

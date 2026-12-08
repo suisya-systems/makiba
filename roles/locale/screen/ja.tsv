@@ -19,6 +19,7 @@ range.budget	予算 {m} 件中 {n} 件を使用
 range.total	タスク 計 {n} 件
 range.hold	新しい着手を止める
 range.resume	着手を再開する
+range.resume.replaces	再開すると、まとめて任せた仕事 #{n}（{x}）は終了します。実行中のタスクは、そのまま最後まで進みます。
 range.end	進行中の分で終える
 range.approve	この内容で承認する
 range.change	変更を頼む
