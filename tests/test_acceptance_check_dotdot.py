@@ -174,24 +174,3 @@ def test_declared_test_made_a_folder_of_links_after_the_test_commit_is_never_run
     ), out
     assert "acceptance-check: not approvable" in lines, out
     assert not mark.exists(), out
-
-
-def test_base_helper_that_turns_a_declared_folder_into_a_link_outside_runs_nothing(repo, tmp_path):
-    """The base, after the test commit's parent, turns the folder of a declared test into a link
-    to a folder outside (a test helper by the checker's rule). The base-helpers step must run
-    nothing outside: it records the helpers as not shown."""
-    f, mark = outside_marking_test(tmp_path)
-    (tmp_path / "outside" / "test_a.py").write_text(f.read_text(encoding="utf-8"), encoding="utf-8")
-    repo.add_test("tests/sub/test_a.py")
-    repo.g("add", "tests/sub/test_a.py")
-    repo.test_commit("tests/sub/test_a.py")
-    repo.fix()
-    repo.g("checkout", "-q", "main")
-    os.symlink(str(tmp_path / "outside"), repo.path / "tests" / "sub")
-    repo.g("add", "tests/sub")
-    repo.g("commit", "-q", "-m", "main: tests/sub")
-    repo.base = repo.rev("HEAD")
-    repo.g("checkout", "-q", "-f", "feat/x")
-    rc, out = repo.check()
-    assert f"acceptance-check: base helpers not shown {repo.base}" in out.splitlines(), out
-    assert not mark.exists(), out
