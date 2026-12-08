@@ -263,9 +263,12 @@ jobs:
         run: |
           dir=target/nextest/suite
           rm -f "$dir/shard" "$dir/list.json" "$dir/junit.xml"
-          cargo nextest run --locked --no-fail-fast --profile suite --partition "$PARTITION"
+          # A failed test still leaves the list and the shard, so the verdict can name it.
+          status=0
+          cargo nextest run --locked --no-fail-fast --profile suite --partition "$PARTITION" || status=$?
           cargo nextest list --locked --profile suite --partition "$PARTITION" --message-format json > "$dir/list.json"
           echo "$PARTITION" > "$dir/shard"
+          exit "$status"
       - name: Doctests
         # nextest runs no doctests, so `cargo test --doc` runs them, in the first shard only.
         env:
@@ -458,9 +461,12 @@ jobs:
           "$HC_BIN" --version
           dir=target/nextest/ci
           rm -f "$dir/shard" "$dir/list.json" "$dir/junit.xml"
-          MAKIBA_TEST_REAL_BASE=1 cargo nextest run --locked --profile ci --no-fail-fast --partition "$PARTITION"
+          # A failed test still leaves the list and the shard, so the verdict can name it.
+          status=0
+          MAKIBA_TEST_REAL_BASE=1 cargo nextest run --locked --profile ci --no-fail-fast --partition "$PARTITION" || status=$?
           cargo nextest list --locked --profile ci --partition "$PARTITION" --message-format json > "$dir/list.json"
           echo "$PARTITION" > "$dir/shard"
+          exit "$status"
       - name: Doctests
         # nextest runs no doctests, so `cargo test --doc` runs them, in the first shard only.
         env:

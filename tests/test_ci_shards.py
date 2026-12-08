@@ -64,7 +64,7 @@ def test_a_shard_runs_and_lists_the_same_slice_and_uploads_both(name):
     lines = suite["run"].splitlines()
     runs = [line for line in lines if "cargo nextest run" in line]
     lists = [line for line in lines if "cargo nextest list" in line]
-    assert len(runs) == 1 and runs[0].endswith('--partition "$PARTITION"'), runs
+    assert len(runs) == 1 and runs[0].endswith('--partition "$PARTITION" || status=$?'), runs
     assert f"--profile {profile} " in runs[0] and "--no-fail-fast" in runs[0]
     assert lists == [
         f'cargo nextest list --locked --profile {profile} --partition "$PARTITION"'
@@ -73,7 +73,7 @@ def test_a_shard_runs_and_lists_the_same_slice_and_uploads_both(name):
     assert f"dir=target/nextest/{profile}" in lines
     removed = 'rm -f "$dir/shard" "$dir/list.json" "$dir/junit.xml"'
     assert lines.index(removed) < lines.index(runs[0]) < lines.index(lists[0])
-    assert lines[-1] == 'echo "$PARTITION" > "$dir/shard"'
+    assert lines[-2:] == ['echo "$PARTITION" > "$dir/shard"', 'exit "$status"']
 
     upload = named(name, "Keep the shard's report")
     assert upload["if"] == "always()" and upload["uses"].startswith("actions/upload-artifact@")
@@ -84,6 +84,34 @@ def test_a_shard_runs_and_lists_the_same_slice_and_uploads_both(name):
     ]
     download = [s for s in jobs()[verdict_job]["steps"] if str(s.get("uses", "")).startswith("actions/download-artifact@")]
     assert [(s["if"], s["with"]) for s in download] == [(NOT_T, {"pattern": f"{name}-*", "path": "shards"})]
+
+
+@pytest.mark.parametrize("name", sorted(SHARDED))
+@pytest.mark.parametrize("status", [0, 100])
+def test_a_shard_whose_tests_fail_still_reports_and_still_fails(tmp_path, name, status):
+    """Without its list and shard string, the verdict could not name the failed tests."""
+    profile = SHARDED[name][1]
+    suite = named(name, "Suite" if name == "tests-shard" else "Suite on the real base")
+    (tmp_path / "target" / "nextest" / profile).mkdir(parents=True)
+    # `cargo nextest run` ends with RUN_STATUS; `cargo nextest list` writes a list.
+    for path, body in (
+        (tmp_path / "bin" / "cargo", '[ "$2" != run ] || exit "$RUN_STATUS"\necho "{}"\n'),
+        (tmp_path / ".makiba-base" / "bin" / "hc", "exit 0\n"),
+    ):
+        path.parent.mkdir(parents=True)
+        path.write_text("#!/bin/sh\n" + body)
+        path.chmod(0o755)
+    env = {
+        "PATH": f"{tmp_path / 'bin'}:/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "PARTITION": "slice:2/2",
+        "RUN_STATUS": str(status),
+    }
+    r = subprocess.run(["bash", "-e", "-c", suite["run"]], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == status, r.stdout + r.stderr
+    made = tmp_path / "target" / "nextest" / profile
+    assert (made / "list.json").read_text() == "{}\n"
+    assert (made / "shard").read_text() == "slice:2/2\n"
 
 
 def test_the_suite_profile_writes_the_report_the_shards_upload():
