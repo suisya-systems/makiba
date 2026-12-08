@@ -319,6 +319,7 @@ impl Secretary {
                         payload: Some(&payload),
                         ..Default::default()
                     })?;
+                    give_open_questions_again(w)?;
                     finish(w, r.id, Ok(json!({"old": r.old, "new": new})), None)
                 }),
                 Some((s, reason)) if s == "failed" => {
@@ -557,6 +558,38 @@ fn drop_asks(w: &StateWriter) -> Result<()> {
              SELECT id FROM events WHERE kind = 'message_sent'
                AND json_extract(payload_json, '$.renew_ask') IS NOT NULL)",
         [spec::AGENT_SECRETARY],
+    )?;
+    Ok(())
+}
+
+/// The workers' questions still open are given to the new secretary again (Issue 1728): the
+/// delivery of each goes back to `pending`, never pushed, so it is pushed and is in the box as a
+/// new message is. A question is a run's newest report when that is `blocked`, the run is at work
+/// or in review, no message was sent to its worker since, and no `pending` entry of the run is
+/// waiting or was answered since. A push still unconfirmed is reset too: the turn that would
+/// confirm it is the replaced secretary's, and `Delivery` forgets a push whose row is at
+/// `attempt` 0.
+fn give_open_questions_again(w: &StateWriter) -> Result<()> {
+    w.conn().execute(
+        "UPDATE event_deliveries SET status = 'pending', attempt = 0, delivered_at = NULL
+         WHERE recipient = ?1 AND status IN ('pending', 'delivered') AND source_event_id IN (
+           SELECT q.event_id FROM runs r
+           JOIN messages q ON q.id = (SELECT max(m.id) FROM messages m
+                                      WHERE m.recipient = ?1 AND m.run_id = r.id
+                                        AND m.sender = ?2 || r.task_id
+                                        AND m.kind IN ('report_start', 'report_done',
+                                                       'report_blocked'))
+           JOIN events e ON e.id = q.event_id
+           WHERE r.status IN ('in_use', 'review') AND q.kind = 'report_blocked'
+             AND NOT EXISTS (SELECT 1 FROM messages a
+                             WHERE a.recipient = ?2 || r.task_id AND a.kind = 'message'
+                               AND a.id > q.id)
+             AND NOT EXISTS (SELECT 1 FROM pending p
+                             WHERE p.run_id = r.id
+                               AND (p.status IN ('open', 'escalated')
+                                    OR COALESCE(julianday(p.answered_at)
+                                                >= julianday(e.occurred_at), 0))))",
+        params![spec::AGENT_SECRETARY, spec::WORKER_AGENT_PREFIX],
     )?;
     Ok(())
 }

@@ -386,7 +386,9 @@ impl Delivery {
     fn settle(&mut self, w: &StateWriter) -> crate::db::Result<()> {
         let mut done = Vec::new();
         for (recipient, f) in &self.waiting {
-            if turn_started(w, recipient, f, self.window)? {
+            if given_again(w, f.event_id, recipient)? {
+                done.push(recipient.clone());
+            } else if turn_started(w, recipient, f, self.window)? {
                 let others = self.carried.get(recipient).into_iter().flatten();
                 for event in std::iter::once(&f.event_id).chain(others) {
                     w.confirm_push(*event, recipient)?;
@@ -402,6 +404,18 @@ impl Delivery {
         }
         Ok(())
     }
+}
+
+/// Whether the row of a waiting push was set back to never pushed (Issue 1728: an open question
+/// given to a new secretary): that push is forgotten, so the replaced terminal's turn confirms
+/// neither it nor the next one.
+fn given_again(w: &StateWriter, event: i64, recipient: &str) -> crate::db::Result<bool> {
+    Ok(w.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM event_deliveries
+                        WHERE source_event_id = ?1 AND recipient = ?2 AND attempt = 0)",
+        params![event, recipient],
+        |r| r.get(0),
+    )?)
 }
 
 /// The SQL that says whether an event's payload is about `recipient` (`?1` role, `?2` task id).
