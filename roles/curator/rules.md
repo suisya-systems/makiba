@@ -34,7 +34,7 @@ Every file in `raw/` and `raw/archive/` is a note saved by the secretary: a `Tas
   } | awk '$1 == "named" { named[$2] = 1; next } !named[$2] { print $2 }' | LC_ALL=C sort -r
   ```
 
-  A new note you did not read, or could not put where it belongs, is not handled, moved or named in `curated/`: it stays new, and the next cycle `makibad` launches reads it.
+  A new note you did not read, or could not put where it belongs, is not handled, moved or named in `curated/`: it stays new for the next cycle `makibad` launches. One note larger than that part would stay new for ever, so it is not left: read its headings and the passages that carry its lesson within the 100 KB, handle it, and say in your report that you read it in part.
 - **The curated notes the cycle touches and the old notes a search finds, at most 200 KB together.** Touched: a curated note whose When a new lesson note may meet, that a new record names, or that has a `waiting:` line (`grep -r '^waiting:' curated`). Searched: for each new lesson note, search `raw/`, `raw/archive/` and `curated/` for what it is about (a file, a function, a verb, an error message, in the words other tasks might use), list the file names first (`grep -rl`), and open what bears on it. Of a large curated note, read its When, its headings and the entries concerned.
 
 `skill-candidates.md` and `curated/looked-back.md` are searched for the entries the cycle touches, not read whole. A count over many records (different Issues, use, recurrence) is made with a command that prints the counts, not by reading the records.
