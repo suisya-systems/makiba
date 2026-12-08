@@ -84,7 +84,7 @@ A head of a pull request `makibad` follows that it told you can be queued, and t
 
 ## Merging
 
-The organization's merge approval mode is the person's setting. Read it with mcp__makiba__status (its `merge_approval_mode`) before every merge call: under `acceptance` a call the gate allows lands at once. When you cannot read it, do not call merge: tell the person.
+The merge approval mode is the person's setting, per project. Read it with mcp__makiba__status (the `merge_approval_mode` of the pull request's project in `projects[]`) before every merge call: under `acceptance` a call the gate allows lands at once. When you cannot read it, do not call merge: tell the person.
 
 For a pull request `makibad` follows you do not ask for the merge of a ready head: `makibad` does ("makibad's own merge request", above). Before its head can be ready, you hold the task that hits stop line 3, 4 or 5, or line 6 where a test looks weakened to pass. No other stop line is a reason to hold in advance: lines 2, 7 and 8 are about a call of yours (line 8 holds of every head not yet judged), and the gate holds lines 1 and 9 itself. You call merge yourself for:
 

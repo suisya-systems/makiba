@@ -307,14 +307,21 @@ fn a_prompt_the_module_does_not_recognize_is_a_question_with_the_screen_and_gets
         )
         .unwrap();
     assert_eq!(prompts, 0, "an unrecognized prompt became a prompt entry");
-    // Its answer is an answer to a question: a message to the worker, never a key.
+    // Its answer is refused (Issue 1562): no message to the worker, never a key, and the entry
+    // stays.
     let r = org.answer(id, "yes");
-    assert!(r.is_ok(), "{r:?}");
-    let to: String = org.one(
-        "SELECT recipient FROM messages WHERE id = ?1",
-        r.unwrap()["message"].as_i64().unwrap(),
+    assert_eq!(
+        r.as_ref().err().map(|e| e.kind),
+        Some(ErrorKind::Denied),
+        "{r:?}"
     );
-    assert_eq!(to, "w-t3");
+    let sent: i64 = org.one(
+        "SELECT COUNT(*) FROM messages WHERE recipient = 'w-t3' AND ?1 > 0",
+        id,
+    );
+    assert_eq!(sent, 0, "a message went to the worker");
+    let status: String = org.one("SELECT status FROM pending WHERE id = ?1", id);
+    assert_eq!(status, "open");
     a_while();
     a_while();
     assert!(

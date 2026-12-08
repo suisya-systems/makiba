@@ -1307,7 +1307,10 @@ fn approve_preview(id: i64, yes: bool) -> Result<(i64, Result<String, &'static s
         },
     );
     let here = status["merge_approval_mode_here"].as_str().unwrap_or("-");
-    if mode == here {
+    // Issue 1547: a project's own setting decides, whatever this shell says.
+    if let Some(slug) = set_for(&status, &range["project"]) {
+        println!("Merge approval mode: {mode} (project {slug}'s setting)");
+    } else if mode == here {
         println!("Merge approval mode: {mode} (makibad's)");
     } else {
         println!("Merge approval mode: {mode} (makibad's); this shell says {here}");
@@ -1382,6 +1385,14 @@ fn approve_preview(id: i64, yes: bool) -> Result<(i64, Result<String, &'static s
 /// `replaces` naming a range `active` or `paused` replaces it; one naming a range that has ended
 /// (or that `status` no longer lists) is ignored. The project's other active and paused ranges
 /// are replaced (Issue 798); its older drafts end.
+fn set_for<'a>(status: &'a Value, project: &Value) -> Option<&'a str> {
+    status["projects"]
+        .as_array()?
+        .iter()
+        .find(|p| p["slug"] == *project && p["merge_approval_mode_set"].is_string())?["slug"]
+        .as_str()
+}
+
 fn on_approval(status: &Value, range: &Value, id: i64) -> String {
     let all: Vec<&Value> = status["ranges"].as_array().into_iter().flatten().collect();
     let project = &range["project"];
@@ -1530,8 +1541,27 @@ fn merge_preview(id: i64, yes: bool) -> Result<(String, String), Refusal> {
     let (text, shown, warnings) =
         crate::status_local::merge_entry_here(id, lang).map_err(entry_refusal)?;
     print!("{text}");
-    let mode = status["merge_approval_mode"].as_str().unwrap_or("unknown");
-    println!("Merge approval mode: {mode} (makibad's)");
+    // Issue 1547: the mode of the project of the entry's task.
+    let row = |key: &str, field: &str, value: &Value| {
+        status[key]
+            .as_array()
+            .and_then(|a| a.iter().find(|v| v[field] == *value))
+    };
+    let project = row("pending", "id", &json!(id))
+        .and_then(|p| row("runs", "task_id", &p["task_id"]))
+        .map_or(Value::Null, |r| r["project"].clone());
+    match set_for(&status, &project) {
+        Some(slug) => {
+            let mode = row("projects", "slug", &project)
+                .and_then(|p| p["merge_approval_mode"].as_str())
+                .unwrap_or("unknown");
+            println!("Merge approval mode: {mode} (project {slug}'s setting)");
+        }
+        None => {
+            let mode = status["merge_approval_mode"].as_str().unwrap_or("unknown");
+            println!("Merge approval mode: {mode} (makibad's)");
+        }
+    }
     if !warnings.is_empty() {
         println!(
             "{}",

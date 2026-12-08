@@ -1041,7 +1041,9 @@ fn answers(c: &Ctx) -> Value {
                 .as_str()
                 .filter(|a| *a == "yes" || *a == "no")
                 .map_or(Value::Null, |a| json!(a));
-            let lines = match p["id"].as_i64() {
+            // Issue 1562: the door takes no answer to a prompt that was not recognized.
+            let answerable = p["plain"]["fixed"]["case"] != "permission_unknown";
+            let lines = match p["id"].as_i64().filter(|_| answerable) {
                 Some(id) => json!({"yes": format!("makiba answer {id} yes"),
                                    "no": format!("makiba answer {id} no")}),
                 None => json!({"yes": null, "no": null}),

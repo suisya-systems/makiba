@@ -362,8 +362,8 @@ own.permission.if_no	要求を取り消すキーを押します。その後の�
 own.permission.recommend	推奨はありません。
 own.permission.why	操作が安全かどうかは、makiba は判断しません。
 own.permission_unknown.question	作業者の端末に、makiba が対応していない形の許可の確認が出ています（タスク {task}）。ここで「はい」「いいえ」を答えても、確認への回答にはなりません。その作業者の端末で全文を読み、そこでご自身で答えてください。
-own.permission_unknown.if_yes	何も押されません。回答は作業者へのメッセージになるだけで、この質問は一覧から消え、確認は残ります。
-own.permission_unknown.if_no	「はい」と同じで、何も押されません。この質問は一覧から消え、作業者は待ち続けます。
+own.permission_unknown.if_yes	受け付けません。何も押されず、何も送られません。この質問は、作業者がその確認で待たなくなるまで一覧に残ります。
+own.permission_unknown.if_no	「はい」と同じで、受け付けません。
 own.permission_unknown.recommend	ここでは、どちらも答えないでください。
 own.permission_unknown.why	makiba がキーを押すのは、形が分かる確認だけです。
 setup.approve	このリポジトリを承認
