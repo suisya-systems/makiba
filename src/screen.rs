@@ -34,6 +34,7 @@ use std::collections::{BTreeMap, HashSet};
 /// 2, added (Issue 1532): `original` and `summary` of an entry whose title is the person's own.
 /// 2, added (Issue 1665): `resume`, a typed control, of the answer card of a paused range.
 /// 2, added (Issues 1673 and 1678): `answers.confirm_words` and `outcome_words`.
+/// 2, filled (Issue 1272): `row.age_words` and `top.updated_words`, null before.
 pub const INTERFACE: i64 = 2;
 
 /// The places of a range's items, in the order the band and the counts show them (screen.md 3.3).
@@ -150,8 +151,8 @@ fn title_of(options: &[&Value]) -> Value {
 }
 
 /// Issue 1262 (makiba-screen#65's approved design): a three-layer row beside an entry's words.
-/// `state` is one of the screen's fixed state keys, or none (no tag, and no words); the age's
-/// words wait for words of their own, so `age_words` is null.
+/// `state` is one of the screen's fixed state keys, or none (no tag, and no words). `age_words`
+/// is null here; `age_words` below fills it for an entry that has an age.
 fn row(title: Value, detail: Value, state: Option<&str>, state_words: Value, bar: Value) -> Value {
     let state_words = if state.is_some() {
         state_words
@@ -520,7 +521,30 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
     if !setups.is_empty() {
         model["setups"] = json!(setups);
     }
+    age_words(&c, &mut model);
     model
+}
+
+/// Issue 1272: beside an entry's `age_s`, its row's `age_words`.
+fn age_words(c: &Ctx, v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            if let Some(s) = o.get("age_s").and_then(Value::as_i64)
+                && let Some(row) = o.get_mut("row")
+            {
+                let (key, count) = match s {
+                    ..60 => ("age.s", s),
+                    60..3600 => ("age.min", s / 60),
+                    3600..86400 => ("age.h", s / 3600),
+                    _ => ("age.d", s / 86400),
+                };
+                row["age_words"] = json!(c.w.fill(key, &[n(count)]));
+            }
+            o.values_mut().for_each(|e| age_words(c, e));
+        }
+        Value::Array(a) => a.iter_mut().for_each(|e| age_words(c, e)),
+        _ => {}
+    }
 }
 
 /// The update of makiba the screen offers (Issue 1583): only while a `makibad` that can do it
@@ -809,7 +833,7 @@ fn top(c: &Ctx, rows: &[Value]) -> Value {
     ]);
     json!({
         "tiles": tiles,
-        "updated_words": null,
+        "updated_words": hb.as_i64().filter(|_| running).map(|s| c.w.fill("top.updated", &[n(s)])),
         "organization": c.st["organization"],
         "needs_you": needs_you,
         "needs_you_in": needs_in,

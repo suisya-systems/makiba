@@ -5,6 +5,11 @@ top.failed	失敗 {n}
 top.unattended	未対応 {n}
 top.running	稼働中・{n} 秒前に更新
 top.stopped	makiba が {n} 分応答なし
+top.updated	{n} 秒前に更新
+age.s	{n} 秒
+age.min	{n} 分
+age.h	{n} 時間
+age.d	{n} 日
 top.display	表示
 col.hand_over	仕事を渡す
 col.progress	進み具合

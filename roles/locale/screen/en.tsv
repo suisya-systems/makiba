@@ -5,6 +5,11 @@ top.failed	Failed {n}
 top.unattended	unattended {n}
 top.running	Running · updated {n} s ago
 top.stopped	makiba has not responded for {n} min
+top.updated	updated {n} s ago
+age.s	{n} s
+age.min	{n} min
+age.h	{n} h
+age.d	{n} d
 top.display	Display
 col.hand_over	Hand over work
 col.progress	Progress
