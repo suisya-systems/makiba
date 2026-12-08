@@ -256,6 +256,8 @@ fn the_screen_lists_the_kept_proposal_with_its_reasons_in_its_language() {
     assert_eq!(
         e,
         json!({
+            "row": {"title": "acme/shop", "detail": "shop", "state": "needs_you",
+                    "state_words": "needs you", "age_words": null, "bar": null},
             "repo": "acme/shop",
             "slug": "shop",
             "read": read,
