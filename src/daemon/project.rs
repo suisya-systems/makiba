@@ -411,6 +411,7 @@ fn finish(w: &StateWriter, job: &Job, r: std::result::Result<Value, DoorError>) 
                         v["default_branch"].as_str()
                     ],
                 )?;
+                super::door::set_kept_asking(w, &job.slug, &job.repo)?;
                 format!(
                     "Project {} ({}) is {}: {} is at {}. You may dispatch into it.{tell}",
                     job.slug,
