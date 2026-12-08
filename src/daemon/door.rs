@@ -42,7 +42,7 @@ const IO_LIMIT: Duration = Duration::from_secs(5);
 /// MCP protocol versions answered as asked; any other gets the first.
 const PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 /// The settings `config` knows (spec section 12).
-const CONFIG_KEYS: [&str; 9] = [
+const CONFIG_KEYS: [&str; 10] = [
     "max_concurrent_workers",
     "merge_approval_mode",
     "conversation_language",
@@ -52,6 +52,7 @@ const CONFIG_KEYS: [&str; 9] = [
     super::call::KEY,
     super::required_checks::KEY,
     PHASE_KEY,
+    PHASE_SEEN_KEY,
 ];
 
 /// What a request comes to: the response's `result`, or its `error`.
@@ -5200,6 +5201,8 @@ fn config(w: &StateWriter, actor: &str, args: &Value) -> Response {
     let r = config_value(w, actor, args)?;
     let key = r["key"].as_str().unwrap_or_default();
     let own_notice = super::language::kind_of(key).is_some_and(|(_, per_project)| per_project);
+    // Nor is a mark of what the person has looked at news for the secretary.
+    let own_notice = own_notice || key == PHASE_SEEN_KEY;
     if args.get("action").and_then(Value::as_str) == Some("set") && !own_notice {
         let project = r["project"].as_str().filter(|p| !p.is_empty());
         let of = project
@@ -5241,6 +5244,9 @@ fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
     }
     if key == PHASE_KEY {
         return phase_setting(w, actor, action, args);
+    }
+    if key == PHASE_SEEN_KEY {
+        return phase_seen(w, actor, action, args);
     }
     let Some((kind, per_project)) = super::language::kind_of(key) else {
         return match action {
@@ -8375,6 +8381,58 @@ struct Judged {
 pub(super) const PHASE_KEY: &str = "phase";
 pub(super) const PHASE_EARLY: &str = "early";
 const PHASE_STABLE: &str = "stable";
+/// The person's mark of what they have looked at (Issue 1545): the id of a `pr_merged` event;
+/// the pull requests whose first landing record is at or before it are seen.
+const PHASE_SEEN_KEY: &str = "phase_seen";
+
+/// The project's phase, `stable` when unset.
+pub(crate) fn project_phase(c: &Connection, project: &str) -> rusqlite::Result<String> {
+    Ok(super::language::get(c, project, PHASE_KEY)?.unwrap_or_else(|| PHASE_STABLE.into()))
+}
+
+/// Issue 1545: the landed pull requests the phase let through, of every period, that the person has
+/// not marked seen: one row per pull request, oldest first. `mark` is the id of its first
+/// `pr_merged` event, what `phase_seen` is set to.
+pub(crate) fn phase_unseen(c: &Connection, project: &str) -> rusqlite::Result<Vec<Value>> {
+    let seen: i64 = super::language::get(c, project, PHASE_SEEN_KEY)?
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    // CROSS JOIN keeps the order of the loops: landings are looked for only for a lifted attempt.
+    let mut landed = c.prepare(
+        "SELECT json_extract(a.payload_json, '$.repo'), json_extract(a.payload_json, '$.pr'),
+                json_extract(a.payload_json, '$.phase_passed'), m.id
+         FROM events a
+         CROSS JOIN events m ON m.kind = 'pr_merged'
+           AND json_extract(m.payload_json, '$.attempt') = a.id
+         JOIN runs r ON r.task_id = json_extract(a.payload_json, '$.task_id')
+         JOIN projects p ON p.id = r.project_id
+         WHERE a.kind = 'merge_attempted' AND p.slug = ?1
+           AND json_extract(a.payload_json, '$.phase_passed') IS NOT NULL
+         ORDER BY m.id",
+    )?;
+    let mut rows = landed.query(params![project])?;
+    let mut by_pr: Vec<(String, i64, Value, i64)> = Vec::new();
+    while let Some(r) = rows.next()? {
+        let (repo, pr, paths, mark): (String, i64, String, i64) =
+            (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+        let paths = serde_json::from_str::<Value>(&paths).unwrap_or(Value::Null);
+        // A pull request that more than one run follows has one landing record per run: the first
+        // stands for it, so a later one does not bring back what was marked.
+        if !by_pr
+            .iter()
+            .any(|(o, n, ..)| (o.as_str(), *n) == (repo.as_str(), pr))
+        {
+            by_pr.push((repo, pr, paths, mark));
+        }
+    }
+    Ok(by_pr
+        .into_iter()
+        .filter(|(.., mark)| *mark > seen)
+        .map(
+            |(repo, pr, paths, mark)| json!({"repo": repo, "pr": pr, "paths": paths, "mark": mark}),
+        )
+        .collect())
+}
 
 /// The phase of the project of `task`; `stable` with no task.
 fn task_phase(c: &Connection, task: Option<&str>) -> rusqlite::Result<String> {
@@ -8483,6 +8541,33 @@ fn phase_setting(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Re
         answer["let_through"] = json!(phase_let_through(w.conn(), project).map_err(internal)?);
     }
     Ok(answer)
+}
+
+/// `config get|set phase_seen --project <slug>` (Issue 1545): the person's alone, as `config` is.
+fn phase_seen(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {
+    let key = PHASE_SEEN_KEY;
+    let project = args
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| usage(format!("{key} is a project's: name it with --project")))?;
+    plain_name("project", project)?;
+    if action == "get" {
+        let value = super::language::get(w.conn(), project, key).map_err(internal)?;
+        return Ok(json!({"key": key, "project": project, "value": value}));
+    }
+    let value = str_arg(args, "value")?;
+    if !value.parse::<i64>().is_ok_and(|v| v >= 0) {
+        return Err(usage(format!("{key} is an event id, not {value:?}")));
+    }
+    w.append_event(&NewEvent {
+        kind: "config_set",
+        actor: Some(actor),
+        payload: Some(&json!({"project": project, "key": key, "value": value})),
+        ..Default::default()
+    })
+    .map_err(internal)?;
+    Ok(json!({"key": key, "project": project, "value": value}))
 }
 
 // ---- merge (Issue 431, docs/design/merge-act.md) ------------------------------------------------

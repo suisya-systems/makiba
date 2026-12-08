@@ -316,8 +316,15 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
             let hosts = crate::daemon::hosts_of(&conn, &slug).unwrap_or_default();
             let goal = ledger(&conn, repo.as_deref());
             let checks = crate::daemon::required_checks::surface(&conn, &slug);
-            json!({"slug": slug, "repo": repo, "default_branch": branch, "network_hosts": hosts.join(","),
-                   "goal_ledger": goal, "required_checks": checks})
+            let mut project = json!({"slug": slug, "repo": repo, "default_branch": branch,
+                "network_hosts": hosts.join(","), "goal_ledger": goal, "required_checks": checks,
+                "phase": crate::daemon::door::project_phase(&conn, &slug).unwrap_or_default()});
+            // Issue 1545: absent when there is nothing the person has not looked at.
+            let unseen = crate::daemon::door::phase_unseen(&conn, &slug).unwrap_or_default();
+            if !unseen.is_empty() {
+                project["unseen"] = unseen.into();
+            }
+            project
         })
         .collect();
     let sql = |e: rusqlite::Error| format!("cannot read {}: {e}", path.display());

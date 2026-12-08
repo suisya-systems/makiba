@@ -429,3 +429,7 @@ answer.confirm.ok_no	Answered entry {id}: no.
 answer.confirm.failed	Answer failed: {text}
 # Issue 1678: the button that dismisses an outcome line.
 outcome.dismiss	Dismiss
+phase.early	Phase: early
+phase.stable	Phase: stable
+unseen.count	{n} to look at later
+unseen.mark	Mark seen
