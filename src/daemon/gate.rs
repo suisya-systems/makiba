@@ -556,6 +556,31 @@ fn changed_by(repo: &Path, sha: &str) -> Result<BTreeSet<String>, Reject> {
     .collect())
 }
 
+/// The trees of every merge base of `base` and `head` (one in the ordinary case).
+fn merge_base_trees(repo: &Path, base: &str, head: &str) -> Result<Vec<Tree>, Reject> {
+    git(repo, &["merge-base", "--all", base, head])?
+        .split_whitespace()
+        .map(|b| tree(repo, b))
+        .collect()
+}
+
+/// Issue 1609: the pull request's own change leaves `path` alone: `at_head`, head's entry of it,
+/// is the entry of every merge base (`merge_base_trees`). What lands there is the base's.
+fn left_by_pr(bases: &[Tree], path: &str, at_head: Option<&(String, String)>) -> bool {
+    !bases.is_empty() && bases.iter().all(|t| t.get(path) == at_head)
+}
+
+/// Condition (a)'s exemption: the test commit left `path` as its parent had it (`pm`, `pp`), and
+/// head's entry `ph` is the base's: as its tip holds it (`pb`), or untouched by the pull
+/// request's own change (`left_by_pr`).
+fn base_brought(
+    path: &str,
+    [pp, pm, ph, pb]: [Option<&(String, String)>; 4],
+    bases: &[Tree],
+) -> bool {
+    pm == pp && (ph == pb || left_by_pr(bases, path, ph))
+}
+
 /// Condition (a): the protected entries are those of the manifest commit (the gate's routes call
 /// `check_protected_held`; this form is the unit tests').
 #[cfg(test)]
@@ -634,11 +659,13 @@ fn check_protected_held(
     let parent = format!("{msha}^");
     let ph = prot(&tree(repo, head)?);
     let (pp, pb) = (tree(repo, &parent)?, tree(repo, base)?);
+    let bases = merge_base_trees(repo, base, head)?;
     let keys: BTreeSet<&String> = pm.keys().chain(ph.keys()).collect();
     let changed: Vec<&str> = keys
         .into_iter()
         .filter(|p| {
-            pm.get(*p) != ph.get(*p) && !(pm.get(*p) == pp.get(*p) && ph.get(*p) == pb.get(*p))
+            let entries = [pp.get(*p), pm.get(*p), ph.get(*p), pb.get(*p)];
+            pm.get(*p) != ph.get(*p) && !base_brought(p, entries, &bases)
         })
         .map(String::as_str)
         .collect();
@@ -1468,7 +1495,8 @@ fn route_helper(path: &str) -> bool {
 /// Issue 513: the helpers the pull request changed after its test commit `msha`
 /// (`helpers_changed`) and those the base changed after the test commit's parent
 /// (`base_helpers`). Left out: infrastructure and paths the test commit changed; for
-/// `helpers_changed` also declared paths and a helper head holds as the base does.
+/// `helpers_changed` also declared paths, a helper head holds as the base does and (Issue 1609)
+/// one the pull request's own change leaves alone (`left_by_pr`).
 pub fn helper_changes(
     repo: &Path,
     base: &str,
@@ -1485,11 +1513,13 @@ pub fn helper_changes(
         tree(repo, base)?,
     );
     let mine = |p: &str| route_helper(p) && !touched.contains(p);
+    let bases = merge_base_trees(repo, base, head)?;
     let keys: BTreeSet<&String> = tm.keys().chain(th.keys()).collect();
     let changed: Vec<Change> = keys
         .into_iter()
         .filter(|p| mine(p) && !manifest.iter().any(|m| under(p, m)))
         .filter(|p| tm.get(*p) != th.get(*p) && th.get(*p) != tb.get(*p))
+        .filter(|p| !left_by_pr(&bases, p, th.get(*p)))
         .map(|p| Change {
             path: p.clone(),
             ids: vec![entry_id(tm.get(p)), entry_id(th.get(p))],
@@ -2496,9 +2526,10 @@ fn lex_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
 /// every file under a folder `tests` that exists at `P` and is changed or gone at `head`, where
 /// `P` is the parent of the test commit `msha`, or the merge base of `base` and `head` when no
 /// test is declared. Left out: the declared paths and every other path the test commit changed,
-/// such as a helper it extended (condition (a) holds them; Issue 361), and a file `head`
-/// holds exactly as `base` does (the base brought that change, as in `check_protected`). A new
-/// test is not an edited one. A moved test is reported at the path it left. With a test commit, a
+/// such as a helper it extended (condition (a) holds them; Issue 361), a file `head`
+/// holds exactly as `base` does (the base brought that change, as in `check_protected`) and
+/// (Issue 1609) a file the pull request's own change leaves alone (`left_by_pr`: the base changed
+/// it again after the branch took it in). A new test is not an edited one. A moved test is reported at the path it left. With a test commit, a
 /// test helper that is not infrastructure is left out too (Issue 513: `helper_changes`).
 /// Issue 694: a Rust source file outside `tests/` that those filters keep is an edited test, named
 /// by its path, when the pull request's own diff of it removes or rewrites a line inside a test
@@ -2507,8 +2538,9 @@ fn lex_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
 /// attribute `test_attribute` does not read (Issue 965: such as `#[cfg(not(not(test)))]`), are
 /// not seen.
 /// Issue 1233 (design-tests-approval.md section 8): with a test commit, a declared path that `P`
-/// holds, whose entry the test commit changes, and that `head` does not hold as `base` does, is
-/// an edited test too, as a whole file; a declared file the test commit adds is not.
+/// holds, whose entry the test commit changes, that `head` does not hold as `base` does and that
+/// the pull request's own change does not leave alone, is an edited test too, as a whole file; a
+/// declared file the test commit adds is not.
 pub fn edited_tests(
     repo: &Path,
     base: &str,
@@ -2528,6 +2560,7 @@ pub fn edited_tests(
         tree(repo, head)?,
         tree(repo, base)?,
     );
+    let bases = merge_base_trees(repo, base, head)?;
     // Issue 513: with a test commit, a test helper is no edited test (`helper_changes` reads it).
     let helper_route = msha.is_some();
     let kept: Vec<&String> = tp
@@ -2536,6 +2569,7 @@ pub fn edited_tests(
         .filter(|(p, _)| !(helper_route && is_test(p) && route_helper(p)))
         .filter(|(p, _)| !manifest.iter().any(|m| under(p, m)) && !by_test_commit.contains(*p))
         .filter(|(p, e)| th.get(*p) != Some(*e) && th.get(*p) != tb.get(*p))
+        .filter(|(p, _)| !left_by_pr(&bases, p, th.get(*p)))
         .map(|(p, _)| p)
         .collect();
     // Issue 694: a Rust source file is read against the merge base, the pull request's own diff.
@@ -2567,6 +2601,7 @@ pub fn edited_tests(
             tp.iter()
                 .filter(|(p, _)| manifest.iter().any(|d| under(p, d)))
                 .filter(|(p, e)| tm.get(*p) != Some(*e) && th.get(*p) != tb.get(*p))
+                .filter(|(p, _)| !left_by_pr(&bases, p, th.get(*p)))
                 .map(|(p, _)| p.clone()),
         );
         out.sort();
@@ -3414,14 +3449,17 @@ pub fn acceptance_warning(set: &[String]) -> String {
 }
 
 /// Whether `path` changed after the test commit `msha` as the PR's own change, by condition
-/// (a)'s rule: it differs between the test commit and head, and not only as the base changed it.
+/// (a)'s rule: it differs between the test commit and head, and not only as the base changed it
+/// (`base_brought`).
 fn own_change(repo: &Path, msha: &str, base: &str, head: &str, path: &str) -> Result<bool, Reject> {
     let at = |sha: &str| -> Result<Option<(String, String)>, Reject> {
         Ok(tree(repo, sha)?.remove(path))
     };
     let (pm, ph) = (at(msha)?, at(head)?);
     let (pp, pb) = (at(&format!("{msha}^"))?, at(base)?);
-    Ok(pm != ph && !(pm == pp && ph == pb))
+    let bases = merge_base_trees(repo, base, head)?;
+    let entries = [pp.as_ref(), pm.as_ref(), ph.as_ref(), pb.as_ref()];
+    Ok(pm != ph && !base_brought(path, entries, &bases))
 }
 
 /// The gate for a head whose repository's acceptance check failed (Issue 591,

@@ -17,6 +17,9 @@ the checks check, and a record covers no base tip after a restart.
 Narrowed by Issue 1589 (section 16): a pull request with an open hand-merge request, on a base
 with a merge queue, is updated only on a conflict.
 
+Extended by Issue 1611 (section 17): before an update because of a landing, makibad asks the gate,
+and writes the hand-merge request instead where only the person's own merge passes the head.
+
 ## 1. The rule
 
 The person's rule (Issue 475, narrowed on 2026-11-25), which this note states once; the code holds
@@ -605,3 +608,46 @@ the first judgement stops the update; a conflict still updates; without a merge 
 updated as before; while the queue is not known it is not; an update begun before the request runs
 and withdraws it. Unit tests in `prwatch.rs`: a decision, a lifted hold and a queued reading of a
 kept head write, count and cover nothing.
+
+## 17. Issue 1611: the gate is asked before a landing-driven update
+
+Follow-up of Issue 1589, whose first limit it takes up. Approved by the person: a held pull request
+is left as before, and a GitHub that cannot be read does not delay the update. Design review round
+1, reader codex: passed, 0 blockers, 2 majors, 1 minor, each answered below.
+
+**The rule.** Before makibad writes an update that a landing drives (`checks_changed`,
+`tests_landed`, `overlap_landed`; never `conflict`), it runs the gate for that head (`door.rs`
+`judge`, actor `makibad`, `via` `gate`) on a thread of its own. Where the gate writes a hand-merge
+request, the request, its notice and the verdict are committed in that one transaction, and section
+16 keeps the head. The gate's rules and causes are as before. Where it writes none, the
+transaction is rolled back whole: no verdict record, pin, stop or counted refusal.
+
+**When it is asked.** Once for each head in a process, and only when the base branch is not known
+to have no merge queue, the task has a passed diff review (each cause needs one) and no merge hold
+stands. While it runs the head gets no landing-driven update and no reader; the next reading then
+decides. A read of GitHub that failed, an error or a panic writes no request, and the update
+follows. A head whose hold lifts and that reads conflicting is updated at once, without the gate;
+where that read is not yet the one after the landing, a request may be written, and the conflict
+update that follows withdraws it with the new head.
+
+**What wins over the request.** It is committed only while, read again inside the transaction, the
+same pull request as followed and the same head are still a candidate with that request waiting,
+the run is not abandoned and no merge hold stands. So a close, a new head or pull request, a merge
+act or queue stay, an accepted update, and an `update` or `unknown` record of the head (a conflict
+decided meanwhile, with or without a command, also once its update failed) leave nothing written.
+
+**The request's life** is `belt::hand_merge`'s. One withdrawn by another than makibad stands, as
+does an answered one whose answer is `merged` or whose case is this one: then none waits, nothing is
+committed and the update follows.
+
+**What is not covered.**
+
+- A refusal that asks for the person's merge in words but writes no request (their merge order, a
+  language check file that is not a regular one, a missing review).
+- Before the merge queue is read, a request may be written for a base without one; the update then
+  runs and the new head withdraws it.
+- In a range, the request is the stop it was at the merge request, written earlier.
+
+**The declared test.** `tests/hand_before_update_1611.rs`: a head with no declared test gets the
+request and no update; a head the gate allows, one without a merge queue and a held one are updated
+as before; a conflict decided, or a run abandoned, while the gate reads leaves no request.

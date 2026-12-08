@@ -13,6 +13,12 @@
 //! prompt, so a missing credential fails at once with git's message. A restart runs an
 //! `accepted` push again; git finds it pushed already or pushes it.
 //!
+//! Issue 1575: after a push of a branch that never had a pull request, `makibad` opens one
+//! (`pr_open`) and records it. The attempt is written (`pr_open_attempted`) in the transaction of
+//! the push's end, sent once by a job of this pass, and ended by `pr_open_ended`; one attempt is
+//! made for a repository's branch, and an attempt found without an end after a restart is only
+//! read back.
+//!
 //! `update` (Issue 183) runs here too, after the same checks and the same hand-over, in the
 //! project's repository: it fetches the base and the branch from `origin` by their full refs,
 //! refuses a branch not at origin or one that moved there (not an ancestor of the worktree's
@@ -27,6 +33,7 @@
 //! `refs/remotes/origin/<base>` at once, and git's ref lock lets only one through.
 
 use super::gate;
+use super::pr_open::{self, Commit};
 use super::prepare::Places;
 use super::run_repo;
 use crate::db::Result;
@@ -35,7 +42,7 @@ use crate::hooks::git_hook::find;
 use crate::spec::AGENT_SECRETARY;
 use rusqlite::OptionalExtension;
 use serde_json::json;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -92,6 +99,10 @@ struct Before {
     refactor_reviewed: Option<String>,
     /// Issue 1558: the run's open pull request, whose new head a `push` records itself.
     open: Option<Open>,
+    /// Issue 1575: no run of the project on this branch has a pull request recorded.
+    bare: bool,
+    /// Issue 1575: the project's `origin_url`.
+    origin_url: Option<String>,
 }
 
 /// Issue 1558: the run's current pull request as read when the job starts, with what the `pr`
@@ -211,7 +222,18 @@ impl Before {
                     && r["findings"]["blocker"].as_i64().unwrap_or(0) == 0
             })
             .and_then(|r| r["head"].as_str().map(str::to_string));
+        let origin_url: Option<String> = c
+            .query_row(
+                "SELECT p.origin_url FROM runs r JOIN projects p ON p.id = r.project_id
+                 WHERE r.task_id = ?1",
+                [task],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
         Ok(Before {
+            bare: prs.is_empty(),
+            origin_url,
             acceptance: gate::merge_approval_mode() == "acceptance",
             refactor_reviewed,
             default_branch,
@@ -540,6 +562,8 @@ enum Done {
         head: String,
         test_commit: bool,
         check: Option<std::result::Result<bool, String>>,
+        /// Issue 1575: for a branch that never had a pull request, what GitHub holds for it.
+        branch_pr: Option<BranchPr>,
     },
     /// `update`: origin's head of the branch before and after; `base_merge` (a readiness update,
     /// Issue 475): `new` is a merge commit of the base onto the judged head (Issue 1194).
@@ -554,6 +578,317 @@ enum Done {
 
 type Outcome = std::result::Result<Done, String>;
 
+/// Issue 1575: what GitHub holds for a pushed branch that never had a pull request.
+enum BranchPr {
+    /// None: one may be opened in `repo` (`owner/name`) with the text of `commits`.
+    Free { repo: String, commits: Vec<Commit> },
+    /// One is there.
+    There { url: String, state: String },
+}
+
+/// Issue 1575, in the job's thread, after the push: `None` where no pull request is makibad's to
+/// open (the default branch, an origin that is not one GitHub repository or that pushes to
+/// another, no commit of the branch's own) or GitHub cannot be read, which leaves the push's
+/// notice as it is.
+fn branch_pr(dir: &Path, j: &Job, base: &str, sent: &str) -> Option<BranchPr> {
+    use super::owner_repo_from_url;
+    if j.branch == j.before.default_branch {
+        return None;
+    }
+    let origin = git(dir, &["config", "--get-all", "remote.origin.url"]).ok()?;
+    let repo = owner_repo_from_url(&origin).filter(|_| origin.lines().count() == 1)?;
+    if owner_repo_from_url(j.before.origin_url.as_deref()?).as_ref() != Some(&repo) {
+        return None;
+    }
+    // The commits are published where the push went: the URL fetched from, or one that names the
+    // same repository. A push URL of origin's own that names another opens nothing.
+    let to = push_url(dir).ok()?;
+    if git(dir, &["remote", "get-url", "origin"]).ok()? != to
+        && owner_repo_from_url(&to).as_ref() != Some(&repo)
+    {
+        return None;
+    }
+    let log = git(
+        dir,
+        &[
+            "log",
+            "--reverse",
+            "--no-merges",
+            "--format=%s%x01%B%x00",
+            &format!("{base}..{sent}"),
+        ],
+    )
+    .ok()?;
+    let commits: Vec<Commit> = log
+        .split('\0')
+        .filter_map(|c| c.trim_start_matches('\n').split_once('\u{1}'))
+        .map(|(subject, message)| Commit {
+            subject: subject.to_string(),
+            message: message.to_string(),
+        })
+        .collect();
+    if commits.is_empty() {
+        return None;
+    }
+    match pr_open::list(&repo, &j.branch) {
+        Ok(found) => Some(match found.into_iter().next() {
+            Some(p) => BranchPr::There {
+                url: p.url,
+                state: p.state,
+            },
+            None => BranchPr::Free { repo, commits },
+        }),
+        Err(why) => {
+            eprintln!(
+                "makibad: push of {}: no pull request is opened: {why}",
+                j.task
+            );
+            None
+        }
+    }
+}
+
+/// Issue 1575: an attempt to open a pull request, as `pr_open_attempted` holds it.
+#[derive(Clone)]
+struct Attempt {
+    id: i64,
+    task: String,
+    project: String,
+    repo: String,
+    branch: String,
+    base: String,
+    head: String,
+}
+
+/// What an attempt's thread found: the pull request and the check before CI of it, or why it
+/// cannot tell that there is one.
+enum Opened {
+    Is {
+        repo: String,
+        pr: i64,
+        check: std::result::Result<bool, String>,
+    },
+    Unknown(String),
+}
+
+/// The thread of an attempt. `text` (title and body) is sent once; with none (an attempt of an
+/// earlier start) nothing is sent. Without GitHub's answer that names the pull request, the
+/// branch's pull requests are read back: one open one is taken as the attempt's.
+fn open(a: &Attempt, text: Option<(String, String)>, projects: &Projects) -> Opened {
+    let sent = match text {
+        Some((title, body)) => pr_open::create(&a.repo, &a.base, &a.branch, &title, &body),
+        None => Err("makibad restarted before the attempt ended".to_string()),
+    };
+    let found = sent.or_else(|why| {
+        let open: Vec<i64> = pr_open::list(&a.repo, &a.branch)
+            .map_err(|e| format!("{why}; then {e}"))?
+            .into_iter()
+            .filter(|p| p.state == "open")
+            .map(|p| p.number)
+            .collect();
+        match open[..] {
+            [number] => Ok((number, a.repo.clone())),
+            _ => Err(why),
+        }
+    });
+    match found {
+        Ok((pr, repo)) => {
+            let new = Open {
+                repo: repo.clone(),
+                pr,
+                head: None,
+                record: None,
+                failed: BTreeSet::new(),
+                projects: projects.clone(),
+            };
+            let check = check_pushed(&new, &a.branch, &a.head);
+            Opened::Is { repo, pr, check }
+        }
+        Err(why) => Opened::Unknown(why),
+    }
+}
+
+/// The active projects (slug, origin URL), as the check before CI takes them.
+type Projects = Vec<(String, Option<String>)>;
+
+/// The attempts with no end yet, oldest first.
+fn attempts(c: &rusqlite::Connection) -> Result<Vec<Attempt>> {
+    let mut st = c.prepare(
+        "SELECT e.id, json_extract(e.payload_json, '$.task_id'), COALESCE(p.slug, ''),
+                json_extract(e.payload_json, '$.repo'), json_extract(e.payload_json, '$.branch'),
+                json_extract(e.payload_json, '$.base'), json_extract(e.payload_json, '$.head')
+         FROM events e LEFT JOIN runs r ON r.id = e.run_id
+         LEFT JOIN projects p ON p.id = r.project_id
+         WHERE e.kind = 'pr_open_attempted'
+           AND e.id NOT IN (SELECT json_extract(payload_json, '$.attempt') FROM events
+                            WHERE kind = 'pr_open_ended'
+                              AND json_extract(payload_json, '$.attempt') IS NOT NULL)
+         ORDER BY e.id",
+    )?;
+    let rows = st.query_map([], |r| {
+        Ok(Attempt {
+            id: r.get(0)?,
+            task: r.get(1)?,
+            project: r.get(2)?,
+            repo: r.get(3)?,
+            branch: r.get(4)?,
+            base: r.get(5)?,
+            head: r.get(6)?,
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// Whether the run `task` is closed.
+fn closed(c: &rusqlite::Connection, task: &str) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM runs WHERE task_id = ?1
+                          AND status IN ('completed', 'abandoned'))",
+        [task],
+        |r| r.get(0),
+    )?)
+}
+
+/// Issue 1575, in the transaction of a push's end: the attempt to open the pull request of
+/// `head` in `repo`, written with its title and body made from the ledger as it is now. `None`:
+/// the run is closed, a pull request of the branch is recorded by now, or the branch had its one
+/// attempt.
+fn attempt(
+    w: &StateWriter,
+    j: &Job,
+    head: &str,
+    repo: &str,
+    commits: &[Commit],
+) -> Result<Option<(i64, (String, String))>> {
+    let c = w.conn();
+    let taken: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'pr_open_attempted'
+                          AND lower(json_extract(payload_json, '$.repo')) = lower(?2)
+                          AND json_extract(payload_json, '$.branch') = ?3)
+             OR EXISTS (SELECT 1 FROM pr_watches p JOIN runs r ON r.id = p.run_id
+                          JOIN runs me ON me.task_id = ?1
+                         WHERE r.project_id = me.project_id
+                           AND COALESCE(r.branch, 'makiba/' || r.task_id) = ?3)",
+        rusqlite::params![j.task, repo, j.branch],
+        |r| r.get(0),
+    )?;
+    if taken || closed(c, &j.task)? {
+        return Ok(None);
+    }
+    let refs: Option<String> = c.query_row(
+        "SELECT issue_refs FROM runs WHERE task_id = ?1",
+        [&j.task],
+        |r| r.get(0),
+    )?;
+    let own = format!("{}#", j.project);
+    let issues: Vec<i64> = refs
+        .and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|r| r.strip_prefix(&own)?.parse().ok())
+        .collect();
+    let issue = match issues[..] {
+        [n] => Some(n),
+        _ => None,
+    };
+    let review = super::door::newest_diff_review(c, &j.task, false)?.map(|(_, r)| r);
+    let language = super::language::get(c, &j.project, "artifact_language")?;
+    let text = pr_open::text(
+        commits,
+        issue,
+        review.as_ref(),
+        head,
+        language.as_deref().unwrap_or("en"),
+    );
+    let id = w.append_event(&NewEvent {
+        kind: "pr_open_attempted",
+        actor: Some("makibad"),
+        payload: Some(&json!({"task_id": j.task, "repo": repo, "branch": j.branch,
+                              "base": j.before.default_branch, "head": head})),
+        run_task_id: Some(&j.task),
+        ..Default::default()
+    })?;
+    Ok(Some((id, text)))
+}
+
+/// The end of an attempt, in one transaction: the pull request recorded as `pr opened` does,
+/// `pr_open_ended`, and, where it is not recorded, the notice that hands it to the secretary.
+fn finish_open(w: &StateWriter, a: &Attempt, opened: &Opened) -> Result<()> {
+    w.transaction(|w| {
+        let c = w.conn();
+        let ended: bool = c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'pr_open_ended'
+                              AND json_extract(payload_json, '$.attempt') = ?1)",
+            [a.id],
+            |r| r.get(0),
+        )?;
+        if ended {
+            return Ok(());
+        }
+        let (outcome, pr, why) = match opened {
+            Opened::Unknown(why) => ("unknown", None, Some(why.clone())),
+            Opened::Is { repo, pr, check } => {
+                let why = if closed(c, &a.task)? {
+                    Some("the task is closed".to_string())
+                } else if super::door::newest_watch(w, repo, *pr)?.is_some() {
+                    None
+                } else if open_pr(c, &a.task)?.is_some() {
+                    Some("another pull request of the task was recorded meanwhile".to_string())
+                } else {
+                    match check {
+                        Err(why) => Some(why.clone()),
+                        Ok(_) => {
+                            let args = json!({"state": "opened", "repo": repo, "pr": pr,
+                                              "head": a.head, "task": a.task});
+                            match super::door::pr(w, &args, false) {
+                                Ok(_) => None,
+                                Err(e) => {
+                                    let why = e.message.clone();
+                                    // A failed write rolls all of this back, to be tried again.
+                                    not_recorded(e)?;
+                                    Some(why)
+                                }
+                            }
+                        }
+                    }
+                };
+                let outcome = if why.is_some() {
+                    "not_recorded"
+                } else {
+                    "recorded"
+                };
+                (outcome, Some(*pr), why)
+            }
+        };
+        w.append_event(&NewEvent {
+            kind: "pr_open_ended",
+            actor: Some("makibad"),
+            payload: Some(
+                &json!({"attempt": a.id, "task_id": a.task, "repo": a.repo, "pr": pr,
+                                  "outcome": outcome, "why": why}),
+            ),
+            run_task_id: Some(&a.task),
+            ..Default::default()
+        })?;
+        if let Some(why) = why {
+            eprintln!("makibad: pull request of {}: {why}", a.task);
+            let body = format!(
+                "The branch {} of {} is pushed to origin at {}. makibad did not open or record \
+                 its pull request, or cannot tell that it did ({}); it will not send it again. \
+                 Look with gh pr list --head {} --state all, open one only if none is there, and \
+                 record it with pr opened and this head.",
+                a.branch,
+                a.task,
+                a.head,
+                why.replace('\n', " "),
+                a.branch
+            );
+            super::door::notice(w, AGENT_SECRETARY, &a.task, &body)?;
+        }
+        Ok(())
+    })
+}
+
 pub struct Push {
     places: Places,
     /// Commands whose thread runs or whose result is not written yet.
@@ -564,6 +899,13 @@ pub struct Push {
     projects: HashSet<String>,
     tx: Sender<(Job, Outcome)>,
     rx: Receiver<(Job, Outcome)>,
+    /// Issue 1575: the title and body of the attempts this start made and has not sent yet. An
+    /// attempt with none here is only read back.
+    unsent: HashMap<i64, (String, String)>,
+    /// Attempts whose thread runs or whose end is not written yet.
+    opening: HashSet<i64>,
+    opened_tx: Sender<(Attempt, Opened)>,
+    opened_rx: Receiver<(Attempt, Opened)>,
 }
 
 /// `git -C <dir> <args>` with no terminal prompt and no hook (Issue 236): its trimmed output, or
@@ -666,10 +1008,14 @@ fn work(places: &Places, j: &Job) -> Outcome {
                 .as_ref()
                 .filter(|o| o.head.as_deref() != Some(sent.as_str()))
                 .map(|o| check_pushed(o, &j.branch, &sent));
+            let branch_pr = (j.before.open.is_none() && j.before.bare)
+                .then(|| branch_pr(&repo, j, &base, &sent))
+                .flatten();
             Ok(Done::Pushed {
                 head: sent,
                 test_commit,
                 check,
+                branch_pr,
             })
         }
         Some(base) => update(&repo, j, base, &head).map(|d| judged_merge(&repo, j, base, d)),
@@ -1145,6 +1491,7 @@ fn checked(places: &Places, j: &Job) -> std::result::Result<(PathBuf, PathBuf), 
 impl Push {
     pub fn new(places: Places) -> Push {
         let (tx, rx) = channel();
+        let (opened_tx, opened_rx) = channel();
         Push {
             places,
             running: HashSet::new(),
@@ -1152,14 +1499,55 @@ impl Push {
             projects: HashSet::new(),
             tx,
             rx,
+            unsent: HashMap::new(),
+            opening: HashSet::new(),
+            opened_tx,
+            opened_rx,
         }
+    }
+
+    /// Issue 1575: write what the attempts' threads found, then start a thread for every attempt
+    /// without an end, one job per project's repository as for the pushes.
+    fn open_pass(&mut self, w: &StateWriter) -> Result<()> {
+        while let Ok((a, opened)) = self.opened_rx.try_recv() {
+            match finish_open(w, &a, &opened) {
+                Ok(()) => {
+                    self.opening.remove(&a.id);
+                    self.projects.remove(&a.project);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "makibad: pull request of {}: cannot record its result: {e}",
+                        a.task
+                    );
+                    let _ = self.opened_tx.send((a, opened));
+                    break;
+                }
+            }
+        }
+        for a in attempts(w.conn())? {
+            if self.opening.contains(&a.id) || self.projects.contains(&a.project) {
+                continue;
+            }
+            let projects = super::door::active_projects(w)?;
+            self.opening.insert(a.id);
+            self.projects.insert(a.project.clone());
+            let text = self.unsent.remove(&a.id);
+            let tx = self.opened_tx.clone();
+            std::thread::spawn(move || {
+                let opened = open(&a, text, &projects);
+                let _ = tx.send((a, opened));
+            });
+        }
+        Ok(())
     }
 
     /// Write what the threads found, then start a thread for every `accepted` push without one.
     pub fn pass(&mut self, w: &StateWriter) -> Result<()> {
         while let Ok((j, outcome)) = self.rx.try_recv() {
             match finish(w, &j, &outcome) {
-                Ok(()) => {
+                Ok(attempt) => {
+                    self.unsent.extend(attempt);
                     self.running.remove(&j.command);
                     if let Some(wt) = &j.worktree {
                         self.busy.remove(wt);
@@ -1177,6 +1565,8 @@ impl Push {
                 }
             }
         }
+        // Before the pushes: an attempt waiting for its project goes first.
+        self.open_pass(w)?;
         let jobs: Vec<Job> = {
             let mut st = w.conn().prepare(
                 "SELECT c.id, c.verb, r.task_id, COALESCE(r.branch, 'makiba/' || r.task_id),
@@ -1361,8 +1751,11 @@ fn record_pushed(
     }
 }
 
-/// The command `done` with `branch_pushed`, or `failed`, and the notice to the secretary, together.
-fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<()> {
+/// The command `done` with `branch_pushed`, or `failed`, and the notice to the secretary, together;
+/// or, in the notice's place (Issue 1575), the attempt to open the pull request, whose id and text
+/// are returned to be sent.
+fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (String, String))>> {
+    let mut made = None;
     w.transaction(|w| {
         let (status, kind) = match outcome {
             Ok(_) => ("done", None),
@@ -1384,6 +1777,7 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<()> {
                 head,
                 test_commit,
                 check,
+                branch_pr,
             }) => {
                 w.append_event(&NewEvent {
                     kind: "branch_pushed",
@@ -1399,7 +1793,22 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<()> {
                     j.branch, j.task
                 );
                 match check {
-                    None => plain,
+                    // Issue 1575: a branch that never had a pull request.
+                    None => match branch_pr {
+                        None => plain,
+                        Some(BranchPr::There { url, state }) => format!(
+                            "{plain} A pull request of this branch is there already: {url} \
+                             ({state})."
+                        ),
+                        Some(BranchPr::Free { repo, commits }) => {
+                            made = attempt(w, j, head, repo, commits)?;
+                            match made {
+                                // makibad opens it, so the secretary is not woken.
+                                Some(_) => return Ok(()),
+                                None => plain,
+                            }
+                        }
+                    },
                     // Issue 1558: recorded, so the secretary is not woken.
                     Some(check) => match record_pushed(w, j, head, check)? {
                         None => return Ok(()),
@@ -1469,7 +1878,8 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<()> {
         };
         super::door::notice(w, AGENT_SECRETARY, &j.task, &body)?;
         Ok(())
-    })
+    })?;
+    Ok(made)
 }
 
 #[cfg(test)]

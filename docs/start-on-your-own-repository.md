@@ -54,6 +54,8 @@ makiba status
 
 ## 4. Prepare and register your repository
 
+You can ask the secretary to prepare it: `makibad` reads the repository and the proposal appears on your screen, with a line saying the secretary asked, and you approve it there. Preparing changes nothing, and only you can approve. The screen shows what is proposed and what to know about it, not the readiness report below. Or prepare it yourself:
+
 ```sh
 makiba setup <OWNER/NAME>
 ```

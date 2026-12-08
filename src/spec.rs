@@ -61,6 +61,8 @@ pub const EVENT_KINDS_NEW: &[&str] = &[
     "fix_pushed",
     "branch_pushed",
     "branch_updated",
+    "pr_open_attempted",
+    "pr_open_ended",
     "ci_watch_started",
     "ci_watch_failed",
     "ci_rerun",
@@ -89,6 +91,7 @@ pub const EVENT_KINDS_NEW: &[&str] = &[
     "issue_words_set",
     "setup_proposed",
     "setup_applied",
+    "release_read",
 ];
 
 /// Event kinds spec section 10 names in its prose and keeps out of the folder `spec/events/`
@@ -233,6 +236,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.allowed",
     "$.approved_in",
     "$.attempt",
+    "$.base",
     "$.base_head",
     "$.base_merge",
     "$.base_session",
@@ -331,6 +335,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.title",
     "$.through_close_id",
     "$.to",
+    "$.tool_use_id",
     "$.trigger",
     "$.turn",
     "$.typed",

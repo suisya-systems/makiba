@@ -190,6 +190,11 @@ merge.review.none	レビューなし
 merge.review.stale	レビューは以前のコミットのもの
 merge.review.not_established	レビューの結果なし
 merge.review.not_read	レビュー未確認
+pr.open.review	作成時点: {s}
+pr.open.found	レビュー指摘
+pr.open.counts	（読み手: {r}、blocker {b}、major {m}、minor {n}）
+pr.open.messages	作成時点のコミットメッセージ:
+pr.open.cut	（以下省略）
 merge.blocker.one	ブロッカー {n}
 merge.blocker.many	ブロッカー {n}
 merge.major.one	メジャー {n}
@@ -330,6 +335,16 @@ own.auto_again.if_yes	窓口が新しいタスクを始め、このタスクを�
 own.auto_again.if_no	作業を残したまま、タスクは止まったままになります。
 own.auto_again.recommend	推奨はありません。
 own.auto_again.why	止められた理由は、makiba には分かりません。
+own.auto_secretary.question	窓口の操作を、Claude Code の安全確認が止めました（全文は下にあります）。同じ操作をもう一度試しますか?
+own.auto_secretary.if_yes	同じ操作を一回だけ試します。安全確認が改めて判断するため、また止まることがあります。
+own.auto_secretary.if_no	窓口はこの操作を試しません。
+own.auto_secretary.recommend	推奨はありません。
+own.auto_secretary.why	止められた理由は、makiba には分かりません。
+own.auto_secretary_again.question	窓口の同じ操作が、Claude Code の安全確認で再び止められました（全文は下にあります）。もう試しません。ご自身で行いますか?
+own.auto_secretary_again.if_yes	窓口は実行せず、あなたに任せます。権限は変わりません。
+own.auto_secretary_again.if_no	この操作は行われません。
+own.auto_secretary_again.recommend	推奨はありません。
+own.auto_secretary_again.why	止められた理由は、makiba には分かりません。
 own.permission.question	作業者が、作業中の一つの操作について許可を求めています（タスク {task}）。操作の内容はここには出ません。先に、その作業者の端末で要求の全文を確認してください。許可しますか?
 own.permission.if_yes	その操作を今回だけ許可します。それまでに要求が変わっていれば、何も押されません。
 own.permission.if_no	要求を取り消すキーを押します。その後の作業者の動きは、makiba は確認しません。それまでに要求が変わっていれば、何も押されません。
@@ -346,6 +361,7 @@ setup.host.npm	{path} がここからパッケージを取得します({n}件)
 setup.host.crates	{path} が crates.io を使います
 setup.host.git	{path} がここからソースコードを取得します
 setup.host.rustup	{path} が指定する Rust ツールチェーンをここから取得します
+setup.note.secretary	窓口の依頼で makiba が読み取った内容です
 setup.note.register	{repo} をプロジェクト {x} として登録し、このマシンに複製します
 setup.note.registered	{repo} は登録済みのプロジェクト {x} です
 setup.note.kept	許可済みの接続先はそのまま残ります: {x}
@@ -368,7 +384,7 @@ own.merge_sign.if_no	何もマージされません。窓口には、指示が�
 own.merge_sign.if_no_screen	何もマージされません。窓口には、指示がない限りこのバージョンについて改めて尋ねないよう伝えます。
 own.hand.question	{pr} はご自身で GitHub でマージしてください。
 own.hand.if_yes	マージすれば自動で次に進みます。
-own.hand.if_no	何もマージされません。この依頼には回答できません。この変更を取り込まない場合は、窓口に伝えてください。
+own.hand.if_no	この変更を取り込まない場合は、窓口に伝えてください。
 # Issue 1583: the update of makiba.
 update.button	最新リリースに更新
 update.confirm	makiba はいったん終了して起動し直します。進行中の作業は一時中断し、そのあと再開します。
