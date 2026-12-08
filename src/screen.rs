@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, HashSet};
 /// 2, added (Issue 1406): a task entry's `row.bar` from the status read's `task_states`, and its
 /// `row.bar_more_words`.
 /// 2, added (Issue 1532): `original` and `summary` of an entry whose title is the person's own.
+/// 2, added (Issue 1665): `resume`, a typed control, of the answer card of a paused range.
 pub const INTERFACE: i64 = 2;
 
 /// The places of a range's items, in the order the band and the counts show them (screen.md 3.3).
@@ -824,7 +825,9 @@ pub(crate) fn own_words(w: &Words, plain: &mut Value) {
         .collect();
     // A command to type is not a word of the screen: it is built here, as the controls' lines are.
     match case {
-        "pause" => values.push(("cmd", format!("makiba range resume {}", fixed["n"]))),
+        "pause_gate" | "pause_launch" => {
+            values.push(("cmd", format!("makiba range resume {}", fixed["n"])));
+        }
         "merge" | "merge_sign" => {
             values.push(("cmd", format!("makiba merge refuse {}", fixed["id"])));
         }
@@ -886,6 +889,26 @@ fn plain_words(w: &Words, entry: &mut Value, p: &Value) {
     for part in ["if_yes", "if_no", "recommend", "why"] {
         entry[part] = plain[part].clone();
     }
+}
+
+/// Issue 1665: the card of the stop of a range `makibad` paused offers `resume`, behind the typed
+/// range id, while the range is paused. Yes and no stay beside it, so that a frame which draws no
+/// `resume` shows what it did before; neither of them resumes.
+fn offer_resume(c: &Ctx, entry: &mut Value, p: &Value) {
+    let fixed = &p["plain"]["fixed"];
+    let (Some("pause_gate" | "pause_launch"), Some(n)) =
+        (str_of(&fixed["case"]), fixed["n"].as_i64())
+    else {
+        return;
+    };
+    if c.range(&fixed["n"]).is_none_or(|r| r["status"] != "paused") {
+        return;
+    }
+    entry["resume"] = typed_control(
+        c,
+        "range.resume",
+        json!({"act": "resume", "id": n.to_string()}),
+    );
 }
 
 fn answers(c: &Ctx) -> Value {
@@ -962,6 +985,7 @@ fn answers(c: &Ctx) -> Value {
             });
             add_words(&mut entry, words, &original);
             plain_words(c.w, &mut entry, p);
+            offer_resume(c, &mut entry, p);
             add_issue(c, &mut entry, p);
             entry
         })
@@ -1407,7 +1431,8 @@ pub fn setup_line(control: &Value, kept: &[Value]) -> Value {
 /// The line of a control behind a typed confirmation (Issue 570), given only when `typed` equals
 /// the id the control shows, exactly: `makiba range approve <id> --read <read> --mode <mode>`
 /// (without `--yes`: the command prints the draft and asks), `makiba merge approve <id>` (Issue
-/// 1414, without `--yes` too: it prints the entry's text and asks) or `makiba close <task> --abandon`.
+/// 1414, without `--yes` too: it prints the entry's text and asks), `makiba range resume <id>`
+/// (Issue 1665, without `--yes` too) or `makiba close <task> --abandon`.
 /// It checks the syntax of what it builds from and nothing more: it cannot know that the control
 /// came from the model, so the caller passes the control it showed. Otherwise null.
 pub fn confirmed(control: &Value, typed: &str) -> Value {
@@ -1438,6 +1463,13 @@ pub fn confirmed(control: &Value, typed: &str) -> Value {
                 _ => Value::Null,
             }
         }
+        // Issue 1665: without `--yes` too: it prints what resuming replaces and asks.
+        Some("resume") => match id.parse::<i64>() {
+            Ok(n) if id.bytes().all(|b| b.is_ascii_digit()) => {
+                json!(format!("makiba range resume {n}"))
+            }
+            _ => Value::Null,
+        },
         Some("abandon") if task_ok(id) => json!(format!("makiba close {id} --abandon")),
         // Issue 1583.
         Some("update") if id == "latest" => json!("makiba upgrade"),

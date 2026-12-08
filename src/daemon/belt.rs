@@ -2086,11 +2086,7 @@ fn gate_stop_with(
             .filter_map(|(_, pr)| pr)
             .collect();
         if refused.len() >= 2 {
-            pause(
-                w,
-                acting,
-                "the merge gate refused two pull requests of the range in a row",
-            )?;
+            pause(w, acting, crate::pending::PAUSED_BY_REFUSALS)?;
         }
     }
     Ok(Some(id))
@@ -2246,7 +2242,7 @@ pub(super) fn launch_failed(w: &StateWriter, task: &str) -> Result<()> {
         .query_map([acting], |r| r.get(0))?
         .collect::<std::result::Result<_, _>>()?;
     if last.len() == 2 && last.iter().all(|k| k == "worker_spawn_failed") {
-        pause(w, acting, "two launches of the range failed in a row")?;
+        pause(w, acting, crate::pending::PAUSED_BY_LAUNCHES)?;
     }
     Ok(())
 }

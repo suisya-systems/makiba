@@ -218,18 +218,31 @@ fn cases(org: &Org) -> Vec<Case> {
         );
         add(case, id, &question, range(), vec![], vec![]);
     }
-    let id = org.stop("pause", "pause:1:9", "asked", json!({}));
-    add(
-        "pause",
-        id,
-        "makiba is no longer starting new tasks in approved work #1 (why is in the background). Tasks already running go on. Should new tasks start again?",
-        vec![
+    for (case, key, reason, why) in [
+        (
+            "pause_gate",
+            "pause:1:9",
+            "the merge gate refused two pull requests of the range in a row",
+            "The check before merging refused two changes in a row",
+        ),
+        (
+            "pause_launch",
+            "pause:1:10",
+            "two launches of the range failed in a row",
+            "Starting a task failed twice in a row",
+        ),
+    ] {
+        let asked = format!("Range 1 of project p is paused by makibad: {reason}.");
+        let id = org.stop("pause", key, &asked, json!({}));
+        let question = format!(
+            "{why}, so makiba is no longer starting new tasks in approved work #1. Tasks already running go on. Should new tasks start again?"
+        );
+        let values = vec![
             ("n", "1".to_string()),
             ("cmd", "makiba range resume 1".to_string()),
-        ],
-        vec![],
-        vec![],
-    );
+        ];
+        add(case, id, &question, values, vec![], vec![]);
+    }
     let id = org.stop("budget", "fixes:r1-5:3", "asked", json!({"pr": PR}));
     add(
         "fixes",
@@ -253,9 +266,11 @@ fn cases(org: &Org) -> Vec<Case> {
         vec![],
         vec![],
     );
-    let refused = "The check before merging refused o/p#7 (why is in the background). Should it go in as it is?";
+    let refused = "The check before merging refused o/p#7 (the reason is shown below). Should it go in as it is?";
+    // The reason is in the question as it was asked, which stays in view.
+    let reason = || vec!["asked".to_string()];
     let id = org.stop("gate", "gate:o/p#7@aaaa", "asked", json!({"pr": PR}));
-    add("gate", id, refused, pr(), vec![], vec![]);
+    add("gate", id, refused, pr(), vec![], reason());
     let id = org.stop(
         "gate",
         "gate:o/p#7@bbbb#12ab",
@@ -265,7 +280,7 @@ fn cases(org: &Org) -> Vec<Case> {
     // The command names the entry, not the range.
     assert_ne!(id, 1);
     let values = vec![("pr", PR.to_string()), ("id", id.to_string())];
-    add("gate_pass", id, refused, values, vec![], vec![]);
+    add("gate_pass", id, refused, values, vec![], reason());
     let id = org.stop(
         "gate",
         "language:o/p#7@aaaa",
@@ -418,7 +433,7 @@ fn every_question_of_makibads_own_is_worded_in_the_persons_language() {
         assert_ne!(p["question"], plain["question"], "{p}");
         assert_ne!(p["context"]["if_yes"], plain["if_yes"], "{p}");
     }
-    let pause = all.iter().find(|c| c.case == "pause").unwrap().id;
+    let pause = all.iter().find(|c| c.case == "pause_gate").unwrap().id;
     assert_eq!(
         by_id(&english["pending"], pause)["plain"]["if_yes"],
         json!("Answering alone starts nothing: use the command makiba range resume 1 yourself.")
