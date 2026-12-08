@@ -1,27 +1,10 @@
-//! Issue 1137: the merge gate names a test helper the base changed after the test commit (Issue
-//! 513, `base_helpers`) only when a declared test refers to it. A declared test refers to a helper
-//! when the helper is a module the declared file reaches through `mod` declarations (`mod common;`
-//! and the modules `tests/common/mod.rs` declares in turn), or when its file name appears in the
-//! text of the declared file or of a module it reaches (a data file the test opens). A declared
-//! test whose references cannot be read (an inline module, an `include!`) refers to every changed
-//! helper. Issue 1499: none of it warns, stops or asks; `merge request` lands under `acceptance`.
+//! Issue 1510: the merge gate's line about the test helpers the base changed after the test commit
+//! (Issue 513, `base_helpers`) always gives their number. A Rust declared test that uses none of
+//! the changed files is told of them too, and nothing stops (Issue 1499). CI's record of the base
+//! helpers shown failing (Issue 739) takes none of them out of the number.
 //!
-//! - A declared test that does not use `common`, with a base that changed `tests/common/mod.rs`
-//!   and `tests/hook_cases.json`: nothing is said.
-//! - A declared test that uses `common` (directly or through a module `common` declares), or
-//!   reads `tests/hook_cases.json`, with a base that changed it: the gate's reason and its row
-//!   name the helpers referred to, and no other.
-//! - References that cannot be read keep every changed helper in the row; Issue 1445: the line
-//!   then gives their number in place of the list.
-//!
-//! The fixture is that of `tests/belt_tests_helper_land.rs`, copied (that file keeps its own):
-//! a local origin publishing `refs/pull/<n>/head`, the project's clone, a stand-in `gh`, the door
-//! with the person's and the secretary's keys, task `t1` in a range so that the gate's answer is
-//! also a belt stop. The mode is read from makibad's environment, so each case runs in a child
-//! process of this test binary.
-
-// Some copied helpers are not used here.
-#![allow(dead_code)]
+//! The fixture is that of `tests/gate_base_helper_no_stop.rs`, copied (that file keeps its own).
+//! The mode is read from makibad's environment, so each case runs in a child of this test binary.
 
 mod common;
 
@@ -39,16 +22,15 @@ use std::sync::{Arc, Once, OnceLock};
 const C: &str = "cccccccccccccccccccccccccccccccccccccccc";
 const T1: &str = "2026-12-01T01:00:00Z";
 const ACTIONS: i64 = 15368;
+/// The id of the acceptance job at head.
+const JOB: i64 = 501;
 
 const BUGGY: &str = "def add(a, b):\n    return a - b\n";
 const FIXED: &str = "def add(a, b):\n    return a + b\n";
-const TEST: &str = "from calc import add\n\n\ndef test_add():\n    assert add(2, 2) == 4\n";
-const TRAILER: &str = "\n\nAcceptance-Test: tests/test_calc.py";
-/// The word, kept out of this file's own command lines.
-const M: &str = "mer\x67e";
 
 /// The stand-in for `gh`: `pr view <n> --repo o/<name> ...` prints `view.<n>`; `api --paginate
-/// <endpoint> --jq ...` prints `<sha>.check-runs` or `<sha>.runs`. Every call is logged in `calls`.
+/// <endpoint> --jq ...` prints `<sha>.check-runs` or `<sha>.runs`; a job's log prints `log`. Every
+/// call but the log's is logged in `calls`.
 const STAND_IN: &str = r#"#!/bin/sh
 if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
   name=${5#*/}; dir="$FAKE_GH_DIR/$name"
@@ -56,6 +38,11 @@ if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
   if [ -e "$dir/fail" ]; then echo "no auth" >&2; exit 1; fi
   cat "$dir/view.$3"; exit 0
 fi
+for a in "$@"; do
+  case "$a" in
+    repos/*/actions/jobs/*/logs*) r=${a#repos/*/}; cat "$FAKE_GH_DIR/${r%%/*}/log"; exit 0 ;;
+  esac
+done
 ep="$3"; path=${ep#repos/}; rest=${path#*/}; name=${rest%%/*}; dir="$FAKE_GH_DIR/$name"
 case "$ep" in
   */check-runs*) kind=check-runs; oid=${ep#*/commits/}; oid=${oid%%/*} ;;
@@ -152,7 +139,7 @@ struct Case {
     origin: PathBuf,
     gh: PathBuf,
     db: PathBuf,
-    door: Door,
+    door: Arc<Door>,
     secretary: String,
     /// The person's key: the gate is the person's verb (Issue 433 retired the gate key).
     person: String,
@@ -160,26 +147,6 @@ struct Case {
 }
 
 impl Case {
-    /// A case whose base holds the bug, a pyproject, a workflow and another test.
-    fn new(name: &str) -> Case {
-        Case::with_base(
-            name,
-            &[
-                ("calc.py", Some(BUGGY)),
-                ("pyproject.toml", Some("[project]\nname = 'x'\n")),
-                (".github/workflows/ci.yml", Some("on: push\n")),
-                (
-                    "tests/other.py",
-                    Some("def test_other():\n    assert True\n"),
-                ),
-                (
-                    "tests/test_other.py",
-                    Some("def test_other():\n    assert True\n"),
-                ),
-            ],
-        )
-    }
-
     fn with_base(name: &str, files: &[(&str, Option<&str>)]) -> Case {
         let home = init();
         let tmp = tempfile::tempdir().unwrap();
@@ -214,7 +181,7 @@ impl Case {
             .unwrap();
         let secretary = issue_key(&w, Role::Secretary, "secretary", None, None).unwrap();
         let person = issue_key(&w, Role::Person, "person", None, None).unwrap();
-        let door = Door::new(w, Arc::new(Stub::new()), "claude_code".into());
+        let door = Arc::new(Door::new(w, Arc::new(Stub::new()), "claude_code".into()));
         let mut c = Case {
             _tmp: tmp,
             name: name.into(),
@@ -277,19 +244,6 @@ impl Case {
         self.git(&["add", "--all"]);
         self.git(&["commit", "-q", "--allow-empty", "-m", msg]);
         self.head()
-    }
-
-    /// The test commit (with `extra` files) and the fix.
-    fn land_with(&self, test: &str, trailer: &str, extra: &[(&str, Option<&str>)]) -> String {
-        let mut files = vec![("tests/test_calc.py", Some(test))];
-        files.extend_from_slice(extra);
-        let m = self.commit(&format!("test: failing test{trailer}"), &files);
-        self.commit("fix", &[("calc.py", Some(FIXED))]);
-        m
-    }
-
-    fn land(&self) -> String {
-        self.land_with(TEST, TRAILER, &[])
     }
 
     /// Publish HEAD as PR `pr`'s head and let the stand-in answer `gh pr view` for it.
@@ -377,26 +331,6 @@ impl Case {
             .unwrap_or_else(|e| panic!("gate: {e:?}"))
     }
 
-    /// Publish HEAD as PR 7 with CI as above, and ask the gate.
-    fn verdict(&self) -> Value {
-        let head = self.ci_all(7);
-        self.gate_at(7, &head)
-    }
-
-    fn assert_verdict(&self, verdict: &str, needle: &str) -> Value {
-        let v = self.verdict();
-        assert_eq!(v["verdict"], json!(verdict), "{v}");
-        assert!(
-            v["reason"].as_str().unwrap().contains(needle),
-            "{needle:?} not in {v}"
-        );
-        v
-    }
-
-    fn calls(&self) -> String {
-        std::fs::read_to_string(self.gh.join("calls")).unwrap_or_default()
-    }
-
     /// The payloads of `acceptance_gate`, oldest first.
     fn gate_events(&self) -> Vec<Value> {
         let db = Connection::open(&self.db).unwrap();
@@ -407,12 +341,6 @@ impl Case {
             .unwrap()
             .map(|t| serde_json::from_str(&t.unwrap()).unwrap())
             .collect()
-    }
-
-    /// Back to the base and land again: the test commit rewritten (a force push).
-    fn rewrite_test(&self, test: &str) {
-        self.git(&["reset", "-q", "--hard", &self.base]);
-        self.land_with(test, TRAILER, &[]);
     }
 }
 
@@ -430,17 +358,6 @@ fn move_base(c: &mut Case, files: &[(&str, Option<&str>)]) {
         if files.is_empty() { &default } else { files },
     );
     c.git(&["checkout", "-q", "feature"]);
-}
-
-fn merge_base_in(c: &Case, flags: &[&str]) {
-    let mut args = vec![M, "-q", "--no-edit"];
-    args.extend_from_slice(flags);
-    args.push("main");
-    c.git(&args);
-}
-
-fn merge_cmd(n: &str, repo: &str, method: &str, sha: &str, tail: &str) -> String {
-    format!("gh pr {M} {n} --repo {repo} {method} --match-head-commit {sha}{tail}")
 }
 
 // ---- the review state of the head ---------------------------------------------------------------
@@ -495,18 +412,6 @@ impl Case {
     }
 }
 
-/// A test-first pull request 7 with passed CI, tied to the code task `t1`; its head.
-fn tied(name: &str) -> (Case, String) {
-    let c = Case::new(name);
-    c.land();
-    let head = c.ci_all(7);
-    c.tie(7, &head, "code");
-    (c, head)
-}
-
-fn reason(v: &Value) -> &str {
-    v["reason"].as_str().unwrap()
-}
 impl Case {
     /// Make `t1` a task of a range of this project approved under `mode`; the range's id.
     fn in_range(&self, mode: &str) -> i64 {
@@ -540,50 +445,6 @@ impl Case {
             .unwrap()
             .map(Result::unwrap)
             .collect()
-    }
-}
-
-impl Case {
-    /// `key` answers pending entry `id` through the door.
-    fn answer_with(&self, key: &str, id: i64, answer: &str) {
-        self.door
-            .handle(
-                Some(key),
-                "answer",
-                json!({"id": id, "answer": answer}),
-                None,
-                false,
-            )
-            .unwrap_or_else(|e| panic!("answer: {e:?}"));
-    }
-
-    /// `head` is recorded as PR 7's head, as a `pr pushed` leaves the watch.
-    fn record(&self, head: &str) {
-        let w = StateWriter::open(&self.db).unwrap();
-        w.conn()
-            .execute("UPDATE pr_watches SET head_oid = ?1 WHERE pr = 7", [head])
-            .unwrap();
-    }
-
-    /// Publish HEAD as PR 7 with passed CI, record it, and ask the gate.
-    fn gate_new_head(&self) -> (String, Value) {
-        let head = self.ci_all(7);
-        self.record(&head);
-        let v = self.gate_at(7, &head);
-        (head, v)
-    }
-
-    /// The context of pending entry `id`.
-    fn context(&self, id: i64) -> Value {
-        let db = Connection::open(&self.db).unwrap();
-        let text: String = db
-            .query_row(
-                "SELECT context_json FROM pending WHERE id = ?1",
-                [id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        serde_json::from_str(&text).unwrap()
     }
 }
 
@@ -625,226 +486,116 @@ impl Case {
     }
 }
 
-// ---- Issue 1137 -----------------------------------------------------------------------------------
-
-/// The declared test of every case.
-const DECLARED: &str = "tests/declared.rs";
-const COMMON: &str = "tests/common/mod.rs";
-const STAND: &str = "tests/common/stand_in.rs";
-const CASES: &str = "tests/hook_cases.json";
-const NESTED: &str = "tests/nested/support.rs";
-
-const COMMON_V1: &str =
-    "#![allow(dead_code)]\npub mod stand_in;\npub fn one() -> i32 {\n    1\n}\n";
-const COMMON_V2: &str =
-    "#![allow(dead_code)]\npub mod stand_in;\npub fn one() -> i32 {\n    2 - 1\n}\n";
-const STAND_V1: &str = "pub fn two() -> i32 {\n    2\n}\n";
-const STAND_V2: &str = "pub fn two() -> i32 {\n    1 + 1\n}\n";
-const CASES_V1: &str = "[{\"case\": 1}]\n";
-const CASES_V2: &str = "[{\"case\": 1}, {\"case\": 2}]\n";
-const NESTED_V1: &str = "pub fn three() -> i32 {\n    3\n}\n";
-const NESTED_V2: &str = "pub fn three() -> i32 {\n    1 + 2\n}\n";
-
-/// A declared test that uses no helper.
-const ALONE: &str = "#[test]\nfn adds() {\n    assert_eq!(2 + 2, 4);\n}\n";
-/// A declared test that uses `common`.
-const USES_COMMON: &str =
-    "mod common;\n\n#[test]\nfn adds() {\n    assert_eq!(common::one() + 3, 4);\n}\n";
-/// A declared test that opens `tests/hook_cases.json`.
-const READS_CASES: &str = "#[test]\nfn reads() {\n    let t = std::fs::read_to_string(\"tests/hook_cases.json\").unwrap();\n    assert!(t.contains(\"case\"));\n}\n";
-/// A declared test with an inline module whose child is a file under `tests/nested/`.
-const INLINE_MOD: &str = "mod nested {\n    pub mod support;\n}\n\n#[test]\nfn adds() {\n    assert_eq!(nested::support::three(), 3);\n}\n";
-/// A declared test that includes a file named at compile time.
-const INCLUDES: &str = "include ! (concat!(\"sup\", \"port.rs\"));\n\n#[test]\nfn adds() {\n    assert_eq!(2 + 2, 4);\n}\n";
-
 impl Case {
-    /// A base holding the bug, a workflow and the helpers `tests/common/mod.rs`,
-    /// `tests/common/stand_in.rs`, `tests/hook_cases.json` and `tests/nested/support.rs`.
-    fn helpers(name: &str) -> Case {
-        Case::with_base(
-            name,
-            &[
-                ("calc.py", Some(BUGGY)),
-                (".github/workflows/ci.yml", Some("on: push\n")),
-                (COMMON, Some(COMMON_V1)),
-                (STAND, Some(STAND_V1)),
-                (CASES, Some(CASES_V1)),
-                (NESTED, Some(NESTED_V1)),
-            ],
-        )
+    fn last_gate(&self) -> Value {
+        self.gate_events().pop().unwrap()
     }
 }
 
-/// Pull request 7 of task `t1` in a range under `acceptance`: a test commit declaring
-/// `tests/declared.rs` (holding `declared`), the fix, then main changes `changed` and is merged
-/// into the head cleanly; CI passed, the head reviewed clean, and the gate asked at it.
-fn after_base_change(
-    name: &str,
-    declared: &str,
-    changed: &[(&str, Option<&str>)],
-) -> (Case, String, Value) {
-    let mut c = Case::helpers(name);
+/// A Rust declared test that opens no file and declares no module.
+const DECLARED: &str = "#[test]\nfn adds() {\n    assert_eq!(2 + 2, 4);\n}\n";
+const COMMON: &str = "tests/common/mod.rs";
+const DATA: &str = "tests/cases.json";
+
+/// The whole line for `files` ("2 test files").
+fn line(files: &str) -> String {
+    format!(
+        "test helpers the base changed after the test commit was made: the base moved since then and changed {files}, which the declared test may load and was never shown failing with"
+    )
+}
+
+impl Case {
+    /// The acceptance job passed at `head`, and its log records every path of `changed` as shown
+    /// failing with the base now: a record Issue 739's reading took.
+    fn record_shown(&self, head: &str, changed: &[&str]) {
+        let runs: Vec<Value> = [("test", JOB + 1), ("acceptance", JOB)]
+            .iter()
+            .map(|(name, id)| {
+                json!({"app": ACTIONS, "name": name, "conclusion": "success", "completed_at": T1,
+                       "suite": 1, "id": id})
+            })
+            .collect();
+        self.answer(head, "check-runs", &runs);
+        let log = format!(
+            "{T1} acceptance-check: base helpers shown failing {} {}\n",
+            self.base,
+            changed.join(" ")
+        );
+        std::fs::write(self.gh.join("log"), log).unwrap();
+    }
+}
+
+/// The base changes `changed` after the test commit of pull request 7, a range task under
+/// `acceptance` whose declared test uses none of them: the gate's reason ends in the line for
+/// `files`, its row keeps the paths, and it lands with nothing asked. With `record`, the base
+/// names the acceptance check and its log at head records the paths as shown failing.
+fn counted_and_landed(name: &str, changed: &[&str], files: &str, record: bool) {
+    let mut base = vec![
+        ("calc.py", Some(BUGGY)),
+        (".github/workflows/ci.yml", Some("on: push\n")),
+        (COMMON, Some("pub fn one() {}\n")),
+        (DATA, Some("[1]\n")),
+    ];
+    if record {
+        base.push((".github/acceptance-check", Some("acceptance\n")));
+    }
+    let mut c = Case::with_base(name, &base);
     c.commit(
-        &format!("test: failing test\n\nAcceptance-Test: {DECLARED}"),
-        &[(DECLARED, Some(declared))],
+        "test: failing test\n\nAcceptance-Test: tests/declared.rs",
+        &[("tests/declared.rs", Some(DECLARED))],
     );
     c.commit("fix", &[("calc.py", Some(FIXED))]);
-    move_base(&mut c, changed);
-    merge_base_in(&c, &[]);
     let head = c.ci_all(7);
     c.tie(7, &head, "code");
     c.clean_review(&head);
     c.in_range("acceptance");
+    let moved: Vec<(&str, Option<&str>)> = changed.iter().map(|p| (*p, Some("2\n"))).collect();
+    move_base(&mut c, &moved);
+    if record {
+        c.record_shown(&head, changed);
+    }
+
     let v = c.gate_at(7, &head);
-    (c, head, v)
-}
-
-/// The gate's reason says nothing of the base's helpers, its row names none, and it landed.
-fn assert_no_stop(c: &Case, v: &Value, head: &str) {
-    assert!(!reason(v).contains("test helpers the base changed"), "{v}");
-    let e = c.gate_events().pop().unwrap();
-    // An empty list is left out of the row.
-    assert!(
-        e["base_helpers"].as_array().is_none_or(|a| a.is_empty()),
-        "{e}"
+    assert_eq!(
+        (&v["verdict"], &v["allow"], &v["warn"]),
+        (&json!("passed"), &json!(true), &json!(false)),
+        "{v}"
     );
-    assert_landed(c, v, head);
-}
-
-/// The gate's row and its reason name exactly `named` as base helpers, and it landed.
-fn assert_shown(c: &Case, v: &Value, head: &str, named: &[&str]) {
-    for p in named {
-        assert!(reason(v).contains(p), "{p} not in {v}");
+    let line = line(files);
+    let reason = v["reason"].as_str().unwrap();
+    assert!(reason.ends_with(&format!("; {line}")), "{v}");
+    for p in changed {
+        assert!(!v.to_string().contains(p), "{p} in {v}");
     }
-    assert_row(c, v, named);
-    assert_landed(c, v, head);
-}
-
-/// As `assert_shown`, for references that cannot be read (Issue 1445): the reason counts the
-/// helpers of the row and names none.
-fn assert_counted(c: &Case, v: &Value, head: &str, row: &[&str]) {
-    let counted = format!(
-        "the base moved since then and changed {} test files,",
-        row.len()
-    );
-    assert!(reason(v).contains(&counted), "{v}");
-    for p in row {
-        assert!(!reason(v).contains(p), "{p} in {v}");
-    }
-    assert_row(c, v, row);
-    assert_landed(c, v, head);
-}
-
-/// The row names exactly `named`, and the gate's answer no other helper of the fixture.
-fn assert_row(c: &Case, v: &Value, named: &[&str]) {
-    for p in [COMMON, STAND, CASES, NESTED] {
-        if !named.contains(&p) {
-            assert!(!v.to_string().contains(p), "{p} in the gate's answer {v}");
-        }
-    }
-    let e = c.gate_events().pop().unwrap();
-    assert_eq!(e["base_helpers"], json!(named), "{e}");
-}
-
-/// The gate allowed with no warning, the belt wrote no stop, and `merge request` landed with no
-/// pending merge entry.
-fn assert_landed(c: &Case, v: &Value, head: &str) {
-    assert_eq!(v["allow"], json!(true), "{v}");
-    assert_ne!(v["warn"], json!(true), "{v}");
+    assert_eq!(c.last_gate()["base_helpers"], json!(changed), "{v}");
     assert!(c.stops().is_empty(), "{:?} {v}", c.stops());
-    let r = c.request(head);
+    let r = c.request(&head);
     assert_eq!(r["status"], json!("accepted"), "{r}");
+    assert_eq!(r["warnings"], json!([line]), "{r}");
     assert_eq!(c.events("merge_attempted").len(), 1, "{r}");
     assert_eq!(c.merge_entries(), 0, "{r}");
 }
 
 #[test]
-fn a_declared_test_without_common_is_not_told_of_base_helpers() {
-    let name = "a_declared_test_without_common_is_not_told_of_base_helpers";
-    if !in_mode("acceptance", name) {
-        return;
+fn two_files_a_rust_test_does_not_use_are_counted_and_nothing_stops() {
+    let name = "two_files_a_rust_test_does_not_use_are_counted_and_nothing_stops";
+    if in_mode("acceptance", name) {
+        counted_and_landed("bhctwo", &[DATA, COMMON], "2 test files", false);
     }
-    let (c, head, v) = after_base_change(
-        "hralone",
-        ALONE,
-        &[(COMMON, Some(COMMON_V2)), (CASES, Some(CASES_V2))],
-    );
-    assert_no_stop(&c, &v, &head);
 }
 
 #[test]
-fn a_declared_test_using_common_is_told_of_a_changed_common() {
-    let name = "a_declared_test_using_common_is_told_of_a_changed_common";
-    if !in_mode("acceptance", name) {
-        return;
+fn one_file_a_rust_test_does_not_use_is_counted_as_one() {
+    let name = "one_file_a_rust_test_does_not_use_is_counted_as_one";
+    if in_mode("acceptance", name) {
+        counted_and_landed("bhcone", &[DATA], "1 test file", false);
     }
-    let (c, head, v) = after_base_change("hrcommon", USES_COMMON, &[(COMMON, Some(COMMON_V2))]);
-    assert_shown(&c, &v, &head, &[COMMON]);
 }
 
 #[test]
-fn a_declared_test_using_common_is_told_of_a_module_common_declares() {
-    let name = "a_declared_test_using_common_is_told_of_a_module_common_declares";
-    if !in_mode("acceptance", name) {
-        return;
+fn files_ci_recorded_as_shown_failing_are_counted_too() {
+    let name = "files_ci_recorded_as_shown_failing_are_counted_too";
+    if in_mode("acceptance", name) {
+        counted_and_landed("bhcrecord", &[DATA, COMMON], "2 test files", true);
     }
-    let (c, head, v) = after_base_change("hrstand", USES_COMMON, &[(STAND, Some(STAND_V2))]);
-    assert_shown(&c, &v, &head, &[STAND]);
-}
-
-#[test]
-fn a_declared_test_reading_hook_cases_is_told_of_it() {
-    let name = "a_declared_test_reading_hook_cases_is_told_of_it";
-    if !in_mode("acceptance", name) {
-        return;
-    }
-    let (c, head, v) = after_base_change("hrcases", READS_CASES, &[(CASES, Some(CASES_V2))]);
-    assert_shown(&c, &v, &head, &[CASES]);
-}
-
-#[test]
-fn only_the_helpers_referred_to_are_named() {
-    let name = "only_the_helpers_referred_to_are_named";
-    if !in_mode("acceptance", name) {
-        return;
-    }
-    let (c, head, v) = after_base_change(
-        "hrmixed",
-        USES_COMMON,
-        &[(COMMON, Some(COMMON_V2)), (CASES, Some(CASES_V2))],
-    );
-    assert_shown(&c, &v, &head, &[COMMON]);
-}
-
-#[test]
-fn an_inline_module_counts_every_changed_helper() {
-    let name = "an_inline_module_counts_every_changed_helper";
-    if !in_mode("acceptance", name) {
-        return;
-    }
-    let (c, head, v) = after_base_change(
-        "hrinline",
-        INLINE_MOD,
-        &[
-            (COMMON, Some(COMMON_V2)),
-            (CASES, Some(CASES_V2)),
-            (NESTED, Some(NESTED_V2)),
-        ],
-    );
-    // The inline module cannot be followed: every changed helper is kept.
-    assert_counted(&c, &v, &head, &[COMMON, CASES, NESTED]);
-}
-
-#[test]
-fn an_include_counts_every_changed_helper() {
-    let name = "an_include_counts_every_changed_helper";
-    if !in_mode("acceptance", name) {
-        return;
-    }
-    let (c, head, v) = after_base_change(
-        "hrinclude",
-        INCLUDES,
-        &[(CASES, Some(CASES_V2)), (NESTED, Some(NESTED_V2))],
-    );
-    assert_counted(&c, &v, &head, &[CASES, NESTED]);
 }

@@ -7159,17 +7159,10 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
     // Issue 513: helpers changed after the test commit and helpers the base changed after it,
     // with the diff stat of the first and of the declared paths the base merged in. A comparison that
     // cannot be made is never read as "none".
-    // Issue 739: a base helper the acceptance check showed the declared test still failing with
-    // is recorded and not shown (`split_base_helpers`).
     if let Some(m) = v.manifest_commit.clone() {
         let read = gate::helper_changes(&clone, &base, head, &m, &v.paths).and_then(|(c, b)| {
             v.helpers_changed = c;
             v.base_helpers = b;
-            gate::split_base_helpers(&clone, &base, head, repo, &mut ci, &mut v);
-            // Issue 1137: a base helper no declared test refers to is not shown. A scan that
-            // fails keeps the list as it is.
-            v.base_helpers_unread =
-                !gate::referred_helpers(&clone, &base, head, &v.paths, &mut v.base_helpers);
             let own: Vec<&gate::Change> = v
                 .helpers_changed
                 .iter()
@@ -7184,7 +7177,6 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
             Err(e) => {
                 v.helpers_changed.clear();
                 v.base_helpers.clear();
-                v.base_helpers_shown.clear();
                 if v.result != "rejected" {
                     v.result = "rejected".into();
                     v.reason = format!(
@@ -8035,7 +8027,6 @@ impl Door {
                 ("helpers_changed", &v.helpers_changed),
                 ("merged_tests", &v.merged_tests),
                 ("base_helpers", &v.base_helpers),
-                ("base_helpers_shown", &v.base_helpers_shown),
             ] {
                 if !list.is_empty() {
                     payload[key] = json!(list.iter().map(|c| &c.path).collect::<Vec<_>>());
@@ -9029,33 +9020,19 @@ fn asked_before(recorded: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// How both forms of `base_helpers_line` start.
+/// How each form of `base_helpers_line` ever started.
 const BASE_HELPERS: &str = "test helpers the base changed after the test commit was made";
 
-/// The line of the helpers the base changed after the test commit (Issue 513). Issue 1499: it is
-/// shown and asks nothing: what the base changed has landed already.
+/// The line of the helpers the base changed after the test commit (Issue 513): how many (Issue
+/// 1445). Issue 1499: it is shown and asks nothing: what the base changed has landed already.
 fn base_helpers_line(v: &super::gate::Verdict) -> Option<String> {
-    if v.base_helpers.is_empty() {
+    let n = v.base_helpers.len();
+    if n == 0 {
         return None;
     }
-    if v.base_helpers_unread {
-        // Issue 1445: the number stands for the list, and the sum over it for the contents, as the
-        // object ids of a list do.
-        let n = v.base_helpers.len();
-        let all = change_list(&v.base_helpers, &["test commit's parent", "base"]);
-        let sum: String = Sha256::digest(all.as_bytes())
-            .iter()
-            .take(16)
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        return Some(format!(
-            "test helpers the base changed after the test commit was made: the base moved since then and changed {n} test file{}, which the declared test may load and was never shown failing with (contents {sum})",
-            if n == 1 { "" } else { "s" }
-        ));
-    }
     Some(format!(
-        "test helpers the base changed after the test commit was made, with which the declared test was never shown failing: {}",
-        change_list(&v.base_helpers, &["test commit's parent", "base"])
+        "{BASE_HELPERS}: the base moved since then and changed {n} test file{}, which the declared test may load and was never shown failing with",
+        if n == 1 { "" } else { "s" }
     ))
 }
 
