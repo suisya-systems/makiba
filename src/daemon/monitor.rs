@@ -745,6 +745,7 @@ mod tests {
             }),
             turn,
             alive: true,
+            replaced: false,
             exit_code: None,
         }
     }
