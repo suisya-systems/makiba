@@ -464,7 +464,7 @@ impl ErrorKind {
     }
 
     /// The exit code of `makiba` for this kind.
-    pub fn exit_code(self) -> i32 {
+    pub const fn exit_code(self) -> i32 {
         match self {
             ErrorKind::Usage => 2,
             ErrorKind::NotFound => 3,
@@ -476,6 +476,18 @@ impl ErrorKind {
         }
     }
 }
+
+/// Every exit code of `makiba`: done or accepted, then one per `ErrorKind`.
+pub const EXIT_CODES: &[i32] = &[
+    EXIT_OK,
+    ErrorKind::Usage.exit_code(),
+    ErrorKind::NotFound.exit_code(),
+    ErrorKind::Denied.exit_code(),
+    ErrorKind::Conflict.exit_code(),
+    ErrorKind::Unavailable.exit_code(),
+    ErrorKind::Stale.exit_code(),
+    ErrorKind::Internal.exit_code(),
+];
 
 /// A refusal at the door: the response's `error` (spec section 3).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -630,6 +642,336 @@ impl Verb {
     }
 }
 
+/// What one verb is: the one place its forms, the agent roles that may use it and its tool are
+/// written (Issue 1129).
+pub struct VerbSpec {
+    /// The verb; its name is `verb.as_str()`.
+    pub verb: Verb,
+    /// The arguments of each form of the command, flags included: `<x>` and `a|b` are
+    /// positionals, `[..]` is optional. Empty: there is no command.
+    pub forms: &'static [&'static str],
+    /// The agent roles that may use it. The person may use every verb.
+    pub roles: &'static [Role],
+    /// Whether the agents have a tool of the verb's name.
+    pub tool: bool,
+    pub meaning: &'static str,
+}
+
+const ONLY_SECRETARY: &[Role] = &[Role::Secretary];
+const SECRETARY_AND_WORKER: &[Role] = &[Role::Secretary, Role::Worker];
+const WORKER_AND_CURATOR: &[Role] = &[Role::Worker, Role::Curator];
+const EVERY_AGENT: &[Role] = &[Role::Secretary, Role::Worker, Role::Curator];
+
+/// One entry per verb, in the order of `Verb::ALL`.
+pub const VERBS: &[VerbSpec] = &[
+    VerbSpec {
+        verb: Verb::Up,
+        forms: &["[--no-secretary]"],
+        roles: &[],
+        tool: false,
+        meaning: "Start the base if needed, makibad and the secretary.",
+    },
+    VerbSpec {
+        verb: Verb::Down,
+        forms: &["[--secretary] [--stop-base]"],
+        roles: &[],
+        tool: false,
+        meaning: "Record the state and end the terminals of the organization.",
+    },
+    VerbSpec {
+        verb: Verb::Base,
+        forms: &["<action> [--no-secretary]"],
+        roles: &[],
+        tool: false,
+        meaning: "Take the base release this makiba pins.",
+    },
+    VerbSpec {
+        verb: Verb::Status,
+        forms: &["[--json]"],
+        roles: ONLY_SECRETARY,
+        tool: true,
+        meaning: "Show runs, terminals, anomalies, pending entries and the heartbeat.",
+    },
+    VerbSpec {
+        verb: Verb::Dispatch,
+        forms: &[
+            "--kind code|document --task-id <id> --title <t> --brief-file <f> [--project <slug>] [--model m] [--branch b] [--issue <n>] [--design-first]",
+        ],
+        roles: ONLY_SECRETARY,
+        tool: true,
+        meaning: "Queue a task with its brief.",
+    },
+    VerbSpec {
+        verb: Verb::Close,
+        forms: &[
+            "<task_id> [--abandon]",
+            "<task_id> --limit <finding> --reason <t> [--pending <id>]",
+        ],
+        roles: ONLY_SECRETARY,
+        tool: true,
+        meaning: "Close the run of a task.",
+    },
+    VerbSpec {
+        verb: Verb::Peek,
+        forms: &["<task_id> [--lines n]"],
+        roles: ONLY_SECRETARY,
+        tool: true,
+        meaning: "Read the last lines of a worker's screen.",
+    },
+    VerbSpec {
+        verb: Verb::Send,
+        forms: &["<to> <text> [--typed]", "<to> --file <f> [--typed]"],
+        roles: EVERY_AGENT,
+        tool: true,
+        meaning: "Send a message to an agent.",
+    },
+    VerbSpec {
+        verb: Verb::Report,
+        forms: &["start|done|blocked --task <task_id> <text>"],
+        roles: WORKER_AND_CURATOR,
+        tool: true,
+        meaning: "Report on a task to the secretary.",
+    },
+    VerbSpec {
+        verb: Verb::Show,
+        forms: &["<message id>"],
+        roles: EVERY_AGENT,
+        tool: true,
+        meaning: "Show the full body of a message.",
+    },
+    VerbSpec {
+        verb: Verb::Pending,
+        forms: &[
+            "add|escalate|withdraw|list|count [<pending id>] [--task <task_id>] [--question <q>] [--background <t>] [--if-yes <t>] [--if-no <t>] [--recommend <t>] [--why <t>] [--edits-tests <path>] [--from <time>] [--to <time>]",
+        ],
+        roles: ONLY_SECRETARY,
+        tool: true,
+        meaning: "Add, escalate, withdraw, list or count pending decisions.",
+    },
+    VerbSpec {
+        verb: Verb::Answer,
+        forms: &["<pending id> yes|no [--note <t>] [--typed] [--decided-by <who>]"],
+        roles: ONLY_SECRETARY,
+        tool: true,
+        meaning: "Answer a pending entry.",
+    },
+    VerbSpec {
+        verb: Verb::Pr,
+        forms: &["opened|pushed|rerun --repo <o/n> --pr <n> --head <oid> --task <task_id>"],
+        roles: ONLY_SECRETARY,
+        tool: true,
+        meaning: "Record a pull request that was opened, pushed to or rerun.",
+    },
+    VerbSpec {
+        verb: Verb::Renew,
+        forms: &["--handover-file <f>"],
+        roles: ONLY_SECRETARY,
+        tool: true,
+        meaning: "Replace the secretary with a new one that gets the handover.",
+    },
+    VerbSpec {
+        verb: Verb::Handover,
+        forms: &["--handover-file <f>"],
+        roles: ONLY_SECRETARY,
+        tool: true,
+        meaning: "Store the secretary's handover.",
+    },
+    VerbSpec {
+        verb: Verb::Config,
+        forms: &["get|set <key> [<value>] [--project <slug>]"],
+        roles: &[],
+        tool: false,
+        meaning: "Read or set a setting.",
+    },
+    VerbSpec {
+        verb: Verb::Gate,
+        forms: &["--repo <o/n> --pr <n> --head <oid>"],
+        roles: &[],
+        tool: false,
+        meaning: "Run the acceptance gate for a pull request; merges nothing.",
+    },
+    VerbSpec {
+        verb: Verb::Inbox,
+        forms: &[],
+        roles: EVERY_AGENT,
+        tool: true,
+        meaning: "Return the caller's unconfirmed messages and confirm them.",
+    },
+    VerbSpec {
+        verb: Verb::Note,
+        forms: &["--task <task_id> --topic <topic> <text>"],
+        roles: ONLY_SECRETARY,
+        tool: true,
+        meaning: "Save a raw note for the curator.",
+    },
+    VerbSpec {
+        verb: Verb::Push,
+        forms: &["--task <task_id> [--head <oid>]"],
+        roles: ONLY_SECRETARY,
+        tool: true,
+        meaning: "Have makibad push a task's branch.",
+    },
+    VerbSpec {
+        verb: Verb::Project,
+        forms: &["<slug> <repo> [--hosts <hosts>]"],
+        roles: ONLY_SECRETARY,
+        tool: true,
+        meaning: "Register a project and have makibad clone it.",
+    },
+    VerbSpec {
+        verb: Verb::Update,
+        forms: &["--task <task_id> --base <branch>"],
+        roles: ONLY_SECRETARY,
+        tool: true,
+        meaning: "Have makibad bring the base into a task's branch.",
+    },
+    VerbSpec {
+        verb: Verb::Candidate,
+        forms: &["<pattern> <decision> --reason <text>"],
+        roles: ONLY_SECRETARY,
+        tool: true,
+        meaning: "Record the decision on a skill candidate.",
+    },
+    VerbSpec {
+        verb: Verb::Goal,
+        forms: &["show|check|place <repo> [<file>]"],
+        roles: ONLY_SECRETARY,
+        tool: true,
+        meaning: "Show, check or place a repository's goal ledger.",
+    },
+    VerbSpec {
+        verb: Verb::Events,
+        forms: &["--after <id> [--limit n] [--task <task_id>] [--json]"],
+        roles: &[],
+        tool: false,
+        meaning: "List the events after an id.",
+    },
+    VerbSpec {
+        verb: Verb::Range,
+        forms: &[
+            "propose|approve|pause|resume|end|skip [<range id>] [<issue>] [--project <slug>] [--issues <n,n>] [--takes <t>] [--at-once <n>] [--budget-tasks <n>] [--budget-hours <h>] [--budget-fixes <n>] [--follow-ups inside|ask] [--design-ahead] [--design-first] [--model <m>] [--lane <lane>] [--brief-head-file <f>] [--replaces <range id>] [--reason <r>] [--yes] [--read <read id>] [--mode human|acceptance]",
+        ],
+        roles: ONLY_SECRETARY,
+        tool: true,
+        meaning: "Propose, approve and steer a range of Issues.",
+    },
+    VerbSpec {
+        verb: Verb::Review,
+        forms: &["--task <task_id> [--kind diff|design] --allowed <n> --reason <text>"],
+        roles: SECRETARY_AND_WORKER,
+        tool: true,
+        meaning: "Have a second reader review a task, or set its allowance of rounds.",
+    },
+    VerbSpec {
+        verb: Verb::Suite,
+        forms: &["<task_id> --reason <text>"],
+        roles: SECRETARY_AND_WORKER,
+        tool: true,
+        meaning: "Ask for or release the grant to run the full test suite.",
+    },
+    VerbSpec {
+        verb: Verb::Merge,
+        forms: &[
+            "approve|refuse|hold|lift [<pending id>] [--repo <owner/name>] [--pr <n>] [--yes] [--reason <t>]",
+        ],
+        roles: ONLY_SECRETARY,
+        tool: true,
+        meaning: "Land a pull request through the gate, or decide on a pending merge.",
+    },
+    VerbSpec {
+        verb: Verb::ApprovalKey,
+        forms: &["[--make]", "--operator"],
+        roles: &[],
+        tool: false,
+        meaning: "Show or make the approval key, or make the operator key.",
+    },
+    VerbSpec {
+        verb: Verb::HolderCost,
+        forms: &["--from <id> --to <id> [--json]"],
+        roles: &[],
+        tool: false,
+        meaning: "Count what the holders cost over a span of events.",
+    },
+    VerbSpec {
+        verb: Verb::Screen,
+        forms: &[
+            "model|history|confirm [--task <task_id>] [--control <json>] [--typed <text>] [--lang <code>]",
+        ],
+        roles: &[],
+        tool: false,
+        meaning: "Print what the person's screen draws; changes nothing.",
+    },
+    VerbSpec {
+        verb: Verb::Pass,
+        forms: &["<pending id> [--yes]"],
+        roles: &[],
+        tool: false,
+        meaning: "Let a stop pass once.",
+    },
+    VerbSpec {
+        verb: Verb::Restart,
+        forms: &[""],
+        roles: &[],
+        tool: false,
+        meaning: "Have the running makibad execute its file again.",
+    },
+    VerbSpec {
+        verb: Verb::Setup,
+        forms: &["<repo> [--slug <slug>] [--read <n>] [--yes]"],
+        roles: &[],
+        tool: false,
+        meaning: "Prepare a repository for makiba.",
+    },
+    VerbSpec {
+        verb: Verb::Upgrade,
+        forms: &["[--version <X.Y.Z>]"],
+        roles: &[],
+        tool: false,
+        meaning: "Replace this makiba with a newer release.",
+    },
+];
+
+/// Whether `VERBS` gives `role` the verb of its entry `i`.
+const fn gives(i: usize, role: Role) -> bool {
+    let roles = VERBS[i].roles;
+    let mut j = 0;
+    while j < roles.len() {
+        if roles[j] as u8 == role as u8 {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+const fn count_of(role: Role) -> usize {
+    let (mut i, mut n) = (0, 0);
+    while i < VERBS.len() {
+        if gives(i, role) {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+const fn verbs_of<const N: usize>(role: Role) -> [Verb; N] {
+    let mut out = [Verb::Up; N];
+    let (mut i, mut n) = (0, 0);
+    while i < VERBS.len() {
+        if gives(i, role) {
+            out[n] = VERBS[i].verb;
+            n += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+const SECRETARY_VERBS: [Verb; count_of(Role::Secretary)] = verbs_of(Role::Secretary);
+const WORKER_VERBS: [Verb; count_of(Role::Worker)] = verbs_of(Role::Worker);
+const CURATOR_VERBS: [Verb; count_of(Role::Curator)] = verbs_of(Role::Curator);
+
 /// Who is calling (spec section 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
@@ -661,16 +1003,12 @@ impl Role {
         }
     }
 
-    /// The verbs this role may use. The person may use every one.
+    /// The verbs this role may use, as `VERBS` says. The person may use every one.
     pub fn verbs(self) -> &'static [Verb] {
-        use Verb::*;
         match self {
-            Role::Secretary => &[
-                Dispatch, Close, Answer, Pr, Pending, Peek, Status, Send, Show, Renew, Handover,
-                Inbox, Note, Push, Project, Update, Candidate, Goal, Range, Review, Suite, Merge,
-            ],
-            Role::Worker => &[Report, Send, Show, Inbox, Review, Suite],
-            Role::Curator => &[Report, Send, Show, Inbox],
+            Role::Secretary => &SECRETARY_VERBS,
+            Role::Worker => &WORKER_VERBS,
+            Role::Curator => &CURATOR_VERBS,
             Role::Person => Verb::ALL,
         }
     }

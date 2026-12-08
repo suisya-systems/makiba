@@ -328,25 +328,9 @@ fn status_of(r: &Response) -> Option<&'static str> {
     }
 }
 
-/// A verb that has a tool for agents (spec section 12: all but `up`, `down`, `base`, `config`,
-/// `gate`, `events`, `approval-key`, `holder-cost`, `screen`, `pass`).
+/// A verb that has a tool for agents, as `spec::VERBS` says.
 pub fn has_tool(v: Verb) -> bool {
-    !matches!(
-        v,
-        Verb::Up
-            | Verb::Down
-            | Verb::Base
-            | Verb::Config
-            | Verb::Gate
-            | Verb::Events
-            | Verb::ApprovalKey
-            | Verb::HolderCost
-            | Verb::Screen
-            | Verb::Pass
-            | Verb::Restart
-            | Verb::Setup
-            | Verb::Upgrade
-    )
+    crate::spec::VERBS.iter().any(|e| e.verb == v && e.tool)
 }
 
 /// The tools a role is listed: its verbs (spec section 4) that have a tool.
