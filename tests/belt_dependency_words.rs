@@ -1,4 +1,4 @@
-//! Issue 299: a dependency written in words is not read as no dependency.
+//! Issue 299 (incident I-22): a dependency written in words is not read as no dependency.
 //!
 //! On 2026-11-22 a range admitted two Issues whose bodies said "Depends on the belt's step 2."
 //! and "Depends on the belt's step 3.": a dependency line naming no Issue number was read as no

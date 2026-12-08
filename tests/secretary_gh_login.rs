@@ -1,4 +1,4 @@
-//! Issue 295: the secretary's GitHub CLI finds the person's stored login.
+//! Issue 295 (incident I-21): the secretary's GitHub CLI finds the person's stored login.
 //!
 //! The base's core runs with makiba's base folder as its `XDG_CONFIG_HOME`, and every terminal it
 //! starts inherits that (and whatever `GH_CONFIG_DIR` the core was started with). The daemon runs in

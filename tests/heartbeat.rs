@@ -2,6 +2,8 @@
 //! 10 s, stops cleanly on SIGTERM, and `makiba status` shows a dead one. The tests run the real
 //! binary: `makiba daemon` on the stand-in base (`MAKIBA_BASE=stub`, whose first `Resync` comes
 //! after `MAKIBA_STUB_SUBSCRIBE_DELAY_MS`), and `makiba status`.
+//!
+//! Guards incidents I-3 and I-4.
 
 mod common;
 

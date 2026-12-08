@@ -4,6 +4,8 @@
 //! given by `MAKIBA_FAKE_AGENT`: it runs the steps of `steps.json` in its working folder (the
 //! launch's workplace). The time a launch has to be verified is `MAKIBA_VERIFY_TIMEOUT_MS`
 //! (default 180 s), set here to `TIMEOUT_MS` so the test does not wait three minutes.
+//!
+//! Guards incident I-1.
 
 mod common;
 
