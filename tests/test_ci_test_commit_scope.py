@@ -35,7 +35,7 @@ VERDICTS = ("tests", "real-base")
 SHARDS = ("tests-shard", "real-base-shard", "tests-py")
 NEEDS = {
     "tests": ["scope", "tests-shard", "tests-py"],
-    "real-base": ["scope", "real-base-shard"],
+    "real-base": ["scope", "real-base-shard", "real-base-reach"],
     "acceptance": ["scope"],
     "tests-shard": ["scope"],
     "real-base-shard": ["scope"],
@@ -50,14 +50,15 @@ FAIL_LINE = "ACCEPTANCE: fail"
 # The terms a condition of these jobs may use; anything else is not understood.
 TOKEN = re.compile(
     r"\s*(?:(?P<paren>[()])|(?P<op>&&|\|\|)|(?P<status>!cancelled\(\)|cancelled\(\)|always\(\))"
-    r"|(?P<name>github\.event_name|needs\.scope\.outputs\.test_commit)\s*(?P<cmp>==|!=)\s*'(?P<value>[^']*)')"
+    r"|(?P<name>github\.event_name|needs\.scope\.outputs\.test_commit|needs\.scope\.outputs\.real_base)\s*(?P<cmp>==|!=)\s*'(?P<value>[^']*)')"
 )
 
 
 class Ctx:
-    def __init__(self, event, scope, ok=True, cancelled=False):
+    def __init__(self, event, scope, ok=True, cancelled=False, real_base=""):
         self.event = event
         self.scope = scope
+        self.real_base = real_base  # scope's other output (#1723, tests/test_ci_reach.py)
         self.ok = ok  # every needed job succeeded
         self.cancelled = cancelled
 
@@ -83,7 +84,11 @@ def holds(cond, ctx):
             value = {"!cancelled()": not ctx.cancelled, "cancelled()": ctx.cancelled, "always()": True}
             parts.append(str(value[m["status"]]))
         else:
-            actual = ctx.event if m["name"] == "github.event_name" else ctx.scope
+            actual = {
+                "github.event_name": ctx.event,
+                "needs.scope.outputs.test_commit": ctx.scope,
+                "needs.scope.outputs.real_base": ctx.real_base,
+            }[m["name"]]
             equal = actual.lower() == m["value"].lower()
             parts.append(str(equal if m["cmp"] == "==" else not equal))
     value = eval("".join(parts) or "True", {"__builtins__": {}})  # only True/False/and/or/()
@@ -288,7 +293,9 @@ def run_scope(cwd, event, tmp, base="", head=""):
     else:
         assert checkout == [], steps
     steps = [s for s in steps if not is_checkout(s)]
-    assert [s.get("id") for s in steps] == ["scope"], steps
+    # The step `reach` (#1723) is run by tests/test_ci_reach.py.
+    ids = ["scope", "reach"] if event == "pull_request" else ["scope"]
+    assert [s.get("id") for s in steps] == ids, steps
     step = steps[0]
     assert "${{" not in step["run"], step["run"]
     payload = {
@@ -458,8 +465,8 @@ def _no_cancelled_on_tests(text):
 def _verdict_skipped_when_cancelled(text):
     return _replace_once(
         text,
-        "    needs: [scope, real-base-shard]\n    if: ${{ always() }}\n",
-        "    needs: [scope, real-base-shard]\n    if: ${{ !cancelled() }}\n",
+        "    needs: [scope, real-base-shard, real-base-reach]\n    if: ${{ always() }}\n",
+        "    needs: [scope, real-base-shard, real-base-reach]\n    if: ${{ !cancelled() }}\n",
     )
 
 

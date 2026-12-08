@@ -24,6 +24,12 @@ WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 
 T = "github.event_name == 'pull_request' && needs.scope.outputs.test_commit == 'true'"
 NOT_T = "github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true'"
+# real-base-shard is also skipped where real-base-reach runs (#1723, tests/test_ci_reach.py).
+WHOLE = {
+    "tests": NOT_T,
+    "real-base": "github.event_name != 'pull_request' || (needs.scope.outputs.test_commit != 'true'"
+    " && needs.scope.outputs.real_base != 'reach')",
+}
 VERDICTS = {"tests": ("tests-shard", "tests-py"), "real-base": ("real-base-shard",)}
 SHARDED = {"tests-shard": ("tests", "ci"), "real-base-shard": ("real-base", "ci")}
 PARTITION = "slice:${{ matrix.shard }}/${{ strategy.job-total }}"
@@ -51,7 +57,7 @@ def test_a_sharded_job_takes_its_slice_from_its_one_list(name):
     assert shards["shard"] == list(range(1, len(shards["shard"]) + 1)) and len(shards["shard"]) >= 2
     assert job["strategy"]["fail-fast"] is False
     assert job["needs"] == "scope"
-    assert job["if"] == f"${{{{ !cancelled() && ({NOT_T}) }}}}"
+    assert job["if"] == f"${{{{ !cancelled() && ({WHOLE[SHARDED[name][0]]}) }}}}"
     assert "continue-on-error" not in yaml.safe_dump(job)
 
 
@@ -85,7 +91,7 @@ def test_a_shard_runs_and_lists_the_same_slice_and_uploads_both(name):
         f"target/nextest/{profile}/{f}" for f in ("shard", "list.json", "junit.xml")
     ]
     download = [s for s in jobs()[verdict_job]["steps"] if str(s.get("uses", "")).startswith("actions/download-artifact@")]
-    assert [(s["if"], s["with"]) for s in download] == [(NOT_T, {"pattern": f"{name}-*", "path": "shards"})]
+    assert [(s["if"], s["with"]) for s in download] == [(WHOLE[verdict_job], {"pattern": f"{name}-*", "path": "shards"})]
 
 
 @pytest.mark.parametrize("name", sorted(SHARDED))
@@ -159,12 +165,13 @@ def test_a_shard_removes_makibas_outputs_last_before_the_cache_is_saved(name):
 @pytest.mark.parametrize("name", sorted(VERDICTS))
 def test_a_verdict_is_passed_every_needed_result_and_always_runs(name):
     job = jobs()[name]
-    assert job["needs"] == ["scope", *VERDICTS[name]]
+    also = ["real-base-reach"] if name == "real-base" else []
+    assert job["needs"] == ["scope", *VERDICTS[name], *also]
     assert job["if"] == "${{ always() }}"
     assert "continue-on-error" not in yaml.safe_dump(job)
     assert job["steps"][0]["if"] == "cancelled()" and job["steps"][0]["run"] == "exit 1"
     step = named(name, "Verdict over the shards")
-    assert step["if"] == NOT_T and job["steps"][-1] == step
+    assert step["if"] == WHOLE[name] and job["steps"][-1] == step
     env = dict(step["env"])
     assert env.pop("RESULTS").replace("${{ ", "").replace(" }}", "").split() == [
         f"{n}=needs.{n}.result" for n in VERDICTS[name]
