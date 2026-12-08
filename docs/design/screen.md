@@ -359,6 +359,7 @@ The table is the English column of the wording table of 2.2: one key per thing s
 | `pr.merge.draft` | draft | `merge_state` `draft` | Pull requests | |
 | `pr.order.issue` | after Issue #N | A merge order the person set (`merge_order[]`, `after` `issue`): the pull request merges only after Issue N has landed | Pull requests | |
 | `pr.order.pr` | after pull request #N | `merge_order[]` with `after` `pr`: after pull request N has merged | Pull requests | |
+| `pr.waiting` | checks passed · waiting | `pull_requests[].waiting` is there (Issue 1587, auto-merge.md section 11): CI passed and nothing moves it. The row's detail adds what it waits for, from `waiting.for[]`, in existing words (`pr.order.*`, `range.paused`, `merge.review.*`, `hand.title`; its merge state is there already). The row's `state` stays `checks_passed`; no count or mark changes | Pull requests | |
 | `merge.ask` | Merge #N? | `merges[].card.ask_words`: the pull request's number (Issue 1469, the owner's words, as all `merge.*`) | Merge card | |
 | `merge.approve` | Approve the merge | `merges[].approve.words`; the control's key stays `range.approve` | Merge card | |
 | `merge.reason` | The gate's full text | `merges[].card.reason_words`, over `merges[].reason` | Merge card | |
