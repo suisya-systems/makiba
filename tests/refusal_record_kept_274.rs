@@ -39,6 +39,17 @@ fn a_record_is_neither_lost_nor_counted_twice() {
     assert!(!file.exists());
     assert_eq!(events(), 1);
 
+    // A record that cannot be read is kept too: here a link to itself, which no user can read.
+    let unread = records.join("secretary@3-4.json");
+    std::os::unix::fs::symlink(&unread, &unread).unwrap();
+    pass.pass(&w).unwrap();
+    assert!(
+        unread.symlink_metadata().is_ok(),
+        "an unread record is gone"
+    );
+    assert_eq!(events(), 1);
+    std::fs::remove_file(&unread).unwrap();
+
     // A record met again (its removal did not happen) adds nothing and goes.
     std::fs::write(&file, record).unwrap();
     pass.pass(&w).unwrap();

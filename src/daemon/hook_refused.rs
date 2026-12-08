@@ -28,9 +28,17 @@ impl HookRefused {
                 continue;
             }
             let name = file.file_name().to_string_lossy().into_owned();
-            let record = std::fs::read(&path)
+            // A read that fails may succeed later: the file stays. A record is written whole,
+            // so one that was read and is not a record never becomes one, and goes.
+            let bytes = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("makibad: the hook's record {}: {e}", path.display());
+                    continue;
+                }
+            };
+            let record = serde_json::from_slice::<Value>(&bytes)
                 .ok()
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                 .filter(|v| v["at_ms"].is_u64());
             match (record, name.rsplit_once('@')) {
                 // The file goes only once the ledger holds its event; a later pass tries again.
