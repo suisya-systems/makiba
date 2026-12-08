@@ -143,6 +143,19 @@ def test_the_negative_check_runs_in_every_real_base_shard():
     assert "MAKIBA_TEST_REAL_BASE=1 HC_BIN=/nonexistent cargo nextest run --locked --test base_fixture" in step["run"]
 
 
+@pytest.mark.parametrize("name", sorted(SHARDED))
+def test_a_shard_removes_makibas_outputs_last_before_the_cache_is_saved(name):
+    """#1598: actions/cache saves after the last step; one key for every shard of a job."""
+    verdict_job = SHARDED[name][0]
+    steps = jobs()[name]["steps"]
+    assert steps[-1] == {
+        "name": "Keep only the dependencies in the cache",
+        "run": "cargo clean --locked -p makiba\nrm -rf target/tmp\n",
+    }
+    (cache,) = [s for s in steps if str(s.get("uses", "")).startswith("actions/cache@")]
+    assert f"-cargo-deps-{verdict_job}-${{{{ hashFiles(" in cache["with"]["key"]
+
+
 @pytest.mark.parametrize("name", sorted(VERDICTS))
 def test_a_verdict_is_passed_every_needed_result_and_always_runs(name):
     job = jobs()[name]
