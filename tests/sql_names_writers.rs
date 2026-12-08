@@ -1,7 +1,7 @@
 //! The event kinds Rust writes and binds are kinds `src/spec.rs` lists (Issue 963,
 //! docs/design/record-names.md section 4, step 4).
 //!
-//! `tests/sql_names_spec.rs` reads the kinds SQL text names. This test reads the two places a kind
+//! `tests/sql_names_close.rs` reads the kinds SQL text names. This test reads the two places a kind
 //! reaches the ledger without being SQL text:
 //!
 //! - the `kind` of each `NewEvent { .. }` (a Rust writer);
