@@ -7,6 +7,10 @@
 //! secretary is told afterwards, from the ledger (`merge_auto_requested` and one notice). A hold
 //! (`merge` action `hold`), recorded before the head is ready, keeps it from being asked until it
 //! is lifted.
+//!
+//! A head whose request was refused for a merge-order wait that passes by itself (Issue 1663: the
+//! `acceptance_gate` record's `merge_order.waits`) is asked for again once none of the pull
+//! requests it waited for is open, after its readiness is read again against the base.
 
 use super::door::{self, Door};
 use super::prwatch::ReadyCounted;
@@ -16,9 +20,11 @@ use crate::spec::AGENT_SECRETARY;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long a ready head waits for a merge request before makibad makes it (section 5).
 pub const AFTER_ENV: &str = "MAKIBA_AUTO_MERGE_AFTER_MS";
@@ -28,6 +34,24 @@ pub const AFTER: Duration = Duration::ZERO;
 
 /// The idem of makibad's own request starts with this.
 pub const IDEM_PREFIX: &str = "auto-merge:";
+
+/// How long after a request that follows a merge-order wait it is tried again, when it recorded
+/// nothing.
+const AGAIN: Duration = Duration::from_secs(60);
+
+/// The idem of makibad's request of `head` of `repo#pr`: one per head, and one more per merge-order
+/// wait it follows (`after_gate`, the wait's record).
+pub(super) fn idem(repo: &str, pr: i64, head: &str, after_gate: Option<i64>) -> String {
+    let one = format!(
+        "{IDEM_PREFIX}{}#{pr}@{}",
+        repo.to_ascii_lowercase(),
+        head.to_ascii_lowercase()
+    );
+    match after_gate {
+        Some(id) => format!("{one}#{id}"),
+        None => one,
+    }
+}
 
 /// `MAKIBA_AUTO_MERGE_AFTER_MS`, read once at start.
 pub fn after_from_env() -> Duration {
@@ -46,6 +70,64 @@ pub(super) struct Waiting {
     pub readiness: i64,
     /// When the wait began: the later of that record and the task's last hold lift.
     pub since: String,
+    /// The `acceptance_gate` record of the merge-order wait that is over, when the head was
+    /// requested before (Issue 1663).
+    pub after_gate: Option<i64>,
+}
+
+/// Issue 1663: the record of the merge-order wait of `head` of `repo#pr` that is over: its newest
+/// `merge` judgement (`record`, when given) waits by itself, none of the pull requests it waited
+/// for is open, and makibad has not asked after it.
+fn wait_over(
+    c: &Connection,
+    follows: &[super::prwatch::Followed],
+    repo: &str,
+    pr: i64,
+    head: &str,
+    record: Option<i64>,
+) -> Result<Option<i64>> {
+    let row: Option<(i64, String)> = c
+        .query_row(
+            "SELECT id, payload_json FROM events WHERE kind = 'acceptance_gate'
+               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_extract(payload_json, '$.pr') = ?2
+               AND lower(json_extract(payload_json, '$.head')) = lower(?3)
+               AND json_extract(payload_json, '$.via') = 'merge'
+               AND (?4 IS NULL OR id = ?4)
+             ORDER BY id DESC LIMIT 1",
+            params![repo, pr, head, record],
+            |q| Ok((q.get(0)?, q.get(1)?)),
+        )
+        .optional()?;
+    let Some((id, payload)) = row else {
+        return Ok(None);
+    };
+    let payload: Value = serde_json::from_str(&payload).unwrap_or_default();
+    let order = &payload["merge_order"];
+    if order["waits"] != json!(true) {
+        return Ok(None);
+    }
+    let list = |key: &str| order[key].as_array().into_iter().flatten();
+    let open = list("waits_for")
+        .chain(list("not_read"))
+        .filter_map(|x| x["pr"].as_i64())
+        .chain(
+            list("after")
+                .filter(|x| x["after"] == "pr")
+                .filter_map(|x| x["number"].as_i64()),
+        )
+        .any(|n| {
+            follows
+                .iter()
+                .any(|f| !f.closed && f.pr == n && f.repo.eq_ignore_ascii_case(repo))
+        });
+    let asked: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM commands WHERE verb = 'merge' AND actor = 'makibad'
+           AND idem = ?1)",
+        [self::idem(repo, pr, head, Some(id))],
+        |q| q.get(0),
+    )?;
+    Ok((!open && !asked).then_some(id))
 }
 
 /// The kept hold of `task` that stands, if any (Issue 1556, section 4): a `merge_held` with
@@ -120,8 +202,21 @@ fn requested(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<bool> {
 /// Section 2's rule for `head` of `repo#pr`, the set time aside: `Some` while it waits; never while
 /// an update of its task runs (Issue 893). Run by the pass, and again by the door's final
 /// transaction of makibad's request.
-pub(super) fn waiting(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<Option<Waiting>> {
-    waiting_in(c, &super::prwatch::followed(c, None)?, repo, pr, head)
+pub(super) fn waiting(
+    c: &Connection,
+    repo: &str,
+    pr: i64,
+    head: &str,
+    after_gate: Option<i64>,
+) -> Result<Option<Waiting>> {
+    waiting_in(
+        c,
+        &super::prwatch::followed(c, None)?,
+        repo,
+        pr,
+        head,
+        after_gate,
+    )
 }
 
 /// `waiting` among the followed pull requests `follows`, as `prwatch::followed` read them: the
@@ -132,6 +227,7 @@ fn waiting_in(
     repo: &str,
     pr: i64,
     head: &str,
+    after_gate: Option<i64>,
 ) -> Result<Option<Waiting>> {
     let Some(f) = follows
         .iter()
@@ -150,7 +246,6 @@ fn waiting_in(
     if r.verdict != "ready"
         || f.act
         || door::act_awaiting(c, &f.repo, pr)?.is_some()
-        || requested(c, &f.repo, pr, head)?
         || standing_hold(c, &f.task, &f.repo, pr, head)?.is_some()
         // Issue 893: a head under a running update is not ready for the queue (the door's
         // `merge_check`), so it does not wait: the pass starts no request the door would refuse.
@@ -158,6 +253,14 @@ fn waiting_in(
     {
         return Ok(None);
     }
+    let after_gate = if requested(c, &f.repo, pr, head)? {
+        match wait_over(c, follows, &f.repo, pr, head, after_gate)? {
+            Some(id) => Some(id),
+            None => return Ok(None),
+        }
+    } else {
+        None
+    };
     let since: String = c.query_row(
         "SELECT max(occurred_at) FROM events
          WHERE id = ?1
@@ -170,6 +273,7 @@ fn waiting_in(
         task: f.task,
         readiness: r.id,
         since,
+        after_gate,
     }))
 }
 
@@ -339,13 +443,58 @@ fn waits_for(
 pub struct AutoMerge {
     door: Arc<Door>,
     after: Duration,
-    /// The requests in flight, by (repository, pull request, head).
-    running: HashMap<(String, i64, String), JoinHandle<()>>,
+    /// The requests in flight, by (repository, pull request, head), each with the merge-order
+    /// wait it follows.
+    running: HashMap<(String, i64, String), InFlight>,
+    /// Issue 1663: per merge-order wait followed, when it may be tried again; `None`: never, as a
+    /// landing since the head's base counts and the PR watch updates the head.
+    again: HashMap<i64, Option<Instant>>,
+    /// The project clones, read before a request that follows a merge-order wait.
+    repos: PathBuf,
     /// The `ready` records this process counts (Issue 919), when given: a head whose record is not
     /// among them is not asked for yet.
     counted: Option<ReadyCounted>,
     /// The time a pass measures the wait to (Issue 1254), when given; SQLite's `'now'` otherwise.
     now: Option<Clock>,
+}
+
+/// A request's thread, with the merge-order wait it follows.
+type InFlight = (Option<i64>, JoinHandle<Asked>);
+
+/// How a request's thread ended.
+enum Asked {
+    /// The door was asked, or its readiness could not be read.
+    Tried,
+    /// A landing since the base the head holds counts (Issues 475 and 567): not asked.
+    NotReady,
+}
+
+/// Issue 1663: whether `head` is still ready against the base as it is now, read whole: the pass
+/// runs as soon as the awaited landing is recorded, before the PR watch has read the new base.
+/// `None`: not read.
+fn still_ready(
+    task: &str,
+    head: &str,
+    (dir, base, branch): &(PathBuf, String, String),
+) -> Option<bool> {
+    // Refs of its own: the PR watch's reader of the task may be fetching.
+    let read = super::ready::read(
+        Path::new(dir),
+        &format!("{task}-ask"),
+        base,
+        branch,
+        head,
+        None,
+        &AtomicBool::new(false),
+    );
+    match read {
+        Ok(super::ready::Reading::Read { landings, .. }) => Some(landings.is_empty()),
+        Ok(_) => None,
+        Err(e) => {
+            eprintln!("makibad: auto merge: {task}: queue readiness not read: {e}");
+            None
+        }
+    }
 }
 
 /// A time in the ledger's own form, as SQLite's `julianday` reads it.
@@ -357,6 +506,8 @@ impl AutoMerge {
             door,
             after,
             running: HashMap::new(),
+            again: HashMap::new(),
+            repos: super::prepare::repos_from_env(),
             counted: None,
             now: None,
         }
@@ -388,12 +539,19 @@ impl AutoMerge {
         let done: Vec<_> = self
             .running
             .iter()
-            .filter(|(_, t)| t.is_finished())
+            .filter(|(_, (_, t))| t.is_finished())
             .map(|(k, _)| k.clone())
             .collect();
         for k in done {
-            if let Some(t) = self.running.remove(&k) {
-                let _ = t.join();
+            if let Some((after_gate, t)) = self.running.remove(&k) {
+                let asked = t.join();
+                if let Some(id) = after_gate {
+                    let next = match asked {
+                        Ok(Asked::NotReady) => None,
+                        _ => Some(Instant::now() + AGAIN),
+                    };
+                    self.again.insert(id, next);
+                }
             }
         }
         record(w)?;
@@ -415,7 +573,7 @@ impl AutoMerge {
             if self.running.contains_key(&key) {
                 continue;
             }
-            let Some(wt) = waiting_in(w.conn(), &follows, &f.repo, f.pr, &head)? else {
+            let Some(wt) = waiting_in(w.conn(), &follows, &f.repo, f.pr, &head, None)? else {
                 continue;
             };
             if self
@@ -433,14 +591,37 @@ impl AutoMerge {
             if waited < after_ms as f64 {
                 continue;
             }
+            let mut auto = json!({"task": wt.task, "readiness": wt.readiness, "since": wt.since,
+                                  "after_ms": after_ms, "waited_ms": waited as i64});
+            let mut read = None;
+            if let Some(id) = wt.after_gate {
+                if self
+                    .again
+                    .get(&id)
+                    .is_some_and(|at| at.is_none_or(|at| Instant::now() < at))
+                {
+                    continue;
+                }
+                let Some(of) = super::prwatch::reading_of(w.conn(), &self.repos, &wt.task)? else {
+                    continue;
+                };
+                read = Some(of);
+                auto["after_gate"] = json!(id);
+            }
             let door = Arc::clone(&self.door);
-            let (repo, pr) = (f.repo.clone(), f.pr);
-            let auto = json!({"task": wt.task, "readiness": wt.readiness, "since": wt.since,
-                              "after_ms": after_ms, "waited_ms": waited as i64});
+            let (repo, pr, task) = (f.repo.clone(), f.pr, wt.task);
             let thread = std::thread::spawn(move || {
+                if let Some(of) = read {
+                    match still_ready(&task, &head, &of) {
+                        Some(true) => {}
+                        Some(false) => return Asked::NotReady,
+                        None => return Asked::Tried,
+                    }
+                }
                 let _ = door.merge_by_makibad(&repo, pr, &head, auto);
+                Asked::Tried
             });
-            self.running.insert(key, thread);
+            self.running.insert(key, (wt.after_gate, thread));
         }
         Ok(())
     }
@@ -519,6 +700,7 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
             .map(str::to_string)
             .unwrap_or_else(|| v.to_string())
     };
+    let waits = status == "refused" && r["waits"] == json!(true);
     let answer = match status.as_str() {
         "accepted" => {
             // Issue 1499: what the gate showed without asking.
@@ -538,6 +720,11 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
             "The gate needs the person: pending entry {0} (makiba merge approve {0}).",
             text(&payload["pending_id"])
         ),
+        "refused" if waits => format!(
+            "The gate refused it ({}): {}. It waits for the pull requests it names, and makibad asks again once they are gone: nothing to do, and nothing to ask the person.",
+            text(&verdict),
+            text(&reason)
+        ),
         "refused" => format!(
             "The gate refused it ({}): {}. Nothing runs.",
             text(&verdict),
@@ -550,17 +737,25 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
     };
     let minutes = auto["waited_ms"].as_i64().unwrap_or_default() / 60_000;
     let short = &head[..head.len().min(7)];
+    let why = if auto["after_gate"].is_i64() {
+        "the pull requests its merge waited for are no longer open".to_string()
+    } else {
+        format!(
+            "it was told ready for the queue (queue_readiness {}) {minutes} min ago and no merge request for that head came",
+            text(&auto["readiness"])
+        )
+    };
     let body = format!(
-        "makibad asked for the merge of {repo}#{pr} at {short} itself: it was told ready for the queue (queue_readiness {}) {minutes} min ago and no merge request for that head came. {answer} https://github.com/{repo}/pull/{pr}",
-        text(&auto["readiness"])
+        "makibad asked for the merge of {repo}#{pr} at {short} itself: {why}. {answer} https://github.com/{repo}/pull/{pr}"
     );
     let told = if task.is_empty() {
         door::notice_untasked(w, AGENT_SECRETARY, &body)?
     } else {
         door::notice(w, AGENT_SECRETARY, task, &body)?
     };
-    // An allowed request asks nothing of the secretary (Issue 1571).
-    if status == "accepted" {
+    // An allowed request asks nothing of the secretary (Issue 1571), and neither does one that
+    // waits by itself (Issue 1663).
+    if status == "accepted" || waits {
         super::delivery::hold(w, told)?;
     }
     Ok(())

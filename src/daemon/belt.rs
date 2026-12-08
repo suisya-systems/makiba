@@ -2062,6 +2062,7 @@ fn gate_stop_with(
                     AND coalesce(json_extract(e.payload_json, '$.verdict'),
                                  json_extract(e.payload_json, '$.result'), '') != 'unavailable'
                     AND NOT coalesce(({WEB_UI_ONLY}), 0)
+                    AND NOT coalesce(json_extract(e.payload_json, '$.merge_order.waits'), 0)
                     AND json_extract(e.payload_json, '$.head') = coalesce(
                       (SELECT json_extract(p.payload_json, '$.head_oid') FROM events p
                        WHERE p.kind IN ('pr_opened', 'fix_pushed') AND p.id < e.id

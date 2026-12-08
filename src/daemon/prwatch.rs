@@ -3798,6 +3798,19 @@ struct ReadyCand {
     hand: bool,
 }
 
+/// Where the readiness of `task`'s head is read: the project's clone, its default branch and the
+/// run's branch; `None` while it is no candidate (Issue 1663, for makibad's own merge request).
+pub(super) fn reading_of(
+    c: &Connection,
+    repos: &Path,
+    task: &str,
+) -> Result<Option<(PathBuf, String, String)>> {
+    Ok(ready_candidates(c, repos, Some(task))?
+        .into_iter()
+        .next()
+        .map(|c| (c.dir, c.base, c.branch)))
+}
+
 /// A head's newest `queue_readiness` `hold` (Issue 573): its event id, its base tip and the pull
 /// requests it named, each with its head and the files of the conflict.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5133,7 +5146,7 @@ fn decide_for(
         // A ready head makibad will ask for itself leaves the secretary nothing to ask (Issue
         // 1571).
         if matches!(d, Decision::Ready { .. })
-            && super::auto_merge::waiting(w.conn(), repo, pr, &c.head)?.is_some()
+            && super::auto_merge::waiting(w.conn(), repo, pr, &c.head, None)?.is_some()
         {
             super::delivery::hold(w, told)?;
         }

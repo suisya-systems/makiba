@@ -2767,16 +2767,31 @@ pub fn language_change(repo: &Path, base: &str, head: &str) -> Result<Vec<Langua
 
 /// The paths the PR's own changes (from the merge base of `base` and `head` to `head`) touch that
 /// may add or tighten a check over `tests/` (`landing::CHECKS`); empty: it is not check-adding.
+/// A deleted file adds no check (Issue 1663), unless it was under `tests/common/`: a helper taken
+/// away can fail an open declared test that uses it. A move is a deletion and an addition.
 pub fn check_paths(repo: &Path, base: &str, head: &str) -> Result<Vec<String>, Reject> {
     let mb = git(repo, &["merge-base", base, head])?;
-    Ok(git(
+    let out = git(
         repo,
-        &["diff", "--no-renames", "--name-only", "-z", mb.trim(), head],
-    )?
-    .split('\0')
-    .filter(|p| !p.is_empty() && super::landing::is_check_path(p))
-    .map(String::from)
-    .collect())
+        &[
+            "diff",
+            "--no-renames",
+            "--name-status",
+            "-z",
+            mb.trim(),
+            head,
+        ],
+    )?;
+    let mut fields = out.split('\0');
+    let mut paths = Vec::new();
+    while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
+        if super::landing::is_check_path(path)
+            && (status != "D" || path.starts_with("tests/common/"))
+        {
+            paths.push(path.to_string());
+        }
+    }
+    Ok(paths)
 }
 
 /// An open pull request whose test commit holds a check-adding one.
