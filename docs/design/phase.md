@@ -72,7 +72,11 @@ the person's key decides.
 - A single test removed or switched off inside a file that stays counts as an edit: the gate does
   not read test cases, so it goes on, is listed, and the diff review is its only check.
 - A safety test that neither the list nor its name marks counts as everyday, also a new one the
-  lines registry names, until someone adds it to the list.
+  lines registry names, until someone adds it to the list. makiba has many such tests (of keys,
+  refused steps, the sandbox, push and review among them). The owner was shown this and the stricter
+  rule (everyday only what a project names so) and chose to keep this form: makiba itself stays
+  `stable`, so its own safety tests are always asked. Set `early` only on a project whose safety
+  tests are all marked.
 - Tasks are not told about the phase: they still ask before they edit a test, as their briefs say.
 - A pull request still in the merge queue is listed only once it has landed.
 - A pull request that more than one run follows has one landing record per run, so its row can
