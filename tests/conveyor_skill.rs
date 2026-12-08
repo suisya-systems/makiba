@@ -1,7 +1,7 @@
 //! Issue 188: the conveyor skill for the secretary.
 //!
 //! - `skills/conveyor/SKILL.md` exists, names no terminal tool, and every tool or command it names
-//!   is a verb of the table in spec section 12 (the forms `tests/no_terminal_tools.rs` reads).
+//!   is a verb of `spec::VERBS` (the forms `tests/no_terminal_tools.rs` reads).
 //! - The skill names the stop lines of the pull-request skill, and says that the approval mode is
 //!   read with `status` before every merge.
 //! - `roles/secretary/rules.md` maps the situation to the skill.
@@ -12,7 +12,7 @@ use makiba::base::stub::Stub;
 use makiba::daemon::door::{Door, issue_key};
 use makiba::daemon::gate;
 use makiba::db::writer::StateWriter;
-use makiba::spec::Role;
+use makiba::spec::{Role, VERBS, VerbSpec};
 use regex::Regex;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -28,32 +28,17 @@ fn skill() -> String {
     read("skills/conveyor/SKILL.md")
 }
 
-/// The verbs and the agents' tools of spec section 12's table, one file per verb in
-/// `docs/design/spec/verbs/` (Issue 586).
+/// The verbs of the command and the agents' tools, from `spec::VERBS` (Issue 1129).
 fn verb_table() -> (BTreeSet<String>, BTreeSet<String>) {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/spec/verbs");
-    let mut names: Vec<String> = std::fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n.ends_with(".md"))
-        .collect();
-    names.sort();
-    let text: String = names
-        .iter()
-        .map(|n| read(&format!("docs/design/spec/verbs/{n}")) + "\n")
-        .collect();
-    let tick = Regex::new(r"^`([a-z]+)`").unwrap();
-    let (mut verbs, mut tools) = (BTreeSet::new(), BTreeSet::new());
-    for line in text.lines().filter(|l| l.starts_with("| ")) {
-        let cells: Vec<&str> = line.trim_matches('|').split(" | ").map(str::trim).collect();
-        if let Some(c) = tick.captures(cells[0]) {
-            verbs.insert(c[1].to_string());
-        }
-        if let Some(c) = tick.captures(cells[cells.len() - 1]) {
-            tools.insert(c[1].to_string());
-        }
-    }
-    assert!(tools.contains("status"), "section 12's table not read");
+    let named = |keep: fn(&VerbSpec) -> bool| -> BTreeSet<String> {
+        VERBS
+            .iter()
+            .filter(|e| keep(e))
+            .map(|e| e.verb.as_str().to_string())
+            .collect()
+    };
+    let (verbs, tools) = (named(|e| !e.forms.is_empty()), named(|e| e.tool));
+    assert!(tools.contains("status"), "spec::VERBS not read");
     (verbs, tools)
 }
 

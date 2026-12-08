@@ -345,10 +345,10 @@ fn sender_key() -> Result<Option<String>, String> {
     Ok(Some(key.to_string()))
 }
 
-/// The person's command: one subcommand per verb of spec section 12 that the person runs.
+/// The person's command: one subcommand per verb of `spec::VERBS` that has a command.
 /// `makiba --help` and each verb's help come from here; `tests/cli_secretary.rs` compares it with
-/// the table of section 12. `daemon`, `channel` and `hook` are not the person's verbs and are
-/// matched by `main.rs` before this parser.
+/// `spec::VERBS`. `daemon`, `channel` and `hook` are not the person's verbs and are matched by
+/// `main.rs` before this parser.
 #[derive(Parser, Debug)]
 #[command(
     name = "makiba",
