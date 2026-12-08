@@ -32,7 +32,7 @@ const NOTE: &str =
 const LESSONS: &str = "Lessons: none matched";
 
 const CLOSED: &str = "makibad closed the task: nothing is left open.";
-const RETRO: &str = "run the retro and close the task.";
+const LEFT: &str = "): close the task.";
 const NOT_SAVED: &str = "[makiba] could not save the note: save it with mcp__makiba__note.";
 
 /// The merge act's read of an open pull request with no merge queue, its REST landing, the PR
@@ -324,7 +324,7 @@ impl Org {
             .unwrap();
         assert_eq!(command, ("makibad".to_string(), "accepted".to_string()));
         let (body, held) = self.landing_notice(t);
-        assert!(body.contains(CLOSED) && !body.contains(RETRO), "{body}");
+        assert!(body.contains(CLOSED) && !body.contains(LEFT), "{body}");
         assert!(held, "{body}");
     }
 
@@ -332,7 +332,7 @@ impl Org {
         assert_eq!(self.status(t), "review", "{}", t.name);
         assert_eq!(self.count_events(t, "run_closed"), 0, "{}", t.name);
         let (body, held) = self.landing_notice(t);
-        assert!(body.contains(RETRO) && !body.contains(CLOSED), "{body}");
+        assert!(body.contains(LEFT) && !body.contains(CLOSED), "{body}");
         assert!(!held, "{body}");
     }
 
@@ -636,7 +636,7 @@ fn a_closed_task_wakes_nobody_at_its_landing() {
     // The other task's notice goes at once, and carries the held ones with it.
     let text = pushed(&mut now, &org.w);
     assert!(
-        text.contains("of task loud") && text.contains(RETRO),
+        text.contains("of task loud") && text.contains(LEFT),
         "{text}"
     );
     assert!(text.contains(CLOSED), "{text}");

@@ -144,7 +144,7 @@ fn count_calls(home: &Path, repo: &str, what: &str) -> usize {
 
 fn hand_notice(repo: &str, pr: i64, task: &str, merge: &str) -> String {
     format!(
-        "Pull request {repo}#{pr} of task {task} was merged by hand outside makiba's gate (by owner, at {MERGED_AT}, merge commit {}): run the retro and close the task.",
+        "Pull request {repo}#{pr} of task {task} was merged by hand outside makiba's gate (by owner, at {MERGED_AT}, merge commit {}): close the task.",
         &merge[..7]
     )
 }
@@ -152,7 +152,7 @@ fn hand_notice(repo: &str, pr: i64, task: &str, merge: &str) -> String {
 /// The notice of a merge at a head the gate allowed, with no record that its command ran.
 fn allowed_notice(repo: &str, pr: i64, task: &str, merge: &str) -> String {
     format!(
-        "Pull request {repo}#{pr} of task {task} was merged by hand (by owner, at {MERGED_AT}, merge commit {}); the gate allowed that head, but makiba saw no gated merge command run: run the retro and close the task.",
+        "Pull request {repo}#{pr} of task {task} was merged by hand (by owner, at {MERGED_AT}, merge commit {}); the gate allowed that head, but makiba saw no gated merge command run: close the task.",
         &merge[..7]
     )
 }

@@ -1,5 +1,5 @@
-//! Issue 1576: each curator cycle is given an account of the tasks makibad closed, from the first
-//! one on, and its rules say what to do with it.
+//! Issue 1576: each curator cycle is given an account of the closed tasks (every closer since
+//! Issue 1617), from the first one on, and its rules say what to do with it.
 //!
 //! In process: a state database and a knowledge folder of its own and the stub base. Each pass is
 //! a fresh `Curator`, so no test waits on the once-a-second throttle or any other clock.
@@ -235,12 +235,12 @@ impl Org {
 }
 
 #[test]
-fn the_account_holds_what_happened_in_a_task_makibad_closed() {
+fn the_account_holds_what_happened_in_every_closed_task() {
     let mut org = Org::new();
     org.history("mine", "alpha");
     org.history("theirs", "beta");
-    let mine = org.close("mine", "makibad");
-    org.close("theirs", "secretary");
+    org.close("mine", "makibad");
+    let theirs = org.close("theirs", "secretary");
 
     let (brief, through) = org.cycle();
 
@@ -248,7 +248,7 @@ fn the_account_holds_what_happened_in_a_task_makibad_closed() {
         brief.contains(ACCOUNT),
         "the brief names no account: {brief}"
     );
-    assert_eq!(through, Some(mine));
+    assert_eq!(through, Some(theirs));
     let account = org.account();
     for part in [
         "mine",
@@ -260,16 +260,19 @@ fn the_account_holds_what_happened_in_a_task_makibad_closed() {
         "alpha-other-excerpt",
         "alpha-gate-reason",
         "merged_via gate",
+        "theirs",
+        "beta-blocked",
     ] {
         assert!(account.contains(part), "{part} is missing:\n{account}");
     }
-    for part in ["answer-of-the-person", "beta", "theirs"] {
-        assert!(!account.contains(part), "{part} is there:\n{account}");
-    }
-    // Only the failure at the head pushed as the test commit is the expected one.
+    assert!(!account.contains("answer-of-the-person"), "{account}");
+    // Only the failure at the head pushed as the test commit is the expected one, in each task.
     let marked: Vec<&str> = account.lines().filter(|l| l.contains("expected")).collect();
-    assert_eq!(marked.len(), 1, "{account}");
-    assert!(marked[0].contains(&TEST_HEAD[..7]), "{account}");
+    assert_eq!(marked.len(), 2, "{account}");
+    assert!(
+        marked.iter().all(|l| l.contains(&TEST_HEAD[..7])),
+        "{account}"
+    );
 }
 
 #[test]
