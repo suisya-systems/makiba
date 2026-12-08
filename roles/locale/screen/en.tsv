@@ -281,11 +281,16 @@ own.spent_hours.if_yes	The secretary drafts new work for the rest, for you to ap
 own.spent_hours.if_no	What is left stays out until you say so.
 own.spent_hours.recommend	No recommendation.
 own.spent_hours.why	You set the limit, and only you widen it.
-own.pause.question	makiba is no longer starting new tasks in approved work #{n} (why is in the background). Tasks already running go on. Should new tasks start again?
-own.pause.if_yes	Answering alone starts nothing: use the command {cmd} yourself.
-own.pause.if_no	No new task starts until you use that command, or you end this work.
-own.pause.recommend	No recommendation.
-own.pause.why	Only you can judge whether the cause of the stop is fixed.
+own.pause_gate.question	The check before merging refused two changes in a row, so makiba is no longer starting new tasks in approved work #{n}. Tasks already running go on. Should new tasks start again?
+own.pause_gate.if_yes	Answering alone starts nothing: use the command {cmd} yourself.
+own.pause_gate.if_no	No new task starts until you use that command, or you end this work.
+own.pause_gate.recommend	No recommendation.
+own.pause_gate.why	Only you can judge whether the cause of the stop is fixed.
+own.pause_launch.question	Starting a task failed twice in a row, so makiba is no longer starting new tasks in approved work #{n}. Tasks already running go on. Should new tasks start again?
+own.pause_launch.if_yes	Answering alone starts nothing: use the command {cmd} yourself.
+own.pause_launch.if_no	No new task starts until you use that command, or you end this work.
+own.pause_launch.recommend	No recommendation.
+own.pause_launch.why	Only you can judge whether the cause of the stop is fixed.
 own.fixes.question	The change {pr} has needed as many fixes as the limit you set. Should the work go on?
 own.fixes.if_yes	The work goes on, and you are asked again after as many more fixes.
 own.fixes.if_no	The secretary drops the task, or you take the change over yourself.
@@ -296,12 +301,12 @@ own.gate_read.if_yes	The secretary asks for the merge again later.
 own.gate_read.if_no	It waits: you merge it yourself on GitHub, or close it.
 own.gate_read.recommend	Yes.
 own.gate_read.why	A failed read says nothing about the change itself.
-own.gate.question	The check before merging refused {pr} (why is in the background). Should it go in as it is?
+own.gate.question	The check before merging refused {pr} (the reason is shown below). Should it go in as it is?
 own.gate.if_yes	Answering alone merges nothing: you merge it yourself on GitHub.
 own.gate.if_no	The secretary sends it back to be fixed, and it is checked again.
 own.gate.recommend	No.
 own.gate.why	A refusal stands until its cause is gone.
-own.gate_pass.question	The check before merging refused {pr} (why is in the background). Should it go in as it is?
+own.gate_pass.question	The check before merging refused {pr} (the reason is shown below). Should it go in as it is?
 own.gate_pass.if_yes	Answering alone lets nothing through: use the command makiba pass {id} yourself. The secretary then asks for the merge again, and that one goes through.
 own.gate_pass.if_no	The secretary sends it back to be fixed, and it is checked again.
 own.gate_pass.recommend	No.
