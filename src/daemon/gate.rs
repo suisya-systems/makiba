@@ -3692,7 +3692,7 @@ fn approvable_held(
         };
         if !ok {
             return reject(format!(
-                "the acceptance job's log names a record not approvable by section 5 of docs/design/acceptance-approval.md: {record:?}"
+                "the acceptance job's log names a record not approvable: {record:?} (checked in this order: a `changed` of {CHECKER_PATH} is approvable; another `changed` path under .github/ or of test infrastructure never is; any other `changed` path is only when the test commit declares or changed it; `ignored` only for a declared Cargo test target)"
             ));
         }
         if let ["changed", p] = words.as_slice() {
