@@ -146,10 +146,20 @@ The shard jobs, `tests-py` and `acceptance` take `needs: scope` and `if: ${{ !ca
 |---|---|---|
 | `tests-shard`, `real-base-shard`, `tests-py` | skipped | the whole suite under nextest in slices, the whole suite on the real base in slices, and `python3 -m pytest -q tests` |
 | `tests` | checkout, cache and Python setup, then one step: `cargo test --locked --no-fail-fast --test <n> ...` for every declared Rust target, then `python3 -m pytest -q <paths>` for the declared Python tests whatever Cargo returned (a kind with none declared is not run); it fails when either failed | the verdict over `tests-shard` and `tests-py` |
-| `real-base` | one step that prints why and succeeds; no install, no build | the verdict over `real-base-shard` |
+| `real-base` | one step that prints why and succeeds; no install, no build | the verdict over `real-base-shard`, or over `real-base-reach` (below) |
 | `acceptance` | one step that prints why, then `ACCEPTANCE: fail`, and exits 1; no checkout, no build | the checker on `pull_request`, the judged-at-head step on `merge_group` |
 
 `acceptance` fails at T, and is not skipped, so a head that ran only its declared tests never reads as passed: a skipped job reads as passing to branch protection and as `skipping` to makiba's PR watch. At M the checker could only fail anyway (head is the test commit). The declared tests are judged by `acceptance` when the fix is pushed, and that head, like every head past the test commit, runs in full. Tests: [`tests/test_ci_test_commit_scope.py`](../tests/test_ci_test_commit_scope.py) (the `scope` step and the shortened `tests` step run in temporary repositories) and [`tests/test_ci_merge_group.py`](../tests/test_ci_merge_group.py).
+
+## The real base at a pull request
+
+`real-base` runs the suite `tests` runs, on the real base. Past the test commit, a pull request may run only the part of it that names the real base (Issue 1723); the merge queue and a push to main always run it whole, so nothing reaches main through the queue without the whole suite on both. `tests` is never narrowed this way.
+
+- **What decides.** The step `reach` of the job `scope` writes `real_base=reach` only when every path the pull request changes (from its merge base, renames read as both paths) is of this form: under `src/`, but not `src/base/`, `src/agents/`, `up.rs`, `down.rs`, `restart.rs`, `upgrade.rs`, `cli.rs`, `main.rs`, `lib.rs`, `transport.rs` or `build.rs` there; a `tests/<name>.rs` or `tests/test_<name>.py`; under `docs/`, `roles/` or `skills/`; or `README.md`. Any other path, no path or a git error is `whole`; so is an output that was not written.
+- **What runs.** With `reach`, the job `real-base-reach` runs on the real base every `tests/<name>.rs` whose text names it (the step's pattern), except `approval_mode_pinned_targets`, which takes the real base away from what it runs; `real-base-shard` is skipped. It fails when one of the four targets that use the real base is not found, or when the real base did not run. `real-base` is then green only when `scope` and `real-base-reach` both succeeded.
+- **The limit.** The form and the pattern are judgments: a break that only the real base shows, in a test that does not name it, is found in the queue.
+
+Test: [`tests/test_ci_reach.py`](../tests/test_ci_reach.py).
 
 ## Without a test commit: test-only and refactor-only changes
 
