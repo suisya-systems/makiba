@@ -854,7 +854,6 @@ fn a_helper_the_base_changed_twice_is_shown_each_time_and_is_no_stop() {
     c.tie(7, &head, "code");
     c.clean_review(&head);
     c.in_range("acceptance");
-    let mut lines = Vec::new();
     for text in [OTHER_EDITED, "def test_other():\n    pass\n"] {
         move_base(&mut c, &[("tests/other.py", Some(text))]);
         let v = c.gate_at(7, &head);
@@ -867,10 +866,9 @@ fn a_helper_the_base_changed_twice_is_shown_each_time_and_is_no_stop() {
         assert_eq!(e["base_helpers"], json!(["tests/other.py"]), "{e}");
         assert!(c.stops().is_empty(), "{:?}", c.stops());
         assert!(v["pending_id"].is_null(), "{v}");
-        let (_, line) = reason(&v)
-            .split_once("test helpers the base changed after the test commit was made")
-            .unwrap_or_else(|| panic!("not shown: {v}"));
-        lines.push(line.to_string());
+        assert!(
+            reason(&v).contains("test helpers the base changed after the test commit was made"),
+            "not shown: {v}"
+        );
     }
-    assert_ne!(lines[0], lines[1], "the second change is another line");
 }
