@@ -386,7 +386,7 @@ fn scan(
 
 /// Whether no clone of `others` holds a first commit of the build's history (read in `holder`'s
 /// clone), so that none of them is a fork of it. A shallow clone, the holder's or another, cannot
-/// say. `None`: not read.
+/// say, nor one with no commit. `None`: not read.
 fn share_no_history(
     repos: &Path,
     holder: &str,
@@ -403,6 +403,14 @@ fn share_no_history(
     }
     let roots = git(holder, &["rev-list", "--max-parents=0", build]).ok()?;
     for slug in others {
+        // A clone with no commit (made while its repository was empty) cannot say either.
+        if git(slug, &["rev-list", "-n", "1", "--all"])
+            .ok()?
+            .trim()
+            .is_empty()
+        {
+            return Some(false);
+        }
         for root in roots.lines() {
             let commit = format!("{root}^{{commit}}");
             if answer(git(slug, &["rev-parse", "--verify", "--quiet", &commit]))? {
