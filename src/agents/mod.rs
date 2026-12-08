@@ -2,6 +2,7 @@
 //! lives in one module per program behind the trait `Agent` (spec section 9). `fake` is the test
 //! agent; `claude_code` is the interactive `claude` program.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -147,6 +148,61 @@ pub fn place_skills() -> io::Result<()> {
         std::fs::write(path, body)?;
     }
     Ok(())
+}
+
+/// Every file below `dir` into `files`, keyed by `prefix` and its path below it. A folder that is
+/// not there holds none.
+fn read_tree(dir: &Path, prefix: &str, files: &mut BTreeMap<String, Vec<u8>>) -> io::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = format!("{prefix}/{}", entry.file_name().to_string_lossy());
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            read_tree(&path, &name, files)?;
+        } else if std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+            files.insert(name, std::fs::read(&path)?);
+        }
+    }
+    Ok(())
+}
+
+/// The version of the rules as placed (Issue 1634): the hex SHA-256 over, in byte order of the
+/// path, `path NUL length NUL bytes` of each role's `rules.md` as placed, every file under the
+/// placed skills folder (a skill removed from `skills/` that stays placed included) and each
+/// role's `settings.json`, which is placed only merged into a launch's settings. A file not placed
+/// yet counts as the binary would place it.
+pub fn rules_version() -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut files: BTreeMap<String, Vec<u8>> = SKILLS
+        .iter()
+        .map(|(rel, body)| (format!("skills/{rel}"), body.to_vec()))
+        .collect();
+    for (name, role) in [
+        ("curator", Role::Curator),
+        ("secretary", Role::Secretary),
+        ("worker", Role::Worker),
+    ] {
+        let Some((rules, settings)) = role_files(role) else {
+            continue;
+        };
+        let rules = match std::fs::read(rules_path(role)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => rules.into(),
+            read => read?,
+        };
+        files.insert(format!("roles/{name}/rules.md"), rules);
+        files.insert(format!("roles/{name}/settings.json"), settings.into());
+    }
+    read_tree(&plugin_dir().join("skills"), "skills", &mut files)?;
+    let mut hash = Sha256::new();
+    for (path, bytes) in &files {
+        hash.update(format!("{path}\0{}\0", bytes.len()));
+        hash.update(bytes);
+    }
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// A path as a permission rule names it: `~/` as is, an absolute path in the `//` form.

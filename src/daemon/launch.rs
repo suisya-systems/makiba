@@ -38,6 +38,9 @@
 //! `WorkerPriority`): `nice -n <n>` in front of its argv and `CARGO_BUILD_JOBS` in its `env`, so
 //! that parallel builds leave `makibad` its share of the machine. Its `worker_spawned` records the
 //! values as `priority`. No other role gets it.
+//!
+//! Every launch's `worker_spawned` records as `rules` the version of the rules as placed when its
+//! terminal was started (Issue 1634, `agents::rules_version`).
 
 use crate::agents::{self, Agent, AgentLaunch, DoorAccess, Role};
 use crate::base::Terminal;
@@ -327,10 +330,16 @@ impl Launch {
             match outcome {
                 Outcome::Up => {
                     self.lock().insert(row.spawn.clone(), Pending::Up);
-                    let priority = (row.role == "worker")
-                        .then(|| self.priority.payload())
-                        .flatten();
-                    if record_with(w, &row, priority)? {
+                    let mut more = serde_json::Map::new();
+                    if row.role == "worker"
+                        && let Some(p) = self.priority.payload()
+                    {
+                        more.insert("priority".into(), p);
+                    }
+                    if let Some(v) = self.started_rules(&row) {
+                        more.insert("rules".into(), v.into());
+                    }
+                    if record_with(w, &row, Some(more.into()))? {
                         super::crash::point("launched");
                         self.lock().remove(&row.spawn);
                         launched.push(row.name());
@@ -364,6 +373,32 @@ impl Launch {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Pending>> {
         self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Where the version of the rules a launch was started with is kept until its record (Issue
+    /// 1634): beside its settings file, outside every agent's write surface.
+    fn rules_file(&self, row: &Row) -> PathBuf {
+        settings_file(&self.settings, row.task.as_deref(), &row.role, &row.spawn)
+            .with_extension("rules")
+    }
+
+    /// Keep the version of the rules as placed for the start of `row` that follows. A failure
+    /// records no version and holds no launch.
+    fn keep_rules(&self, row: &Row) {
+        let kept = agents::rules_version()
+            .and_then(|v| std::fs::write(self.rules_file(row), format!("{} {v}", row.spawn)));
+        if let Err(e) = kept {
+            let name = row.name();
+            eprintln!("makibad: the version of the rules of {name} is not recorded: {e}");
+        }
+    }
+
+    /// The version kept for this launch, also by a process that started it and died: `None` when
+    /// its start kept none.
+    fn started_rules(&self, row: &Row) -> Option<String> {
+        let kept = std::fs::read_to_string(self.rules_file(row)).ok()?;
+        let (spawn, version) = kept.split_once(' ')?;
+        (spawn == row.spawn).then(|| version.to_string())
     }
 
     /// The launch spec of `row` with `token` in its argv (spec sections 4, 6.3, 6.4).
@@ -570,6 +605,8 @@ impl Launch {
             Err(why) => return Outcome::Down(why),
         };
         let hash = super::door::sha256_hex(&token);
+        // After the skills are placed and before the terminal exists.
+        self.keep_rules(row);
         match base.launch(&self.spec(row, agent_role, &*agent, token)) {
             Ok(_) => {
                 // The child carries this key: the ones a dead process left are dead keys.
@@ -664,9 +701,9 @@ fn record(w: &StateWriter, row: &Row) -> Result<bool> {
 }
 
 /// `worker_spawned` and stage `launched`, together, only over `settings_ready` (Issue 163):
-/// `false`, and nothing written, when the launch was moved meanwhile. `priority`, when given, is
-/// the payload's `priority` (Issue 626).
-fn record_with(w: &StateWriter, row: &Row, priority: Option<serde_json::Value>) -> Result<bool> {
+/// `false`, and nothing written, when the launch was moved meanwhile. The fields of `more`, when
+/// given, are the payload's too: `priority` (Issue 626) and `rules` (Issue 1634).
+fn record_with(w: &StateWriter, row: &Row, more: Option<serde_json::Value>) -> Result<bool> {
     super::crash::hold("launched");
     w.transaction(|w| {
         let n = w.conn().execute(
@@ -681,8 +718,12 @@ fn record_with(w: &StateWriter, row: &Row, priority: Option<serde_json::Value>) 
             "spawn_id": row.spawn,
             "prompt": prompt_of(row),
         });
-        if let Some(p) = &priority {
-            payload["priority"] = p.clone();
+        for (k, v) in more
+            .iter()
+            .filter_map(serde_json::Value::as_object)
+            .flatten()
+        {
+            payload[k] = v.clone();
         }
         w.append_event(&NewEvent {
             kind: "worker_spawned",
