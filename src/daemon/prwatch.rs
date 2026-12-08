@@ -2808,7 +2808,7 @@ fn apply_state(w: &StateWriter, d: &StateDone) -> Result<bool> {
                 let next = if closed {
                     "makibad closed the task: nothing is left open."
                 } else {
-                    "run the retro and close the task."
+                    "close the task."
                 };
                 // Every merge is told (Issue 424), whatever made it.
                 let notice = if via == "gate" {

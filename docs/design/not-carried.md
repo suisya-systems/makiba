@@ -278,7 +278,7 @@ Each row is a feature of claude-org-ja that makiba has. It is here so that a rea
 | Pull request, CI watch, review loop, final close (`org-pull-request`) | `skills/pull-request`; PR watches owned by `makibad` (M5-3) |
 | Update a branch (`org-update-branch`) | `skills/update-branch`; `makiba update` |
 | Issue creation with a goal clause | `skills/issue` |
-| Retrospective (`org-retro`) | `skills/retro`; the retrospective moves to the secretary (plan.md section 5) |
+| Retrospective (`org-retro`) | `roles/curator`: the curator looks back on every closed task (Issues 1576 and 1617) |
 | Knowledge curation (`org-curate`), the curator | `skills/curate`, `roles/curator`; `makibad` launches it at the threshold (M5-4); `makiba note`, `candidate` |
 | Conveyor, the approved range, stop lines | `skills/conveyor`; belt.md; Issues #257 and #248 |
 | Work discovery (triage of open Issues against the goal ledger) | `src/work_discovery/`; triage scan forwarded to the secretary (M5-5) |
