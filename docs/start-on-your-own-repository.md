@@ -159,7 +159,7 @@ It prints the range and `makibad`'s newest reading of it: each Issue, admitted o
 
 From then on `makibad` starts a worker for each Issue as a slot frees. Each worker's pull request is reviewed, pushed and landed through the gate, and the secretary tells you what landed.
 
-A triage lane is off unless you turn it on. It is a second range beside the first, with one worker of its own, that takes only the Issues serving a clause of your goal ledger (section 6), in the ledger's order. Only you propose one, in your own shell: `makiba range propose --lane triage --project <slug> --at-once 1 --budget-tasks <n> --brief-head-file <file>`, then `makiba range approve <id>`. The secretary can write the brief head file for you; how the lane works is in [design/belt.md](design/belt.md), section 12.
+A triage lane is off unless you turn it on. It is a second range beside the first, with one worker of its own, that takes only the Issues serving a clause of your goal ledger (section 6), in the ledger's order. Only you propose one, in your own shell: `makiba range propose --lane triage --project <slug> --at-once 1 --budget-tasks <n> --brief-head-file <file>`, then `makiba range approve <id>`. The secretary can write the brief head file for you; how the lane works is in [design/belt.md](https://github.com/suisya-systems/makiba-records/blob/moved-2026-12-08/docs/design/belt.md), section 12.
 
 ## 8. What you are asked
 

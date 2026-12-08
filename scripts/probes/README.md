@@ -1,6 +1,6 @@
 # Host probes P1, P3, P4, P5, P7 to P9
 
-Scripts for the probes of `docs/design/probes.md` section 2 that can run before any makiba code exists. A person runs them on a real host, from a login shell, never from inside an agent or CI. Nothing here has been run yet: the scripts were written in a sandbox that cannot start herdr-core.
+Scripts for the probes of [`docs/design/probes.md`](https://github.com/suisya-systems/makiba-records/blob/main/docs/design/probes.md) (in the records repository, where results are written, on its `main` branch) section 2 that can run before any makiba code exists. A person runs them on a real host, from a login shell, never from inside an agent or CI. Nothing here has been run yet: the scripts were written in a sandbox that cannot start herdr-core.
 
 Not here: **P2** (needs a GitHub repository, see probes.md) and **P6** (needs a secretary, M6-2).
 
@@ -10,7 +10,7 @@ Not here: **P2** (needs a GitHub repository, see probes.md) and **P6** (needs a 
 - The design reads herdr-core 0.1.21. If `hc` on PATH is older, install 0.1.21 beside it, without replacing the one you use, and point the probe at it: `HC_BIN=/path/to/hc-0.1.21 bash scripts/probes/p3-send-waits-for-draft.sh ./results`. Do not run `hc update` on the binary you use: it replaces it (`hc update --version X|--from <file>` is in `hc --help`). How to obtain a separate 0.1.21 binary was not checked here; any way that leaves your own `hc` in place will do, and the script refuses P3 below 0.1.20 either way.
 - Every run uses its own core: `HC_SESSION=makiba-probe-<pid>`, scratch `XDG_CONFIG_HOME` and `XDG_STATE_HOME`, and stops only that core at the end, also on failure. The variables of spec section 6.4 are removed first. No real secret is used; P1 writes a decoy.
 - Claude Code's own trust record in `~/.claude.json` is shared (as with any accepted dialog): P3, P4 and P5 add entries for their scratch repositories.
-- Each script takes one argument, the directory for the result file `<probe>-result.txt` (versions, date, script commit, one line per case, captured screen text on failure). Every case prints `CASE <name>: PASS|FAIL|NEEDS-HUMAN`. Paste the result file into probes.md section 1 with the versions.
+- Each script takes one argument, the directory for the result file `<probe>-result.txt` (versions, date, script commit, one line per case, captured screen text on failure). Every case prints `CASE <name>: PASS|FAIL|NEEDS-HUMAN`. Paste the result file into probes.md of the records repository, section 1, with the versions.
 - `PROBE_DRY_RUN=1` (Issue 105; CI runs every probe this way once, with `MAKIBA_BIN=true` and neither `hc` nor `claude` installed): the script runs its top level up to its `probe_dry_stop` line, which comes after its exit handler is set up and before the base, `makibad` or an agent is started, prints `RESULT <probe>: dry run ...` and exits 0 through the exit handler. A missing `hc` or `claude` is then not a precondition failure (`HC_BIN` falls back to `false`), and P3's minimum version is not checked. P1, P7, P8 and P9 start their own loopback stand-in (`door.py`, `channel-standin.py`) before the stop. Unset, nothing changes.
 
 ## P1 `p1-door-reach.sh <dir>`
@@ -117,7 +117,7 @@ Where the person's screen can run: M1 to M4 of `docs/design/screen.md` section 5
 - `m3-page`: `m1-page` passed and the page is beside the secretary's terminal (the owner's answer).
 - `m2-act`: the app runs `makiba config get conversation_language` as the person. PASS = a new `commands` row by `person` for `config get conversation_language`, not rejected, and the answer shown in the app. The owner also names the way (`extension`, `terminal`, `none`).
 - `m2-answer`: only when a question already waits and the owner answers it from the app after naming it (step 12) and the script's mark. PASS = the entry is `answered` by `person` and a new `answer` request by `person` for it is recorded. Otherwise NOT-RUN.
-- M4 is a paragraph the owner writes into probes.md; the script records the owner's one-line summary.
+- M4 is a paragraph the owner writes into probes.md of the records repository; the script records the owner's one-line summary.
 
 ## TODO(confirm)
 

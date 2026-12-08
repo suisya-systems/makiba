@@ -1,6 +1,6 @@
 # Upgrading the base
 
-The base is herdr-core. makiba runs against one release of it and refuses any other. The pin is `PINNED` and `SUPPORTED` in [`src/base/version.rs`](../src/base/version.rs) (`>=0.1.22,<0.1.23`: one patch release, the one the design was read against and the probes of [`docs/design/probes.md`](design/probes.md) were run on). [`scripts/install-base.sh`](../scripts/install-base.sh) installs that release into a prefix and reads `PINNED` from the same file, so the pin has one place.
+The base is herdr-core. makiba runs against one release of it and refuses any other. The pin is `PINNED` and `SUPPORTED` in [`src/base/version.rs`](../src/base/version.rs) (`>=0.1.22,<0.1.23`: one patch release, the one the design was read against and the probes of [`docs/design/probes.md`](https://github.com/suisya-systems/makiba-records/blob/moved-2026-12-08/docs/design/probes.md) were run on). [`scripts/install-base.sh`](../scripts/install-base.sh) installs that release into a prefix and reads `PINNED` from the same file, so the pin has one place.
 
 herdr-core releases every few days and calls its API a preview. The pin does not follow the releases: a move costs a test run and several probes, so it moves on purpose and rarely.
 
@@ -23,7 +23,7 @@ On the new release, before the pin is changed:
 3. Probes P1, P3, P4, P5 and P8 of `docs/design/probes.md`. They measure how the base is reached (P1), typed into (P3, P4), launched (P5) and how a turn start shows in its status (P8). A patch release has changed these before: 0.1.20 changed sends. Each takes a few hours of the owner's time.
 4. P2 reruns itself in CI.
 
-A probe may be skipped only when the changelog shows nothing touching its area, and the record in probes.md Results says so. P6 is not rerun.
+A probe may be skipped only when the changelog shows nothing touching its area, and the record in probes.md Results says so. probes.md and its results are written on the `main` branch of [the records repository](https://github.com/suisya-systems/makiba-records/tree/main/docs/design). P6 is not rerun.
 
 Then replace [`docs/base/hc.openrpc.json`](base/hc.openrpc.json) with that definition, change `PINNED` and `SUPPORTED` together, extend the Results table of probes.md with the new rows, and update the version named in the rules at the top of probes.md.
 
@@ -31,7 +31,7 @@ Then replace [`docs/base/hc.openrpc.json`](base/hc.openrpc.json) with that defin
 
 makiba refuses a core of any other version on every connection (`checked_hello` in `src/base/herdr.rs`, `check` in `src/base/version.rs`), and `makiba up` never stops or restarts a running core (`start` in `src/base/herdr.rs`). So a core of the old release still running after the merge refuses the new `makibad`. `makiba up` says so at once: on an older core it stops before it starts anything and names `<its own path> base upgrade` (`other_version` in `src/up.rs`). Type each line in the person's login shell: `makiba up`, `makiba down` and `makiba base upgrade` refuse to run when a `CLAUDE*` or `HC_SESSION`, `HC_SOCKET`, `HC_SCOPE`, `HC_TERMINAL_ID` or `HC_TERMINAL_SOCKET` variable is set (`agent_variable` in `src/up.rs`).
 
-The decision behind these steps is [`docs/design/base-upgrade.md`](design/base-upgrade.md) (Issue 381).
+The decision behind these steps is [`docs/design/base-upgrade.md`](https://github.com/suisya-systems/makiba-records/blob/moved-2026-12-08/docs/design/base-upgrade.md) (Issue 381).
 
 ### The three steps
 

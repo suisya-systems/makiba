@@ -71,7 +71,7 @@ The scripts need the person key, so the person types the lines; that is the one 
 
 ## 5. The network list of makiba's workers
 
-A worker's and the curator's settings turn Claude Code's strict allow-list on: a worker reaches only the hosts listed for its project, none when none is listed, and a host outside the list is refused in every permission mode, with no prompt (`docs/design/lines.md` L-K2 and L-K7; Issue 244; `tests/network_allowlist.rs`). GitHub's hosts are never accepted into a list: pushes and GitHub writes go through `makibad`. Only the person sets the list.
+A worker's and the curator's settings turn Claude Code's strict allow-list on: a worker reaches only the hosts listed for its project, none when none is listed, and a host outside the list is refused in every permission mode, with no prompt ([`docs/design/lines.md`](https://github.com/suisya-systems/makiba-records/blob/moved-2026-12-08/docs/design/lines.md) L-K2 and L-K7; Issue 244; `tests/network_allowlist.rs`). GitHub's hosts are never accepted into a list: pushes and GitHub writes go through `makibad`. Only the person sets the list.
 
 `register` registers makiba with `--hosts index.crates.io,static.crates.io`, the pair of hosts cargo's sparse registry uses for its index and its downloads, so that a later `code` worker of makiba can `cargo build`. It prints the list before it registers. `MAKIBA_RUNBOOK_HOSTS=a.example,b.example` changes it for that run.
 

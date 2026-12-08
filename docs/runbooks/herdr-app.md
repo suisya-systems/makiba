@@ -1,6 +1,6 @@
 # Runbook: seeing the organization in herdr-app (Issue 196)
 
-herdr-app shows a terminal when two things hold (measured, [probes.md](../design/probes.md) P12, result [probes/p12.md](../design/probes/p12.md)):
+herdr-app shows a terminal when two things hold (measured, [probes.md](https://github.com/suisya-systems/makiba-records/blob/moved-2026-12-08/docs/design/probes.md) P12, result [probes/p12.md](https://github.com/suisya-systems/makiba-records/blob/moved-2026-12-08/docs/design/probes/p12.md)):
 
 1. The app dials the base's session. `makiba up` starts a core of its own session (`makiba`, or `MAKIBA_BASE_SESSION`). The app's machine for WSL is bound to WSL's default session and never dials it, so the session is registered on the app's side once.
 2. The terminal carries the labels `herdr.space`, `herdr.tab` and `where`. Every terminal `makibad` launches carries them (spec section 6.3): one space per organization, one tab per terminal.
@@ -35,7 +35,7 @@ Under the machine named after the session, one space for the organization (the a
 
 ## 4. The screen: the mod of `suisya-systems/makiba-screen`
 
-The person's screen is a herdr-app mod (the owner's decision of 2026-11-30, [screen.md](../design/screen.md) section 5). Its code and its install notes are in its own repository, **`suisya-systems/makiba-screen`**; makiba holds the model and its words. The mod runs one `makiba` on the base's machine, the read-only verb `makiba screen model|history|confirm` of Issue 939 ([spec/verbs/screen.md](../design/spec/verbs/screen.md)), and draws the JSON it returns. No agent may run herdr-app or touch its folder (`roles/worker/settings.json`; lines L-N1 and L-N9), so only the person installs and checks the mod, and, for now, lands its pull requests by hand after trying them.
+The person's screen is a herdr-app mod (the owner's decision of 2026-11-30, [screen.md](https://github.com/suisya-systems/makiba-records/blob/moved-2026-12-08/docs/design/screen.md) section 5). Its code and its install notes are in its own repository, **`suisya-systems/makiba-screen`**; makiba holds the model and its words. The mod runs one `makiba` on the base's machine, the read-only verb `makiba screen model|history|confirm` of Issue 939 ([spec/verbs/screen.md](https://github.com/suisya-systems/makiba-records/blob/moved-2026-12-08/docs/design/spec/verbs/screen.md)), and draws the JSON it returns. No agent may run herdr-app or touch its folder (`roles/worker/settings.json`; lines L-N1 and L-N9), so only the person installs and checks the mod, and, for now, lands its pull requests by hand after trying them.
 
 ### 4.1 The makiba the mod runs
 
@@ -48,7 +48,7 @@ The mod is given the absolute path of its `makiba` program in its "makiba progra
 1. Copy the mod's folder from `suisya-systems/makiba-screen` into `<app home>/mods/<mod>/` on the machine where the app runs. The app home is `~/.config/herdr-app`, or `$HERDR_APP_HOME` when that is set; on Windows it is the app's home on Windows. The folder's name and any other step are in that repository's install notes.
 2. Check it: `herdr-app check <app home>/mods/<mod>`. It must exit 0.
 3. Set the mod's makiba program to the path of 4.1, and the way to the base, as the mod's install notes say.
-4. Open it beside the secretary's terminal and check that it shows the organization, and that the binary of 4.1 answers `<path> screen model` with the interface version the mod expects: today makiba sends `"interface": 2` (`screen::INTERFACE`). The version is there so that a mod older or newer than the `makiba` it runs says so instead of drawing wrong ([screen-home.md](../design/screen-home.md) section 3, option C).
+4. Open it beside the secretary's terminal and check that it shows the organization, and that the binary of 4.1 answers `<path> screen model` with the interface version the mod expects: today makiba sends `"interface": 2` (`screen::INTERFACE`). The version is there so that a mod older or newer than the `makiba` it runs says so instead of drawing wrong ([screen-home.md](https://github.com/suisya-systems/makiba-records/blob/moved-2026-12-08/docs/design/screen-home.md) section 3, option C).
 5. For a pull request of `suisya-systems/makiba-screen`: install its head by steps 1 to 4, try it, and merge it by hand when it works.
 
 To remove it, close its pane and delete `<app home>/mods/<mod>/`.

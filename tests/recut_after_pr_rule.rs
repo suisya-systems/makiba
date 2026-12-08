@@ -6,11 +6,9 @@
 //! leave, by a re-cut the secretary decides (section 5.2, third row; section 5.4). The worker rules,
 //! section "The review", still keep it in the task as far as the worker's own done report goes, and
 //! name the route by which it leaves. This test pins the rule as the worker reads it
-//! (`write_rules` into a temporary share folder) and the two sentences of task-cut.md it follows, so
-//! that an edit of either side fails here.
+//! (`write_rules` into a temporary share folder).
 
 use makiba::agents::{Role, rules_path, write_rules};
-use std::path::Path;
 
 /// `text` with every run of whitespace collapsed to one space, so that line wrapping does not
 /// matter.
@@ -55,20 +53,6 @@ fn the_worker_rules_send_definition_of_done_work_out_only_by_a_secretary_re_cut(
         &[
             "Work that #N's definition of done names stays in the task once its pull request exists: it never leaves by your done report, only by a re-cut the secretary decides on your `blocked` report",
             "a behaviour #N never asked for leaves by your done report",
-        ],
-    );
-
-    let rel = "docs/design/task-cut.md";
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
-    let doc = collapse(
-        &std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("cannot read {}: {e}", p.display())),
-    );
-    assert_carries(
-        rel,
-        &doc,
-        &[
-            "the re-cut is then a new task with its own test commit (abandon and rebuild), which the secretary decides",
-            "work that #N's definition of done names may leave #N after its pull request exists",
         ],
     );
 }

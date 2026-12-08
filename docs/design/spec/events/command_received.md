@@ -1,3 +1,0 @@
-| Kind | Written when | Payload |
-| --- | --- | --- |
-| `command_received` | Every door request | `command_id`; since Issue 699 also `verb`, `status` (the command's status as recorded: `accepted`, `done`, `rejected` or `failed`) and `task_id`: the run the request names (its string argument `task_id` or `task`; else, for `send`, the task of a worker recipient `w-<task>`; else, for `pending`, `answer` and `merge`, the task of the pending entry its integer `id` names; else the run whose current pull request is its `repo` and `pr`), or null; when several runs share that pull request, `task_id` is null and `tasks` lists them, sorted. A row from before has `command_id` only |
