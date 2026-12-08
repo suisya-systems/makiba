@@ -370,13 +370,13 @@ fn the_secretary_raises_to_five_alone_and_not_past_it_without_an_entry() {
     let r = o.set(&k.secretary, json!(6), Some(999));
     past_the_cap(&o, r);
 
-    // The design allowance has no such cap.
-    o.call(
+    // The design allowance has a cap of its own (Issue 1651).
+    let r = o.call(
         &k.secretary,
         "review",
         json!({"task": o.task, "kind": "design", "allowed": 6, "reason": "design"}),
-    )
-    .unwrap();
+    );
+    denied(&r, ErrorKind::Denied);
 }
 
 #[test]

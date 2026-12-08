@@ -310,7 +310,7 @@ fn a_review_within_the_allowance_runs_and_is_counted() {
     assert_eq!(v["verdict"], "passed", "{v}");
     assert_eq!(v["kind"], "design", "{v}");
     assert_eq!(v["round"], 1, "{v}");
-    assert_eq!(v["allowed"], 1, "{v}");
+    assert_eq!(v["allowed"], 3, "{v}");
     assert_eq!(o.started("design"), 1);
     assert_eq!(o.started("diff"), 3);
     assert_eq!(reviews(&o.other).len(), 4);
@@ -318,7 +318,7 @@ fn a_review_within_the_allowance_runs_and_is_counted() {
 }
 
 /// 2. Over the allowance the call is refused, a `codex_round_denied` row is written and no reader
-///    runs; the design review's one round is refused the same way.
+///    runs; a design review past its three rounds is refused the same way.
 #[test]
 fn a_review_over_the_allowance_is_refused_and_recorded() {
     let o = org("rg2", "code");
@@ -335,12 +335,14 @@ fn a_review_over_the_allowance_is_refused_and_recorded() {
     assert_eq!(reviews(&o.other).len(), 3);
     assert_eq!(o.started("diff"), 3);
 
-    assert_eq!(o.design().unwrap()["verdict"], "passed");
+    for _ in 0..3 {
+        assert_eq!(o.design().unwrap()["verdict"], "passed");
+    }
     let m = denied(&o.design(), ErrorKind::Conflict);
     assert!(m.contains("REVIEW_ROUND_DENIED"), "{m}");
     assert_eq!(o.events("codex_round_denied").len(), 2);
-    assert_eq!(o.started("design"), 1);
-    assert_eq!(reviews(&o.other).len(), 4);
+    assert_eq!(o.started("design"), 3);
+    assert_eq!(reviews(&o.other).len(), 6);
 }
 
 /// 3. A worker cannot raise its allowance (nor name another task); the secretary can, with a
@@ -627,7 +629,7 @@ fn the_line_in_lines_md_names_an_existing_holder() {
     }
 }
 
-/// 12. Issue 516: the secretary raises a task's design allowance with `kind` design and a reason,
+/// 12. Issue 516: the secretary sets a task's design allowance with `kind` design and a reason,
 ///     recorded with the kind and the previous value, and a second design round runs; the diff
 ///     allowance is left as it was. A `kind` the allowance does not take is refused, not read as
 ///     diff, and the answer names the kind it set.
@@ -636,7 +638,6 @@ fn the_secretary_raises_the_design_allowance_by_kind() {
     let o = org("rg12", "code");
     o.commit("a.txt");
     assert_eq!(o.design().unwrap()["verdict"], "passed");
-    denied(&o.design(), ErrorKind::Conflict);
 
     for kind in [json!("ci"), json!(2)] {
         denied(
@@ -664,7 +665,7 @@ fn the_secretary_raises_the_design_allowance_by_kind() {
     assert_eq!(c.len(), 1, "{c:?}");
     assert_eq!(c[0]["mode"], "design");
     assert_eq!(c[0]["allowed"], 2);
-    assert_eq!(c[0]["previous"], 1);
+    assert_eq!(c[0]["previous"], 3);
     assert_eq!(c[0]["reason"], "the reader never saw the full design");
 
     let v = o.design().unwrap();

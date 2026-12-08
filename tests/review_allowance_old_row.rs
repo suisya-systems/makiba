@@ -73,13 +73,13 @@ fn an_old_cap_row_without_mode_raises_only_the_diff_allowance() {
         .unwrap()
     };
 
-    // The design allowance is still its default of 1: the old row did not set it.
+    // The design allowance is still its default of 3: the old row did not set it.
     let v = set("design", 2);
     assert_eq!(v["kind"], "design", "{v}");
     let rows = cap_rows(&db);
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[1]["mode"], "design", "{rows:?}");
-    assert_eq!(rows[1]["previous"], 1, "{rows:?}");
+    assert_eq!(rows[1]["previous"], 3, "{rows:?}");
 
     // The diff allowance is the old row's 5, not the default 3.
     let v = set("diff", 4);
