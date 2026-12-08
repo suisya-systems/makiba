@@ -8397,20 +8397,21 @@ pub(crate) fn phase_unseen(c: &Connection, project: &str) -> rusqlite::Result<Ve
     let seen: i64 = super::language::get(c, project, PHASE_SEEN_KEY)?
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    // CROSS JOIN keeps the order of the loops: landings are looked for only for a lifted attempt.
+    // Every status read runs this, so each landing finds its attempt by the primary key: CROSS JOIN
+    // keeps the landings outside, where a search for each attempt's landings would read them all.
     let mut landed = c.prepare(
         "SELECT json_extract(a.payload_json, '$.repo'), json_extract(a.payload_json, '$.pr'),
                 json_extract(a.payload_json, '$.phase_passed'), m.id
-         FROM events a
-         CROSS JOIN events m ON m.kind = 'pr_merged'
-           AND json_extract(m.payload_json, '$.attempt') = a.id
+         FROM events m
+         CROSS JOIN events a ON a.id = json_extract(m.payload_json, '$.attempt')
          JOIN runs r ON r.task_id = json_extract(a.payload_json, '$.task_id')
          JOIN projects p ON p.id = r.project_id
-         WHERE a.kind = 'merge_attempted' AND p.slug = ?1
+         WHERE m.kind = 'pr_merged' AND a.kind = 'merge_attempted' AND p.slug = ?1
            AND json_extract(a.payload_json, '$.phase_passed') IS NOT NULL
          ORDER BY m.id",
     )?;
     let mut rows = landed.query(params![project])?;
+    let mut known = std::collections::HashSet::new();
     let mut by_pr: Vec<(String, i64, Value, i64)> = Vec::new();
     while let Some(r) = rows.next()? {
         let (repo, pr, paths, mark): (String, i64, String, i64) =
@@ -8418,10 +8419,7 @@ pub(crate) fn phase_unseen(c: &Connection, project: &str) -> rusqlite::Result<Ve
         let paths = serde_json::from_str::<Value>(&paths).unwrap_or(Value::Null);
         // A pull request that more than one run follows has one landing record per run: the first
         // stands for it, so a later one does not bring back what was marked.
-        if !by_pr
-            .iter()
-            .any(|(o, n, ..)| (o.as_str(), *n) == (repo.as_str(), pr))
-        {
+        if known.insert((repo.clone(), pr)) {
             by_pr.push((repo, pr, paths, mark));
         }
     }
@@ -8557,9 +8555,24 @@ fn phase_seen(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Respo
         return Ok(json!({"key": key, "project": project, "value": value}));
     }
     let value = str_arg(args, "value")?;
-    if !value.parse::<i64>().is_ok_and(|v| v >= 0) {
+    let newest: i64 = w
+        .conn()
+        .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))
+        .map_err(internal)?;
+    // A mark past the newest event would hide what has not happened yet.
+    let Some(given) = value
+        .parse::<i64>()
+        .ok()
+        .filter(|v| (0..=newest).contains(v))
+    else {
         return Err(usage(format!("{key} is an event id, not {value:?}")));
-    }
+    };
+    // The mark only moves forward: a line shown earlier and run later brings nothing back. Read
+    // and written in the command's one transaction.
+    let before = super::language::get(w.conn(), project, key)
+        .map_err(internal)?
+        .and_then(|v| v.parse::<i64>().ok());
+    let value = before.map_or(given, |b| b.max(given)).to_string();
     w.append_event(&NewEvent {
         kind: "config_set",
         actor: Some(actor),
