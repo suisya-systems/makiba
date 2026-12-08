@@ -104,6 +104,10 @@ stored `args_json` and `result_json`:
   "The gate refused it (<verdict>): <reason>. Nothing runs.", "The door answered <kind>:
   <message>. Nothing runs." The notice asks nothing.
 
+Issue 1571: the notice whose answer is `accepted` is held (spec section 8, "Held messages"), and so
+is the "can be queued" notice of a head that waits (section 2) when it is written; every other
+answer and verdict is pushed at once.
+
 **A restart in between.** makibad stopped after the door committed its request and before the
 event was written: the command is in the ledger with no `merge_auto_requested`, so the next pass
 after the start writes the event and the notice from it; rule 3 keeps the head from being asked

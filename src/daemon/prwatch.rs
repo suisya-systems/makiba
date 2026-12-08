@@ -4841,7 +4841,14 @@ fn decide_with(
                 "makibad cannot judge whether {repo}#{pr} at {at} is ready for the queue: {reason}. Judge it by hand by the rule of docs/design/queue-ready.md section 1. {link}"
             ),
         };
-        super::door::notice(w, AGENT_SECRETARY, task, &body)?;
+        let told = super::door::notice(w, AGENT_SECRETARY, task, &body)?;
+        // A ready head makibad will ask for itself leaves the secretary nothing to ask (Issue
+        // 1571).
+        if matches!(d, Decision::Ready { .. })
+            && super::auto_merge::waiting(w.conn(), repo, pr, &c.head)?.is_some()
+        {
+            super::delivery::hold(w, told)?;
+        }
         Ok(true)
     })
 }
