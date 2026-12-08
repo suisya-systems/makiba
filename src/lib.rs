@@ -12,6 +12,7 @@ pub mod down;
 pub mod holder_cost;
 pub mod hooks;
 pub mod lines;
+pub mod metrics;
 pub mod pending;
 pub mod restart;
 pub mod screen;

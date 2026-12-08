@@ -6,6 +6,7 @@
 use crate::pending::PendingContext;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -1714,6 +1715,34 @@ fn next_text(conn: &Connection) -> String {
         });
     }
     line
+}
+
+/// `text` as the time events are stamped with, `None` when it is no date or date and time (UTC
+/// unless it says), as `pending count` reads its bounds.
+pub fn period_bound(path: &Path, text: &str) -> Result<Option<String>, String> {
+    open(path)?
+        .query_row(
+            "SELECT CASE WHEN ?1 GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+               THEN strftime('%Y-%m-%dT%H:%M:%fZ', ?1) END",
+            [text],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))
+}
+
+/// What each pending entry of `ids` was answered: its answer, `withdrawn`, or `waiting`.
+pub fn stop_answers(path: &Path, ids: &[i64]) -> Result<BTreeMap<i64, String>, String> {
+    let conn = open(path)?;
+    let read = || -> rusqlite::Result<BTreeMap<i64, String>> {
+        conn.prepare(
+            "SELECT id, CASE status WHEN 'answered' THEN coalesce(answer, '-')
+                          WHEN 'withdrawn' THEN 'withdrawn' ELSE 'waiting' END
+             FROM pending WHERE id IN (SELECT value FROM json_each(?1))",
+        )?
+        .query_map([json!(ids).to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
+    };
+    read().map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
 
 /// How many events `events` returns when not told, and at most.
