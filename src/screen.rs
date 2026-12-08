@@ -509,13 +509,23 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
 }
 
 /// The update of makiba the screen offers (Issue 1583): only while a `makibad` that can do it
-/// runs. The release is not known here, so what is typed and confirmed is `latest`.
+/// runs. Where it read the newest release (Issue 1588), that version is named and is what is typed
+/// and confirmed, and nothing is offered when it is not newer than what runs; where it read none,
+/// what is typed and confirmed is `latest`.
 fn update(c: &Ctx) -> Value {
     let makibad = &c.st["makibad"];
     if makibad["running"] != true || makibad["can_upgrade"] != true {
         return Value::Null;
     }
-    let id = "latest";
+    let latest = str_of(&makibad["latest_release"]).filter(|v| crate::upgrade::is_version(v));
+    let running = str_of(&makibad["version"]);
+    if let (Some(latest), Some(running)) = (latest, running)
+        && crate::upgrade::not_newer(latest, running)
+    {
+        return Value::Null;
+    }
+    let id = latest.unwrap_or("latest");
+    let next = latest.map(|v| c.w.fill("update.next", &[("version", v.to_string())]));
     let filled = |key: &str| c.w.fill(key, &[("id", id.to_string())]);
     let word = |key: &str| c.w.get(key);
     let now =
@@ -535,7 +545,7 @@ fn update(c: &Ctx) -> Value {
             "mismatch": filled("update.mismatch"),
         },
         "now_words": now,
-        "next_words": null,
+        "next_words": next,
         "confirm": {"act": "update", "id": id},
     })
 }

@@ -89,6 +89,7 @@ pub const EVENT_KINDS_NEW: &[&str] = &[
     "issue_words_set",
     "setup_proposed",
     "setup_applied",
+    "release_read",
 ];
 
 /// Event kinds spec section 10 names in its prose and keeps out of the folder `spec/events/`
