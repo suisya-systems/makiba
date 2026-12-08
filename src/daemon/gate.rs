@@ -43,7 +43,8 @@
 //! Test helpers (Issue 513, docs/design/helper-fix.md option D): no rule tells a helper repaired
 //! from a helper weakened, so two lists ask the person's key under either mode, each path with
 //! the object ids it was judged from: `helpers_changed` (a helper the test commit left alone,
-//! changed, added or deleted after it) and `merged_tests` (a declared path head holds as git's
+//! changed, added or deleted after it; Issue 1674: or put back over the base's newer content, or
+//! added by the base and deleted) and `merged_tests` (a declared path head holds as git's
 //! clean merge of the test commit and the base: no condition (a) refusal). A third,
 //! `base_helpers` (a helper the base changed after the test commit's parent), is shown and asks
 //! nothing (Issue 1499: what the base changed has landed). A helper is no edited test; test
@@ -612,6 +613,9 @@ const PROTECTED_CHANGED: &str = "protected paths changed after the test commit";
 /// Issue 1169: a changed path of `approved` (the paths the person's yes named in `edits_tests`)
 /// that is a declared test the test commit held, not infrastructure, and a regular file at head is
 /// lifted, and returned second; when any other path is refused, the refusal names them all.
+/// Issue 1674: a protected path the test commit left as its parent had it is also changed when
+/// head holds that content over the base's newer one, and test setup by name that a merge base
+/// holds is read even when neither the test commit nor head holds it.
 fn check_protected_held(
     repo: &Path,
     msha: &str,
@@ -661,12 +665,14 @@ fn check_protected_held(
     let ph = prot(&tree(repo, head)?);
     let (pp, pb) = (tree(repo, &parent)?, tree(repo, base)?);
     let bases = merge_base_trees(repo, base, head)?;
-    let keys: BTreeSet<&String> = pm.keys().chain(ph.keys()).collect();
+    let setup = bases.iter().flat_map(|t| t.keys()).filter(|p| is_infra(p));
+    let keys: BTreeSet<&String> = pm.keys().chain(ph.keys()).chain(setup).collect();
     let changed: Vec<&str> = keys
         .into_iter()
         .filter(|p| {
             let entries = [pp.get(*p), pm.get(*p), ph.get(*p), pb.get(*p)];
-            pm.get(*p) != ph.get(*p) && !base_brought(p, entries, &bases)
+            !base_brought(p, entries, &bases)
+                && (pm.get(*p) != ph.get(*p) || pm.get(*p) == pp.get(*p))
         })
         .map(String::as_str)
         .collect();
@@ -1503,7 +1509,10 @@ fn route_helper(path: &str) -> bool {
 /// (`helpers_changed`) and those the base changed after the test commit's parent
 /// (`base_helpers`). Left out: infrastructure and paths the test commit changed; for
 /// `helpers_changed` also declared paths, a helper head holds as the base does and (Issue 1609)
-/// one the pull request's own change leaves alone (`left_by_pr`).
+/// one the pull request's own change leaves alone (`left_by_pr`). Issue 1674: `helpers_changed`
+/// reads the merge bases too, so a helper put back to the test commit's content over the base's
+/// newer one, and one the base added that the pull request deleted, are listed; a declared path
+/// covers only what the test commit or head holds.
 pub fn helper_changes(
     repo: &Path,
     base: &str,
@@ -1521,11 +1530,18 @@ pub fn helper_changes(
     );
     let mine = |p: &str| route_helper(p) && !touched.contains(p);
     let bases = merge_base_trees(repo, base, head)?;
-    let keys: BTreeSet<&String> = tm.keys().chain(th.keys()).collect();
+    let keys: BTreeSet<&String> = tm
+        .keys()
+        .chain(th.keys())
+        .chain(bases.iter().flat_map(|t| t.keys()))
+        .collect();
+    let declared = |p: &str| {
+        manifest.iter().any(|m| under(p, m)) && (tm.contains_key(p) || th.contains_key(p))
+    };
     let changed: Vec<Change> = keys
         .into_iter()
-        .filter(|p| mine(p) && !manifest.iter().any(|m| under(p, m)))
-        .filter(|p| tm.get(*p) != th.get(*p) && th.get(*p) != tb.get(*p))
+        .filter(|p| mine(p) && !declared(p))
+        .filter(|p| th.get(*p) != tb.get(*p))
         .filter(|p| !left_by_pr(&bases, p, th.get(*p)))
         .map(|p| Change {
             path: p.clone(),
@@ -3561,9 +3577,8 @@ pub fn acceptance_warning(set: &[String]) -> String {
     format!("acceptance fails by construction: {}", set.join("; "))
 }
 
-/// Whether `path` changed after the test commit `msha` as the PR's own change, by condition
-/// (a)'s rule: it differs between the test commit and head, and not only as the base changed it
-/// (`base_brought`).
+/// Whether `path` changed after the test commit `msha` as the PR's own change: it differs between
+/// the test commit and head, and not only as the base changed it (`base_brought`).
 fn own_change(repo: &Path, msha: &str, base: &str, head: &str, path: &str) -> Result<bool, Reject> {
     let at = |sha: &str| -> Result<Option<(String, String)>, Reject> {
         Ok(tree(repo, sha)?.remove(path))
