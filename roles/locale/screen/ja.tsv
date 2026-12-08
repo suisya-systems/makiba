@@ -280,11 +280,16 @@ own.spent_hours.if_yes	窓口が残りの案を作り、あなたの承認を求
 own.spent_hours.if_no	指示があるまで、残りは取り込みません。
 own.spent_hours.recommend	推奨はありません。
 own.spent_hours.why	上限はあなたが決めたもので、広げられるのはあなただけです。
-own.pause.question	makiba は、まとめて任せた仕事 #{n} で新しいタスクを始めるのを止めました（理由は背景にあります）。実行中のタスクは続きます。新しいタスクの開始を再開しますか?
-own.pause.if_yes	回答だけでは再開しません。ご自身で {cmd} を実行してください。
-own.pause.if_no	そのコマンドを実行するか、この仕事を終了するまで、新しいタスクは始まりません。
-own.pause.recommend	推奨はありません。
-own.pause.why	止まった原因が解消したかを判断できるのは、あなただけです。
+own.pause_gate.question	マージ前の確認で 2 件続けて不合格になったため、makiba は、まとめて任せた仕事 #{n} で新しいタスクを始めるのを止めました。実行中のタスクは続きます。新しいタスクの開始を再開しますか?
+own.pause_gate.if_yes	回答だけでは再開しません。ご自身で {cmd} を実行してください。
+own.pause_gate.if_no	そのコマンドを実行するか、この仕事を終了するまで、新しいタスクは始まりません。
+own.pause_gate.recommend	推奨はありません。
+own.pause_gate.why	止まった原因が解消したかを判断できるのは、あなただけです。
+own.pause_launch.question	タスクの起動に 2 回続けて失敗したため、makiba は、まとめて任せた仕事 #{n} で新しいタスクを始めるのを止めました。実行中のタスクは続きます。新しいタスクの開始を再開しますか?
+own.pause_launch.if_yes	回答だけでは再開しません。ご自身で {cmd} を実行してください。
+own.pause_launch.if_no	そのコマンドを実行するか、この仕事を終了するまで、新しいタスクは始まりません。
+own.pause_launch.recommend	推奨はありません。
+own.pause_launch.why	止まった原因が解消したかを判断できるのは、あなただけです。
 own.fixes.question	変更 {pr} の修正回数が、あなたの決めた上限に達しました。作業を続けますか?
 own.fixes.if_yes	作業を続けます。同じ回数の修正が重なると、また確認します。
 own.fixes.if_no	窓口がタスクを打ち切るか、あなたが変更を引き取ります。
@@ -295,12 +300,12 @@ own.gate_read.if_yes	窓口が後でもう一度マージを依頼します。
 own.gate_read.if_no	そのまま待ちます。ご自身で GitHub でマージするか、閉じてください。
 own.gate_read.recommend	はい。
 own.gate_read.why	読み取りの失敗は、変更の良し悪しを示すものではありません。
-own.gate.question	マージ前の確認で {pr} は不合格でした（理由は背景にあります）。このまま取り込みますか?
+own.gate.question	マージ前の確認で {pr} は不合格でした（理由は下に示します）。このまま取り込みますか?
 own.gate.if_yes	回答だけではマージされません。ご自身で GitHub でマージしてください。
 own.gate.if_no	窓口が修正に差し戻し、直ったものを改めて確認します。
 own.gate.recommend	いいえ。
 own.gate.why	原因がなくなるまで、不合格のままです。
-own.gate_pass.question	マージ前の確認で {pr} は不合格でした（理由は背景にあります）。このまま取り込みますか?
+own.gate_pass.question	マージ前の確認で {pr} は不合格でした（理由は下に示します）。このまま取り込みますか?
 own.gate_pass.if_yes	回答だけでは通りません。ご自身で makiba pass {id} を実行してください。窓口がもう一度マージを依頼し、その一回だけ通ります。
 own.gate_pass.if_no	窓口が修正に差し戻し、直ったものを改めて確認します。
 own.gate_pass.recommend	いいえ。
