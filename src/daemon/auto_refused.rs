@@ -130,8 +130,12 @@ fn unquoted(text: &str) -> Option<&str> {
 }
 
 /// The refusal that `said`, a report's text after `REPORT`, names: the newest of the one step that
-/// fits it, whole, else (a tool other than Bash) by the tool's name and one value of its input.
-fn named<'a>(refusals: &[&'a Refusal], said: &str) -> Option<&'a Refusal> {
+/// fits it, whole, else (Bash) whole after a `cd` to `home`, the run's worktree, else (a tool other
+/// than Bash) by the tool's name and one value of its input.
+///
+/// Claude Code takes `cd <folder> && ` out of a command when the session is in that folder, before
+/// the hook is given the command; the worker reports what it typed (Issue 1724).
+fn named<'a>(refusals: &[&'a Refusal], said: &str, home: Option<&str>) -> Option<&'a Refusal> {
     let said = said.trim();
     let after = |r: &Refusal| {
         let outside = r.after_tool(said).and_then(unquoted);
@@ -145,8 +149,21 @@ fn named<'a>(refusals: &[&'a Refusal], said: &str) -> Option<&'a Refusal> {
             .flatten()
             .any(|s| r.is_step(s))
     };
+    let cd = home.map(|h| format!("cd {h} && "));
+    let at_home = |r: &Refusal| {
+        let [a, b] = after(r);
+        r.text("tool") == "Bash"
+            && [unquoted(said), a, b]
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s.strip_prefix(cd.as_deref()?))
+                .any(|s| r.is_step(s.trim()))
+    };
     let part = |r: &Refusal| after(r).into_iter().flatten().any(|s| r.is_part(s));
     let mut fit: Vec<&Refusal> = refusals.iter().copied().filter(|r| whole(r)).collect();
+    if fit.is_empty() {
+        fit = refusals.iter().copied().filter(|r| at_home(r)).collect();
+    }
     if fit.is_empty() {
         fit = refusals.iter().copied().filter(|r| part(r)).collect();
     }
@@ -432,6 +449,14 @@ fn stops(w: &StateWriter, run: i64, task: &str, range: Option<i64>, newest: i64)
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?
         .collect::<std::result::Result<_, _>>()?;
+    let home: Option<String> = w
+        .conn()
+        .query_row(
+            "SELECT worktree FROM run_launch WHERE run_id = ?1 ORDER BY id DESC LIMIT 1",
+            [run],
+            |r| r.get(0),
+        )
+        .optional()?;
     for (message, body, at) in reports {
         let Some(said) = body.trim_start().strip_prefix(REPORT) else {
             continue;
@@ -440,7 +465,7 @@ fn stops(w: &StateWriter, run: i64, task: &str, range: Option<i64>, newest: i64)
         if mine.is_empty() {
             continue;
         }
-        let Some(r) = named(&mine, said) else {
+        let Some(r) = named(&mine, said, home.as_deref()) else {
             let body = format!(
                 "{} The step it reports matches no one refusal makibad recorded, so the person was not asked: have the worker report it again, whole and word for word in a code fence (a tool other than Bash: its name and its input as JSON), without running it.",
                 kept(task)

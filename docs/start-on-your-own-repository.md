@@ -1,6 +1,6 @@
 # Start on your own repository
 
-This page takes you from nothing to makiba working on a GitHub repository of yours: install, first launch, preparing the repository, its goals, your first request, and what you will be asked. It is written for makiba 0.4.0. Words in angle brackets are yours to fill in: `<OWNER/NAME>` is your repository, `<slug>` the short name makiba gives it.
+This page takes you from nothing to makiba working on a GitHub repository of yours: install, first launch, preparing the repository, its goals, your first request, and what you will be asked. It is written for makiba 0.5.0. Words in angle brackets are yours to fill in: `<OWNER/NAME>` is your repository, `<slug>` the short name makiba gives it.
 
 Type every command in your own login shell, not inside Claude Code: `makiba up`, `makiba down` and `makiba base upgrade` refuse to run when a `CLAUDE*` variable or a base terminal's `HC_*` variable is set.
 
@@ -12,7 +12,7 @@ Type every command in your own login shell, not inside Claude Code: `makiba up`,
 - The GitHub CLI, logged in: `gh auth status` must show your account. makiba reads GitHub and clones through it, and `makibad` pushes with your git credentials.
 - `curl`, `tar`, `sha256sum` (or `shasum`), and for the base's installer `bash` and `python3`.
 - `ssh-keygen` (on Debian and Ubuntu, the package `openssh-client`). Without it `makiba up` goes on, but makes no approval key and says so.
-- On Linux, `bubblewrap` and `socat`. Every agent runs in Claude Code's sandbox, which needs both, and does not start without it. The sign is the `secretary:` line of `makiba status`: first `gone; makibad relaunches it`, then `gone: relaunched twice in 10 minutes and stopped; run makiba up`. A makiba newer than 0.2.0 also prints a line `sandbox: not found on this shell's PATH: ...`, in `makiba up` and under that `secretary:` line, which names the missing program and its package. Install what is missing and run `makiba up`. bubblewrap must also be allowed to make namespaces, which a container may refuse: `bwrap --ro-bind / / --proc /proc --dev /dev --unshare-pid -- true` must exit 0. The review of a worker's change by a second reader runs in bubblewrap too, so on macOS it cannot start at 0.4.0: under the merge approval mode `human` each such merge comes to you with a warning, and under `acceptance` you merge it in the GitHub web UI.
+- On Linux, `bubblewrap` and `socat`. Every agent runs in Claude Code's sandbox, which needs both, and does not start without it. The sign is the `secretary:` line of `makiba status`: first `gone; makibad relaunches it`, then `gone: relaunched twice in 10 minutes and stopped; run makiba up`. A makiba newer than 0.2.0 also prints a line `sandbox: not found on this shell's PATH: ...`, in `makiba up` and under that `secretary:` line, which names the missing program and its package. Install what is missing and run `makiba up`. bubblewrap must also be allowed to make namespaces, which a container may refuse: `bwrap --ro-bind / / --proc /proc --dev /dev --unshare-pid -- true` must exit 0. The review of a worker's change by a second reader runs in bubblewrap too, so on macOS it cannot start at 0.5.0: under the merge approval mode `human` each such merge comes to you with a warning, and under `acceptance` you merge it in the GitHub web UI.
 - `XDG_RUNTIME_DIR` set, to a folder only you can read. A systemd login on Linux sets it; a container and macOS usually do not. Without it `makiba up` fails with `makibad exited at once`, and `makibad.log` says `neither MAKIBA_DOOR nor XDG_RUNTIME_DIR is set`. To set it yourself, put these lines in your shell's profile, so that every shell has the same value:
 
   ```sh
@@ -26,16 +26,16 @@ Type every command in your own login shell, not inside Claude Code: `makiba up`,
 makiba itself (see [installing.md](installing.md) for the options, updates and the checks):
 
 ```sh
-curl -fsSL -o install.sh https://github.com/suisya-systems/makiba/releases/download/v0.4.0/install.sh && sh install.sh --version 0.4.0
+curl -fsSL -o install.sh https://github.com/suisya-systems/makiba/releases/download/v0.5.0/install.sh && sh install.sh --version 0.5.0
 makiba --version
 ```
 
-It installs `~/.local/bin/makiba`; the second line must print `makiba 0.4.0` or newer. If it says `~/.local/bin` is not in your `PATH`, add it.
+It installs `~/.local/bin/makiba`; the second line must print `makiba 0.5.0` or newer. If it says `~/.local/bin` is not in your `PATH`, add it.
 
-The base, herdr-core, runs the agents' terminals. makiba 0.4.0 runs only against herdr-core 0.1.22 and refuses any other version. The release archive does not carry the base's installer, so take it from the same tag:
+The base, herdr-core, runs the agents' terminals. makiba 0.5.0 runs only against herdr-core 0.1.22 and refuses any other version. The release archive does not carry the base's installer, so take it from the same tag:
 
 ```sh
-curl -fsSL -o install-base.sh https://raw.githubusercontent.com/suisya-systems/makiba/v0.4.0/scripts/install-base.sh
+curl -fsSL -o install-base.sh https://raw.githubusercontent.com/suisya-systems/makiba/v0.5.0/scripts/install-base.sh
 MAKIBA_BASE_PINNED=0.1.22 bash install-base.sh ~/.local
 ```
 
@@ -69,6 +69,23 @@ makiba setup <OWNER/NAME>
 Under `Readiness (read only, nothing here is applied)` it also prints what it found of the default branch's history rules and required checks, the CI workflows, `.github/acceptance-check` and the goal ledger (section 6), with what makiba does where one is missing. Nothing there is changed for you.
 
 What it cannot read is printed under `Questions for you (not guessed)`: another lockfile, a fetch no file shows. For a repository where no CI is found it also says, once and in your language, that a second reader reads each change and you say yes (section 5); a repository registered without `setup` gets the same words from the secretary. To see when your workflows start, `setup` reads them; for a repository whose workflows only publish (section 5) it says instead, once and in your language, how a change is checked there; a repository registered without `setup`, or one whose workflows `setup` could not read, gets those words from the secretary. It then asks `Apply 1 to <n>? [y/N]` once (`Apply 1? [y/N]` for a single item); with nothing to propose it prints `Nothing to apply.` and asks nothing. Only `y` or `yes` applies, and nothing is applied otherwise; what is applied is applied all together or not at all. The proposal is also kept: a screen that shows it can approve exactly what it shows, until you prepare the repository again or a setting it sets changes. Run it again at any time: it proposes only what is missing. To add a host it did not find, set the project's whole list again: `makiba config get network_hosts --project <slug>` prints the current list. Then type `makiba config set network_hosts --project <slug> <hosts>`, with `<hosts>` the current list plus the new host, comma-separated.
+
+**How much you want to be asked.** A makiba newer than 0.5.0 then asks this once for the project, in your language. Type one number:
+
+1. About every change: nothing lands until you say yes.
+2. Only when makiba needs you (recommended): a change that passes CI and makiba's checks lands by itself. You are asked about the rest, and some of it you merge in the GitHub web UI, such as most edits of existing tests.
+3. As little as possible: as 2, and more edits of everyday tests land by themselves. makiba lists them for you to look at later.
+
+With each of them you still approve every range and answer what waits for you (section 8), and in a repository without CI every change comes to you (section 5). Anything but 1, 2 or 3 chooses nothing, and the next `makiba setup` asks again. For a new project the choice takes effect when the first fetch is done. A proposal you approve on your screen does not ask it: run `makiba setup <OWNER/NAME>` afterwards.
+
+To change it later, set both lines; choice 1 is `human` and `stable`, 2 is `acceptance` and `stable`, 3 is `acceptance` and `early`:
+
+```sh
+makiba config set merge_approval_mode <human or acceptance> --project <slug>
+makiba config set phase <stable or early> --project <slug>
+```
+
+Choices 2 and 3 ask you less once the repository has the file `.github/trust-paths`: without it, every design that waits for approval and every edit of an existing test still comes to you. Where it is missing, `setup` prints a link to GitHub's page for a new file, filled in, and you commit it there; `setup` itself writes nothing into your repository. In that file, list the paths you always want to be asked about, one on each line, a folder ending with `/`; a line that starts with `#` is a comment. You can add the file by hand at any time.
 
 **Wait for the first fetch.** After your yes, `makibad` clones the repository in the background, and registers the project only once the clone is done. Until then `makiba status` has no line for it (`projects: none registered`, if it is your first), and `makiba project <slug> <OWNER/NAME>` is refused with `conflict: project <slug> is being fetched already`, which says that the fetch is still under way. Wait before you go on. The fetch is done when `makiba status` shows, under `projects:`, a line that starts with `<slug>: <OWNER/NAME> (default branch`. If it fails, that line does not come and `makibad` tells the secretary why. Ask the secretary, mend the cause, and type `makiba project <slug> <OWNER/NAME>` to fetch again.
 
@@ -155,7 +172,7 @@ Tell the secretary in plain words what you want done in `<OWNER/NAME>`. It write
 makiba range approve <id>
 ```
 
-It prints the range and `makibad`'s newest reading of it: each Issue, admitted or left out with the reason, in the order they would go in. It also prints the merge approval mode, then asks `Approve range <id>? [y/N]`. It also prints whether the range was proposed with `--design-first` (section 8). The mode is `human` unless `makibad` was started with `MAKIBA_MERGE_APPROVAL_MODE=acceptance`. A makiba newer than 0.4.0 also takes a mode per project, which wins over that: `makiba config set merge_approval_mode human|acceptance --project <slug>`. Under `human` you approve every merge (section 8). Under `acceptance` a pull request the gate passes without a warning lands without you.
+It prints the range and `makibad`'s newest reading of it: each Issue, admitted or left out with the reason, in the order they would go in. It also prints the merge approval mode, then asks `Approve range <id>? [y/N]`. It also prints whether the range was proposed with `--design-first` (section 8). The mode is `human` unless `makibad` was started with `MAKIBA_MERGE_APPROVAL_MODE=acceptance`. A makiba newer than 0.4.0 also takes a mode per project, which wins over that: `makiba config set merge_approval_mode human|acceptance --project <slug>`, or your answer in `makiba setup` (section 4). Under `human` you approve every merge (section 8). Under `acceptance` a pull request the gate passes without a warning lands without you.
 
 From then on `makibad` starts a worker for each Issue as a slot frees. Each worker's pull request is reviewed, pushed and landed through the gate, and the secretary tells you what landed.
 
