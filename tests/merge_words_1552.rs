@@ -369,25 +369,26 @@ fn the_model_sends_what_yes_and_no_do_and_keeps_the_rest() {
 #[test]
 fn an_entry_that_lacks_what_its_words_need_is_shown_as_it_was_asked() {
     let org = Org::new();
-    let base = |more: Value| {
-        let mut c = json!({"repo": REPO, "pr": 7, "head": HEAD});
+    // A pull request each: the entries of one are one card (Issue 1681).
+    let base = |pr: i64, more: Value| {
+        let mut c = json!({"repo": REPO, "pr": pr, "head": HEAD});
         for (k, v) in more.as_object().unwrap() {
             c[k] = v.clone();
         }
         c
     };
     // No printed text: not an entry the door wrote.
-    let no_text = org.entry("open", "no text", &base(json!({})));
+    let no_text = org.entry("open", "no text", &base(7, json!({})));
     // A hand request is never read as a merge to approve, whatever else it holds.
     let held = json!({"hand": true, "text": "text words", "approval": APPROVAL});
-    let no_cause = org.entry("escalated", "no cause", &base(held.clone()));
-    let mut odd = base(held);
+    let no_cause = org.entry("escalated", "no cause", &base(8, held.clone()));
+    let mut odd = base(9, held);
     odd["cause"] = json!("another");
     let unknown = org.entry("escalated", "unknown cause", &odd);
     let no_line = org.entry(
         "escalated",
         "told, no line",
-        &base(json!({"hand": true, "cause": "told"})),
+        &base(10, json!({"hand": true, "cause": "told"})),
     );
     let status = org.status();
     for id in [no_text, no_cause, unknown, no_line] {
