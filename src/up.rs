@@ -2373,6 +2373,7 @@ mod tests {
             status: None,
             turn: None,
             alive,
+            replaced: false,
             exit_code: None,
         };
         use crate::spec::{TAG_ORG as ORG, TAG_ROLE as ROLE, TAG_SPAWN as SPAWN};

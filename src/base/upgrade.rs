@@ -959,6 +959,7 @@ mod tests {
             status: None,
             turn: None,
             alive: true,
+            replaced: false,
             exit_code: None,
         }
     }

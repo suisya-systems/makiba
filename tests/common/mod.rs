@@ -337,6 +337,7 @@ impl Base for Real {
                 .and_then(|v| find_status(&v)),
             turn: None,
             alive: true,
+            replaced: false,
             exit_code: None,
         })
     }

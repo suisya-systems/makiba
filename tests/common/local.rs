@@ -177,6 +177,7 @@ fn snapshot(t: &TerminalRef, p: &mut Proc) -> Result<Terminal, BaseError> {
         status: p.seen.lock().unwrap().status.clone(),
         turn: None,
         alive: exit.is_none(),
+        replaced: false,
         exit_code: exit.and_then(|e| e.code()),
     })
 }
@@ -243,6 +244,7 @@ impl Base for Local {
                 status,
                 turn: None,
                 alive,
+                replaced: false,
                 exit_code,
             }
         };
