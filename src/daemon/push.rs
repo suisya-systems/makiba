@@ -1711,13 +1711,18 @@ fn record_head(w: &StateWriter, j: &Job, head: &str, base_merge: bool) -> Result
 
 /// Issue 1642, in the transaction of an update's end: tell the worker of `task` in the
 /// secretary's place, as its message would (a run in review is at work again), when the run is
-/// open and not parked: any message unparks a run, one held after auto mode refused its step
-/// too, so waking one stays the secretary's. Whether it was told. makibad never writes the run's
-/// repository (Issue 241), so the worker brings the head in itself.
+/// open, not parked (any message unparks a run) and not held after auto mode refused its step
+/// (`auto_refused::HELD`, true before the run is parked too): giving such a run work stays the
+/// secretary's. Whether it was told. makibad never writes the run's repository (Issue 241), so
+/// the worker brings the head in itself.
 fn tell_worker(w: &StateWriter, task: &str, what: &str) -> Result<bool> {
     let open: bool = w.conn().query_row(
-        "SELECT EXISTS (SELECT 1 FROM runs WHERE task_id = ?1
-                        AND status IN ('queued', 'in_use', 'review', 'suspended'))",
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM runs r WHERE r.task_id = ?1
+                            AND r.status IN ('queued', 'in_use', 'review', 'suspended')
+                            AND NOT {})",
+            super::auto_refused::HELD
+        ),
         [task],
         |r| r.get(0),
     )?;
