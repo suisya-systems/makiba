@@ -2365,6 +2365,23 @@ fn one_off(c: &Ctx) -> Value {
     json!(rows.into_iter().map(|(_, _, v)| v).collect::<Vec<_>>())
 }
 
+/// The words of one entry of `pull_requests[].waiting.for` (Issue 1587), in the language of `w`.
+pub(crate) fn waiting_words(w: &Words, item: &Value) -> Option<String> {
+    let state = item["state"].as_str().unwrap_or_default();
+    let key = match item["what"].as_str()? {
+        what @ ("pr" | "issue") => {
+            let number = item["number"].as_i64()?;
+            return Some(w.fill(&format!("pr.order.{what}"), &[n(number)]));
+        }
+        "hold" => "range.paused".to_string(),
+        "review" => format!("merge.review.{}", state.replace('-', "_")),
+        "merge_state" => format!("pr.merge.{state}"),
+        "web" => "hand.title".to_string(),
+        _ => return None,
+    };
+    Some(w.get(&key).to_string())
+}
+
 fn pull_requests(c: &Ctx) -> Value {
     let mut rows: Vec<(i64, usize, Value)> = arr(&c.st["pull_requests"])
         .iter()
@@ -2466,9 +2483,23 @@ fn pull_requests(c: &Ctx) -> Value {
             } else {
                 (Value::Null, 0)
             };
+            // Issue 1587: one that nothing moves says so, and what it waits for, in this screen's
+            // own language. Its merge state is in the detail already.
+            let mut detail = vec![reference.clone(), merge_state_words.clone()];
+            let key = if p["waiting"].is_object() {
+                detail.extend(
+                    arr(&p["waiting"]["for"])
+                        .iter()
+                        .filter(|f| f["what"] != "merge_state")
+                        .filter_map(|f| waiting_words(c.w, f).map(Value::from)),
+                );
+                "pr.waiting"
+            } else {
+                key
+            };
             let mut three = row(
                 title_of(&[&title, &reference]),
-                joined(&[reference.clone(), merge_state_words.clone()]),
+                joined(&detail),
                 Some(pr_state),
                 json!(c.w.get(key)),
                 bar,
