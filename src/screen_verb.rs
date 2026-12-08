@@ -8,6 +8,8 @@
 //!   the task, read through `makiba events --json` page by page.
 //! - `confirm --control <json> --typed <text>`: `{"interface", "line"}`, `screen::confirmed` of
 //!   the control the frame showed and the text typed: the line, or null. It reads no file.
+//!   A `setup` control (Issue 1580) takes no `--typed`: `screen::setup_line` reads the kept
+//!   proposals and gives its line only while that read can still be applied.
 //!
 //! The language of `model` and `history` is `--lang`, the frame's switch, passed with each call
 //! and read as makibad reads its environment's language (`ja_JP.UTF-8`, `JA` and `ja-JP` are `ja`);
@@ -28,9 +30,18 @@ const PAGE: u32 = 1000;
 /// What a call asks for, its arguments checked.
 #[derive(Debug, PartialEq)]
 pub enum Ask {
-    Model { lang: Option<String> },
-    History { task: String, lang: Option<String> },
-    Confirm { control: Value, typed: String },
+    Model {
+        lang: Option<String>,
+    },
+    History {
+        task: String,
+        lang: Option<String>,
+    },
+    /// `typed` is none only for a `setup` control, which waits for no typed text (Issue 1580).
+    Confirm {
+        control: Value,
+        typed: Option<String>,
+    },
 }
 
 /// The call of `part` with its flags, or why it is a usage error.
@@ -66,9 +77,17 @@ pub fn ask(
                 return Err(not_for("--task"));
             }
             let control = control.ok_or("confirm names the control shown with --control")?;
-            let typed = typed.ok_or("confirm names the text typed with --typed")?;
-            let control: Value = serde_json::from_str(&control)
-                .map_err(|e| format!("--control is not JSON: {e}"))?;
+            let parsed: Result<Value, _> = serde_json::from_str(&control);
+            let setup = parsed
+                .as_ref()
+                .is_ok_and(|c| c["confirm"]["act"] == "setup");
+            if setup && typed.is_some() {
+                return Err("a setup confirmation takes no --typed".into());
+            }
+            if !setup && typed.is_none() {
+                return Err("confirm names the text typed with --typed".into());
+            }
+            let control = parsed.map_err(|e| format!("--control is not JSON: {e}"))?;
             if !control.is_object() {
                 return Err("--control is not a JSON object".into());
             }
@@ -120,7 +139,8 @@ fn now_ms() -> i64 {
 pub fn answer(path: &Path, a: Ask) -> Result<Value, String> {
     Ok(match a {
         Ask::Model { lang } => {
-            let status = crate::status_local::read(path)?;
+            let mut status = crate::status_local::read(path)?;
+            status["setups"] = crate::status_local::setups(path)?.into();
             let w = match lang {
                 Some(l) => Words::new(&l),
                 None => Words::new(status["conversation_language"].as_str().unwrap_or("en")),
@@ -133,7 +153,11 @@ pub fn answer(path: &Path, a: Ask) -> Result<Value, String> {
             json!({"interface": INTERFACE, "task": task, "history": screen::history(&events, &w)})
         }
         Ask::Confirm { control, typed } => {
-            json!({"interface": INTERFACE, "line": screen::confirmed(&control, &typed)})
+            let line = match typed {
+                Some(typed) => screen::confirmed(&control, &typed),
+                None => screen::setup_line(&control, &crate::status_local::setups(path)?),
+            };
+            json!({"interface": INTERFACE, "line": line})
         }
     })
 }
