@@ -30,31 +30,46 @@ impl HookRefused {
             let name = file.file_name().to_string_lossy().into_owned();
             let record = std::fs::read(&path)
                 .ok()
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-            // Removed first: a file that cannot be removed must not be counted on every pass.
-            if let Err(e) = std::fs::remove_file(&path) {
-                eprintln!("makibad: the hook's record {}: {e}", path.display());
-                continue;
-            }
-            let (Some(v), Some((agent, _))) = (record, name.rsplit_once('@')) else {
-                eprintln!(
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .filter(|v| v["at_ms"].is_u64());
+            match (record, name.rsplit_once('@')) {
+                // The file goes only once the ledger holds its event; a later pass tries again.
+                (Some(v), Some((agent, _))) => {
+                    if let Err(e) = w.transaction(|w| take(w, &name, agent, &v)) {
+                        eprintln!("makibad: the hook's record {}: {e}", path.display());
+                        continue;
+                    }
+                }
+                _ => eprintln!(
                     "makibad: the hook's record {} cannot be read",
                     path.display()
-                );
-                continue;
-            };
-            take(w, agent, &v)?;
+                ),
+            }
+            if let Err(e) = std::fs::remove_file(&path) {
+                eprintln!("makibad: the hook's record {}: {e}", path.display());
+            }
         }
         Ok(())
     }
 }
 
-fn take(w: &StateWriter, agent: &str, v: &Value) -> Result<()> {
-    let at: Option<String> = w.conn().query_row(
+/// The event of the record `v` in the file `name`, unless it is there already.
+fn take(w: &StateWriter, name: &str, agent: &str, v: &Value) -> Result<()> {
+    let at: String = w.conn().query_row(
         "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ?1 / 1000.0, 'unixepoch')",
         [v["at_ms"].as_i64()],
         |r| r.get(0),
     )?;
+    // Looked up by its time, which is indexed: the events of the kind only grow.
+    let taken: bool = w.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE occurred_at = ?1 AND +kind = 'hook_refused'
+                          AND json_extract(payload_json, '$.record') = ?2)",
+        [&at, name],
+        |r| r.get(0),
+    )?;
+    if taken {
+        return Ok(());
+    }
     let task = agent.strip_prefix(crate::spec::WORKER_AGENT_PREFIX);
     w.append_event(&NewEvent {
         kind: "hook_refused",
@@ -62,8 +77,9 @@ fn take(w: &StateWriter, agent: &str, v: &Value) -> Result<()> {
         run_task_id: task,
         payload: Some(&json!({
             "task_id": task, "agent": agent, "hook": v["hook"], "line": v["line"],
+            "record": name,
         })),
-        occurred_at: at.as_deref(),
+        occurred_at: Some(&at),
         ..Default::default()
     })?;
     Ok(())
