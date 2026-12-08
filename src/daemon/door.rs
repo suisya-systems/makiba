@@ -7753,23 +7753,21 @@ fn hand_merges(w: &StateWriter) -> rusqlite::Result<Vec<MergeEntry>> {
 /// makibad did not make (`prwatch::open_stay`). What the person is shown, counts or is called
 /// about leaves them out; nothing is written, and the entries stand.
 pub(crate) fn with_github(c: &Connection) -> rusqlite::Result<Vec<i64>> {
-    // `context_json` has no CHECK, and the read surface must not fail on a row that is not JSON.
-    let hand: Vec<(i64, Option<String>, Option<i64>)> = c
+    // `context_json` has no CHECK, and the read surface must not fail on a row it cannot make
+    // sense of: it is read leniently, as `pending[]` reads it, never by a typed SQL column.
+    let merges: Vec<(i64, Option<String>)> = c
         .prepare(
-            "SELECT id, json_extract(context_json, '$.repo'), json_extract(context_json, '$.pr')
-             FROM pending WHERE kind = 'merge' AND status = 'escalated'
-               AND CASE WHEN json_valid(context_json)
-                        THEN json_extract(context_json, '$.hand') END = 1",
+            "SELECT id, context_json FROM pending WHERE kind = 'merge' AND status = 'escalated'",
         )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut out = Vec::new();
-    for (id, repo, pr) in hand {
-        let (Some(repo), Some(pr)) = (repo, pr) else {
+    for (id, context) in merges {
+        let context = PendingContext::lossy(context.as_deref().unwrap_or("{}"));
+        let (true, Some(repo), Some(pr)) = (context.hand(), context.repo(), context.pr()) else {
             continue;
         };
-        if act_awaiting(c, &repo, pr)?.is_some()
-            || super::prwatch::open_stay(c, &repo, pr)?.is_some()
+        if act_awaiting(c, repo, pr)?.is_some() || super::prwatch::open_stay(c, repo, pr)?.is_some()
         {
             out.push(id);
         }
