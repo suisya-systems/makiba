@@ -7729,6 +7729,35 @@ fn hand_merges(w: &StateWriter) -> rusqlite::Result<Vec<MergeEntry>> {
     .collect()
 }
 
+/// Issue 1585: the hand-merge requests whose pull request is with GitHub now: a merge act of
+/// makibad awaits its landing (`act_awaiting`), or it has an open stay in the merge queue that
+/// makibad did not make (`prwatch::open_stay`). What the person is shown, counts or is called
+/// about leaves them out; nothing is written, and the entries stand.
+pub(crate) fn with_github(c: &Connection) -> rusqlite::Result<Vec<i64>> {
+    // `context_json` has no CHECK, and the read surface must not fail on a row that is not JSON.
+    let hand: Vec<(i64, Option<String>, Option<i64>)> = c
+        .prepare(
+            "SELECT id, json_extract(context_json, '$.repo'), json_extract(context_json, '$.pr')
+             FROM pending WHERE kind = 'merge' AND status = 'escalated'
+               AND CASE WHEN json_valid(context_json)
+                        THEN json_extract(context_json, '$.hand') END = 1",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::new();
+    for (id, repo, pr) in hand {
+        let (Some(repo), Some(pr)) = (repo, pr) else {
+            continue;
+        };
+        if act_awaiting(c, &repo, pr)?.is_some()
+            || super::prwatch::open_stay(c, &repo, pr)?.is_some()
+        {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
 /// makibad's withdrawal of the hand-merge requests `gone` picks, because `why` (Issue 1447), with
 /// a notice to the secretary for each, in the caller's transaction.
 fn withdraw_hand_merges(

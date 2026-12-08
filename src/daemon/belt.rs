@@ -4936,13 +4936,16 @@ fn run_item(c: &Connection, issue: i64, task: &str) -> rusqlite::Result<Option<V
             it["current_pr"] = json!(pr);
         }
     }
+    // Issue 1585: not a hand-merge request whose pull request is with GitHub.
+    let held = json!(super::door::with_github(c)?).to_string();
     let stop: Option<(String, String)> = c
         .query_row(
             "SELECT coalesce(json_extract(context_json, '$.stop_line'), 'decision') || ': '
                     || p.question, p.created_at
              FROM pending p WHERE p.run_id = ?1 AND p.status = 'escalated'
+               AND p.id NOT IN (SELECT value FROM json_each(?2))
              ORDER BY p.id LIMIT 1",
-            [run],
+            params![run, held],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -5324,7 +5327,9 @@ pub fn read_belt(c: &Connection) -> rusqlite::Result<Vec<Value>> {
             None => None,
         };
         let field = |name: &str| it.as_ref().map_or(Value::Null, |i| i[name].clone());
-        // The stop it waits on: the newest `belt_stopped` of the run whose entry is still escalated.
+        // The stop it waits on: the newest `belt_stopped` of the run whose entry is still escalated
+        // and is not a hand-merge request whose pull request is with GitHub (Issue 1585).
+        let held = json!(super::door::with_github(c)?).to_string();
         let stop: Option<(String, String, i64)> = c
             .query_row(
                 "SELECT json_extract(e.payload_json, '$.line'),
@@ -5333,8 +5338,9 @@ pub fn read_belt(c: &Connection) -> rusqlite::Result<Vec<Value>> {
                  FROM events e JOIN pending p
                       ON p.id = json_extract(e.payload_json, '$.pending_id')
                  WHERE e.run_id = ?1 AND e.kind = 'belt_stopped' AND p.status = 'escalated'
+                   AND p.id NOT IN (SELECT value FROM json_each(?2))
                  ORDER BY e.id DESC LIMIT 1",
-                [run],
+                params![run, held],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
