@@ -27,6 +27,7 @@ jobs:
       test_commit: ${{ steps.scope.outputs.test_commit }}
       rs: ${{ steps.scope.outputs.rs }}
       py: ${{ steps.scope.outputs.py }}
+      real_base: ${{ steps.reach.outputs.real_base }}
     steps:
       - uses: actions/checkout@v4
         if: github.event_name == 'pull_request'
@@ -65,6 +66,33 @@ jobs:
           [ -n "$rs$py" ] || full "no declared test"
           { echo "test_commit=true"; echo "rs=${rs# }"; echo "py=${py# }"; } >> "$GITHUB_OUTPUT"
           echo "test commit: rs=${rs# } py=${py# }"
+      - name: May the pull request run only the real base's part of real-base
+        # `reach` only when every path the pull request changes is of the form below; anything else, or
+        # a doubt (no path, a git error), is `whole` (#1723, docs/acceptance-check.md, The real base
+        # at a pull request). Off pull_request nothing is written, which reads as whole.
+        # tests/test_ci_reach.py.
+        if: github.event_name == 'pull_request'
+        id: reach
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          whole() { echo "real_base=whole" >> "$GITHUB_OUTPUT"; printf 'real base: the whole suite: %q\n' "$1"; exit 0; }
+          git diff --no-renames --name-only -z "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed" \
+            || whole "git could not list the changed paths"
+          [ -s "$RUNNER_TEMP/changed" ] || whole "no changed path"
+          while IFS= read -r -d '' p; do
+            case "$p" in
+              src/base/*|src/agents/*|src/up.rs|src/down.rs|src/restart.rs|src/upgrade.rs) whole "$p" ;;
+              src/cli.rs|src/main.rs|src/lib.rs|src/transport.rs|src/build.rs) whole "$p" ;;
+              src/*|docs/*|roles/*|skills/*|README.md) ;;
+              tests/*/*) whole "$p" ;;
+              tests/?*.rs|tests/test_?*.py) ;;
+              *) whole "$p" ;;
+            esac
+          done < "$RUNNER_TEMP/changed"
+          echo "real_base=reach" >> "$GITHUB_OUTPUT"
+          echo "real base: only the tests that name it; the merge queue runs the whole suite on it"
   tests:
     # The verdict over `tests-shard` and `tests-py` (#1597). At a test-commit head (T) the shards
     # are skipped and the declared tests run here (docs/design/test-commit-scoped-ci.md, 3.2).
@@ -225,7 +253,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -316,9 +344,9 @@ jobs:
       - run: python3 -m pytest -q tests
   real-base:
     # The verdict over `real-base-shard` (#1597): the whole suite on the real base, a required check
-    # (#81). At a test-commit head (T) the shards are skipped and it succeeds: the declared tests run
+    # (#81). On a pull request whose scope is `reach`, over `real-base-reach` instead (#1723). At a test-commit head (T) the shards are skipped and it succeeds: the declared tests run
     # in `tests`, and the real base runs at the fix (docs/design/test-commit-scoped-ci.md, 3.2).
-    needs: [scope, real-base-shard]
+    needs: [scope, real-base-shard, real-base-reach]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
@@ -330,8 +358,15 @@ jobs:
         if: github.event_name == 'pull_request' && needs.scope.outputs.test_commit == 'true'
         run: |
           echo "test commit: the declared tests run in tests; the real base runs at the fix"
+      - name: Verdict over the real base's part
+        if: github.event_name == 'pull_request' && needs.scope.outputs.test_commit != 'true' && needs.scope.outputs.real_base == 'reach'
+        env:
+          RESULTS: scope=${{ needs.scope.result }} real-base-reach=${{ needs.real-base-reach.result }}
+        run: |
+          echo "VERDICT: $RESULTS"
+          [ "$RESULTS" = "scope=success real-base-reach=success" ]
       - uses: actions/download-artifact@v4
-        if: github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true'
+        if: github.event_name != 'pull_request' || (needs.scope.outputs.test_commit != 'true' && needs.scope.outputs.real_base != 'reach')
         with:
           pattern: real-base-shard-*
           path: shards
@@ -339,7 +374,7 @@ jobs:
         # Green only when every needed job succeeded and the shards' reports show each non-ignored
         # test run by exactly one of them (tests/test_ci_shards.py). The same text in `tests` and
         # `real-base`; it is here, not in a script, so that the protection of .github/ covers it.
-        if: github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true'
+        if: github.event_name != 'pull_request' || (needs.scope.outputs.test_commit != 'true' && needs.scope.outputs.real_base != 'reach')
         env:
           RESULTS: real-base-shard=${{ needs.real-base-shard.result }}
           REAL_BASE: "1"
@@ -434,12 +469,12 @@ jobs:
   # profile of .config/nextest.toml (#485, docs/design/real-base-speed.md option B1).
   real-base-shard:
     needs: scope
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (needs.scope.outputs.test_commit != 'true' && needs.scope.outputs.real_base != 'reach')) }}
     # The number of shards is this list's length; nothing else names it.
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -512,6 +547,69 @@ jobs:
         run: |
           cargo clean --locked -p makiba
           rm -rf target/tmp
+  real-base-reach:
+    # On a pull request whose scope is `reach` (#1723): only the test targets whose text names the
+    # real base run on it. `tests` runs every test on the stand-in, and the merge queue runs the whole
+    # suite on the real base. The targets are found at each run, so a new one needs no change here.
+    needs: scope
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.scope.outputs.test_commit != 'true' && needs.scope.outputs.real_base == 'reach' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # real-base-shard's cache, restored and never saved: this job builds a part of the targets.
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-deps-real-base-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-deps-real-base-
+      - name: Install the pinned herdr-core
+        run: bash scripts/install-base.sh "$HOME/.makiba-base"
+      - name: Install the pinned cargo-nextest
+        # Version and SHA-256 are pinned in the script; nothing is installed unless the digest matches.
+        run: bash scripts/install-nextest.sh "$HOME/.cargo"
+      - name: The tests that name the real base
+        # approval_mode_pinned_targets takes the real base away from what it runs: `tests` has it. The
+        # step fails when a target that uses the real base is not found, and, as real-base does for
+        # its shards, when the events test was too quick to have run on it.
+        run: |
+          args=(); found=" "
+          for f in $(grep -lE '\bbase\(\)|running_base|real_wanted|REAL_BASE|HC_BIN|base as|common::\*' tests/*.rs); do
+            n=${f#tests/}; n=${n%.rs}
+            [ "$n" != approval_mode_pinned_targets ] || continue
+            args+=(--test "$n"); found="$found$n "
+          done
+          for n in base_fixture base_compat fake_agent real_base_wire; do
+            case "$found" in *" $n "*) ;; *) echo "tests/$n.rs is not among the targets found"; exit 1 ;; esac
+          done
+          export HC_BIN="$HOME/.makiba-base/bin/hc"
+          "$HC_BIN" --version
+          rm -f target/nextest/ci/junit.xml
+          MAKIBA_TEST_REAL_BASE=1 cargo nextest run --locked --profile ci --no-fail-fast "${args[@]}"
+          python3 -I - target/nextest/ci/junit.xml <<'EOF'
+          import sys, xml.etree.ElementTree as ET
+          name = "events_subscribe_sends_a_snapshot_then_notices_and_heartbeats"
+          found = [c for c in ET.parse(sys.argv[1]).iter("testcase")
+                   if c.get("name") == name and c.get("classname", "").endswith("real_base_wire")]
+          if len(found) != 1:
+              sys.exit(f"real_base_wire::{name}: {len(found)} entries in the JUnit report, not one")
+          took = float(found[0].get("time"))
+          print(f"real_base_wire::{name} took {took:.1f} s")
+          if took < 10:
+              sys.exit("under 10 s: the tests did not run on the real base")
+          EOF
+      - name: The real base is what ran (a missing hc must fail the fixture)
+        # As in real-base-shard.
+        run: |
+          if MAKIBA_TEST_REAL_BASE=1 HC_BIN=/nonexistent cargo nextest run --locked --test base_fixture > "$RUNNER_TEMP/negative.log" 2>&1; then
+            echo "base_fixture passed with no hc: it did not run on the real base"; exit 1
+          fi
+          grep -q "the real base is the pinned release" "$RUNNER_TEMP/negative.log" || { cat "$RUNNER_TEMP/negative.log"; echo "it failed for another reason"; exit 1; }
   lint:
     runs-on: ubuntu-latest
     steps:
