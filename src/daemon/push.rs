@@ -33,6 +33,7 @@ use crate::db::Result;
 use crate::db::writer::{NewEvent, StateWriter};
 use crate::hooks::git_hook::find;
 use crate::spec::AGENT_SECRETARY;
+use rusqlite::OptionalExtension;
 use serde_json::json;
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -89,6 +90,100 @@ struct Before {
     /// Issue 1487: the head of the task's newest passed diff review, when that review was asked to
     /// check a refactor-only claim and found no blocker.
     refactor_reviewed: Option<String>,
+    /// Issue 1558: the run's open pull request, whose new head a `push` records itself.
+    open: Option<Open>,
+}
+
+/// Issue 1558: the run's current pull request as read when the job starts, with what the `pr`
+/// verb's check of a `pushed` head takes (`door::pr_before_ci`).
+#[derive(Clone)]
+struct Open {
+    repo: String,
+    pr: i64,
+    /// The head recorded last, and the id of the newest record.
+    head: Option<String>,
+    record: Option<i64>,
+    /// The heads with a failed CI run on this pull request.
+    failed: BTreeSet<String>,
+    projects: Vec<(String, Option<String>)>,
+}
+
+impl Open {
+    fn read(w: &StateWriter, task: &str) -> Result<Option<Open>> {
+        let Some((repo, pr)) = open_pr(w.conn(), task)? else {
+            return Ok(None);
+        };
+        Ok(Some(Open {
+            head: super::door::newest_head(w, &repo, pr)?,
+            record: super::door::newest_watch(w, &repo, pr)?,
+            failed: super::door::failed_heads(w.conn(), &repo, pr)?,
+            projects: super::door::active_projects(w)?,
+            repo,
+            pr,
+        }))
+    }
+}
+
+/// The current pull request of `task`'s run (`belt::current_pr_sql`), unless the ledger reads it
+/// closed or merged.
+fn open_pr(c: &rusqlite::Connection, task: &str) -> Result<Option<(String, i64)>> {
+    let found: Option<(Option<String>, Option<i64>)> = c
+        .query_row(
+            &format!(
+                "SELECT {}, {} FROM runs r WHERE r.task_id = ?1 AND NOT {}",
+                super::belt::current_pr_sql("r", "repo"),
+                super::belt::current_pr_sql("r", "pr"),
+                super::belt::pr_closed_sql("r")
+            ),
+            [task],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((Some(repo), Some(pr))) = found else {
+        return Ok(None);
+    };
+    let merged: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'pr_merged'
+           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+           AND json_extract(payload_json, '$.pr') = ?2)",
+        rusqlite::params![repo, pr],
+        |r| r.get(0),
+    )?;
+    Ok((!merged).then_some((repo, pr)))
+}
+
+/// The pauses before the check of a pushed head is tried again: GitHub may move the pull
+/// request's head ref a moment after the push.
+const RECHECK_AFTER_SECS: [u64; 2] = [1, 3];
+
+/// Issue 1558, in the job's thread: the `pr` verb's check of `head` as `pushed` on `open`. Whether
+/// it is a merge of the base (`base_merge`), or why the head may not be recorded.
+fn check_pushed(open: &Open, branch: &str, head: &str) -> std::result::Result<bool, String> {
+    use super::door::{Before, pr_before_ci};
+    let mut pauses = RECHECK_AFTER_SECS.into_iter();
+    loop {
+        match pr_before_ci(
+            &open.projects,
+            &open.failed,
+            &open.repo,
+            open.pr,
+            head,
+            open.head.as_deref(),
+            Some(branch),
+        ) {
+            Ok(base_merge) => return Ok(base_merge),
+            Err(Before::Branch(b)) => {
+                return Err(format!(
+                    "the head branch of {}#{} at GitHub is {b}, not {branch}",
+                    open.repo, open.pr
+                ));
+            }
+            Err(Before::Ci(why)) => match pauses.next() {
+                Some(s) => std::thread::sleep(std::time::Duration::from_secs(s)),
+                None => return Err(why),
+            },
+        }
+    }
 }
 
 impl Before {
@@ -123,6 +218,7 @@ impl Before {
             failed,
             design: design_wait(c, task)?,
             makibad_approved: super::design_approval::makibad_only(c, task)?,
+            open: Open::read(w, task)?,
         })
     }
 }
@@ -439,7 +535,12 @@ fn at_origin(dir: &Path, branch: &str) -> std::result::Result<bool, String> {
 /// What a thread did.
 enum Done {
     /// `push`: the head pushed, and whether it is the branch's test commit alone (Issue 654).
-    Pushed { head: String, test_commit: bool },
+    /// `check` (Issue 1558): for a new head of an open pull request, what `check_pushed` found.
+    Pushed {
+        head: String,
+        test_commit: bool,
+        check: Option<std::result::Result<bool, String>>,
+    },
     /// `update`: origin's head of the branch before and after; `base_merge` (a readiness update,
     /// Issue 475): `new` is a merge commit of the base onto the judged head (Issue 1194).
     Updated {
@@ -558,9 +659,17 @@ fn work(places: &Places, j: &Job) -> Outcome {
                 .ok()
                 .flatten()
                 .is_some_and(|(t, _)| t == sent);
-            push_head(&repo, &sent, &j.branch).map(|()| Done::Pushed {
+            push_head(&repo, &sent, &j.branch)?;
+            let check = j
+                .before
+                .open
+                .as_ref()
+                .filter(|o| o.head.as_deref() != Some(sent.as_str()))
+                .map(|o| check_pushed(o, &j.branch, &sent));
+            Ok(Done::Pushed {
                 head: sent,
                 test_commit,
+                check,
             })
         }
         Some(base) => update(&repo, j, base, &head).map(|d| judged_merge(&repo, j, base, d)),
@@ -1195,18 +1304,61 @@ fn record_head(w: &StateWriter, j: &Job, head: &str, base_merge: bool) -> Result
             "makibad recorded it for {}#{} (pr pushed) and watches its CI; you need not record it.",
             r.repo, r.pr
         ),
-        // A failed write: the whole transaction is rolled back and tried again on the next tick.
-        Err(e) if e.kind == crate::spec::ErrorKind::Internal => {
-            return Err(crate::db::Error::Sqlite(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
-                Some(e.message),
-            )));
-        }
-        Err(e) => format!(
-            "makibad could not record it ({}): record it with pr pushed and this head.",
-            e.message
-        ),
+        Err(e) => not_recorded(e)?,
     }))
+}
+
+/// What a notice says when `door::pr` refused makibad's own record. A failed write is an error:
+/// the whole transaction is rolled back and tried again on the next tick.
+fn not_recorded(e: crate::spec::DoorError) -> Result<String> {
+    if e.kind == crate::spec::ErrorKind::Internal {
+        return Err(crate::db::Error::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some(e.message),
+        )));
+    }
+    Ok(could_not(&e.message))
+}
+
+fn could_not(why: &str) -> String {
+    format!("makibad could not record it ({why}): record it with pr pushed and this head.")
+}
+
+/// Issue 1558, in the transaction of a push's end: `head` recorded as the `pr` verb records a
+/// `pushed`, after the check made in the job's thread. `None`: it is recorded and the secretary
+/// has nothing to do. Otherwise what to add to the push's notice: empty when the pull request is
+/// closed or merged by now, which neither the record's id nor `door::pr` would show.
+fn record_pushed(
+    w: &StateWriter,
+    j: &Job,
+    head: &str,
+    check: &std::result::Result<bool, String>,
+) -> Result<Option<String>> {
+    let Some(open) = &j.before.open else {
+        return Ok(Some(String::new()));
+    };
+    let Some((repo, pr)) = open_pr(w.conn(), &j.task)? else {
+        return Ok(Some(String::new()));
+    };
+    let same_pr = repo.eq_ignore_ascii_case(&open.repo) && pr == open.pr;
+    if same_pr && super::door::newest_head(w, &repo, pr)?.as_deref() == Some(head) {
+        return Ok(None);
+    }
+    let base_merge = match check {
+        Ok(base_merge) => *base_merge,
+        Err(why) => return Ok(Some(could_not(why))),
+    };
+    if !same_pr || super::door::newest_watch(w, &open.repo, open.pr)? != open.record {
+        return Ok(Some(could_not(
+            "a pull request of the task was recorded again while the head was checked",
+        )));
+    }
+    let args = json!({"state": "pushed", "repo": open.repo, "pr": open.pr, "head": head,
+                      "task": j.task});
+    match super::door::pr(w, &args, base_merge) {
+        Ok(_) => Ok(None),
+        Err(e) => not_recorded(e).map(Some),
+    }
 }
 
 /// The command `done` with `branch_pushed`, or `failed`, and the notice to the secretary, together.
@@ -1228,7 +1380,11 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<()> {
         }
         let base = j.base.as_deref().unwrap_or_default();
         let body = match outcome {
-            Ok(Done::Pushed { head, test_commit }) => {
+            Ok(Done::Pushed {
+                head,
+                test_commit,
+                check,
+            }) => {
                 w.append_event(&NewEvent {
                     kind: "branch_pushed",
                     actor: Some("makibad"),
@@ -1237,11 +1393,20 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<()> {
                     run_task_id: Some(&j.task),
                     ..Default::default()
                 })?;
-                format!(
+                let plain = format!(
                     "The branch {} of {} is pushed to origin at {head}. Record it with pr \
                      (opened or pushed) and this head.",
                     j.branch, j.task
-                )
+                );
+                match check {
+                    None => plain,
+                    // Issue 1558: recorded, so the secretary is not woken.
+                    Some(check) => match record_pushed(w, j, head, check)? {
+                        None => return Ok(()),
+                        Some(more) if more.is_empty() => plain,
+                        Some(more) => format!("{plain} {more}"),
+                    },
+                }
             }
             Ok(Done::Updated {
                 old,
