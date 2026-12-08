@@ -6,11 +6,12 @@
 //! `.hooks/lib` does (inventory HK-1): input that cannot be read, is empty or blank, is not one
 //! JSON object, or carries a `tool_input` that is neither absent, null nor an object, is refused.
 //!
-//! Every refusal names the hook, the line it holds (its id in docs/design/lines.md) and the part
-//! of the input that matched (Issue 306), so that the agent need not guess which rule stopped it:
+//! Every refusal names the hook, the line it holds (its id and statement in `crate::lines`) and
+//! the part of the input that matched (Issues 306, 1128), so that the agent need not guess which
+//! rule stopped it, nor open a file to read it:
 //!
 //! ```text
-//! makiba: refused by hook <name> (line <id> in docs/design/lines.md): <reason>. Matched: "<text>"
+//! makiba: refused by hook <name> (line <id>: <statement>): <reason>. Matched: "<text>"
 //! ```
 
 use serde_json::Value;
@@ -37,7 +38,7 @@ pub mod test_commit;
 pub mod words;
 pub mod worker_boundary;
 
-/// Why a hook refuses: the line of docs/design/lines.md it holds, the part of the input that
+/// Why a hook refuses: the line of `crate::lines` it holds, the part of the input that
 /// matched, and the reason with what to do instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
@@ -71,8 +72,9 @@ impl Refusal {
     /// The line a refusal by hook `name` prints.
     pub fn message(&self, name: &str) -> String {
         format!(
-            "makiba: refused by hook {name} (line {} in docs/design/lines.md): {}. Matched: \"{}\"",
+            "makiba: refused by hook {name} (line {}: {}): {}. Matched: \"{}\"",
             self.line,
+            crate::lines::statement(self.line),
             self.reason.trim_end_matches('.'),
             shown(&self.matched, self.key.as_deref())
         )

@@ -641,7 +641,7 @@ EOF
   else
     say "  the review's reason, whole (Issue 280: it lists the commands the reader ran; this list tunes the recognizer):"
     printf '%s\n' "$reason" | sed 's/^/    | /' | tee -a "${RESULT:-/dev/null}"
-    fd "$name" FAIL "verdict $verdict, reader $reader, round $round; the whole reason is in the results file above" "read the reason above: a reader that opened none of the change's files names the commands it ran there; fix the recognizer (docs/design/lines.md L-K10, src/daemon/review.rs) or the reader's setup, then run the line again"
+    fd "$name" FAIL "verdict $verdict, reader $reader, round $round; the whole reason is in the results file above" "read the reason above: a reader that opened none of the change's files names the commands it ran there; fix the recognizer in src/daemon/review.rs (line L-K10: A worker's review by a second reader goes through its gate, a bounded number of times.) or the reader's setup, then run the line again"
   fi
 }
 
