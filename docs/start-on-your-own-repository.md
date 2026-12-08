@@ -70,6 +70,23 @@ Under `Readiness (read only, nothing here is applied)` it also prints what it fo
 
 What it cannot read is printed under `Questions for you (not guessed)`: another lockfile, a fetch no file shows. For a repository where no CI is found it also says, once and in your language, that a second reader reads each change and you say yes (section 5); a repository registered without `setup` gets the same words from the secretary. To see when your workflows start, `setup` reads them; for a repository whose workflows only publish (section 5) it says instead, once and in your language, how a change is checked there; a repository registered without `setup`, or one whose workflows `setup` could not read, gets those words from the secretary. It then asks `Apply 1 to <n>? [y/N]` once (`Apply 1? [y/N]` for a single item); with nothing to propose it prints `Nothing to apply.` and asks nothing. Only `y` or `yes` applies, and nothing is applied otherwise; what is applied is applied all together or not at all. The proposal is also kept: a screen that shows it can approve exactly what it shows, until you prepare the repository again or a setting it sets changes. Run it again at any time: it proposes only what is missing. To add a host it did not find, set the project's whole list again: `makiba config get network_hosts --project <slug>` prints the current list. Then type `makiba config set network_hosts --project <slug> <hosts>`, with `<hosts>` the current list plus the new host, comma-separated.
 
+**How much you want to be asked.** A makiba newer than 0.5.0 then asks this once for the project, in your language. Type one number:
+
+1. About every change: nothing lands until you say yes.
+2. Only when makiba needs you (recommended): a change that passes CI and makiba's checks lands by itself. You are asked about the rest, and some of it you merge in the GitHub web UI, such as most edits of existing tests.
+3. As little as possible: as 2, and more edits of everyday tests land by themselves. makiba lists them for you to look at later.
+
+With each of them you still approve every range and answer what waits for you (section 8), and in a repository without CI every change comes to you (section 5). Anything but 1, 2 or 3 chooses nothing, and the next `makiba setup` asks again. For a new project the choice takes effect when the first fetch is done. A proposal you approve on your screen does not ask it: run `makiba setup <OWNER/NAME>` afterwards.
+
+To change it later, set both lines; choice 1 is `human` and `stable`, 2 is `acceptance` and `stable`, 3 is `acceptance` and `early`:
+
+```sh
+makiba config set merge_approval_mode <human or acceptance> --project <slug>
+makiba config set phase <stable or early> --project <slug>
+```
+
+Choices 2 and 3 ask you less once the repository has the file `.github/trust-paths`: without it, every design that waits for approval and every edit of an existing test still comes to you. Where it is missing, `setup` prints a link to GitHub's page for a new file, filled in, and you commit it there; `setup` itself writes nothing into your repository. In that file, list the paths you always want to be asked about, one on each line, a folder ending with `/`; a line that starts with `#` is a comment. You can add the file by hand at any time.
+
 **Wait for the first fetch.** After your yes, `makibad` clones the repository in the background, and registers the project only once the clone is done. Until then `makiba status` has no line for it (`projects: none registered`, if it is your first), and `makiba project <slug> <OWNER/NAME>` is refused with `conflict: project <slug> is being fetched already`, which says that the fetch is still under way. Wait before you go on. The fetch is done when `makiba status` shows, under `projects:`, a line that starts with `<slug>: <OWNER/NAME> (default branch`. If it fails, that line does not come and `makibad` tells the secretary why. Ask the secretary, mend the cause, and type `makiba project <slug> <OWNER/NAME>` to fetch again.
 
 `setup` leaves three things to you, on GitHub and in makiba.
@@ -155,7 +172,7 @@ Tell the secretary in plain words what you want done in `<OWNER/NAME>`. It write
 makiba range approve <id>
 ```
 
-It prints the range and `makibad`'s newest reading of it: each Issue, admitted or left out with the reason, in the order they would go in. It also prints the merge approval mode, then asks `Approve range <id>? [y/N]`. It also prints whether the range was proposed with `--design-first` (section 8). The mode is `human` unless `makibad` was started with `MAKIBA_MERGE_APPROVAL_MODE=acceptance`. A makiba newer than 0.4.0 also takes a mode per project, which wins over that: `makiba config set merge_approval_mode human|acceptance --project <slug>`. Under `human` you approve every merge (section 8). Under `acceptance` a pull request the gate passes without a warning lands without you.
+It prints the range and `makibad`'s newest reading of it: each Issue, admitted or left out with the reason, in the order they would go in. It also prints the merge approval mode, then asks `Approve range <id>? [y/N]`. It also prints whether the range was proposed with `--design-first` (section 8). The mode is `human` unless `makibad` was started with `MAKIBA_MERGE_APPROVAL_MODE=acceptance`. A makiba newer than 0.4.0 also takes a mode per project, which wins over that: `makiba config set merge_approval_mode human|acceptance --project <slug>`, or your answer in `makiba setup` (section 4). Under `human` you approve every merge (section 8). Under `acceptance` a pull request the gate passes without a warning lands without you.
 
 From then on `makibad` starts a worker for each Issue as a slot frees. Each worker's pull request is reviewed, pushed and landed through the gate, and the secretary tells you what landed.
 

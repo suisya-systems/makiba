@@ -5788,6 +5788,104 @@ fn setup_asked_read(w: &StateWriter, args: &Value) -> Result<Value, DoorError> {
     }
 }
 
+/// The answer `v` names to how much the person is asked (Issue 1726), as `setup::ASKING` holds it.
+fn asking_of(v: &Value) -> Option<(&'static str, &'static str, &'static str)> {
+    super::setup::ASKING
+        .into_iter()
+        .find(|(name, ..)| *v == json!(name))
+}
+
+/// Set the project's `settings`, what an answer stands for, as `config set` does.
+fn set_asking(
+    w: &StateWriter,
+    actor: &str,
+    project: &str,
+    settings: &[(&str, &str)],
+) -> crate::db::Result<()> {
+    for (key, value) in settings {
+        w.append_event(&NewEvent {
+            kind: "config_set",
+            actor: Some(actor),
+            payload: Some(&json!({"project": project, "key": key, "value": value})),
+            ..Default::default()
+        })?;
+        let body = format!("The person set {key} of project {project} to {value:?}.");
+        person_act(w, None, &body)?;
+    }
+    Ok(())
+}
+
+/// At the registration of `repo` as project `slug`: while its `merge_approval_mode` was never set,
+/// set what the person last answered in `setup` for this repository under this name. The answer is
+/// in the `project` command `setup` recorded; only one the person's key sent and the door took counts, whatever
+/// another's request holds. A fetch that failed keeps it for the next. A phase the person set since
+/// the answer stays.
+pub(super) fn set_kept_asking(w: &StateWriter, slug: &str, repo: &str) -> crate::db::Result<()> {
+    if super::language::get(w.conn(), slug, super::gate::MODE_KEY)?.is_some() {
+        return Ok(());
+    }
+    let person = crate::spec::AGENT_PERSON;
+    let sent: Vec<(i64, String)> = {
+        let mut q = w.conn().prepare(
+            "SELECT id, args_json FROM commands WHERE verb = 'project' AND actor = ?1
+             ORDER BY id DESC",
+        )?;
+        q.query_map([person], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let mut answer = None;
+    for (id, args) in sent {
+        let a: Value = serde_json::from_str(&args).unwrap_or_default();
+        let here =
+            a["slug"] == json!(slug) && super::setup::text(&a, "repo").eq_ignore_ascii_case(repo);
+        let Some(found) = asking_of(&a["asking"]).filter(|_| here) else {
+            continue;
+        };
+        // Both a request the door refused and a fetch that failed end `failed`: only the event of
+        // its receipt tells them apart.
+        let accepted: bool = w.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'command_received'
+               AND json_extract(payload_json, '$.command_id') = ?1
+               AND json_extract(payload_json, '$.status') = 'accepted')",
+            [id],
+            |r| r.get(0),
+        )?;
+        if accepted {
+            answer = Some((found, a["read"].clone()));
+            break;
+        }
+    }
+    let Some(((_, mode, phase), read)) = answer else {
+        return Ok(());
+    };
+    let mut settings = vec![(super::gate::MODE_KEY, mode)];
+    if !phase_set_since(w.conn(), slug, &read)? {
+        settings.push((PHASE_KEY, phase));
+    }
+    set_asking(w, person, slug, &settings)
+}
+
+/// Whether the phase of `project` was set after the setup read `read` was kept; with no read, at
+/// any time.
+fn phase_set_since(conn: &Connection, project: &str, read: &Value) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'config_set' AND id > ?1
+           AND json_extract(payload_json, '$.project') = ?2
+           AND json_extract(payload_json, '$.key') = ?3)",
+        params![read.as_i64().unwrap_or_default(), project, PHASE_KEY],
+        |r| r.get(0),
+    )
+}
+
+/// Whether the person set how much they are asked on `project` while `setup` asked: its mode, or
+/// its phase since the read `read` was kept.
+fn asking_changed(conn: &Connection, project: &str, read: &Value) -> rusqlite::Result<bool> {
+    Ok(
+        super::language::get(conn, project, super::gate::MODE_KEY)?.is_some()
+            || phase_set_since(conn, project, read)?,
+    )
+}
+
 /// The door's `setup` (the person's alone: no other role lists the verb), in its transaction:
 /// `propose` keeps a record and answers its read number, `show` answers a current one, `apply`
 /// sets what it holds. An error rolls all of it back.
@@ -5804,7 +5902,8 @@ fn setup_verb(w: &StateWriter, actor: &str, args: &Value) -> Response {
     match super::setup::text(args, "action") {
         "propose" => {
             let read = event("setup_proposed", &setup_checked(args)?)?;
-            Ok(json!({"read": read}))
+            // Issue 1726: this door takes `asking` at `apply`. A command asks only a door that does.
+            Ok(json!({"read": read, "asking": true}))
         }
         "show" => setup_asked_read(w, args),
         "apply" => {
@@ -5813,7 +5912,19 @@ fn setup_verb(w: &StateWriter, actor: &str, args: &Value) -> Response {
                 super::setup::text(&record, "repo"),
                 super::setup::text(&record, "slug"),
             );
-            if super::setup::item_lines(&record).is_empty() {
+            let asking = match &args["asking"] {
+                Value::Null => None,
+                v => Some(asking_of(v).ok_or_else(|| usage("no such asking"))?),
+            };
+            if asking.is_some()
+                && asking_changed(w.conn(), slug, &record["read"]).map_err(internal)?
+            {
+                let why = "how much you are asked was set since this setup began; nothing set";
+                return Err(refuse(ErrorKind::Conflict, why, ""));
+            }
+            // A project name still to be chosen has nothing to set it on.
+            if super::setup::item_lines(&record).is_empty() && (asking.is_none() || slug.is_empty())
+            {
                 return Err(refuse(ErrorKind::Conflict, "nothing to apply", ""));
             }
             let set = |key: &str, project: Option<&str>, value: String, had: &str| {
@@ -5839,9 +5950,17 @@ fn setup_verb(w: &StateWriter, actor: &str, args: &Value) -> Response {
                 )?);
                 // The `project` command `makibad`'s fetch pass carries out.
                 let ci_reported = record["ci_reported"] == json!(true);
-                let request = json!({"slug": slug, "repo": repo, "ci_reported": ci_reported});
+                let mut request = json!({"slug": slug, "repo": repo, "ci_reported": ci_reported});
+                // Issue 1726: set once the project is registered (`set_kept_asking`).
+                if let Some((name, ..)) = asking {
+                    request["asking"] = name.into();
+                    request["read"] = record["read"].clone();
+                }
                 insert_command(w, actor, "project", &request, None, "accepted", &accepted)
                     .ok_or_else(|| internal("the project command was not recorded"))?;
+            } else if let Some((_, mode, phase)) = asking {
+                let settings = [(super::gate::MODE_KEY, mode), (PHASE_KEY, phase)];
+                set_asking(w, actor, slug, &settings).map_err(internal)?;
             }
             let new = super::setup::new_hosts(&record);
             if !new.is_empty() {

@@ -29,6 +29,10 @@
 //! - The secretary may ask `makibad` to prepare (`project` with `prepare`, Issue 1584): it reads
 //!   with [`read_proposal`] and keeps the proposal. What only a shell would have said of CI goes
 //!   with it (`ci_words`).
+//! - How much the person wants to be asked (Issue 1726) is asked once, in the person's language,
+//!   by `setup` itself while the project's `merge_approval_mode` is not set: [`ASKING`]. Only an
+//!   answer typed there sets it, with what is applied; a project this registers takes it when its
+//!   first fetch is done.
 //! - Only `y` or `yes` applies, or `--read <n> --yes`. The door applies the whole read in one
 //!   transaction: the values come from the record, each setting with `expect`, the
 //!   value it was read as, and anything refused leaves nothing applied.
@@ -272,6 +276,14 @@ fn gh_error(e: GhError) -> String {
     }
 }
 
+/// How much the person is asked (Issue 1726), by the number they type: the name, and the project
+/// settings `merge_approval_mode` and `phase` it stands for. A screen's settings use the same.
+pub(super) const ASKING: [(&str, &str, &str); 3] = [
+    ("every", "human", "stable"),
+    ("flagged", "acceptance", "stable"),
+    ("fewest", "acceptance", "early"),
+];
+
 const WORKFLOWS: &str = ".github/workflows/";
 const ACCEPTANCE_CHECK: &str = ".github/acceptance-check";
 /// What a test-first pull request needs of CI when no acceptance check lets it through.
@@ -299,6 +311,8 @@ struct Ready {
     publishes: bool,
     /// A workflow could not be read, so whether they only publish is not known.
     unread: bool,
+    /// `.github/trust-paths` is listed, or may be there past a list cut short.
+    trust_list: bool,
 }
 
 /// A required check was read. A read of the checks that failed is its own question and does not
@@ -572,6 +586,7 @@ fn read_github(
         whole,
         publishes: publishes == Some(true),
         unread: publishes.is_none(),
+        trust_list: !whole || files.contains(&super::design_approval::TRUST_FILE),
     };
     for p in files {
         let name = file_name(p);
@@ -769,10 +784,14 @@ fn apply(
     slug: Option<&str>,
     read: i64,
     count: usize,
+    asking: Option<&str>,
     door: &mut dyn FnMut(&str, Value) -> Result<Value, Failure>,
     out: &mut dyn Write,
 ) -> Result<(), Failure> {
     let mut args = json!({"action": "apply", "repo": repo, "read": read});
+    if let Some(a) = asking {
+        args["asking"] = a.into();
+    }
     if let Some(s) = slug {
         args["slug"] = s.into();
     }
@@ -823,7 +842,7 @@ pub fn apply_read(
     } else if !asked(report, items.len(), input, out)? {
         return Ok(());
     }
-    apply(repo, Some(slug), read, items.len(), door, out)
+    apply(repo, Some(slug), read, items.len(), None, door, out)
 }
 
 /// What [`read_proposal`] read: the proposal as it is kept, and what only the report says.
@@ -833,6 +852,11 @@ pub(super) struct Reading {
     /// says it.
     pub ci_words: Option<&'static str>,
     branch: String,
+    /// The person's language, and whether how much they are asked is still to be chosen (Issue
+    /// 1726).
+    lang: String,
+    choose: bool,
+    trust_list: bool,
     refused: BTreeMap<String, (String, String)>,
     ready: Vec<String>,
     questions: Vec<String>,
@@ -957,6 +981,7 @@ pub(super) fn read_proposal(
     } else {
         ready.no_ci().then_some("no_ci")
     };
+    let trust_list = ready.trust_list;
     let (ready, ready_questions) = ready_lines(&branch, &ready, say, goals);
     questions.extend(ready_questions);
 
@@ -998,6 +1023,18 @@ pub(super) fn read_proposal(
         record,
         ci_words,
         branch,
+        lang: status["conversation_language"]
+            .as_str()
+            .unwrap_or("en")
+            .to_string(),
+        choose: chosen.as_ref().is_some_and(|(s, _)| {
+            !status["projects"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|p| p["slug"] == json!(s) && p["merge_approval_mode_set"].is_string())
+        }),
+        trust_list,
         refused: hosts.refused,
         ready,
         questions,
@@ -1018,14 +1055,21 @@ pub fn run(
         record,
         ci_words: _,
         branch,
+        lang,
+        choose,
+        trust_list,
         refused,
         ready,
         questions,
     } = read_proposal(repo, slug, gh, door, &AtomicBool::new(false))?;
     let items = item_lines(&record);
+    let register = record["register"] == json!(true);
     let mut args = record;
     args["action"] = "propose".into();
-    let read = door("setup", args)?["read"]
+    let kept = door("setup", args)?;
+    // A door of an older makibad takes no answer, so it is not asked for.
+    let choose = choose && kept["asking"] == json!(true);
+    let read = kept["read"]
         .as_i64()
         .ok_or_else(|| (ErrorKind::Internal, "the door gave no read number".into()))?;
 
@@ -1059,12 +1103,76 @@ pub fn run(
     if items.is_empty() {
         let _ = out.write_all(shown_lines(&text).as_bytes());
         let _ = out.flush();
+    } else if !asked(text, items.len(), input, out)? {
         return Ok(());
     }
-    if !asked(text, items.len(), input, out)? {
+    let words = crate::words::Words::new(&lang);
+    let asking = if choose {
+        ask_asking(&words, input, out)?
+    } else {
+        None
+    };
+    if items.is_empty() && asking.is_none() {
         return Ok(());
     }
-    apply(repo, None, read, items.len(), door, out)
+    apply(repo, None, read, items.len(), asking, door, out)?;
+    if let Some(name) = asking {
+        let when = if register {
+            "asking.later"
+        } else {
+            "asking.set"
+        };
+        let _ = writeln!(out, "{}", words.get(when));
+        if name != ASKING[0].0 && !trust_list {
+            let link = trust_link(repo, &branch);
+            let _ = writeln!(out, "{}\n{link}", words.get("asking.trust_list"));
+        }
+    }
+    Ok(())
+}
+
+/// Ask how much the person wants to be asked: the name of the answer in [`ASKING`], None for any
+/// other answer. A question that cannot be shown is an error, and nothing is applied.
+fn ask_asking(
+    words: &crate::words::Words,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<Option<&'static str>, Failure> {
+    let mut text = format!("\n{}\n", words.get("asking.question"));
+    for (i, (name, ..)) in ASKING.iter().enumerate() {
+        let said = words.get(&format!("asking.{name}"));
+        text.push_str(&format!("{}. {said}\n", i + 1));
+    }
+    text.push_str(&format!("{} ", words.get("asking.type")));
+    show(&text, out)?;
+    let mut answer = String::new();
+    let typed = match input.read_line(&mut answer) {
+        Ok(_) => answer.trim(),
+        Err(_) => "",
+    };
+    let name = ASKING
+        .iter()
+        .enumerate()
+        .find(|(i, _)| typed == (i + 1).to_string())
+        .map(|(_, (name, ..))| *name);
+    if name.is_none() {
+        let _ = writeln!(out, "\n{}", words.get("asking.unset"));
+    }
+    Ok(name)
+}
+
+/// GitHub's page for a new file, filled in with a trust list that names no path: the person
+/// commits it there. `setup` writes nothing into the repository.
+fn trust_link(repo: &str, branch: &str) -> String {
+    let enc = |s: &str| path_part(s).replace('/', "%2F");
+    let start = "# makiba always asks the person about a design that changes a path listed here.\n\
+                 # One path on each line; a folder ends with /\n";
+    format!(
+        "https://github.com/{repo}/new/{}?filename={}&value={}",
+        path_part(branch),
+        enc(super::design_approval::TRUST_FILE),
+        enc(start)
+    )
 }
 
 #[cfg(test)]
