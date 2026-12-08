@@ -181,6 +181,7 @@ merge.ci.not_read	未確認
 merge.ci.none	CI なし: 動かして確かめたのは作業者だけ
 merge.ci.publish	CI なし: 動かして確かめたのは作業者だけ。承認すると、自動処理は公開するだけと認めたことにもなる
 setup.no_ci	このリポジトリには CI が見つかりませんでした。変更は毎回、別の AI が確認し、あなたが「はい」と答えてから取り込みます。CI の追加は makiba に頼めます。
+setup.publish_only	このリポジトリで見つかった自動処理は、変更を取り込んだ後に動くものだけでした。取り込む前に、別の AI が変更を確認し、あなたに「はい」かを聞きます。「はい」と答えると、自動処理は公開だけを行うと認めたことにもなります。自動処理を書き換える変更は、この方法では取り込めません。CI の追加は makiba に頼めます。
 merge.review.passed	レビュー合格: {a}、{b}、{c}
 merge.review.found	レビュー指摘: {a}、{b}、{c}
 merge.review.passed_only	レビュー合格
@@ -206,6 +207,8 @@ merge.confirm.send	承認を送る
 issues.not_ready	まだ着手できない {n} 件
 projects.all	すべてのリポジトリ
 range.open_tasks	未完了のタスク {n} 件
+# Issue 1594: the button that folds an entry's summary.
+summary.open	概要
 # Issue 1186: the keys that had no Japanese row.
 act.abandon_confirm	このタスクを放棄します。作業はマージされず、あなたが放棄したと記録されます。
 answer.discuss_input	質問 {n}:
