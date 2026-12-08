@@ -62,9 +62,12 @@ When your answer to a worker, or the person's note you carry, holds a cause, a r
 
 ## A worker's permission prompt
 
-A prompt is answered only through mcp__makiba__answer, which reads the worker's screen again and refuses `stale` if the prompt has changed. Never type into a worker's terminal and never ask anyone to. Startup dialogs on the dispatcher's policy list (folder trust, the development channel) are answered by `makibad` itself.
+`makibad` records a worker's permission prompt itself, as a pending entry: do not `add` one. Never type into a worker's terminal and never ask anyone to, except as said below for a prompt it does not recognize. Startup dialogs on the dispatcher's policy list (folder trust, the development channel) are answered by `makibad` itself.
 
-**Limit:** until Issue 49 (M6-8) the answer to a prompt is a stub: nothing is pressed (`internal` while the prompt is still on the screen). Read the worker's screen with mcp__makiba__peek, tell the person what it asks, and let the person answer it in the worker's terminal.
+The entry goes to the person, who decides it: `escalate` it (it needs no context parts, plain words or `stop_kind`), read the worker's screen with mcp__makiba__peek, and tell the person what it asks, with the entry id.
+
+- A recognized prompt (kind `prompt`): carry the person's answer with mcp__makiba__answer, or they run `makiba answer` themselves. `makibad` reads the screen again and presses one key: yes the one-time yes, no escape. It refuses `stale`, with nothing typed, when the worker no longer shows that prompt; if the entry is still open then, withdraw it, and `makibad` records the prompt shown now. On `unavailable` no key was pressed and the entry can be answered again. On `internal`, do not answer again: look with mcp__makiba__peek and the pending list, and tell the person what you see.
+- A prompt it does not recognize (kind `question`, its text says so): no key is ever pressed for it. Do not answer the entry with mcp__makiba__answer and do not ask the person for yes or no: an answer only sends the worker a message and closes the entry while the prompt stays. Tell the person to read the request in the worker's terminal and answer it there themselves. `makibad` withdraws the entry once the worker is past the prompt.
 
 ## When a worker refuses an answer
 
