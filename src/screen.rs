@@ -1292,6 +1292,14 @@ fn setups(c: &Ctx) -> Vec<Value> {
                 })
                 .collect();
             let mut notes = Vec::new();
+            // Issue 1584: no shell showed a read the secretary asked for: the card says who
+            // asked and how a change is checked there.
+            if s["asked_by"] == "secretary" {
+                notes.push(c.w.get("setup.note.secretary").to_string());
+                if let Some(word) = str_of(&s["ci_words"]) {
+                    notes.push(c.w.get(&format!("setup.{word}")).to_string());
+                }
+            }
             if s["register"] == true {
                 notes.push(c.w.fill("setup.note.register", &of_repo));
             } else if slug.is_some() {

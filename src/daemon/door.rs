@@ -18,8 +18,8 @@ use crate::cli::LINE_MAX;
 use crate::db::writer::{NewEvent, RunUpsert, StateWriter};
 use crate::pending::PendingContext;
 use crate::spec::{
-    DoorError, ErrorKind, KIND_REPORT_DONE, KIND_RUN_CLOSED, Role, Verb, close_command,
-    worker_agent_id,
+    AGENT_SECRETARY, DoorError, ErrorKind, KIND_REPORT_DONE, KIND_RUN_CLOSED, Role, Verb,
+    close_command, worker_agent_id,
 };
 use crate::transport::{self, Published, Stream};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -1005,6 +1005,9 @@ fn record(
     // `dispatch`, `close`, `push` and `update` return at `accepted` and finish later (spec section 5.2); a
     // close of a run closed already is `done` again.
     let status = match (verb, r) {
+        // Issue 1584: a request to prepare is finished here; its work is the command `setup`.
+        // Never `accepted` as a `project`, which the fetch pass clones and registers.
+        ("project", Ok(_)) if args["prepare"] == json!(true) => status_of(r),
         ("dispatch" | "project", Ok(_)) => Some("accepted"),
         ("close", Ok(v)) if v.get("closed").is_none() => Some("accepted"),
         // `makibad`'s secretary pass carries a renewal out (Issue 46).
@@ -1067,12 +1070,17 @@ fn run(
         Verb::Pr => pr(w, args, base_merge),
         Verb::Note => note(w, actor, args),
         Verb::Push => push(w, args),
-        Verb::Project => {
-            let slug = str_arg(args, "slug")?;
-            plain_name("slug", slug)?;
-            let hosts = args.get("hosts").and_then(Value::as_str);
-            super::project::accept(w, role, actor, slug, str_arg(args, "repo")?, hosts)
-        }
+        Verb::Project => match args.get("prepare") {
+            None | Some(Value::Bool(false)) => {
+                let slug = str_arg(args, "slug")?;
+                plain_name("slug", slug)?;
+                let hosts = args.get("hosts").and_then(Value::as_str);
+                super::project::accept(w, role, actor, slug, str_arg(args, "repo")?, hosts)
+            }
+            Some(Value::Bool(true)) => setup_request(w, role, actor, args),
+            // A "true" in quotes, or a null, must never fall through to a registration.
+            Some(_) => Err(usage("prepare is true or false")),
+        },
         Verb::Update => update(w, args),
         Verb::Range => super::belt::range(w, actor, role, args),
         Verb::Review => review_allowance(w, actor, args),
@@ -5335,15 +5343,26 @@ const SETUP_NOTES: &[&str] = &[
 /// The newest proposal of each repository (compared ignoring case) that no `setup_applied` names,
 /// oldest first. Each is its record with `read`, its event's id.
 fn setup_kept(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
-    let mut q = conn
-        .prepare("SELECT id, payload_json FROM events WHERE kind = 'setup_proposed' ORDER BY id")?;
-    let rows = q.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    let mut q = conn.prepare(
+        "SELECT id, payload_json, actor FROM events WHERE kind = 'setup_proposed' ORDER BY id",
+    )?;
+    let rows = q.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+        ))
+    })?;
     let mut newest: std::collections::BTreeMap<String, (i64, Value)> =
         std::collections::BTreeMap::new();
     for row in rows {
-        let (id, payload) = row?;
+        let (id, payload, actor) = row?;
         let mut record: Value = serde_json::from_str(&payload).unwrap_or_default();
         record["read"] = id.into();
+        // Issue 1584: the secretary asked for this read, so no shell showed it.
+        if actor.as_deref() == Some(AGENT_SECRETARY) {
+            record["asked_by"] = AGENT_SECRETARY.into();
+        }
         newest.insert(
             super::setup::text(&record, "repo").to_ascii_lowercase(),
             (id, record),
@@ -5434,7 +5453,7 @@ pub fn setups(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
 
 /// The record a `propose` keeps, built from the fields it knows, each checked: what `apply` writes
 /// comes from it alone, and repository text in it is escaped.
-fn setup_checked(args: &Value) -> Result<Value, DoorError> {
+pub(super) fn setup_checked(args: &Value) -> Result<Value, DoorError> {
     let bad = |what: &str| usage(format!("setup propose: {what}"));
     let repo = super::setup::text(args, "repo");
     if super::project::parse_repo(repo).is_none() {
@@ -5485,7 +5504,7 @@ fn setup_checked(args: &Value) -> Result<Value, DoorError> {
         }
         notes.push(note);
     }
-    Ok(json!({
+    let mut record = json!({
         "repo": repo,
         "slug": slug,
         "slug_why": args["slug_why"].as_str().map(super::setup::shown),
@@ -5496,7 +5515,73 @@ fn setup_checked(args: &Value) -> Result<Value, DoorError> {
         "hosts_read": super::setup::shown(super::setup::text(args, "hosts_read")),
         "hosts": hosts,
         "notes": notes,
-    }))
+    });
+    if let Some(w @ ("no_ci" | "publish_only")) = args["ci_words"].as_str() {
+        record["ci_words"] = w.into();
+    }
+    Ok(record)
+}
+
+/// Issue 1584: the door's half of the secretary's `project` with `prepare`: refuse at once, or
+/// record the command `setup`, `accepted`, which `makibad`'s project pass carries out. The
+/// `project` request itself is recorded `done`: nothing here is a registration.
+fn setup_request(w: &StateWriter, role: Role, actor: &str, args: &Value) -> Response {
+    if role != Role::Secretary {
+        return Err(refuse(
+            ErrorKind::Denied,
+            "only the secretary asks for a preparation",
+            "the person prepares a repository with makiba setup",
+        ));
+    }
+    let repo = str_arg(args, "repo")?;
+    if super::project::parse_repo(repo).is_none() {
+        return Err(usage(format!(
+            "repo is OWNER/NAME of a GitHub repository, not {repo:?}"
+        )));
+    }
+    if !args["hosts"].is_null() {
+        return Err(usage("a preparation takes no hosts: makibad reads them"));
+    }
+    let slug = match &args["slug"] {
+        Value::Null => None,
+        _ => Some(str_arg(args, "slug")?),
+    };
+    if let Some(s) = slug {
+        plain_name("slug", s)?;
+    }
+    let under_way: bool = w
+        .conn()
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM commands WHERE verb = 'setup' AND status = 'accepted'
+                              AND lower(json_extract(args_json, '$.repo')) = lower(?1))",
+            [repo],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if under_way {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!("{repo} is being prepared already"),
+            "wait for the notice that it is ready",
+        ));
+    }
+    let answer = json!({"repo": repo, "slug": slug, "status": "accepted"});
+    let request = json!({"repo": repo, "slug": slug});
+    let accepted: Response = Ok(answer.clone());
+    insert_command(w, actor, "setup", &request, None, "accepted", &accepted)
+        .ok_or_else(|| internal("the setup command was not recorded"))?;
+    Ok(answer)
+}
+
+/// Keep the checked proposal `record` that `makibad` read at the secretary's request: its read
+/// number.
+pub(super) fn keep_asked_setup(w: &StateWriter, record: &Value) -> crate::db::Result<i64> {
+    w.append_event(&NewEvent {
+        kind: "setup_proposed",
+        actor: Some(AGENT_SECRETARY),
+        payload: Some(record),
+        ..Default::default()
+    })
 }
 
 /// The kept proposal `read` of the request's repository: `stale` when it is not the current one,
@@ -11392,9 +11477,13 @@ fn tool(v: Verb) -> Value {
             &["task", "topic", "text"],
         ),
         Verb::Project => (
-            "Register a project and have makibad clone its GitHub repository, or fetch it and fast-forward its default branch when the clone exists. repo is OWNER/NAME only. Answers accepted; a notice says when it is done or why it failed. Dispatch into the project after that notice.",
-            Map::from_iter([("slug".into(), text.clone()), ("repo".into(), text.clone())]),
-            &["slug", "repo"],
+            "Register a project and have makibad clone its GitHub repository, or fetch it and fast-forward its default branch when the clone exists (slug and repo). repo is OWNER/NAME only. Answers accepted; a notice says when it is done or why it failed. Dispatch into the project after that notice. With prepare true instead: have makibad read the repository, of any owner, and put up a proposal for the person to approve on the screen; slug is then optional (a name the person chose). It sets, copies and registers nothing, and only the person approves it; a notice says when it is ready or why it failed. Use it whenever the person asks to set up or prepare a repository.",
+            Map::from_iter([
+                ("slug".into(), text.clone()),
+                ("repo".into(), text.clone()),
+                ("prepare".into(), json!({"type": "boolean"})),
+            ]),
+            &["repo"],
         ),
         Verb::Candidate => (
             "Record the person's decision on a skill candidate: makibad writes status (approved, rejected, deferred, or merged-into-<skill> for into-<skill>), decided (today) and reason into the open entry of pattern (pending or deferred) in <knowledge>/skill-candidates.md, changing nothing else. deferred holds a pending entry; it is decided later with one of the other three. reason is one line. An unknown pattern is not_found; a pattern with no open entry, or a deferred entry deferred again, is conflict.",
