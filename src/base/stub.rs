@@ -216,6 +216,7 @@ impl Base for Stub {
             }),
             turn: None,
             alive: true,
+            replaced: false,
             exit_code: None,
         };
         inner.terminals.insert(

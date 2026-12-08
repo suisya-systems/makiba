@@ -705,7 +705,8 @@ fn terminal_of(v: &Value) -> Result<Terminal, BaseError> {
         .map(|c| c as i32);
     // Alive: the program makibad launched runs. A replaced one does not, though the base keeps
     // its terminal live; its exit code is not known.
-    let alive = running(v) && !replaced(v);
+    let replaced = running(v) && replaced(v);
+    let alive = running(v) && !replaced;
     Ok(Terminal {
         id: TerminalRef(id.into()),
         name: text_of(v, "name").unwrap_or(id).into(),
@@ -713,6 +714,7 @@ fn terminal_of(v: &Value) -> Result<Terminal, BaseError> {
         status,
         turn: v.get("turn").and_then(Value::as_u64),
         alive,
+        replaced,
         exit_code,
     })
 }
