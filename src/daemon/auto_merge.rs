@@ -554,10 +554,14 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
         "makibad asked for the merge of {repo}#{pr} at {short} itself: it was told ready for the queue (queue_readiness {}) {minutes} min ago and no merge request for that head came. {answer} https://github.com/{repo}/pull/{pr}",
         text(&auto["readiness"])
     );
-    if task.is_empty() {
-        door::notice_untasked(w, AGENT_SECRETARY, &body)?;
+    let told = if task.is_empty() {
+        door::notice_untasked(w, AGENT_SECRETARY, &body)?
     } else {
-        door::notice(w, AGENT_SECRETARY, task, &body)?;
+        door::notice(w, AGENT_SECRETARY, task, &body)?
+    };
+    // An allowed request asks nothing of the secretary (Issue 1571).
+    if status == "accepted" {
+        super::delivery::hold(w, told)?;
     }
     Ok(())
 }
