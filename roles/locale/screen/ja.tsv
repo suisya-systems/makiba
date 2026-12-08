@@ -226,6 +226,7 @@ gap.missing	欠落: {x}
 hist.blocked	行き詰まりを報告
 list.not_recorded	ほかに一覧にない {n} 件
 pr.checks_passed	CI 通過
+pr.waiting	CI 通過・待機中
 pr.closed_outside	makiba の外で終了
 pr.merged_gate	ゲート経由
 pr.merged_hand	手作業・ゲート外
