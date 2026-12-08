@@ -419,6 +419,18 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Counts of runs, pull requests, CI and stops over a period (Issue 273).
+    /// Read from state.db without makibad.
+    Metrics {
+        /// From this time (a date, or a date and time; UTC unless it says).
+        #[arg(long)]
+        from: Option<String>,
+        /// Before this time.
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// The screen's model, one task's history, or the line of a typed confirmation, as JSON
     /// with an interface version (Issue 939). Read from state.db without makibad; acts on nothing.
     Screen {
@@ -812,6 +824,7 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
         | Command::Status { .. }
         | Command::Events { .. }
         | Command::HolderCost { .. }
+        | Command::Metrics { .. }
         | Command::Screen { .. }
         | Command::Setup { .. }
         | Command::ApprovalKey { .. } => {
