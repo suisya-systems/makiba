@@ -20,7 +20,8 @@
 //! - A repository where no CI is found (Issue 1537), or whose workflows only publish (Issue
 //!   1577), is told once how makiba checks it there: here while no project names it, and the
 //!   `project` this applies carries `ci_reported` (kept with the proposal), so that the first
-//!   registration does not say the words for no CI again.
+//!   registration does not say those words again. Where the file list is cut short or a workflow
+//!   could not be read, it does not carry it (Issue 1596).
 //! - Each run keeps its proposal at the door (`setup_proposed`, Issue 1580): its event id is the
 //!   read number, the newest of a repository replaces the older ones, and applying it
 //!   (`setup_applied`) ends it. The record is the door's (`door::setups`): this module, which the
@@ -293,11 +294,13 @@ struct Ready {
     whole: bool,
     /// The workflows only publish ([`only_publishes`]).
     publishes: bool,
+    /// A workflow could not be read, so whether they only publish is not known.
+    unread: bool,
 }
 
 /// A required check was read. A read of the checks that failed is its own question and does not
 /// count as one.
-fn required(branch: &Readiness) -> bool {
+pub(super) fn required(branch: &Readiness) -> bool {
     matches!(&branch.rules, Ok((n, _)) if !n.is_empty())
         || matches!(&branch.protection, Ok(Protection::Checks(n)) if !n.is_empty())
 }
@@ -311,27 +314,37 @@ impl Ready {
 
 /// Issue 1577: every entry of the file list under the workflows folder is a workflow that starts
 /// only once a change is in, as the merge gate judges it (`gate::publishes_on_push`, Issue 1539),
-/// and there is one. Each is read by the object id the list gave, so a push in between cannot mix
-/// two states; a read that fails, or an entry with no mode or id, is not such a workflow.
-fn only_publishes(
+/// there is one, and no other CI service's file is listed. Each is read by the object id the list
+/// gave, so a push in between cannot mix two states; an entry with no mode or id is not such a
+/// workflow. None when a read fails before one is found that is not: it is not known (Issue 1596).
+pub(super) fn only_publishes(
     entries: &[&Value],
     branch: &str,
-    blob: impl Fn(&str) -> Result<String, String>,
-) -> bool {
-    let under: Vec<(&str, &Value)> = entries
+    mut blob: impl FnMut(&str) -> Result<String, String>,
+) -> Option<bool> {
+    let listed: Vec<(&str, &Value)> = entries
         .iter()
         .filter(|e| e["type"] != json!("tree"))
         .filter_map(|e| Some((e["path"].as_str()?, *e)))
-        .filter(|(p, _)| p.starts_with(WORKFLOWS))
         .collect();
-    !under.is_empty()
-        && under.iter().all(|(path, e)| {
-            is_workflow(path)
-                && matches!(e["mode"].as_str(), Some("100644" | "100755"))
-                && e["sha"].as_str().is_some_and(|sha| {
-                    blob(sha).is_ok_and(|text| super::gate::publishes_on_push(&text, branch))
-                })
-        })
+    let (under, other): (Vec<_>, Vec<_>) = listed
+        .into_iter()
+        .partition(|(p, _)| p.starts_with(WORKFLOWS));
+    if under.is_empty() || other.iter().any(|(p, _)| ci_file(p)) {
+        return Some(false);
+    }
+    for (path, e) in under {
+        if !is_workflow(path) || !matches!(e["mode"].as_str(), Some("100644" | "100755")) {
+            return Some(false);
+        }
+        let Some(sha) = e["sha"].as_str() else {
+            return Some(false);
+        };
+        if !super::gate::publishes_on_push(&blob(sha).ok()?, branch) {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 /// A workflow file: directly under `.github/workflows/`, `.yml` or `.yaml`.
@@ -530,11 +543,8 @@ fn read_github(gh: &str, repo: &str) -> Result<(String, Hosts, Ready), Failure> 
         api(&["api", "-H", "Accept: application/vnd.github.raw", &path])
     });
     let protected = readiness(gh, repo, &branch, &cancel);
-    // Another CI service's file, or a required check, keeps the rules for CI: nothing to read.
-    let other_ci = files
-        .iter()
-        .any(|p| ci_file(p) && !p.starts_with(WORKFLOWS));
-    let publishes = whole && !other_ci && !required(&protected) && {
+    // A required check, as another CI service's file, keeps the rules for CI: nothing to read.
+    let publishes = if whole && !required(&protected) {
         let entries: Vec<&Value> = tree["tree"].as_array().into_iter().flatten().collect();
         only_publishes(&entries, &branch, |sha| {
             let path = format!("repos/{repo}/git/blobs/{}", path_part(sha));
@@ -545,6 +555,8 @@ fn read_github(gh: &str, repo: &str) -> Result<(String, Hosts, Ready), Failure> 
                 &path,
             ])
         })
+    } else {
+        Some(false)
     };
     let ready = Ready {
         branch: protected,
@@ -552,7 +564,8 @@ fn read_github(gh: &str, repo: &str) -> Result<(String, Hosts, Ready), Failure> 
         ci_files: files.iter().any(|p| ci_file(p)),
         check,
         whole,
-        publishes,
+        publishes: publishes == Some(true),
+        unread: publishes.is_none(),
     };
     for p in files {
         let name = file_name(p);
@@ -910,7 +923,7 @@ pub fn run(
             "setup.no_ci"
         })
     });
-    let ci_reported = ready.whole;
+    let ci_reported = ready.whole && !ready.unread;
     let (ready, ready_questions) = ready_lines(&branch, &ready, say, goals);
     questions.extend(ready_questions);
 
