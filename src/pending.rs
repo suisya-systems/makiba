@@ -21,6 +21,7 @@ pub struct PendingContext(Value);
 impl PendingContext {
     /// The fields the getters read.
     pub const FIELDS: &'static [&'static str] = &[
+        "after_prs",
         "again",
         "ahead_issue",
         "approval",
@@ -223,6 +224,16 @@ impl PendingContext {
     /// Why the person must merge it: the cause of a hand-merge request.
     pub fn cause(&self) -> Option<&str> {
         self.str("cause")
+    }
+
+    /// The pull requests a hand-merge request waited for when the gate wrote it (Issue 1574).
+    pub fn after_prs(&self) -> Vec<i64> {
+        self.0["after_prs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_i64)
+            .collect()
     }
 
     /// The refusal of an answer to, or an approval of, the hand-merge request `id`.

@@ -1137,13 +1137,23 @@ fn hand_merges(c: &Ctx) -> Vec<Value> {
                 Some("told") | None => m["reason"].clone(),
                 Some(cause) => json!(c.w.get(&format!("hand.{cause}"))),
             };
+            let mut detail = vec![
+                json!(project),
+                p["task_id"].clone(),
+                json!(c.w.get("hand.title")),
+            ];
+            // Issue 1574: what goes first, in this screen's own language.
+            detail.extend(arr(&m["after"]).iter().filter_map(|a| {
+                let key = if a["after"] == "issue" {
+                    "pr.order.issue"
+                } else {
+                    "pr.order.pr"
+                };
+                Some(json!(c.w.fill(key, &[n(a["number"].as_i64()?)])))
+            }));
             let row = row(
                 title_of(&[&title, &name]),
-                joined(&[
-                    json!(project),
-                    p["task_id"].clone(),
-                    json!(c.w.get("hand.title")),
-                ]),
+                joined(&detail),
                 Some("needs_you"),
                 json!(c.w.get("place.needs_you")),
                 Value::Null,
