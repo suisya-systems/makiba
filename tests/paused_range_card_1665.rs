@@ -118,7 +118,13 @@ impl Org {
 }
 
 fn card(status: &Value, id: i64, lang: &str) -> Value {
-    let m = screen::model(status, NOW_MS, &Words::new(lang));
+    // Alone: the entries of one pull request are one card (Issue 1681).
+    let mut alone = status.clone();
+    alone["pending"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|p| p["id"] == id);
+    let m = screen::model(&alone, NOW_MS, &Words::new(lang));
     m["answers"]["entries"]
         .as_array()
         .unwrap()
