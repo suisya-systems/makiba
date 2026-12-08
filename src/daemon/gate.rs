@@ -1828,6 +1828,11 @@ pub fn diff_stat(
     Ok(lines)
 }
 
+/// Issue 1694: whether the Rust source `text` holds a test item.
+pub(super) fn holds_tests(text: &str) -> bool {
+    !test_items(text).is_empty()
+}
+
 /// A file under a folder `tests`: what the gate reports when a pull request edits it without
 /// declaring it. Unit tests in a Rust source file are read by `unit_tests_edited` (Issue 694).
 pub(crate) fn is_test(path: &str) -> bool {
@@ -2671,25 +2676,55 @@ fn named_for_safety(path: &str) -> bool {
 /// and what the door's lift asks beside it, as one line. The names come from the constants the
 /// judgement reads; a change to a condition changes this text too.
 pub(super) fn everyday_words() -> String {
-    use super::design_approval::{BUILT_IN, TRUST_FILE};
-    let names = |l: &[&str]| format!("`{}`", l.join("`, `"));
     format!(
         "This project is in phase early: you need not ask before you edit an everyday test file. \
 For everyday test files only, this takes the place of a line above that tells you to stop and ask \
 before changing an existing test; a line above that names the file itself still holds, and for \
-every other test file you ask as before. A test file (for unit tests inside a source file: that \
+every other test file you ask as before. {definition} Such an edit goes on, \
+noted, only when your last diff review passed with no Blocker and no Major, CI checked the \
+change, and no declared test of yours was changed by a merge of the base; otherwise the person is \
+asked at the landing. {AFTER_EVERYDAY}",
+        definition = everyday_definition(),
+    )
+}
+
+/// What a new task of any other project is told (Issue 1694): the edit that a diff review by
+/// another model's reader found to check the same.
+pub(super) fn same_checks_words() -> String {
+    format!(
+        "You need not ask before an edit of an existing everyday test file that leaves what it \
+checks as it was: every case, assertion and expected value that ran before still runs and is at \
+least as strict, fixtures included. A changed expected value or word is asked as before. For such \
+edits only, this takes the place of a line above that tells you to stop and ask before changing an \
+existing test; a line above that names the file itself still holds. {definition} Such an edit \
+goes on, noted, only when your last diff review passed with no Blocker and no Major, was read by \
+the other model's program (not a fresh session of your own model), was asked without a note (and \
+your commits hold no `{refactor}` trailer) and answered `SAME-CHECKS: yes`, CI checked the \
+change, you changed no test helper after the test commit, and no declared test of yours was \
+changed by a merge of the base; otherwise the person is asked at the landing. {AFTER_EVERYDAY}",
+        definition = everyday_definition(),
+        refactor = REFACTOR,
+    )
+}
+
+/// What ends both of the paragraphs above.
+const AFTER_EVERYDAY: &str = "If makibad itself approved your design, the push still refuses an \
+edit of an existing test: ask as before. What your rules say about your commits, and about what \
+stays unchanged after the test commit, is as it was.";
+
+/// `everyday_only`'s definition, as the briefs say it.
+fn everyday_definition() -> String {
+    use super::design_approval::{BUILT_IN, TRUST_FILE};
+    let names = |l: &[&str]| format!("`{}`", l.join("`, `"));
+    format!(
+        "A test file (for unit tests inside a source file: that \
 source file) is everyday only when all of this holds: `{TRUST_FILE}` on your base is there, every \
 line of it can be read, and no line of it covers the path; the path is none of, and under none of, \
 {built_in}; it is not test setup (named {setup}, or starting {setup_prefixes}); neither its name \
 nor that of the folder directly under `tests/` that holds it starts with {safety}, or holds \
 `hook`; your change keeps it a regular file (a removed, moved or renamed \
 test is not everyday); and your pull request changes nothing under `.github/`. If one test file \
-you would ask about is not everyday, the person is asked about all of them. Such an edit goes on, \
-noted, only when your last diff review passed with no Blocker and no Major, CI checked the \
-change, and no declared test of yours was changed by a merge of the base; otherwise the person is \
-asked at the landing. If makibad itself approved your design, the push still refuses an edit of \
-an existing test: ask as before. What your rules say about your commits, and about what stays \
-unchanged after the test commit, is as it was.",
+you would ask about is not everyday, the person is asked about all of them.",
         built_in = names(BUILT_IN),
         setup = names(INFRA_NAMES),
         setup_prefixes = names(INFRA_PREFIXES),
