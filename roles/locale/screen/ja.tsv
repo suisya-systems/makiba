@@ -368,7 +368,7 @@ own.merge_sign.if_no	何もマージされません。窓口には、指示が�
 own.merge_sign.if_no_screen	何もマージされません。窓口には、指示がない限りこのバージョンについて改めて尋ねないよう伝えます。
 own.hand.question	{pr} はご自身で GitHub でマージしてください。
 own.hand.if_yes	マージすれば自動で次に進みます。
-own.hand.if_no	何もマージされません。この依頼には回答できません。この変更を取り込まない場合は、窓口に伝えてください。
+own.hand.if_no	この変更を取り込まない場合は、窓口に伝えてください。
 # Issue 1583: the update of makiba.
 update.button	最新リリースに更新
 update.confirm	makiba はいったん終了して起動し直します。進行中の作業は一時中断し、そのあと再開します。

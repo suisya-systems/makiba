@@ -369,7 +369,7 @@ own.merge_sign.if_no	Nothing is merged, and the secretary is told not to ask aga
 own.merge_sign.if_no_screen	Nothing is merged, and the secretary is told not to ask again for this version unless you say so.
 own.hand.question	Please merge {pr} yourself on GitHub.
 own.hand.if_yes	Once merged, work goes on by itself.
-own.hand.if_no	Nothing is merged. This request takes no answer: if you do not want the change, tell the secretary.
+own.hand.if_no	If you do not want this change in, tell the secretary.
 # Issue 1583: the update of makiba.
 update.button	Update to the latest release
 update.confirm	makiba shuts down and starts again. Work in progress pauses, then resumes.
