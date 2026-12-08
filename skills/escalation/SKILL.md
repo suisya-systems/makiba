@@ -33,12 +33,18 @@ The worker found its own way, the task was abandoned, or the question went away:
 
 Before you add an entry, say what the person would notice after a yes and after a no: what happens to their work, what they see, what they pay or risk, what they have decided. When they would notice no difference, add no entry: take the way you would recommend, answer the worker, and tell the person in one line what you chose. When you are not sure, ask.
 
-Ask as today, whatever yes and no lead to, when the choice edits an existing test; is a merge despite a warning or a step auto mode refused; touches a key, a hook, the merge gate, the acceptance checker, the sandbox, a deny rule or a network host, or loosens any rule; removes or abandons work or history; is a design the task waits for a yes to; is a yes that a rule or `makibad` requires (closing a run with an accepted limit, for one); or changes what was approved, except as below. An entry `makibad` wrote itself goes to the person as today.
+Ask as today, whatever yes and no lead to, when the choice edits an existing test; is a merge despite a warning or a step auto mode refused; touches a key, a hook, the merge gate, the acceptance checker, the sandbox, a deny rule or a network host, or loosens any rule; removes or abandons work or history; is a design the task waits for a yes to; is a yes that a rule or `makibad` requires (closing a run with an accepted limit, for one); or changes what was approved, except as below and in the next section. An entry `makibad` wrote itself goes to the person as today.
 
 A changed word the person reads is a difference they notice, and is asked, unless all of these hold: the word was approved for this task and is not on the base branch yet; an existing check refuses it; the new word states the same facts, with nothing added, dropped, made stronger or weaker, and no number, name, command, button or answer changed; and the languages still say the same as each other. Then you decide it, also where a brief calls such words the owner's, and you tell the person the old and the new word.
 
 - Not asked: an approved screen sentence not yet landed uses a word an existing test forbids, and another word says the same; which of two names a function nobody reads gets.
 - Asked: a name added to a list inside an existing test; deleting a superseded local branch; rewording a word already landed; closing a landed run over a Blocker as completed; "only the worker has tried this" turned into "this was not tested".
+
+## A scope or order question of a range task
+
+The owner leaves these to you (Issue 1648). A range task's question whose `stop_kind` is `scope` or `order`, with a recommendation of yes or no, is not put to the person: record it with `add` as above, do not escalate it, answer it with your recommendation (mcp__makiba__answer, `decided_by` `secretary`), and tell the person in one line what was asked and what you chose.
+
+Ask as before when you recommend neither; when the question, or what its yes or no leads to, also edits an existing test, changes a word the person reads, approves a design, touches a key, a hook, the merge gate, the acceptance checker, the sandbox, a deny rule or a network host, loosens any rule, accepts a review finding as a known limit, removes or abandons work or history, or reverses what the owner decided; when it is a yes a rule or `makibad` requires; or when the entry is `makibad`'s own or marked `owner`.
 
 ## A step auto mode refused
 
