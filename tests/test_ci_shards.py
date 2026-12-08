@@ -59,7 +59,9 @@ def test_a_sharded_job_takes_its_slice_from_its_one_list(name):
 def test_a_shard_runs_and_lists_the_same_slice_and_uploads_both(name):
     verdict_job, profile = SHARDED[name]
     suite = named(name, "Suite" if name == "tests-shard" else "Suite on the real base")
-    assert suite["env"] == {"PARTITION": PARTITION}
+    # Eight tests at once in tests-shard (#1593); real-base-shard has it from its `ci` profile.
+    threads = {"NEXTEST_TEST_THREADS": "8"} if name == "tests-shard" else {}
+    assert suite["env"] == {**threads, "PARTITION": PARTITION}
     assert "if" not in suite
     lines = suite["run"].splitlines()
     runs = [line for line in lines if "cargo nextest run" in line]

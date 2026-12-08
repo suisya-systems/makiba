@@ -257,8 +257,11 @@ jobs:
         # each test in a process of its own across all binaries (#642), with the `suite` profile of
         # .config/nextest.toml: the default one with a JUnit report. This shard runs its slice of the
         # tests; the list, taken with the same slice, names every test and which are this shard's.
-        # The files of an earlier run (target/ is cached) are removed first.
+        # The files of an earlier run (target/ is cached) are removed first. Eight tests at once
+        # here, not the profile's one per core, as in real-base (#1593); set by the environment, so
+        # a local run stays as it is.
         env:
+          NEXTEST_TEST_THREADS: "8"
           PARTITION: slice:${{ matrix.shard }}/${{ strategy.job-total }}
         run: |
           dir=target/nextest/suite
