@@ -85,6 +85,7 @@ impl Prompted {
             }),
             turn: Some(1),
             alive: true,
+            replaced: false,
             exit_code: None,
         }
     }

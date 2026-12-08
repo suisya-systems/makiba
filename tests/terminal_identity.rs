@@ -121,6 +121,7 @@ fn secretary(
         }),
         turn,
         alive: exit.is_none(),
+        replaced: false,
         exit_code: exit,
     }
 }

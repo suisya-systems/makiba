@@ -170,6 +170,7 @@ fn terminal(id: &str, state: State, turn: u64, exit: Option<i32>) -> Terminal {
         }),
         turn: Some(turn),
         alive: exit.is_none(),
+        replaced: false,
         exit_code: exit,
     }
 }

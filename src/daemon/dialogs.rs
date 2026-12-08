@@ -605,6 +605,7 @@ mod tests {
                 }),
                 turn: None,
                 alive: true,
+                replaced: false,
                 exit_code: None,
             }
         }
@@ -740,6 +741,7 @@ mod tests {
             }),
             turn: None,
             alive: true,
+            replaced: false,
             exit_code: None,
         };
         let shown = t(
