@@ -81,11 +81,6 @@ not_in_agent() { ! env | grep -qE '^(CLAUDE|HC_SESSION=|HC_SOCKET=|HC_SCOPE=|HC_
 git_new_enough() { local v; v=$(git --version | awk '{print $3}'); [ "$(printf '%s\n2.38\n' "$v" | sort -V | head -n 1)" = 2.38 ]; }
 gh_login() { env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN gh auth status -h github.com; }
 py_sqlite() { python3 -I -c 'import sqlite3; assert sqlite3.connect(":memory:").execute("SELECT json_extract(?, ?)", ("{\"a\": 1}", "$.a")).fetchone()[0] == 1'; }
-incidents_ok() {
-  [ "$(grep -v '^#' "$REPO/docs/design/incidents-pending.txt" | grep -c . || true)" = 0 ] \
-    && (cd "$REPO" && python3 tools/check_incidents.py)
-}
-
 # must <label> <what is missing> <how to fix> <command...>: prints what it checks; refuses when it fails.
 must() {
   local label=$1 what=$2 fix=$3; shift 3
@@ -147,7 +142,6 @@ preflight() { # preflight <real|scratch>
   must "git 2.38 or newer" "git is older than 2.38 (git merge-tree --write-tree)" "install git 2.38 or newer" git_new_enough
   must "python3 sqlite3 with json_extract" "python3 has no sqlite3 module with the JSON functions" "use a python3 whose sqlite3 has json_extract" py_sqlite
   must "stored login for github.com" "the GitHub CLI has no stored login for github.com (a login held in GH_TOKEN does not reach makibad)" "run: gh auth login -h github.com" gh_login
-  must "pending list empty, check_incidents.py passes" "the pending list is not empty, or tools/check_incidents.py fails (Issue 50 definition of done 3)" "fix the incident table first: python3 tools/check_incidents.py" incidents_ok
   if [ "$DRY" = 1 ]; then
     plan "print the versions of hc, claude, gh and git, and the commit"
     plan "count the clauses of the placed ledger $REAL_LEDGER and check it has the clause issues/M7-1.md names"

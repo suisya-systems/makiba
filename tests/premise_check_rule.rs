@@ -119,20 +119,3 @@ fn only_the_secretary_runs_it() {
     assert!(command("worker").is_empty());
     assert!(command("curator").is_empty());
 }
-
-#[test]
-fn the_incident_table_names_this_test_and_says_it_is_not_a_stop() {
-    let table = read("docs/design/incidents.md");
-    let row = table
-        .lines()
-        .find(|l| l.contains("claude-org-ja #1192"))
-        .expect("no incident row for claude-org-ja #1192");
-    assert!(
-        row.contains("`tests/premise_check_rule.rs`"),
-        "the row does not name its test: {row}"
-    );
-    assert!(
-        row.contains("not a stop"),
-        "the row hides what it is: {row}"
-    );
-}

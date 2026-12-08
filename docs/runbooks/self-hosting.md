@@ -23,7 +23,6 @@ Shows (Issue 50, definition of done):
 
 1. The project `makiba` is registered: `makiba status` lists it (`projects:` section). Issue 227 landed; the old read of the `projects` row is no longer needed.
 2. The triage scan returns candidates from makiba's open Issues (the `work_discovery_scanned` event, and `next work:` in `makiba status`).
-3. `tools/check_incidents.py` passes with an empty pending list (a precondition of every stage).
 
 Where the code at this commit has no way to do what the Issue says:
 
@@ -66,10 +65,9 @@ The scripts need the person key, so the person types the lines; that is the one 
 1. A login shell on the host, not inside an agent.
 2. On PATH: `hc`, `claude` (logged in; open it once by hand if unsure), `git` 2.38 or newer, `python3` with its `sqlite3` module and the JSON functions, `gh`, `cargo`. Versions of `hc`, `claude`, `gh` and `git` go into the results file; so does the commit.
 3. The GitHub CLI has a stored login for github.com. `makiba up` removes `GH_TOKEN`, `GITHUB_TOKEN` and their enterprise forms from `makibad`'s environment (spec section 2), so a login held only in such a variable does not reach the clone or the scan. `gh config get git_protocol -h github.com` decides the clone's URL: `ssh` (a key usable with `BatchMode=yes`) or `https` (through `gh auth git-credential`). The rehearsal keeps `GH_CONFIG_DIR` where it is, since the CLI would otherwise look for its login under the scratch `XDG_CONFIG_HOME`.
-4. The pending list `docs/design/incidents-pending.txt` is empty and `tools/check_incidents.py` passes (definition of done 3).
-5. The goal ledger is placed (`makiba:goal-setup`) and has the clause the Issue names (`issues/M7-1.md`, `## Goal clause`). `check` reports a missing ledger and goes on, since the goal verb needs `makibad`, which `register` starts; `register` refuses until it is placed, and `rehearse`, `first-day` and `triage` refuse at once (`switch` keeps the ledger already placed and does not check it, section 11).
-6. For `register` and `triage`: no test seam is set (`MAKIBA_BASE`, `MAKIBA_LAUNCH_AGENT`, `MAKIBA_FAKE_AGENT`, `MAKIBA_DOOR=none`), and the project's folder `~/makiba-repos/makiba` (`$MAKIBA_REPOS_DIR/makiba`) is either absent (`makibad` clones it) or a clone of `suisya-systems/makiba`, on its default branch, with no uncommitted change to tracked files (`makibad` fetches it and fast-forwards that branch, else the command fails with `conflict`).
-7. A code run is not part of this runbook (the dispatched task is a `document` task), so the repository a code run keeps of its own (`<state>/git/<task>`, Issue 241) and the project's own git hooks (Issue 236) are not exercised here; a later `code` dispatch into makiba needs the network list of section 5, and `git` 2.38 or newer for `update`.
+4. The goal ledger is placed (`makiba:goal-setup`) and has the clause the Issue names (`issues/M7-1.md`, `## Goal clause`). `check` reports a missing ledger and goes on, since the goal verb needs `makibad`, which `register` starts; `register` refuses until it is placed, and `rehearse`, `first-day` and `triage` refuse at once (`switch` keeps the ledger already placed and does not check it, section 11).
+5. For `register` and `triage`: no test seam is set (`MAKIBA_BASE`, `MAKIBA_LAUNCH_AGENT`, `MAKIBA_FAKE_AGENT`, `MAKIBA_DOOR=none`), and the project's folder `~/makiba-repos/makiba` (`$MAKIBA_REPOS_DIR/makiba`) is either absent (`makibad` clones it) or a clone of `suisya-systems/makiba`, on its default branch, with no uncommitted change to tracked files (`makibad` fetches it and fast-forwards that branch, else the command fails with `conflict`).
+6. A code run is not part of this runbook (the dispatched task is a `document` task), so the repository a code run keeps of its own (`<state>/git/<task>`, Issue 241) and the project's own git hooks (Issue 236) are not exercised here; a later `code` dispatch into makiba needs the network list of section 5, and `git` 2.38 or newer for `update`.
 
 ## 5. The network list of makiba's workers
 
@@ -116,8 +114,8 @@ The rehearsal moves every one of these into `${TMPDIR:-/tmp}/makiba-rehearsal-XX
 | other failures of `up` | see the table of `docs/runbooks/first-worker.md` section 3 | read `makibad.log` in the state folder |
 | `REFUSED: the ... ledger has no clause G<n>` | the placed ledger does not hold the clause Issue 50 names | place a ledger that has it with `makiba:goal-setup`, then run the line again |
 | `conflict: project makiba is the repository ..., not ...` | the slug is registered to another repository | stop; the owner decides (a slug names one repository) |
-| the `project` command `failed`, `... is a clone of ..., not of suisya-systems/makiba` | precondition 6 | stop; the folder is left as it is |
-| `failed`, `... is on <branch>, not on the default branch` or `has uncommitted changes` | precondition 6 | put the folder on `main` and clean, then run `register` again |
+| the `project` command `failed`, `... is a clone of ..., not of suisya-systems/makiba` | precondition 5 | stop; the folder is left as it is |
+| `failed`, `... is on <branch>, not on the default branch` or `has uncommitted changes` | precondition 5 | put the folder on `main` and clean, then run `register` again |
 | `failed`, `git clone failed: ...` | git's own words: login, network, ssh | precondition 3; `tail` of `makibad.log` |
 | the worker did not report (a stop, a dialog it cannot pass) | see "What only the person can do" | read its screen; `makiba close <task> --abandon` as printed |
 | no scan after the close | a scan for a close ran less than 30 minutes before, or `makibad` is not running | the `last-scan` line says how old the last scan was; `makiba status` |
@@ -152,7 +150,6 @@ Leave this empty until the run.
 
 | Check | Pass / fail / not run | What happened | Issue |
 | --- | --- | --- | --- |
-| Pending list empty, `check_incidents.py` passes (DoD 3) | | | |
 | `allowed_repo_owners` set | | | |
 | `project makiba suisya-systems/makiba --hosts ...` accepted, command done (`action`) | | | |
 | `makiba status` lists the project, with its hosts (DoD 1; `status-lists-project`) | | | |
@@ -262,4 +259,4 @@ makiba status --json
 
 - **Twenty pull requests landed through makiba:** the events of kind `pr_merged` after `N` (`makiba status --json`: `ranges[].items[].place` equal to `landed` shows the same landings per range). **`pr_merged` is written by the PR watch (`followed` in `src/daemon/prwatch.rs`, spec sections 5.6 and 5.8) for a run's current pull request, while no `pr_merged` of it is recorded, when the run is open (`queued`, `in_use`, `review`, `suspended` or `parked`), is a `completed` run of a range, is a task an open design-only run waits for and not `abandoned`, or, unless its pull request was read closed, is a run outside a range `completed` or any run `abandoned` less than a day before.** A landing outside that is not in it: a run outside a range whose pull request merged more than a day after its close, and, before Issue 385, a run closed with `--abandon` whose pull request merged after the last read while it was open (the range tasks r3-299, r3-317 and r3-335 most likely: each merged less than a minute before its close, which the read before Issue 388 did not cover, and the closes were asked for with `--abandon`). The twenty are counted from the `pr_merged` events, each pull request once; a landing with no `pr_merged` event is added by hand, with its pull request number, in `docs/reports/self-hosting-week.md`.
 - **The three events:** an update of the base is a `dispatcher_started` after `N` whose `base_version` differs from the start file's; a renewal of the secretary is `secretary_renewed`; a failed launch is `worker_spawn_failed`. One that has not happened by itself when the count is reached is brought about on purpose (Issue 51) and recorded as such.
-- Incidents met go to `docs/design/incidents.md` and an Issue for their test, as before.
+- A new incident becomes an Issue with its test.
