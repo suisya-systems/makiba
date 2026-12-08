@@ -1452,6 +1452,12 @@ pub struct Verdict {
     /// test: `test_only`, or `refactor_only` (declared and checked by the passed diff review of
     /// the head). Set by the door; `None` on every other path.
     pub without_test: Option<&'static str>,
+    /// Issue 1535: every edited test and changed helper of this head is an everyday test file
+    /// (`everyday_only`), and no declared test is held as a merge of the base's; the door decides
+    /// what it means under the project's phase.
+    pub everyday: bool,
+    /// Issue 1535: the pull request's own change touches the list of safety tests.
+    pub list_changed: bool,
 }
 
 /// A path the gate names for the person's key, with the object ids it was judged from, in the
@@ -2608,6 +2614,55 @@ pub fn edited_tests(
         out.dedup();
     }
     Ok(out)
+}
+
+// ---- everyday test files (Issue 1535) ----------------------------------------------------------
+
+/// The names that say a test guards safety, as the start of a name; so does `hook` anywhere in it.
+const SAFETY_PREFIXES: [&str; 6] = [
+    "gate_",
+    "acceptance_",
+    "test_acceptance",
+    "merge_",
+    "role_settings",
+    "secretary_surface",
+];
+
+/// Whether the name of `path`'s file, or of the folder directly under a `tests` folder that holds
+/// it (a test target that is a folder), says it guards safety. By name, so that a new such test is
+/// covered before anyone lists it.
+fn named_for_safety(path: &str) -> bool {
+    let guards = |n: &str| SAFETY_PREFIXES.iter().any(|p| n.starts_with(p)) || n.contains("hook");
+    let parts: Vec<&str> = path.split('/').collect();
+    parts.last().is_some_and(|n| guards(n))
+        || parts.windows(2).any(|w| w[0] == "tests" && guards(w[1]))
+}
+
+/// Whether every path of `asked` (not empty) is an everyday test file of this pull request
+/// (docs/design/phase.md): `base` holds a readable list of safety tests that does not cover it
+/// (nor does a built-in trust boundary), its name does not say it guards safety
+/// (`named_for_safety`), it is no test setup by name, `head` still holds it as a regular file, and
+/// the pull request changes nothing under `.github/`. A read that fails is "no": the person is asked
+/// as before.
+pub fn everyday_only(repo: &Path, base: &str, head: &str, asked: &[&str]) -> bool {
+    if asked.is_empty() {
+        return false;
+    }
+    let Some(list) = super::design_approval::trust_list(repo, base) else {
+        return false;
+    };
+    let (Ok(own), Ok(at_head)) = (own_paths(repo, base, head), tree(repo, head)) else {
+        return false;
+    };
+    !own.iter().any(|p| p.starts_with(".github/"))
+        && asked.iter().all(|p| {
+            !super::design_approval::touches(p, &list, &|_| false)
+                && !is_infra(p)
+                && !named_for_safety(p)
+                && at_head
+                    .get(*p)
+                    .is_some_and(|(mode, _)| mode.starts_with("100"))
+        })
 }
 
 // ---- the language check (Issue 339) -----------------------------------------------------------

@@ -295,6 +295,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.pass_event",
     "$.peers",
     "$.pending_id",
+    "$.phase_passed",
     "$.pending_max",
     "$.pid",
     "$.pr",
