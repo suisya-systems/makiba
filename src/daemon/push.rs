@@ -26,7 +26,8 @@
 //! `git merge-tree --write-tree` and `commit-tree`, as git's own identity or, where git has none,
 //! makiba <makiba@localhost>; never a rebase; a conflict names its files and
 //! leaves nothing behind), and pushes the result when origin does not have it, never forced. The
-//! worktree is not touched: the worker brings the new head in by a fast-forward of its own. Done:
+//! worktree is not touched: the worker brings the new head in by a fast-forward of its own, which
+//! `makibad` itself asks of it, as it asks it to resolve a conflict (Issue 1642). Done:
 //! `branch_updated` with the old and new head, or, when nothing was merged or pushed, a notice
 //! naming origin's head. A restart runs it again. One job runs per worktree and per project's
 //! repository at a time (Issue 369): two jobs of one project would fetch the same
@@ -574,6 +575,9 @@ enum Done {
     },
     /// `update`: nothing to merge or push; origin's head of the branch, and `base_merge` as above.
     Current { head: String, base_merge: bool },
+    /// `update`: the merge of the base conflicts in `files`; nothing was merged or pushed. The
+    /// command fails, as any `update` that did not do its work.
+    Conflict { files: String },
 }
 
 type Outcome = std::result::Result<Done, String>;
@@ -1331,7 +1335,10 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
     } else if is_ancestor(dir, head, &base_id)? {
         base_id.clone()
     } else {
-        merge(dir, j, base, head, &base_id)?
+        match merge(dir, j, base, head, &base_id)? {
+            Merged::Commit(new) => new,
+            Merged::Conflict(files) => return Ok(Done::Conflict { files }),
+        }
     };
     if new == old {
         return Ok(Done::Current {
@@ -1356,6 +1363,12 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
     })
 }
 
+/// What `merge` made: the merge commit, or the files of the conflict.
+enum Merged {
+    Commit(String),
+    Conflict(String),
+}
+
 /// The merge commit of `head` and the base commit `base_id`, made in the project's repository with
 /// no work tree; a conflict names its files.
 fn merge(
@@ -1364,7 +1377,7 @@ fn merge(
     base: &str,
     head: &str,
     base_id: &str,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<Merged, String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -1386,10 +1399,7 @@ fn merge(
     match out.status.code() {
         Some(0) => {}
         Some(1) => {
-            return Err(format!(
-                "the merge of origin/{base} conflicts in {}; nothing was merged or pushed",
-                lines.collect::<Vec<_>>().join(", ")
-            ));
+            return Ok(Merged::Conflict(lines.collect::<Vec<_>>().join(", ")));
         }
         _ => {
             return Err(format!(
@@ -1432,6 +1442,7 @@ fn merge(
         ]
         .concat(),
     )
+    .map(Merged::Commit)
 }
 
 /// The checks of the worktree, reading only: the run's git folder and the worktree's canonical
@@ -1698,6 +1709,26 @@ fn record_head(w: &StateWriter, j: &Job, head: &str, base_merge: bool) -> Result
     }))
 }
 
+/// Issue 1642, in the transaction of an update's end: tell the worker of `task` in the
+/// secretary's place, as its message would (a parked run wakes, a run in review is at work
+/// again), when the run is open. Whether it was told. makibad never writes the run's repository
+/// (Issue 241), so the worker brings the head in itself.
+fn tell_worker(w: &StateWriter, task: &str, what: &str) -> Result<bool> {
+    let open: bool = w.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM runs WHERE task_id = ?1
+                        AND status IN ('queued', 'in_use', 'review', 'suspended', 'parked'))",
+        [task],
+        |r| r.get(0),
+    )?;
+    if open {
+        let agent = crate::spec::worker_agent_id(task);
+        let body = format!("{what} makibad tells you this in the secretary's place.");
+        super::door::notice(w, &agent, task, &body)?;
+        super::door::sent_back(w, &agent)?;
+    }
+    Ok(open)
+}
+
 /// What a notice says when `door::pr` refused makibad's own record. A failed write is an error:
 /// the whole transaction is rolled back and tried again on the next tick.
 fn not_recorded(e: crate::spec::DoorError) -> Result<String> {
@@ -1758,8 +1789,8 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
     let mut made = None;
     w.transaction(|w| {
         let (status, kind) = match outcome {
+            Err(_) | Ok(Done::Conflict { .. }) => ("failed", Some("conflict")),
             Ok(_) => ("done", None),
-            Err(_) => ("failed", Some("conflict")),
         };
         let n = w.conn().execute(
             &format!(
@@ -1772,6 +1803,8 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
             return Ok(());
         }
         let base = j.base.as_deref().unwrap_or_default();
+        // Issue 1642: the notice asks nothing of the secretary, so it waits for another message.
+        let mut held = false;
         let body = match outcome {
             Ok(Done::Pushed {
                 head,
@@ -1836,12 +1869,36 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
                     Some(said) => said,
                     None => "Record it with pr pushed and this head.".to_string(),
                 };
+                let recorded = match &j.readiness {
+                    Some(r) => {
+                        super::door::newest_head(w, &r.repo, r.pr)?.as_deref() == Some(new.as_str())
+                    }
+                    None => false,
+                };
+                let told = tell_worker(
+                    w,
+                    &j.task,
+                    &format!(
+                        "origin/{branch} is updated to {new} with origin/{base}: run git fetch \
+                         origin, then git merge --ff-only origin/{branch}, and report done in one \
+                         line (\"fast-forwarded to {new}, nothing committed\"). If you have \
+                         committed since, the fast-forward fails: then run git merge \
+                         origin/{branch} (a merge, never a rebase) and report done again.",
+                        branch = j.branch
+                    ),
+                )?;
+                held = told && recorded;
+                let worker = if told {
+                    "makibad told the worker to bring it in: do not send it that. A worker that \
+                     has committed since reports done again, and you push."
+                        .to_string()
+                } else {
+                    sync_request(&j.branch)
+                };
                 format!(
                     "The branch {} of {} holds origin/{base} and is pushed to origin at {new} \
-                     (was {old}). {record} The worker's tree is not changed: {}",
-                    j.branch,
-                    j.task,
-                    sync_request(&j.branch)
+                     (was {old}). {record} The worker's tree is not changed: {worker}",
+                    j.branch, j.task
                 )
             }
             Ok(Done::Current { head, base_merge })
@@ -1866,6 +1923,37 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
                 j.task,
                 sync_request(&j.branch)
             ),
+            Ok(Done::Conflict { files }) => {
+                let why = format!(
+                    "the merge of origin/{base} conflicts in {files}; nothing was merged or pushed"
+                );
+                eprintln!("makibad: {} of {}: {why}", j.verb, j.task);
+                let told = tell_worker(
+                    w,
+                    &j.task,
+                    &format!(
+                        "origin/{base} was not merged into {branch}: the merge conflicts in \
+                         {files}; nothing was merged or pushed. Run git fetch origin, then git \
+                         merge origin/{branch}, then git merge origin/{base} (merge commits, \
+                         never a rebase), resolve the conflict, commit, and report done as your \
+                         rules say.",
+                        branch = j.branch
+                    ),
+                )?;
+                // The secretary that called `update` waits for its end; one makibad started
+                // asks nothing until the worker's report.
+                held = told && j.readiness.is_some();
+                let next = if told {
+                    "makibad told the worker to merge it and resolve: do not send it that. When \
+                     the worker reports done, call push."
+                } else {
+                    "Call update again once the cause is dealt with."
+                };
+                format!(
+                    "The {} of {} was not done: {why}. Nothing was forced. {next}",
+                    j.verb, j.task
+                )
+            }
             Err(why) => {
                 eprintln!("makibad: {} of {}: {why}", j.verb, j.task);
                 format!(
@@ -1876,7 +1964,10 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
                 )
             }
         };
-        super::door::notice(w, AGENT_SECRETARY, &j.task, &body)?;
+        let message = super::door::notice(w, AGENT_SECRETARY, &j.task, &body)?;
+        if held {
+            super::delivery::hold(w, message)?;
+        }
         Ok(())
     })?;
     Ok(made)
