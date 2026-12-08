@@ -403,3 +403,22 @@ update.done	更新が完了しました。
 update.failed	更新できませんでした:
 update.check_failed	入力を確認できませんでした:
 update.mismatch	入力が {id} と違うため、何もしていません。
+# Issue 1673: the words of an answer's confirmation.
+answer.confirm.line_yes	判断待ち {id} に「はい」と回答
+answer.confirm.line_no	判断待ち {id} に「いいえ」と回答
+answer.confirm.recommended_yes	おすすめ: はい
+answer.confirm.recommended_no	おすすめ: いいえ
+answer.confirm.note	メモ（任意）
+answer.confirm.note_sent	一緒に送るメモ: {text}
+answer.confirm.note_refused	このメモは送れません。1 行で書き、先頭を「-」にしないでください。
+answer.confirm.cancel	キャンセル
+answer.confirm.send_yes	「はい」を送る
+answer.confirm.send_no	「いいえ」を送る
+answer.confirm.card_yes	はいと答える
+answer.confirm.card_no	いいえと答える
+answer.confirm.running	判断待ち {id} に回答しています…
+answer.confirm.ok_yes	判断待ち {id} に「はい」と回答しました。
+answer.confirm.ok_no	判断待ち {id} に「いいえ」と回答しました。
+answer.confirm.failed	回答できませんでした: {text}
+# Issue 1678: the button that dismisses an outcome line.
+outcome.dismiss	閉じる
