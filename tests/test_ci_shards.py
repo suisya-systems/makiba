@@ -25,7 +25,7 @@ WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 T = "github.event_name == 'pull_request' && needs.scope.outputs.test_commit == 'true'"
 NOT_T = "github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true'"
 VERDICTS = {"tests": ("tests-shard", "tests-py"), "real-base": ("real-base-shard",)}
-SHARDED = {"tests-shard": ("tests", "suite"), "real-base-shard": ("real-base", "ci")}
+SHARDED = {"tests-shard": ("tests", "ci"), "real-base-shard": ("real-base", "ci")}
 PARTITION = "slice:${{ matrix.shard }}/${{ strategy.job-total }}"
 EVENTS_TEST = ("makiba::real_base_wire", "events_subscribe_sends_a_snapshot_then_notices_and_heartbeats")
 
@@ -116,9 +116,9 @@ def test_a_shard_whose_tests_fail_still_reports_and_still_fails(tmp_path, name, 
     assert (made / "shard").read_text() == "slice:2/2\n"
 
 
-def test_the_suite_profile_writes_the_report_the_shards_upload():
+def test_the_ci_profile_writes_the_report_the_shards_upload():
     config = (ROOT / ".config" / "nextest.toml").read_text(encoding="utf-8")
-    assert '[profile.suite.junit]\npath = "junit.xml"\n' in config
+    assert '[profile.ci.junit]\npath = "junit.xml"\n' in config
 
 
 @pytest.mark.parametrize("name", sorted(SHARDED))

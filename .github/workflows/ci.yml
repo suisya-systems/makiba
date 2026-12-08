@@ -254,22 +254,21 @@ jobs:
         run: bash scripts/install-nextest.sh "$HOME/.cargo"
       - name: Suite
         # rustup installs the toolchain of rust-toolchain.toml on the first cargo call. nextest runs
-        # each test in a process of its own across all binaries (#642), with the `suite` profile of
-        # .config/nextest.toml: the default one with a JUnit report. This shard runs its slice of the
+        # each test in a process of its own across all binaries (#642), with the `ci` profile of
+        # .config/nextest.toml, as real-base-shard, for its JUnit report. This shard runs its slice of the
         # tests; the list, taken with the same slice, names every test and which are this shard's.
         # The files of an earlier run (target/ is cached) are removed first. Eight tests at once
-        # here, not the profile's one per core, as in real-base (#1593); set by the environment, so
-        # a local run stays as it is.
+        # here, not a local run's one per core, as in real-base (#1593).
         env:
           NEXTEST_TEST_THREADS: "8"
           PARTITION: slice:${{ matrix.shard }}/${{ strategy.job-total }}
         run: |
-          dir=target/nextest/suite
+          dir=target/nextest/ci
           rm -f "$dir/shard" "$dir/list.json" "$dir/junit.xml"
           # A failed test still leaves the list and the shard, so the verdict can name it.
           status=0
-          cargo nextest run --locked --no-fail-fast --profile suite --partition "$PARTITION" || status=$?
-          cargo nextest list --locked --profile suite --partition "$PARTITION" --message-format json > "$dir/list.json"
+          cargo nextest run --locked --no-fail-fast --profile ci --partition "$PARTITION" || status=$?
+          cargo nextest list --locked --profile ci --partition "$PARTITION" --message-format json > "$dir/list.json"
           echo "$PARTITION" > "$dir/shard"
           exit "$status"
       - name: Doctests
@@ -284,9 +283,9 @@ jobs:
         with:
           name: tests-shard-${{ matrix.shard }}
           path: |
-            target/nextest/suite/shard
-            target/nextest/suite/list.json
-            target/nextest/suite/junit.xml
+            target/nextest/ci/shard
+            target/nextest/ci/list.json
+            target/nextest/ci/junit.xml
           if-no-files-found: warn
           # A rerun of failed jobs uploads the same name again.
           overwrite: true
