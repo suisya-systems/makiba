@@ -22,7 +22,7 @@ use common::makibad;
 use makiba::base::stub::Stub;
 use makiba::daemon::door::{Door, Response, issue_key};
 use makiba::db::writer::StateWriter;
-use makiba::spec::Role;
+use makiba::spec::{RANGE_FIELDS, Role};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -33,7 +33,6 @@ use std::sync::{Arc, Once, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-const SPEC: &str = include_str!("../docs/design/spec.md");
 const WAIT: Duration = Duration::from_secs(60);
 const HEAD: &str = "Brief head of the range: design first, then code; stop and ask before anything outside the issue.";
 
@@ -651,8 +650,9 @@ fn a_stop_for_the_person_leaves_a_pending_entry_and_the_belt_goes_on() {
     );
     assert_eq!(item(&range, 21)["place"], json!("in_work"), "{range}");
 
-    // The read fields printed are the ones spec section 12 documents in its table "Range field".
-    assert_eq!(documented_range_fields(), printed_range_fields(&range));
+    // The read fields printed are the ones `spec::RANGE_FIELDS` lists.
+    let listed: BTreeSet<String> = RANGE_FIELDS.iter().map(|(p, _)| p.to_string()).collect();
+    assert_eq!(listed, printed_range_fields(&range));
 }
 
 /// Approving and resuming a range need the person key: an agent's key is refused and changes
@@ -708,35 +708,7 @@ fn an_agent_key_cannot_approve_or_resume_a_range() {
     assert_ne!(e.kind.as_str(), "denied", "{e:?}");
 }
 
-// ---- the documented read fields ------------------------------------------------------------
-
-/// The first backticked word of each row of spec section 12's table "Range field".
-fn documented_range_fields() -> BTreeSet<String> {
-    let start = SPEC.find("\n## 12. ").expect("spec.md has no section 12");
-    let end = start + SPEC[start..].find("\n## 13. ").expect("no section 13");
-    let mut out = BTreeSet::new();
-    let mut inside = false;
-    for line in SPEC[start..end].lines().map(str::trim) {
-        if !line.starts_with('|') {
-            inside = false;
-            continue;
-        }
-        let cell = line.trim_matches('|').split('|').next().unwrap().trim();
-        if cell == "Range field" {
-            inside = true;
-            continue;
-        }
-        if !inside || cell.chars().all(|c| c == '-' || c == ':') {
-            continue;
-        }
-        out.insert(cell.split('`').nth(1).unwrap_or(cell).to_string());
-    }
-    assert!(
-        !out.is_empty(),
-        "spec section 12 has no table \"Range field\""
-    );
-    out
-}
+// ---- the printed read fields ---------------------------------------------------------------
 
 /// The field paths of one printed range, as `ranges[].a.b`, `ranges[].a[].b`; `places` and
 /// `stops_taken` (keyed by place and by kind) are one field each.
