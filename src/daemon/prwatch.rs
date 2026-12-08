@@ -2213,7 +2213,11 @@ fn removal_reason(v: &Value) -> Option<String> {
 /// The open stay of `repo#pr` in the merge queue that makibad did not make (Issue 476): its newest
 /// `merge_queue_entered`, when no `merge_dequeued`, `pr_merged` or `pr_closed` of the pull request
 /// (the repository in any case) is newer. Its event id and head.
-fn open_stay(c: &Connection, repo: &str, pr: i64) -> Result<Option<(i64, String)>> {
+pub(super) fn open_stay(
+    c: &Connection,
+    repo: &str,
+    pr: i64,
+) -> rusqlite::Result<Option<(i64, String)>> {
     let newest: Option<(i64, Option<String>)> = c
         .query_row(
             "SELECT id, json_extract(payload_json, '$.head') FROM events

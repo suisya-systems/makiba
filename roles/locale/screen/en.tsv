@@ -158,6 +158,7 @@ stage.design_only	writing its design first
 stage.waits_landing	waits for #{n} to land
 pr.open	open
 pr.checks_passed	checks passed
+pr.waiting	checks passed · waiting
 pr.closed_outside	closed outside makiba
 pr.reopened	reopened · checks not watched
 pr.merged_gate	through the gate
