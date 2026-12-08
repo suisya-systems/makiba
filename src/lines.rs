@@ -134,6 +134,7 @@ ids! {
     S_19 = Step 19,
     S_20 = Step 20,
     S_21 = Step 21,
+    S_22 = Step 22,
 }
 
 /// What holds a line or a step.
@@ -1453,6 +1454,28 @@ pub const ENTRIES: &[Entry] = &[
                 func: Some(
                     "a_quoted_shell_or_eval_body_passes_and_the_commands_own_words_are_refused",
                 ),
+            },
+        ],
+    },
+    Entry {
+        id: S_22,
+        statement: "A diff review goes past 5 rounds only with the person's yes.",
+        holders: &[
+            Holder::Test {
+                file: "tests/review_cap_1394.rs",
+                func: Some("the_secretary_raises_to_five_alone_and_not_past_it_without_an_entry"),
+            },
+            Holder::Test {
+                file: "tests/review_cap_1394.rs",
+                func: Some("only_the_persons_yes_of_the_same_task_for_that_many_passes_the_cap"),
+            },
+            Holder::Test {
+                file: "tests/review_cap_1394.rs",
+                func: Some("an_entry_whose_question_does_not_name_its_rounds_is_refused"),
+            },
+            Holder::Test {
+                file: "tests/review_cap_1394.rs",
+                func: Some("no_sixth_round_starts_without_the_persons_yes"),
             },
         ],
     },

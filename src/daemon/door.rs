@@ -1560,6 +1560,12 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
             {
                 m.insert("plain".into(), plain);
             }
+            // Issue 1394: the diff rounds in all that a yes to this question allows.
+            if let Some(rounds) = review_rounds_arg(args)?
+                && let Value::Object(m) = &mut context
+            {
+                m.insert("review_rounds".into(), rounds);
+            }
             // Issue 1201: a decision the brief marks as the owner's, whose answer the operator may
             // not give. Only set, never cleared: an add of the same question without it keeps it.
             match args.get("owner") {
@@ -1587,6 +1593,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                 )
                 .optional()
                 .map_err(internal)?;
+            rounds_shown(c, open, q, &context)?;
             if let Some(id) = open {
                 c.execute(
                     "UPDATE pending SET context_json = json_patch(context_json, ?1) WHERE id = ?2",
@@ -1796,6 +1803,89 @@ fn decided<'a>(actor: &str, claim: Option<&'a str>) -> Option<&'a str> {
 /// The parts of a pending entry's context (Issue 255), each required to escalate an entry made
 /// by `add`.
 pub const CONTEXT_PARTS: [&str; 5] = ["background", "if_yes", "if_no", "recommend", "why"];
+
+/// `pending add`'s `review_rounds` (Issue 1394): the diff rounds in all a yes allows, a whole
+/// number above `DIFF_CAP` or "unlimited"; `None` when it is not given.
+fn review_rounds_arg(args: &Value) -> Result<Option<Value>, DoorError> {
+    match args.get("review_rounds") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s == "unlimited" => Ok(Some(json!(s))),
+        Some(v) => match v.as_i64() {
+            Some(n) if n > super::review::DIFF_CAP => Ok(Some(json!(n))),
+            _ => Err(usage(format!(
+                "review_rounds is a whole number above {}, or \"unlimited\"",
+                super::review::DIFF_CAP
+            ))),
+        },
+    }
+}
+
+/// Whether `line` names `rounds`: the number with no digit right before or after it, or the word
+/// itself.
+fn names_rounds(line: &str, rounds: &str) -> bool {
+    let part = |c: char| c.is_ascii_alphanumeric();
+    let digit = |c: char| c.is_ascii_digit();
+    let numeric = rounds.starts_with(digit);
+    line.match_indices(rounds).any(|(at, _)| {
+        let edge = |c: Option<char>| c.is_none_or(|c| !if numeric { digit(c) } else { part(c) });
+        edge(line[..at].chars().next_back()) && edge(line[at + rounds.len()..].chars().next())
+    })
+}
+
+/// Issue 1394: refuses an add after which an entry would ask for review rounds that the person is
+/// not shown: `question`'s first line names them, and so does the plain question when the entry
+/// has one. `open` is the entry the add fills in, whose stored parts count where the add gives
+/// none.
+fn rounds_shown(
+    c: &Connection,
+    open: Option<i64>,
+    question: &str,
+    context: &Value,
+) -> Result<(), DoorError> {
+    let (mut rounds, mut plain) = (None, None);
+    if let Some(id) = open {
+        (rounds, plain) = c
+            .query_row(
+                "SELECT CAST(json_extract(context_json, '$.review_rounds') AS TEXT),
+                        json_extract(context_json, '$.plain.question')
+                 FROM pending WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+            .map_err(internal)?;
+    }
+    if let Some(given) = context.get("review_rounds") {
+        rounds = Some(
+            given
+                .as_str()
+                .map_or_else(|| given.to_string(), String::from),
+        );
+    }
+    if let Some(given) = context["plain"]["question"].as_str() {
+        plain = Some(given.to_string());
+    }
+    let Some(rounds) = rounds else {
+        return Ok(());
+    };
+    let first = question.lines().next().unwrap_or_default();
+    let missing = if !names_rounds(first, &rounds) {
+        "the question's first line"
+    } else if plain.is_some_and(|p| !names_rounds(&p, &rounds)) {
+        "the plain question"
+    } else {
+        return Ok(());
+    };
+    Err(refuse(
+        ErrorKind::Usage,
+        format!("{missing} does not name the review_rounds, {rounds}"),
+        "write the number of rounds in all (or unlimited) where the person reads it",
+    ))
+}
 
 /// Issue 843: `pending add`'s `edits_tests`, an array of non-blank paths, each of which the
 /// question's first line holds as a whole path; `None` when it is not given.
@@ -10295,8 +10385,81 @@ fn allowed_json(a: Option<i64>) -> Value {
     a.map_or(json!("unlimited"), |n| json!(n))
 }
 
+/// Issue 1394: refuses a diff allowance of `allowed` (`None` is unlimited), above `DIFF_CAP`,
+/// unless `pending` names an entry of `task` that the person themself answered yes and whose
+/// `review_rounds` covers it. Another's answer, or the secretary's claim of who decided, is not
+/// the person's.
+fn cap_passed(
+    w: &StateWriter,
+    task: &str,
+    allowed: Option<i64>,
+    pending: Option<i64>,
+) -> Result<(), DoorError> {
+    type Entry = (
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<rusqlite::types::Value>,
+    );
+    let entry: Option<Entry> = match pending {
+        None => None,
+        Some(id) => w
+            .conn()
+            .query_row(
+                "SELECT r.task_id, p.status, p.answer, p.answered_by,
+                        json_extract(p.context_json, '$.review_rounds')
+                 FROM pending p LEFT JOIN runs r ON r.id = p.run_id WHERE p.id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(internal)?,
+    };
+    let why = match (pending, entry) {
+        (None, _) => "the call names no pending entry".to_string(),
+        (Some(id), None) => format!("there is no pending entry {id}"),
+        (Some(id), Some((of, status, answer, by, rounds))) => {
+            use rusqlite::types::Value as Sql;
+            if of.as_deref() != Some(task) {
+                format!("pending entry {id} is not of task {task}")
+            } else if status != "answered" {
+                format!("pending entry {id} is {status}, not answered")
+            } else if answer.as_deref() != Some("yes") {
+                format!("pending entry {id} was not answered yes")
+            } else if by.as_deref() != Some(crate::spec::AGENT_PERSON) {
+                format!(
+                    "pending entry {id} was answered by {}, not by the person",
+                    by.as_deref().unwrap_or("nobody")
+                )
+            } else {
+                match rounds {
+                    Some(Sql::Text(t)) if t == "unlimited" => return Ok(()),
+                    Some(Sql::Integer(n)) if allowed.is_some_and(|a| a <= n) => return Ok(()),
+                    Some(Sql::Integer(n)) => {
+                        format!(
+                            "pending entry {id} asks for {n} rounds, not {}",
+                            allowed_json(allowed)
+                        )
+                    }
+                    _ => format!("pending entry {id} asks for no review rounds"),
+                }
+            }
+        }
+    };
+    Err(refuse(
+        ErrorKind::Denied,
+        format!(
+            "a diff allowance past {} diff rounds needs the person's yes: {why}",
+            super::review::DIFF_CAP
+        ),
+        "add a pending entry of the task with review_rounds (the rounds in all, or unlimited), escalate it, and once the person has answered it yes themself call review with pending (its id)",
+    ))
+}
+
 /// `review` by the secretary or the person: set a task's diff or design allowance (`kind`, `diff`
-/// when absent), with a reason.
+/// when absent), with a reason. A diff allowance above `DIFF_CAP` set by another than the person
+/// names the person's yes (`cap_passed`).
 fn review_allowance(w: &StateWriter, actor: &str, args: &Value) -> Response {
     let task = str_arg(args, "task")
         .map_err(|_| usage("the secretary sets a task's allowance: task, allowed and reason"))?;
@@ -10320,9 +10483,25 @@ fn review_allowance(w: &StateWriter, actor: &str, args: &Value) -> Response {
     if !run_exists(w, task)? {
         return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
     }
+    let pending = match args.get("pending") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_i64()
+                .ok_or_else(|| usage("pending is a pending entry's id"))?,
+        ),
+    };
+    let capped = mode == "diff"
+        && actor != crate::spec::AGENT_PERSON
+        && allowed.is_none_or(|a| a > super::review::DIFF_CAP);
+    if capped {
+        cap_passed(w, task, allowed, pending)?;
+    }
     let previous = rounds_allowed(w, task, mode).map_err(internal)?;
-    let payload = json!({"task": task, "mode": mode, "allowed": allowed_json(allowed),
-                         "previous": allowed_json(previous), "reason": reason});
+    let mut payload = json!({"task": task, "mode": mode, "allowed": allowed_json(allowed),
+                             "previous": allowed_json(previous), "reason": reason});
+    if capped {
+        payload["pending"] = json!(pending);
+    }
     w.append_event(&NewEvent {
         kind: "codex_round_cap_changed",
         actor: Some(actor),
@@ -10760,7 +10939,8 @@ impl Door {
             let counted = (|| -> rusqlite::Result<(i64, Option<i64>, bool)> {
                 let used = rounds_used(&w, &task, mode)?;
                 let allowed = rounds_allowed(&w, &task, mode)?;
-                // Issue 1029: a diff round on a head no round has read is never refused.
+                // Issue 1029: a diff round on a head no round has read is run past the
+                // allowance, once; Issue 1394: not past `DIFF_CAP` rounds in all.
                 let unread = !design && !head_read(&w, &task, &snap.head)?;
                 Ok((used, allowed, unread))
             })();
@@ -10771,7 +10951,9 @@ impl Door {
                     return Err(internal(e));
                 }
             };
-            let over = allowed.is_some_and(|a| used >= a) && !unread;
+            // Issue 1394: an allowance above the cap is where the rounds stop.
+            let over =
+                allowed.is_some_and(|a| used >= a && (!unread || used >= super::review::DIFF_CAP));
             let mut payload = json!({"task": task, "mode": mode, "allowed": allowed_json(allowed),
                                      "base": snap.base, "head": snap.head});
             if over {
@@ -10803,6 +10985,8 @@ impl Door {
                     ),
                     if design {
                         "only the secretary raises the allowance"
+                    } else if used >= super::review::DIFF_CAP {
+                        "no more diff rounds without the person's yes: report to the secretary with your findings so far"
                     } else {
                         "only the secretary raises the allowance; a new commit no diff round has read gets one more round"
                     },
@@ -11283,7 +11467,7 @@ fn tool(v: Verb) -> Value {
             &["task_id"],
         ),
         Verb::Pending => (
-            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true when the brief marks the decision as the owner's (screen words, reversing a recorded rule): the operator's answer to it is refused, and an add never clears the mark. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them.",
+            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true when the brief marks the decision as the owner's (screen words, reversing a recorded rule): the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question: only the person's own yes to it lets review set such an allowance. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them.",
             Map::from_iter(
                 [
                     (
@@ -11306,6 +11490,10 @@ fn tool(v: Verb) -> Value {
                     (
                         "edits_tests".into(),
                         json!({"type": "array", "items": {"type": "string"}}),
+                    ),
+                    (
+                        "review_rounds".into(),
+                        json!({"type": ["integer", "string"]}),
                     ),
                     ("owner".into(), json!({"type": "boolean"})),
                     (
@@ -11429,7 +11617,7 @@ fn tool(v: Verb) -> Value {
             &["action"],
         ),
         Verb::Review => (
-            "A worker: have a second reader review your task, once with kind design (the design as note) before code, and with kind diff after your last commit, before report done; a note with kind diff is put to the reader as your question (at most 32 KiB) and the answer addresses it. makibad runs the reader (another model's program when usable, else the same model in a fresh session) on your committed head and answers with verdict (passed or not-established), reader, round, allowed, findings (blocker, major, minor) and text. Rounds are capped: design 1, diff 3; over the cap it is refused with REVIEW_ROUND_DENIED, except that a diff round on a committed head no diff round has read is always run, once. A worker may name its task in task; when given, task must be the worker's own task, and another task is refused. The secretary: set a task's diff or design allowance with task, kind (diff when absent), allowed (a number or unlimited) and reason.",
+            "A worker: have a second reader review your task, once with kind design (the design as note) before code, and with kind diff after your last commit, before report done; a note with kind diff is put to the reader as your question (at most 32 KiB) and the answer addresses it. makibad runs the reader (another model's program when usable, else the same model in a fresh session) on your committed head and answers with verdict (passed or not-established), reader, round, allowed, findings (blocker, major, minor) and text. Rounds are capped: design 1, diff 3; over the cap it is refused with REVIEW_ROUND_DENIED, except that a diff round on a committed head no diff round has read is run once, while the task has had fewer than 5 diff rounds. No task has more than 5 diff rounds without the person's yes. A worker may name its task in task; when given, task must be the worker's own task, and another task is refused. The secretary: set a task's diff or design allowance with task, kind (diff when absent), allowed (a number or unlimited) and reason. A diff allowance above 5, or unlimited, is refused unless pending names a pending entry of the task that the person themself answered yes and whose review_rounds covers it.",
             Map::from_iter([
                 (
                     "kind".into(),
@@ -11439,6 +11627,7 @@ fn tool(v: Verb) -> Value {
                 ("task".into(), text.clone()),
                 ("allowed".into(), json!({"type": ["integer", "string"]})),
                 ("reason".into(), text.clone()),
+                ("pending".into(), json!({"type": "integer"})),
             ]),
             &[],
         ),
