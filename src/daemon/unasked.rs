@@ -160,20 +160,22 @@ impl SecretaryTurns {
             None => payload["unreadable"] = json!(true),
             Some(lines) => {
                 let until = parse_time(at).unwrap_or(i64::MAX);
-                let replies = final_replies(&lines, parse_time(&started_after), until);
-                if let Some(r) = replies.iter().find(|r| question(&r.text).is_some()) {
-                    let start = r
-                        .prompt_at
-                        .as_deref()
-                        .and_then(parse_time)
-                        .or_else(|| parse_time(&started_after));
-                    let end = parse_time(&r.final_at);
-                    if let (Some(q), Some(start), Some(end)) = (question(&r.text), start, end) {
-                        payload["started_at"] = json!(db_time(w, start)?);
-                        payload["ended_at"] = json!(db_time(w, end)?);
-                        payload["question"] = json!(q);
-                        payload["pending_in_turn"] = json!(pending_in_turn(w, start, end)?);
+                let after = parse_time(&started_after);
+                let mut asking = Vec::new();
+                for r in final_replies(&lines, after, until) {
+                    let start = r.prompt_at.as_deref().and_then(parse_time).or(after);
+                    if let (Some(q), Some(start), Some(end)) =
+                        (question(&r.text), start, parse_time(&r.final_at))
+                    {
+                        let covered = pending_in_turn(w, start, end)?;
+                        asking.push((q, start, end, covered));
                     }
+                }
+                if let Some((q, start, end, covered)) = pick(asking) {
+                    payload["started_at"] = json!(db_time(w, start)?);
+                    payload["ended_at"] = json!(db_time(w, end)?);
+                    payload["question"] = json!(q);
+                    payload["pending_in_turn"] = json!(covered);
                 }
             }
         }
@@ -277,6 +279,18 @@ pub fn final_replies(lines: &[TurnLine], after: Option<i64>, until: i64) -> Vec<
         }
     }
     out
+}
+
+/// Of the readings that ask (question, start, end, whether a pending call was in their span),
+/// most likely first: the first that no pending call covers, else the first. A covered reading
+/// (another turn's, read for a late end) never hides an uncovered one (diff review round 3).
+pub fn pick<T>(asking: Vec<(String, T, T, bool)>) -> Option<(String, T, T, bool)> {
+    let uncovered = asking.iter().position(|a| !a.3);
+    let mut asking = asking;
+    match uncovered {
+        Some(i) => Some(asking.swap_remove(i)),
+        None => asking.into_iter().next(),
+    }
 }
 
 /// The run of text lines that ends just before `closed`, with the last prompt before it; `None`
@@ -431,6 +445,20 @@ mod tests {
         // A turn that ends on a tool call has no final words.
         let until = parse_time("2026-12-09T10:00:03.000Z").unwrap();
         assert_eq!(final_replies(&lines, None, until), vec![]);
+    }
+
+    /// Diff review round 3: turn 2 asks and covers its own question; turn 1's end, recorded late,
+    /// reads turn 2's words first. Turn 1's uncovered question is the one kept.
+    #[test]
+    fn a_covered_reading_does_not_hide_an_uncovered_one() {
+        let r = |q: &str, covered| (q.to_string(), 0, 0, covered);
+        let picked = pick(vec![r("Turn 2?", true), r("Turn 1?", false)]);
+        assert_eq!(picked, Some(r("Turn 1?", false)));
+        let picked = pick(vec![r("Turn 2?", true), r("Turn 1?", true)]);
+        assert_eq!(picked, Some(r("Turn 2?", true)));
+        let picked = pick(vec![r("Turn 2?", false), r("Turn 1?", false)]);
+        assert_eq!(picked, Some(r("Turn 2?", false)));
+        assert_eq!(pick::<i64>(vec![]), None);
     }
 
     fn first(lines: &[TurnLine], after: Option<i64>, until: i64) -> Option<Reply> {
