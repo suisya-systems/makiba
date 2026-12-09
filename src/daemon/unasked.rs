@@ -240,6 +240,7 @@ fn pending_in_turn(w: &StateWriter, start: i64, end: i64) -> Result<bool> {
          -- Issue 1789: makibad escalates a permission prompt itself, so the secretary relays it
          -- with no pending call of its own.
          OR EXISTS (SELECT 1 FROM pending p WHERE p.status IN ('open', 'escalated')
+                    AND p.created_at <= ?2
                     AND (p.kind = 'prompt' OR p.prompt_text IS NOT NULL))",
         params![from, to, AGENT_SECRETARY],
         |r| r.get(0),
