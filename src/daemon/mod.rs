@@ -23,6 +23,7 @@ pub mod dispatch;
 pub mod door;
 pub mod duties;
 pub mod exe;
+pub mod form_landed;
 pub mod gate;
 pub mod gh;
 pub mod hook_refused;
@@ -783,6 +784,12 @@ fn serve_until(
             clock.time("landing", || {
                 if let Err(e) = landing.pass(&w) {
                     eprintln!("makibad: landing: {e}");
+                }
+            });
+            // Issue 1792: the landing record of an approved skill candidate's pull request.
+            clock.time("form_landed", || {
+                if let Err(e) = form_landed::pass(&w) {
+                    eprintln!("makibad: form landed: {e}");
                 }
             });
             // Issue 621: the default branch's required checks against the expected set.

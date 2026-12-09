@@ -3281,6 +3281,9 @@ fn read_issue(args: &Value, origin: Option<&str>, n: i64) -> IssueRead {
     })
 }
 
+/// The forms of a skill candidate (skills/curate).
+const FORMS: [&str; 4] = ["check", "rule", "role-item", "skill"];
+
 /// `dispatch` (spec section 12): a `queued` run, its first `run_launch` row and `delegate_sent`.
 /// The caller's transaction holds them together with the command's record. `issue` is the read of
 /// the Issue it names, made before the transaction (Issue 317): its text follows the brief, and the
@@ -3377,6 +3380,22 @@ fn dispatch(
             .as_bool()
             .ok_or_else(|| usage("design_first is true or false"))?,
     };
+    // Issue 1792: the pattern and the form of an approved skill candidate's task, which makibad
+    // writes into the landing record when its pull request merges (form_landed.rs).
+    let candidate = match (opt("pattern"), opt("form")) {
+        (None, None) => None,
+        (Some(pattern), Some(form)) => {
+            kebab("pattern", pattern)?;
+            if !FORMS.contains(&form) {
+                return Err(usage(format!(
+                    "form is one of {}, not {form:?}",
+                    FORMS.join(", ")
+                )));
+            }
+            Some((pattern, form))
+        }
+        _ => return Err(usage("pattern and form are given together")),
+    };
     // Issue 1513: the model the dispatch names, else the one its Issue's line chooses.
     let model = opt("model").or(match (issue, issue_read) {
         (Some(_), Some(Ok(read))) => read.model,
@@ -3407,6 +3426,10 @@ fn dispatch(
         let mut sent = json!({"task_id": task, "spawn_id": spawn, "kind": kind});
         if design_first {
             sent["design_first"] = json!(true);
+        }
+        if let Some((pattern, form)) = candidate {
+            sent["pattern"] = json!(pattern);
+            sent["form"] = json!(form);
         }
         // Issue 1437: the Issue's own title, which `title` (the task's) need not be.
         if let (Some(_), Some(Ok(read))) = (issue, issue_read)
@@ -4974,7 +4997,7 @@ fn note_headings(text: &str) -> Result<(), DoorError> {
 // ponytail: makibad dying between the file's publication and the commit leaves the note without
 // its record, so a retry of the same idem saves a second copy (never a lost note). A stored
 // intent reconciled at start would close it.
-fn note(w: &StateWriter, actor: &str, args: &Value) -> Response {
+pub(super) fn note(w: &StateWriter, actor: &str, args: &Value) -> Response {
     let task = str_arg(args, "task")?;
     let topic = str_arg(args, "topic")?;
     let text = str_arg(args, "text")?;
@@ -13193,7 +13216,7 @@ fn tool(v: Verb) -> Value {
             &[],
         ),
         Verb::Dispatch => (
-            "Dispatch a task: a queued run and its first launch. kind is code or document; project is required for code. The brief is the task text itself. issue: the Issue number the task works on, so that a range does not dispatch it again. model: the Claude Code model the task runs on; none: the Issue's line Model: opus or Model: sonnet, else the default. design_first: true only when the person asked to see the task's design themselves (a trust boundary alone is no reason): makibad then refuses the task's test commit (Acceptance-Test), at the push and in the worker's commit hook, until a pending entry of the task with stop_kind design is answered yes by the person.",
+            "Dispatch a task: a queued run and its first launch. kind is code or document; project is required for code. The brief is the task text itself. issue: the Issue number the task works on, so that a range does not dispatch it again. model: the Claude Code model the task runs on; none: the Issue's line Model: opus or Model: sonnet, else the default. pattern and form, given together: the pattern and the form (check, rule, role-item or skill) of an approved skill candidate the task makes; makibad then saves the landing record when the task's pull request merges. design_first: true only when the person asked to see the task's design themselves (a trust boundary alone is no reason): makibad then refuses the task's test commit (Acceptance-Test), at the push and in the worker's commit hook, until a pending entry of the task with stop_kind design is answered yes by the person.",
             Map::from_iter([
                 (
                     "kind".into(),
@@ -13207,6 +13230,8 @@ fn tool(v: Verb) -> Value {
                 ("branch".into(), text.clone()),
                 ("issue".into(), json!({"type": "integer"})),
                 ("design_first".into(), json!({"type": "boolean"})),
+                ("pattern".into(), text.clone()),
+                ("form".into(), text.clone()),
             ]),
             &["kind", "task_id", "title", "brief"],
         ),
