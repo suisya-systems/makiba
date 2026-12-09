@@ -8836,7 +8836,8 @@ impl Door {
                 Ok(Some(asked_at)) => {
                     let turned: rusqlite::Result<bool> = w.conn().query_row(
                         "SELECT EXISTS (SELECT 1 FROM commands WHERE verb = 'review'
-                           AND actor = ?1 AND id > ?2 AND status != 'accepted')",
+                           AND actor = ?1 AND id > ?2 AND status = 'done'
+                           AND json_extract(result_json, '$.result.kind') = 'diff')",
                         params![crate::spec::worker_agent_id(t), asked_at],
                         |r| r.get(0),
                     );
