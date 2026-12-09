@@ -3495,6 +3495,26 @@ pub(super) fn notice(
     message_row(w, "makibad", recipient, "notice", Some(task), body)
 }
 
+/// A notice of `makibad` to `recipient` about `task` that asks the secretary for an act (Issue
+/// 1800): its `message_sent` payload carries `ask_kind` (what the notice asks) and `ask_act` (the
+/// act whose record ends the asking), which `duties` reads. `act` is one of `duties::ACTS`.
+pub(super) fn notice_asking(
+    w: &StateWriter,
+    recipient: &str,
+    task: &str,
+    body: &str,
+    kind: &str,
+    act: &str,
+) -> crate::db::Result<i64> {
+    let id = notice(w, recipient, task, body)?;
+    w.conn().execute(
+        "UPDATE events SET payload_json = json_set(payload_json, '$.ask_kind', ?2, '$.ask_act', ?3)
+         WHERE id = (SELECT event_id FROM messages WHERE id = ?1)",
+        params![id, kind, act],
+    )?;
+    Ok(id)
+}
+
 /// A notice of `makibad` to `recipient` about no task (the triage scan, Issue 40).
 pub(super) fn notice_untasked(
     w: &StateWriter,
@@ -13167,7 +13187,7 @@ fn tool(v: Verb) -> Value {
             &["id"],
         ),
         Verb::Pr => (
-            "Record that a pull request was opened or a fix pushed, and have makibad watch the CI of that head. A new head replaces the watch of the older one. rerun: after `gh run rerun <run> --failed`, watch the same head again and get a notice of the rerun's result.",
+            "Record that a pull request was opened or a fix pushed, and have makibad watch the CI of that head. A new head replaces the watch of the older one. rerun: accepted, and the same as makibad's own watch of a rerun of the failed jobs, which it sees by itself; a new commit is pushed.",
             Map::from_iter([
                 (
                     "state".into(),
