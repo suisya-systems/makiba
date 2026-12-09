@@ -345,6 +345,95 @@ pub fn everyday_tests(c: &Connection, task: &str) -> rusqlite::Result<Vec<String
         .unwrap_or_default())
 }
 
+/// The number of fixes a design note states, in the strict accepted form: exactly one line that is
+/// `Fixes:` alone, then one or more lines `- <text>` (text not blank) up to the first blank line or
+/// the end. Any other shape is `None` (Issue 1760).
+pub fn fixes_of(note: &str) -> Option<usize> {
+    let lines: Vec<&str> = note.lines().collect();
+    let heads: Vec<usize> = (0..lines.len()).filter(|i| lines[*i] == "Fixes:").collect();
+    let [head] = heads[..] else { return None };
+    let mut n = 0;
+    for line in &lines[head + 1..] {
+        if line.is_empty() {
+            break;
+        }
+        if line.strip_prefix("- ")?.trim().is_empty() {
+            return None;
+        }
+        n += 1;
+    }
+    (n > 0).then_some(n)
+}
+
+/// Issue 1760: whether the design round `task` asks for now, past the cap, is the one extra round
+/// makibad runs itself: `used` is the cap and so is the allowance; the newest answered design round
+/// is that third round and passed with no blocker and at least one major; `note` states at least
+/// as many fixes as majors (`fixes_of`); and its files (`files_of`) touch no trust boundary at
+/// `base` in the project's clone. Its reason and the command id of the round it follows, or `None`
+/// (the round is refused as before).
+#[allow(clippy::too_many_arguments)]
+pub fn extra_round(
+    c: &Connection,
+    repos: &Path,
+    task: &str,
+    project: &str,
+    note: &str,
+    base: &str,
+    used: i64,
+    allowed: Option<i64>,
+) -> rusqlite::Result<Option<Value>> {
+    let cap = super::review::DESIGN_CAP;
+    if used != cap || allowed != Some(cap) {
+        return Ok(None);
+    }
+    let round: Option<(i64, String)> = c
+        .query_row(
+            "SELECT id, result_json FROM commands
+             WHERE verb = 'review' AND actor = ?1 AND status = 'done'
+               AND json_extract(result_json, '$.result.kind') = 'design'
+             ORDER BY id DESC LIMIT 1",
+            [crate::spec::worker_agent_id(task)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((command, result)) = round else {
+        return Ok(None);
+    };
+    let result: Value = serde_json::from_str(&result).unwrap_or(Value::Null);
+    let r = &result["result"];
+    let majors = r["findings"]["major"].as_i64().unwrap_or(0);
+    if r["verdict"] != json!("passed")
+        || r["round"].as_i64() != Some(cap)
+        || r["findings"]["blocker"].as_i64() != Some(0)
+        || majors < 1
+    {
+        return Ok(None);
+    }
+    if fixes_of(note).is_none_or(|n| (n as i64) < majors) {
+        return Ok(None);
+    }
+    let Some(files) = files_of(note) else {
+        return Ok(None);
+    };
+    if base.is_empty() {
+        return Ok(None);
+    }
+    let repo = repos.join(project);
+    let Some(list) = trust_list(&repo, base) else {
+        return Ok(None);
+    };
+    let existing = |p: &str| existing_test(&repo, base, p);
+    if files.iter().any(|f| touches(f, &list, &existing)) {
+        return Ok(None);
+    }
+    let reason = format!(
+        "round {cap} left no Blocker and {majors} Major(s) whose fixes the design states under \
+         Fixes:, on files that touch no trust boundary and no existing test: one extra design \
+         round run by makibad (Issue 1760)"
+    );
+    Ok(Some(json!({"reason": reason, "after": command})))
+}
+
 /// Whether the one design approval of `task` is makibad's: an entry it answered yes, and none the
 /// person or the operator answered yes.
 pub fn makibad_only(c: &Connection, task: &str) -> rusqlite::Result<bool> {
