@@ -27,7 +27,7 @@ An entry of `skill-candidates.md` is open while its `status` is `pending` or `de
 
 1. Put the `pending` entries to the person when 5 or more are `pending`, or when they ask: in one batch, each with its `when`, its `form` (the person decides that too), a `repair:` or `narrow:` reason, the notes behind it, and an earlier decision on the pattern with its reason. With fewer, give only their count with the curator's report. A `deferred` entry is not put again unless the person asks.
 2. Record the decision with mcp__makiba__candidate: `pattern`, `decision` (`approved`, `rejected`, `into-<skill>` to fold it into an existing skill, or `deferred`) and `reason`, their words on one line. When they approve another form than the entry's, or it has none, the reason names the form ("approved as a role item"), and that form is made. The verb replaces the curator's reason: one that starts `repair:` or `narrow:` is kept in front of theirs (`repair: <the curator's fact>; approved: <their words>`). While the curator is at work it is refused: decide after its report.
-3. An approved entry is made only by a worker: mcp__makiba__dispatch a `code` task whose brief names the pattern, its form, the entry, the curated note and the raw notes to draw on.
+3. An approved entry is made only by a worker: mcp__makiba__dispatch a `code` task with `pattern` and `form` (makibad saves the landing record when its pull request merges), whose brief names the pattern, its form, the entry, the curated note and the raw notes to draw on.
 
 | Form | A task that | Done when merged and |
 | --- | --- | --- |
@@ -37,8 +37,6 @@ An entry of `skill-candidates.md` is open while its `status` is `pending` or `de
 | skill | adds `skills/<skill>/SKILL.md` | the skill's trigger matches the entry's `when` |
 | `repair:` or `narrow:`, any form | fixes or removes what it names | the file says what the reason asks, or is removed |
 
-## A landing record
+## Before you say the form is in
 
-When that pull request merges, save a landing record with mcp__makiba__note: `task` the task that made it, `topic` `form-landed`, `idem` `form-landed-<owner/name>#<n>`, and `text` the four headings: `## Facts` with the lines `pattern: <p>`, `form: <f>`, `pull request: <owner/name>#<n>` and `merged: <YYYY-MM-DD>`, the other three "a landing record (Issue 330)".
-
-Before you tell the person the form is in, check that the notes the entry names exist and come from 3 or more different Issues (one without an `Issue:` line counts by its task; for `repair:` or `narrow:`, that they say what its reason says), that it is `approved` with a date, that it is done by the table, and that the landing record is saved. Name the first that fails.
+Before you tell the person the form is in, check that the notes the entry names exist and come from 3 or more different Issues (one without an `Issue:` line counts by its task; for `repair:` or `narrow:`, that they say what its reason says), that it is `approved` with a date, that it is done by the table, and that the landing record (`form-landed`) is saved by makibad. Name the first that fails.
