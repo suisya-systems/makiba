@@ -18,11 +18,18 @@
 //!   on and no duty, except the yes to a hold; an entry of a step auto mode refused never is. It
 //!   needs no judgment when `makibad` answered it (its own design approval) or it is a yes to a
 //!   hold.
+//! - `notice_asks`: a notice of makibad to the secretary about the run whose `message_sent` carries
+//!   `ask_kind` and `ask_act` (`door::notice_asking`), that is not held, with no record of the
+//!   act (`ACTS`) of the run after it. A held notice asks nothing and carries no kind.
 //! - `stop_unanswered`: the run's newest `worker_reported` says `blocked`, with no pending entry
 //!   of the run numbered after its `pending_max` (a report written before that field: created
 //!   since, by the clock) and no message to its worker since, by event order.
 
 use rusqlite::{Connection, params};
+
+/// The acts a notice's `ask_act` names (Issue 1800), with the record kinds that end the asking.
+/// `notice_asking` takes only these.
+pub const ACTS: &[(&str, &[&str])] = &[("pr", &["pr_opened", "fix_pushed"])];
 use serde_json::{Value, json};
 
 /// The most bytes of the block pushed to the secretary.
@@ -138,6 +145,50 @@ pub fn read(conn: &Connection) -> rusqlite::Result<Vec<Duty>> {
                     }
                 }
                 _ => {}
+            }
+        }
+        let mut asks = conn.prepare(
+            "SELECT m.id, e.id, e.occurred_at, json_extract(e.payload_json, '$.ask_kind'),
+                    json_extract(e.payload_json, '$.ask_act')
+             FROM messages m JOIN events e ON e.id = m.event_id
+             WHERE m.run_id = ?1 AND m.recipient = 'secretary' AND m.sender = 'makibad'
+               AND m.kind = 'notice'
+               AND json_extract(e.payload_json, '$.ask_act') IS NOT NULL
+               AND json_extract(e.payload_json, '$.held') IS NULL
+             ORDER BY m.id",
+        )?;
+        let asked = asks
+            .query_map([run], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (message, event, at, ask, act) in asked {
+            let Some((act, kinds)) = ACTS.iter().find(|(a, _)| *a == act) else {
+                continue;
+            };
+            let ended: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM events e, json_each(?3) k
+                                WHERE e.run_id = ?1 AND e.id > ?2 AND e.kind = k.value)",
+                params![run, event, json!(kinds).to_string()],
+                |r| r.get(0),
+            )?;
+            if !ended {
+                out.push(Duty {
+                    task: task.clone(),
+                    kind: "notice_asks",
+                    record: format!(
+                        "notice {message} ({}, {at}) asks for a {act} record, with none since",
+                        ask.unwrap_or_default()
+                    ),
+                    ends: "record it with the pr tool, or close the task",
+                    judgment: true,
+                });
             }
         }
         // `a.at`: the answer's own record, by event order: the door's answer message (to whoever it
