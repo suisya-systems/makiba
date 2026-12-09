@@ -375,7 +375,15 @@ fn failed_waiting_in(
     let Some((readiness, since)) = record else {
         return Ok(None);
     };
-    if f.act
+    // A watch at work on the head (a rerun of its CI) makes the record no word on it yet.
+    let watching: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pr_watches p JOIN runs r ON r.id = p.run_id
+           WHERE r.task_id = ?1 AND p.status = 'watching')",
+        [&f.task],
+        |q| q.get(0),
+    )?;
+    if watching
+        || f.act
         || door::act_awaiting(c, &f.repo, pr)?.is_some()
         || standing_hold(c, &f.task, &f.repo, pr, head)?.is_some()
         || super::prwatch::update_running(c, &f.task)?.is_some()
@@ -827,7 +835,8 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
             .map(str::to_string)
             .unwrap_or_else(|| v.to_string())
     };
-    let waits = status == "refused" && r["waits"] == json!(true);
+    // A head of a failed acceptance is not asked for again after a merge-order wait.
+    let waits = status == "refused" && r["waits"] == json!(true) && !auto["approvable"].is_i64();
     let answer = match status.as_str() {
         "accepted" => {
             // Issue 1499: what the gate showed without asking.
