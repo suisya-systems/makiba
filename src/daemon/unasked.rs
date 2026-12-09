@@ -236,7 +236,12 @@ fn pending_in_turn(w: &StateWriter, start: i64, end: i64) -> Result<bool> {
              AND c.actor = ?3 AND c.verb = 'pending' AND c.status = 'done'
              AND CASE WHEN json_valid(c.args_json)
                    THEN COALESCE(json_extract(c.args_json, '$.action') IN ('add', 'escalate'), 0)
-                   ELSE 0 END)",
+                   ELSE 0 END)
+         -- Issue 1789: makibad escalates a permission prompt itself, so the secretary relays it
+         -- with no pending call of its own.
+         OR EXISTS (SELECT 1 FROM pending p WHERE p.status IN ('open', 'escalated')
+                    AND p.created_at <= ?2
+                    AND (p.kind = 'prompt' OR p.prompt_text IS NOT NULL))",
         params![from, to, AGENT_SECRETARY],
         |r| r.get(0),
     )?)

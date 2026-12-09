@@ -601,6 +601,8 @@ enum BranchPr {
     Free { repo: String, commits: Vec<Commit> },
     /// One is there.
     There { url: String, state: String },
+    /// Issue 1790: exactly one open one is there: makibad records it, and sends nothing.
+    Open { repo: String, commits: Vec<Commit> },
 }
 
 /// Issue 1575, in the job's thread, after the push: `None` where no pull request is makibad's to
@@ -648,10 +650,13 @@ fn branch_pr(dir: &Path, j: &Job, base: &str, sent: &str) -> Option<BranchPr> {
         return None;
     }
     match pr_open::list(&repo, &j.branch) {
-        Ok(found) => Some(match found.into_iter().next() {
+        Ok(found) => Some(match found.first() {
+            Some(_) if found.iter().filter(|p| p.state == "open").count() == 1 => {
+                BranchPr::Open { repo, commits }
+            }
             Some(p) => BranchPr::There {
-                url: p.url,
-                state: p.state,
+                url: p.url.clone(),
+                state: p.state.clone(),
             },
             None => BranchPr::Free { repo, commits },
         }),
@@ -1600,7 +1605,8 @@ impl Push {
         while let Ok((j, outcome)) = self.rx.try_recv() {
             match finish(w, &j, &outcome) {
                 Ok(attempt) => {
-                    self.unsent.extend(attempt);
+                    self.unsent
+                        .extend(attempt.and_then(|(id, text)| Some((id, text?))));
                     self.running.remove(&j.command);
                     if let Some(wt) = &j.worktree {
                         self.busy.remove(wt);
@@ -1768,7 +1774,7 @@ fn record_head(w: &StateWriter, j: &Job, head: &str, base_merge: bool) -> Result
 /// (`auto_refused::HELD`, true before the run is parked too): giving such a run work stays the
 /// secretary's. Whether it was told. makibad never writes the run's repository (Issue 241), so
 /// the worker brings the head in itself.
-fn tell_worker(w: &StateWriter, task: &str, what: &str) -> Result<bool> {
+pub(super) fn tell_worker(w: &StateWriter, task: &str, what: &str) -> Result<bool> {
     let open: bool = w.conn().query_row(
         &format!(
             "SELECT EXISTS (SELECT 1 FROM runs r WHERE r.task_id = ?1
@@ -1841,10 +1847,13 @@ fn record_pushed(
     }
 }
 
+/// An attempt's id and the text to send; none where the pull request is there already.
+type Made = (i64, Option<(String, String)>);
+
 /// The command `done` with `branch_pushed`, or `failed`, and the notice to the secretary, together;
 /// or, in the notice's place (Issue 1575), the attempt to open the pull request, whose id and text
 /// are returned to be sent.
-fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (String, String))>> {
+fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
     let mut made = None;
     w.transaction(|w| {
         let (status, kind) = match outcome {
@@ -1895,8 +1904,12 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
                             "{plain} A pull request of this branch is there already: {url} \
                              ({state})."
                         ),
-                        Some(BranchPr::Free { repo, commits }) => {
-                            made = attempt(w, j, head, repo, commits)?;
+                        Some(BranchPr::Free { repo, commits })
+                        | Some(BranchPr::Open { repo, commits }) => {
+                            let exists = matches!(branch_pr, Some(BranchPr::Open { .. }));
+                            // Issue 1790: for one that is there, nothing is sent, only read.
+                            made = attempt(w, j, head, repo, commits)?
+                                .map(|(id, text)| (id, if exists { None } else { Some(text) }));
                             match made {
                                 // Issue 1768: a push no one asked for is told, asking nothing.
                                 Some(_) if j.before.reported.is_some() => {

@@ -278,15 +278,15 @@ fn wait(what: &str, mut ok: impl FnMut() -> bool) {
     }
 }
 
-/// A head whose only failed check is `acceptance` stays with the secretary (its skill's "Failed
-/// only in `acceptance`" case): the worker is not sent back for it.
+/// A head whose only failed check is `acceptance` but not a GitHub Actions job with approvable
+/// lines is a plain failure (skills/pull-request): the worker is sent it.
 #[test]
-fn a_head_failing_only_acceptance_is_not_sent_to_the_worker() {
+fn an_acceptance_failure_that_is_not_approvable_is_sent_to_the_worker() {
     let org = Org::new("accept", Head::PastTestCommit, "failure", "review");
     let _daemon = org.start();
     wait("the result", || org.results() == 1);
 
-    assert_eq!(org.worker(), Vec::<String>::new());
+    assert_eq!(org.worker().len(), 1);
     assert_eq!(org.notices().len(), 1);
-    assert_eq!(org.run_status(), "review");
+    assert_eq!(org.run_status(), "in_use");
 }
