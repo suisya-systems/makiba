@@ -1,8 +1,10 @@
 # Upgrading the base
 
-The base is herdr-core. makiba runs against one release of it and refuses any other. The pin is `PINNED` and `SUPPORTED` in [`src/base/version.rs`](../src/base/version.rs) (`>=0.1.22,<0.1.23`: one patch release, the one the design was read against and the probes of [`docs/design/probes.md`](https://github.com/suisya-systems/makiba-records/blob/moved-2026-12-08/docs/design/probes.md) were run on). [`scripts/install-base.sh`](../scripts/install-base.sh) installs that release into a prefix and reads `PINNED` from the same file, so the pin has one place.
+The base is herdr-core. makiba is pinned to one release of it and starts against that release or a newer release of the same line (same major and minor); it refuses an older release and any other minor or major. The pin is `PINNED` and `SUPPORTED` in [`src/base/version.rs`](../src/base/version.rs) (`>=0.1.22,<0.2.0`: the pin is 0.1.22, the release the design was read against and the probes of [`docs/design/probes.md`](https://github.com/suisya-systems/makiba-records/blob/moved-2026-12-08/docs/design/probes.md) were run on). [`scripts/install-base.sh`](../scripts/install-base.sh) installs that release into a prefix and reads `PINNED` from the same file, so the pin has one place.
 
-herdr-core releases every few days and calls its API a preview. The pin does not follow the releases: a move costs a test run and several probes, so it moves on purpose and rarely.
+A newer release of the same line starts with a warning that names both versions (the running one and the pinned one), when the running core's own schema (`rpc.discover`, what `hc schema` prints) has every operation and field of [`src/base/uses.rs`](../src/base/uses.rs). When one is missing, makiba refuses and names it. The pin itself moves only as "When the pin moves" says.
+
+herdr-core releases every few days and calls its API a preview. The pin does not follow the releases, and a newer release of the line does not need it to: a move costs a test run and several probes, so it moves on purpose and rarely.
 
 ## When the pin moves
 
@@ -29,7 +31,7 @@ Then replace [`docs/base/hc.openrpc.json`](base/hc.openrpc.json) with that defin
 
 ## After the pin lands: the owner's steps
 
-makiba refuses a core of any other version on every connection (`checked_hello` in `src/base/herdr.rs`, `check` in `src/base/version.rs`), and `makiba up` never stops or restarts a running core (`start` in `src/base/herdr.rs`). So a core of the old release still running after the merge refuses the new `makibad`. `makiba up` says so at once: on an older core it stops before it starts anything and names `<its own path> base upgrade` (`other_version` in `src/up.rs`). Type each line in the person's login shell: `makiba up`, `makiba down` and `makiba base upgrade` refuse to run when a `CLAUDE*` or `HC_SESSION`, `HC_SOCKET`, `HC_SCOPE`, `HC_TERMINAL_ID` or `HC_TERMINAL_SOCKET` variable is set (`agent_variable` in `src/up.rs`).
+makiba refuses a core older than its pin, of another minor or major, or a newer one of the line whose schema lacks what makiba uses, on every connection (`checked_hello` in `src/base/herdr.rs`, `check` in `src/base/version.rs`), and `makiba up` never stops or restarts a running core (`start` in `src/base/herdr.rs`). So a core of the old release still running after the merge refuses the new `makibad`. `makiba up` says so at once: on an older core it stops before it starts anything and names `<its own path> base upgrade` (`other_version` in `src/up.rs`). Type each line in the person's login shell: `makiba up`, `makiba down` and `makiba base upgrade` refuse to run when a `CLAUDE*` or `HC_SESSION`, `HC_SOCKET`, `HC_SCOPE`, `HC_TERMINAL_ID` or `HC_TERMINAL_SOCKET` variable is set (`agent_variable` in `src/up.rs`).
 
 The decision behind these steps is [`docs/design/base-upgrade.md`](https://github.com/suisya-systems/makiba-records/blob/moved-2026-12-08/docs/design/base-upgrade.md) (Issue 381).
 
@@ -68,9 +70,9 @@ Use these when the person's makiba has no `base upgrade`, or when the verb refus
 6. **Check.** `hc --version` prints 0.1.22. `makiba events --after N --json | jq -c '.events[] | select(.kind == "dispatcher_started") | {id, occurred_at, base_version: .payload.base_version}'` shows the new start with `base_version` `"0.1.22"`: `makibad` writes it once it has subscribed to the base (`src/daemon/mod.rs`; `events_main` in `src/status_local.rs` returns at most 100 events by default and 1000 with `--limit 1000`). `makiba status` shows `subscribed: yes`.
 7. **When `makiba` is not on `PATH`, or `PATH` finds another build.** Call the binary by its path: `target/debug/makiba` in the checkout, or `PREFIX/bin/makiba` for an install from a release (default `~/.local/bin/makiba`, `docs/installing.md`). makiba reads no variable or config key that names its own binary. `makiba up` starts `makibad` from the file that ran it (`current_exe` in `src/up.rs`), so call `down` and `up` by that same path. The hooks reach makiba through the entry-point link of step 5, not through `PATH`.
 
-## The range stays one patch release
+## The range is the pin's line, and what the schema shows
 
-A wider range would let in a version that no probe has run on. It is revisited only after three pin moves in a row needed nothing but the number changed.
+A newer release of the same line starts on the strength of its schema alone: no probe has run on it. The schema shows that the operations and fields are there, not that they behave as the probes found. That is why the pin moves on the reasons above, and the warning stays until it does.
 
 ## Claude Code
 

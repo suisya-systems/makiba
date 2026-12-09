@@ -352,6 +352,21 @@ pub(crate) fn log_tail(log: &Path, start: u64) -> String {
     }
 }
 
+/// A core newer than the pin is said (both versions) when its schema has what makiba uses, and
+/// refused naming what is missing when it does not (the check is in `Base::hello`).
+fn newer_core(answer: &Result<base::BaseInfo, BaseError>) -> Result<(), Failure> {
+    match answer {
+        Ok(info) if base::version::is_newer_same_line(&info.version) => {
+            println!("warning: {}", base::version::warning(&info.version));
+        }
+        Err(BaseError::Other(d)) if d.kind == base::version::SCHEMA_KIND => {
+            return Err((ErrorKind::Unavailable, d.message.clone()));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// The refusal of a core of session `session` that runs `found`, not the pinned release
 /// (docs/design/base-upgrade.md section 4). An older core names `base upgrade` by the path of
 /// this binary, so that the right build is named even when `PATH` finds another.
@@ -539,6 +554,9 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
     if let Some(Err(BaseError::UnsupportedVersion { found, .. })) = &probe {
         return Err(other_version(&session, found));
     }
+    if let Some(answer) = &probe {
+        newer_core(answer)?;
+    }
     // Nothing listening at the base's socket: the base is stopped, and its programs with it.
     let stopped = matches!(&probe, Some(Err(BaseError::Unavailable(d))) if d.kind == "connect");
     let dir = daemon::state_dir();
@@ -633,6 +651,9 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
         && let Some(found) = started_version(&*the_base)
     {
         return Err(started_other_version(&session, &found));
+    }
+    if probe.is_some() && stopped {
+        newer_core(&the_base.hello())?;
     }
     // Issue 1236: the core that listens now, found running or started by another client meanwhile,
     // must carry the environment the base's start gives the core, which its terminals inherit.

@@ -7,6 +7,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub mod compat;
 mod herdr;
 pub mod settings_names;
 pub mod socket_len;

@@ -279,6 +279,14 @@ fn core_of(session: &str) -> Result<Core, Failure> {
     match super::connect_session_for_start(session, Duration::from_secs(10)).hello() {
         Ok(info) => Ok(Core::Running(info.version)),
         Err(BaseError::UnsupportedVersion { found, .. }) => Ok(Core::Running(found)),
+        // A newer core whose schema is not complete or cannot be read: its version is what counts here.
+        Err(BaseError::Other(d)) if super::version::schema_refusal_version(&d).is_some() => {
+            Ok(Core::Running(
+                super::version::schema_refusal_version(&d)
+                    .unwrap_or_default()
+                    .to_string(),
+            ))
+        }
         Err(BaseError::Unavailable(d)) if d.kind == "connect" && nothing_listens(&socket) => {
             Ok(Core::Stopped)
         }
