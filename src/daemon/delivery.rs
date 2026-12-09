@@ -124,8 +124,10 @@ struct Due {
     held: bool,
     /// Held and younger than `HOLD_FOR`: it does not go by itself.
     waits: bool,
-    /// From the person to the secretary and younger than `PERSON_WAIT` (Issue 1743): it goes
-    /// before others, and not into a turn, where Claude Code marks it as not from the user.
+    /// From the person to the secretary (Issue 1743): it goes before other messages.
+    persons: bool,
+    /// Such a message younger than `PERSON_WAIT`: it does not go into a turn, where Claude Code
+    /// marks it as not from the user.
     between_turns: bool,
 }
 
@@ -182,6 +184,7 @@ impl Delivery {
         let mut q = w.conn().prepare(&format!(
             "SELECT m.id, m.event_id, m.sender, m.recipient, m.kind, {HELD},
                     {HELD} AND {WRITTEN} > ?1,
+                    m.sender = 'person' AND m.recipient = ?2,
                     m.sender = 'person' AND m.recipient = ?2 AND {WRITTEN} > ?3
              FROM messages m JOIN event_deliveries d
                ON d.source_event_id = m.event_id AND d.recipient = m.recipient
@@ -203,12 +206,13 @@ impl Delivery {
                     kind: r.get(4)?,
                     held: r.get(5)?,
                     waits: r.get(6)?,
-                    between_turns: r.get(7)?,
+                    persons: r.get(7)?,
+                    between_turns: r.get(8)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(q);
-        due.sort_by_key(|m| !m.between_turns); // stable: the rest stays oldest first
+        due.sort_by_key(|m| !m.persons); // stable: each part stays oldest first
         let now = Instant::now();
         // The messages that already went with an earlier push of this pass.
         let mut gone = HashSet::new();
