@@ -20,7 +20,7 @@ pub enum Kind {
     List(&'static str),
     /// The path of a program; the row that says how to type it.
     Path(&'static str),
-    /// A number no command sets; the row that says so.
+    /// A whole number from 1; the row that says how to type it.
     Number(&'static str),
     /// `config` takes it, the screen shows no row of it.
     Hidden,
@@ -77,7 +77,12 @@ const LANG: &str = "settings.lang.";
 
 /// Every setting `config` knows (spec section 12).
 pub static SETTINGS: [Setting; 11] = [
-    setting(CAPACITY_KEY, false, Kind::Number("settings.not_here"), true),
+    setting(
+        CAPACITY_KEY,
+        false,
+        Kind::Number("settings.hint.number"),
+        true,
+    ),
     // The screen shows it and the phase as the one setting `asking`.
     setting(super::gate::MODE_KEY, true, Kind::Hidden, false),
     setting(
@@ -171,7 +176,8 @@ pub fn read(
         let stored = super::language::get(c, "", s.key)?;
         let set = stored.is_some();
         let value = match stored {
-            _ if s.key == CAPACITY_KEY && !running => Value::Null,
+            // A number the person set is known whether or not makibad runs.
+            _ if s.key == CAPACITY_KEY && !set && !running => Value::Null,
             _ if s.key == CAPACITY_KEY => json!(super::belt::recorded_capacity(c)?),
             v => json!(v),
         };

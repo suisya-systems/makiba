@@ -631,6 +631,14 @@ fn every_exit_code_of_spec_rs_is_produced() {
         .unwrap();
         c.last_insert_rowid()
     };
+    // The exit 70 below: a `config set` whose record cannot be written fails inside makibad.
+    Connection::open(d.db_path())
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER no_config_set BEFORE INSERT ON events WHEN NEW.kind = 'config_set'
+             BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
+        )
+        .unwrap();
     let file = d.root.join("text.md");
     std::fs::write(&file, "Some text.\n").unwrap();
     let file = file.to_str().unwrap().to_string();

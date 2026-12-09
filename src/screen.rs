@@ -1553,6 +1553,9 @@ fn setting_entry(c: &Ctx, s: &Setting, v: &Value, project: Option<&str>) -> Valu
         }
         Kind::Number(row) => {
             hint = json!(c.w.get(row));
+            if sendable {
+                confirm = json!({"act": "setting", "key": key, "project": project});
+            }
             "number"
         }
         Kind::Hidden => "hidden",
@@ -1591,7 +1594,12 @@ fn typed_setting(k: &Value, typed: &str) -> Value {
         None => !s.per_project && k["project"].is_null(),
     };
     let plain = !typed.starts_with('-') && !typed.chars().any(char::is_control);
-    if !scope || !plain || !matches!(s.kind, Kind::List(_) | Kind::Path(_)) {
+    let typable = match s.kind {
+        Kind::List(_) | Kind::Path(_) => true,
+        Kind::Number(_) => crate::daemon::dispatch::capacity_value(typed).is_some(),
+        Kind::Choice(..) | Kind::Hidden => false,
+    };
+    if !scope || !plain || !typable {
         return Value::Null;
     }
     json!(config_line(s.key, &quote(typed), project))

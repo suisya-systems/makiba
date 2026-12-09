@@ -452,10 +452,10 @@ settings.cancel	Cancel
 settings.send	Set
 settings.unset	Not set
 settings.unknown	Not known
-settings.not_here	It cannot be changed here yet.
 settings.hint.list	Separate them with commas. Leave it empty for none.
 settings.hint.checks	Separate them with commas.
 settings.hint.path	The full path of a program. Leave it empty to turn this off.
+settings.hint.number	A whole number, 1 or more.
 settings.lang.en	English
 settings.lang.ja	Japanese
 setting.conversation_language	The language makiba talks to you in

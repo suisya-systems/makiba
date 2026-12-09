@@ -508,7 +508,7 @@ fn propose(w: &StateWriter, actor: &str, args: &Value) -> Response {
     if issues.is_empty() && takes.is_empty() && !lane {
         return Err(usage("a range names Issues, a condition (takes), or both"));
     }
-    let capacity = super::dispatch::capacity_from_env() as i64;
+    let capacity = super::dispatch::capacity(w.conn()).map_err(internal)? as i64;
     let at_once = int_arg(args, "at_once")?;
     if lane && at_once != 1 {
         return Err(usage("a triage lane has at_once 1"));
@@ -2941,7 +2941,7 @@ fn design_first(c: &Connection, id: i64) -> rusqlite::Result<bool> {
 /// a candidate waiting for a dependency or that could not be read whole keeps it open).
 /// Called inside the caller's transaction. Returns the task ids dispatched.
 pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
-    let capacity = super::dispatch::capacity_from_env();
+    let capacity = super::dispatch::capacity(w.conn())?;
     type Row = (
         i64,
         i64,
@@ -5328,10 +5328,14 @@ fn kept_out(
     Ok("no_slot".into())
 }
 
-/// The `max_concurrent_workers` the running `makibad` recorded in its `dispatcher_started` (the
+/// The capacity the fill holds runs against: the person's number (Issue 1740), otherwise the
+/// `max_concurrent_workers` the running `makibad` recorded in its `dispatcher_started` (the
 /// newest of the pid in `dispatcher`, at or after its `started_at`, as the person's `status` reads
-/// its mode and session): the capacity its fill holds runs against. None when none is recorded.
+/// its mode and session). None when neither is recorded.
 pub(super) fn recorded_capacity(c: &Connection) -> rusqlite::Result<Option<i64>> {
+    if let Some(n) = super::dispatch::stored_capacity(c)? {
+        return Ok(Some(n as i64));
+    }
     Ok(c.query_row(
         "SELECT json_extract(e.payload_json, '$.max_concurrent_workers')
          FROM events e JOIN dispatcher d ON d.id = 1
