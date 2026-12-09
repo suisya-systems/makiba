@@ -1161,16 +1161,24 @@ pub fn approval_carries(repo: &Path, base: &str, approved: &str, head: &str) -> 
         if !out.status.success() {
             return None;
         }
-        // A header line `index <old>..<new>[ <mode>]`; a line of the patch's content starts with
-        // ' ', '+' or '-', and a line of a binary patch holds no space.
-        Some(
-            out.stdout
-                .split_inclusive(|b| *b == b'\n')
-                .filter(|l| !(l.starts_with(b"index ") && l.windows(2).any(|w| w == b"..")))
-                .flatten()
-                .copied()
-                .collect::<Vec<u8>>(),
-        )
+        // A header line `index <old>..<new>[ <mode>]` keeps all but its blob ids, so a mode the
+        // base changed still differs; a line of the patch's content starts with ' ', '+' or '-',
+        // and a line of a binary patch holds no space.
+        let mut patch = Vec::with_capacity(out.stdout.len());
+        for l in out.stdout.split_inclusive(|b| *b == b'\n') {
+            match l.strip_prefix(b"index ") {
+                Some(rest) if l.windows(2).any(|w| w == b"..") => {
+                    let ids = rest
+                        .iter()
+                        .position(|b| *b == b' ' || *b == b'\n')
+                        .unwrap_or(rest.len());
+                    patch.extend_from_slice(b"index");
+                    patch.extend_from_slice(&rest[ids..]);
+                }
+                _ => patch.extend_from_slice(l),
+            }
+        }
+        Some(patch)
     };
     merges > 0 && matches!((own(approved), own(head)), (Some(a), Some(b)) if a == b)
 }
