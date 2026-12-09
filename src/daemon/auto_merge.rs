@@ -121,8 +121,11 @@ fn again_due(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<Option<A
     type Newest = (i64, String, Option<String>, bool, Option<String>);
     let newest: Option<Newest> = c
         .query_row(
-            "SELECT id, coalesce(json_extract(args_json, '$.method'), 'squash'),
-                    json_extract(result_json, '$.result.status'),
+            // Read as text only: a request refused for a malformed field is recorded too.
+            "SELECT id, CASE WHEN json_type(args_json, '$.method') = 'text'
+                             THEN json_extract(args_json, '$.method') ELSE 'squash' END,
+                    CASE WHEN json_type(result_json, '$.result.status') = 'text'
+                         THEN json_extract(result_json, '$.result.status') END,
                     json_extract(result_json, '$.result.pending_id') IS NOT NULL, finished_at
              FROM commands WHERE verb = 'merge'
                AND coalesce(json_extract(args_json, '$.action'), 'request') = 'request'
