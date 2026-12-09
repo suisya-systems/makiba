@@ -304,11 +304,11 @@ fn the_update_skill_leaves_the_record_to_makibad() {
     )
     .unwrap();
     assert!(
-        !skill.contains("Record the head the notice names, unless it is recorded already"),
+        !skill.contains("Record the head the notice names"),
         "the skill still tells the secretary to record the head after every update"
     );
     assert!(
-        skill.contains("`makibad` records the new head of a pull request it follows itself"),
-        "the skill says makibad records it"
+        !skill.contains("`state` `pushed`"),
+        "the skill still has a step that calls pr pushed after update"
     );
 }
