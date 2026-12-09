@@ -13458,7 +13458,7 @@ fn tool(v: Verb) -> Value {
             &["task"],
         ),
         Verb::Update => (
-            "Have makibad bring a pushed worker branch up to date with its base: fetch, then merge origin/<base> into the run's worktree (a merge commit, never a rebase) and push it, never forced. Refused when the worktree has uncommitted changes, is on another branch, the branch is not at origin or moved there; a conflict is undone and its files named. Answers accepted; a notice tells you the new head (then record it with pr pushed) or why it failed.",
+            "Have makibad bring a pushed worker branch up to date with its base: fetch, then merge origin/<base> into the run's worktree (a merge commit, never a rebase) and push it, never forced. Refused when the worktree has uncommitted changes, is on another branch, the branch is not at origin or moved there; a conflict is undone and its files named. Answers accepted; a notice tells you the new head or why it failed.",
             Map::from_iter([("task".into(), text.clone()), ("base".into(), text.clone())]),
             &["task", "base"],
         ),

@@ -114,7 +114,7 @@ Write every GitHub CLI, `curl` or `wget` command plainly, with no variable or su
 
 ## New commits on an open pull request
 
-A done report that makibad pushes itself (step 3) is not yours to push. For any other, call mcp__makiba__push and end your turn: `makibad` records the new head itself, with no notice, and its CI notice comes next. A notice that asks you to record a head (after update too): when it is to be recorded, deal with the cause it names, then call mcp__makiba__pr with `state` `pushed`, `repo`, `pr`, `task` and the new full `head`.
+A done report that makibad pushes itself (step 3) is not yours to push. For any other, call mcp__makiba__push and end your turn: `makibad` records the new head itself, with no notice, and its CI notice comes next. A notice that asks you to record a head: when it is to be recorded, deal with the cause it names, then call mcp__makiba__pr with `state` `pushed`, `repo`, `pr`, `task` and the new full `head`.
 
 ## Main moved under a pushed branch
 
