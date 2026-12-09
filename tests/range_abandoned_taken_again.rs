@@ -386,7 +386,8 @@ fn a_run_abandoned_after_the_new_range_was_read_does_not_end_it() {
     let clones = tempfile::tempdir().unwrap();
     let mut belt = belt(&clones);
     let a = org.a(&mut belt, &[5]);
-    let b = org.b(&mut belt, a, &[5]);
+    // Issue 1776: a read that admits no Issue is not approved, so #8 is admitted beside #5.
+    let b = org.b(&mut belt, a, &[5, 8]);
     assert_eq!(
         left_out(&org.range(b), 5),
         json!(format!("dispatched r{a}-5"))

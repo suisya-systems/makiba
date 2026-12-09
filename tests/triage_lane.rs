@@ -412,6 +412,13 @@ fn refused(r: Result<Value, DoorError>, words: &str) -> DoorError {
 fn a_lane_and_an_ordinary_range_replace_only_their_own_kind() {
     let org = Org::new("side");
     org.ledger(Some(LEDGER));
+    // Issue 1776: a read that admits no Issue is not approved, so the ordinary ranges' Issues are
+    // open.
+    org.issues(&[
+        issue(50, None, "", &[]),
+        issue(51, None, "", &[]),
+        issue(52, None, "", &[]),
+    ]);
     let clones = tempfile::tempdir().unwrap();
     let mut belt = Belt::from_env(clones.path().to_path_buf());
     let r = org.ordinary(&[50], 1);
@@ -964,6 +971,8 @@ fn the_lane_is_shown_on_the_read_surface_the_tool_and_the_preview() {
 
     let org = Org::new("seen");
     org.ledger(Some(LEDGER));
+    // Issue 1776: a read that admits no Issue is not approved, so #1 is open.
+    org.issues(&[issue(1, None, "", &[])]);
     let clones = tempfile::tempdir().unwrap();
     let mut belt = Belt::from_env(clones.path().to_path_buf());
     let r = org.ordinary(&[1], 1);

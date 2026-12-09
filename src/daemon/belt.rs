@@ -751,7 +751,11 @@ fn approve(w: &StateWriter, actor: &str, args: &Value) -> Response {
     }
     // Issue 1776: a read that admits no Issue starts nothing, so it is not approved; the refusal
     // lists each Issue with its reason.
-    let left_out: Vec<(i64, String)> = {
+    // A triage lane's read has no goal clause by design and an idle lane stays active until an
+    // Issue serves a clause, so a lane is approved on any read (Issue 1430).
+    let left_out: Vec<(i64, String)> = if is_lane(w.conn(), g.id).map_err(|e| db(e.into()))? {
+        Vec::new()
+    } else {
         let mut q = w
             .conn()
             .prepare(
