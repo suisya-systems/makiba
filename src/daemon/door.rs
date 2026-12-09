@@ -6789,7 +6789,7 @@ fn merge_yes(
                AND json_extract(context_json, '$.pr') = ?2
              ORDER BY id DESC LIMIT 1",
             params![repo, pr],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, PendingContext>(2)?)),
         )
         .optional()?;
     let Some((pending, answer, context)) = newest else {
