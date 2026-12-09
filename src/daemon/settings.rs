@@ -1,0 +1,196 @@
+//! The settings (Issue 1729): the one list of what `config` takes, and what the screen shows of
+//! each. A key `config` knows is an entry here, and every entry that is not [`Kind::Hidden`] is a
+//! row of the screen's settings, so a new setting appears there by itself; its words are the rows
+//! `setting.<key>` and `setting.<key>.does` of `roles/locale/screen/` (and `.confirm`, when it
+//! loosens what the person is asked).
+
+use rusqlite::Connection;
+use serde_json::{Value, json};
+
+/// How much the person is asked about a project's work: `setup::ASKING`, over the project's
+/// `merge_approval_mode` and `phase`.
+pub const ASKING_KEY: &str = "asking";
+/// How many workers run at once.
+pub const CAPACITY_KEY: &str = "max_concurrent_workers";
+
+pub enum Kind {
+    /// One of these values; the words of a value are the row of this prefix and the value.
+    Choice(fn() -> Vec<&'static str>, &'static str),
+    /// A comma list; the row that says how to type it.
+    List(&'static str),
+    /// The path of a program; the row that says how to type it.
+    Path(&'static str),
+    /// A number no command sets; the row that says so.
+    Number(&'static str),
+    /// `config` takes it, the screen shows no row of it.
+    Hidden,
+}
+
+/// What of a setting loosens what the person is asked.
+pub enum Loosens {
+    Nothing,
+    Any,
+    Values(&'static [&'static str]),
+}
+
+pub struct Setting {
+    pub key: &'static str,
+    /// A project's, else the organization's.
+    pub per_project: bool,
+    pub kind: Kind,
+    /// One a person really changes, apart from the rest.
+    pub main: bool,
+    pub loosens: Loosens,
+}
+
+const fn setting(key: &'static str, per_project: bool, kind: Kind, main: bool) -> Setting {
+    Setting {
+        key,
+        per_project,
+        kind,
+        main,
+        loosens: Loosens::Nothing,
+    }
+}
+
+const fn loosening(mut s: Setting, loosens: Loosens) -> Setting {
+    s.loosens = loosens;
+    s
+}
+
+fn conversation() -> Vec<&'static str> {
+    super::language::codes(super::language::CONVERSATION)
+}
+
+fn artifact() -> Vec<&'static str> {
+    super::language::codes(super::language::ARTIFACT)
+}
+
+fn asking() -> Vec<&'static str> {
+    super::setup::ASKING
+        .iter()
+        .map(|(name, ..)| *name)
+        .collect()
+}
+
+const LANG: &str = "settings.lang.";
+
+/// Every setting `config` knows (spec section 12).
+pub static SETTINGS: [Setting; 11] = [
+    setting(CAPACITY_KEY, false, Kind::Number("settings.not_here"), true),
+    // The screen shows it and the phase as the one setting `asking`.
+    setting(super::gate::MODE_KEY, true, Kind::Hidden, false),
+    setting(
+        "conversation_language",
+        false,
+        Kind::Choice(conversation, LANG),
+        true,
+    ),
+    setting(
+        "artifact_language",
+        true,
+        Kind::Choice(artifact, LANG),
+        true,
+    ),
+    loosening(
+        setting(
+            super::project::OWNERS_KEY,
+            false,
+            Kind::List("settings.hint.list"),
+            false,
+        ),
+        Loosens::Any,
+    ),
+    loosening(
+        setting(
+            super::project::HOSTS_KEY,
+            true,
+            Kind::List("settings.hint.list"),
+            false,
+        ),
+        Loosens::Any,
+    ),
+    setting(
+        super::call::KEY,
+        false,
+        Kind::Path("settings.hint.path"),
+        true,
+    ),
+    loosening(
+        setting(
+            super::required_checks::KEY,
+            true,
+            Kind::List("settings.hint.checks"),
+            false,
+        ),
+        Loosens::Any,
+    ),
+    setting(super::door::PHASE_KEY, true, Kind::Hidden, false),
+    // A mark of what the person has looked at, not a setting.
+    setting(super::door::PHASE_SEEN_KEY, true, Kind::Hidden, false),
+    loosening(
+        setting(ASKING_KEY, true, Kind::Choice(asking, "asking."), true),
+        Loosens::Values(&["flagged", "fewest"]),
+    ),
+];
+
+pub fn find(key: &str) -> Option<&'static Setting> {
+    SETTINGS.iter().find(|s| s.key == key)
+}
+
+/// The keys, as `config` names them.
+pub fn keys() -> Vec<&'static str> {
+    SETTINGS.iter().map(|s| s.key).collect()
+}
+
+/// The level of `setup::ASKING` that `mode` and the phase of `project` come to. Under `human` the
+/// phase changes nothing.
+pub fn asking_level(c: &Connection, project: &str, mode: &str) -> rusqlite::Result<&'static str> {
+    let phase = super::door::project_phase(c, project)?;
+    let of_mode = || super::setup::ASKING.iter().filter(|(_, m, _)| *m == mode);
+    Ok(of_mode()
+        .find(|(_, _, p)| *p == phase)
+        .or_else(|| of_mode().next())
+        .unwrap_or(&super::setup::ASKING[0])
+        .0)
+}
+
+/// `settings[]` of the status read: each setting the screen shows, of the organization
+/// and of each of `projects`, with its value now (null when not set or not known) and whether one
+/// is stored. `mode` is the one `makibad` recorded, and `running` whether it runs: what only
+/// `makibad` knows is null when it does not, never this process's own environment.
+pub fn read(
+    c: &Connection,
+    projects: &[String],
+    mode: Option<&str>,
+    running: bool,
+) -> rusqlite::Result<Vec<Value>> {
+    let mut out = Vec::new();
+    let shown = |s: &&Setting| !matches!(s.kind, Kind::Hidden);
+    for s in SETTINGS.iter().filter(shown).filter(|s| !s.per_project) {
+        let stored = super::language::get(c, "", s.key)?;
+        let set = stored.is_some();
+        let value = match stored {
+            _ if s.key == CAPACITY_KEY && !running => Value::Null,
+            _ if s.key == CAPACITY_KEY => json!(super::belt::recorded_capacity(c)?),
+            v => json!(v),
+        };
+        out.push(json!({"project": null, "key": s.key, "value": value, "set": set}));
+    }
+    for p in projects {
+        for s in SETTINGS.iter().filter(shown).filter(|s| s.per_project) {
+            let (value, set) = if s.key == ASKING_KEY {
+                let own = super::gate::set_mode(c, p)?;
+                let level = own.or(mode).map(|m| asking_level(c, p, m)).transpose()?;
+                (json!(level), own.is_some())
+            } else {
+                let stored = super::language::get(c, p, s.key)?;
+                let set = stored.is_some();
+                let unset = (s.key == "artifact_language").then(|| "en".to_string());
+                (json!(stored.or(unset)), set)
+            };
+            out.push(json!({"project": p, "key": s.key, "value": value, "set": set}));
+        }
+    }
+    Ok(out)
+}

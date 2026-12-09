@@ -442,3 +442,40 @@ asking.set	Set.
 asking.later	makiba sets this when it has copied the repository.
 asking.unset	Not chosen. Nothing about this changed, and the next setup asks again.
 asking.trust_list	One step is left for you: the repository has no file .github/trust-paths. Until it does, each design that waits for approval and each change to an existing test still comes to you. To add it, open this page and commit the file:
+settings.open	Settings
+settings.close	Close
+settings.main	Settings you may want to change
+settings.rest	Other settings
+settings.organization	All projects
+settings.change	Change
+settings.cancel	Cancel
+settings.send	Set
+settings.unset	Not set
+settings.unknown	Not known
+settings.not_here	It cannot be changed here yet.
+settings.hint.list	Separate them with commas. Leave it empty for none.
+settings.hint.checks	Separate them with commas.
+settings.hint.path	The full path of a program. Leave it empty to turn this off.
+settings.lang.en	English
+settings.lang.ja	Japanese
+setting.conversation_language	The language makiba talks to you in
+setting.conversation_language.does	The secretary writes to you in this language.
+setting.max_concurrent_workers	Workers at once
+setting.max_concurrent_workers.does	makiba runs up to this many workers at the same time, and one more for each triage lane.
+setting.notify_command	Notification
+setting.notify_command.does	makiba runs this program when something waits for your answer.
+setting.asking	How much you are asked
+setting.asking.does	It decides which changes wait for your yes.
+setting.asking.flagged.confirm	Changes that pass CI and makiba's checks can then land without asking you.
+setting.asking.fewest.confirm	Changes that pass CI and makiba's checks can then land without asking you, and so can more changes to everyday tests.
+setting.artifact_language	The language of pull requests and Issues
+setting.artifact_language.does	makiba writes this project's pull requests, Issues and commit messages in this language.
+setting.allowed_repo_owners	GitHub owners the secretary may add repositories from
+setting.allowed_repo_owners.does	The secretary may register a repository of these owners itself.
+setting.allowed_repo_owners.confirm	The secretary can then register repositories of an owner you add without a command from you.
+setting.network_hosts	Sites the workers may reach
+setting.network_hosts.does	This project's workers may reach these sites, from the next time each one starts.
+setting.network_hosts.confirm	Workers can then reach the sites you add without asking you.
+setting.required_checks	Checks GitHub must require
+setting.required_checks.does	makiba merges nothing into the default branch that GitHub was last seen not to guard with these checks.
+setting.required_checks.confirm	makiba no longer stops merging because GitHub does not require a check you take off this list.

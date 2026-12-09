@@ -5331,7 +5331,7 @@ fn kept_out(
 /// The `max_concurrent_workers` the running `makibad` recorded in its `dispatcher_started` (the
 /// newest of the pid in `dispatcher`, at or after its `started_at`, as the person's `status` reads
 /// its mode and session): the capacity its fill holds runs against. None when none is recorded.
-fn recorded_capacity(c: &Connection) -> rusqlite::Result<Option<i64>> {
+pub(super) fn recorded_capacity(c: &Connection) -> rusqlite::Result<Option<i64>> {
     Ok(c.query_row(
         "SELECT json_extract(e.payload_json, '$.max_concurrent_workers')
          FROM events e JOIN dispatcher d ON d.id = 1
