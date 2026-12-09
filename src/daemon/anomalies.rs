@@ -37,6 +37,8 @@ const DONE_NO_REPORT_MS: i64 = 120_000;
 const NO_STATUS_MS: i64 = 180_000;
 const SECRETARY_NO_STATUS_MS: i64 = 180_000;
 const SECRETARY_STILL_MS: i64 = 600_000;
+/// How long a head a done report names may stay off origin before `unpushed_head` (Issue 1770).
+const UNPUSHED_HEAD_MS: i64 = 600_000;
 /// How long a holding folder fails to be read or listed before `holding_unreadable` (Issue 726):
 /// 10 minutes, unless `HOLDING_UNREADABLE_ENV` says otherwise.
 const HOLDING_UNREADABLE_MS: i64 = 600_000;
@@ -62,10 +64,13 @@ pub enum Rule {
     /// A secretary turn that ended with a question to the person and no pending entry for it
     /// (Issue 1774, unasked.rs).
     UnaskedQuestion,
+    /// A run in review whose newest done report names a head not at origin 10 minutes after it
+    /// (Issue 1770).
+    UnpushedHead,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 11] = [
+    pub const ALL: [Rule; 12] = [
         Rule::BlockedQuestion,
         Rule::BlockedPermission,
         Rule::BlockedAuth,
@@ -77,6 +82,7 @@ impl Rule {
         Rule::SecretaryStill,
         Rule::HoldingUnreadable,
         Rule::UnaskedQuestion,
+        Rule::UnpushedHead,
     ];
 
     /// The name written in events (spec section 11).
@@ -93,6 +99,7 @@ impl Rule {
             Rule::SecretaryStill => "secretary_still",
             Rule::HoldingUnreadable => "holding_unreadable",
             Rule::UnaskedQuestion => "unasked_question",
+            Rule::UnpushedHead => "unpushed_head",
         }
     }
 
@@ -121,7 +128,8 @@ impl Rule {
             Rule::SecretaryGone
             | Rule::SecretaryStill
             | Rule::HoldingUnreadable
-            | Rule::UnaskedQuestion => "",
+            | Rule::UnaskedQuestion
+            | Rule::UnpushedHead => "",
         }
     }
 }
@@ -235,6 +243,8 @@ struct Subject {
     generation: Option<i64>,
     folder: Option<String>,
     turn_key: Option<String>,
+    /// The head an `unpushed_head` names (Issue 1770).
+    head: Option<String>,
 }
 
 impl Subject {
@@ -248,6 +258,9 @@ impl Subject {
         }
         if let Some(k) = &self.turn_key {
             p["turn_key"] = k.as_str().into();
+        }
+        if let Some(h) = &self.head {
+            p["head"] = h.as_str().into();
         }
         p
     }
@@ -500,6 +513,7 @@ impl Anomalies {
                 generation: None,
                 folder: None,
                 turn_key: Some(k.clone()),
+                head: None,
             })
             .collect())
     }
@@ -525,6 +539,7 @@ fn load_open(w: &StateWriter) -> Result<HashSet<Subject>> {
             generation: p["generation"].as_i64(),
             folder: p["folder"].as_str().map(String::from),
             turn_key: p["turn_key"].as_str().map(String::from),
+            head: p["head"].as_str().map(String::from),
         };
         if kind == "anomaly_raised" {
             open.insert(s);
@@ -551,6 +566,7 @@ fn holding_subjects(h: &Holding, now: i64) -> Vec<Subject> {
             generation: None,
             folder: Some(folder.to_string_lossy().into_owned()),
             turn_key: None,
+            head: None,
         })
         .collect()
 }
@@ -579,6 +595,7 @@ fn evaluate(w: &StateWriter, open: &HashSet<Subject>, now: i64) -> Result<Vec<Su
             generation: None,
             folder: None,
             turn_key: None,
+            head: None,
         };
         // A run that ended keeps only the anomaly it already had: `gone` makes it `failed`.
         if !active && !open.contains(&held_gone) {
@@ -592,10 +609,12 @@ fn evaluate(w: &StateWriter, open: &HashSet<Subject>, now: i64) -> Result<Vec<Su
                     generation: None,
                     folder: None,
                     turn_key: None,
+                    head: None,
                 });
             }
         }
     }
+    out.extend(unpushed_heads(w, now)?);
     let worker_anomaly = !out.is_empty();
     let latest: Option<(i64, i64, Option<String>)> = w
         .conn()
@@ -618,8 +637,56 @@ fn evaluate(w: &StateWriter, open: &HashSet<Subject>, now: i64) -> Result<Vec<Su
                 generation: Some(generation),
                 folder: None,
                 turn_key: None,
+                head: None,
             });
         }
+    }
+    Ok(out)
+}
+
+/// The runs in review (newest launch a code launch) whose newest done report names a head, at
+/// least `UNPUSHED_HEAD_MS` ago, that no record of the run puts at origin (Issue 1770). A run with
+/// no done report, or whose newest one names no head, has no row: NULL never matches.
+fn unpushed_heads(w: &StateWriter, now: i64) -> Result<Vec<Subject>> {
+    let mut q = w.conn().prepare(&format!(
+        "WITH rep AS (
+           SELECT r.id AS run, r.task_id AS task,
+                  json_extract(e.payload_json, '$.head') AS head, {at} AS at
+             FROM runs r JOIN events e ON e.id =
+                  (SELECT x.id FROM events x
+                    WHERE x.run_id = r.id AND x.kind = 'worker_reported'
+                      AND json_valid(x.payload_json)
+                      AND json_extract(x.payload_json, '$.state') = 'done'
+                    ORDER BY x.id DESC LIMIT 1)
+            WHERE r.status = 'review'
+              AND (SELECT l.kind FROM run_launch l WHERE l.run_id = r.id
+                    ORDER BY l.id DESC LIMIT 1) = 'code')
+         SELECT task, head FROM rep
+          WHERE head IS NOT NULL AND ?1 - at >= ?2
+            AND NOT EXISTS (SELECT 1 FROM events o WHERE o.run_id = rep.run AND json_valid(o.payload_json)
+                  AND ((o.kind = 'branch_pushed' AND json_extract(o.payload_json, '$.head') = rep.head)
+                    OR (o.kind = 'branch_updated' AND json_extract(o.payload_json, '$.new') = rep.head)
+                    OR (o.kind IN ('pr_opened', 'fix_pushed')
+                        AND json_extract(o.payload_json, '$.head_oid') = rep.head)))
+            AND NOT EXISTS (SELECT 1 FROM pr_watches p
+                             WHERE p.run_id = rep.run AND p.head_oid = rep.head)
+          ORDER BY run",
+        at = ms("e.occurred_at")
+    ))?;
+    let rows = q.query_map(params![now, UNPUSHED_HEAD_MS], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (task, head) = row?;
+        out.push(Subject {
+            task: Some(task),
+            rule: Rule::UnpushedHead,
+            generation: None,
+            folder: None,
+            turn_key: None,
+            head: Some(head),
+        });
     }
     Ok(out)
 }
@@ -880,6 +947,12 @@ fn raise(
             holding_after_ms.unwrap_or(HOLDING_UNREADABLE_MS) / 1000
         )),
         (_, Some(key), true) => Some(unasked_notice(key, about.unwrap_or(&Value::Null))),
+        (_, _, true) if s.rule == Rule::UnpushedHead => Some(format!(
+            "Anomaly unpushed_head on {}: the head {} named by its done report is not at origin \
+             after 10 minutes; push it or ask the worker why it is not pushed.",
+            s.task.as_deref().unwrap_or(""),
+            s.head.as_deref().unwrap_or("")
+        )),
         _ => None,
     };
     if let Some(body) = body {

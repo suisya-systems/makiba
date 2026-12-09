@@ -458,6 +458,10 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
         "anomalies[].question",
         "the first line of the question an unasked_question names; null for other rules",
     ),
+    (
+        "anomalies[].head",
+        "the head an unpushed_head names; null for other rules",
+    ),
     ("anomalies[].rule", "the rule of the open anomaly"),
     ("anomalies[].since", "when it was raised"),
     ("anomalies[].task_id", "the task of the open anomaly"),
