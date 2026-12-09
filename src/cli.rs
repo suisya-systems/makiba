@@ -1228,6 +1228,35 @@ pub fn exit(code: i32) -> ExitCode {
 /// A preview's refusal: the kind it exits with and what it says.
 type Refusal = (ErrorKind, String);
 
+/// Stored text as an approval preview prints it (Issue 1773): every control character but the
+/// newline and the tab, and every bidirectional or other format mark, as `\u{..}`, so text an agent
+/// wrote or GitHub held cannot move the cursor, clear the screen or reorder what the person reads
+/// before the question. Only what reaches the terminal is escaped: the text the approval's sum and
+/// signature bind is the stored one.
+fn terminal_safe(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let format = matches!(c,
+                '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}' | '\u{180e}'
+                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}');
+            if (c.is_control() && c != '\n' && c != '\t') || format {
+                format!("\\u{{{:x}}}", c as u32)
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// `println!` through [`terminal_safe`]. An approval preview names it `println` inside its own
+/// body, so every line it prints, one added later included, reaches the terminal escaped.
+macro_rules! safe_println {
+    ($($t:tt)*) => {
+        std::println!("{}", terminal_safe(&format!($($t)*)))
+    };
+}
+
 /// Before `range approve`: print the draft and `makibad`'s newest complete read of it, read from
 /// `state.db` as `status` reads it, with its id, and ask on the terminal unless `yes`. The read's
 /// id goes with the approval (or the read named with `--read`, Issue 408), so a read made since is
@@ -1237,6 +1266,8 @@ type Refusal = (ErrorKind, String);
 /// mode is not known (Issue 638). A `state.db` that cannot be opened or read is `unavailable`; the
 /// draft's own state (no such range, no complete read, the person's no) is `conflict`.
 fn approve_preview(id: i64, yes: bool) -> Result<(i64, Result<String, &'static str>), Refusal> {
+    // Issue 1773: the draft's text, Issue titles and every other line printed, escaped.
+    macro_rules! println { ($($t:tt)*) => { safe_println!($($t)*) }; }
     let status = crate::status_local::read_here().map_err(|e| (ErrorKind::Unavailable, e))?;
     let conflict = |e: String| (ErrorKind::Conflict, e);
     let range = status["ranges"]
@@ -1551,12 +1582,15 @@ fn on_resume(status: &Value, range: &Value) -> String {
 /// the warnings once more in the conversation language, from fixed sentences; they are no part
 /// of the text and its sum.
 fn merge_preview(id: i64, yes: bool) -> Result<(String, String), Refusal> {
+    // Issue 1773: the entry's text and warning lines printed escaped; `text`, which the sum and
+    // the signature bind, is returned as stored.
+    macro_rules! println { ($($t:tt)*) => { safe_println!($($t)*) }; }
     let status = crate::status_local::read_here().map_err(|e| (ErrorKind::Unavailable, e))?;
     let conflict = |e: String| (ErrorKind::Conflict, e);
     let lang = status["conversation_language"].as_str().unwrap_or("en");
     let (text, shown, warnings) =
         crate::status_local::merge_entry_here(id, lang).map_err(entry_refusal)?;
-    print!("{text}");
+    print!("{}", terminal_safe(&text));
     // Issue 1547: the mode of the project of the entry's task.
     let row = |key: &str, field: &str, value: &Value| {
         status[key]
