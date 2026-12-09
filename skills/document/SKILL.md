@@ -6,31 +6,11 @@ when_to_use: The person asks for a document (a report, a summary, a comparison, 
 
 # document
 
-The rules are borrowed from libretto; none of its code or services is used. A document worker has a working folder, not a git worktree: what it hands over goes in `out/`, which is kept after the close (spec section 12).
-
-## 1. The maker
-
-mcp__makiba__dispatch with `kind` `document`, a `task_id`, a `title` and a `brief`. No `project` is needed. The brief says, in English:
-
-- The request, in the person's words translated faithfully, and who will read the document.
-- The language of the document.
-- Every fact carries its source next to it: a link, a file path with its line, or the name of a document and its section. A claim with no source is marked as the maker's judgment.
-- The result goes in `out/` of its working folder. Its done report gives the absolute path of each file in `out/` and lists the sources it used.
-- This is not a code task: it has no repository, so it does not commit, and its done report names files instead of a commit. Its rules about the worktree read as its working folder.
-
-## 2. The reviewer
-
-When the maker reports done, do not close it yet. mcp__makiba__dispatch a second `document` task (a new `task_id`) whose brief gives:
-
-- The request, word for word as the maker got it.
-- The absolute path of the maker's `out/`. The reviewer reads it and does not edit it.
-- Its job: read the draft against the request (what is asked and not answered, what is answered and not asked), and check that each fact carries a source and that the source says it. Report done with a list of findings, each with where in the draft and why, or "no findings".
-
-## 3. Until it is clean
-
-- Findings go to the maker with mcp__makiba__send. When it reports done again, give the reviewer the new draft with mcp__makiba__send and wait for its report.
-- Repeat until the reviewer reports no findings. If the two disagree on something only the person can decide, put it to the person (the escalation skill).
-
-## 4. Hand it over
-
-Only now tell the person the result: the path of each file in the maker's `out/`, a short summary, and anything left open. Then save a raw note if either worker's report had one (the curate skill), and close both workers with mcp__makiba__close. `out/` stays after the close.
+1. **The maker.** mcp__makiba__dispatch with `kind` `document`, a `task_id`, a `title` and a `brief` (no `project`). The brief says, in English:
+   - The request, in the person's words translated faithfully, who will read the document, and its language.
+   - Every fact carries its source next to it: a link, a file path with its line, or a document and its section. A claim with no source is marked as the maker's judgment.
+   - The result goes in `out/` of its working folder, which is kept after the close. The done report gives the absolute path of each file there and the sources used.
+   - It has no repository: nothing is committed, and the rules about the worktree read as its working folder.
+2. **The reviewer.** When the maker reports done, do not close it: dispatch a second `document` task. Its brief gives the request word for word, the absolute path of the maker's `out/` (to read, not to edit) and its job: what is asked and not answered, what is answered and not asked, and whether each fact carries a source that says it. It reports findings, each with where and why, or "no findings".
+3. **Until it is clean.** Findings go to the maker with mcp__makiba__send, its new draft to the reviewer, until there are none. What only the person can decide goes to them (`makiba:escalation`).
+4. **Hand it over.** Only now give the person the path of each file, a short summary and anything left open. Then save the workers' notes (`makiba:curate`) and close both with mcp__makiba__close.
