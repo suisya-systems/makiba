@@ -1,7 +1,7 @@
 ---
 name: delegate
 description: Hand one task to a new worker with the dispatch tool. The dispatcher makes the worktree or the working folder, writes the worker's settings and launches it; the secretary writes the brief and registers a project with the project tool.
-when_to_use: A request is ready to hand to a worker; a worker sends "base is stale"; a launch failed and the notice came to you.
+when_to_use: A request is ready to hand to a worker; a launch failed and the notice came to you.
 ---
 
 # delegate
@@ -48,7 +48,3 @@ How a worker commits, tests, reviews, reports, cleans up, selects lessons, and w
 - End your turn; the worker's reports reach you as messages.
 - A launch that failed comes to you as a notice. Tell the person when it needs them, and dispatch again with a new task id once the cause is fixed.
 - mcp__makiba__peek shows a worker's terminal. Do not infer its state from screen text alone.
-
-## A worker says "base is stale"
-
-Call mcp__makiba__project with the project's slug and repository; when the notice says done, send the worker "origin/<branch> is updated to <sha>: run git fetch origin" (the sha is in the notice). If it failed, tell the person the reason.

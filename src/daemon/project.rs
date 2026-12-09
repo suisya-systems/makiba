@@ -248,6 +248,8 @@ struct Job {
     ci_reported: bool,
     /// A command `setup`: a preparation the secretary asked for (Issue 1584), not a fetch.
     prepare: bool,
+    /// A fetch `makibad` started for a worker's "base is stale" (Issue 1788).
+    stale: Option<Stale>,
     cancel: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     rx: Receiver<std::result::Result<Value, DoorError>>,
@@ -300,6 +302,8 @@ impl Projects {
             job.stop();
             if job.prepare {
                 finish_prepare(w, &job, r)?;
+            } else if let Some(stale) = &job.stale {
+                finish_stale(w, &job, stale, r)?;
             } else {
                 finish(w, &job, r)?;
             }
@@ -322,6 +326,7 @@ impl Projects {
             let cancel = Arc::new(AtomicBool::new(false));
             let (tx, rx) = channel();
             let prepare = verb == "setup";
+            let stale = Stale::from_args(&args);
             let handle = if prepare {
                 let known = Known::read(w, args["slug"].as_str(), &repo)?;
                 let asked = args["slug"].as_str().map(String::from);
@@ -335,8 +340,17 @@ impl Projects {
             } else {
                 let (repos, url, gh) = (self.repos.clone(), self.url.clone(), self.gh.clone());
                 let (slug, repo, cancel) = (slug.clone(), repo.clone(), Arc::clone(&cancel));
+                let asked = stale.clone();
                 std::thread::spawn(move || {
-                    let r = fetch(&repos, url.as_deref(), &gh, id, &slug, &repo, &cancel);
+                    let r = fetch(&repos, url.as_deref(), &gh, id, &slug, &repo, &cancel).map(
+                        |mut v| {
+                            if let Some(s) = &asked {
+                                v["reached"] =
+                                    s.reached(&repos, url.as_deref(), &gh, &slug, &cancel);
+                            }
+                            v
+                        },
+                    );
                     if !cancel.load(Ordering::SeqCst) {
                         let _ = tx.send(r);
                     }
@@ -348,6 +362,7 @@ impl Projects {
                 repo,
                 ci_reported: args["ci_reported"] == json!(true),
                 prepare,
+                stale,
                 cancel,
                 handle: Some(handle),
                 rx,
@@ -430,7 +445,7 @@ fn finish(w: &StateWriter, job: &Job, r: std::result::Result<Value, DoorError>) 
                 job.slug, job.repo, e.message
             ),
         };
-        settle(w, job, &line, r.as_ref().err(), &body)
+        settle(w, job, &line, r.as_ref().err(), Some(&body))
     })
 }
 
@@ -440,7 +455,7 @@ fn settle(
     job: &Job,
     line: &str,
     failed: Option<&DoorError>,
-    body: &str,
+    body: Option<&str>,
 ) -> Result<()> {
     w.conn().execute(
         "UPDATE commands SET status = ?2, result_json = ?3, error_kind = ?4,
@@ -453,8 +468,215 @@ fn settle(
             failed.map(|e| e.kind.as_str())
         ],
     )?;
-    super::door::notice_untasked(w, AGENT_SECRETARY, body)?;
+    if let Some(body) = body {
+        super::door::notice_untasked(w, AGENT_SECRETARY, body)?;
+    }
     Ok(())
+}
+
+// ---- a worker's "base is stale" (Issue 1788) ---------------------------------------------------
+
+/// What a worker asked for: `origin/<branch>` at or after `need`, or the latest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Stale {
+    task: String,
+    branch: String,
+    need: Option<String>,
+}
+
+/// The worker's fixed sentence (its rules): `base is stale: need origin/<branch> at or after
+/// <sha>`, or `... at or after the latest`. The branch and the sha are checked so that git can
+/// take them as they are.
+pub fn parse_stale(text: &str) -> Option<(String, Option<String>)> {
+    let rest = text
+        .trim()
+        .strip_prefix("base is stale: need origin/")?
+        .trim_end_matches('.');
+    let (branch, need) = rest.split_once(" at or after ")?;
+    let branch_ok = !branch.is_empty()
+        && !branch.starts_with(['-', '/', '.'])
+        && !branch.ends_with(['/', '.'])
+        && !branch.contains("..")
+        && branch
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'));
+    let need = need.trim();
+    let need = if need == "the latest" {
+        None
+    } else if (7..=40).contains(&need.len()) && need.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(need.to_ascii_lowercase())
+    } else {
+        return None;
+    };
+    branch_ok.then(|| (branch.to_string(), need))
+}
+
+impl Stale {
+    fn from_args(args: &Value) -> Option<Stale> {
+        Some(Stale {
+            task: args["stale_for"].as_str()?.to_string(),
+            branch: args["branch"].as_str()?.to_string(),
+            need: args["need"].as_str().map(String::from),
+        })
+    }
+
+    /// After the fetch: the clone's `<branch>` and whether it holds what was asked.
+    fn reached(
+        &self,
+        repos: &Path,
+        url: Option<&str>,
+        gh: &str,
+        slug: &str,
+        cancel: &AtomicBool,
+    ) -> Value {
+        let git = Git {
+            gh,
+            seam: url,
+            cancel,
+        };
+        let dest = repos.join(slug);
+        // The fetch advances the default branch only: any other branch is not known to be current.
+        if git
+            .run(Some(&dest), &["symbolic-ref", "--short", "HEAD"])
+            .ok()
+            .as_deref()
+            != Some(self.branch.as_str())
+        {
+            return json!({"head": null, "ok": false});
+        }
+        let reference = format!("refs/heads/{}", self.branch);
+        let Ok(head) = git.run(Some(&dest), &["rev-parse", "--verify", &reference]) else {
+            return json!({"head": null, "ok": false});
+        };
+        let ok = match &self.need {
+            None => true,
+            Some(sha) => git
+                .run(
+                    Some(&dest),
+                    &[
+                        "merge-base",
+                        "--is-ancestor",
+                        &format!("{sha}^{{commit}}"),
+                        &reference,
+                    ],
+                )
+                .is_ok(),
+        };
+        json!({"head": head, "ok": ok})
+    }
+
+    fn asked(&self) -> String {
+        format!(
+            "{} asked for origin/{} at or after {}",
+            crate::spec::worker_agent_id(&self.task),
+            self.branch,
+            self.need.as_deref().unwrap_or("the latest")
+        )
+    }
+}
+
+/// The door's half, for a worker's send to the secretary: when the text is the fixed sentence and
+/// the worker's project can be fetched, the `project` command is recorded `accepted` for the
+/// pass, and the send is answered without a message to the secretary. `None` leaves the send as
+/// it is: another text, another role, a project with no repository, or a fetch under way.
+pub(super) fn base_stale(
+    w: &StateWriter,
+    role: Role,
+    actor: &str,
+    to: &str,
+    text: &str,
+) -> Result<Option<Value>> {
+    if role != Role::Worker || to != AGENT_SECRETARY {
+        return Ok(None);
+    }
+    let Some((branch, need)) = parse_stale(text) else {
+        return Ok(None);
+    };
+    let Some(task) = actor.strip_prefix(crate::spec::WORKER_AGENT_PREFIX) else {
+        return Ok(None);
+    };
+    let found: Option<(String, Option<String>)> = w
+        .conn()
+        .query_row(
+            "SELECT p.slug, p.origin_url FROM runs r JOIN projects p ON p.id = r.project_id
+             WHERE r.task_id = ?1",
+            [task],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((slug, Some(url))) = found else {
+        return Ok(None);
+    };
+    let Some(repo) = super::triage::owner_repo_from_url(&url).filter(|r| parse_repo(r).is_some())
+    else {
+        return Ok(None);
+    };
+    // The checks of the secretary's own `project`: an owner the person has not allowed, a slug
+    // that is another repository and a fetch under way leave the send as it is.
+    if accept(w, role, actor, &slug, &repo, None).is_err() {
+        return Ok(None);
+    }
+    let args = json!({"slug": slug, "repo": repo, "task": task, "stale_for": task,
+                      "branch": branch, "need": need});
+    let answer = json!({"slug": slug, "status": "accepted",
+                        "base_stale": "makibad fetches the project and tells you when origin is updated"});
+    // Not recorded: no fetch is queued, so the send goes to the secretary as it would have.
+    Ok(super::door::insert_command(
+        w,
+        actor,
+        "project",
+        &args,
+        None,
+        "accepted",
+        &Ok(answer.clone()),
+    )
+    .map(|_| answer))
+}
+
+/// The command `done` or `failed`. The worker is told by `makibad` when its base is there; the
+/// secretary is told in every other case.
+fn finish_stale(
+    w: &StateWriter,
+    job: &Job,
+    stale: &Stale,
+    r: std::result::Result<Value, DoorError>,
+) -> Result<()> {
+    let line = super::door::line(&r).to_string();
+    w.transaction(|w| {
+        let asked = stale.asked();
+        let body = match &r {
+            Err(e) => Some(format!(
+                "Project {} ({}) could not be fetched: {}. {asked}: it waits for you.",
+                job.slug, job.repo, e.message
+            )),
+            Ok(v) if v["reached"]["ok"] == json!(true) => {
+                let head = v["reached"]["head"].as_str().unwrap_or_default();
+                let told = super::push::tell_worker(
+                    w,
+                    &stale.task,
+                    &format!(
+                        "origin/{} is updated to {head}: run git fetch origin.",
+                        stale.branch
+                    ),
+                )?;
+                (!told).then(|| {
+                    format!(
+                        "Project {} is fetched: {asked}, and origin/{} is at {head}. makibad did not tell the worker (its run is parked, held or closed): send it \"origin/{} is updated to {head}: run git fetch origin\" if it needs it.",
+                        job.slug, stale.branch, stale.branch
+                    )
+                })
+            }
+            Ok(v) => Some(format!(
+                "Project {} is fetched, but {asked} and origin/{} is {}. The worker waits for you.",
+                job.slug,
+                stale.branch,
+                v["reached"]["head"]
+                    .as_str()
+                    .map_or("not in the clone".to_string(), |h| format!("at {h}"))
+            )),
+        };
+        settle(w, job, &line, r.as_ref().err(), body.as_deref())
+    })
 }
 
 // ---- the preparation the secretary asks for (Issue 1584) --------------------------------------
@@ -558,7 +780,7 @@ fn finish_prepare(
             ),
         };
         let line = super::door::line(&answer).to_string();
-        settle(w, job, &line, answer.as_ref().err(), &body)
+        settle(w, job, &line, answer.as_ref().err(), Some(&body))
     })
 }
 
