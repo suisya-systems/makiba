@@ -1856,6 +1856,34 @@ fn tell_to_go_on(w: &StateWriter, d: &Done, task: &str) -> Result<bool> {
     Ok(due)
 }
 
+/// Issue 1803: the failed CI's notice `body` (the failed jobs' links and the log's excerpt) to the
+/// worker of `task`, whose run is at work or in review and not held (`auto_refused::HELD`): it
+/// finds the cause. Whether a rerun of a flaky job is worth it stays the secretary's: `makibad`
+/// reruns nothing. A parked run is woken by `wake_with_notice` instead. Whether it was sent.
+fn tell_the_failure(w: &StateWriter, task: &str, body: &str, d: &Done) -> Result<bool> {
+    let due: bool = w.conn().query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM runs r WHERE r.task_id = ?1
+                            AND r.status IN ('in_use', 'review') AND NOT {})",
+            super::auto_refused::HELD
+        ),
+        [task],
+        |r| r.get(0),
+    )?;
+    if !due {
+        return Ok(false);
+    }
+    let excerpt = d.excerpt.as_deref().unwrap_or("");
+    let first = body.strip_suffix(excerpt).unwrap_or(body);
+    let agent = crate::spec::worker_agent_id(task);
+    let text = format!(
+        "{first} Find the cause of each failed job and fix it, then report as your rules say. Whether to rerun a job that looks flaky is the secretary's choice: do not rerun it yourself. makibad tells you this in the secretary's place.{excerpt}"
+    );
+    super::door::notice(w, &agent, task, &text)?;
+    super::door::sent_back(w, &agent)?;
+    Ok(true)
+}
+
 /// Write one result: the row, the event and the notice, together, with `merge` (Issue 387)
 /// appended to the notice of a passed result, and `run_attempts` (Issue 427) in the event of a
 /// failed one. For a failed result of a head that is its test commit alone (`lone_test_commit`,
@@ -1932,30 +1960,44 @@ fn record_result(
         })?;
         // A failed CI brings a parked run back with that reason (Issue 283). A watch that ended
         // without a result does not: it goes to the secretary only.
-        if let (Outcome::Concluded(s, _), Some(task)) = (&d.outcome, &task)
-            && s.status == "failed"
-        {
-            super::park::wake_with_notice(
+        let failed_task = match (&d.outcome, &task) {
+            (Outcome::Concluded(s, _), Some(task)) if s.status == "failed" => Some(task),
+            _ => None,
+        };
+        let woke = match failed_task {
+            Some(task) => super::park::wake_with_notice(
                 w,
                 task,
                 "ci_failed",
                 json!({"repo": d.repo, "pr": d.pr, "head_oid": d.head}),
                 &body,
-            )?;
-        }
-        let told = match (&d.outcome, &task) {
-            (Outcome::Concluded(s, _), Some(task)) if s.status == "failed" && lone_test_commit => {
-                tell_to_go_on(w, d, task)?
-            }
+            )?,
+            None => false,
+        };
+        let told = match failed_task {
+            Some(task) if lone_test_commit => tell_to_go_on(w, d, task)?,
+            _ => false,
+        };
+        // Issue 1803: any other failed head reaches the worker with the same links and log, unless
+        // the run was woken with this notice just now.
+        let sent = match failed_task {
+            Some(task) if !lone_test_commit && !woke => tell_the_failure(w, task, &body, d)?,
             _ => false,
         };
         // The sentence goes before the log's excerpt, which is data.
-        let body = if told {
+        let sentence = if told {
+            " makibad told the worker to go on."
+        } else if sent {
+            " makibad sent the worker this notice."
+        } else {
+            ""
+        };
+        let body = if sentence.is_empty() {
+            body
+        } else {
             let excerpt = d.excerpt.as_deref().unwrap_or("");
             let first = body.strip_suffix(excerpt).unwrap_or(&body);
-            format!("{first} makibad told the worker to go on.{excerpt}")
-        } else {
-            body
+            format!("{first}{sentence}{excerpt}")
         };
         // The notice (spec 5.4): the event, the message, the pending delivery with no attempt.
         let event = w.append_event(&NewEvent {
