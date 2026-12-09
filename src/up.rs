@@ -466,6 +466,9 @@ fn core_environment(session: &str, the_base: &dyn base::Base, dir: &Path) -> Res
     if let Some(found) = started_version(the_base) {
         return Err(started_other_version(session, &found));
     }
+    // The replacement may be a newer release of the line: warned, or refused when its schema lacks
+    // what makiba uses.
+    newer_core(&the_base.hello())?;
     match base::core_environment_of(session, timeout) {
         base::CoreEnvironment::Carried => {
             let body = base::replaced_empty_core(session, pid, &gaps);
