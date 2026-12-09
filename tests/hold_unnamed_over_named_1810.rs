@@ -1,6 +1,6 @@
 //! Issue 1810, diff review round 1: an ordinary hold that names nothing, asked while a named hold
 //! stands, is not lifted when the named change lands; a hold that names a change is not put over
-//! one that names nothing.
+//! one that names nothing, nor one that names the same number in another repository.
 //!
 //! The harness is `tests/hold_until_landed_1810.rs`'s: the door and the PR watch in this process,
 //! with a stand-in `gh`.
@@ -208,5 +208,17 @@ fn a_named_hold_over_an_unnamed_one_is_refused() {
     let org = Org::new();
     org.hold("c", json!({})).unwrap();
     let r = org.hold("c", json!({"after_pr": LANDS}));
+    assert_eq!(kind(&r), Some(ErrorKind::Conflict), "{r:?}");
+}
+
+/// Diff review round 2: the same number in another repository is another wait.
+#[test]
+fn a_named_hold_in_another_repository_is_not_the_standing_one() {
+    let org = Org::new();
+    let first = org.hold("a", json!({"after_pr": LANDS})).unwrap();
+    assert_eq!(first["until"]["repo"], format!("o/{SLUG}"), "{first}");
+    // The task's pull request is now one of another repository.
+    prwatch::register(&org.w, "pr_opened", "a", "o/other", 5, HEAD).unwrap();
+    let r = org.hold("a", json!({"after_pr": LANDS}));
     assert_eq!(kind(&r), Some(ErrorKind::Conflict), "{r:?}");
 }

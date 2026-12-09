@@ -12029,8 +12029,13 @@ fn merge_hold(
                     (None, None) => {}
                     (Some(_), None) => reuse = None,
                     (s, Some(new)) => {
+                        let repo = |v: &Value| v["repo"].as_str().map(str::to_ascii_lowercase);
                         let same = s.as_ref().is_some_and(|s| {
-                            s["after"] == new["after"] && s["number"] == new["number"]
+                            s["after"] == new["after"]
+                                && s["number"] == new["number"]
+                                && s["project"] == new["project"]
+                                && repo(s).is_some()
+                                && repo(s) == repo(new)
                         });
                         if !same {
                             return Ok(Err(refuse(
