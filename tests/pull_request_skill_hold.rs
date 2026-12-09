@@ -94,6 +94,5 @@ fn the_section_says_when_to_hold() {
 fn the_section_says_when_to_lift() {
     let s = the_section();
     assert_has(&s, "`action` `lift`", "the lift action");
-    assert_has(&s, "landing notice", "lift once the other one landed");
     assert_has(&s, "asks at once after the lift", "a lift lets makibad ask");
 }

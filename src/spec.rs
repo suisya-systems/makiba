@@ -358,6 +358,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.turn_event_id",
     "$.turn_key",
     "$.typed",
+    "$.until",
     "$.value",
     "$.verdict",
     "$.version",
