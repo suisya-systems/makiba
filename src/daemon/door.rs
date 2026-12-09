@@ -614,7 +614,7 @@ impl Door {
                         let r = Err(refuse(
                             ErrorKind::Conflict,
                             why,
-                            "push the test commit alone with push and head, record it with pr, and record a later head once CI failed there",
+                            "the test commit goes to origin alone first (makibad pushes and records a reported first test commit itself); record a later head once CI failed there",
                         ));
                         let _ = record(&w, &actor, verb, &args, idem, &r);
                         return r;
@@ -12971,7 +12971,7 @@ fn tool(v: Verb) -> Value {
             &["state", "repo", "pr", "head", "task"],
         ),
         Verb::Push => (
-            "Have makibad push a worker's branch: the run's worktree, on its branch, clean, pushed as its head to the same branch at origin, never forced. With head (the full id of the branch's test commit, the one with the Acceptance-Test trailer), that commit alone is pushed. A head past the test commit is refused until a failed CI run is recorded at the test commit on a pull request of the branch, recorded by this task or by another task on the same branch of the project. Answers accepted. A new head of the run's open pull request makibad records itself, with no notice. Otherwise a notice tells you the head pushed (then record it with pr) or why it failed.",
+            "Have makibad push a worker's branch: the run's worktree, on its branch, clean, pushed as its head to the same branch at origin, never forced. With head (the full id of the branch's test commit, the one with the Acceptance-Test trailer), that commit alone is pushed. A worker's first test commit, reported done, makibad pushes itself: no call is needed for it. A head past the test commit is refused until a failed CI run is recorded at the test commit on a pull request of the branch, recorded by this task or by another task on the same branch of the project. Answers accepted. A new head of the run's open pull request makibad records itself, with no notice. Otherwise a notice tells you the head pushed (then record it with pr) or why it failed.",
             Map::from_iter([("task".into(), text.clone()), ("head".into(), text.clone())]),
             &["task"],
         ),
