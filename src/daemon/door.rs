@@ -1611,18 +1611,19 @@ fn question_key(text: &str) -> String {
 
 /// Issue 1775: `pending add` of `question` for `task` is refused when an answered entry of the
 /// same task, or of a run of the same project whose `issue_refs` names an Issue the task's run
-/// names, already decides it: the same question, or the step its answer leads to (its `if_yes`
-/// for a yes, its `if_no` for a no). The refusal names that entry and its answer.
-/// Only the newest answer of a question decides, newest by the door's record of what answered it,
-/// as `language_approval` reads it; a newer answer the person did not give decides nothing. A yes
-/// keeps the question from being asked again only in its own words and of its own run: makibad's
-/// gates read the person's yes to the exact question of the run, which must stay askable.
+/// names, already decides it: the same question answered other than yes, or the step its answer
+/// leads to (its `if_yes` for a yes, its `if_no` for a no). The refusal names that entry and its
+/// answer. Only the newest answer of a question decides, newest by the door's record of what
+/// answered it, as `language_approval` reads it; a newer answer the person did not give decides
+/// nothing. A yes never keeps its own question from being asked again: makibad's checks read the
+/// person's yes to the exact question of the run and may ask for it anew (a known limit asked
+/// before the last diff review, `accepted_limit`).
 fn answered_decides(c: &Connection, task: &str, question: &str) -> Result<(), DoorError> {
     let key = question_key(question);
     let mut q = c
         .prepare(
             "SELECT p.id, p.question, p.answer, p.context_json, o.task_id,
-                    p.answered_by = 'person', o.id = r.id FROM pending p
+                    p.answered_by = 'person' FROM pending p
                JOIN runs o ON o.id = p.run_id
                JOIN runs r ON r.task_id = ?1
               WHERE p.kind = 'question' AND p.status = 'answered' AND p.answer IS NOT NULL
@@ -1651,13 +1652,12 @@ fn answered_decides(c: &Connection, task: &str, question: &str) -> Result<(), Do
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, bool>(5)?,
-                r.get::<_, bool>(6)?,
             ))
         })
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
         .map_err(internal)?;
     let mut seen = std::collections::HashSet::new();
-    for (id, asked, answer, context, of, by_person, own_run) in rows {
+    for (id, asked, answer, context, of, by_person) in rows {
         let asked_key = question_key(&asked);
         // Newest first: an older answer of a question already seen is superseded.
         if !seen.insert(asked_key.clone()) || !by_person {
@@ -1668,12 +1668,7 @@ fn answered_decides(c: &Connection, task: &str, question: &str) -> Result<(), Do
             .get(format!("if_{answer}"))
             .and_then(Value::as_str)
             .map(question_key);
-        let same = if answer == "yes" {
-            own_run && asked == question
-        } else {
-            asked_key == key
-        };
-        let how = if same {
+        let how = if answer != "yes" && asked_key == key {
             "already asked this question"
         } else if step.as_deref() == Some(key.as_str()) {
             "already decided this step"
