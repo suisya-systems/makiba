@@ -55,6 +55,8 @@ One exception: the step was refused again after the person's yes, and they say y
 
 A step of your own (Issue 1586): do not run it again in any form, have nothing else run it, and add no entry: `makibad` writes the person's entry and tells you its id; put it to the person, who alone answers it. Only their yes to an entry that asks whether to try the step once more lets you run it, once, as it was.
 
+When nothing needed that step of your own (the task went on without it, or its result is no longer wanted), you may instead set its entry aside: `pending` with action `set_aside`, the entry's id and a one-line `reason`. It then leaves the person's list and stays listed with your reason, and they can still answer or withdraw it. It is never run, never answered by you and never withdrawn by you. Without a reason from you the entry stays on the person's list. A worker's entry cannot be set aside.
+
 ## A hold you set
 
 A hold written to a worker ("commit nothing") says what ends it: the recorded yes to the entry, by the person or the operator with its own key. Once `makibad`'s record holds that yes, tell the worker yourself that the hold is over; never before.

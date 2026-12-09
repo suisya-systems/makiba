@@ -1703,6 +1703,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
         ));
     }
     match str_arg(args, "action")? {
+        "set_aside" => set_aside(w, role, args),
         "not_pending" => {
             if role != Role::Secretary {
                 return Err(refuse(
@@ -1865,7 +1866,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
             let (to, from) = if action == "escalate" {
                 ("escalated", "('open')")
             } else {
-                ("withdrawn", "('open','escalated')")
+                ("withdrawn", "('open','escalated','set_aside')")
             };
             let changed = c
                 .execute(
@@ -1918,13 +1919,102 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                 })
                 .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
                 .map_err(internal)?;
-            Ok(json!({"entries": rows}))
+            // Issue 1637: the entries set aside are listed apart: none of them waits for an answer.
+            let aside: Vec<Value> = set_aside_entries(c)
+                .map_err(internal)?
+                .into_iter()
+                .map(|(id, question, reason)| {
+                    json!({"id": id, "question": question, "reason": reason})
+                })
+                .collect();
+            Ok(json!({"entries": rows, "set_aside": aside}))
         }
         "count" => answer_counts(c, args),
         other => Err(usage(format!(
-            "action is add, escalate, withdraw, list, count or not_pending, not {other:?}"
+            "action is add, escalate, withdraw, set_aside, list, count or not_pending, not {other:?}"
         ))),
     }
+}
+
+/// The longest reason the secretary gives when it sets an entry aside.
+const SET_ASIDE_REASON_MAX: usize = 200;
+
+/// The entries set aside (Issue 1637), oldest first: each with its id, question and reason.
+pub(crate) fn set_aside_entries(c: &Connection) -> rusqlite::Result<Vec<(i64, String, String)>> {
+    c.prepare(
+        "SELECT id, question, coalesce(json_extract(context_json, '$.set_aside'), '')
+         FROM pending WHERE status = 'set_aside' AND json_valid(context_json) ORDER BY id",
+    )?
+    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    .collect()
+}
+
+/// `pending set_aside` (Issue 1637): the secretary sets aside its own refused-step entry, with a
+/// one-line reason. Only the secretary's entry of a step auto mode refused for the secretary
+/// itself (no run, `subject` secretary) that still waits (escalated); a worker's entry, one the
+/// person answered or withdrew, and any other entry are refused. The entry leaves the person's
+/// list, is neither answered nor withdrawn, and the person can still answer or withdraw it.
+fn set_aside(w: &StateWriter, role: Role, args: &Value) -> Response {
+    if role != Role::Secretary {
+        return Err(refuse(
+            ErrorKind::Denied,
+            "only the secretary sets aside its own refused step",
+            "",
+        ));
+    }
+    let c = w.conn();
+    let id = id_arg(args)?;
+    let reason = str_arg(args, "reason")?.trim();
+    if reason.is_empty() || reason.contains('\n') || reason.chars().count() > SET_ASIDE_REASON_MAX {
+        return Err(usage(format!(
+            "reason is one line of at most {SET_ASIDE_REASON_MAX} characters, saying why nothing needs the person"
+        )));
+    }
+    let row: Option<(String, bool)> = c
+        .query_row(
+            "SELECT status, run_id IS NULL
+                    AND json_extract(context_json, '$.stop_line') = ?2
+                    AND json_extract(context_json, '$.subject') = 'secretary'
+             FROM pending WHERE id = ?1 AND json_valid(context_json)",
+            params![id, super::auto_refused::LINE],
+            |r| Ok((r.get(0)?, r.get::<_, Option<bool>>(1)?.unwrap_or(false))),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((status, own)) = row else {
+        return Err(refuse(
+            ErrorKind::NotFound,
+            format!("no pending entry {id}"),
+            "",
+        ));
+    };
+    if !own {
+        return Err(refuse(
+            ErrorKind::Denied,
+            format!(
+                "pending entry {id} is not a step auto mode refused for the secretary: only that entry is set aside"
+            ),
+            "",
+        ));
+    }
+    let changed = c
+        .execute(
+            "UPDATE pending SET status = 'set_aside',
+               context_json = json_set(context_json, '$.set_aside', ?2)
+             WHERE id = ?1 AND status = 'escalated'",
+            params![id, reason],
+        )
+        .map_err(internal)?;
+    if changed == 0 {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "pending entry {id} is {status}; only one that waits for the person is set aside"
+            ),
+            "",
+        ));
+    }
+    Ok(json!({"id": id, "status": "set_aside", "reason": reason}))
 }
 
 /// `pending count` (Issue 1519): the answers of a period by who decided and who entered them, and
@@ -2332,7 +2422,7 @@ impl Question {
                 "UPDATE pending SET status = 'answered', answer = ?1, answered_by = ?2,
                    answered_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
                    context_json = json_patch(context_json, json_object('decided_by', ?4))
-                 WHERE id = ?3 AND (status IN ('open','escalated')
+                 WHERE id = ?3 AND (status IN ('open','escalated','set_aside')
                    OR (status = 'answered' AND answer = 'no' AND ?1 = 'yes'
                        AND json_extract(context_json, '$.stop_line') = 'auto_mode'))",
                 params![
@@ -2536,7 +2626,8 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
             )
             .map_err(internal)
     };
-    let live = ["open", "escalated"].contains(&status.as_str()) || (retry && was_no()?);
+    let live =
+        ["open", "escalated", "set_aside"].contains(&status.as_str()) || (retry && was_no()?);
     if !live {
         return Err(refuse(
             ErrorKind::Conflict,
@@ -13244,13 +13335,14 @@ fn tool(v: Verb) -> Value {
             &["task_id"],
         ),
         Verb::Pending => (
-            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it lets review set such an allowance. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold.",
+            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it lets review set such an allowance. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them. set_aside (id, reason) is the secretary's own: it sets aside the entry of a step auto mode refused for the secretary when nothing needs it, with a one-line reason; the entry leaves the person's list but stays listed with the reason, and the person can still answer or withdraw it. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold.",
             Map::from_iter(
                 [
                     (
                         "action".into(),
-                        json!({"type": "string", "enum": ["add", "escalate", "withdraw", "list", "count", "not_pending"]}),
+                        json!({"type": "string", "enum": ["add", "escalate", "withdraw", "set_aside", "list", "count", "not_pending"]}),
                     ),
+                    ("reason".into(), text.clone()),
                     ("covers".into(), text.clone()),
                     ("from".into(), text.clone()),
                     ("to".into(), text.clone()),

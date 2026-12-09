@@ -166,13 +166,16 @@ pub const PENDING_ESCALATED: &str = "escalated";
 pub const PENDING_ANSWERED: &str = "answered";
 /// A pending entry withdrawn with no answer.
 pub const PENDING_WITHDRAWN: &str = "withdrawn";
-/// The states of a pending entry (`pending.status`), as the `CHECK` of `src/db/schema_v12.sql`
+/// A pending entry of the secretary's own refused step that the secretary set aside (Issue 1637).
+pub const PENDING_SET_ASIDE: &str = "set_aside";
+/// The states of a pending entry (`pending.status`), as the `CHECK` of `src/db/schema_v14.sql`
 /// holds them.
 pub const PENDING_STATES: &[&str] = &[
     PENDING_OPEN,
     PENDING_ESCALATED,
     PENDING_ANSWERED,
     PENDING_WITHDRAWN,
+    PENDING_SET_ASIDE,
 ];
 
 /// Every top-level field of a pending entry's `context_json` that SQL in `src/` names or
@@ -214,6 +217,7 @@ pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
     "requested_by",
     "review_kind",
     "review_rounds",
+    "set_aside",
     "stop_line",
     "subject",
     "tests",
