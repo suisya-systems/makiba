@@ -1,0 +1,60 @@
+# The words of makiba doctor in Japanese (Issue 1747).
+found	このマシンで見つかった問題: {n} 件
+none	このマシンに問題は見つかりませんでした。
+claude_missing	Claude Code（claude コマンド）が見つかりません。
+claude_missing.fix	Claude Code をインストールしてログインし、次を実行してください: makiba up
+claude_version	この Claude Code のバージョンは使えません: {found}（必要なもの: {want}）
+claude_version.fix	次を実行してください: claude update
+git	git {want} 以降が必要です。今の状態: {found}
+git.fix	新しい git をインストールしてください。
+gh_missing	GitHub CLI（gh コマンド）が見つかりません。
+gh_missing.fix	インストールしてから、次を実行してください: gh auth login
+gh_login	GitHub CLI がログインしていないか、GitHub に接続できません。
+gh_login.fix	ネットワークに問題がなければ、次を実行してください: gh auth login
+programs	見つからないプログラム: {x}
+programs.fix	インストールしてください。
+sandbox	見つからないプログラム: {x}。ないと窓口とワーカーが起動できないことがあります。
+sandbox.fix	インストールしてから、次を実行してください: makiba up
+bwrap	bubblewrap がサンドボックスを作れないため、窓口とワーカーが起動できません。
+bwrap.fix	名前空間を作れるようにしてください。次が成功する必要があります: {x}
+runtime	XDG_RUNTIME_DIR が設定されていないため、makibad が起動できません。
+runtime_open	XDG_RUNTIME_DIR が、あなただけが読めるフォルダではありません: {x}
+runtime.fix	次のページの 1 のとおりに設定してください: {url}
+base_missing	makiba のベースが見つかりません。
+base_missing.fix	次のページの 2 のとおりにインストールしてください: {url}
+base_stopped	ベースが動いていません。
+up.fix	次を実行してください: makiba up
+up_says.fix	makiba up を実行すると、原因が表示されます。
+base_version	ベースのバージョンは {found} です。この makiba には {want} が必要です。
+base_old.fix	次を実行してください: makiba base upgrade
+base_new.fix	makiba のほうがベースより古いです。次を実行してください: makiba upgrade
+base_error	ベースが正しく応答しません: {x}
+base_ok	ベース: 動作中（バージョン {found}）
+never	ここでは makiba がまだ起動されていません。
+records	makiba の記録を読み取れません: {x}
+makibad_down	makibad が動いていません。
+makibad_apart	makibad は動いていますが、ベースにつながっていません。
+makibad_apart.fix	1 分ほど待って、もう一度 makiba doctor を実行してください。変わらなければ makiba down、続けて makiba up を実行してください。
+makibad_ok	makibad: 動作中
+secretary_stopped	窓口が終了し、makibad による再起動も止まっています。
+secretary_gone	窓口が終了しました。makibad が起動し直しています。
+secretary_gone.fix	1 分ほど待って、もう一度 makiba doctor を実行してください。
+secretary_none	窓口が起動されていません。
+secretary_waits	窓口が確認画面であなたを待っています。
+secretary_still	対応待ちがあるのに、窓口が 10 分間動いていません。
+attach.fix	窓口の端末を開いてください: {attach}
+secretary_ok	窓口: 動作中
+secretary_starting	窓口: 起動中
+secretary_unknown	窓口: makibad が動いていないため不明
+question	作業 {task} の質問がまだ答えられていません: {text}
+question.fix	makiba status で内容を読んでから、次を実行してください: makiba answer {id} yes（または no）
+report	作業 {task} のワーカーが {at} から返事を待っています。
+prompt	作業 {task} のワーカーが確認画面で止まっています。
+ask.fix	窓口に聞いてください。
+model	これから動くワーカーのモデル:
+model_range	まとめて任せた仕事 #{id}（{project}）: {model}（その仕事で指定）
+model_range_none	まとめて任せた仕事 #{id}（{project}）: Claude Code の既定（指定なし）
+model_issue	まとめて任せた仕事 #{id} の Issue #{issue}: {model}（Issue の Model: 行で指定）
+model_other	そのほかの作業: 依頼または Issue で指定したモデル。なければ Claude Code の既定
+model_default	ワーカーでの Claude Code の既定は、ベースを起動した環境の ANTHROPIC_MODEL、リポジトリの Claude Code 設定、アカウントのいずれかで決まります。あなた個人の Claude Code 設定は使われません。
+login	未確認: Claude Code のログイン状態。確認するには次を実行してください: claude auth status

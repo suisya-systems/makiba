@@ -172,6 +172,11 @@ pub fn core_environment_of(session: &str, timeout: Duration) -> CoreEnvironment 
     }
 }
 
+/// Whether the base's program, as `Base::start` would run it, is there (`makiba doctor`).
+pub fn program_found() -> bool {
+    herdr::hc_file().is_some_and(|p| p.is_file())
+}
+
 /// The real base of `session`, which `Base::start` can start (`makiba up`).
 pub fn connect_session_for_start(session: &str, timeout: Duration) -> Box<dyn Base> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);

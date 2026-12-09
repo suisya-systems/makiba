@@ -272,7 +272,7 @@ pub fn serves(socket: &Path, pid: u32, timeout: Duration) -> bool {
 
 /// The `hc` that `start` runs (`$HC_BIN`, else `hc` on `PATH`), as a file, when it is found. On
 /// `PATH`, as the lookup that runs it: the first regular file with an execute bit.
-fn hc_file() -> Option<PathBuf> {
+pub fn hc_file() -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let hc = PathBuf::from(std::env::var_os("HC_BIN").unwrap_or_else(|| "hc".into()));
     if hc.components().count() > 1 {

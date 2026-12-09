@@ -125,6 +125,31 @@ pub fn read_here() -> Result<Value, String> {
     read(&crate::daemon::state_dir().join("state.db"))
 }
 
+/// What `makiba doctor` (Issue 1747) reads besides `read`: what the `secretary:` line says, and
+/// the workers' questions nobody answered, each the task and when it was asked.
+pub fn doctor(path: &Path) -> Result<(String, Vec<(String, String)>), String> {
+    let conn = open(path)?;
+    let sql = format!(
+        "SELECT r.task_id, e.occurred_at {} AND r.status IN ('in_use', 'review', 'suspended')
+         ORDER BY q.id",
+        crate::daemon::secretary::OPEN_QUESTIONS
+    );
+    let mut q = conn
+        .prepare(&sql)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let questions = q
+        .query_map(
+            [
+                crate::spec::AGENT_SECRETARY,
+                crate::spec::WORKER_AGENT_PREFIX,
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .and_then(Iterator::collect)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Ok((secretary_state(&conn), questions))
+}
+
 /// The setup proposals the screen lists (Issue 1580, `daemon::door::setups`). `status` does not
 /// print them.
 pub fn setups(path: &Path) -> Result<Vec<Value>, String> {
@@ -2049,15 +2074,8 @@ fn report(path: &std::path::Path) -> Result<(String, bool), String> {
     ));
     text.push_str(&build_lines(&conn));
     // The secretary (Issue 43): its newest launch, and how the person attaches to it.
-    let stage: Option<String> = conn
-        .query_row(
-            "SELECT stage FROM run_launch WHERE role = 'secretary' ORDER BY id DESC LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .ok();
     let session = std::env::var("MAKIBA_BASE_SESSION").unwrap_or_else(|_| "makiba".into());
-    let secretary = secretary_state(&conn, stage.as_deref());
+    let secretary = secretary_state(&conn);
     text.push_str(&format!(
         "secretary: {secretary}; attach with {}\n",
         crate::base::attach_command(&session, crate::spec::AGENT_SECRETARY)
@@ -2077,7 +2095,15 @@ fn report(path: &std::path::Path) -> Result<(String, bool), String> {
 
 /// What the `secretary:` line says (Issue 46): a renewal under way, a secretary that is gone (and
 /// whether `makibad` still relaunches it), the last renewal's failure, or the newest launch's stage.
-fn secretary_state(conn: &Connection, stage: Option<&str>) -> String {
+fn secretary_state(conn: &Connection) -> String {
+    let stage: Option<String> = conn
+        .query_row(
+            "SELECT stage FROM run_launch WHERE role = 'secretary' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    let stage = stage.as_deref();
     let one = |sql: &str| -> Option<String> { conn.query_row(sql, [], |r| r.get(0)).ok() };
     if one("SELECT 'y' FROM commands WHERE verb = 'renew' AND status = 'accepted' LIMIT 1")
         .is_some()

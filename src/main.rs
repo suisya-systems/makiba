@@ -42,6 +42,7 @@ fn main() -> ExitCode {
         Command::Down { .. } => makiba::down::main(&args[1..]),
         Command::Upgrade { release } => makiba::upgrade::main(release.as_deref()),
         Command::Base { .. } => makiba::base::upgrade::main(&args[1..]),
+        Command::Doctor => makiba::doctor::main(),
         Command::Status { json } => makiba::status_local::main(json),
         Command::Events {
             after,
