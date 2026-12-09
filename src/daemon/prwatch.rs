@@ -2860,7 +2860,7 @@ fn watch_again(w: &StateWriter, delay: Duration, retries: i64) -> Result<()> {
                AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
                AND json_extract(payload_json, '$.pr') = ?2)
              OR coalesce((SELECT kind = 'pr_closed' FROM events
-               WHERE kind IN ('pr_closed', 'pr_reopened')
+               WHERE kind IN ('pr_closed', 'pr_reopened', 'pr_opened', 'fix_pushed')
                AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
                AND json_extract(payload_json, '$.pr') = ?2
                ORDER BY id DESC LIMIT 1), 0)",
