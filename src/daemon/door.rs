@@ -3763,6 +3763,57 @@ fn save_handed(
     (lines, all)
 }
 
+/// Issue 1768: the head a done report names, the last full commit id (40 lowercase hex digits
+/// standing alone) in its text.
+fn reported_head(text: &str) -> Option<&str> {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .rfind(|t| t.len() == 40 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// Issue 1768: makibad's own push of the head a worker's done report names, accepted for its push
+/// pass (push.rs), which pushes it only when it is the branch's test commit and by the same checks
+/// as a `push` with `head`. Only for the first push of a code run: nothing pushed for the run, no
+/// push or update of the task under way or done, and no pull request recorded or being opened for
+/// the project's branch. The command's id, or `None`.
+fn auto_push(w: &StateWriter, task: &str, head: &str) -> Result<Option<i64>, DoorError> {
+    let first: bool = w
+        .conn()
+        .query_row(
+            "SELECT
+               COALESCE((SELECT l.kind = 'code' FROM run_launch l WHERE l.run_id = r.id
+                         ORDER BY l.id DESC LIMIT 1), 0)
+               AND NOT EXISTS (SELECT 1 FROM events e WHERE e.run_id = r.id
+                               AND e.kind IN ('branch_pushed', 'branch_updated'))
+               AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.verb IN ('push', 'update')
+                               AND c.status IN ('accepted', 'done') AND json_valid(c.args_json)
+                               AND json_extract(c.args_json, '$.task') = r.task_id)
+               AND NOT EXISTS (SELECT 1 FROM pr_watches p JOIN runs o ON o.id = p.run_id
+                               WHERE o.project_id = r.project_id
+                                 AND COALESCE(o.branch, 'makiba/' || o.task_id)
+                                     = COALESCE(r.branch, 'makiba/' || r.task_id))
+               AND NOT EXISTS (SELECT 1 FROM events a WHERE a.kind = 'pr_open_attempted'
+                               AND json_valid(a.payload_json)
+                               AND json_extract(a.payload_json, '$.branch')
+                                   = COALESCE(r.branch, 'makiba/' || r.task_id)
+                               AND a.run_id IN (SELECT o.id FROM runs o
+                                                WHERE o.project_id = r.project_id))
+             FROM runs r WHERE r.task_id = ?1",
+            [task],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .unwrap_or(false);
+    if !first {
+        return Ok(None);
+    }
+    let args = json!({"task": task, "reported": head});
+    let r: Response = Ok(json!({"task": task, "status": "accepted"}));
+    insert_command(w, "makibad", "push", &args, None, "accepted", &r)
+        .map(Some)
+        .ok_or_else(|| internal("cannot record makibad's own push"))
+}
+
 /// `report` for a caller that keeps no undo list (this file's tests).
 #[cfg(test)]
 fn report(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
@@ -3831,6 +3882,19 @@ fn report_saving(
         body.push_str(&format!("\n\n{}", saved.join("\n")));
     }
     let kind = format!("report_{state}");
+    // Issue 1768: the command of makibad's own push, numbered before the report is stored so that
+    // the report can name it; the report's message id goes in after.
+    let auto = match (state, role, reported_head(text)) {
+        ("done", Role::Worker, Some(head)) => auto_push(w, task, head)?,
+        _ => None,
+    };
+    if let Some(command) = auto {
+        body.push_str(&format!(
+            "\n\n[makiba] makibad pushes the head this report names itself if it is the branch's \
+             test commit alone (push command {command}), and tells you either way; do not push it \
+             before that notice."
+        ));
+    }
     let id = store_message(
         w,
         actor,
@@ -3839,13 +3903,28 @@ fn report_saving(
         Some(task),
         &body,
     )?;
+    if let Some(command) = auto {
+        w.conn()
+            .execute(
+                "UPDATE commands SET args_json = json_set(args_json, '$.report', ?2) WHERE id = ?1",
+                params![command, id],
+            )
+            .map_err(internal)?;
+    }
     // A start report asks nothing of the secretary (Issue 1555).
     if state == "start" && role == Role::Worker {
         super::delivery::hold(w, id).map_err(internal)?;
     }
+    // Issue 1768: the head a worker's done report names.
+    let reported = (state == "done" && role == Role::Worker)
+        .then(|| reported_head(text))
+        .flatten();
     // Every worker report is in the history (Issue 409), its review null when there is none.
     if role == Role::Worker {
         let mut payload = json!({"task": task, "state": state, "review": review});
+        if let Some(h) = reported {
+            payload["head"] = json!(h);
+        }
         // Absent is not declared (Issue 1557): a note that could not be saved withdraws it, so
         // the secretary closes the task and saves it.
         if handed.nothing_open && all_saved {
