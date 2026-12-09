@@ -977,7 +977,7 @@ fn request_task(w: &StateWriter, verb: &str, args: &Value) -> rusqlite::Result<R
 }
 
 /// One `commands` row and its `command_received` event. Returns the row's id.
-fn insert_command(
+pub(super) fn insert_command(
     w: &StateWriter,
     actor: &str,
     verb: &str,
@@ -1109,8 +1109,13 @@ fn run(
             let to = str_arg(args, "to")?;
             let text = str_arg(args, "text")?;
             recipient(w, role, to)?;
-            let id = store_message(w, actor, to, "message", None, text)?;
-            Ok(json!({"id": id}))
+            match super::project::base_stale(w, role, actor, to, text).map_err(internal)? {
+                Some(answer) => Ok(answer),
+                None => {
+                    let id = store_message(w, actor, to, "message", None, text)?;
+                    Ok(json!({"id": id}))
+                }
+            }
         }
         Verb::Report => report_saving(w, actor, role, args, undo),
         Verb::Suite => suite(w, actor, role, args),

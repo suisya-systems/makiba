@@ -1768,7 +1768,7 @@ fn record_head(w: &StateWriter, j: &Job, head: &str, base_merge: bool) -> Result
 /// (`auto_refused::HELD`, true before the run is parked too): giving such a run work stays the
 /// secretary's. Whether it was told. makibad never writes the run's repository (Issue 241), so
 /// the worker brings the head in itself.
-fn tell_worker(w: &StateWriter, task: &str, what: &str) -> Result<bool> {
+pub(super) fn tell_worker(w: &StateWriter, task: &str, what: &str) -> Result<bool> {
     let open: bool = w.conn().query_row(
         &format!(
             "SELECT EXISTS (SELECT 1 FROM runs r WHERE r.task_id = ?1
