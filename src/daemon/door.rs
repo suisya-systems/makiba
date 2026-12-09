@@ -12014,28 +12014,39 @@ fn merge_hold(
             }
         };
         if action != "lift" {
-            if let (Some(id), Some(new)) = (kept, &until) {
+            // Issue 1810: the hold that stands is taken again only when it waits for the same
+            // thing. A hold that names nothing is recorded over a named one, so the landing that
+            // one waits for does not lift it; a named hold is not put over one that names nothing.
+            let mut reuse = kept;
+            if let Some(id) = kept {
                 let standing: Option<String> = w.conn().query_row(
                     "SELECT json_extract(payload_json, '$.until') FROM events WHERE id = ?1",
                     [id],
                     |r| r.get(0),
                 )?;
-                let same = standing
-                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                    .is_some_and(|s| s["after"] == new["after"] && s["number"] == new["number"]);
-                if !same {
-                    return Ok(Err(refuse(
-                        ErrorKind::Conflict,
-                        format!(
-                            "{named} has a hold already (event {id}) that does not wait for this; nothing was recorded"
-                        ),
-                        "lift that hold first, then hold it again",
-                    )));
+                let standing = standing.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+                match (&standing, &until) {
+                    (None, None) => {}
+                    (Some(_), None) => reuse = None,
+                    (s, Some(new)) => {
+                        let same = s.as_ref().is_some_and(|s| {
+                            s["after"] == new["after"] && s["number"] == new["number"]
+                        });
+                        if !same {
+                            return Ok(Err(refuse(
+                                ErrorKind::Conflict,
+                                format!(
+                                    "{named} has a hold already (event {id}) that does not wait for this; nothing was recorded"
+                                ),
+                                "lift that hold first, then hold it again",
+                            )));
+                        }
+                    }
                 }
             }
             // A hold recorded before Issue 1556 ends at the next head: one that stays is
             // recorded over it.
-            let hold = match kept {
+            let hold = match reuse {
                 Some(id) => id,
                 None => {
                     let mut held = json!({"keep": true});
