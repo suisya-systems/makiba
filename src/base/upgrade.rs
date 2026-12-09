@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: makiba base upgrade [--no-secretary]\n";
+const USAGE: &str = "usage: makiba base upgrade [--no-secretary]\n       makiba base installer\n";
 
 /// The installer, the same file `bash scripts/install-base.sh` runs.
 const INSTALLER: &str = include_str!("../../scripts/install-base.sh");
@@ -919,8 +919,16 @@ fn run(secretary: bool) -> Result<(), Failure> {
     Err((ErrorKind::Unavailable, text))
 }
 
-/// `makiba base upgrade [--no-secretary]`.
+/// `makiba base upgrade [--no-secretary]`, and `makiba base installer`, which only prints the
+/// carried installer with this makiba's pin set, for `install.sh --with-base` (Issue 1746).
 pub fn main(args: &[String]) -> ExitCode {
+    if args == ["installer"] {
+        let script = format!("#!/usr/bin/env bash\nMAKIBA_BASE_PINNED={PINNED}\n{INSTALLER}");
+        return match std::io::stdout().write_all(script.as_bytes()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     let mut secretary = true;
     let (mut upgrade, mut bad) = (false, false);
     for a in args {

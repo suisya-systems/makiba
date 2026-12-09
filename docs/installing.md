@@ -6,15 +6,25 @@ Targets: `linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`. Windo
 
 ## Install
 
-The installer needs `sh`, `curl` (or `wget`), `tar`, `uname` and `sha256sum` (or `shasum`). It does not need Rust, Python or `jq`. This downloads it to a file first, so that a failed download stops here instead of running nothing silently:
+The installer needs `sh`, `curl` (or `wget`), `tar`, `uname` and `sha256sum` (or `shasum`), and for the base `bash`, `curl` and `python3`. It does not need Rust or `jq`. One command installs makiba and its base, herdr-core. It downloads the installer to a file first, so that a failed download stops here instead of running nothing silently:
 
 ```sh
-curl -fsSL -o install.sh https://github.com/suisya-systems/makiba/releases/latest/download/install.sh && sh install.sh
+curl -fsSL -o install.sh https://github.com/suisya-systems/makiba/releases/latest/download/install.sh && sh install.sh --with-base
 ```
 
-It installs the latest release as `~/.local/bin/makiba` and prints the version it installed. `--prefix DIR` installs `DIR/bin/makiba` instead. If `~/.local/bin` is not in your `PATH`, it says so.
+It installs the latest release as `~/.local/bin/makiba` and prints the version it installed. `--with-base` also installs the herdr-core version which that release pins, as `~/.local/bin/herdr-core` and `~/.local/bin/hc`; you name no version. Each download's sha256 is checked, and neither program is placed if a check fails. Without `--with-base` only makiba is installed. `--prefix DIR` installs in `DIR/bin` instead. If `~/.local/bin` is not in your `PATH`, it says so.
 
-Next: [Start on your own repository](start-on-your-own-repository.md) installs the base and takes you to your first request.
+Next: [Start on your own repository](start-on-your-own-repository.md) takes you to your first request.
+
+### 0.5.0 and older
+
+`--with-base` is in the releases after 0.5.0. At 0.5.0 the base has its own installer, taken from the same tag and given the version:
+
+```sh
+curl -fsSL -o install.sh https://github.com/suisya-systems/makiba/releases/download/v0.5.0/install.sh && sh install.sh --version 0.5.0
+curl -fsSL -o install-base.sh https://raw.githubusercontent.com/suisya-systems/makiba/v0.5.0/scripts/install-base.sh
+MAKIBA_BASE_PINNED=0.1.22 bash install-base.sh ~/.local
+```
 
 ### Pin a version
 
@@ -26,7 +36,7 @@ The installer of a release and `--version` of the same number belong together; `
 
 ### What the installer refuses
 
-It places nothing unless every check passes. It prints the cause and exits with:
+It places nothing unless every check passes (10 is found after both are placed). It prints the cause and exits with:
 
 | Exit | Meaning |
 |---|---|
@@ -38,8 +48,10 @@ It places nothing unless every check passes. It prints the cause and exits with:
 | 6 | The archive's sha256 is not the manifest's. |
 | 7 | The archive is unusable: no `makiba` file in it, it does not run on this host, or it prints a version other than the manifest's. |
 | 8 | `DIR/bin` cannot be created or written, or `DIR/bin/makiba` is a directory. |
+| 9 | With `--with-base`: the release does not carry the base's installer (0.5.0 and older), or that installer failed and said why. makiba is not installed. |
+| 10 | With `--with-base`: makiba and the base are installed, but another `herdr-core` or `hc` comes first in your `PATH` (or in `HC_BIN`). It is named; remove it or put `DIR/bin` first. |
 
-`MAKIBA_RELEASES_URL` replaces `https://github.com/suisya-systems/makiba/releases` (for a mirror, or a local copy as under "Check by hand"). Under it the manifest is `latest/download/manifest.json` or `download/vX.Y.Z/manifest.json`.
+`MAKIBA_RELEASES_URL` replaces `https://github.com/suisya-systems/makiba/releases` (for a mirror, or a local copy as under "Check by hand"). Under it the manifest is `latest/download/manifest.json` or `download/vX.Y.Z/manifest.json`. `HERDR_RELEASES_URL` replaces `https://releases.herdr.dev`, where the base comes from.
 
 A running makiba installed as `DIR/bin/makiba` reads `latest/download/manifest.json` there by itself, at its start and once a day, without any login, so that the screen can name a new release before you update. Nothing is downloaded or installed by that.
 
