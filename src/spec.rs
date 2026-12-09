@@ -377,6 +377,8 @@ pub const COMMAND_ARGS_PATHS: &[&str] = &[
     "$.id",
     "$.pr",
     "$.readiness",
+    "$.report",
+    "$.reported",
     "$.repo",
     "$.slug",
     "$.task",
@@ -401,6 +403,7 @@ pub const COMMAND_RESULT_PATHS: &[&str] = &[
     "$.result.new",
     "$.result.old",
     "$.result.verdict",
+    "$.skipped",
 ];
 
 /// The event kind a run's close writes and reads (Issue 961).
