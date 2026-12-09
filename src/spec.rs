@@ -371,6 +371,7 @@ pub const COMMAND_ARGS_PATHS: &[&str] = &[
     "$.action",
     "$.base",
     "$.covers",
+    "$.fix",
     "$.from",
     "$.handover",
     "$.head",

@@ -111,6 +111,10 @@ struct Before {
     /// when it is not recorded): the head the report names, pushed only when it is the branch's
     /// test commit.
     reported: Option<i64>,
+    /// Issue 1780: that push is of a fix of the run's open pull request.
+    fix: bool,
+    /// Issue 1780: for a fix, `fix_refusal` as read when the job starts.
+    fix_judged: Option<std::result::Result<String, String>>,
 }
 
 /// Issue 1558: the run's current pull request as read when the job starts, with what the `pr`
@@ -145,7 +149,7 @@ impl Open {
 
 /// The current pull request of `task`'s run (`belt::current_pr_sql`), unless the ledger reads it
 /// closed or merged.
-fn open_pr(c: &rusqlite::Connection, task: &str) -> Result<Option<(String, i64)>> {
+pub(crate) fn open_pr(c: &rusqlite::Connection, task: &str) -> Result<Option<(String, i64)>> {
     let found: Option<(Option<String>, Option<i64>)> = c
         .query_row(
             &format!(
@@ -252,8 +256,58 @@ impl Before {
             designed_tests: super::design_approval::everyday_tests(c, task)?,
             open: Open::read(w, task)?,
             reported: None,
+            fix: false,
+            fix_judged: None,
         })
     }
+}
+
+/// Issue 1780: whether a head a worker reported done may go to origin as a fix by makibad's own
+/// push: the head of the task's newest passed diff review that names one (`door::newest_diff_review`,
+/// the gate's reader), or why not: no such review, a blocker or major it found (or counts it lacks),
+/// or a yes of the person awaited (`design_wait`, or an open design or test-edit entry of the task).
+pub(crate) fn fix_refusal(
+    c: &rusqlite::Connection,
+    task: &str,
+) -> Result<std::result::Result<String, String>> {
+    let review = super::door::newest_diff_review(c, task, true)?;
+    let Some((_, r)) = review else {
+        return Ok(Err(
+            "no passed diff review that names a head is recorded for the task".into(),
+        ));
+    };
+    let head = r["head"].as_str().unwrap_or_default().to_string();
+    let count = |k: &str| r["findings"][k].as_i64();
+    if (count("blocker"), count("major")) != (Some(0), Some(0)) {
+        let show = |n: Option<i64>| n.map_or("unknown".to_string(), |n| n.to_string());
+        return Ok(Err(format!(
+            "its newest passed diff review (of {head}) found blocker {} and major {}",
+            show(count("blocker")),
+            show(count("major"))
+        )));
+    }
+    if let Some(why) = design_wait(c, task)? {
+        return Ok(Err(why));
+    }
+    let mut st = c.prepare(
+        "SELECT p.id FROM pending p JOIN runs r ON r.id = p.run_id
+         WHERE r.task_id = ?1 AND p.status IN ('open', 'escalated')
+           AND json_valid(p.context_json)
+           AND (json_extract(p.context_json, '$.kind') = 'design'
+                OR json_type(p.context_json, '$.edits_tests') IS NOT NULL)
+         ORDER BY p.id",
+    )?;
+    let waiting: Vec<String> = st
+        .query_map([task], |r| r.get::<_, i64>(0))?
+        .map(|id| id.map(|id| format!("pending entry {id}")))
+        .collect::<std::result::Result<_, _>>()?;
+    if !waiting.is_empty() {
+        return Ok(Err(format!(
+            "{} of the task (a design or an edit of an existing test) waits for the person's answer",
+            waiting.join(", ")
+        )));
+    }
+    Ok(Ok(head))
 }
 
 /// Issue 337 (line L-K13): why the test commit of `task` may not be committed or pushed yet, or
@@ -588,9 +642,10 @@ enum Done {
     /// `update`: the merge of the base conflicts in `files`; nothing was merged or pushed. The
     /// command fails, as any `update` that did not do its work.
     Conflict { files: String },
-    /// Issue 1768: makibad's own push of a reported head that is not the branch's test commit:
-    /// nothing was pushed, and the push is handed back to the secretary.
-    NotTestCommit { head: String, why: String },
+    /// Issue 1768: makibad's own push of a reported head that is not the branch's test commit
+    /// (Issue 1780: or a fix its review does not let go): nothing was pushed, and the push is
+    /// handed back to the secretary.
+    NotPushed { head: String, why: String },
 }
 
 type Outcome = std::result::Result<Done, String>;
@@ -1003,9 +1058,24 @@ fn work(places: &Places, j: &Job) -> Outcome {
             let base = judged_base(&repo, j)?;
             let sent = match &j.head {
                 None => head,
+                // Issue 1780: a fix, judged again when the job started.
+                Some(m) if j.before.reported.is_some() && j.before.fix => {
+                    let why = match &j.before.fix_judged {
+                        Some(Ok(reviewed)) => not_reviewed(&repo, &base, &head, m, reviewed)?,
+                        Some(Err(why)) => Some(why.clone()),
+                        None => Some("its review was not judged when the push started".into()),
+                    };
+                    if let Some(why) = why {
+                        return Ok(Done::NotPushed {
+                            head: m.clone(),
+                            why,
+                        });
+                    }
+                    m.clone()
+                }
                 Some(m) if j.before.reported.is_some() => {
                     if let Some(why) = not_test_commit(&repo, &base, &head, m)? {
-                        return Ok(Done::NotTestCommit {
+                        return Ok(Done::NotPushed {
                             head: m.clone(),
                             why,
                         });
@@ -1150,6 +1220,38 @@ fn not_test_commit(
             )),
         },
     )
+}
+
+/// Issue 1780: why the fix `m` a done report names may not go to origin on the review of
+/// `reviewed`, or `None`: the worktree's branch at `head` must hold it, and the review must carry
+/// to it as the gate carries one (`m` is `reviewed`, or descends from it with only clean merges of
+/// the base after it, `gate::after_review`).
+fn not_reviewed(
+    dir: &Path,
+    base: &str,
+    head: &str,
+    m: &str,
+    reviewed: &str,
+) -> std::result::Result<Option<String>, String> {
+    if !is_ancestor(dir, m, head).unwrap_or(false) {
+        return Ok(Some(format!(
+            "the worker's branch at {head} does not hold it"
+        )));
+    }
+    if m == reviewed {
+        return Ok(None);
+    }
+    let read = format!("{reviewed}, the head its newest passed diff review read");
+    if !gate::descends(dir, reviewed, m) {
+        return Ok(Some(format!("it does not descend from {read}")));
+    }
+    let (_, others) = gate::after_review(dir, base, reviewed, m).map_err(|e| e.0)?;
+    Ok((!others.is_empty()).then(|| {
+        format!(
+            "{} after {read}, are not clean merges of the base: a diff round must read them",
+            others.join(", ")
+        )
+    }))
 }
 
 /// The commit first, so no branch name can read as a force (`+`). Scanned first (Issue 231); no
@@ -1640,7 +1742,10 @@ impl Push {
                                AND json_type(c.args_json, '$.reported') = 'text'
                              THEN CASE json_type(c.args_json, '$.report')
                                   WHEN 'integer' THEN json_extract(c.args_json, '$.report')
-                                  ELSE 0 END END
+                                  ELSE 0 END END,
+                        c.verb = 'push' AND c.actor = 'makibad'
+                          AND json_type(c.args_json, '$.reported') = 'text'
+                          AND json_type(c.args_json, '$.fix') = 'true'
                  FROM commands c JOIN runs r ON r.task_id = json_extract(c.args_json, '$.task')
                  LEFT JOIN projects p ON p.id = r.project_id
                  WHERE c.verb IN ('push', 'update') AND c.status = 'accepted' ORDER BY c.id",
@@ -1659,6 +1764,7 @@ impl Push {
                     before: Before {
                         default_branch: r.get(8)?,
                         reported: r.get(13)?,
+                        fix: r.get::<_, Option<bool>>(14)?.unwrap_or(false),
                         ..Default::default()
                     },
                     readiness: match (
@@ -1684,9 +1790,15 @@ impl Push {
                 continue;
             }
             let default_branch = std::mem::take(&mut j.before.default_branch);
-            let reported = j.before.reported;
+            let (reported, fix) = (j.before.reported, j.before.fix);
             j.before = Before::read(w, &j.task, default_branch)?;
             j.before.reported = reported;
+            // Issue 1780: a fix is judged again as the job starts: a question for the person or a
+            // review round recorded since the report counts.
+            j.before.fix = fix;
+            if fix {
+                j.before.fix_judged = Some(fix_refusal(w.conn(), &j.task)?);
+            }
             self.running.insert(j.command);
             if let Some(wt) = &j.worktree {
                 self.busy.insert(wt.clone());
@@ -1711,7 +1823,20 @@ pub fn sync_request(branch: &str) -> String {
         "tell the worker to run git fetch origin and git merge --ff-only origin/{branch}, then \
          report done in one line (\"fast-forwarded to <head>, nothing committed\"); if the \
          worker has committed since, the fast-forward fails: it then runs git merge \
-         origin/{branch}, reports done again and you push again."
+         origin/{branch} and reports done again. {AFTER_REPORT}"
+    )
+}
+
+/// Issue 1780: what the secretary does with a worker's done report after makibad's update: makibad
+/// pushes a reviewed head itself and the report says so.
+const AFTER_REPORT: &str = "When its report says makibad pushes the head itself, do not push it; \
+                            push any other done report as before.";
+
+/// Issue 1780: the update notice's word on the worker, when makibad told it.
+fn told_worker() -> String {
+    format!(
+        "makibad told the worker to bring it in: do not send it that. A worker that has \
+         committed since reports done again. {AFTER_REPORT}"
     )
 }
 
@@ -1849,7 +1974,7 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
     w.transaction(|w| {
         let (status, kind) = match outcome {
             Err(_) | Ok(Done::Conflict { .. }) => ("failed", Some("conflict")),
-            Ok(Done::NotTestCommit { .. }) => ("rejected", None),
+            Ok(Done::NotPushed { .. }) => ("rejected", None),
             Ok(_) => ("done", None),
         };
         let n = w.conn().execute(
@@ -1914,6 +2039,22 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
                     },
                     // Issue 1558: recorded, so the secretary is not woken.
                     Some(check) => match record_pushed(w, j, head, check)? {
+                        // Issue 1780: a push no one asked for is told, asking nothing.
+                        None if j.before.fix => {
+                            held = true;
+                            let on = j
+                                .before
+                                .open
+                                .as_ref()
+                                .map(|o| format!("{}#{}", o.repo, o.pr))
+                                .unwrap_or_default();
+                            format!(
+                                "makibad pushed the head {head} of {} on its done report (its \
+                                 diff review passed with no blocker and no major) and recorded it \
+                                 on {on}; nothing is asked of you.",
+                                j.task
+                            )
+                        }
                         None => return Ok(()),
                         Some(more) if more.is_empty() => plain,
                         Some(more) => format!("{plain} {more}"),
@@ -1959,9 +2100,7 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
                 )?;
                 held = told && recorded;
                 let worker = if told {
-                    "makibad told the worker to bring it in: do not send it that. A worker that \
-                     has committed since reports done again, and you push."
-                        .to_string()
+                    told_worker()
                 } else {
                     sync_request(&j.branch)
                 };
@@ -2014,18 +2153,21 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
                 // asks nothing until the worker's report.
                 held = told && j.readiness.is_some();
                 let next = if told {
-                    "makibad told the worker to merge it and resolve: do not send it that. When \
-                     the worker reports done, call push."
+                    format!(
+                        "makibad told the worker to merge it and resolve: do not send it that. \
+                         The worker reports done when it has. {AFTER_REPORT}"
+                    )
                 } else {
                     "Call update again once the cause is dealt with (a conflict or uncommitted \
                      work goes to the worker with send)."
+                        .to_string()
                 };
                 format!(
                     "The {} of {} was not done: {why}. Nothing was forced. {next}",
                     j.verb, j.task
                 )
             }
-            Ok(Done::NotTestCommit { head, why }) => {
+            Ok(Done::NotPushed { head, why }) => {
                 w.conn().execute(
                     "UPDATE commands SET result_json = json_set(COALESCE(result_json, '{}'),
                        '$.skipped', ?2) WHERE id = ?1",

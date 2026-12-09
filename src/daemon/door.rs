@@ -3910,8 +3910,10 @@ fn reported_head(text: &str) -> Option<&str> {
 /// pass (push.rs), which pushes it only when it is the branch's test commit and by the same checks
 /// as a `push` with `head`. Only for the first push of a code run: nothing pushed for the run, no
 /// push or update of the task under way or done, and no pull request recorded or being opened for
-/// the project's branch. The command's id, or `None`.
-fn auto_push(w: &StateWriter, task: &str, head: &str) -> Result<Option<i64>, DoorError> {
+/// the project's branch. Issue 1780: otherwise, for a code run whose current pull request is open
+/// and a head it has not recorded last, makibad's own push of that head as a fix, when
+/// `push::fix_refusal` finds no reason against it and no push or update of the task is under way.
+fn auto_push(w: &StateWriter, task: &str, head: &str) -> Result<Auto, DoorError> {
     let first: bool = w
         .conn()
         .query_row(
@@ -3940,14 +3942,70 @@ fn auto_push(w: &StateWriter, task: &str, head: &str) -> Result<Option<i64>, Doo
         .optional()
         .map_err(internal)?
         .unwrap_or(false);
-    if !first {
-        return Ok(None);
-    }
-    let args = json!({"task": task, "reported": head});
     let r: Response = Ok(json!({"task": task, "status": "accepted"}));
+    if first {
+        let args = json!({"task": task, "reported": head});
+        return insert_command(w, "makibad", "push", &args, None, "accepted", &r)
+            .map(Auto::First)
+            .ok_or_else(|| internal("cannot record makibad's own push"));
+    }
+    // Issue 1780: a fix of the run's open pull request.
+    let code: bool = w
+        .conn()
+        .query_row(
+            "SELECT l.kind = 'code' FROM run_launch l JOIN runs r ON r.id = l.run_id
+             WHERE r.task_id = ?1 ORDER BY l.id DESC LIMIT 1",
+            [task],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .unwrap_or(false);
+    if !code {
+        return Ok(Auto::Not);
+    }
+    let Some((repo, pr)) = super::push::open_pr(w.conn(), task).map_err(internal)? else {
+        return Ok(Auto::Not);
+    };
+    if newest_head(w, &repo, pr).map_err(internal)?.as_deref() == Some(head) {
+        return Ok(Auto::Not);
+    }
+    let under_way: Option<(i64, String)> = w
+        .conn()
+        .query_row(
+            "SELECT id, verb FROM commands WHERE verb IN ('push', 'update')
+               AND status = 'accepted' AND json_valid(args_json)
+               AND json_extract(args_json, '$.task') = ?1
+             ORDER BY id LIMIT 1",
+            [task],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    if let Some((id, verb)) = under_way {
+        return Ok(Auto::Refused(format!(
+            "a {verb} of the task is under way (command {id})"
+        )));
+    }
+    if let Err(why) = super::push::fix_refusal(w.conn(), task).map_err(internal)? {
+        return Ok(Auto::Refused(why));
+    }
+    let args = json!({"task": task, "reported": head, "fix": true});
     insert_command(w, "makibad", "push", &args, None, "accepted", &r)
-        .map(Some)
+        .map(|id| Auto::Fix(id, repo, pr))
         .ok_or_else(|| internal("cannot record makibad's own push"))
+}
+
+/// What a worker's done report that names a head asks of makibad's own push.
+enum Auto {
+    /// Nothing: the push stays the secretary's, as before.
+    Not,
+    /// Issue 1768: the push of the first test commit, the command's id.
+    First(i64),
+    /// Issue 1780: the push of a fix of the pull request `repo#pr`, the command's id.
+    Fix(i64, String, i64),
+    /// Issue 1780: a fix head makibad does not push, and why.
+    Refused(String),
 }
 
 /// `report` for a caller that keeps no undo list (this file's tests).
@@ -4022,15 +4080,37 @@ fn report_saving(
     // the report can name it; the report's message id goes in after.
     let auto = match (state, role, reported_head(text)) {
         ("done", Role::Worker, Some(head)) => auto_push(w, task, head)?,
-        _ => None,
+        _ => Auto::Not,
     };
-    if let Some(command) = auto {
-        body.push_str(&format!(
-            "\n\n[makiba] makibad pushes the head this report names itself if it is the branch's \
-             test commit alone (push command {command}), and tells you either way; do not push it \
-             before that notice."
-        ));
-    }
+    let auto = match auto {
+        Auto::First(command) => {
+            body.push_str(&format!(
+                "\n\n[makiba] makibad pushes the head this report names itself if it is the \
+                 branch's test commit alone (push command {command}), and tells you either way; \
+                 do not push it before that notice."
+            ));
+            Some(command)
+        }
+        // Issue 1780.
+        Auto::Fix(command, repo, pr) => {
+            body.push_str(&format!(
+                "\n\n[makiba] makibad pushes the head this report names itself as a fix of \
+                 {repo}#{pr} if its passed diff review carries to it and no yes of the person is \
+                 awaited when the push starts (push command {command}), and tells you if it does \
+                 not; do not push it before that notice."
+            ));
+            Some(command)
+        }
+        Auto::Refused(why) => {
+            let head = reported_head(text).unwrap_or_default();
+            body.push_str(&format!(
+                "\n\n[makiba] makibad does not push the head {head} this report names: {why}. \
+                 Push it as before when it should go."
+            ));
+            None
+        }
+        Auto::Not => None,
+    };
     let id = store_message(
         w,
         actor,
@@ -13170,7 +13250,7 @@ fn tool(v: Verb) -> Value {
             &["state", "repo", "pr", "head", "task"],
         ),
         Verb::Push => (
-            "Have makibad push a worker's branch: the run's worktree, on its branch, clean, pushed as its head to the same branch at origin, never forced. With head (the full id of the branch's test commit, the one with the Acceptance-Test trailer), that commit alone is pushed. A worker's first test commit, reported done, makibad pushes itself: no call is needed for it. A head past the test commit is refused until a failed CI run is recorded at the test commit on a pull request of the branch, recorded by this task or by another task on the same branch of the project. Answers accepted. A new head of the run's open pull request makibad records itself, with no notice. Otherwise a notice tells you the head pushed (then record it with pr) or why it failed.",
+            "Have makibad push a worker's branch: the run's worktree, on its branch, clean, pushed as its head to the same branch at origin, never forced. With head (the full id of the branch's test commit, the one with the Acceptance-Test trailer), that commit alone is pushed. A worker's first test commit, reported done, makibad pushes itself: no call is needed for it; so is a fix head a worker reports done on an open pull request whose diff review passed with no blocker and no major, when the report says makibad pushes it. A head past the test commit is refused until a failed CI run is recorded at the test commit on a pull request of the branch, recorded by this task or by another task on the same branch of the project. Answers accepted. A new head of the run's open pull request makibad records itself, with no notice. Otherwise a notice tells you the head pushed (then record it with pr) or why it failed.",
             Map::from_iter([("task".into(), text.clone()), ("head".into(), text.clone())]),
             &["task"],
         ),
