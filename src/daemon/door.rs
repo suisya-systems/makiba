@@ -41,19 +41,6 @@ pub const UNKNOWN_ACTOR: &str = "unknown";
 const IO_LIMIT: Duration = Duration::from_secs(5);
 /// MCP protocol versions answered as asked; any other gets the first.
 const PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
-/// The settings `config` knows (spec section 12).
-const CONFIG_KEYS: [&str; 10] = [
-    "max_concurrent_workers",
-    "merge_approval_mode",
-    "conversation_language",
-    "artifact_language",
-    super::project::OWNERS_KEY,
-    super::project::HOSTS_KEY,
-    super::call::KEY,
-    super::required_checks::KEY,
-    PHASE_KEY,
-    PHASE_SEEN_KEY,
-];
 
 /// What a request comes to: the response's `result`, or its `error`.
 pub type Response = Result<Value, DoorError>;
@@ -5250,6 +5237,8 @@ fn config(w: &StateWriter, actor: &str, args: &Value) -> Response {
     let own_notice = super::language::kind_of(key).is_some_and(|(_, per_project)| per_project);
     // Nor is a mark of what the person has looked at news for the secretary.
     let own_notice = own_notice || key == PHASE_SEEN_KEY;
+    // The two settings of a level have a notice each (`set_asking`).
+    let own_notice = own_notice || key == super::settings::ASKING_KEY;
     if args.get("action").and_then(Value::as_str) == Some("set") && !own_notice {
         let project = r["project"].as_str().filter(|p| !p.is_empty());
         let of = project
@@ -5267,10 +5256,10 @@ fn config(w: &StateWriter, actor: &str, args: &Value) -> Response {
 
 fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
     let key = str_arg(args, "key")?;
-    if !CONFIG_KEYS.contains(&key) {
+    if super::settings::find(key).is_none() {
         return Err(usage(format!(
             "no setting {key:?}; the settings are {}",
-            CONFIG_KEYS.join(", ")
+            super::settings::keys().join(", ")
         )));
     }
     let action = str_arg(args, "action")?;
@@ -5294,6 +5283,9 @@ fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
     }
     if key == PHASE_SEEN_KEY {
         return phase_seen(w, actor, action, args);
+    }
+    if key == super::settings::ASKING_KEY {
+        return asking_setting(w, actor, action, args);
     }
     if key == super::gate::MODE_KEY {
         return mode_setting(w, actor, action, args);
@@ -8569,7 +8561,7 @@ pub(super) const PHASE_EARLY: &str = "early";
 const PHASE_STABLE: &str = "stable";
 /// The person's mark of what they have looked at (Issue 1545): the id of a `pr_merged` event;
 /// the pull requests whose first landing record is at or before it are seen.
-const PHASE_SEEN_KEY: &str = "phase_seen";
+pub(super) const PHASE_SEEN_KEY: &str = "phase_seen";
 
 /// The project's phase, `stable` when unset.
 pub(crate) fn project_phase(c: &Connection, project: &str) -> rusqlite::Result<String> {
@@ -8769,6 +8761,54 @@ fn phase_seen(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Respo
     Ok(json!({"key": key, "project": project, "value": value}))
 }
 
+/// Refuses a `project` that is not active: a mistyped one would look set while the real one keeps
+/// landing under its old mode.
+fn active_project(w: &StateWriter, project: &str) -> Result<(), DoorError> {
+    let registered: bool = w
+        .conn()
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM projects WHERE slug = ?1 AND status = 'active')",
+            [project],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if registered {
+        return Ok(());
+    }
+    Err(refuse(
+        ErrorKind::NotFound,
+        format!("no active project {project:?}"),
+        "",
+    ))
+}
+
+/// `config get|set asking --project <slug>` (Issue 1729): how much the person is asked, one of
+/// `setup::ASKING`. A set sets the two settings the level stands for.
+fn asking_setting(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {
+    let key = super::settings::ASKING_KEY;
+    let project = args
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| usage(format!("{key} is a project's: name it with --project")))?;
+    plain_name("project", project)?;
+    let value = if action == "get" {
+        let mode = super::gate::project_mode(w.conn(), Some(project)).map_err(internal)?;
+        super::settings::asking_level(w.conn(), project, mode).map_err(internal)?
+    } else {
+        let value = str_arg(args, "value")?;
+        let Some((level, mode, phase)) = asking_of(&json!(value)) else {
+            let levels = super::setup::ASKING.map(|(name, ..)| name).join(", ");
+            return Err(usage(format!("{key} is one of {levels}, not {value:?}")));
+        };
+        active_project(w, project)?;
+        let settings = [(super::gate::MODE_KEY, mode), (PHASE_KEY, phase)];
+        set_asking(w, actor, project, &settings).map_err(internal)?;
+        level
+    };
+    Ok(json!({"key": key, "project": project, "value": value}))
+}
+
 /// `config get|set merge_approval_mode --project <slug>` (Issue 1547). A project with no setting
 /// answers null and follows makibad's environment.
 fn mode_setting(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {
@@ -8788,22 +8828,7 @@ fn mode_setting(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Res
                 "{key} is one of human, acceptance, not {value:?}"
             )));
         }
-        // A mistyped project would look set while the real one keeps landing under its old mode.
-        let registered: bool = w
-            .conn()
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM projects WHERE slug = ?1 AND status = 'active')",
-                [project],
-                |r| r.get(0),
-            )
-            .map_err(internal)?;
-        if !registered {
-            return Err(refuse(
-                ErrorKind::NotFound,
-                format!("no active project {project:?}"),
-                "",
-            ));
-        }
+        active_project(w, project)?;
         w.append_event(&NewEvent {
             kind: "config_set",
             actor: Some(actor),

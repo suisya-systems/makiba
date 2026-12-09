@@ -373,6 +373,10 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
     v["makibad"]["version"] = json!(version);
     v["makibad"]["can_upgrade"] = json!(can_upgrade);
     v["makibad"]["latest_release"] = json!(recorded_release(&conn));
+    // Issue 1729: what the screen shows of the settings.
+    let slugs: Vec<String> = self::projects(&conn).into_iter().map(|p| p.0).collect();
+    let settings = crate::daemon::settings::read(&conn, &slugs, mode.as_deref(), running);
+    v["settings"] = settings.map_err(sql)?.into();
     Mask::new(&conn).value(&mut v);
     Ok(v)
 }

@@ -1,9 +1,9 @@
 //! Issue 936: the limits of the out-of-scope Major rule (Follow-up of Issue 923).
 //!
-//! The worker rules, section "The review", bullet "After your last commit": a Major that asks for
+//! The worker rules, section "The review", bullet "After the test commit": a finding that asks for
 //! a behaviour the declared test does not claim and does not need is not fixed, unless it is a
-//! defect of what the task adds or work that #N's definition of done names; both stay, as the
-//! bullet "After the test commit" says. tests/review_out_of_scope_major.rs pins the rule itself;
+//! defect of what the task adds or work that #N's definition of done names; both stay, and the
+//! bullet "After your last commit" points there (Issue 1738). tests/review_out_of_scope_major.rs pins the rule itself;
 //! this test pins its two limits, and the text of the bullet they point to.
 //!
 //! The rules are read as the agent reads them: written by `write_rules` into a temporary share
@@ -47,16 +47,13 @@ fn an_out_of_scope_major_keeps_its_two_limits() {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let review = between("the installed worker rules", &text, "## The review", " ## ");
 
-    // The two limits stay attached to the out-of-scope Major, and say that both stay.
+    // The diff review's bullet points to the one that holds the two limits.
     assert_bullet_carries(
         review,
         "- After your last commit, before `report` `done`",
-        &[
-            "is not fixed, unless it is a defect of what the task adds or work that #N's \
-           definition of done names (both stay, as the bullet above says)",
-        ],
+        &["Fix each Blocker or Major that stays by the bullet above"],
     );
-    // The bullet the limits point to still says both stay.
+    // That bullet says both stay.
     assert_bullet_carries(
         review,
         "- After the test commit, a review finding",

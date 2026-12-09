@@ -17,6 +17,7 @@
 
 use crate::daemon::language;
 use crate::daemon::prwatch::parse_time;
+use crate::daemon::settings::{self, Kind, Loosens, Setting};
 pub use crate::words::Words;
 use serde_json::{Map, Value, json};
 use std::cmp::Reverse;
@@ -34,6 +35,7 @@ use std::collections::{BTreeMap, HashSet};
 /// 2, added (Issue 1532): `original` and `summary` of an entry whose title is the person's own.
 /// 2, added (Issue 1665): `resume`, a typed control, of the answer card of a paused range.
 /// 2, added (Issues 1673 and 1678): `answers.confirm_words` and `outcome_words`.
+/// 2, added (Issue 1729): `settings`.
 /// 2, filled (Issue 1272): `row.age_words` and `top.updated_words`, null before.
 pub const INTERFACE: i64 = 2;
 
@@ -520,6 +522,10 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
     let setups = setups(&c);
     if !setups.is_empty() {
         model["setups"] = json!(setups);
+    }
+    // Issue 1729: a status read that has none (an older one) gives none.
+    if status["settings"].is_array() {
+        model["settings"] = settings_part(&c);
     }
     age_words(&c, &mut model);
     model
@@ -1469,6 +1475,128 @@ fn typed_control(c: &Ctx, key: &str, mut confirm: Value) -> Value {
     ctl
 }
 
+/// The settings a person may change (Issue 1729): the organization's, then each project's, those
+/// a person really changes (`main`) apart from the rest.
+fn settings_part(c: &Ctx) -> Value {
+    let all = arr(&c.st["settings"]);
+    let group = |project: Option<&str>| {
+        let of = |main: bool| -> Vec<Value> {
+            all.iter()
+                .filter(|v| str_of(&v["project"]) == project)
+                .filter_map(|v| {
+                    let s = settings::find(str_of(&v["key"])?)?;
+                    (s.main == main).then(|| setting_entry(c, s, v, project))
+                })
+                .collect()
+        };
+        json!({"project": project, "main": of(true), "rest": of(false)})
+    };
+    let groups: Vec<Value> = std::iter::once(None)
+        .chain(c.projects.iter().map(|(slug, _)| Some(slug.as_str())))
+        .map(group)
+        .collect();
+    let word = |key: &str| c.w.get(&format!("settings.{key}"));
+    json!({
+        "words": {"open": word("open"), "close": word("close"), "main": word("main"),
+                  "rest": word("rest"), "organization": word("organization"),
+                  "change": word("change"), "cancel": word("cancel"), "send": word("send")},
+        "groups": groups,
+    })
+}
+
+/// One setting: `v` is its row of the status read. A choice has its line; a value the person types
+/// has it from [`confirmed`]. `confirm_words` are shown before what loosens is sent.
+fn setting_entry(c: &Ctx, s: &Setting, v: &Value, project: Option<&str>) -> Value {
+    let key = s.key;
+    let value = &v["value"];
+    let sendable = project.is_none_or(project_ok);
+    let none = value.is_null() || value == "";
+    let mut value_words = if !none {
+        str_of(value).map_or_else(|| value.to_string(), String::from)
+    } else if key == settings::ASKING_KEY || key == settings::CAPACITY_KEY {
+        c.w.get("settings.unknown")
+    } else {
+        c.w.get("settings.unset")
+    };
+    let (mut hint, mut choices, mut confirm) = (Value::Null, Value::Null, Value::Null);
+    let kind = match s.kind {
+        Kind::Choice(values, prefix) => {
+            let words = |one: &str| c.w.get(&format!("{prefix}{one}"));
+            if !none && let Some(v) = str_of(value) {
+                value_words = words(v);
+            }
+            let list: Vec<Value> = values()
+                .into_iter()
+                .enumerate()
+                .map(|(i, one)| {
+                    let loosens = matches!(s.loosens, Loosens::Values(l) if l.contains(&one));
+                    let first = format!("setting.{key}.{one}.confirm");
+                    json!({"number": i + 1, "value": one, "words": words(one),
+                           "now": value == one, "loosens": loosens,
+                           "confirm_words": loosens.then(|| c.w.get(&first)),
+                           "line": sendable.then(|| config_line(key, one, project))})
+                })
+                .collect();
+            choices = json!(list);
+            "choice"
+        }
+        Kind::List(row) | Kind::Path(row) => {
+            hint = json!(c.w.get(row));
+            if sendable {
+                confirm = json!({"act": "setting", "key": key, "project": project});
+            }
+            if matches!(s.kind, Kind::List(_)) {
+                "list"
+            } else {
+                "path"
+            }
+        }
+        Kind::Number(row) => {
+            hint = json!(c.w.get(row));
+            "number"
+        }
+        Kind::Hidden => "hidden",
+    };
+    let loosens = matches!(s.loosens, Loosens::Any);
+    json!({"key": key, "name": c.w.get(&format!("setting.{key}")),
+           "does": c.w.get(&format!("setting.{key}.does")), "kind": kind,
+           "value": value, "set": v["set"], "value_words": value_words, "hint_words": hint,
+           "loosens": loosens,
+           "confirm_words": loosens.then(|| c.w.get(&format!("setting.{key}.confirm"))),
+           "choices": choices, "confirm": confirm})
+}
+
+/// A project name `config` takes, which is one shell word and never a flag (wider than [`slug_ok`]:
+/// `_shop`).
+fn project_ok(slug: &str) -> bool {
+    crate::daemon::door::plain_name("project", slug).is_ok()
+}
+
+/// The command that sets `key`; `word` is its value as one shell word.
+fn config_line(key: &str, word: &str, project: Option<&str>) -> String {
+    let of = project.map_or_else(String::new, |p| format!(" --project {p}"));
+    format!("makiba config set {key} {word}{of}")
+}
+
+/// The line that sets a setting the person types (Issue 1729) to `typed`, as one shell word; the
+/// door checks the value. Null for any other setting, for a project where it has none or the other
+/// way round, and for a value that would not arrive as it was typed.
+fn typed_setting(k: &Value, typed: &str) -> Value {
+    let Some(s) = str_of(&k["key"]).and_then(settings::find) else {
+        return Value::Null;
+    };
+    let project = str_of(&k["project"]);
+    let scope = match project {
+        Some(p) => s.per_project && project_ok(p),
+        None => !s.per_project && k["project"].is_null(),
+    };
+    let plain = !typed.starts_with('-') && !typed.chars().any(char::is_control);
+    if !scope || !plain || !matches!(s.kind, Kind::List(_) | Kind::Path(_)) {
+        return Value::Null;
+    }
+    json!(config_line(s.key, &quote(typed), project))
+}
+
 /// Issue 1629: the project name of a kept setup proposal that waits for the person's approval:
 /// one with a name that nothing blocks.
 fn setup_to_approve(s: &Value) -> Option<&str> {
@@ -1594,11 +1722,15 @@ pub fn setup_line(control: &Value, kept: &[Value]) -> Value {
 /// the id the control shows, exactly: `makiba range approve <id> --read <read> --mode <mode>`
 /// (without `--yes`: the command prints the draft and asks), `makiba merge approve <id>` (Issue
 /// 1414, without `--yes` too: it prints the entry's text and asks), `makiba range resume <id>`
-/// (Issue 1665, without `--yes` too) or `makiba close <task> --abandon`.
+/// (Issue 1665, without `--yes` too) or `makiba close <task> --abandon`. The act `setting` (Issue
+/// 1729) shows no id: what is typed is the value ([`typed_setting`]).
 /// It checks the syntax of what it builds from and nothing more: it cannot know that the control
 /// came from the model, so the caller passes the control it showed. Otherwise null.
 pub fn confirmed(control: &Value, typed: &str) -> Value {
     let k = &control["confirm"];
+    if k["act"] == "setting" {
+        return typed_setting(k, typed);
+    }
     let Some(id) = k["id"].as_str() else {
         return Value::Null;
     };

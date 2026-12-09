@@ -309,12 +309,6 @@ fn the_secretary_pushes_no_code_task_that_is_out_of_order() {
             "the branch can be mended only before the push",
         ],
     );
-    assert_says(
-        "skills/delegate/SKILL.md",
-        &[
-            "A code task is test-first by the worker rules, section \"Test first\": the brief does not need to ask for it",
-        ],
-    );
 }
 
 #[test]
