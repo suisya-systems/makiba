@@ -15,7 +15,7 @@ Answer a blocked worker yourself where you can, with mcp__makiba__send. Only wha
    - For a design entry whose design edits test files that were there before the task's test commit, add also `edits_tests`: the existing test files the design edits, each named word for word in the question's first line.
    - Add `owner` `true` only where the person has said that the decision is theirs, or a rule requires it (Issue 1631): the operator then cannot answer it, nor `makibad` approve such a design itself.
    - Add `plain`, the question once more in the conversation language, for someone who does not know makiba: everyday words, with no file name, no number and no term of makiba's own. The person sees it first, so it must ask the same thing: a yes to it is a yes to the English question.
-2. `escalate` the `id`. Nothing reaches the person by it. When it comes back `answered` by `makibad` (a design, Issue 1422), do not put it to the person: `makibad` tells the worker the answer itself, and nothing is left for you to do.
+2. `escalate` the `id`. Nothing reaches the person by it. When it comes back `answered`, nothing is left for you to do.
 3. Put it to the person yourself, in the `plain` words, so they can decide from them alone: the question, why it is asked, what yes and no lead to, your recommendation with its reason; for an entry with `edits_tests` each of its files, exactly; the entry id last. The answer is yes or no (with a note), never named options. End your turn.
 
 Withdraw an entry no longer needed (`action` `withdraw`).
@@ -67,7 +67,7 @@ A reading that comes from outside makiba, in your answer or in the person's note
 
 ## A worker's permission prompt
 
-`makibad` records the prompt as an entry itself: do not `add` one, and it is escalated already. Read the screen with mcp__makiba__peek, and tell the person what it asks, with the entry id.
+Its entry is escalated already: do not `add` one. Read the screen with mcp__makiba__peek, and tell the person what it asks, with the entry id.
 
 - A recognized prompt (kind `prompt`): carry the person's answer. On `stale` nothing was typed: withdraw the entry if it is still pending. On `unavailable` no key was pressed: answer again. On `internal`, do not answer again: look with mcp__makiba__peek and the pending list, and tell the person what you see.
 - One it does not recognize (kind `question`, its text says so) takes no yes or no: tell the person to answer it in the worker's terminal themselves. `makibad` withdraws the entry once the worker is past it.

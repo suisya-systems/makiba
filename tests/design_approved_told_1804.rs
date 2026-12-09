@@ -221,7 +221,7 @@ fn an_entry_that_goes_to_the_person_tells_the_worker_nothing() {
     assert!(o.told().is_empty(), "{:?}", o.told());
 }
 
-/// The step moved into makibad leaves the secretary's skill: it says makibad tells the worker.
+/// The step moved into makibad leaves the secretary's skill: it does not say makibad tells the worker (Issue 1838).
 #[test]
 fn the_escalation_skill_no_longer_tells_the_secretary_to_tell_the_worker() {
     let skill = std::fs::read_to_string(
@@ -233,7 +233,7 @@ fn the_escalation_skill_no_longer_tells_the_secretary_to_tell_the_worker() {
         "the escalation skill still tells the secretary to tell the worker"
     );
     assert!(
-        skill.contains("`makibad` tells the worker"),
-        "the escalation skill does not say that makibad tells the worker"
+        !skill.contains("`makibad` tells the worker"),
+        "the escalation skill still says that makibad tells the worker"
     );
 }
