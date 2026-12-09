@@ -1,71 +1,77 @@
-//! Issue 1102: the conveyor skill tells the secretary to draft the next range when 3 or fewer
-//! candidates of the running range are left, how to read that count from `ranges[]`, when to read
-//! it, and that the draft carries what the running range still holds (an approval replaces it).
+//! Issue 1793 (after Issue 1102): makibad drafts the next range itself when 3 or fewer admitted
+//! candidates of the running range are left, so no rule or skill tells an agent to draft it or to
+//! count for it any more; the conveyor skill says makibad drafts it and the secretary tells the
+//! person, who approves it with their key.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-fn skill() -> String {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("skills/conveyor/SKILL.md");
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// A file's text, whitespace collapsed.
+fn collapsed(p: &Path) -> String {
     let text =
-        std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("cannot read {}: {e}", p.display()));
+        std::fs::read_to_string(p).unwrap_or_else(|e| panic!("cannot read {}: {e}", p.display()));
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The bullet of section 2 that names Issue 1102, whitespace collapsed.
+/// Every Markdown file under `dir`.
+fn markdown(dir: &Path, out: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            markdown(&p, out);
+        } else if p.extension().is_some_and(|x| x == "md") {
+            out.push(p);
+        }
+    }
+}
+
+/// The conveyor skill's bullet that names Issue 1793, whitespace collapsed.
 fn bullet() -> String {
-    let text = skill();
+    let text = collapsed(&root().join("skills/conveyor/SKILL.md"));
     let start = text
-        .find("(Issue 1102)")
-        .expect("the conveyor skill names no bullet for Issue 1102");
+        .find("(Issue 1793)")
+        .expect("the conveyor skill names no bullet for Issue 1793");
     let from = text[..start].rfind("- ").unwrap_or(0);
     let end = text[start..].find(" - ").map_or(text.len(), |e| start + e);
     text[from..end].to_string()
 }
 
 #[test]
-fn the_skill_drafts_the_next_range_at_three_or_fewer_and_tells_the_person() {
+fn no_rule_or_skill_tells_an_agent_to_draft_the_next_range() {
+    let mut files = Vec::new();
+    markdown(&root().join("skills"), &mut files);
+    markdown(&root().join("roles"), &mut files);
+    assert!(!files.is_empty());
+    for f in files {
+        let text = collapsed(&f);
+        for phrase in [
+            "draft the next range's proposal",
+            "remaining candidates are 3 or fewer",
+            "Read it at the approval, at each dispatch",
+            "(Issue 1102)",
+        ] {
+            assert!(
+                !text.contains(phrase),
+                "{} still names the moved step: {phrase:?}",
+                f.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn the_conveyor_says_makibad_drafts_it_and_the_secretary_tells_the_person() {
     let b = bullet();
     for phrase in [
-        "remaining candidates are 3 or fewer",
-        "draft the next range's proposal",
-        "before the range runs out",
+        "`makibad` drafts the next range itself",
+        "3 or fewer",
+        "once per range",
         "tell the person",
         "makiba range approve <id>",
-        "admitted and not yet dispatched",
-    ] {
-        assert!(b.contains(phrase), "missing {phrase:?} in: {b}");
-    }
-}
-
-#[test]
-fn the_skill_says_how_to_read_the_count_from_ranges() {
-    let b = bullet();
-    for phrase in [
-        "mcp__makiba__status",
-        "`items[]` with `place` `not_in`",
-        "`admitted` true in `candidates[]`",
-        "`places.not_in` counts the left-out ones too",
-    ] {
-        assert!(b.contains(phrase), "missing {phrase:?} in: {b}");
-    }
-}
-
-#[test]
-fn the_skill_reads_the_count_at_each_dispatch_and_close() {
-    let b = bullet();
-    for phrase in ["at each dispatch", "`report start`", "at each close"] {
-        assert!(b.contains(phrase), "missing {phrase:?} in: {b}");
-    }
-}
-
-#[test]
-fn the_draft_carries_what_the_range_still_holds() {
-    let b = bullet();
-    for phrase in [
-        "replaces the active range at once",
-        "the draft takes every Issue the range still holds",
-        "`waits_for`",
-        "the follow-ups the range would take",
+        "You do not draft it",
     ] {
         assert!(b.contains(phrase), "missing {phrase:?} in: {b}");
     }
