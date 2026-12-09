@@ -409,6 +409,11 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
     v["task_states"] = json!(task_states(&conn, &v).map_err(sql)?);
     v["belt"] = Value::Array(crate::daemon::belt::read_belt(&conn).map_err(sql)?);
     v["next_work"] = next_work(&conn).map_err(sql)?;
+    // Issue 1782: the secretary's open duties, absent when there are none.
+    let duties = crate::daemon::duties::read_json(&conn).map_err(sql)?;
+    if !duties.is_empty() {
+        v["duties"] = json!(duties);
+    }
     let (build, behind) = build_behind(&conn);
     v["makibad"]["build_commit"] = json!(build);
     let words = shown_issue_words(&conn, &v).map_err(sql)?;
@@ -972,7 +977,7 @@ fn anomalies(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
             let entry = json!({"task_id": subject["task_id"], "rule": subject["rule"],
                                "since": e["occurred_at"], "turn": about["turn"],
                                "turn_ended_at": about["ended_at"],
-                               "question": about["question"]});
+                               "question": about["question"], "head": subject["head"]});
             let told = e["id"].as_i64().filter(|_| !suppressed);
             open.push((subject, entry, told));
         }

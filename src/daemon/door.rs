@@ -4146,6 +4146,14 @@ fn report_saving(
         if handed.nothing_open && all_saved {
             payload["nothing_open"] = json!(true);
         }
+        // Issue 1782: a stop is met by an entry numbered after this one, not by the clock.
+        if state == "blocked" {
+            let max: i64 = w
+                .conn()
+                .query_row("SELECT coalesce(max(id), 0) FROM pending", [], |r| r.get(0))
+                .map_err(internal)?;
+            payload["pending_max"] = json!(max);
+        }
         w.append_event(&NewEvent {
             kind: "worker_reported",
             actor: Some(actor),
