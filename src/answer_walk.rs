@@ -271,14 +271,20 @@ pub fn main() -> ExitCode {
             Ok(_) => Some(s),
         }
     };
+    // Each act prints its own outcome; the walk exits with the code of the last act that did not
+    // go through (refused, unavailable, or not confirmed), else 0.
+    let mut last_failed = None;
     walk(
         &status,
         &items,
         &mut read_line,
         &mut std::io::stdout(),
         &mut |c| {
-            crate::cli::main(c);
+            let code = crate::cli::main(c);
+            if code != ExitCode::SUCCESS {
+                last_failed = Some(code);
+            }
         },
     );
-    crate::cli::exit(EXIT_OK)
+    last_failed.unwrap_or_else(|| crate::cli::exit(EXIT_OK))
 }
