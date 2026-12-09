@@ -24,7 +24,10 @@
 //!
 //! The secretary (Issue 1586) makes no report, so each of its refusals is the person's entry at
 //! once (`take_secretary`): no run, nothing held, both answers sent to the secretary. The same step
-//! asks once while an entry waits. Once the person has said yes to a step, no later entry of it
+//! asks once while an entry waits. The secretary may set an entry aside with a one-line reason
+//! (Issue 1637, `door::set_aside`): it leaves the person's list, stays listed with the reason and
+//! can still be answered or withdrawn by the person; the same step asks nothing again while it
+//! stands set aside. Once the person has said yes to a step, no later entry of it
 //! offers a retry, and a refusal not later than that yes, taken in after it, asks nothing.
 
 use super::belt::{Stop, stop};
@@ -311,7 +314,7 @@ fn take_secretary(w: &StateWriter, v: &Value) -> Result<()> {
     );
     // Of the step's entries: one waits; a yes was given at or after this refusal; a yes was given.
     let (waits, covered, said_yes): (bool, bool, bool) = w.conn().query_row(
-        "SELECT coalesce(max(status IN ('open', 'escalated')), 0),
+        "SELECT coalesce(max(status IN ('open', 'escalated', 'set_aside')), 0),
                 coalesce(max(status = 'answered' AND answer = 'yes' AND answered_at >= ?2), 0),
                 coalesce(max(status = 'answered' AND answer = 'yes'), 0)
          FROM pending WHERE run_id IS NULL AND json_extract(context_json, '$.key') = ?1",
@@ -360,7 +363,7 @@ fn take_secretary(w: &StateWriter, v: &Value) -> Result<()> {
         ""
     };
     let body = format!(
-        "Auto mode refused a step of yours; pending entry {id}: {} Do not run it again in any form and have nothing else run it. Put the entry to the person; the answer comes back to you.{never}",
+        "Auto mode refused a step of yours; pending entry {id}: {} Do not run it again in any form and have nothing else run it. Put the entry to the person; the answer comes back to you. If nothing needed the step, you may set the entry aside with pending, action set_aside, the entry's id and a one-line reason; it then leaves their list.{never}",
         question.lines().next().unwrap_or_default()
     );
     super::door::notice_untasked(w, crate::spec::AGENT_SECRETARY, &body)?;

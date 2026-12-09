@@ -940,3 +940,28 @@ fn the_screen_model_lists_it_on_its_own() {
     }
     assert!(c.model("en").get("hand_merges").is_none());
 }
+
+#[test]
+fn a_manual_merge_closes_it_when_no_run_follows_the_pull_request() {
+    // Issue 1847: the run completed outside a range more than a day ago, so no run follows its
+    // pull request; the request for the merge still waits for the person.
+    let c = Case::new("hand-merged-unfollowed");
+    let head = c.pr("t1", 7, Kind::NoManifest, false, true);
+    c.refused(7, &head, "no_manifest");
+    let e = c.one(7, &head, "no_test");
+    c.conn()
+        .execute(
+            "UPDATE runs SET status = 'completed',
+               completed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now','-3 days')
+             WHERE task_id = 't1'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(c.waiting(), vec![e.id]);
+    c.view(7, &head, "MERGED");
+    c.watch_until("pr_merged");
+    let now = c.entry(e.id);
+    assert_eq!(now.status, "answered", "{now:?}");
+    assert_eq!(now.answer.as_deref(), Some("merged"));
+    assert_eq!(now.answered_by.as_deref(), Some("makibad"));
+}

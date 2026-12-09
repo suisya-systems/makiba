@@ -64,6 +64,7 @@ pub const EVENT_KINDS_NEW: &[&str] = &[
     "pr_open_ended",
     "ci_watch_started",
     "ci_watch_failed",
+    "ci_watch_retried",
     "ci_rerun",
     "run_closed",
     "secretary_renewed",
@@ -120,10 +121,12 @@ pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
     "queue_dequeue_ended",
     "merge_queue_entered",
     "merge_auto_requested",
+    "merge_auto_again_spent",
     "acceptance_approvable",
     "merge_held",
     "merge_hold_lifted",
     "acceptance_approved",
+    "acceptance_step",
     "stop_passed",
     "stop_pass_used",
     "run_parked",
@@ -167,13 +170,16 @@ pub const PENDING_ESCALATED: &str = "escalated";
 pub const PENDING_ANSWERED: &str = "answered";
 /// A pending entry withdrawn with no answer.
 pub const PENDING_WITHDRAWN: &str = "withdrawn";
-/// The states of a pending entry (`pending.status`), as the `CHECK` of `src/db/schema_v12.sql`
+/// A pending entry of the secretary's own refused step that the secretary set aside (Issue 1637).
+pub const PENDING_SET_ASIDE: &str = "set_aside";
+/// The states of a pending entry (`pending.status`), as the `CHECK` of `src/db/schema_v14.sql`
 /// holds them.
 pub const PENDING_STATES: &[&str] = &[
     PENDING_OPEN,
     PENDING_ESCALATED,
     PENDING_ANSWERED,
     PENDING_WITHDRAWN,
+    PENDING_SET_ASIDE,
 ];
 
 /// Every top-level field of a pending entry's `context_json` that SQL in `src/` names or
@@ -215,6 +221,7 @@ pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
     "requested_by",
     "review_kind",
     "review_rounds",
+    "set_aside",
     "stop_line",
     "subject",
     "tests",
@@ -239,6 +246,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.activation",
     "$.allow",
     "$.allowed",
+    "$.approval",
     "$.approved_in",
     "$.attempt",
     "$.base",
@@ -260,6 +268,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.diagnostics",
     "$.error",
     "$.event_id",
+    "$.fast_forward_only",
     "$.file",
     "$.follow_up",
     "$.follow_ups",
@@ -330,6 +339,8 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.restart",
     "$.result",
     "$.review.state",
+    "$.review_round_asked",
+    "$.review_round_asked_msg",
     "$.role",
     "$.round",
     "$.rule",
@@ -342,6 +353,8 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.state",
     "$.status",
     "$.stay",
+    "$.step",
+    "$.successor_of",
     "$.suppressed",
     "$.task",
     "$.task_id",
@@ -357,6 +370,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.turn_event_id",
     "$.turn_key",
     "$.typed",
+    "$.until",
     "$.value",
     "$.verdict",
     "$.version",
@@ -377,10 +391,13 @@ pub const COMMAND_ARGS_PATHS: &[&str] = &[
     "$.action",
     "$.base",
     "$.covers",
+    "$.fix",
     "$.from",
     "$.handover",
     "$.head",
     "$.id",
+    "$.kind",
+    "$.method",
     "$.pr",
     "$.readiness",
     "$.report",
@@ -408,6 +425,8 @@ pub const COMMAND_RESULT_PATHS: &[&str] = &[
     "$.result.launch",
     "$.result.new",
     "$.result.old",
+    "$.result.pending_id",
+    "$.result.status",
     "$.result.verdict",
     "$.skipped",
 ];

@@ -772,15 +772,36 @@ fn finish(w: &StateWriter, a: &Attempt, o: &Outcome, held: Option<bool>) -> Resu
                 observed,
                 state,
                 why,
-            } => (
-                "merge_unknown",
-                json!({"attempt": a.id, "observed": observed, "actor": "unknown", "state": state,
-                       "why": why}),
-                format!(
-                    "makibad cannot tell whether its merge of {at} ran ({why}); GitHub shows it {observed}. Nothing was retried. If it is open, ask again with merge; if it landed, the PR watch records the landing with the actor unknown."
-                ),
-                false,
-            ),
+            } => {
+                // Issue 1805: a request (not the person's `merge approve`) whose pull request is
+                // open is asked again by makibad.
+                let request = match a.command {
+                    Some(command) => w.conn().query_row(
+                        "SELECT coalesce(json_extract(args_json, '$.action'), 'request') = 'request'
+                         FROM commands WHERE id = ?1",
+                        [command],
+                        |r| r.get(0),
+                    )?,
+                    None => false,
+                };
+                let body = if request && *observed == "open" {
+                    format!(
+                        "makibad cannot tell whether its merge of {at} ran ({why}); GitHub shows it open. makibad asks again for that head itself, at most {} times, while it was told ready for the queue and no hold stands; otherwise ask again with merge.",
+                        super::auto_merge::AGAIN_TRIES
+                    )
+                } else {
+                    format!(
+                        "makibad cannot tell whether its merge of {at} ran ({why}); GitHub shows it {observed}. Nothing was retried. If it is open, ask again with merge; if it landed, the PR watch records the landing with the actor unknown."
+                    )
+                };
+                (
+                    "merge_unknown",
+                    json!({"attempt": a.id, "observed": observed, "actor": "unknown",
+                           "state": state, "why": why}),
+                    body,
+                    false,
+                )
+            }
             Outcome::NoRead { .. } => return Ok(()),
         };
         // Issue 1210: whether the project's clone, which the workers fetch, holds the landing.
