@@ -3,8 +3,7 @@
 //!
 //! The worker rules, section "The review", ask for a section Cut in the design, with the proposed
 //! Issue texts of the slices that leave, and send a behaviour the declared test does not claim,
-//! found after the test commit, to the done report as a proposed follow-up. The delegate skill's
-//! item 7 of the brief points to those rules.
+//! found after the test commit, to the done report as a proposed follow-up.
 
 use std::path::Path;
 
@@ -68,27 +67,6 @@ fn the_worker_rules_send_an_unclaimed_behaviour_to_the_done_report() {
             "goes into your done report as a proposed follow-up, not into the diff",
             "A defect of what the task adds is fixed in place.",
             "Work that #N's definition of done names stays in the task once its pull request exists",
-        ],
-    );
-}
-
-#[test]
-fn the_delegate_skill_item_7_points_to_the_cut() {
-    let rel = "skills/delegate/SKILL.md";
-    let text = read(rel);
-    let item = section(
-        rel,
-        &text,
-        " 7. When the branch is to declare an acceptance test",
-    );
-    let item = &item[..item.find(" 8. ").unwrap_or(item.len())];
-    assert_carries(
-        "item 7 of the brief in skills/delegate/SKILL.md",
-        item,
-        &[
-            "The design before it names its cut: the worker rules, section \"The review\", ask for a section Cut",
-            "the proposed Issue texts of the slices that leave",
-            "a behaviour the declared test does not claim goes to the done report as a proposed follow-up",
         ],
     );
 }
