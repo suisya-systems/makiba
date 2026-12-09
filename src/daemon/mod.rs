@@ -959,6 +959,8 @@ fn serve_until(
     // A stop: end the pollers (their `gh` children too), say so, release the lock, leave no pid behind.
     person_call.stop(&w);
     drop(prwatch);
+    // Issue 1786: its GitHub calls end before the lock is let go.
+    drop(approved_steps);
     drop(snapshots);
     drop(attachments);
     drop(triage);

@@ -39,7 +39,8 @@ use crate::spec::AGENT_SECRETARY;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -110,8 +111,15 @@ struct Steps {
     called: HashSet<i64>,
 }
 
+/// The `gh` program and the flag that ends every call of the pass, with what it started.
+#[derive(Clone)]
+struct Gh {
+    program: String,
+    cancel: Arc<AtomicBool>,
+}
+
 pub struct ApprovedSteps {
-    gh: String,
+    gh: Gh,
     again: Duration,
     running: HashMap<i64, JoinHandle<Answer>>,
     answers: HashMap<i64, Answer>,
@@ -136,10 +144,25 @@ impl Default for ApprovedSteps {
     }
 }
 
+impl Drop for ApprovedSteps {
+    /// Every call in flight is ended, its `gh` child killed, and its thread joined: makibad drops
+    /// the pass before it lets its lock go, so no call of this process lands after another makibad
+    /// has started (the PR watch's own rule).
+    fn drop(&mut self) {
+        self.gh.cancel.store(true, Ordering::SeqCst);
+        for (_, t) in std::mem::take(&mut self.running) {
+            let _ = t.join();
+        }
+    }
+}
+
 impl ApprovedSteps {
     pub fn new() -> ApprovedSteps {
         ApprovedSteps {
-            gh: super::gh::program(),
+            gh: Gh {
+                program: super::gh::program(),
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
             again: AGAIN,
             running: HashMap::new(),
             answers: HashMap::new(),
@@ -517,8 +540,8 @@ fn runs_ep(a: &Approval) -> String {
     )
 }
 
-fn call(gh: &str, args: &[&str]) -> std::result::Result<String, String> {
-    run_gh(gh, args, &AtomicBool::new(false)).map_err(|e| match e {
+fn call(gh: &Gh, args: &[&str]) -> std::result::Result<String, String> {
+    run_gh(&gh.program, args, &gh.cancel).map_err(|e| match e {
         GhError::Missing => "no gh program".into(),
         GhError::Cancelled => "the call was cancelled".into(),
         // GitHub's own words are on stderr; the start of them is kept.
@@ -534,7 +557,7 @@ fn call(gh: &str, args: &[&str]) -> std::result::Result<String, String> {
 }
 
 /// Every comment's body, one JSON string a line, so a body's own lines keep it whole.
-fn read_comments(gh: &str, ep: &str) -> std::result::Result<Vec<String>, String> {
+fn read_comments(gh: &Gh, ep: &str) -> std::result::Result<Vec<String>, String> {
     let out = call(
         gh,
         &["api", "--paginate", ep, "--jq", ".[] | .body | tojson"],
@@ -549,7 +572,7 @@ fn read_comments(gh: &str, ep: &str) -> std::result::Result<Vec<String>, String>
 }
 
 /// Post `body` as it is: a raw field, never read as a file or a number.
-fn post(gh: &str, ep: &str, body: &str) -> std::result::Result<(), String> {
+fn post(gh: &Gh, ep: &str, body: &str) -> std::result::Result<(), String> {
     call(
         gh,
         &["api", "--method", "POST", ep, "-f", &format!("body={body}")],
@@ -557,7 +580,7 @@ fn post(gh: &str, ep: &str, body: &str) -> std::result::Result<(), String> {
     .map(|_| ())
 }
 
-fn read_runs(gh: &str, ep: &str) -> std::result::Result<Vec<Run>, String> {
+fn read_runs(gh: &Gh, ep: &str) -> std::result::Result<Vec<Run>, String> {
     let out = call(
         gh,
         &[
