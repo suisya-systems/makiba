@@ -8,9 +8,10 @@
 //!
 //! The turn: each `terminal_turn` of the newest secretary terminal (its `spawn_id`), taken once
 //! per `(spawn_id, turn)` (the monitor writes the current turn again after a restart). Its final
-//! words are the trailing run of the agent's own text lines written at or before the turn's end,
-//! after the last line of another kind; the turn runs from the last prompt before them to the last
-//! of them, by the conversation's own times, so the next turn's prompt or calls are not counted.
+//! words are the newest run of the agent's own text lines, written at or before the recorded end,
+//! that the end of those lines or a next prompt closes (an end recorded late, after the next
+//! prompt, still finds them); the turn runs from the last prompt before them to the last of them,
+//! by the conversation's own times, so the next turn's prompt or calls are not counted.
 //! The secretary's final words are what its terminal shows the person: workers are written to
 //! through `send`. They ask when a question mark, outside code, ends a sentence (`question`).
 //!
@@ -237,20 +238,27 @@ fn pending_in_turn(w: &StateWriter, start: i64, end: i64) -> Result<bool> {
     )?)
 }
 
-/// The final words of the turn that ended at `until` (milliseconds): the trailing run of text
-/// lines written at or before it, after the last line of another kind. `None` when the lines
-/// written by then end in something else, or when the run was written at or before `after` (a
-/// turn before).
+/// The final words of the turn that ended at `until` (milliseconds): among the lines written at
+/// or before it, the newest run of text lines that the end of those lines or a prompt closes
+/// (a turn end recorded late, after the next prompt, still finds them). `None` when no such run
+/// is there, or when it was written at or before `after` (a turn before).
 pub fn final_reply(lines: &[TurnLine], after: Option<i64>, until: i64) -> Option<Reply> {
     let upto: Vec<&TurnLine> = lines
         .iter()
         .filter(|l| parse_time(&l.at).is_some_and(|t| t <= until))
         .collect();
-    let mut start = upto.len();
+    // Where a turn's words can end: at the end of what was written by then, or just before a
+    // prompt (the next turn's, when the end was recorded late). The newest such place with text
+    // before it; the words of a turn before are left out by `after`.
+    let closed = (0..=upto.len())
+        .rev()
+        .filter(|&e| e == upto.len() || upto[e].what == Said::Prompt)
+        .find(|&e| e > 0 && matches!(upto[e - 1].what, Said::Text(_)))?;
+    let mut start = closed;
     while start > 0 && matches!(upto[start - 1].what, Said::Text(_)) {
         start -= 1;
     }
-    let run = &upto[start..];
+    let run = &upto[start..closed];
     let last = run.last()?;
     if after.is_some_and(|a| parse_time(&last.at).is_none_or(|t| t <= a)) {
         return None;
@@ -394,6 +402,32 @@ mod tests {
         assert_eq!(final_reply(&lines, after, until), None);
         // A turn that ends on a tool call has no final words.
         let until = parse_time("2026-12-09T10:00:03.000Z").unwrap();
+        assert_eq!(final_reply(&lines, None, until), None);
+    }
+
+    /// The monitor may record a turn's end after the next prompt was written (a restart dates it
+    /// at its resync): the completed turn's words are still found, not lost behind that prompt.
+    #[test]
+    fn a_late_turn_end_still_finds_the_words_the_next_prompt_closed() {
+        let lines = vec![
+            line("01", Said::Prompt),
+            line("04", Said::Text("Shall I merge?".into())),
+            line("05", Said::Text("Or wait?".into())),
+            line("09", Said::Prompt),
+            line("10", Said::Other),
+        ];
+        let until = parse_time("2026-12-09T10:00:11.000Z").unwrap();
+        let r = final_reply(&lines, None, until).unwrap();
+        assert_eq!(r.text, "Shall I merge?\nOr wait?");
+        assert_eq!(r.prompt_at.as_deref(), Some("2026-12-09T10:00:01.000Z"));
+        assert_eq!(r.final_at, "2026-12-09T10:00:05.000Z");
+        // A turn that ended on a tool call, then the next prompt: no final words.
+        let lines = vec![
+            line("01", Said::Prompt),
+            line("02", Said::Text("Looking.".into())),
+            line("03", Said::Other),
+            line("09", Said::Prompt),
+        ];
         assert_eq!(final_reply(&lines, None, until), None);
     }
 }
