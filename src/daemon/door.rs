@@ -12387,7 +12387,7 @@ impl Door {
             }
         }
         // Admission: count and record the round, or refuse it, in one short transaction.
-        let (round, allowed) = {
+        let (round, allowed, extra) = {
             let w = self.writer();
             if let Err(e) = begin_as(&w, "door review") {
                 return Err(internal(e));
@@ -12408,14 +12408,39 @@ impl Door {
                 }
             };
             // Issue 1394: an allowance above the cap is where the rounds stop.
-            let over =
+            let mut over =
                 allowed.is_some_and(|a| used >= a && (!unread || used >= super::review::DIFF_CAP));
+            // Issue 1760: one extra design round makibad runs itself past the cap.
+            let mut extra = None;
+            if over && design {
+                extra = match super::design_approval::extra_round(
+                    w.conn(),
+                    &places.repos,
+                    &task,
+                    &run.project,
+                    note.unwrap_or_default(),
+                    &snap.base,
+                    used,
+                    allowed,
+                ) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        let _ = w.rollback();
+                        return Err(internal(e));
+                    }
+                };
+                over = extra.is_none();
+            }
             let mut payload = json!({"task": task, "mode": mode, "allowed": allowed_json(allowed),
                                      "base": snap.base, "head": snap.head});
             if over {
                 payload["used"] = json!(used);
             } else {
                 payload["round"] = json!(used + 1);
+            }
+            if let Some(e) = &extra {
+                payload["extra"] = e["reason"].clone();
+                payload["extra_after"] = e["after"].clone();
             }
             // A diff round's note (its question) is recorded as a design's is (Issue 743).
             if let Some(n) = note {
@@ -12458,7 +12483,7 @@ impl Door {
                 return Err(internal("the round could not be recorded; nothing was run"));
             }
             r?;
-            (used + 1, allowed)
+            (used + 1, allowed, extra)
         };
         let a = super::review::run(&plan, &places, &snap, design, note.filter(|_| !design));
         let findings = a
@@ -12475,6 +12500,9 @@ impl Door {
             "findings": findings,
             "text": a.text,
         });
+        if let Some(e) = extra {
+            answer["extra"] = e["reason"].clone();
+        }
         if let Some(f) = a.fallback_reason {
             answer["fallback_reason"] = json!(f);
         }
@@ -13087,7 +13115,7 @@ fn tool(v: Verb) -> Value {
             &["action"],
         ),
         Verb::Review => (
-            "A worker: have a second reader review your task, with kind design (the design as note) before code, again with the whole fixed design after a Blocker or Major, and with kind diff after your last commit, before report done; a note with kind diff is put to the reader as your question (at most 32 KiB) and the answer addresses it. makibad runs the reader (another model's program when usable, else the same model in a fresh session) on your committed head and answers with verdict (passed or not-established), reader, round, allowed, findings (blocker, major, minor) and text. Rounds are capped: design 3, diff 3; over the cap it is refused with REVIEW_ROUND_DENIED, except that a diff round on a committed head no diff round has read is run once, while the task has had fewer than 5 diff rounds. No task has more than 3 design rounds or 5 diff rounds without the person's yes. A worker may name its task in task; when given, task must be the worker's own task, and another task is refused. The secretary: set a task's diff or design allowance with task, kind (diff when absent), allowed (a number or unlimited) and reason. A diff allowance above 5, a design allowance above 3, or unlimited, is refused unless pending names a pending entry of the task that the person themself answered yes, whose review_rounds covers it and whose review_kind is that kind (none is diff).",
+            "A worker: have a second reader review your task, with kind design (the design as note) before code, again with the whole fixed design after a Blocker or Major, and with kind diff after your last commit, before report done; a note with kind diff is put to the reader as your question (at most 32 KiB) and the answer addresses it. makibad runs the reader (another model's program when usable, else the same model in a fresh session) on your committed head and answers with verdict (passed or not-established), reader, round, allowed, findings (blocker, major, minor) and text. Rounds are capped: design 3, diff 3; over the cap it is refused with REVIEW_ROUND_DENIED, except that a diff round on a committed head no diff round has read is run once, while the task has had fewer than 5 diff rounds. No task has more than 3 design rounds or 5 diff rounds without the person's yes, except one extra design round makibad runs itself when round 3 left no Blocker, the note states a fix for each Major left under `Fixes:` (one `- ` line each), and its `Files:` touch no trust boundary and no existing test. A worker may name its task in task; when given, task must be the worker's own task, and another task is refused. The secretary: set a task's diff or design allowance with task, kind (diff when absent), allowed (a number or unlimited) and reason. A diff allowance above 5, a design allowance above 3, or unlimited, is refused unless pending names a pending entry of the task that the person themself answered yes, whose review_rounds covers it and whose review_kind is that kind (none is diff).",
             Map::from_iter([
                 (
                     "kind".into(),
