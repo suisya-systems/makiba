@@ -41,8 +41,8 @@ fn older() -> String {
 }
 
 fn newer() -> String {
-    let (a, b, c) = pinned();
-    format!("{a}.{b}.{}", c + 1)
+    let (a, b, _) = pinned();
+    format!("{a}.{}.0", b + 1)
 }
 
 struct Setup {
