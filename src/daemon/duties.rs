@@ -11,9 +11,13 @@
 //!   `fix_pushed` or `pr_opened` (`prwatch::register`), or by the run leaving `review` (a message
 //!   sends it back, a close ends it).
 //! - `answer_not_passed`: an answered question of the run with an answer time, and no message to
-//!   its worker that is the door's own answer (`Answer to pending entry <id> (`, stored just
-//!   before the answer time) nor any message to its worker at or after the answer time. It needs
-//!   no judgment when `makibad` answered it (its own design approval) or it is a yes to a hold.
+//!   its worker that is the door's own answer (`Answer to pending entry <id> (`) nor any message
+//!   to its worker after the answer's own record, by event order (the door's answer message, or
+//!   `design_approved`; the answer time only where there is neither). An answer the door gives
+//!   the secretary on purpose (a stop makibad wrote for a range, a hold) is the secretary's to act
+//!   on and no duty, except the yes to a hold; an entry of a step auto mode refused never is. It
+//!   needs no judgment when `makibad` answered it (its own design approval) or it is a yes to a
+//!   hold.
 //! - `stop_unanswered`: the run's newest `worker_reported` says `blocked`, with no pending entry
 //!   of the run created since and no message to its worker since.
 
@@ -128,21 +132,45 @@ pub fn read(conn: &Connection) -> rusqlite::Result<Vec<Duty>> {
                 _ => {}
             }
         }
+        // `a.at`: the answer's own record, by event order: the door's answer message (to whoever it
+        // went) or makibad's `design_approved`; the answer time only where there is neither.
+        // `routed`: the door gave the answer to the secretary on purpose (door.rs `question`: a
+        // stop makibad wrote for a range, a hold), so what the worker hears is the secretary's to
+        // decide, except the yes to a hold, which the rules say is told to the worker. An entry of
+        // a step auto mode refused is never one: the door decides what reaches its worker.
         let mut q = conn.prepare(
-            "SELECT p.id, p.answer, coalesce(p.answered_by, '-'), p.answered_at,
-                    p.answered_by = 'makibad'
-                    OR (p.answer = 'yes' AND json_extract(p.context_json, '$.hold') IS NOT NULL)
-             FROM pending p
-             WHERE p.run_id = ?1 AND p.kind = 'question' AND p.status = 'answered'
-               AND p.answered_at IS NOT NULL
+            "WITH a AS (
+               SELECT p.*,
+                      max(coalesce((SELECT max(m.event_id) FROM messages m
+                                    WHERE m.body LIKE 'Answer to pending entry ' || p.id || ' (%'),
+                                   0),
+                          coalesce((SELECT max(e.id) FROM events e
+                                    WHERE e.kind = 'design_approved' AND e.run_id = p.run_id
+                                      AND json_extract(e.payload_json, '$.pending_id') = p.id),
+                                   0)) AS at,
+                      coalesce((json_extract(p.context_json, '$.by') = 'makibad'
+                                AND json_extract(p.context_json, '$.range_id') IS NOT NULL)
+                               OR json_extract(p.context_json, '$.hold') IS NOT NULL, 0) AS routed,
+                      coalesce(p.answer = 'yes'
+                               AND json_extract(p.context_json, '$.hold') IS NOT NULL, 0) AS hold_yes
+               FROM pending p
+               WHERE p.run_id = ?1 AND p.kind = 'question' AND p.status = 'answered'
+                 AND p.answered_at IS NOT NULL
+                 AND coalesce(json_extract(p.context_json, '$.stop_line'), '') != ?3)
+             SELECT a.id, a.answer, coalesce(a.answered_by, '-'), a.answered_at,
+                    coalesce(a.answered_by = 'makibad', 0) OR a.hold_yes
+             FROM a
+             WHERE (NOT a.routed OR a.hold_yes OR coalesce(a.answered_by = 'makibad', 0))
                AND NOT EXISTS (
                  SELECT 1 FROM messages m JOIN events e ON e.id = m.event_id
                  WHERE m.recipient = ?2
-                   AND (m.body LIKE 'Answer to pending entry ' || p.id || ' (%'
-                        OR julianday(e.occurred_at) >= julianday(p.answered_at)))
-             ORDER BY p.id",
+                   AND (m.body LIKE 'Answer to pending entry ' || a.id || ' (%'
+                        OR (a.at > 0 AND m.event_id > a.at)
+                        OR (a.at = 0
+                            AND julianday(e.occurred_at) >= julianday(a.answered_at))))
+             ORDER BY a.id",
         )?;
-        let answers = q.query_map(params![run, worker], |r| {
+        let answers = q.query_map(params![run, worker, super::auto_refused::LINE], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, Option<String>>(1)?,
