@@ -25,7 +25,7 @@ When a tool fails because the dispatcher is not running, or a `watch` message co
 
 | Situation | Skill |
 | --- | --- |
-| A request is ready to hand to a worker; a repository is to be set up; a worker says its base is stale | `makiba:delegate` |
+| A request is ready to hand to a worker; a repository is to be set up | `makiba:delegate` |
 | A request for a document | `makiba:document` |
 | A worker is blocked, asks, or shows a prompt; the person answers one; auto mode refused a step | `makiba:escalation` |
 | A worker reports done on code; a CI notice arrives; the person approves a merge | `makiba:pull-request` |
