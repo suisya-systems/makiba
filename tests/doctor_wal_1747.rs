@@ -22,7 +22,9 @@ fn the_wal_of_a_crashed_makibad_is_read_and_left() {
         ..Default::default()
     })
     .unwrap();
-    // As a crash leaves them: the writer never closed.
+    // As a crash leaves them: the writer never closed. The third is SQLite's index of the second,
+    // which a crash leaves too and the next reader builds again in place.
+    fs::copy(live.join("state.db-shm"), dead.join("state.db-shm")).unwrap(); // not an executable: the ledger
     let files = ["state.db", "state.db-wal"].map(|f| {
         fs::copy(live.join(f), dead.join(f)).unwrap(); // not an executable: the ledger
         let bytes = fs::read(dead.join(f)).unwrap();
@@ -43,6 +45,12 @@ fn the_wal_of_a_crashed_makibad_is_read_and_left() {
     let ja = include_str!("../roles/locale/doctor/ja.tsv");
     let login = ja.lines().find_map(|l| l.strip_prefix("login\t")).unwrap();
     assert!(said.contains(login), "{said}");
+    let mut left: Vec<_> = fs::read_dir(&dead)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["state.db", "state.db-shm", "state.db-wal"]);
     for (f, bytes) in files {
         assert!(fs::read(dead.join(f)).ok() == Some(bytes), "{f} changed");
     }
