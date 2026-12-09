@@ -260,6 +260,18 @@ fn makibad_records_the_head_after_the_secretarys_update() {
         match recorded {
             Recorded::AtOld => {
                 assert_eq!(newest(&c, task), Some(new), "{task}: recorded");
+                // A clean merge of the base is no fix: it must not consume the fix budget.
+                let merge: Option<i64> = c
+                    .query_row(
+                        "SELECT json_extract(e.payload_json, '$.base_merge') FROM events e
+                         JOIN runs u ON u.id = e.run_id
+                         WHERE u.task_id = ?1 AND e.kind = 'fix_pushed'
+                         ORDER BY e.id DESC LIMIT 1",
+                        [task],
+                        |q| q.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(merge, Some(1), "{task}: recorded as a base merge");
                 assert!(
                     said[0].contains("makibad recorded it"),
                     "{task}: {}",
