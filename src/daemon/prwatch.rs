@@ -2819,6 +2819,9 @@ fn watch_again(w: &StateWriter, delay: Duration, retries: i64) -> Result<()> {
                       ORDER BY e.id DESC LIMIT 1)
              FROM pr_watches p JOIN runs r ON r.id = p.run_id
              WHERE p.status = 'failed' AND p.conclusion IS NULL
+               AND p.id = (SELECT max(q.id) FROM pr_watches q
+                           WHERE lower(q.repo) = lower(p.repo) AND q.pr = p.pr
+                             AND q.head_oid = p.head_oid)
                AND (julianday('now') - julianday(p.finished_at)) * 86400000.0 >= ?1
              ORDER BY p.id",
         )?;
@@ -2872,7 +2875,18 @@ fn watch_again(w: &StateWriter, delay: Duration, retries: i64) -> Result<()> {
                 [id],
                 |r| r.get(0),
             )?;
-            let rerun = is_rerun(w, id, &old_stamp)?;
+            // The rerun this activation began as, with the attempt it took up (`take_up`).
+            let rerun: Option<Value> = c
+                .query_row(
+                    "SELECT payload_json FROM events WHERE kind = 'ci_rerun'
+                       AND json_extract(payload_json, '$.watch_id') = ?1
+                       AND json_extract(payload_json, '$.started_at') = ?2
+                     ORDER BY id DESC LIMIT 1",
+                    params![id, old_stamp],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|t| serde_json::from_str(&t).ok());
             let n = if current.as_deref() == Some(head.as_str()) && done < retries {
                 c.execute(
                     "UPDATE pr_watches SET status = 'watching', conclusion = NULL,
@@ -2902,9 +2916,19 @@ fn watch_again(w: &StateWriter, delay: Duration, retries: i64) -> Result<()> {
                 ("ci_rerun", &retried),
                 ("ci_watch_started", &watched),
             ] {
-                if kind == "ci_rerun" && !rerun {
-                    continue;
-                }
+                let mut rerun_payload;
+                let payload = if kind == "ci_rerun" {
+                    let Some(old) = &rerun else { continue };
+                    rerun_payload = retried.clone();
+                    for k in ["run_id", "run_attempt"] {
+                        if let Some(v) = old.get(k) {
+                            rerun_payload[k] = v.clone();
+                        }
+                    }
+                    &rerun_payload
+                } else {
+                    payload
+                };
                 w.append_event(&NewEvent {
                     kind,
                     actor: Some("makibad"),
