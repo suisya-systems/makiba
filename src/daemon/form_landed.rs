@@ -43,7 +43,10 @@ fn due(w: &StateWriter) -> Result<Vec<Due>> {
             AND NOT EXISTS (SELECT 1 FROM events s
                              WHERE s.run_id = r.id AND s.kind = 'raw_note_saved'
                                AND json_valid(s.payload_json)
-                               AND json_extract(s.payload_json, '$.file') LIKE 'raw/%-form-landed%')
+                               AND (json_extract(s.payload_json, '$.file')
+                                      GLOB 'raw/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-form-landed.md'
+                                 OR json_extract(s.payload_json, '$.file')
+                                      GLOB 'raw/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-form-landed-[0-9]*.md'))
           ORDER BY m.id",
     )?;
     let rows = st
