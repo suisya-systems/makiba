@@ -57,6 +57,8 @@ fn init() -> PathBuf {
             std::env::set_var("FAKE_GH_DIR", home.path());
             std::env::set_var("MAKIBA_PRWATCH_INTERVAL_MS", "40");
             std::env::set_var("MAKIBA_PRWATCH_BUDGET_MS", "600");
+            // This file's watches end once, as before Issue 1806: makibad does not watch again.
+            std::env::set_var("MAKIBA_PRWATCH_RETRIES", "0");
         }
     });
     HOME.get().unwrap().path().to_path_buf()
