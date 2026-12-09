@@ -250,13 +250,12 @@ fn a_recursive_rm_of_literal_paths_passes() {
 }
 
 #[test]
-fn the_worker_rules_and_the_brief_say_what_to_do_instead() {
-    for file in ["roles/worker/rules.md", "skills/delegate/SKILL.md"] {
-        let text = std::fs::read_to_string(root().join(file)).unwrap();
-        let lines: Vec<&str> = text
-            .lines()
-            .filter(|l| l.to_lowercase().contains(INSTEAD))
-            .collect();
-        assert_eq!(lines.len(), 1, "{file} has not one line saying {INSTEAD:?}");
-    }
+fn the_worker_rules_say_what_to_do_instead() {
+    let file = "roles/worker/rules.md";
+    let text = std::fs::read_to_string(root().join(file)).unwrap();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.to_lowercase().contains(INSTEAD))
+        .collect();
+    assert_eq!(lines.len(), 1, "{file} has not one line saying {INSTEAD:?}");
 }

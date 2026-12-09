@@ -5,20 +5,16 @@
 //! Workers were told to run the full suite once per task at their final head, and queued for the
 //! full-suite grant (Issue 667) while their pull requests sat with CI passed. The owner decided that
 //! a passing CI at the final head stands in for it. This test reads makiba's own texts only: the
-//! delegate skill's guidance on the brief, the conveyor skill's guidance on the brief head, and the
-//! worker rules, which keep the `suite` tool for a worker with a reason of its own.
+//! worker rules, which say it once for every brief (Issue 1738) and keep the `suite` tool for a
+//! worker with a reason of its own, and the delegate skill's guidance on the brief.
 
 use std::path::Path;
 
-/// The owner's sentence for a brief head (Issue 837, the owner's comment of 2026-11-30).
-const BRIEF_HEAD_SENTENCE: &str = "CI at your final head runs the whole suite and stands in for it; do not run the full suite locally.";
+/// The owner's sentence (Issue 837, the owner's comment of 2026-11-30).
+const OWNERS_SENTENCE: &str = "CI at your final head runs the whole suite and stands in for it; do not run the full suite locally.";
 
-/// What the delegate skill's guidance on the brief says a worker's own check runs.
-const DELEGATE_SAYS: [&str; 3] = [
-    "only the targets the task touches",
-    "CI at the final head runs the whole suite and stands in for it",
-    "does not run the full suite locally",
-];
+/// What the worker rules say a worker's own check runs.
+const OWN_CHECK: &str = "only the test targets your task touches";
 
 /// The old step 3: the brief had the worker run the suite.
 const DELEGATE_NO_LONGER_SAYS: &str = "the worker runs the suite with";
@@ -66,26 +62,22 @@ fn files_under(dir: &str) -> Vec<std::path::PathBuf> {
 }
 
 #[test]
-fn the_delegate_brief_leaves_the_whole_suite_to_ci() {
-    let brief = section("skills/delegate/SKILL.md", "## The brief");
-    for phrase in DELEGATE_SAYS {
+fn the_worker_rules_leave_the_whole_suite_to_ci() {
+    let checks = section("roles/worker/rules.md", "## Checks");
+    for phrase in [OWN_CHECK, OWNERS_SENTENCE] {
         assert!(
-            brief.contains(phrase),
-            "the delegate skill's guidance on the brief does not say {phrase:?}"
+            checks.contains(phrase),
+            "the worker rules, section \"Checks\", do not say {phrase:?}"
         );
     }
-    assert!(
-        !brief.contains(DELEGATE_NO_LONGER_SAYS),
-        "the delegate skill's guidance on the brief still has the worker run the suite"
-    );
 }
 
 #[test]
-fn the_conveyor_brief_head_carries_the_owners_sentence() {
-    let drafting = section("skills/conveyor/SKILL.md", "## 1. Drafting the range");
+fn the_delegate_brief_does_not_have_the_worker_run_the_suite() {
+    let brief = section("skills/delegate/SKILL.md", "## The brief");
     assert!(
-        drafting.contains(BRIEF_HEAD_SENTENCE),
-        "the conveyor skill's guidance on the brief head does not carry {BRIEF_HEAD_SENTENCE:?}"
+        !brief.contains(DELEGATE_NO_LONGER_SAYS),
+        "the delegate skill's guidance on the brief still has the worker run the suite"
     );
 }
 
