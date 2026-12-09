@@ -97,7 +97,7 @@ Stop lines:
 5. The worker ran out of its review rounds or its time, or reported a blocker, or the task's last diff review did not read the head you would merge.
 6. The declared test or the test setup was changed after the test commit, or anything suggests a test was weakened to pass.
 7. The merge gate refused.
-8. No queue-readiness notice says the head can be queued, and it is neither one makibad cannot judge that you found ready nor the request "The CI notice" names for no checks. Behind its base is not a stop and no reason to update.
+8. No queue-readiness notice says the head can be queued, and it is neither one makibad cannot judge that you found ready nor the request "The CI notice" names for no checks, nor a head that failed in `acceptance` alone by construction and whose request `makibad` made and the gate refused for a cause since dealt with (it asks once; ask again yourself). Behind its base is not a stop and no reason to update.
 9. The change touches the language check (`tools/language-allowlist.txt`, or `tools/check_language.py`) and the person has not answered yes to the gate's question for it. The gate's refusal (`language_check`) holds the question word for word: for a range task the stop `makibad` writes asks it; otherwise add it with mcp__makiba__pending for the task and escalate it. The person answers with their own `makiba answer <id> yes`; one you relay does not count. Then call merge again.
 
 To merge, in either mode, call mcp__makiba__merge with `repo`, `pr`, `head` (the full head of the CI notice) and `method` `squash`. Never merge or enqueue another way, also after a refusal, and never `--admin`: tell the person.
