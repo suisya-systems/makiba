@@ -2216,7 +2216,8 @@ pub(super) fn followed(c: &Connection, task: Option<&str>) -> Result<Vec<Followe
                    OR (NOT {closed} AND r.completed_at IS NOT NULL
                        AND julianday('now') - julianday(r.completed_at) <= 1.0
                        AND ((r.range_id IS NULL AND r.status = 'completed')
-                            OR r.status = 'abandoned'))) AS plain,
+                            OR r.status = 'abandoned'))
+                   OR {hand_waits}) AS plain,
                   EXISTS (SELECT 1 FROM events a WHERE a.kind = 'merge_attempted'
                           AND {attempted}) AS attempted,
                   EXISTS (SELECT 1 FROM events d WHERE d.kind = 'merge_dequeued'
@@ -2232,6 +2233,12 @@ pub(super) fn followed(c: &Connection, task: Option<&str>) -> Result<Vec<Followe
         pr = current_pr_sql("r", "pr"),
         closed = pr_closed_sql("r"),
         awaited = AWAITED,
+        // Issue 1847: a request for the person's hand merge of the pull request keeps the run's
+        // pull request followed, so the merge is read and closes the request.
+        hand_waits = "EXISTS (SELECT 1 FROM pending h WHERE h.run_id = r.id AND h.kind = 'merge'
+                       AND h.status = 'escalated' AND json_extract(h.context_json, '$.hand') = 1
+                       AND lower(json_extract(h.context_json, '$.repo')) = lower(r.repo)
+                       AND json_extract(h.context_json, '$.pr') = r.pr)",
         merged = of_current("e"),
         attempted = of_current("a"),
         dequeued = of_current("d"),
