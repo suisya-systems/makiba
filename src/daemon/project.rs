@@ -611,7 +611,9 @@ pub(super) fn base_stale(
     else {
         return Ok(None);
     };
-    if under_way(w, &slug)? {
+    // The checks of the secretary's own `project`: an owner the person has not allowed, a slug
+    // that is another repository and a fetch under way leave the send as it is.
+    if accept(w, role, actor, &slug, &repo, None).is_err() {
         return Ok(None);
     }
     let args = json!({"slug": slug, "repo": repo, "task": task, "stale_for": task,
