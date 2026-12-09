@@ -1794,10 +1794,18 @@ impl Push {
             j.before = Before::read(w, &j.task, default_branch)?;
             j.before.reported = reported;
             // Issue 1780: a fix is judged again as the job starts: a question for the person or a
-            // review round recorded since the report counts.
+            // review round recorded since the report counts, and a fix goes only to a pull
+            // request still read open.
             j.before.fix = fix;
             if fix {
-                j.before.fix_judged = Some(fix_refusal(w.conn(), &j.task)?);
+                j.before.fix_judged = Some(match &j.before.open {
+                    None => Err(
+                        "the run's pull request is no longer read open, so there is nothing to \
+                         push it as a fix of"
+                            .to_string(),
+                    ),
+                    Some(_) => fix_refusal(w.conn(), &j.task)?,
+                });
             }
             self.running.insert(j.command);
             if let Some(wt) = &j.worktree {
