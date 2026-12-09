@@ -1926,7 +1926,7 @@ pub fn record_failed_result(
         ),
         excerpt: None,
     };
-    record_result(w, &d, None, None, false, acceptance_approvable, 0)
+    record_result(w, &d, None, None, false, false, acceptance_approvable, 0)
 }
 
 /// What `makibad` tells the worker when CI failed at its test commit (Issue 1564).
