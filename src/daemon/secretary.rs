@@ -271,7 +271,10 @@ impl Secretary {
             let brief = match (&given, before) {
                 (Some((_, text)), _) => launch_brief(w, Some(text), None)?,
                 (None, true) => launch_brief(w, None, None)?,
-                (None, false) => BRIEF.to_string(),
+                (None, false) => match super::duties::text(w.conn())? {
+                    Some(duties) => format!("{BRIEF}\n\n{duties}"),
+                    None => BRIEF.to_string(),
+                },
             };
             let spawn = match super::launch::add_launch(
                 w,
@@ -712,8 +715,12 @@ fn unused_handover(w: &StateWriter) -> Result<Option<(i64, String)>> {
 /// What `state.db` holds open, for a secretary with no handover: the open pending entries and
 /// the running tasks.
 fn state_text(w: &StateWriter) -> Result<String> {
-    let mut text =
-        String::from("No handover was left. What state.db holds open:\n\nOpen pending entries:\n");
+    let mut text = String::from("No handover was left. What state.db holds open:\n\n");
+    // Issue 1782: the duties first, so that a cut of the tail keeps them.
+    if let Some(duties) = super::duties::text(w.conn())? {
+        text.push_str(&format!("{duties}\n\n"));
+    }
+    text.push_str("Open pending entries:\n");
     let mut q = w.conn().prepare(
         "SELECT p.id, p.status, r.task_id, p.question FROM pending p
          LEFT JOIN runs r ON r.id = p.run_id
@@ -786,6 +793,10 @@ fn records(w: &StateWriter, renewal: Option<i64>) -> Result<String> {
             Ok(())
         };
     let mut text = format!("{RECORDS}\n");
+    // Issue 1782: the duties first, so that a cut of the tail keeps them.
+    if let Some(duties) = super::duties::text(c)? {
+        text.push_str(&format!("{duties}\n"));
+    }
     list(
         &mut text,
         "Messages delivered to the secretary just before this launch (read them with the show tool):\n",
