@@ -1336,12 +1336,17 @@ impl PrWatch {
                 self.queued.push((f, received));
                 continue;
             };
+            let unfollowed = matches!(&d.outcome, Outcome::Concluded(s, _) if s.status == "passed")
+                && !follows
+                    .iter()
+                    .any(|o| o.pr == d.pr && o.repo.eq_ignore_ascii_case(&d.repo));
             match record_result(
                 w,
                 d,
                 Some(&sentence),
                 f.run_attempts.as_ref(),
                 f.lone_test_commit,
+                unfollowed,
             ) {
                 Ok(()) => {
                     if let Some(class) = class {
@@ -1825,7 +1830,7 @@ fn apply_with(
     merge: Option<&str>,
     run_attempts: Option<&Value>,
 ) -> Result<()> {
-    record_result(w, d, merge, run_attempts, false)
+    record_result(w, d, merge, run_attempts, false, false)
 }
 
 /// What `makibad` tells the worker when CI failed at its test commit (Issue 1564).
@@ -1868,6 +1873,7 @@ fn record_result(
     merge: Option<&str>,
     run_attempts: Option<&Value>,
     lone_test_commit: bool,
+    unfollowed: bool,
 ) -> Result<()> {
     w.transaction(|w| {
         let (status, conclusion) = match &d.outcome {
@@ -1981,6 +1987,31 @@ fn record_result(
         // It asks nothing of the secretary (Issue 1555).
         if told {
             super::delivery::hold(w, message)?;
+        }
+        // CI passed on a pull request no run follows: only the person can merge it, and makibad
+        // makes that request itself, which holds the task (Issue 1791).
+        if unfollowed && let Some(task) = &task {
+            if super::auto_merge::ordinary_hold(w.conn(), task)?.is_none() {
+                w.append_event(&NewEvent {
+                    kind: "merge_held",
+                    actor: Some("makibad"),
+                    payload: Some(&json!({"keep": true, "task_id": task,
+                                          "reason": "not followed", "by": "makibad"})),
+                    run_task_id: Some(task),
+                    ..Default::default()
+                })?;
+            }
+            let h = super::belt::HandMerge {
+                task,
+                repo: &d.repo,
+                pr: d.pr,
+                head: &d.head,
+                cause: "told",
+                reason: "not followed",
+                gate_event: None,
+                after_prs: &[],
+            };
+            super::belt::hand_alone(w, &h, &[])?;
         }
         Ok(())
     })
@@ -3601,7 +3632,7 @@ fn merge_sentence(seen: MergeSeen, repo: &str, pr: i64) -> String {
         }
         MergeSeen::NotFollowed => {
             return format!(
-                " makibad does not read this pull request's merge state (not followed): read it with gh pr view {pr} --repo {repo} --json mergeStateStatus,headRefOid,state,isDraft before telling anyone it is ready."
+                " makibad does not read this pull request's merge state (not followed): read it with gh pr view {pr} --repo {repo} --json mergeStateStatus,headRefOid,state,isDraft before telling anyone it is ready. makibad has asked the person to merge it by hand itself; a notice names the request."
             );
         }
     };
