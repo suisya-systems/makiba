@@ -131,7 +131,7 @@ pub(super) fn unsaved(gitdir: &Path, path: &Path, repo: &Path, branch: &str) -> 
 /// Whether the landing of `repo`'s pull request `pr` leaves nothing of `task` to the secretary
 /// (Issue 1557), apart from unsaved work, which the close itself reads: a code run in review
 /// whose current pull request this is, whose worker's newest done or blocked report is a done
-/// that declared nothing open, and with no question or prompt of the run waiting, makibad's own
+/// that declared nothing open (a fast-forward-only done report, Issue 1808, is no new work and is read past), and with no question or prompt of the run waiting, makibad's own
 /// stops included.
 pub(super) fn nothing_left(w: &StateWriter, task: &str, repo: &str, pr: i64) -> Result<bool> {
     let current = super::belt::is_current_pr_sql("r", "?2", "?3");
@@ -145,6 +145,7 @@ pub(super) fn nothing_left(w: &StateWriter, task: &str, repo: &str, pr: i64) -> 
                     FROM events e
                     WHERE e.run_id = r.id AND e.kind = 'worker_reported'
                       AND json_extract(e.payload_json, '$.state') IN ('done', 'blocked')
+                      AND COALESCE(json_extract(e.payload_json, '$.fast_forward_only'), 0) = 0
                     ORDER BY e.id DESC LIMIT 1)
                AND NOT EXISTS (SELECT 1 FROM pending q WHERE q.run_id = r.id
                       AND q.kind IN ('question', 'prompt')
