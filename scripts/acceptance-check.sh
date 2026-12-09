@@ -88,6 +88,9 @@ is_test_file() { case $1 in tests/*) ! is_py "$1" && ! rs_name "$1" >/dev/null ;
 # A test helper by place (Issue 372), which a test commit may change without declaring it.
 is_helper() { case $1 in tests/common/* | tests/fixtures/*) is_test_file "$1" ;; *) false ;; esac; }
 is_declared() { local p; while IFS= read -r p; do under "$1" "$p" && return 0; done <<<"$paths"; return 1; }
+# A path declared Acceptance-Kept ($kept, Issue 1794): rule 4 protects it whether or not the test
+# commit changed it.
+is_kept() { local p; while IFS= read -r p; do [ -n "$p" ] && under "$1" "$p" && return 0; done <<<"${kept:-}"; return 1; }
 # The one rule of what a test commit may change (Issue 361): a path under a path the commit
 # declares, or a test helper. Prints every other path the commit changes, one per line. The merge
 # gate (src/daemon/gate.rs, test_commit_refusals) runs it through --test-commit.
@@ -293,7 +296,7 @@ rule4_records() {
     [ -n "$f" ] || continue
     if under "$f" .github || is_infra "$f"; then
       printf 'no\0%s\0' "$f"
-    elif is_declared "$f" || [ -n "${in_test_commit[$f]+x}" ] || [ "$f" = scripts/acceptance-check.sh ]; then
+    elif is_declared "$f" || is_kept "$f" || [ -n "${in_test_commit[$f]+x}" ] || [ "$f" = scripts/acceptance-check.sh ]; then
       printf 'approvable\0%s\0' "$f"
     elif is_test_file "$f" && ! is_helper "$f"; then
       printf 'no\0%s\0' "$f"
@@ -313,7 +316,8 @@ if [ "${1:-}" = --after-test-commit ]; then
   [ -n "$first" ] || exit 0
   # pipefail: a failed git log in declared() is an error here, not "nothing declared".
   paths=$(set -o pipefail; declared "$first") || { echo "acceptance-check: cannot read the declarations of $first" >&2; exit 2; }
-  [ -n "$paths" ] || exit 0
+  kept=$(set -o pipefail; declared "$first" Acceptance-Kept) || { echo "acceptance-check: cannot read the declarations of $first" >&2; exit 2; }
+  [ -n "$paths" ] || [ -n "$kept" ] || exit 0
   declare -A in_test_commit=()
   read_in_test_commit "$first" || { echo "acceptance-check: cannot list the changes of the test commit $first" >&2; exit 2; }
   list=$(mktemp) && recs=$(mktemp) || exit 2
