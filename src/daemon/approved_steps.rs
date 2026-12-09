@@ -14,10 +14,13 @@
 //! call), `rerun_called` (run: the call answered success), `rerun` (the step's end: `watch` is
 //! what `prwatch::rerun` did, or outcome `none_failed`), and `end` (outcome `withdrawn`, with
 //! why). A step that failed its tries is recorded with outcome `failed` and told to the secretary
-//! once. An approval with a `rerun` record or an outcome `failed` or `withdrawn` is no longer read.
+//! once. An approval with a `rerun` record or an outcome `failed` or `withdrawn` is no longer read:
+//! the first pass reads the open ones whole, later passes only the approvals newer than the last
+//! one read (only this pass ends one), so a pass's cost does not grow with ended approvals.
 //!
 //! A is due while it is the newest `acceptance_approved` of (repository, pull request, head); its
-//! head is the pull request's current head across every task (`belt::pr_head_sql`); a run follows
+//! head is the pull request's current head across every task (no other head of it was recorded,
+//! by any task, after A; the gate approved the head current then); a run follows
 //! the pull request and has not read it closed (`prwatch::followed`); and no `merge_attempted` at
 //! the head came after A. The merge request stays the secretary's (slice 2 moves it).
 //!
@@ -35,7 +38,7 @@ use crate::db::writer::{NewEvent, StateWriter};
 use crate::spec::AGENT_SECRETARY;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -86,6 +89,7 @@ enum Answer {
 }
 
 /// The approval as `acceptance_approved` holds it.
+#[derive(Clone)]
 struct Approval {
     id: i64,
     repo: String,
@@ -119,6 +123,11 @@ pub struct ApprovedSteps {
     posted: HashSet<i64>,
     /// (approval, step) -> the last failed call's error, for the notice of a failed step.
     last: HashMap<(i64, &'static str), String>,
+    /// The approvals not yet ended, read whole at the first pass and then only those newer than
+    /// `seen`: only this pass ends one, so a pass's cost does not grow with ended approvals.
+    open: Option<BTreeMap<i64, Approval>>,
+    /// The newest `acceptance_approved` read so far.
+    seen: i64,
 }
 
 impl Default for ApprovedSteps {
@@ -138,6 +147,8 @@ impl ApprovedSteps {
             not_before: HashMap::new(),
             posted: HashSet::new(),
             last: HashMap::new(),
+            open: None,
+            seen: 0,
         }
     }
 
@@ -176,7 +187,16 @@ impl ApprovedSteps {
                 self.answers.insert(id, a);
             }
         }
-        for a in open(w.conn())? {
+        let upto = newest(w.conn())?;
+        if self.open.is_none() || upto > self.seen {
+            let after = if self.open.is_some() { self.seen } else { 0 };
+            let found = open(w.conn(), after, upto)?;
+            let known = self.open.get_or_insert_with(BTreeMap::new);
+            known.extend(found.into_iter().map(|a| (a.id, a)));
+            self.seen = upto;
+        }
+        let approvals: Vec<Approval> = self.open.iter().flat_map(|m| m.values().cloned()).collect();
+        for a in approvals {
             if self.running.contains_key(&a.id) {
                 continue;
             }
@@ -269,6 +289,9 @@ impl ApprovedSteps {
         self.last.retain(|(id, _), _| *id != a);
         self.not_before.remove(&a);
         self.posted.remove(&a);
+        if let Some(open) = self.open.as_mut() {
+            open.remove(&a);
+        }
     }
 
     /// The step `failed`, and one notice to the secretary.
@@ -577,12 +600,22 @@ fn record(w: &StateWriter, a: &Approval, mut payload: Value) -> Result<i64> {
     })
 }
 
-/// The approvals not yet ended: no `rerun` record, no outcome `failed` or `withdrawn`.
-fn open(c: &Connection) -> Result<Vec<Approval>> {
+/// The newest `acceptance_approved` (0: none), read through the kind's index.
+fn newest(c: &Connection) -> Result<i64> {
+    Ok(c.query_row(
+        "SELECT coalesce(max(id), 0) FROM events WHERE kind = 'acceptance_approved'",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// The approvals after `after` and up to `upto` not yet ended: no `rerun` record, no outcome
+/// `failed` or `withdrawn`.
+fn open(c: &Connection, after: i64, upto: i64) -> Result<Vec<Approval>> {
     let rows: Vec<(i64, String)> = c
         .prepare(
             "SELECT a.id, a.payload_json FROM events a
-             WHERE a.kind = 'acceptance_approved'
+             WHERE a.kind = 'acceptance_approved' AND a.id > ?1 AND a.id <= ?2
                AND NOT EXISTS (SELECT 1 FROM events s WHERE s.kind = 'acceptance_step'
                                  AND json_extract(s.payload_json, '$.approval') = a.id
                                  AND (json_extract(s.payload_json, '$.step') = 'rerun'
@@ -590,7 +623,7 @@ fn open(c: &Connection) -> Result<Vec<Approval>> {
                                          IN ('failed', 'withdrawn')))
              ORDER BY a.id",
         )?
-        .query_map([], |r| {
+        .query_map([after, upto], |r| {
             Ok((
                 r.get(0)?,
                 r.get::<_, Option<String>>(1)?.unwrap_or_default(),
@@ -625,7 +658,7 @@ fn open(c: &Connection) -> Result<Vec<Approval>> {
 fn steps(c: &Connection, a: i64) -> Result<Steps> {
     let rows: Vec<String> = c
         .prepare(
-            "SELECT payload_json FROM events WHERE kind = 'acceptance_step'
+            "SELECT payload_json FROM events WHERE kind = 'acceptance_step' AND id > ?1
                AND json_extract(payload_json, '$.approval') = ?1 ORDER BY id",
         )?
         .query_map([a], |r| {
@@ -669,15 +702,22 @@ fn not_due(c: &Connection, a: &Approval) -> Result<Option<String>> {
     if newer {
         return Ok(Some("a newer approval of the head".into()));
     }
-    let current: Option<String> = c
+    // The pull request's current head across tasks (as `belt::pr_head_sql` reads it), read only
+    // among the heads recorded after the approval: the gate approved the head current then, so
+    // only a later one can replace it, and the read does not grow with the pull request's history.
+    let later: Option<String> = c
         .query_row(
-            &format!("SELECT {}", super::belt::pr_head_sql("?1", "?2")),
-            params![a.repo, a.pr],
+            "SELECT json_extract(payload_json, '$.head_oid') FROM events
+             WHERE kind IN ('pr_opened', 'fix_pushed') AND id > ?3
+               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_extract(payload_json, '$.pr') = ?2
+             ORDER BY id DESC LIMIT 1",
+            params![a.repo, a.pr, a.id],
             |r| r.get(0),
         )
         .optional()?
         .flatten();
-    if !current.is_some_and(|h| h.eq_ignore_ascii_case(&a.head)) {
+    if later.is_some_and(|h: String| !h.eq_ignore_ascii_case(&a.head)) {
         return Ok(Some(
             "another head is the pull request's current head".into(),
         ));
