@@ -168,12 +168,71 @@ impl Agent for ClaudeCode {
 
     /// From the conversation's transcript: the usage of its newest model call.
     fn context_tokens(&self, folder: &Path, session: &str) -> Option<u64> {
-        let path = config_dir()?
+        last_usage(&tail(&transcript_path(folder, session)?, TRANSCRIPT_TAIL).ok()?)
+    }
+
+    /// From the conversation's transcript, its last `TRANSCRIPT_TAIL` bytes (Issue 1774).
+    fn turn_lines(&self, folder: &Path, session: &str) -> Option<Vec<super::TurnLine>> {
+        transcript_lines(&transcript_path(folder, session)?)
+    }
+}
+
+/// Where Claude Code keeps the transcript of the conversation `session` run in `folder`.
+pub fn transcript_path(folder: &Path, session: &str) -> Option<PathBuf> {
+    Some(
+        config_dir()?
             .join("projects")
             .join(project_slug(folder))
-            .join(format!("{session}.jsonl"));
-        last_usage(&tail(&path, TRANSCRIPT_TAIL).ok()?)
+            .join(format!("{session}.jsonl")),
+    )
+}
+
+/// The main-chain lines of the last `TRANSCRIPT_TAIL` bytes of the transcript at `path`, oldest
+/// first (Issue 1774); `None` when it cannot be read. A user line is a prompt unless it carries a
+/// tool's result; an assistant line is its text when it holds text and no tool call, a tool call
+/// otherwise, and is left out when it holds neither (thinking alone). Side chains, meta lines,
+/// lines of other types and lines with no time are left out.
+pub fn transcript_lines(path: &Path) -> Option<Vec<super::TurnLine>> {
+    use super::{Said, TurnLine};
+    let text = tail(path, TRANSCRIPT_TAIL).ok()?;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v["isSidechain"] == true || v["isMeta"] == true {
+            continue;
+        }
+        let Some(at) = v["timestamp"].as_str() else {
+            continue;
+        };
+        let content = &v["message"]["content"];
+        let blocks = content.as_array().map(Vec::as_slice).unwrap_or_default();
+        let has = |kind: &str| blocks.iter().any(|b| b["type"] == kind);
+        let what = match v["type"].as_str() {
+            Some("user") if content.is_string() => Said::Prompt,
+            Some("user") if has("tool_result") => Said::Other,
+            Some("user") => Said::Prompt,
+            Some("assistant") if has("tool_use") => Said::Other,
+            Some("assistant") => {
+                let words: Vec<&str> = blocks
+                    .iter()
+                    .filter(|b| b["type"] == "text")
+                    .filter_map(|b| b["text"].as_str())
+                    .collect();
+                if words.is_empty() {
+                    continue;
+                }
+                Said::Text(words.join("\n"))
+            }
+            _ => continue,
+        };
+        out.push(TurnLine {
+            at: at.to_string(),
+            what,
+        });
     }
+    Some(out)
 }
 
 /// Claude Code's configuration folder: `CLAUDE_CONFIG_DIR` when set and not empty, else

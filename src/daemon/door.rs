@@ -614,7 +614,7 @@ impl Door {
                         let r = Err(refuse(
                             ErrorKind::Conflict,
                             why,
-                            "push the test commit alone with push and head, record it with pr, and record a later head once CI failed there",
+                            "the test commit goes to origin alone first (makibad pushes and records a reported first test commit itself); record a later head once CI failed there",
                         ));
                         let _ = record(&w, &actor, verb, &args, idem, &r);
                         return r;
@@ -1599,9 +1599,144 @@ fn design_approved(w: &StateWriter, id: i64) -> Result<Option<Value>, DoorError>
     ))
 }
 
+/// A question's words for comparison (Issue 1775): lower case, one space between words, no
+/// closing `?`, `.` or `!`.
+fn question_key(text: &str) -> String {
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    words
+        .trim_end_matches(['?', '.', '!'])
+        .trim_end()
+        .to_lowercase()
+}
+
+/// Issue 1775: `pending add` of `question` for `task` is refused when an answered entry of the
+/// same task, or of a run of the same project whose `issue_refs` names an Issue the task's run
+/// names, already decides it: the same question answered other than yes, or the step its answer
+/// leads to (its `if_yes` for a yes, its `if_no` for a no). The refusal names that entry and its
+/// answer. Only the newest answer of a question decides, newest by the door's record of what
+/// answered it, as `language_approval` reads it; a newer answer the person did not give decides
+/// nothing. A yes never keeps its own question from being asked again: makibad's checks read the
+/// person's yes to the exact question of the run and may ask for it anew (a known limit asked
+/// before the last diff review, `accepted_limit`).
+fn answered_decides(c: &Connection, task: &str, question: &str) -> Result<(), DoorError> {
+    let key = question_key(question);
+    let mut q = c
+        .prepare(
+            "SELECT p.id, p.question, p.answer, p.context_json, o.task_id,
+                    p.answered_by = 'person' FROM pending p
+               JOIN runs o ON o.id = p.run_id
+               JOIN runs r ON r.task_id = ?1
+              WHERE p.kind = 'question' AND p.status = 'answered' AND p.answer IS NOT NULL
+                AND (o.id = r.id
+                  OR (o.project_id = r.project_id AND EXISTS (
+                        SELECT 1
+                          FROM json_each(CASE WHEN json_valid(o.issue_refs)
+                                              THEN o.issue_refs ELSE '[]' END) a
+                          JOIN json_each(CASE WHEN json_valid(r.issue_refs)
+                                              THEN r.issue_refs ELSE '[]' END) b
+                            ON a.value = b.value)))
+              ORDER BY (SELECT max(c.id) FROM commands c
+                         WHERE c.status IN ('accepted', 'done')
+                           AND (c.verb = 'answer' OR (c.verb = 'pending'
+                                AND json_extract(c.args_json, '$.action') = 'escalate'))
+                           AND json_extract(c.args_json, '$.id') = p.id) DESC NULLS FIRST,
+                       p.id DESC",
+        )
+        .map_err(internal)?;
+    let rows = q
+        .query_map([task], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, bool>(5)?,
+            ))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+        .map_err(internal)?;
+    let mut seen = std::collections::HashSet::new();
+    for (id, asked, answer, context, of, by_person) in rows {
+        let asked_key = question_key(&asked);
+        // Newest first: an older answer of a question already seen is superseded.
+        if !seen.insert(asked_key.clone()) || !by_person {
+            continue;
+        }
+        let step = PendingContext::lossy(&context)
+            .value()
+            .get(format!("if_{answer}"))
+            .and_then(Value::as_str)
+            .map(question_key);
+        // The entry's own question is never its step: a yes leaves it askable.
+        let how = if asked_key == key {
+            if answer == "yes" {
+                continue;
+            }
+            "already asked this question"
+        } else if step.as_deref() == Some(key.as_str()) {
+            "already decided this step"
+        } else {
+            continue;
+        };
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "pending entry {id} of task {of} {how}, and it was answered {answer:?}: {asked:?}"
+            ),
+            "act on that answer; do not ask the person again",
+        ));
+    }
+    Ok(())
+}
+
 fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
     let c = w.conn();
+    // Issue 1774: the turn whose unasked question this call covers; the commands row is its
+    // record, and the rule `unasked_question` reads it there.
+    if !matches!(
+        args.get("covers"),
+        None | Some(Value::Null) | Some(Value::String(_))
+    ) {
+        return Err(usage(
+            "the argument covers is a turn key such as \"<spawn>#<turn>\"",
+        ));
+    }
     match str_arg(args, "action")? {
+        "not_pending" => {
+            if role != Role::Secretary {
+                return Err(refuse(
+                    ErrorKind::Denied,
+                    "only the secretary says its own question needed no pending entry",
+                    "",
+                ));
+            }
+            let key = str_arg(args, "covers")?;
+            let why = str_arg(args, "why")?;
+            if !matches!(why, "no_question" | "no_task") {
+                return Err(usage(format!("why is no_question or no_task, not {why:?}")));
+            }
+            // Only a raised one: a clear of a turn not raised (yet) would hide its question.
+            let open: bool = c
+                .query_row(
+                    "SELECT COALESCE((SELECT kind FROM events
+                       WHERE kind IN ('anomaly_raised', 'anomaly_cleared')
+                         AND json_extract(payload_json, '$.rule') = 'unasked_question'
+                         AND json_extract(payload_json, '$.turn_key') = ?1
+                       ORDER BY id DESC LIMIT 1) = 'anomaly_raised', 0)",
+                    [key],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !open {
+                return Err(refuse(
+                    ErrorKind::NotFound,
+                    format!("no open unasked_question for the turn {key:?}"),
+                    "makiba status lists the open anomalies with their turns",
+                ));
+            }
+            Ok(json!({"covers": key, "why": why}))
+        }
         "add" => {
             let task = str_arg(args, "task")?;
             let q = str_arg(args, "question")?;
@@ -1653,6 +1788,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
             if !run_exists(w, task)? {
                 return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
             }
+            answered_decides(c, task, q)?;
             // The same question of the same task, still open, is that entry (pending_decisions.py
             // `append`); once escalated, withdrawn or answered, it opens a new one. An entry made
             // from a screen is never it. The parts given are written into its context (Issue 255).
@@ -1786,7 +1922,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
         }
         "count" => answer_counts(c, args),
         other => Err(usage(format!(
-            "action is add, escalate, withdraw, list or count, not {other:?}"
+            "action is add, escalate, withdraw, list, count or not_pending, not {other:?}"
         ))),
     }
 }
@@ -3763,6 +3899,57 @@ fn save_handed(
     (lines, all)
 }
 
+/// Issue 1768: the head a done report names, the last full commit id (40 lowercase hex digits
+/// standing alone) in its text.
+fn reported_head(text: &str) -> Option<&str> {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .rfind(|t| t.len() == 40 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// Issue 1768: makibad's own push of the head a worker's done report names, accepted for its push
+/// pass (push.rs), which pushes it only when it is the branch's test commit and by the same checks
+/// as a `push` with `head`. Only for the first push of a code run: nothing pushed for the run, no
+/// push or update of the task under way or done, and no pull request recorded or being opened for
+/// the project's branch. The command's id, or `None`.
+fn auto_push(w: &StateWriter, task: &str, head: &str) -> Result<Option<i64>, DoorError> {
+    let first: bool = w
+        .conn()
+        .query_row(
+            "SELECT
+               COALESCE((SELECT l.kind = 'code' FROM run_launch l WHERE l.run_id = r.id
+                         ORDER BY l.id DESC LIMIT 1), 0)
+               AND NOT EXISTS (SELECT 1 FROM events e WHERE e.run_id = r.id
+                               AND e.kind IN ('branch_pushed', 'branch_updated'))
+               AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.verb IN ('push', 'update')
+                               AND c.status IN ('accepted', 'done') AND json_valid(c.args_json)
+                               AND json_extract(c.args_json, '$.task') = r.task_id)
+               AND NOT EXISTS (SELECT 1 FROM pr_watches p JOIN runs o ON o.id = p.run_id
+                               WHERE o.project_id = r.project_id
+                                 AND COALESCE(o.branch, 'makiba/' || o.task_id)
+                                     = COALESCE(r.branch, 'makiba/' || r.task_id))
+               AND NOT EXISTS (SELECT 1 FROM events a WHERE a.kind = 'pr_open_attempted'
+                               AND json_valid(a.payload_json)
+                               AND json_extract(a.payload_json, '$.branch')
+                                   = COALESCE(r.branch, 'makiba/' || r.task_id)
+                               AND a.run_id IN (SELECT o.id FROM runs o
+                                                WHERE o.project_id = r.project_id))
+             FROM runs r WHERE r.task_id = ?1",
+            [task],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .unwrap_or(false);
+    if !first {
+        return Ok(None);
+    }
+    let args = json!({"task": task, "reported": head});
+    let r: Response = Ok(json!({"task": task, "status": "accepted"}));
+    insert_command(w, "makibad", "push", &args, None, "accepted", &r)
+        .map(Some)
+        .ok_or_else(|| internal("cannot record makibad's own push"))
+}
+
 /// `report` for a caller that keeps no undo list (this file's tests).
 #[cfg(test)]
 fn report(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
@@ -3831,6 +4018,19 @@ fn report_saving(
         body.push_str(&format!("\n\n{}", saved.join("\n")));
     }
     let kind = format!("report_{state}");
+    // Issue 1768: the command of makibad's own push, numbered before the report is stored so that
+    // the report can name it; the report's message id goes in after.
+    let auto = match (state, role, reported_head(text)) {
+        ("done", Role::Worker, Some(head)) => auto_push(w, task, head)?,
+        _ => None,
+    };
+    if let Some(command) = auto {
+        body.push_str(&format!(
+            "\n\n[makiba] makibad pushes the head this report names itself if it is the branch's \
+             test commit alone (push command {command}), and tells you either way; do not push it \
+             before that notice."
+        ));
+    }
     let id = store_message(
         w,
         actor,
@@ -3839,13 +4039,28 @@ fn report_saving(
         Some(task),
         &body,
     )?;
+    if let Some(command) = auto {
+        w.conn()
+            .execute(
+                "UPDATE commands SET args_json = json_set(args_json, '$.report', ?2) WHERE id = ?1",
+                params![command, id],
+            )
+            .map_err(internal)?;
+    }
     // A start report asks nothing of the secretary (Issue 1555).
     if state == "start" && role == Role::Worker {
         super::delivery::hold(w, id).map_err(internal)?;
     }
+    // Issue 1768: the head a worker's done report names.
+    let reported = (state == "done" && role == Role::Worker)
+        .then(|| reported_head(text))
+        .flatten();
     // Every worker report is in the history (Issue 409), its review null when there is none.
     if role == Role::Worker {
         let mut payload = json!({"task": task, "state": state, "review": review});
+        if let Some(h) = reported {
+            payload["head"] = json!(h);
+        }
         // Absent is not declared (Issue 1557): a note that could not be saved withdraws it, so
         // the secretary closes the task and saves it.
         if handed.nothing_open && all_saved {
@@ -7997,6 +8212,20 @@ impl Door {
             let_through.sort();
             let_through.dedup();
         }
+        // Issue 1765: why each is listed, as far as makiba knows: an edited test, or a changed helper.
+        let mut let_why = serde_json::Map::new();
+        if !let_through.is_empty() {
+            if designed.is_none() {
+                for p in &edited {
+                    let_why.insert(p.clone(), json!("test_edited"));
+                }
+            }
+            if let Some(v) = &event {
+                for c in &v.helpers_changed {
+                    let_why.insert(c.path.clone(), json!("helper_changed"));
+                }
+            }
+        }
         if !edited.is_empty() {
             let Warned { line, part } = edited_warning(&edited);
             if allow
@@ -8650,6 +8879,7 @@ impl Door {
             pass,
             language: language_ok,
             let_through,
+            let_why,
             same_through,
             merge_carried: event
                 .as_ref()
@@ -8774,6 +9004,8 @@ struct Judged {
     /// Issue 1535: the everyday test files this verdict lets through by the project's phase; an
     /// attempt that needs no person's key records them (`merge_attempted`'s `phase_passed`).
     let_through: Vec<String>,
+    /// Issue 1765: the reason of each path of `let_through` (`phase_passed_why`).
+    let_why: serde_json::Map<String, Value>,
     /// Issue 1694: the edited tests this verdict lets through by the diff review's verdict;
     /// recorded as `let_through` is (`merge_attempted`'s `same_checks_passed`).
     same_through: Vec<String>,
@@ -8808,7 +9040,9 @@ pub(crate) fn phase_unseen(c: &Connection, project: &str) -> rusqlite::Result<Ve
     // keeps the landings outside, where a search for each attempt's landings would read them all.
     let mut landed = c.prepare(
         "SELECT json_extract(a.payload_json, '$.repo'), json_extract(a.payload_json, '$.pr'),
-                json_extract(a.payload_json, '$.phase_passed'), m.id
+                json_extract(a.payload_json, '$.phase_passed'), m.id,
+                json_extract(m.payload_json, '$.title'),
+                json_extract(a.payload_json, '$.phase_passed_why')
          FROM events m
          CROSS JOIN events a ON a.id = json_extract(m.payload_json, '$.attempt')
          JOIN runs r ON r.task_id = json_extract(a.payload_json, '$.task_id')
@@ -8819,23 +9053,34 @@ pub(crate) fn phase_unseen(c: &Connection, project: &str) -> rusqlite::Result<Ve
     )?;
     let mut rows = landed.query(params![project])?;
     let mut known = std::collections::HashSet::new();
-    let mut by_pr: Vec<(String, i64, Value, i64)> = Vec::new();
+    let mut by_pr: Vec<(String, i64, Value, i64, Value)> = Vec::new();
     while let Some(r) = rows.next()? {
         let (repo, pr, paths, mark): (String, i64, String, i64) =
             (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
         let paths = serde_json::from_str::<Value>(&paths).unwrap_or(Value::Null);
+        // Issue 1765: the pull request's title, and why each path is listed where it was recorded.
+        let title: Option<String> = r.get(4)?;
+        let why: Option<String> = r.get(5)?;
+        let extra = json!({"pr_title": title,
+            "why": why.and_then(|w| serde_json::from_str::<Value>(&w).ok())});
         // A pull request that more than one run follows has one landing record per run: the first
         // stands for it, so a later one does not bring back what was marked.
         if known.insert((repo.clone(), pr)) {
-            by_pr.push((repo, pr, paths, mark));
+            by_pr.push((repo, pr, paths, mark, extra));
         }
     }
     Ok(by_pr
         .into_iter()
-        .filter(|(.., mark)| *mark > seen)
-        .map(
-            |(repo, pr, paths, mark)| json!({"repo": repo, "pr": pr, "paths": paths, "mark": mark}),
-        )
+        .filter(|(_, _, _, mark, _)| *mark > seen)
+        .map(|(repo, pr, paths, mark, extra)| {
+            let mut row = json!({"repo": repo, "pr": pr, "paths": paths, "mark": mark});
+            for k in ["pr_title", "why"] {
+                if !extra[k].is_null() {
+                    row[k] = extra[k].clone();
+                }
+            }
+            row
+        })
         .collect())
 }
 
@@ -10061,6 +10306,7 @@ fn merge_attempt(
     // decision, so nothing of it is listed as let through.
     if approved_by.is_none() && j.pass.is_none() && !j.let_through.is_empty() {
         payload["phase_passed"] = json!(j.let_through);
+        payload["phase_passed_why"] = Value::Object(j.let_why.clone());
     }
     if approved_by.is_none() && j.pass.is_none() && !j.same_through.is_empty() {
         payload["same_checks_passed"] = json!(j.same_through);
@@ -12924,7 +13170,7 @@ fn tool(v: Verb) -> Value {
             &["state", "repo", "pr", "head", "task"],
         ),
         Verb::Push => (
-            "Have makibad push a worker's branch: the run's worktree, on its branch, clean, pushed as its head to the same branch at origin, never forced. With head (the full id of the branch's test commit, the one with the Acceptance-Test trailer), that commit alone is pushed. A head past the test commit is refused until a failed CI run is recorded at the test commit on a pull request of the branch, recorded by this task or by another task on the same branch of the project. Answers accepted. A new head of the run's open pull request makibad records itself, with no notice. Otherwise a notice tells you the head pushed (then record it with pr) or why it failed.",
+            "Have makibad push a worker's branch: the run's worktree, on its branch, clean, pushed as its head to the same branch at origin, never forced. With head (the full id of the branch's test commit, the one with the Acceptance-Test trailer), that commit alone is pushed. A worker's first test commit, reported done, makibad pushes itself: no call is needed for it. A head past the test commit is refused until a failed CI run is recorded at the test commit on a pull request of the branch, recorded by this task or by another task on the same branch of the project. Answers accepted. A new head of the run's open pull request makibad records itself, with no notice. Otherwise a notice tells you the head pushed (then record it with pr) or why it failed.",
             Map::from_iter([("task".into(), text.clone()), ("head".into(), text.clone())]),
             &["task"],
         ),
@@ -12970,13 +13216,14 @@ fn tool(v: Verb) -> Value {
             &["task_id"],
         ),
         Verb::Pending => (
-            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it lets review set such an allowance. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them.",
+            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it lets review set such an allowance. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold.",
             Map::from_iter(
                 [
                     (
                         "action".into(),
-                        json!({"type": "string", "enum": ["add", "escalate", "withdraw", "list", "count"]}),
+                        json!({"type": "string", "enum": ["add", "escalate", "withdraw", "list", "count", "not_pending"]}),
                     ),
+                    ("covers".into(), text.clone()),
                     ("from".into(), text.clone()),
                     ("to".into(), text.clone()),
                     ("id".into(), json!({"type": "integer"})),

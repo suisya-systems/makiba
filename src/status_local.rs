@@ -962,10 +962,17 @@ fn anomalies(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
             .as_object_mut()
             .and_then(|m| m.remove("suppressed"))
             .is_some();
+        // Issue 1774: what an unasked question shows is no part of its subject.
+        let about = subject
+            .as_object_mut()
+            .and_then(|m| m.remove("about"))
+            .unwrap_or_default();
         open.retain(|(s, _, _)| *s != subject);
         if e["kind"] == "anomaly_raised" {
             let entry = json!({"task_id": subject["task_id"], "rule": subject["rule"],
-                               "since": e["occurred_at"]});
+                               "since": e["occurred_at"], "turn": about["turn"],
+                               "turn_ended_at": about["ended_at"],
+                               "question": about["question"]});
             let told = e["id"].as_i64().filter(|_| !suppressed);
             open.push((subject, entry, told));
         }
@@ -1268,13 +1275,9 @@ fn context(stored: &PendingContext, screen: bool) -> Value {
     Value::Object(parts.into_iter().collect())
 }
 
-/// The text lines of the open and escalated entries (Issue 255): each with its context in short
-/// form, the first line of each part, masked as `--json` is.
-fn pending_text(conn: &Connection) -> String {
-    let rows = pending(conn).unwrap_or_default();
-    if rows.is_empty() {
-        return "pending: none\n".into();
-    }
+/// The lines `makiba status` prints for one row of `pending` (Issue 255), unmasked: the caller
+/// masks them. Also what `makiba answer` with no arguments shows of an entry (Issue 1764).
+pub fn pending_entry_lines(p: &Value) -> String {
     let first = |v: &Value| {
         v.as_str()
             .unwrap_or("-")
@@ -1283,85 +1286,97 @@ fn pending_text(conn: &Connection) -> String {
             .unwrap_or("")
             .to_string()
     };
-    let mut text = String::from("pending:\n");
-    for p in &rows {
-        text.push_str(&format!(
-            "  #{} {} (task {}): {}\n",
-            p["id"],
-            first(&p["status"]),
-            first(&p["task_id"]),
-            first(match &p["plain"] {
-                Value::Null => &p["question"],
-                plain => &plain["question"],
-            })
-        ));
-        // Issue 1574: what a hand-merge request waits for, on one line.
-        let after: Vec<&str> = p["merge"]["after"]
+    let mut text = String::new();
+    text.push_str(&format!(
+        "  #{} {} (task {}): {}\n",
+        p["id"],
+        first(&p["status"]),
+        first(&p["task_id"]),
+        first(match &p["plain"] {
+            Value::Null => &p["question"],
+            plain => &plain["question"],
+        })
+    ));
+    // Issue 1574: what a hand-merge request waits for, on one line.
+    let after: Vec<&str> = p["merge"]["after"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a["words"].as_str())
+        .collect();
+    if !after.is_empty() {
+        text.push_str(&format!("    {}\n", after.join(", ")));
+    }
+    // Issue 1529: the plain words, the files a yes lets be edited, and the question as it was
+    // asked where the background is. Issue 1533: of makibad's own entry, also the other lines
+    // a yes is about, and its own background stays below the question as it was asked.
+    let mut c = p["context"].clone();
+    let own = p["plain"]["fixed"].is_object();
+    if let Some(plain) = p["plain"].as_object() {
+        let tests: Vec<&str> = plain["tests"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|a| a["words"].as_str())
+            .filter_map(Value::as_str)
             .collect();
-        if !after.is_empty() {
-            text.push_str(&format!("    {}\n", after.join(", ")));
+        if !tests.is_empty() {
+            text.push_str(&format!("    {}\n", tests.join(", ")));
         }
-        // Issue 1529: the plain words, the files a yes lets be edited, and the question as it was
-        // asked where the background is. Issue 1533: of makibad's own entry, also the other lines
-        // a yes is about, and its own background stays below the question as it was asked.
-        let mut c = p["context"].clone();
-        let own = p["plain"]["fixed"].is_object();
-        if let Some(plain) = p["plain"].as_object() {
-            let tests: Vec<&str> = plain["tests"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
-            if !tests.is_empty() {
-                text.push_str(&format!("    {}\n", tests.join(", ")));
-            }
-            for part in ["if_yes", "if_no", "recommend", "why"] {
-                c[part] = plain[part].clone();
-            }
-            let shown: Vec<&str> = plain
-                .get("shown")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
-            for line in &shown {
-                text.push_str(&format!("    {line}\n"));
-            }
-            if !own {
-                c["background"] = p["question"].clone();
-            } else if shown.first() != Some(&first(&p["question"]).as_str()) {
-                text.push_str(&format!("    background: {}\n", first(&p["question"])));
-            }
+        for part in ["if_yes", "if_no", "recommend", "why"] {
+            c[part] = plain[part].clone();
         }
-        // Issue 1496: a step auto mode refused is read whole before it is answered (makibad's own
-        // words keep it whole in `shown`).
-        if p["stop_line"] == crate::daemon::auto_refused::LINE && !own {
-            for line in p["question"].as_str().unwrap_or_default().lines().skip(1) {
-                text.push_str(&format!("    {line}\n"));
-            }
+        let shown: Vec<&str> = plain
+            .get("shown")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        for line in &shown {
+            text.push_str(&format!("    {line}\n"));
         }
-        for (part, label) in [
-            ("background", "background"),
-            ("if_yes", "if yes"),
-            ("if_no", "if no"),
-        ] {
-            if !c[part].is_null() {
-                text.push_str(&format!("    {label}: {}\n", first(&c[part])));
-            }
+        if !own {
+            c["background"] = p["question"].clone();
+        } else if shown.first() != Some(&first(&p["question"]).as_str()) {
+            text.push_str(&format!("    background: {}\n", first(&p["question"])));
         }
-        if !c["recommend"].is_null() || !c["why"].is_null() {
-            text.push_str(&format!(
-                "    recommend: {} - {}\n",
-                first(&c["recommend"]),
-                first(&c["why"])
-            ));
+    }
+    // Issue 1496: a step auto mode refused is read whole before it is answered (makibad's own
+    // words keep it whole in `shown`).
+    if p["stop_line"] == crate::daemon::auto_refused::LINE && !own {
+        for line in p["question"].as_str().unwrap_or_default().lines().skip(1) {
+            text.push_str(&format!("    {line}\n"));
         }
+    }
+    for (part, label) in [
+        ("background", "background"),
+        ("if_yes", "if yes"),
+        ("if_no", "if no"),
+    ] {
+        if !c[part].is_null() {
+            text.push_str(&format!("    {label}: {}\n", first(&c[part])));
+        }
+    }
+    if !c["recommend"].is_null() || !c["why"].is_null() {
+        text.push_str(&format!(
+            "    recommend: {} - {}\n",
+            first(&c["recommend"]),
+            first(&c["why"])
+        ));
+    }
+    text
+}
+
+/// The text lines of the open and escalated entries (Issue 255): each with its context in short
+/// form, the first line of each part, masked as `--json` is.
+fn pending_text(conn: &Connection) -> String {
+    let rows = pending(conn).unwrap_or_default();
+    if rows.is_empty() {
+        return "pending: none\n".into();
+    }
+    let mut text = String::from("pending:\n");
+    for p in &rows {
+        text.push_str(&pending_entry_lines(p));
     }
     Mask::new(conn).text(&text)
 }

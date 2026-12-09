@@ -131,6 +131,7 @@ fail.secretary_gone	The secretary's terminal is gone
 fail.secretary_still	The secretary has not moved
 fail.replaced	runs a copy other than the one installed
 fail.unreadable_folder	cannot read a folder of files it is deleting
+fail.unasked_question	The secretary asked you something with no question card
 who.nobody	Nobody is on it
 who.no_sign	No sign that anyone is on it
 who.secretary	With the secretary
@@ -433,6 +434,9 @@ phase.early	Phase: early
 phase.stable	Phase: stable
 unseen.count	{n} to look at later
 unseen.mark	Mark seen
+unseen.about	Changes that landed without you looking at them, in this project's early phase.
+unseen.why.test_edited	a test file changed
+unseen.why.helper_changed	a test helper file changed
 asking.question	How much do you want to be asked about this repository?
 asking.every	About every change. Nothing lands until you say yes.
 asking.flagged	Only when makiba needs you (recommended). A change that passes CI and makiba's checks lands by itself. You are asked about the rest, and some of it you merge on GitHub.

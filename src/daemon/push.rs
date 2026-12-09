@@ -107,6 +107,10 @@ struct Before {
     bare: bool,
     /// Issue 1575: the project's `origin_url`.
     origin_url: Option<String>,
+    /// Issue 1768: a push makibad started on a worker's done report (the report's message id, 0
+    /// when it is not recorded): the head the report names, pushed only when it is the branch's
+    /// test commit.
+    reported: Option<i64>,
 }
 
 /// Issue 1558: the run's current pull request as read when the job starts, with what the `pr`
@@ -247,6 +251,7 @@ impl Before {
             makibad_approved: super::design_approval::makibad_only(c, task)?,
             designed_tests: super::design_approval::everyday_tests(c, task)?,
             open: Open::read(w, task)?,
+            reported: None,
         })
     }
 }
@@ -583,6 +588,9 @@ enum Done {
     /// `update`: the merge of the base conflicts in `files`; nothing was merged or pushed. The
     /// command fails, as any `update` that did not do its work.
     Conflict { files: String },
+    /// Issue 1768: makibad's own push of a reported head that is not the branch's test commit:
+    /// nothing was pushed, and the push is handed back to the secretary.
+    NotTestCommit { head: String, why: String },
 }
 
 type Outcome = std::result::Result<Done, String>;
@@ -995,6 +1003,15 @@ fn work(places: &Places, j: &Job) -> Outcome {
             let base = judged_base(&repo, j)?;
             let sent = match &j.head {
                 None => head,
+                Some(m) if j.before.reported.is_some() => {
+                    if let Some(why) = not_test_commit(&repo, &base, &head, m)? {
+                        return Ok(Done::NotTestCommit {
+                            head: m.clone(),
+                            why,
+                        });
+                    }
+                    m.clone()
+                }
                 Some(m) => {
                     test_commit_of(&repo, &base, &head, m)?;
                     m.clone()
@@ -1113,6 +1130,26 @@ fn test_commit_of(dir: &Path, base: &str, head: &str, m: &str) -> std::result::R
              nothing was pushed"
         )),
     }
+}
+
+/// Issue 1768: why the head `m` a done report names is not the test commit of the branch at the
+/// worktree's `head` (`test_commit_of`'s question), or `None` when it is.
+fn not_test_commit(
+    dir: &Path,
+    base: &str,
+    head: &str,
+    m: &str,
+) -> std::result::Result<Option<String>, String> {
+    Ok(
+        match gate::find_manifest(dir, base, head).map_err(|e| e.0)? {
+            Some((t, _)) if t == m => None,
+            Some((t, _)) => Some(format!("it is not the branch's test commit, {t}")),
+            None => Some(format!(
+                "the branch at {head} declares no acceptance test ({})",
+                gate::TRAILER
+            )),
+        },
+    )
 }
 
 /// The commit first, so no branch name can read as a force (`+`). Scanned first (Issue 231); no
@@ -1591,11 +1628,19 @@ impl Push {
                          ORDER BY id DESC LIMIT 1),
                         CASE c.verb WHEN 'update' THEN
                           COALESCE(json_extract(c.args_json, '$.base'), '') END,
-                        CASE c.verb WHEN 'push' THEN json_extract(c.args_json, '$.head') END,
+                        CASE c.verb WHEN 'push' THEN COALESCE(json_extract(c.args_json, '$.head'),
+                          CASE WHEN c.actor = 'makibad'
+                                 AND json_type(c.args_json, '$.reported') = 'text'
+                               THEN json_extract(c.args_json, '$.reported') END) END,
                         COALESCE(p.default_branch, 'main'),
                         CASE c.verb WHEN 'update' THEN json_extract(c.args_json, '$.readiness') END,
                         json_extract(c.args_json, '$.repo'), json_extract(c.args_json, '$.pr'),
-                        json_extract(c.args_json, '$.head')
+                        json_extract(c.args_json, '$.head'),
+                        CASE WHEN c.verb = 'push' AND c.actor = 'makibad'
+                               AND json_type(c.args_json, '$.reported') = 'text'
+                             THEN CASE json_type(c.args_json, '$.report')
+                                  WHEN 'integer' THEN json_extract(c.args_json, '$.report')
+                                  ELSE 0 END END
                  FROM commands c JOIN runs r ON r.task_id = json_extract(c.args_json, '$.task')
                  LEFT JOIN projects p ON p.id = r.project_id
                  WHERE c.verb IN ('push', 'update') AND c.status = 'accepted' ORDER BY c.id",
@@ -1613,6 +1658,7 @@ impl Push {
                     // The rest of what the check before CI needs is read when the job starts.
                     before: Before {
                         default_branch: r.get(8)?,
+                        reported: r.get(13)?,
                         ..Default::default()
                     },
                     readiness: match (
@@ -1638,7 +1684,9 @@ impl Push {
                 continue;
             }
             let default_branch = std::mem::take(&mut j.before.default_branch);
+            let reported = j.before.reported;
             j.before = Before::read(w, &j.task, default_branch)?;
+            j.before.reported = reported;
             self.running.insert(j.command);
             if let Some(wt) = &j.worktree {
                 self.busy.insert(wt.clone());
@@ -1801,6 +1849,7 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
     w.transaction(|w| {
         let (status, kind) = match outcome {
             Err(_) | Ok(Done::Conflict { .. }) => ("failed", Some("conflict")),
+            Ok(Done::NotTestCommit { .. }) => ("rejected", None),
             Ok(_) => ("done", None),
         };
         let n = w.conn().execute(
@@ -1847,6 +1896,16 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
                         Some(BranchPr::Free { repo, commits }) => {
                             made = attempt(w, j, head, repo, commits)?;
                             match made {
+                                // Issue 1768: a push no one asked for is told, asking nothing.
+                                Some(_) if j.before.reported.is_some() => {
+                                    held = true;
+                                    format!(
+                                        "makibad pushed the test commit {head} of {} on its done \
+                                         report (no push was asked) and opens and records its \
+                                         pull request itself; nothing is asked of you.",
+                                        j.task
+                                    )
+                                }
                                 // makibad opens it, so the secretary is not woken.
                                 Some(_) => return Ok(()),
                                 None => plain,
@@ -1964,6 +2023,18 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
                 format!(
                     "The {} of {} was not done: {why}. Nothing was forced. {next}",
                     j.verb, j.task
+                )
+            }
+            Ok(Done::NotTestCommit { head, why }) => {
+                w.conn().execute(
+                    "UPDATE commands SET result_json = json_set(COALESCE(result_json, '{}'),
+                       '$.skipped', ?2) WHERE id = ?1",
+                    rusqlite::params![j.command, why],
+                )?;
+                format!(
+                    "makibad did not push the head {head} that {} reported done: {why}. Nothing \
+                     was pushed; push it as before when it should go.",
+                    j.task
                 )
             }
             Err(why) => {

@@ -285,7 +285,7 @@ pub fn port() -> Result<u16, String> {
 }
 
 /// The person key, or none when the file is absent or empty.
-fn person_key() -> Option<String> {
+pub(crate) fn person_key() -> Option<String> {
     let key = std::fs::read_to_string(person_key_path()).ok()?;
     let key = key.trim();
     (!key.is_empty()).then(|| key.to_string())
@@ -554,11 +554,12 @@ pub enum Command {
         #[arg(long)]
         to: Option<String>,
     },
-    /// Answer a pending entry yes or no.
+    /// Answer a pending entry yes or no. With no arguments (Issue 1764): list what waits for the
+    /// person and go through it, answering or approving each in turn.
     Answer {
-        pending_id: i64,
+        pending_id: Option<i64>,
         #[arg(value_parser = ["yes", "no"])]
-        answer: String,
+        answer: Option<String>,
         #[arg(long)]
         note: Option<String>,
         #[arg(long)]
@@ -1029,6 +1030,13 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
             typed,
             decided_by,
         } => {
+            // Issue 1764: with no arguments it is the person's walk, which runs locally.
+            let (Some(pending_id), Some(answer)) = (pending_id, answer) else {
+                return Err(
+                    "answer names a pending id and yes or no; with no arguments at all it lists what waits"
+                        .into(),
+                );
+            };
             let mut args =
                 json!({"id": pending_id, "answer": answer, "note": none(note), "typed": typed});
             if let Some(d) = decided_by {
@@ -1228,6 +1236,40 @@ pub fn exit(code: i32) -> ExitCode {
 /// A preview's refusal: the kind it exits with and what it says.
 type Refusal = (ErrorKind, String);
 
+/// Stored text as an approval preview prints it (Issue 1773): every control character but the
+/// newline and the tab, and every bidirectional or other format mark, as `\u{..}`, so text an agent
+/// wrote or GitHub held cannot move the cursor, clear the screen or reorder what the person reads
+/// before the question. Only what reaches the terminal is escaped: the text the approval's sum and
+/// signature bind is the stored one.
+fn terminal_safe(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            // Unicode 15's format characters (Cf), with the line and paragraph separators and
+            // the unassigned code points beside them.
+            let format = matches!(c,
+                '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}'
+                | '\u{890}'..='\u{891}' | '\u{8e2}' | '\u{180e}'
+                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
+                | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}');
+            if (c.is_control() && c != '\n' && c != '\t') || format {
+                format!("\\u{{{:x}}}", c as u32)
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// `println!` through [`terminal_safe`]. An approval preview names it `println` inside its own
+/// body, so every line it prints, one added later included, reaches the terminal escaped.
+macro_rules! safe_println {
+    ($($t:tt)*) => {
+        std::println!("{}", terminal_safe(&format!($($t)*)))
+    };
+}
+
 /// Before `range approve`: print the draft and `makibad`'s newest complete read of it, read from
 /// `state.db` as `status` reads it, with its id, and ask on the terminal unless `yes`. The read's
 /// id goes with the approval (or the read named with `--read`, Issue 408), so a read made since is
@@ -1237,6 +1279,8 @@ type Refusal = (ErrorKind, String);
 /// mode is not known (Issue 638). A `state.db` that cannot be opened or read is `unavailable`; the
 /// draft's own state (no such range, no complete read, the person's no) is `conflict`.
 fn approve_preview(id: i64, yes: bool) -> Result<(i64, Result<String, &'static str>), Refusal> {
+    // Issue 1773: the draft's text, Issue titles and every other line printed, escaped.
+    macro_rules! println { ($($t:tt)*) => { safe_println!($($t)*) }; }
     let status = crate::status_local::read_here().map_err(|e| (ErrorKind::Unavailable, e))?;
     let conflict = |e: String| (ErrorKind::Conflict, e);
     let range = status["ranges"]
@@ -1551,12 +1595,15 @@ fn on_resume(status: &Value, range: &Value) -> String {
 /// the warnings once more in the conversation language, from fixed sentences; they are no part
 /// of the text and its sum.
 fn merge_preview(id: i64, yes: bool) -> Result<(String, String), Refusal> {
+    // Issue 1773: the entry's text and warning lines printed escaped; `text`, which the sum and
+    // the signature bind, is returned as stored.
+    macro_rules! println { ($($t:tt)*) => { safe_println!($($t)*) }; }
     let status = crate::status_local::read_here().map_err(|e| (ErrorKind::Unavailable, e))?;
     let conflict = |e: String| (ErrorKind::Conflict, e);
     let lang = status["conversation_language"].as_str().unwrap_or("en");
     let (text, shown, warnings) =
         crate::status_local::merge_entry_here(id, lang).map_err(entry_refusal)?;
-    print!("{text}");
+    print!("{}", terminal_safe(&text));
     // Issue 1547: the mode of the project of the entry's task.
     let row = |key: &str, field: &str, value: &Value| {
         status[key]
@@ -1644,6 +1691,17 @@ fn pass_preview(id: i64, yes: bool) -> Result<String, Refusal> {
 
 /// A verb that goes over the door: send it and print the answer.
 pub fn main(c: Command) -> ExitCode {
+    // Issue 1764: `answer` with no argument at all is the person's walk over what waits.
+    if let Command::Answer {
+        pending_id: None,
+        answer: None,
+        note: None,
+        typed: false,
+        decided_by: None,
+    } = &c
+    {
+        return crate::answer_walk::main();
+    }
     // Issue 1201: no key for the operator is refused before any preview or local read.
     if let Err(e) = sender_key() {
         eprintln!("makiba: usage: {e}");

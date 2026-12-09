@@ -6,6 +6,8 @@ const EN: &str = include_str!("../roles/locale/screen/en.tsv");
 const JA: &str = include_str!("../roles/locale/screen/ja.tsv");
 const DOCTOR_EN: &str = include_str!("../roles/locale/doctor/en.tsv");
 const DOCTOR_JA: &str = include_str!("../roles/locale/doctor/ja.tsv");
+const ANSWER_EN: &str = include_str!("../roles/locale/answer/en.tsv");
+const ANSWER_JA: &str = include_str!("../roles/locale/answer/ja.tsv");
 
 fn parse(text: &'static str) -> Vec<(&'static str, &'static str)> {
     text.lines()
@@ -32,6 +34,12 @@ impl Words {
     /// screen's, which hold none of makiba's own terms.
     pub fn doctor(lang: &str) -> Words {
         Words::of(lang, DOCTOR_EN, DOCTOR_JA)
+    }
+
+    /// The words of `makiba answer` with no arguments (Issue 1764),
+    /// `roles/locale/answer/<lang>.tsv`.
+    pub fn answer(lang: &str) -> Words {
+        Words::of(lang, ANSWER_EN, ANSWER_JA)
     }
 
     fn of(lang: &str, en: &'static str, ja: &'static str) -> Words {

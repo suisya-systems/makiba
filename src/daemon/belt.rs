@@ -749,6 +749,49 @@ fn approve(w: &StateWriter, actor: &str, args: &Value) -> Response {
             "look at the range again (makiba range approve shows it) and approve that",
         ));
     }
+    // Issue 1776: a read that admits no Issue starts nothing, so it is not approved; the refusal
+    // lists each Issue with its reason.
+    // A triage lane's read has no goal clause by design and an idle lane stays active until an
+    // Issue serves a clause, so a lane is approved on any read (Issue 1430).
+    let left_out: Vec<(i64, String)> = if is_lane(w.conn(), g.id).map_err(|e| db(e.into()))? {
+        Vec::new()
+    } else {
+        let mut q = w
+            .conn()
+            .prepare(
+                "SELECT issue, admitted, left_out_why FROM range_candidates
+                 WHERE range_id = ?1 AND read_id = ?2 ORDER BY position",
+            )
+            .map_err(|e| db(e.into()))?;
+        let rows: Vec<(i64, bool, Option<String>)> = q
+            .query_map(params![g.id, read], |r| {
+                Ok((r.get(0)?, r.get::<_, i64>(1)? == 1, r.get(2)?))
+            })
+            .and_then(|m| m.collect())
+            .map_err(|e| db(e.into()))?;
+        if rows.iter().any(|(_, admitted, _)| *admitted) {
+            Vec::new()
+        } else {
+            rows.into_iter()
+                .map(|(n, _, why)| (n, why.unwrap_or_else(|| "left out".into())))
+                .collect()
+        }
+    };
+    if !left_out.is_empty() {
+        let list: Vec<String> = left_out
+            .iter()
+            .map(|(n, why)| format!("#{n}: {why}"))
+            .collect();
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "range {}'s read admits no Issue, so approving it starts nothing: {}",
+                g.id,
+                list.join("; ")
+            ),
+            "fix what the reasons name, or propose another range",
+        ));
+    }
     // Issue 326: the approval fixes the merge approval mode the person was shown, as it fixes the
     // read; the mode in force is read once, compared and stored.
     let shown_mode = str_arg(args, "approval_mode")?;

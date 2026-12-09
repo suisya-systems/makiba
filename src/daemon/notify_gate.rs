@@ -41,6 +41,8 @@ pub fn decide(kind: &str) -> Decision {
         "required_checks" => d(true, "actionable"),
         // Issue 726: the secretary has the person give the holding folder back its mode or owner.
         "holding_unreadable" => d(true, "actionable"),
+        // Issue 1774: the secretary adds the pending entry, or records that none was meant.
+        "unasked_question" => d(true, "actionable"),
         _ => d(true, "unknown_kind"),
     }
 }

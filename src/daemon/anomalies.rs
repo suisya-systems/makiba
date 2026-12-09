@@ -29,7 +29,7 @@ use crate::db::{Result, StateWriter};
 use crate::spec::AGENT_SECRETARY;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 const BLOCKED_QUESTION_MS: i64 = 60_000;
@@ -59,10 +59,13 @@ pub enum Rule {
     /// A holding folder the emptier has not read or listed through for `HOLDING_UNREADABLE_MS`
     /// (Issue 726).
     HoldingUnreadable,
+    /// A secretary turn that ended with a question to the person and no pending entry for it
+    /// (Issue 1774, unasked.rs).
+    UnaskedQuestion,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 10] = [
+    pub const ALL: [Rule; 11] = [
         Rule::BlockedQuestion,
         Rule::BlockedPermission,
         Rule::BlockedAuth,
@@ -73,6 +76,7 @@ impl Rule {
         Rule::SecretaryGone,
         Rule::SecretaryStill,
         Rule::HoldingUnreadable,
+        Rule::UnaskedQuestion,
     ];
 
     /// The name written in events (spec section 11).
@@ -88,6 +92,7 @@ impl Rule {
             Rule::SecretaryGone => "secretary_gone",
             Rule::SecretaryStill => "secretary_still",
             Rule::HoldingUnreadable => "holding_unreadable",
+            Rule::UnaskedQuestion => "unasked_question",
         }
     }
 
@@ -113,7 +118,10 @@ impl Rule {
                 "the worker has been done for over 120 s with no report_done or report_blocked during or after its latest turn."
             }
             Rule::NoStatus => "no status was recorded within 180 s of the launch.",
-            Rule::SecretaryGone | Rule::SecretaryStill | Rule::HoldingUnreadable => "",
+            Rule::SecretaryGone
+            | Rule::SecretaryStill
+            | Rule::HoldingUnreadable
+            | Rule::UnaskedQuestion => "",
         }
     }
 }
@@ -218,14 +226,15 @@ pub fn secretary_rules(
     out
 }
 
-/// What an anomaly is about: a run (by task id), a secretary terminal generation, or a holding
-/// folder (by its path).
+/// What an anomaly is about: a run (by task id), a secretary terminal generation, a holding
+/// folder (by its path), or a secretary turn (`<spawn_id>#<turn>`, Issue 1774).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Subject {
     task: Option<String>,
     rule: Rule,
     generation: Option<i64>,
     folder: Option<String>,
+    turn_key: Option<String>,
 }
 
 impl Subject {
@@ -237,8 +246,18 @@ impl Subject {
         if let Some(f) = &self.folder {
             p["folder"] = f.as_str().into();
         }
+        if let Some(k) = &self.turn_key {
+            p["turn_key"] = k.as_str().into();
+        }
         p
     }
+}
+
+/// A secretary turn read as asking with no pending entry in it (Issue 1774): what its subject is
+/// raised with, and the newest `commands` row when it was read.
+struct Unasked {
+    about: Value,
+    through: i64,
 }
 
 /// The emptier's failing holding folders and the wait before they raise (Issue 726).
@@ -252,6 +271,12 @@ pub struct Anomalies {
     open: Option<HashSet<Subject>>,
     next: Instant,
     holding: Option<Holding>,
+    /// The newest `secretary_turn_read` judged (Issue 1774); `None` until the first pass, which
+    /// judges them all.
+    read_mark: Option<i64>,
+    /// The turns read as asking that no pending call covers yet, by turn key. A turn once covered
+    /// stays covered, so only these and the reads after the mark are judged again.
+    unasked: HashMap<String, Unasked>,
 }
 
 impl Default for Anomalies {
@@ -298,6 +323,8 @@ impl Anomalies {
             open: None,
             next: Instant::now(),
             holding: None,
+            read_mark: None,
+            unasked: HashMap::new(),
         }
     }
 
@@ -343,6 +370,7 @@ impl Anomalies {
         if let Some(h) = &self.holding {
             desired.extend(holding_subjects(h, now_ms));
         }
+        desired.extend(self.unasked_subjects(w)?);
         let mut open = open;
         let mut first_err = None;
         let wanted: HashSet<&Subject> = desired.iter().collect();
@@ -371,7 +399,14 @@ impl Anomalies {
         }
         let to_raise: Vec<&Subject> = desired.iter().filter(|s| !open.contains(*s)).collect();
         for s in to_raise {
-            match w.transaction(|w| raise(w, s, now, self.holding.as_ref().map(|h| h.after_ms))) {
+            let about = s
+                .turn_key
+                .as_ref()
+                .and_then(|k| self.unasked.get(k))
+                .map(|u| &u.about);
+            match w
+                .transaction(|w| raise(w, s, now, self.holding.as_ref().map(|h| h.after_ms), about))
+            {
                 Ok(failed) => {
                     // Issue 1104: a failed run's grant ended with that commit; its marker goes
                     // now, not at makibad's next `suite_markers` pass. Inside a caller's open
@@ -397,6 +432,77 @@ impl Anomalies {
             Some(e) => Err(e),
         }
     }
+
+    /// The `unasked_question` subjects that hold (Issue 1774): each turn read as asking, with no
+    /// pending add or escalate in it, that no later `pending` call of the secretary covers. A
+    /// later call covers it when it names the turn's key in `covers` and is an add, an escalate,
+    /// or a `not_pending` (which the door takes only for a raised one).
+    fn unasked_subjects(&mut self, w: &StateWriter) -> Result<Vec<Subject>> {
+        let c = w.conn();
+        let reads: Vec<(i64, String)> = c
+            .prepare(
+                "SELECT id, payload_json FROM events
+                 WHERE kind = 'secretary_turn_read' AND id > ?1 ORDER BY id",
+            )?
+            .query_map([self.read_mark.unwrap_or(0)], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        let mut mark = self.read_mark;
+        for (id, payload) in reads {
+            mark = Some(id);
+            let p: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+            let (Some(spawn), Some(turn), Some(question)) = (
+                p["spawn_id"].as_str(),
+                p["turn"].as_i64(),
+                p["question"].as_str(),
+            ) else {
+                continue;
+            };
+            if p["pending_in_turn"] == true {
+                continue;
+            }
+            self.unasked.insert(
+                format!("{spawn}#{turn}"),
+                Unasked {
+                    about: json!({"turn": turn, "ended_at": p["ended_at"], "question": question}),
+                    through: p["commands_through"].as_i64().unwrap_or(0),
+                },
+            );
+        }
+        let mut covered = Vec::new();
+        for (key, u) in &self.unasked {
+            let by: bool = c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM commands
+                   WHERE id > ?1 AND actor = ?3 AND verb = 'pending' AND status = 'done'
+                     AND CASE WHEN json_valid(args_json)
+                           THEN COALESCE(json_extract(args_json, '$.covers') = ?2
+                                AND json_extract(args_json, '$.action')
+                                    IN ('add', 'escalate', 'not_pending'), 0)
+                           ELSE 0 END)",
+                params![u.through, key, AGENT_SECRETARY],
+                |r| r.get(0),
+            )?;
+            if by {
+                covered.push(key.clone());
+            }
+        }
+        for key in covered {
+            self.unasked.remove(&key);
+        }
+        self.read_mark = mark;
+        Ok(self
+            .unasked
+            .keys()
+            .map(|k| Subject {
+                task: None,
+                rule: Rule::UnaskedQuestion,
+                generation: None,
+                folder: None,
+                turn_key: Some(k.clone()),
+            })
+            .collect())
+    }
 }
 
 /// The open anomalies: the subjects whose latest raised / cleared event is a raise.
@@ -418,6 +524,7 @@ fn load_open(w: &StateWriter) -> Result<HashSet<Subject>> {
             rule,
             generation: p["generation"].as_i64(),
             folder: p["folder"].as_str().map(String::from),
+            turn_key: p["turn_key"].as_str().map(String::from),
         };
         if kind == "anomaly_raised" {
             open.insert(s);
@@ -443,6 +550,7 @@ fn holding_subjects(h: &Holding, now: i64) -> Vec<Subject> {
             rule: Rule::HoldingUnreadable,
             generation: None,
             folder: Some(folder.to_string_lossy().into_owned()),
+            turn_key: None,
         })
         .collect()
 }
@@ -470,6 +578,7 @@ fn evaluate(w: &StateWriter, open: &HashSet<Subject>, now: i64) -> Result<Vec<Su
             rule: Rule::Gone,
             generation: None,
             folder: None,
+            turn_key: None,
         };
         // A run that ended keeps only the anomaly it already had: `gone` makes it `failed`.
         if !active && !open.contains(&held_gone) {
@@ -482,6 +591,7 @@ fn evaluate(w: &StateWriter, open: &HashSet<Subject>, now: i64) -> Result<Vec<Su
                     rule,
                     generation: None,
                     folder: None,
+                    turn_key: None,
                 });
             }
         }
@@ -507,6 +617,7 @@ fn evaluate(w: &StateWriter, open: &HashSet<Subject>, now: i64) -> Result<Vec<Su
                 rule,
                 generation: Some(generation),
                 folder: None,
+                turn_key: None,
             });
         }
     }
@@ -717,15 +828,41 @@ fn secretary_scene(w: &StateWriter, launched: i64, spawn: Option<&str>) -> Resul
     })
 }
 
+/// The secretary's notice of an unasked question (Issue 1774): the turn, its question's first
+/// line, and the two calls that settle it.
+pub fn unasked_notice(key: &str, about: &Value) -> String {
+    format!(
+        "Anomaly unasked_question: your turn {} ended at {} with a question to the person and no \
+         pending entry was added or escalated in it: \"{}\". A question reaches the person only as \
+         a pending entry: add it with pending add and escalate it, with covers \"{key}\". If no \
+         question to the person was meant, call pending with action not_pending, covers \
+         \"{key}\" and why no_question; if it has no task, why no_task.",
+        about["turn"],
+        about["ended_at"].as_str().unwrap_or("an unknown time"),
+        about["question"].as_str().unwrap_or(""),
+    )
+}
+
 /// Record a raise: the event, the notice if the gate sends it, the run's failure for
 /// `gone`. The caller wraps it in a transaction. `Ok(true)`: it failed the run (`gone`).
-fn raise(w: &StateWriter, s: &Subject, now: &str, holding_after_ms: Option<i64>) -> Result<bool> {
+fn raise(
+    w: &StateWriter,
+    s: &Subject,
+    now: &str,
+    holding_after_ms: Option<i64>,
+    about: Option<&Value>,
+) -> Result<bool> {
     use crate::db::writer::NewEvent;
     // The gate decides whether the secretary is told; a suppressed raise is still an event.
     let gate = super::notify_gate::decide(s.rule.name());
     let mut payload = s.payload();
     if !gate.send {
         payload["suppressed"] = gate.reason.into();
+    }
+    // Issue 1774: what readers show of an unasked question, kept apart from the subject so that
+    // a clear (which carries the subject alone) still matches the raise.
+    if let Some(a) = about {
+        payload["about"] = a.clone();
     }
     w.append_event(&NewEvent {
         kind: "anomaly_raised",
@@ -735,14 +872,18 @@ fn raise(w: &StateWriter, s: &Subject, now: &str, holding_after_ms: Option<i64>)
         run_task_id: s.task.as_deref(),
         ..Default::default()
     })?;
-    if let (Some(folder), true) = (&s.folder, gate.send) {
-        // No run: a notice of makibad's own, as behind.rs and exe.rs write theirs.
-        let body = format!(
+    let body = match (&s.folder, &s.turn_key, gate.send) {
+        (Some(folder), _, true) => Some(format!(
             "Anomaly {}: the holding folder {folder} has not been read or listed for over {} s; \
              what a close takes out there is not removed until it can be read again.",
             s.rule.name(),
             holding_after_ms.unwrap_or(HOLDING_UNREADABLE_MS) / 1000
-        );
+        )),
+        (_, Some(key), true) => Some(unasked_notice(key, about.unwrap_or(&Value::Null))),
+        _ => None,
+    };
+    if let Some(body) = body {
+        // No run: a notice of makibad's own, as behind.rs and exe.rs write theirs.
         let event = w.append_event(&NewEvent {
             kind: "message_sent",
             actor: Some("makibad"),

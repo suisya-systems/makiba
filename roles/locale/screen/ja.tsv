@@ -115,6 +115,7 @@ fail.secretary_gone	窓口の端末が消えた
 fail.secretary_still	窓口が動いていない
 fail.replaced	インストール済みとは別のバージョンで動いている
 fail.unreadable_folder	削除中のファイルを置くフォルダを読み取れない
+fail.unasked_question	窓口が質問カードなしで質問した
 who.nobody	誰も対応していない
 who.no_sign	対応している形跡なし
 who.secretary	窓口が対応中
@@ -432,6 +433,9 @@ phase.early	段階: 初期
 phase.stable	段階: 安定
 unseen.count	あとで見る {n} 件
 unseen.mark	見たことにする
+unseen.about	このプロジェクトの初期の段階で、あなたが見ないまま取り込まれた変更です。
+unseen.why.test_edited	テストのファイルが変わりました
+unseen.why.helper_changed	テストの補助ファイルが変わりました
 asking.question	このリポジトリの作業について、どのくらい確認を求めてほしいですか?
 asking.every	すべての変更で確認する。あなたが「はい」と答えるまで、何もマージしません。
 asking.flagged	必要なときだけ確認する（おすすめ）。CI と makiba の確認を通った変更は自動でマージします。それ以外はあなたに確認し、一部は GitHub であなたがマージします。

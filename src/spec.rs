@@ -91,6 +91,7 @@ pub const EVENT_KINDS_NEW: &[&str] = &[
     "setup_proposed",
     "setup_applied",
     "release_read",
+    "secretary_turn_read",
 ];
 
 /// Event kinds spec section 10 names in its prose and keeps out of the folder `spec/events/`
@@ -302,6 +303,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.pending",
     "$.pending_id",
     "$.phase_passed",
+    "$.phase_passed_why",
     "$.pending_max",
     "$.pid",
     "$.pr",
@@ -346,6 +348,8 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.tool_use_id",
     "$.trigger",
     "$.turn",
+    "$.turn_event_id",
+    "$.turn_key",
     "$.typed",
     "$.value",
     "$.verdict",
@@ -366,12 +370,15 @@ pub const COMMAND_ARGS_PATHS: &[&str] = &[
     "$.abandon",
     "$.action",
     "$.base",
+    "$.covers",
     "$.from",
     "$.handover",
     "$.head",
     "$.id",
     "$.pr",
     "$.readiness",
+    "$.report",
+    "$.reported",
     "$.repo",
     "$.slug",
     "$.task",
@@ -396,6 +403,7 @@ pub const COMMAND_RESULT_PATHS: &[&str] = &[
     "$.result.new",
     "$.result.old",
     "$.result.verdict",
+    "$.skipped",
 ];
 
 /// The event kind a run's close writes and reads (Issue 961).
@@ -446,9 +454,21 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
         "anomalies[].notice",
         "who the raise told and whether it arrived; null when nobody",
     ),
+    (
+        "anomalies[].question",
+        "the first line of the question an unasked_question names; null for other rules",
+    ),
     ("anomalies[].rule", "the rule of the open anomaly"),
     ("anomalies[].since", "when it was raised"),
     ("anomalies[].task_id", "the task of the open anomaly"),
+    (
+        "anomalies[].turn",
+        "the secretary's turn an unasked_question names; null for other rules",
+    ),
+    (
+        "anomalies[].turn_ended_at",
+        "when that turn ended; null for other rules",
+    ),
     (
         "conversation_language",
         "the organization's conversation language, null when none is named",
@@ -1400,11 +1420,15 @@ pub const VERBS: &[VerbSpec] = &[
         ],
         roles: ONLY_SECRETARY,
         tool: true,
-        meaning: "Add, escalate, withdraw, list or count pending decisions.",
+        meaning: "Add, escalate, withdraw, list or count pending decisions, or say a question needed none.",
     },
     VerbSpec {
         verb: Verb::Answer,
-        forms: &["<pending id> yes|no [--note <t>] [--typed] [--decided-by <who>]"],
+        // Issue 1764: the empty form is the person's walk over what waits; the door never sees it.
+        forms: &[
+            "<pending id> yes|no [--note <t>] [--typed] [--decided-by <who>]",
+            "",
+        ],
         roles: ONLY_SECRETARY,
         tool: true,
         meaning: "Answer a pending entry.",

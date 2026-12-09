@@ -217,6 +217,17 @@ impl Org {
         Connection::open_with_flags(&self.db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
     }
 
+    /// The run of `task` is closed, as a finished run is.
+    fn close_run(&self, task: &str) {
+        let w = StateWriter::open(&self.db).unwrap();
+        w.conn()
+            .execute(
+                "UPDATE runs SET status = 'completed' WHERE task_id = ?1",
+                [task],
+            )
+            .unwrap();
+    }
+
     fn run_exists(&self, task: &str) -> bool {
         self.conn()
             .query_row("SELECT 1 FROM runs WHERE task_id = ?1", [task], |_| Ok(()))
@@ -353,12 +364,17 @@ fn unreadable(c: &Value) -> bool {
 fn a_dependency_written_in_words_is_left_out_until_it_names_a_closed_issue() {
     let org = Org::new(
         "words",
-        &[issue(
-            31,
-            "Step three",
-            "Step three.\n\nDepends on the belt's step 2.\n",
-            "-",
-        )],
+        &[
+            issue(
+                31,
+                "Step three",
+                "Step three.\n\nDepends on the belt's step 2.\n",
+                "-",
+            ),
+            // Issue 1776: a read that admits no Issue is not approved, so #99 is admitted beside #31
+            // and holds the one slot while #31 is left out.
+            issue(99, "Holds the slot", "Something to do.", "-"),
+        ],
         true,
     );
     std::fs::write(
@@ -366,7 +382,7 @@ fn a_dependency_written_in_words_is_left_out_until_it_names_a_closed_issue() {
         json!({"number": 30, "title": "Step two", "state": "CLOSED"}).to_string(),
     )
     .unwrap();
-    let id = org.propose(&[31], 1);
+    let id = org.propose(&[31, 99], 2);
     wait("the read of the draft", || org.read_done(id));
     let draft = org.range(id);
     let c = candidate(&draft, 31);
@@ -381,6 +397,8 @@ fn a_dependency_written_in_words_is_left_out_until_it_names_a_closed_issue() {
 
     // Approved while the line is still words: what the approval showed names the reason.
     org.approve(id);
+    let holder = format!("r{id}-99");
+    wait("the task of 99", || org.run_exists(&holder));
     let approved = org.events("range_approved");
     assert_eq!(approved.len(), 1, "{approved:?}");
     let shown = approved[0].1["shown"]
@@ -403,17 +421,17 @@ fn a_dependency_written_in_words_is_left_out_until_it_names_a_closed_issue() {
     let active = org.range(id);
     assert_eq!(active["status"], json!("active"), "{active}");
     assert!(unreadable(&candidate(&active, 31)), "{active}");
-    assert!(org.tasks().is_empty(), "{:?}", org.tasks());
+    assert_eq!(org.tasks(), vec![holder.clone()], "#31 is not dispatched");
 
-    // The line now names a closed Issue: admitted and dispatched by makibad's next read.
+    // The line now names a closed Issue: admitted and dispatched by makibad's next read, once
+    // #99's run has closed.
+    org.close_run(&holder);
     answer_open(
         &org,
-        &[issue(
-            31,
-            "Step three",
-            "Step three.\n\nDepends on #30.\n",
-            "-",
-        )],
+        &[
+            issue(31, "Step three", "Step three.\n\nDepends on #30.\n", "-"),
+            issue(99, "Holds the slot", "Something to do.", "-"),
+        ],
     );
     let task = format!("r{id}-31");
     wait("the task of 31", || org.run_exists(&task));
@@ -511,15 +529,27 @@ fn a_line_rewritten_from_words_to_a_number_keeps_waiting_while_it_is_open() {
         "-",
     );
     let numbered = issue(31, "Next step", "Next.\n\n- Depends on #30\n", "-");
-    let org = Org::new("rewritten", &[open30.clone(), words.clone()], true);
-    let id = org.propose(&[31], 1);
+    // Issue 1776: a read that admits no Issue is not approved, so #99 is admitted beside #31 and
+    // holds the one slot while #31 is left out.
+    let holder_issue = issue(99, "Holds the slot", "Something to do.", "-");
+    let org = Org::new(
+        "rewritten",
+        &[open30.clone(), words.clone(), holder_issue.clone()],
+        true,
+    );
+    let id = org.propose(&[31, 99], 2);
     wait("the read of the draft", || org.read_done(id));
     let draft = org.range(id);
     assert!(unreadable(&candidate(&draft, 31)), "{draft}");
     org.approve(id);
+    let holder = format!("r{id}-99");
+    wait("the task of 99", || org.run_exists(&holder));
 
-    // Rewritten with a number while #30 is still open: it waits, nothing is dispatched.
-    answer_open(&org, &[open30.clone(), numbered.clone()]);
+    // Rewritten with a number while #30 is still open: it waits, #31 is not dispatched.
+    answer_open(
+        &org,
+        &[open30.clone(), numbered.clone(), holder_issue.clone()],
+    );
     let before = complete_reads(&org, id);
     wait("three reads after the rewrite", || {
         complete_reads(&org, id) >= before + 3
@@ -532,13 +562,14 @@ fn a_line_rewritten_from_words_to_a_number_keeps_waiting_while_it_is_open() {
     let task = format!("r{id}-31");
     assert!(!org.run_exists(&task), "{:?}", org.tasks());
 
-    // #30 closed: admitted and dispatched.
+    // #30 closed, and #99's run closed: #31 is admitted and dispatched.
+    org.close_run(&holder);
     std::fs::write(
         org.answers.join("issue-30.json"),
         json!({"number": 30, "title": "Previous step", "state": "CLOSED"}).to_string(),
     )
     .unwrap();
-    answer_open(&org, std::slice::from_ref(&numbered));
+    answer_open(&org, &[numbered.clone(), holder_issue.clone()]);
     wait("the task of 31", || org.run_exists(&task));
     let after = org.range(id);
     assert_eq!(candidate(&after, 31)["admitted"], json!(true), "{after}");
@@ -590,16 +621,22 @@ fn a_skipped_candidate_waiting_for_an_open_issue_does_not_hold_the_range_open() 
         &[
             issue(30, "Open step", "Step.", "-"),
             issue(31, "Waiting", "Step.\n\nDepends on #30\n", "-"),
+            // Issue 1776: a read that admits no Issue is not approved, so #99 is admitted beside
+            // the skipped #31; its run closes at once.
+            issue(99, "Admitted", "Something to do.", "-"),
         ],
         true,
     );
-    let id = org.propose(&[31], 1);
+    let id = org.propose(&[31, 99], 2);
     org.call(
         &org.secretary,
         "range",
         json!({"action": "skip", "id": id, "issue": 31, "reason": "not this time"}),
     );
     org.approve(id);
+    let admitted = format!("r{id}-99");
+    wait("the task of 99", || org.run_exists(&admitted));
+    org.close_run(&admitted);
     wait("the range to end", || {
         org.range(id)["status"] == json!("ended")
     });
@@ -617,7 +654,7 @@ fn a_skipped_candidate_waiting_for_an_open_issue_does_not_hold_the_range_open() 
         json!("skipped"),
         "{range}"
     );
-    assert!(org.tasks().is_empty(), "{:?}", org.tasks());
+    assert_eq!(org.tasks(), vec![admitted], "#31 is not dispatched");
 }
 
 /// A comment line naming more than its run is still read for the refs it does name: the triage

@@ -290,6 +290,25 @@ fn rule_path(p: &Path) -> String {
     }
 }
 
+/// One line of a conversation's main chain, as `Agent::turn_lines` reads it (Issue 1774): when it
+/// was written (`at`, as the program wrote it) and what it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnLine {
+    pub at: String,
+    pub what: Said,
+}
+
+/// What a line of the main chain is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Said {
+    /// Something given to the agent to answer: what starts a turn.
+    Prompt,
+    /// The agent's own words, and nothing else.
+    Text(String),
+    /// A tool call, a tool's result, or anything else.
+    Other,
+}
+
 /// What the prompt line of an agent's screen shows (spec section 7, the wake line).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Composer {
@@ -628,6 +647,11 @@ pub trait Agent: Send + Sync {
     /// The size in tokens of the conversation `session` that runs in `folder`, as the program
     /// last reported it (Issue 275); `None` when it cannot be read.
     fn context_tokens(&self, _folder: &Path, _session: &str) -> Option<u64> {
+        None
+    }
+    /// The newest lines of the main chain of the conversation `session` that runs in `folder`,
+    /// oldest first (Issue 1774); `None` when they cannot be read.
+    fn turn_lines(&self, _folder: &Path, _session: &str) -> Option<Vec<TurnLine>> {
         None
     }
 }

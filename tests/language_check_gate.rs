@@ -459,6 +459,23 @@ impl Case {
         self.ask(key, "answer", json!({"id": id, "answer": answer}));
     }
 
+    /// `n` entries of the same question of `task`, each escalated so that the next add opens a new
+    /// one; all asked before any is answered, as a question the person answered is not asked
+    /// again (Issue 1775).
+    fn asked(&self, task: &str, question: &str, n: usize) -> Vec<i64> {
+        (0..n)
+            .map(|_| {
+                let id = self.add_question(task, question);
+                self.ask(
+                    &self.secretary,
+                    "pending",
+                    json!({"action": "escalate", "id": id}),
+                );
+                id
+            })
+            .collect()
+    }
+
     /// The question asked of `task`, answered by `key`; the entry's id.
     fn approve(&self, key: &str, task: &str, question: &str, answer: &str) -> i64 {
         let id = self.add_question(task, question);
@@ -666,9 +683,12 @@ fn a_no_another_question_another_run_a_relayed_yes_or_a_newer_no_does_not_approv
     }
     let c = Case::new("l4");
     let (head, q) = the_305_case(&c);
+    let [no, relayed, yes, newer_no] = c.asked("t305", &q, 4)[..] else {
+        unreachable!()
+    };
 
     // A no to the exact question.
-    c.approve(&c.person, "t305", &q, "no");
+    c.answer(&c.person, no, "no");
     assert_refused(&c.gate_at(305, &head), &q);
 
     // A yes to the question of another version of the file.
@@ -684,13 +704,13 @@ fn a_no_another_question_another_run_a_relayed_yes_or_a_newer_no_does_not_approv
     assert_refused(&c.gate_at(305, &head), &q);
 
     // A yes the secretary relays is not the person's own answer.
-    c.approve(&c.secretary, "t305", &q, "yes");
+    c.answer(&c.secretary, relayed, "yes");
     assert_refused(&c.gate_at(305, &head), &q);
 
     // The person's yes, then a newer entry of the same question answered no: the newest decides.
-    c.approve(&c.person, "t305", &q, "yes");
+    c.answer(&c.person, yes, "yes");
     assert_allowed(&c.gate_at(305, &head));
-    c.approve(&c.person, "t305", &q, "no");
+    c.answer(&c.person, newer_no, "no");
     assert_refused(&c.gate_at(305, &head), &q);
 }
 
