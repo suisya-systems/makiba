@@ -210,6 +210,17 @@ impl Org {
         Connection::open_with_flags(&self.db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
     }
 
+    /// The run of `task` is closed, as a finished run is.
+    fn close_run(&self, task: &str) {
+        let w = StateWriter::open(&self.db).unwrap();
+        w.conn()
+            .execute(
+                "UPDATE runs SET status = 'completed' WHERE task_id = ?1",
+                [task],
+            )
+            .unwrap();
+    }
+
     fn run_exists(&self, task: &str) -> bool {
         self.conn()
             .query_row("SELECT 1 FROM runs WHERE task_id = ?1", [task], |_| Ok(()))
@@ -355,10 +366,13 @@ fn an_unreadable_goal_clause_line_is_left_out_and_holds_the_range_open() {
         &[
             issue(41, "Listed", &body(BARE), "-"),
             issue(42, "Not listed", &body(BARE), "-"),
+            // Issue 1776: a read that admits no Issue is not approved, so #99 is admitted beside
+            // #41 and holds the one slot while #41 is left out.
+            issue(99, "Holds the slot", "Something to do.", "-"),
         ],
         true,
     );
-    let id = org.propose(&[41], "clause:<=G9", 1);
+    let id = org.propose(&[41, 99], "clause:<=G9", 2);
     wait("the read of the draft", || org.read_done(id));
     let draft = org.range(id);
     let c = candidate(&draft, 41);
@@ -378,8 +392,10 @@ fn an_unreadable_goal_clause_line_is_left_out_and_holds_the_range_open() {
     );
     assert!(org.tasks().is_empty(), "a draft dispatches nothing");
 
-    // Approved while the line is unreadable: the range stays active and dispatches nothing.
+    // Approved while the line is unreadable: the range stays active and dispatches only #99.
     org.approve(id);
+    let holder = format!("r{id}-99");
+    wait("the task of 99", || org.run_exists(&holder));
     let before = complete_reads(&org, id);
     wait("reads after the approval", || {
         complete_reads(&org, id) >= before + 3
@@ -391,14 +407,17 @@ fn an_unreadable_goal_clause_line_is_left_out_and_holds_the_range_open() {
         json!(format!("goal_clause_unreadable ({BARE})")),
         "{active}"
     );
-    assert!(org.tasks().is_empty(), "{:?}", org.tasks());
+    assert_eq!(org.tasks(), vec![holder.clone()], "#41 is not dispatched");
 
-    // The line now names its clause: admitted and dispatched by makibad's next read.
+    // The line now names its clause: admitted and dispatched by makibad's next read, once #99's
+    // run has closed.
+    org.close_run(&holder);
     answer_open(
         &org,
         &[
             issue(41, "Listed", &body(&format!("- {BARE}")), "-"),
             issue(42, "Not listed", &body(BARE), "-"),
+            issue(99, "Holds the slot", "Something to do.", "-"),
         ],
     );
     let task = format!("r{id}-41");

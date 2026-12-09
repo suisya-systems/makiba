@@ -279,8 +279,12 @@ fn left_out_why(range: &Value, n: i64) -> Value {
 /// spent, `fill` does not end it `used_up`.
 #[test]
 fn a_budget_end_names_an_unreadable_goal_clause_candidate_left_inside() {
-    let org = Org::new("budgetend", &[issue(41, BARE)]);
-    let id = org.propose(&[41], 1);
+    // Issue 1776: a read that admits no Issue is not approved, so #42 is admitted beside #41.
+    let org = Org::new(
+        "budgetend",
+        &[issue(41, BARE), issue(42, &format!("- {BARE}"))],
+    );
+    let id = org.propose(&[41, 42], 2);
     let clones = tempfile::tempdir().unwrap();
     let mut belt = Belt::from_env(clones.path().to_path_buf());
     let draft = org.read(&mut belt, id, 0);
@@ -298,7 +302,15 @@ fn a_budget_end_names_an_unreadable_goal_clause_candidate_left_inside() {
     org.fill();
     assert_eq!(org.state(id), ("active".into(), None));
 
-    // A closed run of the range spends its budget: the range ends, and its stop names #41.
+    // The run of #42 closes, and another closed run of the range spends its budget: the range
+    // ends, and its stop names #41.
+    org.w
+        .conn()
+        .execute(
+            "UPDATE runs SET status = 'completed' WHERE task_id = ?1",
+            [format!("r{id}-42")],
+        )
+        .unwrap();
     let task = format!("r{id}-6");
     org.w
         .upsert_run(&RunUpsert {
@@ -341,8 +353,12 @@ fn a_budget_end_names_an_unreadable_goal_clause_candidate_left_inside() {
 /// range open: `fill` ends it `used_up`.
 #[test]
 fn a_skipped_candidate_with_an_unreadable_goal_clause_line_reads_skipped() {
-    let org = Org::new("skipped", &[issue(41, BARE)]);
-    let id = org.propose(&[41], 1);
+    // Issue 1776: a read that admits no Issue is not approved, so #42 is admitted beside #41.
+    let org = Org::new(
+        "skipped",
+        &[issue(41, BARE), issue(42, &format!("- {BARE}"))],
+    );
+    let id = org.propose(&[41, 42], 2);
     org.secretary(json!({"action": "skip", "id": id, "issue": 41, "reason": "not this time"}))
         .unwrap_or_else(|e| panic!("skip #41: {e:?}"));
     let clones = tempfile::tempdir().unwrap();
@@ -356,9 +372,16 @@ fn a_skipped_candidate_with_an_unreadable_goal_clause_line_reads_skipped() {
     org.read(&mut belt, id, since);
     let range = org.range(id);
     assert_eq!(left_out_why(&range, 41), json!("skipped"), "{range}");
+    org.w
+        .conn()
+        .execute(
+            "UPDATE runs SET status = 'completed' WHERE task_id = ?1",
+            [format!("r{id}-42")],
+        )
+        .unwrap();
     org.fill();
     assert_eq!(org.state(id), ("ended".into(), Some("used_up".into())));
-    assert!(org.dispatched().is_empty(), "{:?}", org.dispatched());
+    assert_eq!(org.dispatched(), vec![(id, 42)], "#41 is not dispatched");
 }
 
 /// #41, dispatched in the range while its goal clause line read `- G2 ...`, reads
