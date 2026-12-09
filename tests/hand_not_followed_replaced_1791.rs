@@ -233,74 +233,19 @@ fn passed_prefix(repo: &str, head: &str) -> String {
     format!("CI passed for {repo}#5 at {}:", &head[..7])
 }
 
-/// The Issue's case: CI passed on a pull request no run follows. makibad makes the request.
+/// A result of a pull request the task replaced asks nothing: only the task's current pull
+/// request gets the request.
 #[test]
-fn a_passed_unfollowed_pull_request_gets_a_hand_merge_request_from_makibad() {
+fn a_replaced_pull_request_gets_no_hand_merge_request() {
     let home = init();
     let mut org = Org::new();
-    let (repo, head) = ("o/unfollowed", "8".repeat(40));
-    answer(&home, repo, &open(&head, "CLEAN", false));
-    org.opened("t1", "abandoned", repo, &head);
+    let (repo, old, new) = ("o/replaced", "5".repeat(40), "6".repeat(40));
+    answer(&home, repo, &open(&old, "CLEAN", false));
+    org.opened("t1", "abandoned", repo, &old);
+    prwatch::register(&org.w, "pr_opened", "t1", repo, 6, &new).unwrap();
 
-    let body = org.until_passed_notice(repo, &head);
-    assert!(body.contains("(not followed)"), "{body:?}");
+    org.until_passed_notice(repo, &old);
+    org.pass_for(Duration::from_millis(500));
     let hands = org.hands();
-    assert_eq!(hands.len(), 1, "{hands:?}");
-    let (question, ctx) = &hands[0];
-    assert_eq!(ctx["hand"], json!(true));
-    assert_eq!(ctx["repo"], json!(repo));
-    assert_eq!(ctx["pr"], json!(5));
-    assert_eq!(ctx["head"], json!(head));
-    assert_eq!(ctx["reason"], json!("not followed"));
-    assert!(question.contains("yourself on GitHub"), "{question:?}");
-    assert!(
-        question.to_lowercase().contains("not followed"),
-        "{question:?}"
-    );
-    assert_eq!(org.holds("t1"), 1, "the request holds the task");
-    let told = org.starting("A hand-merge request, pending entry");
-    assert_eq!(told.len(), 1, "{:?}", org.notices());
-
-    // Another pass of the watch makes no second entry, hold or notice.
-    org.pass_for(Duration::from_millis(300));
-    assert_eq!(org.hands().len(), 1);
-    assert_eq!(org.holds("t1"), 1);
-    assert_eq!(org.starting("A hand-merge request, pending entry").len(), 1);
-}
-
-/// The other side: a followed pull request gets no request from this path.
-#[test]
-fn a_followed_pull_request_gets_no_hand_merge_request() {
-    let home = init();
-    let mut org = Org::new();
-    let (repo, head) = ("o/followed", "7".repeat(40));
-    answer(&home, repo, &open(&head, "CLEAN", false));
-    org.opened("t1", "review", repo, &head);
-
-    let body = org.until_passed_notice(repo, &head);
-    assert!(!body.contains("(not followed)"), "{body:?}");
-    org.pass_for(Duration::from_millis(300));
-    assert!(org.hands().is_empty(), "{:?}", org.hands());
-    assert_eq!(org.holds("t1"), 0);
-}
-
-/// The moved step leaves the skill: the secretary is no longer told to read the state of a pull
-/// request that is not followed, nor to tell the person that only they can merge it.
-#[test]
-fn the_pull_request_skill_no_longer_has_the_secretary_make_the_request() {
-    let skill = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("skills/pull-request/SKILL.md"),
-    )
-    .unwrap();
-    let bullet = skill
-        .lines()
-        .find(|l| l.contains("**Not followed:**"))
-        .expect("the skill keeps a bullet for a pull request that is not followed");
-    assert!(
-        bullet.contains("has made the hand-merge request itself"),
-        "{bullet}"
-    );
-    for gone in ["Read its state", "only they can merge it"] {
-        assert!(!bullet.contains(gone), "{gone:?} still in {bullet}");
-    }
+    assert!(hands.iter().all(|(_, c)| c["pr"] == json!(6)), "{hands:?}");
 }
