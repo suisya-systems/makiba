@@ -122,6 +122,8 @@ pub const USES: &[Use] = &[
         params: &[],
         result: &[
             f("pid", "integer"),
+            f("live", "integer"),
+            f("finished", "integer"),
             f("holders[].pid", "integer"),
             f("holders[].current", "boolean"),
             f("holders[].terminals", "integer"),
