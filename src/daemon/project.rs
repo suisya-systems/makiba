@@ -535,6 +535,15 @@ impl Stale {
             cancel,
         };
         let dest = repos.join(slug);
+        // The fetch advances the default branch only: any other branch is not known to be current.
+        if git
+            .run(Some(&dest), &["symbolic-ref", "--short", "HEAD"])
+            .ok()
+            .as_deref()
+            != Some(self.branch.as_str())
+        {
+            return json!({"head": null, "ok": false});
+        }
         let reference = format!("refs/heads/{}", self.branch);
         let Ok(head) = git.run(Some(&dest), &["rev-parse", "--verify", &reference]) else {
             return json!({"head": null, "ok": false});
@@ -609,7 +618,8 @@ pub(super) fn base_stale(
                       "branch": branch, "need": need});
     let answer = json!({"slug": slug, "status": "accepted",
                         "base_stale": "makibad fetches the project and tells you when origin is updated"});
-    super::door::insert_command(
+    // Not recorded: no fetch is queued, so the send goes to the secretary as it would have.
+    Ok(super::door::insert_command(
         w,
         actor,
         "project",
@@ -617,8 +627,8 @@ pub(super) fn base_stale(
         None,
         "accepted",
         &Ok(answer.clone()),
-    );
-    Ok(Some(answer))
+    )
+    .map(|_| answer))
 }
 
 /// The command `done` or `failed`. The worker is told by `makibad` when its base is there; the
