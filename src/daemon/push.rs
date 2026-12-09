@@ -656,6 +656,8 @@ enum BranchPr {
     Free { repo: String, commits: Vec<Commit> },
     /// One is there.
     There { url: String, state: String },
+    /// Issue 1790: exactly one open one is there: makibad records it, and sends nothing.
+    Open { repo: String, commits: Vec<Commit> },
 }
 
 /// Issue 1575, in the job's thread, after the push: `None` where no pull request is makibad's to
@@ -703,10 +705,13 @@ fn branch_pr(dir: &Path, j: &Job, base: &str, sent: &str) -> Option<BranchPr> {
         return None;
     }
     match pr_open::list(&repo, &j.branch) {
-        Ok(found) => Some(match found.into_iter().next() {
+        Ok(found) => Some(match found.first() {
+            Some(_) if found.iter().filter(|p| p.state == "open").count() == 1 => {
+                BranchPr::Open { repo, commits }
+            }
             Some(p) => BranchPr::There {
-                url: p.url,
-                state: p.state,
+                url: p.url.clone(),
+                state: p.state.clone(),
             },
             None => BranchPr::Free { repo, commits },
         }),
@@ -955,7 +960,7 @@ fn finish_open(w: &StateWriter, a: &Attempt, opened: &Opened) -> Result<()> {
                 why.replace('\n', " "),
                 a.branch
             );
-            super::door::notice(w, AGENT_SECRETARY, &a.task, &body)?;
+            super::door::notice_asking(w, AGENT_SECRETARY, &a.task, &body, "record_pr", "pr")?;
         }
         Ok(())
     })
@@ -1702,7 +1707,8 @@ impl Push {
         while let Ok((j, outcome)) = self.rx.try_recv() {
             match finish(w, &j, &outcome) {
                 Ok(attempt) => {
-                    self.unsent.extend(attempt);
+                    self.unsent
+                        .extend(attempt.and_then(|(id, text)| Some((id, text?))));
                     self.running.remove(&j.command);
                     if let Some(wt) = &j.worktree {
                         self.busy.remove(wt);
@@ -1974,10 +1980,13 @@ fn record_pushed(
     }
 }
 
+/// An attempt's id and the text to send; none where the pull request is there already.
+type Made = (i64, Option<(String, String)>);
+
 /// The command `done` with `branch_pushed`, or `failed`, and the notice to the secretary, together;
 /// or, in the notice's place (Issue 1575), the attempt to open the pull request, whose id and text
 /// are returned to be sent.
-fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (String, String))>> {
+fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
     let mut made = None;
     w.transaction(|w| {
         let (status, kind) = match outcome {
@@ -1998,6 +2007,8 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
         let base = j.base.as_deref().unwrap_or_default();
         // Issue 1642: the notice asks nothing of the secretary, so it waits for another message.
         let mut held = false;
+        // Issue 1800: a push's notice asks for a `pr` record unless it is held.
+        let mut asks_pr = false;
         let body = match outcome {
             Ok(Done::Pushed {
                 head,
@@ -2018,7 +2029,7 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
                      (opened or pushed) and this head.",
                     j.branch, j.task
                 );
-                match check {
+                let told = match check {
                     // Issue 1575: a branch that never had a pull request.
                     None => match branch_pr {
                         None => plain,
@@ -2026,8 +2037,12 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
                             "{plain} A pull request of this branch is there already: {url} \
                              ({state})."
                         ),
-                        Some(BranchPr::Free { repo, commits }) => {
-                            made = attempt(w, j, head, repo, commits)?;
+                        Some(BranchPr::Free { repo, commits })
+                        | Some(BranchPr::Open { repo, commits }) => {
+                            let exists = matches!(branch_pr, Some(BranchPr::Open { .. }));
+                            // Issue 1790: for one that is there, nothing is sent, only read.
+                            made = attempt(w, j, head, repo, commits)?
+                                .map(|(id, text)| (id, if exists { None } else { Some(text) }));
                             match made {
                                 // Issue 1768: a push no one asked for is told, asking nothing.
                                 Some(_) if j.before.reported.is_some() => {
@@ -2067,7 +2082,9 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
                         Some(more) if more.is_empty() => plain,
                         Some(more) => format!("{plain} {more}"),
                     },
-                }
+                };
+                asks_pr = !held;
+                told
             }
             Ok(Done::Updated {
                 old,
@@ -2107,6 +2124,8 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
                     ),
                 )?;
                 held = told && recorded;
+                // Not recorded: the notice asks for `pr pushed` with this head.
+                asks_pr = !recorded;
                 let worker = if told {
                     told_worker()
                 } else {
@@ -2124,6 +2143,14 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
                     .is_some_and(|r| !r.head.eq_ignore_ascii_case(head)) =>
             {
                 let record = record_head(w, j, head, *base_merge)?.unwrap_or_default();
+                // Asks for `pr pushed` unless makibad recorded this head itself.
+                asks_pr = !match &j.readiness {
+                    Some(r) => {
+                        super::door::newest_head(w, &r.repo, r.pr)?.as_deref()
+                            == Some(head.as_str())
+                    }
+                    None => false,
+                };
                 format!(
                     "The branch {} of {} already holds origin/{base}; nothing was merged. origin \
                      has it at {head}. {record} If the worker's tree is behind it, {}",
@@ -2197,7 +2224,11 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
                 )
             }
         };
-        let message = super::door::notice(w, AGENT_SECRETARY, &j.task, &body)?;
+        let message = if asks_pr {
+            super::door::notice_asking(w, AGENT_SECRETARY, &j.task, &body, "record_pr", "pr")?
+        } else {
+            super::door::notice(w, AGENT_SECRETARY, &j.task, &body)?
+        };
         if held {
             super::delivery::hold(w, message)?;
         }

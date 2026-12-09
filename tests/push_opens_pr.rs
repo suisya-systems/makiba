@@ -63,6 +63,7 @@ if [ "$1" = "api" ]; then
     if [ -e "$d/post-answer" ]; then cat "$d/post-answer"; exit 0; fi
     echo "the answer was lost" >&2; exit 1
   fi
+  if [ -e "$d/on-list" ]; then sh "$d/on-list" >/dev/null 2>&1; fi
   if [ -e "$d/list" ]; then cat "$d/list"; exit 0; fi
 fi
 echo "unexpected call: $*" >&2; exit 1
@@ -546,6 +547,57 @@ fn a_pull_request_that_is_there_already_is_not_opened_again() {
             o.repo
         )]
     );
+}
+
+#[test]
+fn exactly_one_open_pull_request_of_the_branch_is_recorded_without_a_new_attempt() {
+    let mut o = org("one-open");
+    let head = o.commit("One change");
+    o.on_post_opens(&head, "");
+    // The pull request is there already: its pull ref appears when the list is read.
+    std::fs::rename(o.answers.join("on-post"), o.answers.join("on-list")).unwrap();
+    std::fs::write(
+        o.answers.join("list"),
+        o.listed(vec![
+            o.entry(1, "open", &o.repo),
+            o.entry(5, "closed", &o.repo),
+            o.entry(6, "open", "o/fork"),
+        ]),
+    )
+    .unwrap();
+    o.start();
+    o.push();
+    assert_eq!(o.ended(), "recorded");
+    assert_eq!(o.posts(), 0);
+    assert_eq!(o.recorded(), opened_only(&head));
+    assert_eq!(o.notices(), Vec::<String>::new());
+}
+
+#[test]
+fn more_than_one_open_pull_request_of_the_branch_stays_with_the_notice() {
+    let mut o = org("two-open");
+    let head = o.commit("One change");
+    std::fs::write(
+        o.answers.join("list"),
+        o.listed(vec![
+            o.entry(1, "open", &o.repo),
+            o.entry(2, "open", &o.repo),
+        ]),
+    )
+    .unwrap();
+    o.start();
+    o.push();
+    assert_eq!(
+        o.notices(),
+        vec![format!(
+            "{} A pull request of this branch is there already: \
+             https://github.com/{}/pull/1 (open).",
+            o.plain_notice(&head),
+            o.repo
+        )]
+    );
+    assert_eq!(o.posts(), 0);
+    assert_eq!(o.recorded(), Vec::new());
 }
 
 #[test]
