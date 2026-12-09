@@ -441,3 +441,40 @@ asking.set	設定しました。
 asking.later	リポジトリの複製が終わると設定されます。
 asking.unset	選ばれませんでした。この設定は変わっていません。次の setup でもう一度聞きます。
 asking.trust_list	あと一つ、あなたの作業が必要です。このリポジトリにはファイル .github/trust-paths がありません。追加するまでは、承認を待つ設計と既存のテストの変更は、毎回あなたに確認します。追加するには、次のページを開いてファイルをコミットしてください:
+settings.open	設定
+settings.close	閉じる
+settings.main	よく変える設定
+settings.rest	その他の設定
+settings.organization	すべてのプロジェクト共通
+settings.change	変更
+settings.cancel	キャンセル
+settings.send	設定する
+settings.unset	未設定
+settings.unknown	不明
+settings.not_here	ここではまだ変更できません。
+settings.hint.list	カンマ区切りで入力します。空にすると、なしになります。
+settings.hint.checks	カンマ区切りで入力します。
+settings.hint.path	プログラムの絶対パスを入力します。空にするとオフになります。
+settings.lang.en	英語
+settings.lang.ja	日本語
+setting.conversation_language	makiba があなたと話す言語
+setting.conversation_language.does	窓口はこの言語であなたに返事をします。
+setting.max_concurrent_workers	同時に動くワーカーの数
+setting.max_concurrent_workers.does	makiba が同時に動かすワーカーの上限です（トリアージ枠のワーカーは別に数えます）。
+setting.notify_command	通知
+setting.notify_command.does	あなたの答えを待つものがあるとき、makiba がこのプログラムを実行します。
+setting.asking	確認を求める頻度
+setting.asking.does	どの変更であなたの「はい」を待つかを決めます。
+setting.asking.flagged.confirm	CI と makiba の確認を通った変更は、あなたに確認せずにマージできるようになります。
+setting.asking.fewest.confirm	CI と makiba の確認を通った変更は、あなたに確認せずにマージできるようになります。普段のテストの変更も、より多くが確認なしになります。
+setting.artifact_language	プルリクエストと Issue の言語
+setting.artifact_language.does	このプロジェクトのプルリクエスト、Issue、コミットメッセージをこの言語で書きます。
+setting.allowed_repo_owners	窓口がリポジトリを追加してよい GitHub の所有者
+setting.allowed_repo_owners.does	この所有者のリポジトリは、窓口が自分で登録できます。
+setting.allowed_repo_owners.confirm	追加した所有者のリポジトリは、あなたの操作なしに窓口が登録できるようになります。
+setting.network_hosts	ワーカーが接続できるサイト
+setting.network_hosts.does	このプロジェクトのワーカーは、次に起動したときからこのサイトに接続できます。
+setting.network_hosts.confirm	追加したサイトには、ワーカーがあなたに確認せずに接続できるようになります。
+setting.required_checks	GitHub で必須にするチェック
+setting.required_checks.does	これらのチェックが GitHub で必須でないと分かっている間、makiba は既定のブランチに何もマージしません。
+setting.required_checks.confirm	一覧から外したチェックが GitHub で必須でなくても、makiba はマージを止めなくなります。

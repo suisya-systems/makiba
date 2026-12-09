@@ -754,6 +754,19 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
         "the wait for the person or for a landing, null when neither",
     ),
     (
+        "settings[].key",
+        "a setting the person may change, as config names it",
+    ),
+    (
+        "settings[].project",
+        "the project it is of, null for the organization",
+    ),
+    ("settings[].set", "whether a value is stored"),
+    (
+        "settings[].value",
+        "its value now, null when not set or not known",
+    ),
+    (
         "task_states[].states[]",
         "the task's changes of state, oldest first",
     ),
