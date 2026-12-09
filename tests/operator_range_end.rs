@@ -286,7 +286,7 @@ fn v13_keeps_every_range_and_admits_the_operators_end() {
     db::migrate(&mut conn).unwrap();
     db::migrate(&mut conn).unwrap();
 
-    assert_eq!(n(&conn, "SELECT MAX(version) FROM schema_migrations"), 13);
+    assert_eq!(n(&conn, "SELECT MAX(version) FROM schema_migrations"), 14);
     assert_eq!(ranges_rows(&conn), before, "every range and value is kept");
     assert_eq!(n(&conn, "PRAGMA foreign_keys"), 1);
     assert_eq!(n(&conn, "SELECT count(*) FROM pragma_foreign_key_check"), 0);
