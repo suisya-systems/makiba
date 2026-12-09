@@ -2028,6 +2028,7 @@ fn record_result(
         if let Outcome::Failed(reason) = &d.outcome
             && retryable(reason)
             && retries_done(w.conn(), &d.repo, d.pr, &d.head)? < retries
+            && ends_without_result(w.conn(), &d.repo, d.pr, &d.head)? < retries
         {
             w.append_event(&NewEvent {
                 kind,
@@ -2790,6 +2791,20 @@ fn retryable(reason: &str) -> bool {
 fn retries_done(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<i64> {
     Ok(c.query_row(
         "SELECT COUNT(*) FROM events WHERE kind = 'ci_watch_retried'
+           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+           AND json_extract(payload_json, '$.pr') = ?2
+           AND json_extract(payload_json, '$.head_oid') = ?3",
+        params![repo, pr, head],
+        |r| r.get(0),
+    )?)
+}
+
+/// How many watches of `head` of `repo#pr` already ended without a result (`ci_watch_failed`),
+/// so that an activation another path begins again (the attempt scout) cannot keep the
+/// secretary from hearing for good.
+fn ends_without_result(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<i64> {
+    Ok(c.query_row(
+        "SELECT COUNT(*) FROM events WHERE kind = 'ci_watch_failed'
            AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
            AND json_extract(payload_json, '$.pr') = ?2
            AND json_extract(payload_json, '$.head_oid') = ?3",
