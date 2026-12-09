@@ -51,6 +51,7 @@ impl PendingContext {
         "recommend_answer",
         "repo",
         "requested_by",
+        "set_aside",
         "stop_line",
         "subject",
         "tests",
@@ -237,6 +238,11 @@ impl PendingContext {
     pub fn recommend_answer(&self) -> Option<&str> {
         self.str("recommend_answer")
             .filter(|a| ["yes", "no", "none"].contains(a))
+    }
+
+    /// The reason the secretary gave when it set the entry aside (Issue 1637).
+    pub fn set_aside(&self) -> Option<&str> {
+        self.str("set_aside")
     }
 
     /// The hold (its `merge_held` event) whose question for the person this entry is (Issue 1754).
