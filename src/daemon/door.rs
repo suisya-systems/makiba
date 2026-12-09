@@ -1668,7 +1668,11 @@ fn answered_decides(c: &Connection, task: &str, question: &str) -> Result<(), Do
             .get(format!("if_{answer}"))
             .and_then(Value::as_str)
             .map(question_key);
-        let how = if answer != "yes" && asked_key == key {
+        // The entry's own question is never its step: a yes leaves it askable.
+        let how = if asked_key == key {
+            if answer == "yes" {
+                continue;
+            }
             "already asked this question"
         } else if step.as_deref() == Some(key.as_str()) {
             "already decided this step"
