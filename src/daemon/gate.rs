@@ -1317,11 +1317,12 @@ fn clean_base_merge(
 }
 
 /// Issue 1849: the merge `c` of `p1` and `p2`, which git cannot merge by itself, holds nothing but
-/// the resolution of their conflicts. Every path where `c`'s tree differs from the tree
-/// `git merge-tree --write-tree` makes is one merge-tree names in conflict, is under no path of
-/// `declared`, has the same mode at both, and keeps merge-tree's version outside its conflict
-/// regions (`inside_markers`). A conflict with no markers (a file deleted on one side, a binary,
-/// a rename) is not resolved this way.
+/// the resolution of their conflicts: (1) every path where `c`'s tree differs from the tree
+/// `git merge-tree --write-tree` makes is one merge-tree names in conflict; (2) every path it names
+/// in conflict, whether `c` changed it or not, is under no path of `declared`, is a file at both
+/// trees with the same mode, held no marker-like line at either parent, holds none at `c`, and
+/// keeps merge-tree's version outside its conflict regions (`inside_markers`). A conflict with no
+/// markers (a file deleted on one side, a binary, a rename) is not resolved this way.
 fn resolves_only(
     repo: &Path,
     p1: &str,
@@ -1369,8 +1370,18 @@ fn resolves_only(
             &format!("{c}^{{tree}}"),
         ],
     )?;
-    for path in changed.split('\0').filter(|p| !p.is_empty()) {
-        if !conflicted.contains(&path) || declared.iter().any(|d| under(path, d)) {
+    // (1) Every path git merged by itself is as merge-tree wrote it.
+    if changed
+        .split('\0')
+        .any(|p| !p.is_empty() && !conflicted.contains(&p))
+    {
+        return Ok(false);
+    }
+    // (2) Every conflicted path, changed by the merge commit or not, is a text conflict inside
+    // git's own markers, resolved and kept as merge-tree wrote it outside them.
+    let resolved_tree = format!("{c}^{{tree}}");
+    for path in &conflicted {
+        if declared.iter().any(|d| under(path, d)) {
             return Ok(false);
         }
         let entry = |t: &str| -> Result<Option<(String, String)>, Reject> {
@@ -1385,22 +1396,39 @@ fn resolves_only(
                 _ => None,
             })
         };
-        let (Some((m1, b1)), Some((m2, b2))) = (entry(&made)?, entry(&format!("{c}^{{tree}}"))?)
-        else {
+        let (Some((m1, b1)), Some((m2, b2))) = (entry(&made)?, entry(&resolved_tree)?) else {
             return Ok(false);
         };
-        if m1 != m2 || !inside_markers(repo, &b1, &b2)? {
+        if m1 != m2 {
+            return Ok(false);
+        }
+        // A marker-like line a parent already held would read as git's own: not this way.
+        for p in [p1, p2] {
+            if let Some((_, b)) = entry(p)?
+                && has_marker_line(&blob(repo, &b)?)
+            {
+                return Ok(false);
+            }
+        }
+        let resolved = blob(repo, &b2)?;
+        if has_marker_line(&resolved) || !inside_markers(&blob(repo, &b1)?, &resolved) {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-/// Blob `resolved` keeps every line of blob `made` outside its conflict regions (`<<<<<<<` to
-/// `>>>>>>>`, markers included), byte for byte and in order, and holds anything in place of each
-/// region (Issue 1849). A `made` with no closed region, or with a region left open, is not.
-fn inside_markers(repo: &Path, made: &str, resolved: &str) -> Result<bool, Reject> {
-    let (made, resolved) = (blob(repo, made)?, blob(repo, resolved)?);
+/// A line that starts as a conflict marker of git's (`<<<<<<<` or `>>>>>>>`).
+fn has_marker_line(bytes: &[u8]) -> bool {
+    bytes
+        .split(|b| *b == b'\n')
+        .any(|l| l.starts_with(b"<<<<<<<") || l.starts_with(b">>>>>>>"))
+}
+
+/// `resolved` keeps every line of `made` outside its conflict regions (`<<<<<<<` to `>>>>>>>`,
+/// markers included), byte for byte and in order, and holds anything in place of each region
+/// (Issue 1849). A `made` with no closed region, or with a region left open, is not.
+fn inside_markers(made: &[u8], resolved: &[u8]) -> bool {
     // The lines outside the regions: before the first, between two, after the last.
     let mut outside: Vec<Vec<&[u8]>> = vec![Vec::new()];
     let mut open = false;
@@ -1415,7 +1443,7 @@ fn inside_markers(repo: &Path, made: &str, resolved: &str) -> Result<bool, Rejec
         }
     }
     if open || outside.len() < 2 {
-        return Ok(false);
+        return false;
     }
     let lines: Vec<&[u8]> = resolved.split_inclusive(|b| *b == b'\n').collect();
     let (first, last) = (&outside[0], &outside[outside.len() - 1]);
@@ -1423,7 +1451,7 @@ fn inside_markers(repo: &Path, made: &str, resolved: &str) -> Result<bool, Rejec
         || lines[..first.len()] != first[..]
         || lines[lines.len() - last.len()..] != last[..]
     {
-        return Ok(false);
+        return false;
     }
     // Each segment between two regions, in order, between the two ends.
     let end = lines.len() - last.len();
@@ -1433,10 +1461,10 @@ fn inside_markers(repo: &Path, made: &str, resolved: &str) -> Result<bool, Rejec
             .find(|&i| i + seg.len() <= end && lines[i..i + seg.len()] == seg[..]);
         match found {
             Some(i) => at = i + seg.len(),
-            None => return Ok(false),
+            None => return false,
         }
     }
-    Ok(true)
+    true
 }
 
 /// The bytes of blob `id`.
