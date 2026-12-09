@@ -1194,6 +1194,7 @@ pub enum Verb {
     Restart,
     Setup,
     Upgrade,
+    Doctor,
 }
 
 impl Verb {
@@ -1235,6 +1236,7 @@ impl Verb {
         Verb::Restart,
         Verb::Setup,
         Verb::Upgrade,
+        Verb::Doctor,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -1276,6 +1278,7 @@ impl Verb {
             Verb::Restart => "restart",
             Verb::Setup => "setup",
             Verb::Upgrade => "upgrade",
+            Verb::Doctor => "doctor",
         }
     }
 }
@@ -1573,6 +1576,13 @@ pub const VERBS: &[VerbSpec] = &[
         roles: &[],
         tool: false,
         meaning: "Replace this makiba with a newer release.",
+    },
+    VerbSpec {
+        verb: Verb::Doctor,
+        forms: &[""],
+        roles: &[],
+        tool: false,
+        meaning: "Say what is wrong on this machine and how to mend it; changes nothing.",
     },
 ];
 

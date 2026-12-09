@@ -1,0 +1,60 @@
+# The words of makiba doctor (Issue 1747). One line per key: key<TAB>text.
+found	Problems found on this machine: {n}
+none	No problem was found on this machine.
+claude_missing	Claude Code (the command claude) was not found.
+claude_missing.fix	Install Claude Code and log in, then run: makiba up
+claude_version	Claude Code's version cannot be used: {found}. makiba needs {want}.
+claude_version.fix	Run: claude update
+git	git {want} or newer is needed. Found: {found}
+git.fix	Install a newer git.
+gh_missing	The GitHub CLI (the command gh) was not found.
+gh_missing.fix	Install it, then run: gh auth login
+gh_login	The GitHub CLI is not logged in, or GitHub cannot be reached.
+gh_login.fix	If your network works, run: gh auth login
+programs	Programs not found: {x}
+programs.fix	Install them.
+sandbox	Programs not found: {x}. The secretary and the workers may not start without them.
+sandbox.fix	Install them, then run: makiba up
+bwrap	bubblewrap cannot make a sandbox here, so the secretary and the workers cannot start.
+bwrap.fix	Let it make namespaces. This must succeed: {x}
+runtime	XDG_RUNTIME_DIR is not set, so makibad cannot start.
+runtime_open	XDG_RUNTIME_DIR is not a folder that only you can read: {x}
+runtime.fix	Set it as section 1 of this page says: {url}
+base_missing	makiba's base was not found.
+base_missing.fix	Install it as section 2 of this page says: {url}
+base_stopped	The base is not running.
+up.fix	Run: makiba up
+up_says.fix	Run makiba up: it says what is wrong.
+base_version	The base runs version {found}. This makiba needs {want}.
+base_old.fix	Run: makiba base upgrade
+base_new.fix	This makiba is older than its base. Run: makiba upgrade
+base_error	The base does not answer as it should: {x}
+base_ok	Base: running, version {found}
+never	makiba has never been started here.
+records	makiba's records cannot be read: {x}
+makibad_down	makibad is not running.
+makibad_apart	makibad is running but not connected to the base.
+makibad_apart.fix	Wait a minute and run makiba doctor again. If it says the same, run makiba down, then makiba up.
+makibad_ok	makibad: running
+secretary_stopped	The secretary is gone, and makibad has stopped starting it again.
+secretary_gone	The secretary is gone. makibad is starting it again.
+secretary_gone.fix	Wait a minute and run makiba doctor again.
+secretary_none	The secretary has not been started.
+secretary_waits	The secretary is waiting for you at a prompt.
+secretary_still	Something has waited for the secretary, and it has not moved for 10 minutes.
+attach.fix	Open its terminal: {attach}
+secretary_ok	Secretary: running
+secretary_starting	Secretary: starting
+secretary_unknown	Secretary: not known while makibad is not running
+question	A question of task {task} has no answer yet: {text}
+question.fix	Read it with makiba status, then run: makiba answer {id} yes (or no)
+report	The worker of task {task} has waited for an answer since {at}.
+prompt	The worker of task {task} has stopped at a prompt.
+ask.fix	Ask the secretary about it.
+model	The model the workers will run on:
+model_range	Range {id} ({project}): {model}, named by the range
+model_range_none	Range {id} ({project}): Claude Code's default, as the range names none
+model_issue	Issue #{issue} in range {id}: {model}, named by the Issue's Model: line
+model_other	Any other task: the model its request or its Issue names, else Claude Code's default
+model_default	Claude Code's default for a worker comes from ANTHROPIC_MODEL where the base was started, the repository's own Claude Code settings, or your account. Your personal Claude Code settings do not count.
+login	Not checked: whether Claude Code is logged in. To see it, run: claude auth status

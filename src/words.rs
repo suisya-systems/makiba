@@ -4,6 +4,8 @@
 
 const EN: &str = include_str!("../roles/locale/screen/en.tsv");
 const JA: &str = include_str!("../roles/locale/screen/ja.tsv");
+const DOCTOR_EN: &str = include_str!("../roles/locale/doctor/en.tsv");
+const DOCTOR_JA: &str = include_str!("../roles/locale/doctor/ja.tsv");
 
 fn parse(text: &'static str) -> Vec<(&'static str, &'static str)> {
     text.lines()
@@ -23,11 +25,21 @@ pub struct Words {
 impl Words {
     /// `ja`: the Japanese table over English; any other code: English.
     pub fn new(lang: &str) -> Words {
-        let chosen = if lang == "ja" { parse(JA) } else { Vec::new() };
+        Words::of(lang, EN, JA)
+    }
+
+    /// The words of `makiba doctor` (Issue 1747), `roles/locale/doctor/<lang>.tsv`: not the
+    /// screen's, which hold none of makiba's own terms.
+    pub fn doctor(lang: &str) -> Words {
+        Words::of(lang, DOCTOR_EN, DOCTOR_JA)
+    }
+
+    fn of(lang: &str, en: &'static str, ja: &'static str) -> Words {
+        let chosen = if lang == "ja" { parse(ja) } else { Vec::new() };
         Words {
             lang: lang.to_string(),
             chosen,
-            en: parse(EN),
+            en: parse(en),
         }
     }
 

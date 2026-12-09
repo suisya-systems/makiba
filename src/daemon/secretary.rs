@@ -572,16 +572,26 @@ fn drop_asks(w: &StateWriter) -> Result<()> {
 /// secretary's, and `Delivery` forgets a push whose row is at `attempt` 0.
 fn give_open_questions_again(w: &StateWriter) -> Result<()> {
     w.conn().execute(
-        "UPDATE event_deliveries SET status = 'pending', attempt = 0, delivered_at = NULL
-         WHERE recipient = ?1 AND status IN ('pending', 'delivered') AND source_event_id IN (
-           SELECT q.event_id FROM runs r
+        &format!(
+            "UPDATE event_deliveries SET status = 'pending', attempt = 0, delivered_at = NULL
+             WHERE recipient = ?1 AND status IN ('pending', 'delivered') AND source_event_id IN (
+               SELECT q.event_id {OPEN_QUESTIONS} AND r.status IN ('in_use', 'review'))"
+        ),
+        params![spec::AGENT_SECRETARY, spec::WORKER_AGENT_PREFIX],
+    )?;
+    Ok(())
+}
+
+/// The workers' questions still open, of runs of any status: `r` the run, `q` its blocked report
+/// and `e` that report's event. `?1` is the secretary, `?2` the prefix of a worker's name.
+pub(crate) const OPEN_QUESTIONS: &str = "FROM runs r
            JOIN messages q ON q.id = (SELECT max(m.id) FROM messages m
                                       WHERE m.recipient = ?1 AND m.run_id = r.id
                                         AND m.sender = ?2 || r.task_id
                                         AND m.kind IN ('report_start', 'report_done',
                                                        'report_blocked'))
            JOIN events e ON e.id = q.event_id
-           WHERE r.status IN ('in_use', 'review') AND q.kind = 'report_blocked'
+           WHERE q.kind = 'report_blocked'
              AND NOT EXISTS (SELECT 1 FROM messages a
                              WHERE a.recipient = ?2 || r.task_id AND a.kind = 'message'
                                AND a.id > q.id)
@@ -591,11 +601,7 @@ fn give_open_questions_again(w: &StateWriter) -> Result<()> {
                                     OR julianday(p.answered_at) > julianday(e.occurred_at)
                                     OR (julianday(p.answered_at) = julianday(e.occurred_at)
                                         AND julianday(p.created_at)
-                                            >= julianday(e.occurred_at)))))",
-        params![spec::AGENT_SECRETARY, spec::WORKER_AGENT_PREFIX],
-    )?;
-    Ok(())
-}
+                                            >= julianday(e.occurred_at))))";
 
 /// A secretary launch neither `verified` nor `failed`.
 fn in_flight(w: &StateWriter) -> Result<bool> {

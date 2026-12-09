@@ -1,5 +1,5 @@
 //! The person's command (spec section 12), defined with clap. The verbs other than `up`, `down`,
-//! `status`, `events`, `holder-cost`, `screen` and `approval-key` (run locally by `main.rs`; `approval-key --make` in
+//! `doctor`, `status`, `events`, `holder-cost`, `screen` and `approval-key` (run locally by `main.rs`; `approval-key --make` in
 //! `up.rs`, which writes the ledger) talk to
 //! `makibad` over the person's socket only, with the content of the person key file as its key;
 //! with no file it sends no key. It never opens `state.db` (only `src/status_local.rs` does, for
@@ -391,6 +391,8 @@ pub enum Command {
         #[arg(long)]
         no_secretary: bool,
     },
+    /// Say what is wrong on this machine and how to mend it. Changes nothing.
+    Doctor,
     /// Runs, terminals, anomalies, pending entries, PR watches and the heartbeat, from state.db.
     Status {
         #[arg(long)]
@@ -821,6 +823,7 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
         | Command::Down { .. }
         | Command::Upgrade { .. }
         | Command::Base { .. }
+        | Command::Doctor
         | Command::Status { .. }
         | Command::Events { .. }
         | Command::HolderCost { .. }
