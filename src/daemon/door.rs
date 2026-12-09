@@ -6167,6 +6167,23 @@ struct GateRows {
     design_tests: Vec<(i64, Vec<String>)>,
     /// Issue 1530: what `state.db` says of a repository without CI.
     no_ci: NoCiRows,
+    /// Issue 1759: the person's newest approval of a landing of the PR, when it is the newest
+    /// answer the person gave to a merge entry of the PR; read again when the verdict is
+    /// recorded, a difference there is "ask again".
+    merge_yes: Option<MergeYes>,
+}
+
+/// Issue 1759: the person's approval of a landing (`merge_attempted` with `approved_by` person
+/// and the merge entry the person approved), which may carry to a later head.
+#[derive(Clone, Debug, PartialEq)]
+struct MergeYes {
+    /// The attempt's event and the head it was made at.
+    attempt: i64,
+    head: String,
+    /// The merge entry the person approved, its method and the warnings it showed.
+    pending: i64,
+    method: String,
+    warnings: Vec<String>,
 }
 
 /// Issue 1530: the conditions of a repository without CI that `state.db` answers. All are read
@@ -6283,7 +6300,10 @@ fn changed_while_gate_ran(
         Some("the open pull requests of the repository changed while the gate ran; ask again")
     } else if now.tests_answer != rows.tests_answer || now.design_tests != rows.design_tests {
         Some("the answers to the PR's tests stops changed while the gate ran; ask again")
-    } else if now.approvals != rows.approvals || now.attempts != rows.attempts {
+    } else if now.approvals != rows.approvals
+        || now.attempts != rows.attempts
+        || now.merge_yes != rows.merge_yes
+    {
         Some(
             "the PR's acceptance approvals or merge attempts changed while the gate ran; ask again",
         )
@@ -6422,6 +6442,7 @@ fn ask_again(v: &mut super::gate::Verdict, why: &str) {
     v.result = "rejected".into();
     v.reason = why.into();
     v.tests_carried = None;
+    v.merge_carried = None;
     v.tests_designed = None;
     v.declared_designed = None;
     v.owner_lift = false;
@@ -6667,7 +6688,9 @@ fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<GateRows>
     // Issue 338: the merge orders the person set on this pull request, from the ledger only.
     let orders = super::gate::person_orders(c, repo, pr)?;
     let approvals = payloads("acceptance_approved")?;
-    let attempts = payloads("merge_attempted")?
+    let attempted = payloads("merge_attempted")?;
+    let merge_yes = merge_yes(c, repo, pr, &attempted)?;
+    let attempts = attempted
         .into_iter()
         .map(|(id, v)| (id, text(&v, "head")))
         .collect();
@@ -6739,7 +6762,52 @@ fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<GateRows>
         tests_answer,
         design_tests,
         no_ci: no_ci_rows(c, repo, pr)?,
+        merge_yes,
     })
+}
+
+/// Issue 1759: the person's newest approval of a landing of `repo#pr`: the newest of its
+/// `attempted` events (oldest first) made on a merge entry the person approved, when that entry
+/// is the newest merge entry of the PR the person answered (a later refusal ends it).
+fn merge_yes(
+    c: &Connection,
+    repo: &str,
+    pr: i64,
+    attempted: &[(i64, Value)],
+) -> rusqlite::Result<Option<MergeYes>> {
+    let Some((attempt, a)) = attempted
+        .iter()
+        .rfind(|(_, a)| a["approved_by"] == "person" && a["pending_id"].is_i64())
+    else {
+        return Ok(None);
+    };
+    let newest: Option<(i64, Option<String>, PendingContext)> = c
+        .query_row(
+            "SELECT id, answer, context_json FROM pending
+             WHERE kind = 'merge' AND status = 'answered' AND answered_by = 'person'
+               AND lower(json_extract(context_json, '$.repo')) = lower(?1)
+               AND json_extract(context_json, '$.pr') = ?2
+             ORDER BY id DESC LIMIT 1",
+            params![repo, pr],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((pending, answer, context)) = newest else {
+        return Ok(None);
+    };
+    if Some(pending) != a["pending_id"].as_i64() || answer.as_deref() != Some("approved") {
+        return Ok(None);
+    }
+    let (Some(head), Some(method)) = (a["head"].as_str(), context.method()) else {
+        return Ok(None);
+    };
+    Ok(Some(MergeYes {
+        attempt: *attempt,
+        head: head.to_string(),
+        pending,
+        method: method.to_string(),
+        warnings: context.warnings(),
+    }))
 }
 
 /// The id of the newest record of `repo#pr` (`pr_opened` or `fix_pushed`, which every
@@ -7493,6 +7561,13 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
             || gate::tests_carry(&clone, &base, &a.head, head, &a.tests, asked))
     {
         v.tests_carried = Some((a.id, a.head));
+    }
+    // Issue 1759: the person's approval of a landing at an earlier head carries to this one when
+    // only merges of the base came after it and the branch's own change is the same patch.
+    if let Some(y) = &rows.merge_yes
+        && gate::approval_carries(&clone, &base, &y.head, head)
+    {
+        v.merge_carried = Some((y.pending, y.head.clone()));
     }
     // Issue 1535: whether what this head asks about its tests is only about everyday test files,
     // and whether it changes the list that says which are not.
@@ -8567,6 +8642,15 @@ impl Door {
             language: language_ok,
             let_through,
             same_through,
+            merge_carried: event
+                .as_ref()
+                .and_then(|v| v.merge_carried.as_ref())
+                .and(now.merge_yes.as_ref())
+                .filter(|y| {
+                    event.as_ref().and_then(|v| v.merge_carried.as_ref())
+                        == Some(&(y.pending, y.head.clone()))
+                })
+                .cloned(),
         })
     }
 }
@@ -8684,6 +8768,9 @@ struct Judged {
     /// Issue 1694: the edited tests this verdict lets through by the diff review's verdict;
     /// recorded as `let_through` is (`merge_attempted`'s `same_checks_passed`).
     same_through: Vec<String>,
+    /// Issue 1759: the person's approval of a landing at an earlier head that carries to this
+    /// head (`gate::approval_carries`), as read inside the verdict's transaction.
+    merge_carried: Option<MergeYes>,
 }
 
 // ---- the project's phase (Issue 1535, docs/design/phase.md) ------------------------------------
@@ -9905,7 +9992,9 @@ fn merge_finish(
 /// merge entry the person's `merge approve` consumed in this transaction, with its printed text;
 /// its pass (holder `merge`, Issue 951) is written before the attempt and claimed after it.
 /// `authorized_pass`: the pass (event, case sum) of the signed acceptance approval that authorizes
-/// this request (holder `acceptance`, Issue 1373), claimed after the attempt.
+/// this request (holder `acceptance`, Issue 1373), claimed after the attempt. `carried`: the
+/// person's approval at an earlier head that answers this request (Issue 1759), recorded as
+/// carried with the head it was given at.
 #[allow(clippy::too_many_arguments)]
 fn merge_attempt(
     w: &StateWriter,
@@ -9919,6 +10008,7 @@ fn merge_attempt(
     pending_id: Option<i64>,
     approved_now: Option<(i64, &str)>,
     authorized_pass: Option<(i64, String)>,
+    carried: Option<&MergeYes>,
 ) -> Result<Value, String> {
     let provisional: Response = Err(internal("the attempt was not recorded"));
     let command = insert_command(w, actor, "merge", args, idem, "accepted", &provisional)
@@ -9950,6 +10040,10 @@ fn merge_attempt(
     });
     if let Some(id) = pending_id {
         payload["pending_id"] = json!(id);
+    }
+    if let Some(y) = carried {
+        payload["approval_carried"] = json!({"pending_id": y.pending, "head": y.head,
+                                             "attempt": y.attempt});
     }
     if let Some((id, at)) = &j.tests_approved {
         payload["tests_approved"] = json!({"pending_id": id, "head": at});
@@ -10066,6 +10160,9 @@ fn merge_attempt(
     }
     if let Some(id) = pending_id {
         answer["pending_id"] = json!(id);
+    }
+    if let Some(c) = payload.get("approval_carried") {
+        answer["approval_carried"] = c.clone();
     }
     w.conn()
         .execute(
@@ -10478,7 +10575,29 @@ impl Door {
                 return Err(internal(e));
             }
         };
-        if authorized.is_none() && (j.warn || (j.mode != "acceptance" && role != Role::Person)) {
+        let asks_person =
+            authorized.is_none() && (j.warn || (j.mode != "acceptance" && role != Role::Person));
+        // Issue 1759: the person's approval of this change at an earlier head, which only merges of
+        // the base followed, answers this request, by the same method and with no warning the
+        // person was not shown then; never a signature this head needs, nor while a hold for the
+        // person's answer stands.
+        let carried = match j.merge_carried.as_ref().filter(|y| {
+            asks_person
+                && !j.ask
+                && y.method == method
+                && j.warnings.iter().all(|x| y.warnings.contains(x))
+        }) {
+            None => None,
+            Some(y) => match super::auto_merge::person_hold(w.conn(), &task) {
+                Ok(None) => Some(y.clone()),
+                Ok(Some(_)) => None,
+                Err(e) => {
+                    let _ = w.rollback();
+                    return Err(internal(e));
+                }
+            },
+        };
+        if asks_person && carried.is_none() {
             // Issue 432: the person's key decides. The same request again is the same entry; one
             // at another head or with another method replaces it.
             let written = (|| -> crate::db::Result<i64> {
@@ -10555,11 +10674,12 @@ impl Door {
                                 "warnings": j.warnings});
             return merge_finish(&w, actor, args, idem, "done", Ok(answer));
         }
-        let approved_by = if authorized.is_some() {
+        let approved_by = if authorized.is_some() || carried.is_some() {
             Some("person")
         } else {
             (role == Role::Person).then_some("person")
         };
+        let pending_id = authorized.or(carried.as_ref().map(|y| y.pending));
         // A pending merge of this pull request is superseded by the act that runs now: left open,
         // it could be approved after this attempt ended, for a request nobody makes any more.
         let attempted = withdraw_merge_entries(
@@ -10582,9 +10702,10 @@ impl Door {
                 (&repo, pr, &head, &method),
                 &task,
                 approved_by,
-                authorized,
+                pending_id,
                 None,
                 authorized_pass,
+                carried.as_ref(),
             )
         });
         let answer = match attempted {
@@ -10920,6 +11041,7 @@ impl Door {
             Some("person"),
             Some(id),
             Some((id, &printed)),
+            None,
             None,
         );
         let answer = match attempted {
@@ -12992,7 +13114,7 @@ fn tool(v: Verb) -> Value {
             &["state", "task"],
         ),
         Verb::Merge => (
-            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Nothing is retried: ask again once the cause is dealt with. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then tells you to post the signed comment exactly and rerun the failed acceptance job, and the next request at that head and method, once CI passed there, lands on that approval. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it. A head makibad told you can be queued and that no merge request named is asked for by makibad itself, at once (after the set time MAKIBA_AUTO_MERGE_AFTER_MS when one is set), through the same gate, and you get a notice afterwards: do not call merge on that notice, and when a pull request must wait, hold it before the head you push can be ready. makibad asks for a head only once: once a merge request that names the head is recorded, yours or its own, makibad does not ask for that head again. When its notice says the gate allowed its request, do not call merge for that head; every other outcome its notice names (pending, refused, unavailable, or a merge act's notice that says refused by GitHub or not known) is yours to act on, as the same answer to your own request would be: nothing asks again for that head unless you do. action hold with reason and either task (the task id, also before any pull request is recorded) or repo and pr keeps makibad from asking for the merge of that task's pull request itself (for example, to land another one first); the hold stays across new heads and ends only at action lift (task, or repo and pr; optional reason), a landing or the run's close. A hold for the person's answer takes for_person true and its question: reason is the question, with background, if_yes, if_no, recommend and why (plain once a conversation language is set; stop_kind and recommend_answer for a range task; owner as pending takes it); makibad makes the task's escalated pending entry from them in the same call (pending_id in the answer), and refuses the hold without them. Only the person's yes to that entry, its withdrawal, a landing or the run's close ends such a hold; its no keeps it; lift ends only the ordinary hold beside it. A hold does not stop your own request. A refusal only the person's own merge on GitHub passes (no declared test, an edited existing test outside a range, a protected path changed) at a head whose CI and review passed makes a hand-merge request for the person, which the merge closes; tell the person its link. action hand with repo, pr and reason (one line) makes one in any other case the person must merge by hand, at the newest recorded head, with a hold; action withdraw with its id withdraws it.",
+            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Nothing is retried: ask again once the cause is dealt with. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. The person's approval of a landing carries to a later head when every commit since is a merge of the base and the branch's own diff to the base is the same patch, by the same method, with no warning they were not shown and no hold for their answer: the answer is then accepted with approval_carried naming the approved head and entry, and no entry is made. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then tells you to post the signed comment exactly and rerun the failed acceptance job, and the next request at that head and method, once CI passed there, lands on that approval. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it. A head makibad told you can be queued and that no merge request named is asked for by makibad itself, at once (after the set time MAKIBA_AUTO_MERGE_AFTER_MS when one is set), through the same gate, and you get a notice afterwards: do not call merge on that notice, and when a pull request must wait, hold it before the head you push can be ready. makibad asks for a head only once: once a merge request that names the head is recorded, yours or its own, makibad does not ask for that head again. When its notice says the gate allowed its request, do not call merge for that head; every other outcome its notice names (pending, refused, unavailable, or a merge act's notice that says refused by GitHub or not known) is yours to act on, as the same answer to your own request would be: nothing asks again for that head unless you do. action hold with reason and either task (the task id, also before any pull request is recorded) or repo and pr keeps makibad from asking for the merge of that task's pull request itself (for example, to land another one first); the hold stays across new heads and ends only at action lift (task, or repo and pr; optional reason), a landing or the run's close. A hold for the person's answer takes for_person true and its question: reason is the question, with background, if_yes, if_no, recommend and why (plain once a conversation language is set; stop_kind and recommend_answer for a range task; owner as pending takes it); makibad makes the task's escalated pending entry from them in the same call (pending_id in the answer), and refuses the hold without them. Only the person's yes to that entry, its withdrawal, a landing or the run's close ends such a hold; its no keeps it; lift ends only the ordinary hold beside it. A hold does not stop your own request. A refusal only the person's own merge on GitHub passes (no declared test, an edited existing test outside a range, a protected path changed) at a head whose CI and review passed makes a hand-merge request for the person, which the merge closes; tell the person its link. action hand with repo, pr and reason (one line) makes one in any other case the person must merge by hand, at the newest recorded head, with a hold; action withdraw with its id withdraws it.",
             Map::from_iter([
                 (
                     "action".into(),
