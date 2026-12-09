@@ -1768,6 +1768,45 @@ fn record_head(w: &StateWriter, j: &Job, head: &str, base_merge: bool) -> Result
     }))
 }
 
+/// Whether the readiness update's pull request is recorded at `new`.
+fn readiness_recorded(w: &StateWriter, j: &Job, new: &str) -> Result<bool> {
+    Ok(match &j.readiness {
+        Some(r) => super::door::newest_head(w, &r.repo, r.pr)?.as_deref() == Some(new),
+        None => false,
+    })
+}
+
+/// Issue 1809: for an update the secretary called (no readiness judged), `new` recorded as the
+/// `pr` verb records a `pushed` when the run follows an open pull request and its newest recorded
+/// head is `old`, the head the update started from. `None` otherwise: the notice asks for it.
+fn record_followed(
+    w: &StateWriter,
+    j: &Job,
+    old: &str,
+    new: &str,
+    base_merge: bool,
+) -> Result<Option<String>> {
+    if j.readiness.is_some() {
+        return Ok(None);
+    }
+    let Some((repo, pr)) = open_pr(w.conn(), &j.task)? else {
+        return Ok(None);
+    };
+    let at_old = super::prwatch::newest_head(w.conn(), &j.task)?
+        .is_some_and(|h| h.eq_ignore_ascii_case(old));
+    if !at_old {
+        return Ok(None);
+    }
+    let args = json!({"state": "pushed", "repo": repo, "pr": pr, "head": new, "task": j.task});
+    Ok(Some(match super::door::pr(w, &args, base_merge) {
+        Ok(_) => format!(
+            "makibad recorded it for {repo}#{pr} (pr pushed) and watches its CI; you need not \
+             record it."
+        ),
+        Err(e) => not_recorded(e)?,
+    }))
+}
+
 /// Issue 1642, in the transaction of an update's end: tell the worker of `task` in the
 /// secretary's place, as its message would (a run in review is at work again), when the run is
 /// open, not parked (any message unparks a run) and not held after auto mode refused its step
@@ -1952,15 +1991,17 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
                     run_task_id: Some(&j.task),
                     ..Default::default()
                 })?;
-                let record = match record_head(w, j, new, *base_merge)? {
-                    Some(said) => said,
-                    None => "Record it with pr pushed and this head.".to_string(),
-                };
-                let recorded = match &j.readiness {
-                    Some(r) => {
-                        super::door::newest_head(w, &r.repo, r.pr)?.as_deref() == Some(new.as_str())
-                    }
-                    None => false,
+                let (record, recorded) = match record_head(w, j, new, *base_merge)? {
+                    Some(said) => (said, readiness_recorded(w, j, new)?),
+                    // Issue 1809: the secretary's update, no readiness judged.
+                    None => match record_followed(w, j, old, new, *base_merge)? {
+                        Some(said) => {
+                            let at_new = super::prwatch::newest_head(w.conn(), &j.task)?
+                                .is_some_and(|h| h.eq_ignore_ascii_case(new));
+                            (said, at_new)
+                        }
+                        None => ("Record it with pr pushed and this head.".to_string(), false),
+                    },
                 };
                 let told = tell_worker(
                     w,
