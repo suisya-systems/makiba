@@ -361,7 +361,11 @@ fn the_next_message_carries_the_held_one_in_one_push() {
     let mut d = org.delivery(&["secretary"], Duration::ZERO);
     assert_eq!(org.pushed_now(&mut d), Vec::<String>::new());
     let blocked = org.report("blocked", "one question");
-    let want = format!("{}\n{}", org.wrapped(start), org.wrapped(blocked));
+    // Issue 1782: a push to the secretary ends with its open duties: the blocked report is one.
+    let duties = makiba::daemon::duties::wrapped(org.w.conn())
+        .unwrap()
+        .unwrap();
+    let want = format!("{}\n{}\n{duties}", org.wrapped(start), org.wrapped(blocked));
     assert_eq!(org.pushed_now(&mut d), [want]);
     assert_eq!(org.row(start), ("pending".to_string(), 1));
     assert_eq!(org.row(blocked), ("pending".to_string(), 1));

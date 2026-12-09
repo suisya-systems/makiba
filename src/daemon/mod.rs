@@ -21,6 +21,7 @@ pub mod design_approval;
 mod dialogs;
 pub mod dispatch;
 pub mod door;
+pub mod duties;
 pub mod exe;
 pub mod gate;
 pub mod gh;
