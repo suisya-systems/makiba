@@ -375,6 +375,9 @@ struct Finished {
     run_attempts: Option<Value>,
     /// A failed result of a head that is its branch's test commit alone (Issue 1564).
     lone_test_commit: bool,
+    /// Issue 1784: a failed result whose only failed check is `acceptance` and whose job logs
+    /// hold only approvable `acceptance-check:` lines.
+    acceptance_approvable: bool,
 }
 
 /// Whether `head` is, in the project's clone `dir`, the only commit of its branch over
@@ -764,6 +767,72 @@ fn failure_excerpt(gh: &str, repo: &str, entries: &[Value], cancel: &AtomicBool)
         out.push_str(&next);
     }
     Some(out)
+}
+
+/// The name of the check the acceptance checker runs in.
+const ACCEPTANCE_JOB: &str = "acceptance";
+
+/// Issue 1784: whether the only failed check of `entries` is the GitHub Actions job `acceptance`
+/// and every `acceptance-check:` line of its log is an approvable record (the gate's own reading,
+/// `gate::acceptance_records`: a line `not approvable`, a malformed record or no record is not).
+/// A log that cannot be read whole is not.
+pub fn only_approvable_acceptance(
+    gh: &str,
+    repo: &str,
+    entries: &[Value],
+    cancel: &AtomicBool,
+) -> bool {
+    let failed: Vec<&Value> = entries.iter().filter(|e| bucket(e) == "fail").collect();
+    !failed.is_empty()
+        && failed.iter().all(|e| {
+            let name = e.get("name").or_else(|| e.get("context"));
+            let actions = e.get("app").and_then(Value::as_str) == Some("github-actions");
+            let Some(id) = e.get("id").and_then(Value::as_i64).filter(|_| actions) else {
+                return false;
+            };
+            if name.and_then(Value::as_str) != Some(ACCEPTANCE_JOB) {
+                return false;
+            }
+            match super::gh::run_gh_tail(
+                gh,
+                &["api", &format!("repos/{repo}/actions/jobs/{id}/logs")],
+                cancel,
+                LOG_KEEP,
+            ) {
+                Ok((raw, false)) => String::from_utf8(raw)
+                    .is_ok_and(|log| super::gate::acceptance_records(&log).is_ok()),
+                _ => false,
+            }
+        })
+}
+
+/// Issue 1784: the record that the result just written is a failure of `acceptance` alone with
+/// approvable lines only; the pass of makibad's own merge requests asks for the head on it. Only
+/// the activation the poller was started for counts.
+fn record_approvable(w: &StateWriter, d: &Done) -> Result<()> {
+    w.transaction(|w| {
+        let task: Option<String> = w
+            .conn()
+            .query_row(
+                "SELECT r.task_id FROM pr_watches p JOIN runs r ON r.id = p.run_id
+                 WHERE p.id = ?1 AND p.started_at = ?2 AND p.status = 'completed'
+                   AND p.conclusion = 'failed'",
+                params![d.id, d.stamp],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(task) = task else {
+            return Ok(());
+        };
+        w.append_event(&NewEvent {
+            kind: "acceptance_approvable",
+            actor: Some("makibad"),
+            payload: Some(&json!({"repo": d.repo, "pr": d.pr, "head_oid": d.head})),
+            run_task_id: Some(&task),
+            ..Default::default()
+        })?;
+        Ok(())
+    })
 }
 
 /// The part of the notice for the failed Actions job `id`. `None`: cancelled.
@@ -1344,6 +1413,11 @@ impl PrWatch {
                 f.lone_test_commit,
             ) {
                 Ok(()) => {
+                    if f.acceptance_approvable
+                        && let Err(e) = record_approvable(w, d)
+                    {
+                        eprintln!("makibad: pr watch {}: cannot record approvable: {e}", d.id);
+                    }
                     if let Some(class) = class {
                         let key = told_key(&d.repo, d.pr, &d.head);
                         self.ci_seen.insert(key.clone(), received);
@@ -1506,6 +1580,14 @@ impl PrWatch {
                         std::panic::catch_unwind(|| lone_test_commit(dir, branch, &head))
                             .unwrap_or(false)
                     });
+                    let acceptance_approvable =
+                        matches!(
+                            &outcome,
+                            Outcome::Concluded(s, _) if s.status == "failed"
+                        ) && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            only_approvable_acceptance(&gh, &repo, &seen, &cancel)
+                        }))
+                        .unwrap_or(false);
                     let _ = tx.send(Finished {
                         done: Done {
                             id,
@@ -1518,6 +1600,7 @@ impl PrWatch {
                         },
                         run_attempts,
                         lone_test_commit,
+                        acceptance_approvable,
                     });
                 })
             };

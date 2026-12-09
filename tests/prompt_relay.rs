@@ -152,12 +152,12 @@ impl Org {
         }
     }
 
-    /// The id of `task`'s open pending entry of `kind`, once makibad has recorded it with its
-    /// `prompt_seen` event.
+    /// The id of `task`'s pending entry of `kind`, once makibad has recorded it with its
+    /// `prompt_seen` event. It is escalated by makibad at once (Issue 1789).
     fn entry(&self, task: &str, kind: &str) -> i64 {
         let sql = format!(
             "SELECT p.id FROM pending p JOIN runs r ON r.id = p.run_id
-             WHERE r.task_id = ?1 AND p.kind = '{kind}' AND p.status = 'open'
+             WHERE r.task_id = ?1 AND p.kind = '{kind}' AND p.status = 'escalated'
                AND EXISTS (SELECT 1 FROM events e WHERE e.kind = 'prompt_seen'
                            AND json_extract(e.payload_json, '$.pending_id') = p.id)
              ORDER BY p.id LIMIT 1"
@@ -274,7 +274,7 @@ fn a_prompt_whose_text_changed_since_it_was_recorded_is_stale_and_gets_no_key() 
     a_while();
     assert_eq!(org.record("t2"), ["key down"], "makibad sent a key");
     let status: String = org.one("SELECT status FROM pending WHERE id = ?1", id);
-    assert_eq!(status, "open");
+    assert_eq!(status, "escalated");
     assert!(org.answered_events(id).is_empty());
 }
 
@@ -321,7 +321,7 @@ fn a_prompt_the_module_does_not_recognize_is_a_question_with_the_screen_and_gets
     );
     assert_eq!(sent, 0, "a message went to the worker");
     let status: String = org.one("SELECT status FROM pending WHERE id = ?1", id);
-    assert_eq!(status, "open");
+    assert_eq!(status, "escalated");
     a_while();
     a_while();
     assert!(
