@@ -1962,6 +1962,8 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
                     ),
                 )?;
                 held = told && recorded;
+                // Not recorded: the notice asks for `pr pushed` with this head.
+                asks_pr = !recorded;
                 let worker = if told {
                     "makibad told the worker to bring it in: do not send it that. A worker that \
                      has committed since reports done again, and you push."
