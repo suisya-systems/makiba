@@ -477,5 +477,5 @@ setting.network_hosts	Sites the workers may reach
 setting.network_hosts.does	This project's workers may reach these sites, from the next time each one starts.
 setting.network_hosts.confirm	Workers can then reach the sites you add without asking you.
 setting.required_checks	Checks GitHub must require
-setting.required_checks.does	makiba merges nothing into the default branch that GitHub was last seen not to guard with these checks.
+setting.required_checks.does	makiba does not merge anything into the default branch that GitHub was last seen not to guard with these checks.
 setting.required_checks.confirm	makiba no longer stops merging because GitHub does not require a check you take off this list.
