@@ -2224,6 +2224,25 @@ impl Question {
     }
 }
 
+/// `text` with `> ` before each of its lines, whatever ends them.
+fn quoted(text: &str) -> String {
+    let mut out = String::from("> ");
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        let in_crlf = c == '\r' && chars.peek() == Some(&'\n');
+        if !in_crlf
+            && matches!(
+                c,
+                '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+            )
+        {
+            out.push_str("> ");
+        }
+    }
+    out
+}
+
 /// The entry an `answer` names: `Some` for an open question, `None` for a prompt (answered by
 /// `answer` itself); refused when there is none or it is closed.
 fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError> {
@@ -2318,6 +2337,13 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
     // entry `makiba up` wrote for the person (Issue 664, `up_needs_person`), which has no run.
     let to_worker = retry && !auto_mode_ends(w.conn(), id).map_err(internal)?;
     if belt_stop && kind == "question" && !to_worker {
+        // Issue 1743: the secretary takes the person's message as their word, so no line of the
+        // question can pass for their answer or note.
+        let mut body = format!("Answer to pending entry {id} (quoted below): {answer}");
+        if let Some(note) = note {
+            body.push_str(&format!("\nNote: {note}"));
+        }
+        body.push_str(&format!("\n{}", quoted(&question)));
         return Ok(Some(Question {
             id,
             answer: answer.to_string(),

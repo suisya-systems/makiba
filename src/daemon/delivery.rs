@@ -26,7 +26,7 @@
 use crate::agents::{Agent, Composer};
 use crate::base::{Base, BaseError, State, Terminal};
 use crate::db::writer::{NewEvent, StateWriter};
-use crate::spec::{BODY_LIMIT, CUT_AT, WAKE_LINE};
+use crate::spec::{AGENT_SECRETARY, BODY_LIMIT, CUT_AT, WAKE_LINE};
 use rusqlite::params;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -48,6 +48,9 @@ const SCREEN_LINES: usize = 12;
 /// How long a held message (Issue 1555) waits for a message that wakes its recipient before it
 /// goes by itself. A constant: no setting and no variable moves it.
 const HOLD_FOR: Duration = Duration::from_secs(30 * 60);
+/// How long a message from the person waits for the secretary's turn to end (Issue 1743) before it
+/// is pushed into it. A constant, as `HOLD_FOR` is.
+const PERSON_WAIT: Duration = Duration::from_secs(10 * 60);
 /// The most bytes of one push that carries held messages; the channel takes 64 KiB.
 const BATCH_MAX: usize = 32 * 1024;
 /// True of a held message's `message_sent` payload, of the events row `e`.
@@ -121,6 +124,9 @@ struct Due {
     held: bool,
     /// Held and younger than `HOLD_FOR`: it does not go by itself.
     waits: bool,
+    /// From the person to the secretary and younger than `PERSON_WAIT` (Issue 1743): it goes
+    /// before others, and not into a turn, where Claude Code marks it as not from the user.
+    between_turns: bool,
 }
 
 /// Mark message `message`, which asks nothing of its recipient, as held (Issue 1555), in the
@@ -175,7 +181,8 @@ impl Delivery {
         // Only addressed messages with a ledger row that was never attempted.
         let mut q = w.conn().prepare(&format!(
             "SELECT m.id, m.event_id, m.sender, m.recipient, m.kind, {HELD},
-                    {HELD} AND {WRITTEN} > ?1
+                    {HELD} AND {WRITTEN} > ?1,
+                    m.sender = 'person' AND m.recipient = ?2 AND {WRITTEN} > ?3
              FROM messages m JOIN event_deliveries d
                ON d.source_event_id = m.event_id AND d.recipient = m.recipient
              JOIN events e ON e.id = m.event_id
@@ -183,9 +190,11 @@ impl Delivery {
                AND COALESCE(json_extract(e.payload_json, '$.typed'), 0) = 0
              ORDER BY m.id",
         ))?;
-        let since = unix(&(self.clock)()) - HOLD_FOR.as_secs_f64();
-        let due = q
-            .query_map([since], |r| {
+        let at = unix(&(self.clock)());
+        let since = at - HOLD_FOR.as_secs_f64();
+        let person_since = at - PERSON_WAIT.as_secs_f64();
+        let mut due = q
+            .query_map(params![since, AGENT_SECRETARY, person_since], |r| {
                 Ok(Due {
                     id: r.get(0)?,
                     event_id: r.get(1)?,
@@ -194,10 +203,12 @@ impl Delivery {
                     kind: r.get(4)?,
                     held: r.get(5)?,
                     waits: r.get(6)?,
+                    between_turns: r.get(7)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(q);
+        due.sort_by_key(|m| !m.between_turns); // stable: the rest stays oldest first
         let now = Instant::now();
         // The messages that already went with an earlier push of this pass.
         let mut gone = HashSet::new();
@@ -209,6 +220,11 @@ impl Delivery {
                 || gone.contains(&m.id)
                 || !self.channel.reaches(&m.recipient)
                 || self.retry_at.get(&m.recipient).is_some_and(|t| now < *t)
+            {
+                continue;
+            }
+            if m.between_turns
+                && (self.waiting.contains_key(&m.recipient) || in_turn(w, &m.recipient)?)
             {
                 continue;
             }
@@ -404,6 +420,15 @@ impl Delivery {
         }
         Ok(())
     }
+}
+
+/// Whether the monitor last saw the recipient in a turn.
+fn in_turn(w: &StateWriter, recipient: &str) -> crate::db::Result<bool> {
+    Ok(
+        last_record(w, recipient, i64::MAX)?.is_some_and(|(kind, state)| {
+            kind == "terminal_status" && matches!(state.as_deref(), Some("working" | "blocked"))
+        }),
+    )
 }
 
 /// Whether the row of a waiting push was set back to never pushed (Issue 1728: an open question
@@ -704,10 +729,30 @@ fn attr(v: &str) -> String {
         .replace('\n', "&#10;")
 }
 
+/// A body in which no tag of a wrapper, nor of the channel Claude Code shows it in, opens or
+/// closes (Issue 1743): such a tag gets a backslash after its `<`, whatever its case and spaces.
+fn escape(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    for (i, c) in body.char_indices() {
+        out.push(c);
+        if c != '<' {
+            continue;
+        }
+        let rest = body[i + 1..].trim_start();
+        let name = rest.strip_prefix('/').unwrap_or(rest).trim_start();
+        if ["makiba", "channel"].iter().any(|t| {
+            name.get(..t.len())
+                .is_some_and(|n| n.eq_ignore_ascii_case(t))
+        }) {
+            out.push('\\');
+        }
+    }
+    out
+}
+
 /// The wrapped text of spec section 8. `id` is the message id.
 pub fn wrap(id: i64, sender: &str, kind: &str, body: &str) -> String {
     let total = body.chars().count();
-    let escape = |s: &str| s.replace("</makiba", "<\\/makiba");
     let body = if total > BODY_LIMIT {
         let kept: String = body.chars().take(CUT_AT).collect();
         format!(
