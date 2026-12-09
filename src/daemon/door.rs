@@ -8800,6 +8800,57 @@ impl Door {
                     return Err(internal(e));
                 }
             };
+        // Issue 1833: a refusal of a range task's pull request whose only reason is a review no
+        // diff round has read at this head needs no judgment of the person: makibad sends the
+        // worker back for that one round, once per head, and asks nobody. Any other reason beside
+        // it, or a run that cannot be told, keeps the stop (the stale review is listed in it).
+        let stale_only = !allow
+            && range.is_some()
+            && verdict == "review_missing"
+            && review.as_ref().is_some_and(|rv| rv["state"] == "stale")
+            && event.is_some()
+            && edited.is_empty()
+            && lists.is_empty()
+            && failures.is_empty()
+            && language.is_empty()
+            && !order.holds()
+            && !order.person_holds()
+            && !event.as_ref().is_some_and(|v| v.list_changed);
+        let mut asked_back = false;
+        if stale_only && let Some(t) = now.task.as_deref() {
+            let before: rusqlite::Result<bool> = w.conn().query_row(
+                "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'acceptance_gate'
+                   AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+                   AND json_extract(payload_json, '$.pr') = ?2
+                   AND json_extract(payload_json, '$.head') = ?3
+                   AND json_extract(payload_json, '$.review_round_asked') = 1)",
+                params![repo, pr, head],
+                |r| r.get(0),
+            );
+            asked_back = match before {
+                Ok(true) => true,
+                Ok(false) => match super::push::tell_worker(
+                    w,
+                    t,
+                    &format!(
+                        "The merge gate refused {repo}#{pr} at {head} only because no diff round \
+                         has read that head. Run one diff round at this head with the review \
+                         tool (a head no diff round has read gets one round even past the \
+                         allowance), then report done."
+                    ),
+                ) {
+                    Ok(told) => told,
+                    Err(e) => {
+                        let _ = w.rollback();
+                        return Err(internal(e));
+                    }
+                },
+                Err(e) => {
+                    let _ = w.rollback();
+                    return Err(internal(e));
+                }
+            };
+        }
         // Every answer is a record: a refusal decided before the git checks too (no base, no
         // manifest: it is never the PR's pin).
         let mut payload = match &event {
@@ -8815,6 +8866,9 @@ impl Door {
         // The answer's verdict (Issue 512): `unavailable` is no refusal, and the pause of two
         // refusals in a row does not count it; `result` stays the acceptance result.
         payload["verdict"] = json!(verdict);
+        if asked_back {
+            payload["review_round_asked"] = json!(true);
+        }
         if let Some(v) = &event {
             if let Some(m) = &v.manifest_commit {
                 payload["manifest_commit"] = json!(m);
@@ -9022,7 +9076,10 @@ impl Door {
                 }
             }
         }
-        if let Some(t) = now.task.as_deref().filter(|_| range.is_some() && !waits)
+        if let Some(t) = now
+            .task
+            .as_deref()
+            .filter(|_| range.is_some() && !waits && !asked_back)
             && (!allow || !stop_edited.is_empty() || !stop_lists.is_empty())
         {
             let stop = super::belt::GateStop {
@@ -9066,7 +9123,7 @@ impl Door {
         // An allowance of a head refused before: its gate stop is withdrawn with this verdict, and
         // its tests stop too when no edited test is reported any more. Issue 1663: a refusal that
         // waits by itself withdraws the gate stop too, whose reason it no longer gives.
-        if (allow || waits)
+        if (allow || waits || asked_back)
             && range.is_some()
             && let Err(e) = super::belt::gate_allowed(
                 w,
