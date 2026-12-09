@@ -192,6 +192,7 @@ pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
     "hand",
     "head",
     "helpers",
+    "hold",
     "if_no",
     "if_yes",
     "kept",
@@ -513,6 +514,10 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
         "the reason of the recommendation, null when not set",
     ),
     ("pending[].created_at", "when the entry was made"),
+    (
+        "pending[].hold",
+        "the hold whose question for the person this entry is, null for any other entry",
+    ),
     ("pending[].id", "the id of an open or escalated entry"),
     (
         "pending[].issue",
@@ -894,6 +899,10 @@ pub const RANGE_FIELDS: &[(&str, &str)] = &[
         "what a design-only candidate waits for, else null",
     ),
     (
+        "ranges[].candidates[].held",
+        "of what it waits for, each Issue whose pull request is held for the person's answer, with that entry and its question; null when none is",
+    ),
+    (
         "ranges[].candidates[].model",
         "the model the Issue chooses, else null",
     ),
@@ -907,6 +916,10 @@ pub const RANGE_FIELDS: &[(&str, &str)] = &[
     ("ranges[].items[].stage", "the stage of its work or review"),
     ("ranges[].items[].since", "since when it is there"),
     ("ranges[].items[].task_id", "its task"),
+    (
+        "ranges[].items[].held",
+        "of what it waits for, each Issue whose pull request is held for the person's answer, with that entry and its question; null when none is",
+    ),
     (
         "ranges[].items[].pr",
         "the number of its merged pull request",

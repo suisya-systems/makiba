@@ -1044,6 +1044,8 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         m.insert("issue".into(), issue);
         let parsed = PendingContext::lossy(stored.as_str().unwrap_or("{}"));
         m.insert("context".into(), context(&parsed, screen));
+        // Issue 1754: the hold whose question for the person this entry is; null for any other.
+        m.insert("hold".into(), json!(parsed.hold()));
         // Issue 1529: the question in plain words. Issue 1533: of an entry makibad wrote itself,
         // from the fixed words of its case. Issue 1553: so is an entry made from a screen, a
         // worker's prompt, recognized (kind `prompt`) or not; nothing of its screen goes in.

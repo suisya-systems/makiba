@@ -139,6 +139,82 @@ fn auto_mode_refusal(
     })
 }
 
+/// Issue 1754: why `role` may not answer the entry `args` names, the question of a hold for the
+/// person, or `None`: only the person's own answer (the person or the operator) lifts that hold,
+/// so an answer the secretary relays is refused. Its withdrawal is not refused: it lifts the hold
+/// with it.
+fn hold_answer_refusal(
+    w: &StateWriter,
+    v: Verb,
+    role: Role,
+    args: &Value,
+) -> rusqlite::Result<Option<String>> {
+    if v != Verb::Answer || role == Role::Person {
+        return Ok(None);
+    }
+    let Some(id) = args["id"].as_i64() else {
+        return Ok(None);
+    };
+    let held: bool = w.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM pending WHERE id = ?1 AND json_valid(context_json)
+                          AND json_extract(context_json, '$.hold') IS NOT NULL)",
+        [id],
+        |r| r.get(0),
+    )?;
+    Ok(held.then(|| {
+        format!(
+            "pending entry {id} is the question of a hold for the person: only the person answers it"
+        )
+    }))
+}
+
+/// Issue 1754: the end of the hold for the person that entry `id` asks, in the caller's
+/// transaction: `merge_hold_lifted` with the entry's id, when the entry is such a question.
+fn hold_question_ended(
+    w: &StateWriter,
+    actor: &str,
+    id: i64,
+    reason: &str,
+) -> crate::db::Result<()> {
+    let row: Option<(i64, String)> = w
+        .conn()
+        .query_row(
+            "SELECT json_extract(p.context_json, '$.hold'), r.task_id FROM pending p
+             JOIN runs r ON r.id = p.run_id
+             WHERE p.id = ?1 AND json_valid(p.context_json)
+               AND json_extract(p.context_json, '$.hold') IS NOT NULL",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((hold, task)) = row else {
+        return Ok(());
+    };
+    w.append_event(&NewEvent {
+        kind: "merge_hold_lifted",
+        actor: Some(actor),
+        payload: Some(&json!({"task_id": task, "hold": hold, "pending_id": id,
+                              "reason": reason, "by": actor})),
+        run_task_id: Some(&task),
+        ..Default::default()
+    })?;
+    Ok(())
+}
+
+/// Issue 1754: the questions of holds for the person of `task`'s run still open or escalated,
+/// withdrawn in the caller's transaction, when its pull request landed or the run closes: the
+/// hold ended with them.
+pub(super) fn withdraw_hold_questions(w: &StateWriter, task: &str) -> crate::db::Result<()> {
+    w.conn().execute(
+        "UPDATE pending SET status = 'withdrawn'
+         WHERE run_id = (SELECT id FROM runs WHERE task_id = ?1)
+           AND status IN ('open', 'escalated') AND json_valid(context_json)
+           AND json_extract(context_json, '$.hold') IS NOT NULL",
+        [task],
+    )?;
+    Ok(())
+}
+
 /// Issue 1201: why the operator may not make the request `v` with `args`, or `None`. The owner
 /// allowed it: `answer` (save an entry the secretary marked as the owner's decision), `range`
 /// `propose`, `pause`, `end` and `skip`, `merge` `hold` and `lift`, `pending` (save withdrawing an
@@ -455,6 +531,16 @@ impl Door {
         }
         // Issue 1473: whether a step auto mode refused is tried again is the person's alone.
         if let Some(message) = auto_mode_refusal(&w, v, role, &args).map_err(internal)? {
+            let r = Err(refuse(
+                ErrorKind::Denied,
+                message,
+                "the person answers it with makiba answer in their own shell",
+            ));
+            let _ = record(&w, &actor, verb, &args, idem, &r);
+            return r;
+        }
+        // Issue 1754: the question of a hold for the person is answered by the person alone.
+        if let Some(message) = hold_answer_refusal(&w, v, role, &args).map_err(internal)? {
             let r = Err(refuse(
                 ErrorKind::Denied,
                 message,
@@ -1655,6 +1741,9 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                 if action == "escalate" {
                     super::belt::stopped(w, "makibad", id).map_err(internal)?;
                 } else {
+                    // Issue 1754: the question of a hold for the person takes its hold with it.
+                    hold_question_ended(w, "makibad", id, "its question was withdrawn")
+                        .map_err(internal)?;
                     // A parked run whose last question is withdrawn waits for nobody (Issue 283).
                     super::park::settle(w).map_err(internal)?;
                 }
@@ -2127,6 +2216,10 @@ impl Question {
         // Issue 1371: the person's own yes to the language check question is a pass of holder
         // `language`, recorded with the answer; the merge attempt that lands by it claims it.
         self.language_passed(w, actor).map_err(internal)?;
+        // Issue 1754: the person's yes to the question of a hold for the person lifts that hold.
+        if self.answer == "yes" {
+            hold_question_ended(w, actor, self.id, "the person answered yes").map_err(internal)?;
+        }
         if role == Role::Person && self.to != crate::spec::AGENT_SECRETARY {
             let task = self.task.as_deref().unwrap_or("-");
             let told = person_act(
@@ -2230,6 +2323,7 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
             "SELECT p.kind, p.status, r.task_id, p.question,
                     coalesce(json_extract(p.context_json, '$.by') = 'makibad'
                              AND json_extract(p.context_json, '$.range_id') IS NOT NULL, 0)
+                    OR coalesce(json_extract(p.context_json, '$.hold') IS NOT NULL, 0)
                     OR (p.run_id IS NULL
                         AND coalesce(json_extract(p.context_json, '$.by') = ?2
                                      OR json_extract(p.context_json, '$.stop_line') = 'auto_mode',
@@ -4205,6 +4299,9 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
             run_task_id: Some(task),
             ..Default::default()
         })?;
+        // Issue 1754: the run's close ends its holds, and the questions of its holds for the
+        // person go with them.
+        withdraw_hold_questions(w, task)?;
         if let Some((event, sum)) = &limit_pass {
             w.append_event(&NewEvent {
                 kind: "stop_pass_used",
@@ -11009,7 +11106,9 @@ enum Held {
 /// itself until it is lifted, the pull request lands or the run closes (Issue 1556); a lift ends
 /// the hold that stands. Both name the pull request (`repo`, `pr`) or the task (`task`, before
 /// any pull request too). `merge hand` (Issue 1447): a hold, and a hand-merge request to the
-/// person at the pull request's newest head.
+/// person at the pull request's newest head. A hold `for_person` (Issue 1754) carries the question
+/// the person answers: the escalated pending entry of the task is made with it, in the same
+/// transaction, and only the person's yes to that entry (or its withdrawal) lifts that hold.
 fn merge_hold(
     w: &StateWriter,
     actor: &str,
@@ -11022,8 +11121,17 @@ fn merge_hold(
         let _ = record(w, actor, "merge", args, idem, &r);
         r
     };
-    let parsed = (|| -> Result<(Held, Option<String>), DoorError> {
+    type Parsed = (Held, Option<String>, Option<Value>);
+    let parsed = (|| -> Result<Parsed, DoorError> {
         let given = |k: &str| args.get(k).is_some_and(|v| !v.is_null());
+        let for_person = match args.get("for_person") {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+            Some(Value::Bool(true)) => true,
+            Some(_) => return Err(usage("the argument for_person is true or false")),
+        };
+        if for_person && action != "hold" {
+            return Err(usage(format!("{action} takes no for_person")));
+        }
         let target = if given("task") {
             if action == "hand" {
                 return Err(usage("hand takes repo and pr, not task"));
@@ -11059,9 +11167,39 @@ fn merge_hold(
                 "the argument reason (one line: why the person must merge the pull request by hand) is missing",
             ));
         }
-        Ok((target, reason))
+        // Issue 1754: the question of a hold for the person, as `pending add` takes it.
+        let question = if for_person {
+            let mut context = context_arg(args)?;
+            let missing: Vec<&str> = CONTEXT_PARTS
+                .into_iter()
+                .filter(|p| context.get(p).is_none())
+                .collect();
+            if !missing.is_empty() {
+                return Err(usage(format!(
+                    "a hold for the person takes its question: {} is missing",
+                    missing.join(", ")
+                )));
+            }
+            if let Value::Object(m) = &mut context {
+                m.extend(super::belt::stop_fields(args)?);
+                if let Some(plain) = plain_arg(args)? {
+                    m.insert("plain".into(), plain);
+                }
+                match args.get("owner") {
+                    None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+                    Some(Value::Bool(true)) => {
+                        m.insert("owner".into(), json!(true));
+                    }
+                    Some(_) => return Err(usage("the argument owner is true or false")),
+                }
+            }
+            Some(context)
+        } else {
+            None
+        };
+        Ok((target, reason, question))
     })();
-    let (target, reason) = match parsed {
+    let (target, reason, question) = match parsed {
         Ok(p) => p,
         Err(e) => return fail(Err(e)),
     };
@@ -11165,7 +11303,87 @@ fn merge_hold(
                 "wait for its landing, or for the queue to drop it",
             )));
         }
-        let kept = super::auto_merge::kept_hold(w.conn(), &task)?;
+        if let Some(context) = &question {
+            let reason = reason.as_deref().unwrap_or_default();
+            // A hold recorded before Issue 1556 is first held over by an ordinary hold, so that it
+            // never stands under a hold for the person.
+            if let Some((repo, pr, head)) = &at
+                && super::auto_merge::ordinary_hold(w.conn(), &task)?.is_none()
+                && super::auto_merge::old_hold(w.conn(), &task, repo, *pr, head)?.is_some()
+            {
+                return Ok(Err(refuse(
+                    ErrorKind::Conflict,
+                    format!("{named} has a hold recorded before Issue 1556; nothing was recorded"),
+                    "hold the task first with an ordinary hold, which records a kept hold over the old one",
+                )));
+            }
+            // The task's hold for the person that stands: the same question still open is that
+            // hold; another one waits until it is answered or withdrawn.
+            if let Some((hold, id)) = super::auto_merge::person_hold(w.conn(), &task)? {
+                let (status, asked): (String, String) = w.conn().query_row(
+                    "SELECT status, question FROM pending WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                if ["open", "escalated"].contains(&status.as_str()) {
+                    if asked == reason {
+                        return Ok(Ok(answer(
+                            json!({"status": "held", "hold": hold, "pending_id": id}),
+                        )));
+                    }
+                    return Ok(Err(refuse(
+                        ErrorKind::Conflict,
+                        format!(
+                            "{named} is held for the person's answer to pending entry {id}; nothing was recorded"
+                        ),
+                        "withdraw that entry first (pending, action withdraw), which lifts its hold",
+                    )));
+                }
+            }
+            w.conn().execute(
+                "INSERT INTO pending (run_id, kind, question, context_json)
+                 VALUES ((SELECT id FROM runs WHERE task_id = ?1), 'question', ?2, ?3)",
+                params![task, reason, context.to_string()],
+            )?;
+            let id = w.conn().last_insert_rowid();
+            // The checks `pending escalate` runs: the entry reaches the person whole or not at all.
+            if let Err(e) = missing_context(w.conn(), id) {
+                return Ok(Err(e));
+            }
+            let missing = super::belt::stop_parts_missing(w.conn(), id)?;
+            if !missing.is_empty() {
+                return Ok(Err(refuse(
+                    ErrorKind::Usage,
+                    format!(
+                        "{task} is a range task: a hold for the person takes {}",
+                        missing.join(" and ")
+                    ),
+                    "stop_kind is design, scope, order, naming or other; recommend_answer is yes, no or none",
+                )));
+            }
+            if role == Role::Secretary
+                && let Err(e) = missing_plain(w.conn(), id)
+            {
+                return Ok(Err(e));
+            }
+            let hold = w.append_event(&NewEvent {
+                kind: "merge_held",
+                actor: Some(actor),
+                payload: Some(&payload(json!({"keep": true, "pending_id": id}))),
+                run_task_id: Some(&task),
+                ..Default::default()
+            })?;
+            w.conn().execute(
+                "UPDATE pending SET status = 'escalated',
+                   context_json = json_set(context_json, '$.hold', ?1) WHERE id = ?2",
+                params![hold, id],
+            )?;
+            super::belt::stopped(w, "makibad", id)?;
+            return Ok(Ok(answer(
+                json!({"status": "held", "hold": hold, "pending_id": id}),
+            )));
+        }
+        let kept = super::auto_merge::ordinary_hold(w.conn(), &task)?;
         if action != "lift" {
             // A hold recorded before Issue 1556 ends at the next head: one that stays is
             // recorded over it.
@@ -11213,13 +11431,26 @@ fn merge_hold(
             }
             return Ok(Ok(answer(json!({"status": "held", "hold": hold}))));
         }
-        let standing = match &at {
-            Some((repo, pr, head)) => {
-                super::auto_merge::standing_hold(w.conn(), &task, repo, *pr, head)?
+        // A lift ends the ordinary hold; a hold for the person ends only by its entry (Issue
+        // 1754).
+        let standing = match (&at, kept) {
+            (_, Some(id)) => Some(id),
+            (Some((repo, pr, head)), None) => {
+                super::auto_merge::old_hold(w.conn(), &task, repo, *pr, head)?
             }
-            None => kept,
+            (None, None) => None,
         };
+        let for_person = super::auto_merge::person_hold(w.conn(), &task)?;
         let Some(hold) = standing else {
+            if let Some((_, id)) = for_person {
+                return Ok(Err(refuse(
+                    ErrorKind::Denied,
+                    format!(
+                        "{named} is held for the person's answer: only the person's yes to pending entry {id} lifts it; nothing was recorded"
+                    ),
+                    "the person answers the entry; withdraw it (pending, action withdraw) if the question no longer stands",
+                )));
+            }
             return Ok(Err(refuse(
                 ErrorKind::NotFound,
                 format!("no hold stands for {named}"),
@@ -11240,7 +11471,11 @@ fn merge_hold(
                 &format!("{} lifted the hold of {named}.", who(actor)),
             )?;
         }
-        Ok(Ok(answer(json!({"status": "lifted", "hold": hold}))))
+        let mut lifted = json!({"status": "lifted", "hold": hold});
+        if let Some((_, id)) = for_person {
+            lifted["still_held_for"] = json!(id);
+        }
+        Ok(Ok(answer(lifted)))
     })();
     match done {
         Ok(Ok(v)) => merge_finish(w, actor, args, idem, "done", Ok(v)),
@@ -12715,7 +12950,7 @@ fn tool(v: Verb) -> Value {
             &["state", "task"],
         ),
         Verb::Merge => (
-            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Nothing is retried: ask again once the cause is dealt with. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then tells you to post the signed comment exactly and rerun the failed acceptance job, and the next request at that head and method, once CI passed there, lands on that approval. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it. A head makibad told you can be queued and that no merge request named is asked for by makibad itself, at once (after the set time MAKIBA_AUTO_MERGE_AFTER_MS when one is set), through the same gate, and you get a notice afterwards: do not call merge on that notice, and when a pull request must wait, hold it before the head you push can be ready. makibad asks for a head only once: once a merge request that names the head is recorded, yours or its own, makibad does not ask for that head again. When its notice says the gate allowed its request, do not call merge for that head; every other outcome its notice names (pending, refused, unavailable, or a merge act's notice that says refused by GitHub or not known) is yours to act on, as the same answer to your own request would be: nothing asks again for that head unless you do. action hold with reason and either task (the task id, also before any pull request is recorded) or repo and pr keeps makibad from asking for the merge of that task's pull request itself (for example, to land another one first); the hold stays across new heads and ends only at action lift (task, or repo and pr; optional reason), a landing or the run's close. A hold does not stop your own request. A refusal only the person's own merge on GitHub passes (no declared test, an edited existing test outside a range, a protected path changed) at a head whose CI and review passed makes a hand-merge request for the person, which the merge closes; tell the person its link. action hand with repo, pr and reason (one line) makes one in any other case the person must merge by hand, at the newest recorded head, with a hold; action withdraw with its id withdraws it.",
+            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Nothing is retried: ask again once the cause is dealt with. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then tells you to post the signed comment exactly and rerun the failed acceptance job, and the next request at that head and method, once CI passed there, lands on that approval. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it. A head makibad told you can be queued and that no merge request named is asked for by makibad itself, at once (after the set time MAKIBA_AUTO_MERGE_AFTER_MS when one is set), through the same gate, and you get a notice afterwards: do not call merge on that notice, and when a pull request must wait, hold it before the head you push can be ready. makibad asks for a head only once: once a merge request that names the head is recorded, yours or its own, makibad does not ask for that head again. When its notice says the gate allowed its request, do not call merge for that head; every other outcome its notice names (pending, refused, unavailable, or a merge act's notice that says refused by GitHub or not known) is yours to act on, as the same answer to your own request would be: nothing asks again for that head unless you do. action hold with reason and either task (the task id, also before any pull request is recorded) or repo and pr keeps makibad from asking for the merge of that task's pull request itself (for example, to land another one first); the hold stays across new heads and ends only at action lift (task, or repo and pr; optional reason), a landing or the run's close. A hold for the person's answer takes for_person true and its question: reason is the question, with background, if_yes, if_no, recommend and why (plain once a conversation language is set; stop_kind and recommend_answer for a range task; owner as pending takes it); makibad makes the task's escalated pending entry from them in the same call (pending_id in the answer), and refuses the hold without them. Only the person's yes to that entry, its withdrawal, a landing or the run's close ends such a hold; its no keeps it; lift ends only the ordinary hold beside it. A hold does not stop your own request. A refusal only the person's own merge on GitHub passes (no declared test, an edited existing test outside a range, a protected path changed) at a head whose CI and review passed makes a hand-merge request for the person, which the merge closes; tell the person its link. action hand with repo, pr and reason (one line) makes one in any other case the person must merge by hand, at the newest recorded head, with a hold; action withdraw with its id withdraws it.",
             Map::from_iter([
                 (
                     "action".into(),
@@ -12733,7 +12968,27 @@ fn tool(v: Verb) -> Value {
                 ("id".into(), json!({"type": "integer"})),
                 ("task".into(), text.clone()),
                 ("reason".into(), text.clone()),
-            ]),
+                ("for_person".into(), json!({"type": "boolean"})),
+                (
+                    "stop_kind".into(),
+                    json!({"type": "string", "enum": ["design", "scope", "order", "naming", "other"]}),
+                ),
+                (
+                    "recommend_answer".into(),
+                    json!({"type": "string", "enum": ["yes", "no", "none"]}),
+                ),
+                ("owner".into(), json!({"type": "boolean"})),
+                (
+                    "plain".into(),
+                    json!({"type": "object",
+                           "properties": Map::from_iter(
+                               crate::pending::PLAIN_PARTS.map(|p| (p.into(), text.clone()))),
+                           "required": crate::pending::PLAIN_PARTS}),
+                ),
+            ]
+            .into_iter()
+            .chain(CONTEXT_PARTS.map(|p| (p.into(), text.clone()))),
+            ),
             // Each action checks its own (request: repo, pr, head; order: repo, pr, after_pr or
             // after_issue, reason; hold and lift: task, or repo and pr; withdraw: id).
             &[],
