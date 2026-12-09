@@ -811,35 +811,6 @@ pub fn only_approvable_acceptance(
         })
 }
 
-/// Issue 1784: the record that the result just written is a failure of `acceptance` alone with
-/// approvable lines only; the pass of makibad's own merge requests asks for the head on it. Only
-/// the activation the poller was started for counts.
-fn record_approvable(w: &StateWriter, d: &Done) -> Result<()> {
-    w.transaction(|w| {
-        let task: Option<String> = w
-            .conn()
-            .query_row(
-                "SELECT r.task_id FROM pr_watches p JOIN runs r ON r.id = p.run_id
-                 WHERE p.id = ?1 AND p.started_at = ?2 AND p.status = 'completed'
-                   AND p.conclusion = 'failed'",
-                params![d.id, d.stamp],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(task) = task else {
-            return Ok(());
-        };
-        w.append_event(&NewEvent {
-            kind: "acceptance_approvable",
-            actor: Some("makibad"),
-            payload: Some(&json!({"repo": d.repo, "pr": d.pr, "head_oid": d.head})),
-            run_task_id: Some(&task),
-            ..Default::default()
-        })?;
-        Ok(())
-    })
-}
-
 /// The part of the notice for the failed Actions job `id`. `None`: cancelled.
 fn job_part(
     gh: &str,
@@ -1433,11 +1404,6 @@ impl PrWatch {
                 self.retries,
             ) {
                 Ok(()) => {
-                    if f.acceptance_approvable
-                        && let Err(e) = record_approvable(w, d)
-                    {
-                        eprintln!("makibad: pr watch {}: cannot record approvable: {e}", d.id);
-                    }
                     if let Some(class) = class {
                         let key = told_key(&d.repo, d.pr, &d.head);
                         self.ci_seen.insert(key.clone(), received);
@@ -1932,6 +1898,37 @@ fn apply_with(
     record_result(w, d, merge, run_attempts, false, false, false, 0)
 }
 
+/// Issue 1816: write a failed result of watch `id`, started at `stamp`, as the poller's does, with
+/// `acceptance_approvable` for the record of Issue 1784. For tests of the one transaction only.
+pub fn record_failed_result(
+    w: &StateWriter,
+    id: i64,
+    stamp: &str,
+    repo: &str,
+    pr: i64,
+    head: &str,
+    acceptance_approvable: bool,
+) -> Result<()> {
+    let d = Done {
+        id,
+        stamp: stamp.to_string(),
+        repo: repo.to_string(),
+        pr,
+        head: head.to_string(),
+        outcome: Outcome::Concluded(
+            Summary {
+                status: "failed",
+                fail_count: 1,
+                pending_count: 0,
+                total: 2,
+            },
+            1,
+        ),
+        excerpt: None,
+    };
+    record_result(w, &d, None, None, false, acceptance_approvable, 0)
+}
+
 /// What `makibad` tells the worker when CI failed at its test commit (Issue 1564).
 fn go_on_text(short: &str, repo: &str, pr: i64) -> String {
     format!(
@@ -2105,6 +2102,20 @@ fn record_result(
             )?,
             None => false,
         };
+        // Issue 1816: makibad's own merge request of a head whose only failed check is an
+        // approvable acceptance (Issue 1784) is recorded with the result, never after it.
+        if let (Outcome::Concluded(s, _), Some(task)) = (&d.outcome, &task)
+            && s.status == "failed"
+            && acceptance_approvable
+        {
+            w.append_event(&NewEvent {
+                kind: "acceptance_approvable",
+                actor: Some("makibad"),
+                payload: Some(&json!({"repo": d.repo, "pr": d.pr, "head_oid": d.head})),
+                run_task_id: Some(task),
+                ..Default::default()
+            })?;
+        }
         let told = match failed_task {
             Some(task) if lone_test_commit => tell_to_go_on(w, d, task)?,
             _ => false,
@@ -2279,7 +2290,8 @@ pub(super) fn followed(c: &Connection, task: Option<&str>) -> Result<Vec<Followe
                    OR (NOT {closed} AND r.completed_at IS NOT NULL
                        AND julianday('now') - julianday(r.completed_at) <= 1.0
                        AND ((r.range_id IS NULL AND r.status = 'completed')
-                            OR r.status = 'abandoned'))) AS plain,
+                            OR r.status = 'abandoned'))
+                   OR {hand_waits}) AS plain,
                   EXISTS (SELECT 1 FROM events a WHERE a.kind = 'merge_attempted'
                           AND {attempted}) AS attempted,
                   EXISTS (SELECT 1 FROM events d WHERE d.kind = 'merge_dequeued'
@@ -2295,6 +2307,12 @@ pub(super) fn followed(c: &Connection, task: Option<&str>) -> Result<Vec<Followe
         pr = current_pr_sql("r", "pr"),
         closed = pr_closed_sql("r"),
         awaited = AWAITED,
+        // Issue 1847: a request for the person's hand merge of the pull request keeps the run's
+        // pull request followed, so the merge is read and closes the request.
+        hand_waits = "EXISTS (SELECT 1 FROM pending h WHERE h.run_id = r.id AND h.kind = 'merge'
+                       AND h.status = 'escalated' AND json_extract(h.context_json, '$.hand') = 1
+                       AND lower(json_extract(h.context_json, '$.repo')) = lower(r.repo)
+                       AND json_extract(h.context_json, '$.pr') = r.pr)",
         merged = of_current("e"),
         attempted = of_current("a"),
         dequeued = of_current("d"),

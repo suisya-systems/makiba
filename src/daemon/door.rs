@@ -8819,6 +8819,89 @@ impl Door {
                     return Err(internal(e));
                 }
             };
+        // Issue 1833: a refusal of a range task's pull request whose only reason is a review no
+        // diff round has read at this head needs no judgment of the person: makibad sends the
+        // worker back for that one round, once per head, and asks nobody. Any other reason beside
+        // it, or a run that cannot be told, keeps the stop (the stale review is listed in it).
+        let stale_only = !allow
+            && range.is_some()
+            && verdict == "review_missing"
+            && review.as_ref().is_some_and(|rv| rv["state"] == "stale")
+            && event
+                .as_ref()
+                .is_some_and(|v| v.result == "passed" || v.result == "no_manifest")
+            && edited.is_empty()
+            && lists.is_empty()
+            && failures.is_empty()
+            && language.is_empty()
+            && !order.holds()
+            && !order.person_holds()
+            && !event.as_ref().is_some_and(|v| v.list_changed);
+        let mut asked_back = false;
+        if stale_only && let Some(t) = now.task.as_deref() {
+            // The id of the newest command when the worker was asked at this head, if it was:
+            // a review turn of the worker since then that left the head unread asks the person.
+            let before: rusqlite::Result<Option<(i64, i64)>> = w.conn().query_row(
+                "SELECT min(json_extract(payload_json, '$.review_round_asked')),
+                        min(json_extract(payload_json, '$.review_round_asked_msg')) FROM events
+                  WHERE kind = 'acceptance_gate'
+                   AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+                   AND json_extract(payload_json, '$.pr') = ?2
+                   AND json_extract(payload_json, '$.head') = ?3
+                   AND json_extract(payload_json, '$.review_round_asked') IS NOT NULL",
+                params![repo, pr, head],
+                |r| {
+                    let a: Option<i64> = r.get(0)?;
+                    let m: Option<i64> = r.get(1)?;
+                    Ok(a.map(|a| (a, m.unwrap_or(0))))
+                },
+            );
+            asked_back = match before {
+                Ok(Some((asked_at, asked_msg))) => {
+                    let turned: rusqlite::Result<bool> = w.conn().query_row(
+                        "SELECT EXISTS (SELECT 1 FROM commands WHERE verb = 'review'
+                           AND actor = ?1 AND id > ?2 AND status != 'accepted'
+                           AND coalesce(json_extract(args_json, '$.kind'),
+                                        json_extract(result_json, '$.result.kind')) = 'diff')
+                         OR EXISTS (SELECT 1 FROM messages WHERE sender = ?1 AND id > ?3
+                           AND kind IN ('report_done', 'report_blocked'))",
+                        params![crate::spec::worker_agent_id(t), asked_at, asked_msg],
+                        |r| r.get(0),
+                    );
+                    match (turned, super::push::worker_open(w, t)) {
+                        (Ok(turned), Ok(open)) => open && !turned,
+                        (Err(e), _) => {
+                            let _ = w.rollback();
+                            return Err(internal(e));
+                        }
+                        (_, Err(e)) => {
+                            let _ = w.rollback();
+                            return Err(internal(e));
+                        }
+                    }
+                }
+                Ok(None) => match super::push::tell_worker(
+                    w,
+                    t,
+                    &format!(
+                        "The merge gate refused {repo}#{pr} at {head} only because no diff round \
+                         has read that head. Run one diff round at this head with the review \
+                         tool (a head no diff round has read gets one round even past the \
+                         allowance), then report done."
+                    ),
+                ) {
+                    Ok(told) => told,
+                    Err(e) => {
+                        let _ = w.rollback();
+                        return Err(internal(e));
+                    }
+                },
+                Err(e) => {
+                    let _ = w.rollback();
+                    return Err(internal(e));
+                }
+            };
+        }
         // Every answer is a record: a refusal decided before the git checks too (no base, no
         // manifest: it is never the PR's pin).
         let mut payload = match &event {
@@ -8834,6 +8917,33 @@ impl Door {
         // The answer's verdict (Issue 512): `unavailable` is no refusal, and the pause of two
         // refusals in a row does not count it; `result` stays the acceptance result.
         payload["verdict"] = json!(verdict);
+        if asked_back {
+            // The newest command's and message's ids when the worker was first asked at this
+            // head: a review command or a report of the worker after them is its turn.
+            let at: rusqlite::Result<(i64, i64)> = w.conn().query_row(
+                "SELECT coalesce(min(json_extract(payload_json, '$.review_round_asked')),
+                                 (SELECT coalesce(max(id), 0) FROM commands)),
+                        coalesce(min(json_extract(payload_json, '$.review_round_asked_msg')),
+                                 (SELECT coalesce(max(id), 0) FROM messages)) FROM events
+                  WHERE kind = 'acceptance_gate'
+                   AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+                   AND json_extract(payload_json, '$.pr') = ?2
+                   AND json_extract(payload_json, '$.head') = ?3
+                   AND json_extract(payload_json, '$.review_round_asked') IS NOT NULL",
+                params![repo, pr, head],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            );
+            match at {
+                Ok((at, msg)) => {
+                    payload["review_round_asked"] = json!(at.max(1));
+                    payload["review_round_asked_msg"] = json!(msg);
+                }
+                Err(e) => {
+                    let _ = w.rollback();
+                    return Err(internal(e));
+                }
+            }
+        }
         if let Some(v) = &event {
             if let Some(m) = &v.manifest_commit {
                 payload["manifest_commit"] = json!(m);
@@ -9041,7 +9151,10 @@ impl Door {
                 }
             }
         }
-        if let Some(t) = now.task.as_deref().filter(|_| range.is_some() && !waits)
+        if let Some(t) = now
+            .task
+            .as_deref()
+            .filter(|_| range.is_some() && !waits && !asked_back)
             && (!allow || !stop_edited.is_empty() || !stop_lists.is_empty())
         {
             let stop = super::belt::GateStop {
@@ -9085,7 +9198,7 @@ impl Door {
         // An allowance of a head refused before: its gate stop is withdrawn with this verdict, and
         // its tests stop too when no edited test is reported any more. Issue 1663: a refusal that
         // waits by itself withdraws the gate stop too, whose reason it no longer gives.
-        if (allow || waits)
+        if (allow || waits || asked_back)
             && range.is_some()
             && let Err(e) = super::belt::gate_allowed(
                 w,
