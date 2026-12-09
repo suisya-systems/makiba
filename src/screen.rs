@@ -51,7 +51,7 @@ pub const PLACE_ORDER: [&str; 7] = [
 ];
 
 /// The anomaly rules the screen has words for, and so the kinds a fixed sentence may name.
-const RULES: [(&str, &str); 11] = [
+const RULES: [(&str, &str); 12] = [
     ("no_status", "fail.silent"),
     ("gone", "fail.gone"),
     ("error", "fail.error"),
@@ -63,6 +63,7 @@ const RULES: [(&str, &str); 11] = [
     ("secretary_still", "fail.secretary_still"),
     ("binary_replaced", "fail.replaced"),
     ("holding_unreadable", "fail.unreadable_folder"),
+    ("unasked_question", "fail.unasked_question"),
 ];
 
 fn n(v: impl ToString) -> (&'static str, String) {
@@ -1814,7 +1815,8 @@ fn failures(c: &Ctx) -> (Value, Value) {
             str_of(&a["task_id"]).map(String::from),
             a["since"].clone(),
             a["notice"].clone(),
-            Value::Null,
+            // Issue 1774: an unasked question shows its first line; other rules have none.
+            a["question"].clone(),
             c.anomaly_words(&rule),
         ));
     }
@@ -1952,6 +1954,15 @@ fn failures(c: &Ctx) -> (Value, Value) {
                 "age_s": c.age_s(&since), "controls": controls, "row": three,
             });
             add_words(&mut row, own, &original);
+            // Issue 1774: an unasked question's row names the secretary's turn beside its
+            // question (the reason).
+            if kind == "unasked_question"
+                && let Some(a) = arr(&st["anomalies"]).iter().find(|a| {
+                    a["rule"] == kind.as_str() && a["since"] == since && a["question"] == reason
+                })
+            {
+                row["turn"] = a["turn"].clone();
+            }
             (group, -since_ms, row)
         })
         .collect();

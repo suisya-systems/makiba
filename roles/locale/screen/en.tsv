@@ -131,6 +131,7 @@ fail.secretary_gone	The secretary's terminal is gone
 fail.secretary_still	The secretary has not moved
 fail.replaced	runs a copy other than the one installed
 fail.unreadable_folder	cannot read a folder of files it is deleting
+fail.unasked_question	The secretary asked you something with no question card
 who.nobody	Nobody is on it
 who.no_sign	No sign that anyone is on it
 who.secretary	With the secretary

@@ -962,10 +962,17 @@ fn anomalies(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
             .as_object_mut()
             .and_then(|m| m.remove("suppressed"))
             .is_some();
+        // Issue 1774: what an unasked question shows is no part of its subject.
+        let about = subject
+            .as_object_mut()
+            .and_then(|m| m.remove("about"))
+            .unwrap_or_default();
         open.retain(|(s, _, _)| *s != subject);
         if e["kind"] == "anomaly_raised" {
             let entry = json!({"task_id": subject["task_id"], "rule": subject["rule"],
-                               "since": e["occurred_at"]});
+                               "since": e["occurred_at"], "turn": about["turn"],
+                               "turn_ended_at": about["ended_at"],
+                               "question": about["question"]});
             let told = e["id"].as_i64().filter(|_| !suppressed);
             open.push((subject, entry, told));
         }

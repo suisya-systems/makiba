@@ -56,6 +56,7 @@ pub mod suite;
 mod tick;
 pub mod translate;
 mod triage;
+pub mod unasked;
 pub use project::hosts_of;
 pub use push::sync_request;
 pub use triage::owner_repo_from_url;
@@ -559,6 +560,14 @@ fn serve_until(
     // `makiba up` asks for the secretary (Issue 43), read once, at start; renewals and relaunches
     // (Issue 46) run whatever it says.
     let mut secretary = secretary::Secretary::from_env(dir);
+    // Issue 1774: each secretary turn's final words, read once, for `unasked_question`.
+    let mut secretary_turns = unasked::SecretaryTurns::new(
+        dir,
+        &std::env::var(door::LAUNCH_AGENT_ENV)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "claude_code".into()),
+    );
     let mut dialogs = dialogs::Dialogs::new();
     let mut prompts = prompts::Prompts::new();
     // Issue 1223: no launch is failed before the loop has said what is written.
@@ -741,6 +750,11 @@ fn serve_until(
             clock.time("merge", || {
                 if let Err(e) = merge.pass(&w) {
                     eprintln!("makibad: merge: {e}");
+                }
+            });
+            clock.time("secretary_turns", || {
+                if let Err(e) = secretary_turns.pass(&w) {
+                    eprintln!("makibad: secretary turns: {e}");
                 }
             });
             clock.time("anomalies", || {
