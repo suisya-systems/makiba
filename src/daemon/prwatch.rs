@@ -1856,6 +1856,15 @@ fn tell_to_go_on(w: &StateWriter, d: &Done, task: &str) -> Result<bool> {
     Ok(due)
 }
 
+/// Issue 1803: whether the one failed check of the result is `acceptance`: the secretary's own
+/// case (skills/pull-request, "Failed only in `acceptance`"), which the worker is not sent for.
+fn acceptance_only(outcome: &Outcome, d: &Done) -> bool {
+    let one = matches!(outcome, Outcome::Concluded(s, _) if s.fail_count == 1);
+    let excerpt = d.excerpt.as_deref().unwrap_or("");
+    one && (excerpt.contains("Failed job `acceptance`")
+        || excerpt.contains("Failed check `acceptance`"))
+}
+
 /// Issue 1803: the failed CI's notice `body` (the failed jobs' links and the log's excerpt) to the
 /// worker of `task`, whose run is at work, in review, queued or suspended (it reads the notice
 /// when it resumes) and not held (`auto_refused::HELD`): it finds the cause. Whether a rerun of a flaky job is worth it stays the secretary's: `makibad`
@@ -1982,7 +1991,9 @@ fn record_result(
         // Issue 1803: any other failed head reaches the worker with the same links and log, unless
         // the run was woken with this notice just now.
         let sent = match failed_task {
-            Some(task) if !lone_test_commit && !woke => tell_the_failure(w, task, &body, d)?,
+            Some(task) if !lone_test_commit && !woke && !acceptance_only(&d.outcome, d) => {
+                tell_the_failure(w, task, &body, d)?
+            }
             _ => false,
         };
         // The sentence goes before the log's excerpt, which is data.
