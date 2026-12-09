@@ -2130,7 +2130,19 @@ fn record_result(
                 .unwrap_or(false),
             _ => false,
         };
-        if current && let Some(task) = &task {
+        // A request for this head that already exists, in any state, stands as it is: it keeps
+        // its reason and order, and one withdrawn is not made again.
+        let asked: bool = current
+            && w.conn().query_row(
+                "SELECT EXISTS (SELECT 1 FROM pending WHERE kind = 'merge'
+                   AND json_extract(context_json, '$.hand') = 1
+                   AND lower(json_extract(context_json, '$.repo')) = lower(?1)
+                   AND json_extract(context_json, '$.pr') = ?2
+                   AND lower(json_extract(context_json, '$.head')) = lower(?3))",
+                params![d.repo, d.pr, d.head],
+                |r| r.get(0),
+            )?;
+        if current && !asked && let Some(task) = &task {
             if super::auto_merge::ordinary_hold(w.conn(), task)?.is_none() {
                 w.append_event(&NewEvent {
                     kind: "merge_held",
