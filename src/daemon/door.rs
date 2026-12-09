@@ -11443,6 +11443,22 @@ fn merge_hold(
         let for_person = super::auto_merge::person_hold(w.conn(), &task)?;
         let Some(hold) = standing else {
             if let Some((_, id)) = for_person {
+                // An entry answered no keeps its hold: neither an answer nor a withdrawal of it
+                // is taken any more, so only a new question ends the hold before a landing.
+                let answered: bool = w.conn().query_row(
+                    "SELECT status = 'answered' FROM pending WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                if answered {
+                    return Ok(Err(refuse(
+                        ErrorKind::Denied,
+                        format!(
+                            "{named} stays held: the person answered no to pending entry {id}; nothing was recorded"
+                        ),
+                        "to ask again, hold it for the person with a new question (merge, action hold, for_person true), whose yes lifts it; a landing or the run's close also ends it",
+                    )));
+                }
                 return Ok(Err(refuse(
                     ErrorKind::Denied,
                     format!(
