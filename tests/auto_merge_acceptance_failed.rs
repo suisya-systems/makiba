@@ -311,7 +311,10 @@ fn the_skill_does_not_have_the_secretary_ask_for_it() {
         !bullet.contains("mcp__makiba__merge `request`"),
         "the skill still has the secretary call merge for it: {bullet}"
     );
-    assert!(bullet.contains("`makibad` asks for the merge of that head itself"));
+    assert!(
+        !bullet.contains("`makibad` asks for the merge of that head itself"),
+        "the skill still says that makibad asks for it: {bullet}"
+    );
     assert!(
         !text.contains("the two requests"),
         "the list of the secretary's own requests still counts this one"
