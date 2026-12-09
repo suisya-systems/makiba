@@ -8415,7 +8415,7 @@ esac"#,
     }
 
     /// A pull request retargeted while it waited: the base the membership read shows now, not the
-    /// one the dequeue read, is the base the notice names.
+    /// one the dequeue read, is the base the notice and makibad's update name.
     #[test]
     fn a_pull_request_retargeted_while_it_waited_is_told_to_update_with_its_own_base() {
         let (_dir, w) = org();
@@ -8469,9 +8469,12 @@ esac"#,
         assert_eq!(last_readiness(&w)["pr_base"], "release");
         let told = last_notice(&w);
         assert!(
-            told.contains("call update with task t3 and base release"),
+            told.contains("makibad is updating it with release"),
             "{told}"
         );
+        let updates = update_commands(&w);
+        assert_eq!(updates.len(), 1, "{updates:?}");
+        assert_eq!(updates[0].3["base"], "release", "{updates:?}");
     }
 
     /// A stay queued outside makibad, taken out with the switch on, of a completed run more than a
@@ -8861,10 +8864,34 @@ esac"#,
         serde_json::from_str(&p).unwrap()
     }
 
-    /// The narrowing of 2026-11-28: the end of a wait writes the closing record and one notice
-    /// naming the update to run with the pull request's own base, and no `update` command.
+    /// The `update` commands, oldest first: (id, actor, status, args).
+    fn update_commands(w: &StateWriter) -> Vec<(i64, String, String, Value)> {
+        let mut st = w
+            .conn()
+            .prepare(
+                "SELECT id, actor, status, args_json FROM commands WHERE verb = 'update'
+                 ORDER BY id",
+            )
+            .unwrap();
+        st.query_map([], |r| {
+            let args: String = r.get(3)?;
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                serde_json::from_str(&args).unwrap(),
+            ))
+        })
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap()
+    }
+
+    /// Issue 1807: the end of a wait of a run with a code worktree writes the closing record, one
+    /// `update` command of makibad's own with the pull request's own base, named by the record,
+    /// and one notice saying makibad is updating it; ended once, the wait writes no second one.
     #[test]
-    fn a_wait_ends_with_a_notice_naming_the_update_and_no_command() {
+    fn a_wait_ends_with_makibads_own_update_named_by_its_record() {
         let (_dir, w) = org();
         let head = "b".repeat(40);
         waiting_run(&w, "t2", 8, &head);
@@ -8872,34 +8899,160 @@ esac"#,
         let waits = open_waits(w.conn(), None).unwrap();
         assert_eq!(waits.len(), 1);
         assert!(end_wait(&w, &waits[0], &[(2, "merged")], "release").unwrap());
-        let commands = count(
-            &w,
-            "SELECT count(*) FROM commands WHERE verb = 'update'",
-            [],
-        )
-        .unwrap();
-        assert_eq!(commands, 0, "makibad writes no update");
         assert!(
             open_waits(w.conn(), None).unwrap().is_empty(),
             "the wait ended"
         );
         let closing = last_readiness(&w);
+        let record = newest_readiness(w.conn(), "o/p", 8, &head)
+            .unwrap()
+            .unwrap();
         assert_eq!(closing["waiting"], false, "{closing}");
-        assert_eq!(closing["command"], Value::Null, "{closing}");
         assert_eq!(closing["pr_base"], "release", "{closing}");
         assert_eq!(
             closing["left"],
             json!([{"pr": 2, "how": "merged"}]),
             "{closing}"
         );
+        let updates = update_commands(&w);
+        assert_eq!(updates.len(), 1, "one update: {updates:?}");
+        let (id, actor, status, args) = &updates[0];
+        assert_eq!(actor, "makibad", "{updates:?}");
+        assert_eq!(status, "accepted", "{updates:?}");
+        assert_eq!(
+            *args,
+            json!({"task": "t2", "base": "release", "repo": "o/p", "pr": 8, "head": head,
+                   "readiness": record.id}),
+            "{updates:?}"
+        );
+        assert_eq!(closing["command"], json!(id), "{closing}");
         let told = last_notice(&w);
         assert!(
-            told.contains("call update with task t2 and base release"),
+            told.contains(&format!(
+                "makibad is updating it with release (update command {id})"
+            )),
             "{told}"
         );
+        assert!(!told.contains("call update with"), "{told}");
         assert!(told.contains("#2 merged"), "{told}");
-        // Not ended twice.
+        // Not ended twice, and no second update.
         assert!(!end_wait(&w, &waits[0], &[(2, "merged")], "release").unwrap());
+        assert_eq!(update_commands(&w).len(), 1);
+    }
+
+    /// Issue 1807: an update of the task already running keeps the wait open and writes no second
+    /// update; once it is done (merging nothing), the wait ends with exactly one update of its own.
+    #[test]
+    fn a_running_update_is_not_doubled_by_the_end_of_a_wait() {
+        let (_dir, w) = org();
+        let head = "c".repeat(40);
+        waiting_run(&w, "t11", 17, &head);
+        unmergeable_wait(&w, "t11", "o/p", 17, &head, 0, &[], Some("main")).unwrap();
+        w.conn()
+            .execute(
+                "INSERT INTO commands (actor, verb, args_json) VALUES ('secretary', 'update', ?1)",
+                [json!({"task": "t11", "base": "main"}).to_string()],
+            )
+            .unwrap();
+        let running = w.conn().last_insert_rowid();
+        let waits = open_waits(w.conn(), None).unwrap();
+        assert!(!end_wait(&w, &waits[0], &[], "main").unwrap());
+        assert_eq!(update_commands(&w).len(), 1, "no second update");
+        assert_eq!(open_waits(w.conn(), None).unwrap().len(), 1, "still open");
+        w.conn()
+            .execute(
+                "UPDATE commands SET status = 'done' WHERE id = ?1",
+                [running],
+            )
+            .unwrap();
+        assert!(end_wait(&w, &waits[0], &[], "main").unwrap());
+        let updates = update_commands(&w);
+        assert_eq!(updates.len(), 2, "{updates:?}");
+        assert_eq!(updates[1].1, "makibad", "{updates:?}");
+        assert_eq!(updates[1].2, "accepted", "{updates:?}");
+    }
+
+    /// Issue 1807: makibad's own update named by the closing record releases the wait when it
+    /// merged nothing, even when its `received_at` reads earlier than the record's `occurred_at`
+    /// (a wall clock stepped back); it has no `command_received`.
+    #[test]
+    fn makibads_own_update_releases_the_wait_across_a_clock_step() {
+        let (_dir, w) = org();
+        let head = "d".repeat(40);
+        waiting_run(&w, "t12", 18, &head);
+        unmergeable_wait(&w, "t12", "o/p", 18, &head, 0, &[], Some("main")).unwrap();
+        let waits = open_waits(w.conn(), None).unwrap();
+        assert!(end_wait(&w, &waits[0], &[], "main").unwrap());
+        let record = newest_readiness(w.conn(), "o/p", 18, &head)
+            .unwrap()
+            .unwrap();
+        w.conn()
+            .execute(
+                "UPDATE events SET occurred_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+1 hour')
+                 WHERE id = ?1",
+                [record.id],
+            )
+            .unwrap();
+        let released = |w: &StateWriter| wait_released(w.conn(), "t12", record.id, &head).unwrap();
+        assert!(!released(&w), "its update is not done yet");
+        w.conn()
+            .execute(
+                "UPDATE commands SET status = 'done' WHERE verb = 'update' AND actor = 'makibad'",
+                [],
+            )
+            .unwrap();
+        assert!(released(&w), "its own update merged nothing");
+    }
+
+    /// Issue 1807: the notice of makibad's dequeue says makibad updates the branch itself when the
+    /// run has a code worktree, with entries ahead or none; a run with none is told as before.
+    #[test]
+    fn the_dequeue_notice_says_who_updates_the_branch() {
+        let (_dir, w) = org();
+        let head = "e".repeat(40);
+        waiting_run(&w, "t13", 19, &head);
+        w.upsert_run(&crate::db::writer::RunUpsert {
+            task_id: "t14",
+            project_slug: "p",
+            title: Some("T"),
+            status: Some("review"),
+            ..Default::default()
+        })
+        .unwrap();
+        register(&w, "pr_opened", "t14", "o/p", 20, &head).unwrap();
+        let told = |task: &str, pr: i64, ahead: &[i64]| -> String {
+            super::super::door::merge_dequeued_unmergeable(
+                &w, task, "o/p", pr, &head, None, ahead, "main",
+            )
+            .unwrap();
+            last_notice(&w)
+        };
+        let n = told("t13", 19, &[2]);
+        assert!(
+            n.contains("It waits for #2 to land or leave the queue, then makibad updates the branch with main itself."),
+            "{n}"
+        );
+        assert!(
+            n.contains("Do not queue it or call update meanwhile."),
+            "{n}"
+        );
+        assert!(!n.contains("does not update it itself"), "{n}");
+        let n = told("t13", 19, &[]);
+        assert!(
+            n.contains("once GitHub shows it out of the queue, makibad updates the branch with main itself."),
+            "{n}"
+        );
+        assert!(!n.contains("does not update it itself"), "{n}");
+        let n = told("t14", 20, &[2]);
+        assert!(
+            n.contains("It waits for #2 to land or leave the queue, then tells you to update the branch with main; makibad does not update it itself. Do not queue it meanwhile."),
+            "{n}"
+        );
+        let n = told("t14", 20, &[]);
+        assert!(
+            n.contains("once GitHub shows it out of the queue, makibad tells you to update the branch with main; makibad does not update it itself. Do not queue it meanwhile."),
+            "{n}"
+        );
     }
 
     /// A run without a code worktree cannot run `update`: the notice says how to have the head
@@ -8927,6 +9080,10 @@ esac"#,
             "{told}"
         );
         assert!(!told.contains("call update"), "{told}");
+        assert!(
+            update_commands(&w).is_empty(),
+            "no update without a worktree"
+        );
     }
 
     /// Rule 5's case (queue-ready.md): the closing record of a wait is judged again after the
