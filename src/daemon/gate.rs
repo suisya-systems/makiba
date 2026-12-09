@@ -1203,6 +1203,39 @@ pub fn after_review(
     read: &str,
     head: &str,
 ) -> Result<(Vec<String>, Vec<String>), Reject> {
+    after(repo, base, read, head, false)
+}
+
+/// As `after_review`, the reading that carries a passed diff review (Issue 1849): a merge of the
+/// base that resolved conflicts counts as a merge too when nothing else is in it: every path that
+/// git merged by itself is as `git merge-tree --write-tree` made it, every conflicted path differs
+/// from merge-tree's file only inside its conflict markers, and no differing path is under a
+/// path the branch declares (`find_manifest`). A person's approval is never carried this way.
+pub fn after_review_resolved(
+    repo: &Path,
+    base: &str,
+    read: &str,
+    head: &str,
+) -> Result<(Vec<String>, Vec<String>), Reject> {
+    after(repo, base, read, head, true)
+}
+
+fn after(
+    repo: &Path,
+    base: &str,
+    read: &str,
+    head: &str,
+    resolved: bool,
+) -> Result<(Vec<String>, Vec<String>), Reject> {
+    let declared = if resolved {
+        Some(
+            find_manifest(repo, base, head)?
+                .map(|(_, paths)| paths)
+                .unwrap_or_default(),
+        )
+    } else {
+        None
+    };
     let range = if git_ok(
         repo,
         &[
@@ -1236,15 +1269,22 @@ pub fn after_review(
             continue;
         };
         all.push(c.to_string());
-        if !clean_base_merge(repo, base, c, parents)? {
+        if !clean_base_merge(repo, base, c, parents, declared.as_deref())? {
             not_merges.push(c.to_string());
         }
     }
     Ok((all, not_merges))
 }
 
-/// Commit `c` with `parents` merges the base in and resolves nothing (see `after_review`).
-fn clean_base_merge(repo: &Path, base: &str, c: &str, parents: &[&str]) -> Result<bool, Reject> {
+/// Commit `c` with `parents` merges the base in and resolves nothing (see `after_review`); with
+/// `declared` given, or resolves only its conflicts (see `after_review_resolved`).
+fn clean_base_merge(
+    repo: &Path,
+    base: &str,
+    c: &str,
+    parents: &[&str],
+    declared: Option<&[String]>,
+) -> Result<bool, Reject> {
     let [p1, p2] = parents else {
         return Ok(false);
     };
@@ -1263,12 +1303,186 @@ fn clean_base_merge(repo: &Path, base: &str, c: &str, parents: &[&str]) -> Resul
     match out.status.code() {
         Some(0) => {}
         // A conflict: the commit resolved one.
-        Some(1) => return Ok(false),
+        Some(1) => {
+            return match declared {
+                Some(declared) => resolves_only(repo, p1, p2, c, declared),
+                None => Ok(false),
+            };
+        }
         _ => return reject(format!("git merge-tree failed for {p1} {p2}")),
     }
     let made = String::from_utf8_lossy(&out.stdout);
     let tree = git(repo, &["rev-parse", &format!("{c}^{{tree}}")])?;
     Ok(made.lines().next().map(str::trim) == Some(tree.trim()))
+}
+
+/// Issue 1849: the merge `c` of `p1` and `p2`, which git cannot merge by itself, holds nothing but
+/// the resolution of their conflicts: (1) every path where `c`'s tree differs from the tree
+/// `git merge-tree --write-tree` makes is one merge-tree names in conflict; (2) every path it names
+/// in conflict, whether `c` changed it or not, is under no path of `declared`, is a file at both
+/// trees with the same mode, held no marker-like line at either parent, holds none at `c`, and
+/// keeps merge-tree's version outside its conflict regions (`inside_markers`). A conflict with no
+/// markers (a file deleted on one side, a binary, a rename) is not resolved this way.
+fn resolves_only(
+    repo: &Path,
+    p1: &str,
+    p2: &str,
+    c: &str,
+    declared: &[String],
+) -> Result<bool, Reject> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "-c",
+            HOOKS_OFF,
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "-z",
+        ])
+        .args([p1, p2])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| Reject(format!("cannot run git: {e}")))?;
+    if out.status.code() != Some(1) {
+        return reject(format!("git merge-tree failed for {p1} {p2}"));
+    }
+    // The tree, then the conflicted names up to an empty field, then the messages.
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut fields = text.split('\0');
+    let made = fields.next().unwrap_or_default().trim().to_string();
+    let conflicted: Vec<&str> = fields.take_while(|f| !f.is_empty()).collect();
+    if made.is_empty() {
+        return reject(format!("git merge-tree wrote no tree for {p1} {p2}"));
+    }
+    let changed = git(
+        repo,
+        &[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            "--no-renames",
+            "--no-ext-diff",
+            // A submodule set `ignore = all` must not hide its own change.
+            "--ignore-submodules=none",
+            &made,
+            &format!("{c}^{{tree}}"),
+        ],
+    )?;
+    // (1) Every path git merged by itself is as merge-tree wrote it.
+    if changed
+        .split('\0')
+        .any(|p| !p.is_empty() && !conflicted.contains(&p))
+    {
+        return Ok(false);
+    }
+    // (2) Every conflicted path, changed by the merge commit or not, is a text conflict inside
+    // git's own markers, resolved and kept as merge-tree wrote it outside them.
+    let resolved_tree = format!("{c}^{{tree}}");
+    for path in &conflicted {
+        if declared.iter().any(|d| under(path, d)) {
+            return Ok(false);
+        }
+        let entry = |t: &str| -> Result<Option<(String, String)>, Reject> {
+            let line = git(
+                repo,
+                &["ls-tree", "-z", t, "--", &format!(":(literal){path}")],
+            )?;
+            let meta = line.split('\t').next().unwrap_or_default();
+            let f: Vec<&str> = meta.split_whitespace().collect();
+            Ok(match f[..] {
+                [mode, "blob", id] => Some((mode.to_string(), id.to_string())),
+                _ => None,
+            })
+        };
+        let (Some((m1, b1)), Some((m2, b2))) = (entry(&made)?, entry(&resolved_tree)?) else {
+            return Ok(false);
+        };
+        if m1 != m2 {
+            return Ok(false);
+        }
+        // A marker-like line a parent already held would read as git's own: not this way.
+        for p in [p1, p2] {
+            if let Some((_, b)) = entry(p)?
+                && has_marker_line(&blob(repo, &b)?)
+            {
+                return Ok(false);
+            }
+        }
+        let resolved = blob(repo, &b2)?;
+        if has_marker_line(&resolved) || !inside_markers(&blob(repo, &b1)?, &resolved) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// A line that starts as a conflict marker of git's (`<<<<<<<` or `>>>>>>>`).
+fn has_marker_line(bytes: &[u8]) -> bool {
+    bytes
+        .split(|b| *b == b'\n')
+        .any(|l| l.starts_with(b"<<<<<<<") || l.starts_with(b">>>>>>>"))
+}
+
+/// `resolved` keeps every line of `made` outside its conflict regions (`<<<<<<<` to `>>>>>>>`,
+/// markers included), byte for byte and in order, and holds anything in place of each region
+/// (Issue 1849). A `made` with no closed region, or with a region left open, is not.
+fn inside_markers(made: &[u8], resolved: &[u8]) -> bool {
+    // The lines outside the regions: before the first, between two, after the last.
+    let mut outside: Vec<Vec<&[u8]>> = vec![Vec::new()];
+    let mut open = false;
+    for line in made.split_inclusive(|b| *b == b'\n') {
+        if !open && line.starts_with(b"<<<<<<<") {
+            open = true;
+        } else if open && line.starts_with(b">>>>>>>") {
+            open = false;
+            outside.push(Vec::new());
+        } else if !open {
+            outside.last_mut().expect("never empty").push(line);
+        }
+    }
+    if open || outside.len() < 2 {
+        return false;
+    }
+    let lines: Vec<&[u8]> = resolved.split_inclusive(|b| *b == b'\n').collect();
+    let (first, last) = (&outside[0], &outside[outside.len() - 1]);
+    if first.len() + last.len() > lines.len()
+        || lines[..first.len()] != first[..]
+        || lines[lines.len() - last.len()..] != last[..]
+    {
+        return false;
+    }
+    // Each segment between two regions, in order, between the two ends.
+    let end = lines.len() - last.len();
+    let mut at = first.len();
+    for seg in &outside[1..outside.len() - 1] {
+        let found = (at..=end.saturating_sub(seg.len()))
+            .find(|&i| i + seg.len() <= end && lines[i..i + seg.len()] == seg[..]);
+        match found {
+            Some(i) => at = i + seg.len(),
+            None => return false,
+        }
+    }
+    true
+}
+
+/// The bytes of blob `id`.
+fn blob(repo: &Path, id: &str) -> Result<Vec<u8>, Reject> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["-c", HOOKS_OFF, "cat-file", "blob", id])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| Reject(format!("cannot run git: {e}")))?;
+    if !out.status.success() {
+        return reject(format!("git cat-file failed for {id}"));
+    }
+    Ok(out.stdout)
 }
 
 // ---- GitHub --------------------------------------------------------------------------------------

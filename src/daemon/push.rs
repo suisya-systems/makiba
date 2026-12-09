@@ -1247,8 +1247,8 @@ fn not_test_commit(
 
 /// Issue 1780: why the fix `m` a done report names may not go to origin on the review of
 /// `reviewed`, or `None`: the worktree's branch at `head` must hold it, and the review must carry
-/// to it as the gate carries one (`m` is `reviewed`, or descends from it with only clean merges of
-/// the base after it, `gate::after_review`).
+/// to it as the gate carries one (`m` is `reviewed`, or descends from it with only merges of the
+/// base after it, clean or resolving only their conflicts, `gate::after_review_resolved`).
 fn not_reviewed(
     dir: &Path,
     base: &str,
@@ -1268,7 +1268,8 @@ fn not_reviewed(
     if !gate::descends(dir, reviewed, m) {
         return Ok(Some(format!("it does not descend from {read}")));
     }
-    let (_, others) = gate::after_review(dir, base, reviewed, m).map_err(|e| e.0)?;
+    // Issue 1849: a merge of the base that resolved only its conflicts keeps the review too.
+    let (_, others) = gate::after_review_resolved(dir, base, reviewed, m).map_err(|e| e.0)?;
     Ok((!others.is_empty()).then(|| {
         format!(
             "{} after {read}, are not clean merges of the base: a diff round must read them",

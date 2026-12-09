@@ -7,8 +7,9 @@
 //! - A Blocker (the done report refused, or a passed round with one), a Major, no review record and
 //!   a yes awaited (a design entry, a design-first task, a test-edit entry added before the push
 //!   starts) are not pushed, and the secretary is told why; so is a push of the task under way.
-//! - A clean merge of the moved base into the reviewed head is pushed; a merge that resolved a
-//!   conflict, and a commit after the review, are not.
+//! - A clean merge of the moved base into the reviewed head is pushed, and so is one that only
+//!   resolved its conflict (Issue 1849); a merge that holds more than its resolution, and a commit
+//!   after the review, are not.
 //! - The push is never forced: a branch that moved at origin keeps its head.
 //! - The prompts no longer tell the secretary to push what the worker reports done.
 //!
@@ -716,6 +717,34 @@ fn a_clean_merge_of_the_base_into_the_reviewed_head_is_pushed() {
     o.assert_pushed_by_makibad(&a, &c);
 }
 
+/// Issue 1849: a merge of the base that resolves its conflict and holds nothing else keeps the
+/// review, so makibad pushes it as it pushes a clean merge.
+#[test]
+fn a_conflict_resolved_alone_is_pushed() {
+    let mut o = org("resolved");
+    let a = o.commit("file.txt", "one\n");
+    o.opened(&a);
+    let b = o.commit("file.txt", "two\n");
+    o.reviewed(&b, 0, 0);
+    // The base changes the same file.
+    commit_in(&o.clone, "main moves", "file.txt", "main\n");
+    git(&o.clone, &["push", "-q", "origin", "main"]);
+    let origin = o.origin.to_string_lossy().into_owned();
+    git(&o.worktree, &["fetch", "-q", &origin, "main"]);
+    let out = git_out(&o.worktree, &["merge", "-q", "--no-edit", "FETCH_HEAD"]);
+    assert!(!out.status.success(), "the merge conflicts");
+    std::fs::write(o.worktree.join("file.txt"), "resolved\n").unwrap();
+    git(&o.worktree, &["add", "file.txt"]);
+    git(&o.worktree, &["commit", "-q", "--no-edit"]);
+    let c = git(&o.worktree, &["rev-parse", "HEAD"]);
+    o.pull_ref_moves_to(&c);
+    o.report_done(&format!("merged origin/main and resolved: {c}."));
+    o.start();
+    assert_eq!(o.own_push_ended(), "done");
+    wait("the fix recorded", || o.recorded().len() == 2);
+    o.assert_pushed_by_makibad(&a, &c);
+}
+
 #[test]
 fn a_conflict_resolved_with_new_content_is_not_pushed() {
     let mut o = org("conflict");
@@ -733,6 +762,9 @@ fn a_conflict_resolved_with_new_content_is_not_pushed() {
     assert!(!out.status.success(), "the merge conflicts");
     std::fs::write(o.worktree.join("file.txt"), "resolved\n").unwrap();
     git(&o.worktree, &["add", "file.txt"]);
+    // Issue 1849: beside the resolution, the merge adds a file of its own.
+    std::fs::write(o.worktree.join("new.txt"), "new\n").unwrap();
+    git(&o.worktree, &["add", "new.txt"]);
     git(&o.worktree, &["commit", "-q", "--no-edit"]);
     let c = git(&o.worktree, &["rev-parse", "HEAD"]);
     o.pull_ref_moves_to(&c);

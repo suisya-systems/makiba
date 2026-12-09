@@ -7622,15 +7622,18 @@ fn gate_review(rows: &GateRows, clone: &Path, base: &str, head: &str, docs: bool
         Some("passed") => "passed",
         _ => "not-established",
     });
+    // Issue 1849: a carry over a resolved merge vouches for no test edit and no refactor claim.
+    let resolved = !r["resolved"].is_null();
     // Issue 1694: the verdict is the round's whose head the state was judged from.
     if r["state"] == json!("passed")
+        && !resolved
         && l["head"] == judged["head"]
         && l["same_checks"] == json!(true)
     {
         r["same_checks"] = json!(true);
     }
     // Issue 1103: the round judged from was asked to check a refactor-only claim.
-    if passed && judged["refactor_claimed"] == json!(true) {
+    if passed && !resolved && judged["refactor_claimed"] == json!(true) {
         r["refactor_claimed"] = json!(true);
     }
     r
@@ -7642,9 +7645,18 @@ fn gate_review(rows: &GateRows, clone: &Path, base: &str, head: &str, docs: bool
 /// the pull request changes); `same_changes` still says whether they are. Not carried, `r` becomes
 /// `stale` and names the commits no review read.
 fn carry(r: &mut Value, clone: &Path, base: &str, rh: &str, head: &str, passed: bool) {
-    let after = super::gate::after_review(clone, base, rh, head);
+    // Issue 1849: also over merges of the base that resolved only their conflicts; those are
+    // named in `resolved`, and nothing the reader alone vouched for is carried over them.
+    let after = super::gate::after_review_resolved(clone, base, rh, head);
     let merges_only = matches!(&after, Ok((_, not_merges)) if not_merges.is_empty());
     let carried = merges_only && passed && super::gate::descends(clone, rh, head);
+    if carried {
+        match super::gate::after_review(clone, base, rh, head) {
+            Ok((_, strict)) if strict.is_empty() => {}
+            Ok((_, strict)) => r["resolved"] = json!(strict),
+            Err(e) => r["resolved"] = json!([e.0]),
+        }
+    }
     let same = carried && super::gate::same_changes(clone, base, rh, head);
     if !carried {
         r["state"] = json!("stale");
@@ -8434,6 +8446,7 @@ impl Door {
                 .is_some_and(|v| v.everyday && !is_no_ci(&v.result))
             && review.as_ref().is_some_and(|rv| {
                 rv["state"] == "passed"
+                    && rv["resolved"].is_null()
                     && rv["findings"]["blocker"].as_i64() == Some(0)
                     && rv["findings"]["major"].as_i64() == Some(0)
             });
