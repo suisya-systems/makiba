@@ -900,7 +900,7 @@ fn finish_open(w: &StateWriter, a: &Attempt, opened: &Opened) -> Result<()> {
                 why.replace('\n', " "),
                 a.branch
             );
-            super::door::notice(w, AGENT_SECRETARY, &a.task, &body)?;
+            super::door::notice_asking(w, AGENT_SECRETARY, &a.task, &body, "record_pr", "pr")?;
         }
         Ok(())
     })
@@ -1865,6 +1865,8 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
         let base = j.base.as_deref().unwrap_or_default();
         // Issue 1642: the notice asks nothing of the secretary, so it waits for another message.
         let mut held = false;
+        // Issue 1800: a push's notice asks for a `pr` record unless it is held.
+        let mut asks_pr = false;
         let body = match outcome {
             Ok(Done::Pushed {
                 head,
@@ -1885,7 +1887,7 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
                      (opened or pushed) and this head.",
                     j.branch, j.task
                 );
-                match check {
+                let told = match check {
                     // Issue 1575: a branch that never had a pull request.
                     None => match branch_pr {
                         None => plain,
@@ -1918,7 +1920,9 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
                         Some(more) if more.is_empty() => plain,
                         Some(more) => format!("{plain} {more}"),
                     },
-                }
+                };
+                asks_pr = !held;
+                told
             }
             Ok(Done::Updated {
                 old,
@@ -2047,7 +2051,11 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
                 )
             }
         };
-        let message = super::door::notice(w, AGENT_SECRETARY, &j.task, &body)?;
+        let message = if asks_pr {
+            super::door::notice_asking(w, AGENT_SECRETARY, &j.task, &body, "record_pr", "pr")?
+        } else {
+            super::door::notice(w, AGENT_SECRETARY, &j.task, &body)?
+        };
         if held {
             super::delivery::hold(w, message)?;
         }
