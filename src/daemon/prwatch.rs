@@ -1860,9 +1860,9 @@ fn tell_to_go_on(w: &StateWriter, d: &Done, task: &str) -> Result<bool> {
 /// case (skills/pull-request, "Failed only in `acceptance`"), which the worker is not sent for.
 fn acceptance_only(outcome: &Outcome, d: &Done) -> bool {
     let one = matches!(outcome, Outcome::Concluded(s, _) if s.fail_count == 1);
-    let excerpt = d.excerpt.as_deref().unwrap_or("");
-    one && (excerpt.contains("Failed job `acceptance`")
-        || excerpt.contains("Failed check `acceptance`"))
+    let excerpt = d.excerpt.as_deref().unwrap_or("").trim_start();
+    one && (excerpt.starts_with("Failed job `acceptance`")
+        || excerpt.starts_with("Failed check `acceptance`"))
 }
 
 /// Issue 1803: the failed CI's notice `body` (the failed jobs' links and the log's excerpt) to the
