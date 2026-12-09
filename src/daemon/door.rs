@@ -1613,14 +1613,19 @@ fn question_key(text: &str) -> String {
 /// same task, or of a run of the same project whose `issue_refs` names an Issue the task's run
 /// names, already decides it: the same question, or the step its answer leads to (its `if_yes`
 /// for a yes, its `if_no` for a no). The refusal names that entry and its answer.
+/// Only the newest answer of a question decides, newest by the door's record of what answered it,
+/// as `language_approval` reads it; a newer answer the person did not give decides nothing. A yes
+/// keeps the question from being asked again only in its own words and of its own run: makibad's
+/// gates read the person's yes to the exact question of the run, which must stay askable.
 fn answered_decides(c: &Connection, task: &str, question: &str) -> Result<(), DoorError> {
     let key = question_key(question);
     let mut q = c
         .prepare(
-            "SELECT p.id, p.question, p.answer, p.context_json, o.task_id FROM pending p
+            "SELECT p.id, p.question, p.answer, p.context_json, o.task_id,
+                    p.answered_by = 'person', o.id = r.id FROM pending p
                JOIN runs o ON o.id = p.run_id
                JOIN runs r ON r.task_id = ?1
-              WHERE p.status = 'answered' AND p.answer IS NOT NULL AND p.answered_by = 'person'
+              WHERE p.kind = 'question' AND p.status = 'answered' AND p.answer IS NOT NULL
                 AND (o.id = r.id
                   OR (o.project_id = r.project_id AND EXISTS (
                         SELECT 1
@@ -1629,7 +1634,12 @@ fn answered_decides(c: &Connection, task: &str, question: &str) -> Result<(), Do
                           JOIN json_each(CASE WHEN json_valid(r.issue_refs)
                                               THEN r.issue_refs ELSE '[]' END) b
                             ON a.value = b.value)))
-              ORDER BY p.id",
+              ORDER BY (SELECT max(c.id) FROM commands c
+                         WHERE c.status IN ('accepted', 'done')
+                           AND (c.verb = 'answer' OR (c.verb = 'pending'
+                                AND json_extract(c.args_json, '$.action') = 'escalate'))
+                           AND json_extract(c.args_json, '$.id') = p.id) DESC NULLS FIRST,
+                       p.id DESC",
         )
         .map_err(internal)?;
     let rows = q
@@ -1640,17 +1650,30 @@ fn answered_decides(c: &Connection, task: &str, question: &str) -> Result<(), Do
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, bool>(5)?,
+                r.get::<_, bool>(6)?,
             ))
         })
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
         .map_err(internal)?;
-    for (id, asked, answer, context, of) in rows {
+    let mut seen = std::collections::HashSet::new();
+    for (id, asked, answer, context, of, by_person, own_run) in rows {
+        let asked_key = question_key(&asked);
+        // Newest first: an older answer of a question already seen is superseded.
+        if !seen.insert(asked_key.clone()) || !by_person {
+            continue;
+        }
         let step = PendingContext::lossy(&context)
             .value()
             .get(format!("if_{answer}"))
             .and_then(Value::as_str)
             .map(question_key);
-        let how = if question_key(&asked) == key {
+        let same = if answer == "yes" {
+            own_run && asked == question
+        } else {
+            asked_key == key
+        };
+        let how = if same {
             "already asked this question"
         } else if step.as_deref() == Some(key.as_str()) {
             "already decided this step"
