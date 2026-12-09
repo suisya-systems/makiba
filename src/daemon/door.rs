@@ -10514,7 +10514,7 @@ fn acceptance_approved(
         crate::spec::AGENT_SECRETARY,
         task,
         &format!(
-            "The person approved pending merge entry {id} ({repo}#{pr} at {}, by {method}): acceptance fails by construction ({}). Post this comment on the pull request exactly as given (write it to a file and post it with --body-file), rerun the failed acceptance job (its failed jobs), record the rerun with mcp__makiba__pr state rerun, and when the CI notice says passed at this head ask merge again with method {method}. The comment:\n{comment}",
+            "The person approved pending merge entry {id} ({repo}#{pr} at {}, by {method}): acceptance fails by construction ({}). Post this comment on the pull request exactly as given (write it to a file and post it with --body-file), rerun the failed acceptance job (its failed jobs; makibad sees the new attempt and watches the head again), and when the CI notice says passed at this head ask merge again with method {method}. The comment:\n{comment}",
             &head[..head.len().min(12)],
             j.failures.join("; ")
         ),
@@ -13164,7 +13164,7 @@ fn tool(v: Verb) -> Value {
             &["id"],
         ),
         Verb::Pr => (
-            "Record that a pull request was opened or a fix pushed, and have makibad watch the CI of that head. A new head replaces the watch of the older one. rerun: after `gh run rerun <run> --failed`, watch the same head again and get a notice of the rerun's result.",
+            "Record that a pull request was opened or a fix pushed, and have makibad watch the CI of that head. A new head replaces the watch of the older one. rerun: accepted, and the same as makibad's own watch of a rerun of the failed jobs, which it sees by itself; a new commit is pushed.",
             Map::from_iter([
                 (
                     "state".into(),
