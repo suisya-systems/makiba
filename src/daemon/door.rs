@@ -8808,7 +8808,9 @@ impl Door {
             && range.is_some()
             && verdict == "review_missing"
             && review.as_ref().is_some_and(|rv| rv["state"] == "stale")
-            && event.is_some()
+            && event
+                .as_ref()
+                .is_some_and(|v| v.result == "passed" || v.result == "no_manifest")
             && edited.is_empty()
             && lists.is_empty()
             && failures.is_empty()
