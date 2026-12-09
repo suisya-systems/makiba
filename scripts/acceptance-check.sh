@@ -702,7 +702,9 @@ while read -r kind t n; do
     fi
     run_py "$work/t" "$t" "$cfg_t" && passed=1
   else
-    run_rs "$work/t" "$n" "the test commit" && [ -n "$(ran)" ] && [ "$(ran)" != 0 ] && passed=1
+    # At least one test passed: `running N tests` counts ignored tests too.
+    run_rs "$work/t" "$n" "the test commit" &&
+      grep -qE '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$work/out" && passed=1
   fi
   if [ -n "$passed" ]; then
     echo "acceptance-check: $t (kept) passes at the test commit (expected)"
