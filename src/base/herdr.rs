@@ -6,7 +6,7 @@
 
 mod events;
 
-use super::version::checked_hello;
+use super::version::checked_hello_with_schema;
 use super::{
     Base, BaseDenies, BaseError, BaseInfo, BlockKind, Detail, EventStream, LaunchSpec, State,
     Status, Terminal, TerminalRef,
@@ -725,16 +725,20 @@ impl Base for Herdr {
     }
 
     fn hello(&self) -> Result<BaseInfo, BaseError> {
-        checked_hello(|| {
-            let result = self.call("hello", json!({"generation": GENERATION}))?;
-            check_generation(&result)?;
-            let version = version_of(&result)
-                .ok_or_else(|| other("hello", "the hello reply carries no version"))?;
-            Ok(BaseInfo {
-                name: self.name().into(),
-                version: version.into(),
-            })
-        })
+        checked_hello_with_schema(
+            || {
+                let result = self.call("hello", json!({"generation": GENERATION}))?;
+                check_generation(&result)?;
+                let version = version_of(&result)
+                    .ok_or_else(|| other("hello", "the hello reply carries no version"))?;
+                Ok(BaseInfo {
+                    name: self.name().into(),
+                    version: version.into(),
+                })
+            },
+            // The running core's own definition, as `hc schema` prints it.
+            || self.call("rpc.discover", json!({})),
+        )
     }
 
     fn launch(&self, spec: &LaunchSpec) -> Result<TerminalRef, BaseError> {

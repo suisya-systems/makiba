@@ -50,7 +50,7 @@ pub const USES: &[Use] = &[
     },
     Use {
         method: "terminal.list",
-        params: &["labels"],
+        params: &["labels", "all"],
         result: &[
             f("terminals[].address", "string"),
             f("terminals[].name", "string"),
@@ -122,6 +122,8 @@ pub const USES: &[Use] = &[
         params: &[],
         result: &[
             f("pid", "integer"),
+            f("live", "integer"),
+            f("finished", "integer"),
             f("holders[].pid", "integer"),
             f("holders[].current", "boolean"),
             f("holders[].terminals", "integer"),
