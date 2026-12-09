@@ -19,7 +19,8 @@
 //!   needs no judgment when `makibad` answered it (its own design approval) or it is a yes to a
 //!   hold.
 //! - `stop_unanswered`: the run's newest `worker_reported` says `blocked`, with no pending entry
-//!   of the run created since and no message to its worker since.
+//!   of the run numbered after its `pending_max` (a report written before that field: created
+//!   since, by the clock) and no message to its worker since, by event order.
 
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -109,9 +110,16 @@ pub fn read(conn: &Connection) -> rusqlite::Result<Vec<Duty>> {
                     }
                 }
                 Some("blocked") => {
+                    // An entry numbered after the report's `pending_max` (door.rs `report_saving`);
+                    // a report written before that field by the clock.
                     let met: bool = conn.query_row(
-                        "SELECT EXISTS (SELECT 1 FROM pending WHERE run_id = ?1
-                                          AND julianday(created_at) >= julianday(?2))
+                        "SELECT EXISTS (
+                                  SELECT 1 FROM pending p, events r
+                                  WHERE r.id = ?4 AND p.run_id = ?1
+                                    AND CASE WHEN json_extract(r.payload_json, '$.pending_max')
+                                                  IS NOT NULL
+                                             THEN p.id > json_extract(r.payload_json, '$.pending_max')
+                                             ELSE julianday(p.created_at) >= julianday(?2) END)
                              OR EXISTS (SELECT 1 FROM messages WHERE recipient = ?3
                                           AND event_id > ?4)",
                         params![run, at, worker, event],
