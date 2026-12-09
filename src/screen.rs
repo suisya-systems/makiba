@@ -1509,7 +1509,7 @@ fn settings_part(c: &Ctx) -> Value {
 fn setting_entry(c: &Ctx, s: &Setting, v: &Value, project: Option<&str>) -> Value {
     let key = s.key;
     let value = &v["value"];
-    let sendable = project.is_none_or(slug_ok);
+    let sendable = project.is_none_or(project_ok);
     let none = value.is_null() || value == "";
     let mut value_words = if !none {
         str_of(value).map_or_else(|| value.to_string(), String::from)
@@ -1566,6 +1566,12 @@ fn setting_entry(c: &Ctx, s: &Setting, v: &Value, project: Option<&str>) -> Valu
            "choices": choices, "confirm": confirm})
 }
 
+/// A project name `config` takes, which is one shell word and never a flag (wider than [`slug_ok`]:
+/// `_shop`).
+fn project_ok(slug: &str) -> bool {
+    crate::daemon::door::plain_name("project", slug).is_ok()
+}
+
 /// The command that sets `key`; `word` is its value as one shell word.
 fn config_line(key: &str, word: &str, project: Option<&str>) -> String {
     let of = project.map_or_else(String::new, |p| format!(" --project {p}"));
@@ -1581,7 +1587,7 @@ fn typed_setting(k: &Value, typed: &str) -> Value {
     };
     let project = str_of(&k["project"]);
     let scope = match project {
-        Some(p) => s.per_project && slug_ok(p),
+        Some(p) => s.per_project && project_ok(p),
         None => !s.per_project && k["project"].is_null(),
     };
     let plain = !typed.starts_with('-') && !typed.chars().any(char::is_control);
