@@ -125,6 +125,28 @@ pub fn read_here() -> Result<Value, String> {
     read(&crate::daemon::state_dir().join("state.db"))
 }
 
+/// Keeps the reads made while it is held from changing a ledger whose writer crashed (Issue 1747):
+/// the last connection to close would write the `state.db-wal` left there into `state.db` and
+/// remove it. This one closes last and does not. `None` with no such file, where the close
+/// removes only what the reads themselves made (Issue 830).
+pub fn leave_wal(path: &Path) -> Option<Connection> {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    std::fs::metadata(wal).ok().filter(|m| m.len() > 0)?;
+    let conn = open(path).ok()?;
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )
+    .ok()?;
+    // A read opens the WAL, which the other connections then do not close last.
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .ok()?;
+    Some(conn)
+}
+
 /// What `makiba doctor` (Issue 1747) reads besides `read`: what the `secretary:` line says, and
 /// the workers' questions nobody answered, each the task and when it was asked.
 pub fn doctor(path: &Path) -> Result<(String, Vec<(String, String)>), String> {

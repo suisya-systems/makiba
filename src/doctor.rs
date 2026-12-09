@@ -319,6 +319,7 @@ fn models(r: &Report, status: &Value) -> Vec<String> {
 
 pub fn main() -> ExitCode {
     let path = crate::daemon::state_dir().join("state.db");
+    let _held = crate::status_local::leave_wal(&path);
     let there = path.try_exists();
     let read = match &there {
         Ok(true) => crate::status_local::read(&path)
