@@ -10463,8 +10463,8 @@ fn no_signature(id: i64) -> DoorError {
 
 /// The person's signed acceptance approval of entry `id` (Issue 592, docs/design/acceptance-
 /// approval.md 4.4 (2)), in the open transaction that consumed the entry: `acceptance_approved`
-/// with the comment the secretary posts (the approval text, `---`, the signature), and one notice
-/// telling the secretary to post it and rerun the failed acceptance job. No attempt: the next
+/// with the comment makibad posts (the approval text, `---`, the signature; `approved_steps`, Issue
+/// 1786, which also reruns the failed jobs), and one notice telling the secretary so. No attempt: the next
 /// request at this head and method lands on it once the rerun passes. The answer.
 #[allow(clippy::too_many_arguments)]
 fn acceptance_approved(
@@ -10513,10 +10513,13 @@ fn acceptance_approved(
         w,
         crate::spec::AGENT_SECRETARY,
         task,
-        &format!(
-            "The person approved pending merge entry {id} ({repo}#{pr} at {}, by {method}): acceptance fails by construction ({}). Post this comment on the pull request exactly as given (write it to a file and post it with --body-file), rerun the failed acceptance job (its failed jobs), record the rerun with mcp__makiba__pr state rerun, and when the CI notice says passed at this head ask merge again with method {method}. The comment:\n{comment}",
-            &head[..head.len().min(12)],
-            j.failures.join("; ")
+        // Issue 1786: makibad posts the comment and reruns the failed jobs itself
+        // (`approved_steps`).
+        &super::approved_steps::approval_notice(
+            id,
+            (repo, pr, head, method),
+            &j.failures,
+            &comment,
         ),
     )?;
     Ok(

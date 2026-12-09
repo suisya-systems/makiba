@@ -7,6 +7,7 @@
 pub mod ahead;
 pub mod anomalies;
 pub mod approval_key_log;
+pub mod approved_steps;
 pub mod attachments;
 pub mod auto_merge;
 pub mod auto_refused;
@@ -603,6 +604,8 @@ fn serve_until(
     let mut auto_merge = auto_merge::AutoMerge::new(own_door, auto_merge::after_from_env())
         // Issue 919: a `ready` record counts only once this process's PR watch wrote or covered it.
         .counting(prwatch.counted());
+    // Issue 1786: the comment and the rerun of the person's acceptance approval.
+    let mut approved_steps = approved_steps::ApprovedSteps::new();
     let mut next_beat = Instant::now() + HEARTBEAT;
     let mut subscribed = false;
     // The subscription is recorded once; a refused write is tried again on the next tick.
@@ -897,6 +900,11 @@ fn serve_until(
             clock.time("auto_merge", || {
                 if let Err(e) = auto_merge.pass(&w) {
                     eprintln!("makibad: auto merge: {e}");
+                }
+            });
+            clock.time("approved_steps", || {
+                if let Err(e) = approved_steps.pass(&w) {
+                    eprintln!("makibad: approved steps: {e}");
                 }
             });
             clock.time("projects", || {

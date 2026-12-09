@@ -56,7 +56,7 @@ For a pull request it follows, `makibad` judges whether the head is ready for th
 
 ## An acceptance approval notice
 
-"The person approved pending merge entry <id> ... Post this comment on the pull request exactly as given ...": write the comment to a file and post it with `gh pr comment <n> --repo <owner>/<name> --body-file <file>`, changing nothing in it. Rerun the failed acceptance job and record the rerun (below). Once CI passed at that head and it can be queued, call merge `request` with the method the notice names; any other method, a new warning, or a second request after an attempt ended asks the person again.
+"The person approved pending merge entry <id> ... makibad posts this comment on the pull request ...": `makibad` posts the comment, reruns the failed jobs at that head and records the rerun itself (src/daemon/approved_steps.rs); do not post or rerun for it. Once CI passed at that head and it can be queued, call merge `request` with the method the notice names; any other method, a new warning, or a second request after an attempt ended asks the person again. "makibad could not post the approval comment" or "... could not rerun the failed jobs ...": tell the person, with the reason it gives.
 
 ## A rerun of failed jobs
 
