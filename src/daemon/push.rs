@@ -1908,6 +1908,19 @@ fn record_head(w: &StateWriter, j: &Job, head: &str, base_merge: bool) -> Result
 /// secretary's. Whether it was told. makibad never writes the run's repository (Issue 241), so
 /// the worker brings the head in itself.
 pub(super) fn tell_worker(w: &StateWriter, task: &str, what: &str) -> Result<bool> {
+    let open = worker_open(w, task)?;
+    if open {
+        let agent = crate::spec::worker_agent_id(task);
+        let body = format!("{what} makibad tells you this in the secretary's place.");
+        super::door::notice(w, &agent, task, &body)?;
+        super::door::sent_back(w, &agent)?;
+    }
+    Ok(open)
+}
+
+/// Whether `tell_worker` would tell the worker of `task` now: its run is open, not parked and
+/// not held after auto mode refused its step.
+pub(super) fn worker_open(w: &StateWriter, task: &str) -> Result<bool> {
     let open: bool = w.conn().query_row(
         &format!(
             "SELECT EXISTS (SELECT 1 FROM runs r WHERE r.task_id = ?1
@@ -1918,12 +1931,6 @@ pub(super) fn tell_worker(w: &StateWriter, task: &str, what: &str) -> Result<boo
         [task],
         |r| r.get(0),
     )?;
-    if open {
-        let agent = crate::spec::worker_agent_id(task);
-        let body = format!("{what} makibad tells you this in the secretary's place.");
-        super::door::notice(w, &agent, task, &body)?;
-        super::door::sent_back(w, &agent)?;
-    }
     Ok(open)
 }
 

@@ -8830,7 +8830,13 @@ impl Door {
                 |r| r.get(0),
             );
             asked_back = match before {
-                Ok(true) => true,
+                Ok(true) => match super::push::worker_open(w, t) {
+                    Ok(open) => open,
+                    Err(e) => {
+                        let _ = w.rollback();
+                        return Err(internal(e));
+                    }
+                },
                 Ok(false) => match super::push::tell_worker(
                     w,
                     t,
