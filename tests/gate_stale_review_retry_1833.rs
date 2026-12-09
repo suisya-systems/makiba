@@ -603,3 +603,37 @@ fn a_stale_head_still_unread_after_a_review_turn_is_a_stop_again() {
     assert_eq!(v["review"]["state"], json!("stale"), "{v}");
     assert_eq!(c.stops().len(), 1, "{:?}", c.stops());
 }
+
+#[test]
+fn a_report_done_without_a_review_makes_a_stale_head_a_stop_again() {
+    if !in_mode(
+        "acceptance",
+        "a_report_done_without_a_review_makes_a_stale_head_a_stop_again",
+    ) {
+        return;
+    }
+    let (c, head) = stale("retry2");
+    c.in_range("acceptance");
+    c.gate_at(7, &head);
+    assert!(c.stops().is_empty());
+    // The worker reports done without having run a diff round.
+    let w = StateWriter::open(&c.db).unwrap();
+    w.conn()
+        .execute(
+            "INSERT INTO events (kind, actor, payload_json) VALUES ('message_sent', 'x', '{}')",
+            [],
+        )
+        .unwrap();
+    let ev = w.conn().last_insert_rowid();
+    w.conn()
+        .execute(
+            "INSERT INTO messages (event_id, sender, recipient, kind, body)
+             VALUES (?1, ?2, 'secretary', 'report_done', 'done')",
+            rusqlite::params![ev, makiba::spec::worker_agent_id("t1")],
+        )
+        .unwrap();
+    drop(w);
+    let v = c.gate_at(7, &head);
+    assert_eq!(v["review"]["state"], json!("stale"), "{v}");
+    assert_eq!(c.stops().len(), 1, "{:?}", c.stops());
+}

@@ -8822,24 +8822,31 @@ impl Door {
         if stale_only && let Some(t) = now.task.as_deref() {
             // The id of the newest command when the worker was asked at this head, if it was:
             // a review turn of the worker since then that left the head unread asks the person.
-            let before: rusqlite::Result<Option<i64>> = w.conn().query_row(
-                "SELECT min(json_extract(payload_json, '$.review_round_asked')) FROM events
+            let before: rusqlite::Result<Option<(i64, i64)>> = w.conn().query_row(
+                "SELECT min(json_extract(payload_json, '$.review_round_asked')),
+                        min(json_extract(payload_json, '$.review_round_asked_msg')) FROM events
                   WHERE kind = 'acceptance_gate'
                    AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
                    AND json_extract(payload_json, '$.pr') = ?2
                    AND json_extract(payload_json, '$.head') = ?3
                    AND json_extract(payload_json, '$.review_round_asked') IS NOT NULL",
                 params![repo, pr, head],
-                |r| r.get(0),
+                |r| {
+                    let a: Option<i64> = r.get(0)?;
+                    let m: Option<i64> = r.get(1)?;
+                    Ok(a.map(|a| (a, m.unwrap_or(0))))
+                },
             );
             asked_back = match before {
-                Ok(Some(asked_at)) => {
+                Ok(Some((asked_at, asked_msg))) => {
                     let turned: rusqlite::Result<bool> = w.conn().query_row(
                         "SELECT EXISTS (SELECT 1 FROM commands WHERE verb = 'review'
                            AND actor = ?1 AND id > ?2 AND status != 'accepted'
                            AND coalesce(json_extract(args_json, '$.kind'),
-                                        json_extract(result_json, '$.result.kind')) = 'diff')",
-                        params![crate::spec::worker_agent_id(t), asked_at],
+                                        json_extract(result_json, '$.result.kind')) = 'diff')
+                         OR EXISTS (SELECT 1 FROM messages WHERE sender = ?1 AND id > ?3
+                           AND kind IN ('report_done', 'report_blocked'))",
+                        params![crate::spec::worker_agent_id(t), asked_at, asked_msg],
                         |r| r.get(0),
                     );
                     match (turned, super::push::worker_open(w, t)) {
@@ -8892,20 +8899,26 @@ impl Door {
         // refusals in a row does not count it; `result` stays the acceptance result.
         payload["verdict"] = json!(verdict);
         if asked_back {
-            // The newest command's id when the worker was first asked at this head.
-            let at: rusqlite::Result<i64> = w.conn().query_row(
+            // The newest command's and message's ids when the worker was first asked at this
+            // head: a review command or a report of the worker after them is its turn.
+            let at: rusqlite::Result<(i64, i64)> = w.conn().query_row(
                 "SELECT coalesce(min(json_extract(payload_json, '$.review_round_asked')),
-                                 (SELECT coalesce(max(id), 0) FROM commands)) FROM events
+                                 (SELECT coalesce(max(id), 0) FROM commands)),
+                        coalesce(min(json_extract(payload_json, '$.review_round_asked_msg')),
+                                 (SELECT coalesce(max(id), 0) FROM messages)) FROM events
                   WHERE kind = 'acceptance_gate'
                    AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
                    AND json_extract(payload_json, '$.pr') = ?2
                    AND json_extract(payload_json, '$.head') = ?3
                    AND json_extract(payload_json, '$.review_round_asked') IS NOT NULL",
                 params![repo, pr, head],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             );
             match at {
-                Ok(at) => payload["review_round_asked"] = json!(at.max(1)),
+                Ok((at, msg)) => {
+                    payload["review_round_asked"] = json!(at.max(1));
+                    payload["review_round_asked_msg"] = json!(msg);
+                }
                 Err(e) => {
                     let _ = w.rollback();
                     return Err(internal(e));
