@@ -432,6 +432,9 @@ phase.early	段階: 初期
 phase.stable	段階: 安定
 unseen.count	あとで見る {n} 件
 unseen.mark	見たことにする
+unseen.about	このプロジェクトの初期の段階で、あなたが見ないまま取り込まれた変更です。
+unseen.why.test_edited	テストのファイルが変わりました
+unseen.why.helper_changed	テストの補助ファイルが変わりました
 asking.question	このリポジトリの作業について、どのくらい確認を求めてほしいですか?
 asking.every	すべての変更で確認する。あなたが「はい」と答えるまで、何もマージしません。
 asking.flagged	必要なときだけ確認する（おすすめ）。CI と makiba の確認を通った変更は自動でマージします。それ以外はあなたに確認し、一部は GitHub であなたがマージします。

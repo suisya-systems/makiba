@@ -720,6 +720,27 @@ fn project_rows(c: &Ctx, ranges: &Value, failures: &Value) -> Value {
     json!(rows)
 }
 
+/// Issue 1765: the pull request's page, built from the repository and the number alone; none when
+/// either does not look like one.
+fn unseen_pr_url(repo: &Value, pr: &Value) -> Option<String> {
+    let repo = str_of(repo)?;
+    let pr = pr.as_i64().filter(|p| *p > 0)?;
+    let mut parts = repo.split('/');
+    let (owner, name) = (parts.next()?, parts.next()?);
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    };
+    (parts.next().is_none() && ok(owner) && ok(name))
+        .then(|| format!("https://github.com/{owner}/{name}/pull/{pr}"))
+}
+
+/// A path that can be linked: not empty, and without a control character.
+fn path_ok(path: &str) -> bool {
+    !path.is_empty() && !path.chars().any(char::is_control)
+}
+
 /// Issue 1545: null when there is nothing to look at. `mark` is the control that marks every row
 /// shown, and nothing that lands later.
 fn unseen(c: &Ctx, slug: &str, list: &[Value]) -> Value {
@@ -733,7 +754,43 @@ fn unseen(c: &Ctx, slug: &str, list: &[Value]) -> Value {
                 (Some(repo), Some(pr)) => json!(format!("{repo}#{pr}")),
                 _ => Value::Null,
             };
-            json!({"title": title, "repo": r["repo"], "pr": r["pr"], "paths": r["paths"]})
+            let mut row =
+                json!({"title": title, "repo": r["repo"], "pr": r["pr"], "paths": r["paths"]});
+            // Issue 1765: added to the row, nothing changed. Where an older makiba recorded no
+            // title, none is sent; an address is built from the repository, number and path.
+            if let Some(t) = str_of(&r["pr_title"]) {
+                row["pr_title"] = json!(t);
+            }
+            let base = unseen_pr_url(&r["repo"], &r["pr"]);
+            if let Some(b) = &base {
+                row["url"] = json!(b);
+            }
+            let files: Vec<Value> = arr(&r["paths"])
+                .iter()
+                .filter_map(|p| str_of(p))
+                .map(|path| {
+                    let mut f = json!({"path": path});
+                    if let Some(b) = base.as_ref().filter(|_| path_ok(path)) {
+                        f["url"] = json!(format!(
+                            "{b}/files#diff-{}",
+                            crate::daemon::door::sha256_hex(path)
+                        ));
+                    }
+                    let why = str_of(&r["why"][path]).and_then(|k| match k {
+                        "test_edited" => Some("unseen.why.test_edited"),
+                        "helper_changed" => Some("unseen.why.helper_changed"),
+                        _ => None,
+                    });
+                    if let Some(key) = why {
+                        f["why"] = json!(c.w.get(key));
+                    }
+                    f
+                })
+                .collect();
+            if !files.is_empty() {
+                row["files"] = json!(files);
+            }
+            row
         })
         .collect();
     let line = if slug_ok(slug) {
@@ -744,7 +801,7 @@ fn unseen(c: &Ctx, slug: &str, list: &[Value]) -> Value {
         Value::Null
     };
     json!({"count": rows.len(), "words": c.w.fill("unseen.count", &[n(rows.len())]),
-           "rows": rows, "mark": control(c, "unseen.mark", line)})
+           "about": c.w.get("unseen.about"), "rows": rows, "mark": control(c, "unseen.mark", line)})
 }
 
 /// The secretary's line, folded (screen.md 3.4): its terminal's state and age from the row of
