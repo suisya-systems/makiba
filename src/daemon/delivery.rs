@@ -247,11 +247,22 @@ impl Delivery {
                 batch.push((h, text));
             }
             batch.sort_by_key(|(h, _)| h.id);
-            let text = batch
+            let mut text = batch
                 .iter()
                 .map(|(_, t)| t.as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
+            // Issue 1782: every turn handed to the secretary carries its open duties, read now.
+            if m.recipient == AGENT_SECRETARY {
+                match super::duties::wrapped(w.conn()) {
+                    Ok(Some(duties)) => {
+                        text.push('\n');
+                        text.push_str(&duties);
+                    }
+                    Ok(None) => {}
+                    Err(e) => eprintln!("makibad: cannot read the secretary's duties: {e}"),
+                }
+            }
             let result = self
                 .channel
                 .push_keyed(&m.recipient, &text)
