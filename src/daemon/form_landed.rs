@@ -46,7 +46,10 @@ fn due(w: &StateWriter) -> Result<Vec<Due>> {
                                AND (json_extract(s.payload_json, '$.file')
                                       GLOB 'raw/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-form-landed.md'
                                  OR json_extract(s.payload_json, '$.file')
-                                      GLOB 'raw/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-form-landed-[0-9]*.md'))
+                                      GLOB 'raw/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-form-landed-[0-9]*.md'
+                                      AND substr(json_extract(s.payload_json, '$.file'), 28,
+                                                 length(json_extract(s.payload_json, '$.file')) - 30)
+                                          NOT GLOB '*[^0-9]*'))
           ORDER BY m.id",
     )?;
     let rows = st
