@@ -1,0 +1,10 @@
+# The words of makiba answer with no arguments (Issue 1764). One line per key: key<TAB>text.
+none	あなたを待っているものはありません。
+heading	あなたを待っているもの: {n} 件
+landing	承認待ちのマージ
+range	承認待ちの範囲 {id}（{project}）: {issues}
+later	あとで
+quit	終了
+next	次へ
+refused.person	引数なしの makiba answer は、あなた自身のシェルで person key があるときだけ動きます。
+end	終わりました。あとにしたものは残っています。makiba status で確認できます。

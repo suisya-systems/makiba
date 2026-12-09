@@ -193,9 +193,11 @@ A triage lane is off unless you turn it on. It is a second range beside the firs
   makiba answer <id> no --note "<why>"
   ```
 
+  `makiba answer` alone lists everything that waits for you, numbered, and goes through it in turn: you answer each entry yes or no with an optional note, approve a range or a merge (each still shows makiba's own confirmation first), see the link of a pull request to merge yourself, leave one for later, or quit.
+
 - **Ranges.** Every range, as in section 7.
 - **Designs.** A task stops after its design when its range was proposed with `--design-first`, or when the range's brief tells it to. It waits there for your yes to its entry. In a `--design-first` range every design comes to you. Otherwise `makibad` approves a design by itself only when its review passed and it touches no trust boundary. A trust boundary is `.github/`, `.claude/`, `.mcp.json`, an existing test, or a path the repository lists in `.github/trust-paths`. A repository without that file gets no such approval, so every design comes to you.
-- **Merges.** Each merge the secretary or `makibad` asks for comes to you under `human`. Under `acceptance`, only those where the gate warns come to you. Such an entry is not answered with `makiba answer`, which refuses it, but with:
+- **Merges.** Each merge the secretary or `makibad` asks for comes to you under `human`. Under `acceptance`, only those where the gate warns come to you. Such an entry is not answered with `makiba answer <id> yes|no`, which refuses it, but with the lines below; `makiba answer` alone offers it and runs `makiba merge approve` for it:
 
   ```sh
   makiba merge approve <id>

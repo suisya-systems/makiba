@@ -1404,7 +1404,11 @@ pub const VERBS: &[VerbSpec] = &[
     },
     VerbSpec {
         verb: Verb::Answer,
-        forms: &["<pending id> yes|no [--note <t>] [--typed] [--decided-by <who>]"],
+        // Issue 1764: the empty form is the person's walk over what waits; the door never sees it.
+        forms: &[
+            "<pending id> yes|no [--note <t>] [--typed] [--decided-by <who>]",
+            "",
+        ],
         roles: ONLY_SECRETARY,
         tool: true,
         meaning: "Answer a pending entry.",
