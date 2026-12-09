@@ -7484,7 +7484,16 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
     // The tests edited after the test commit (Issue 282). A comparison that cannot be made is
     // never read as "none edited".
     match gate::edited_tests(&clone, &base, head, v.manifest_commit.as_deref(), &v.paths) {
-        Ok(edited) => v.edited_tests = edited,
+        Ok(mut edited) => {
+            // Issue 1757: the release-version test moved to the next release, exactly as
+            // Cargo.toml says, is no edited test to ask about.
+            if edited.iter().any(|p| p == gate::RELEASE_TEST)
+                && gate::release_bump(&clone, &base, head)
+            {
+                edited.retain(|p| p != gate::RELEASE_TEST);
+            }
+            v.edited_tests = edited;
+        }
         Err(e) if v.result != "rejected" => {
             v.result = "rejected".into();
             v.reason = format!(
