@@ -285,12 +285,13 @@ pub fn decide(c: &Connection, repos: &Path, id: i64) -> rusqlite::Result<Option<
         return Ok(None);
     }
     let existing = |p: &str| existing_test(&repo, base, p);
-    // Issue 1758: the files to judge are those that touch a trust boundary and those the entry
-    // names in `edits_tests`; each must be an everyday test the base holds, and then the round
-    // must have found that the design keeps the same checks and adds no word the person reads.
+    // Issue 1758: the files to judge are those that touch a trust boundary, those the entry names
+    // in `edits_tests`, and source files holding unit tests whether named there or not; each must
+    // be an everyday test the base holds, and then the round must have found that the design
+    // keeps the same checks and adds no word the person reads.
     let judged: Vec<&String> = files
         .iter()
-        .filter(|f| touches(f, &list, &existing) || edits.contains(f))
+        .filter(|f| touches(f, &list, &existing) || edits.contains(f) || held_test(&repo, base, f))
         .collect();
     let everyday = |f: &str| held_test(&repo, base, f) && everyday_test(&repo, base, f, &list);
     if judged.iter().any(|f| !everyday(f)) {
