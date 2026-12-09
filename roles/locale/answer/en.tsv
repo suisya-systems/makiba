@@ -1,0 +1,10 @@
+# The words of makiba answer with no arguments (Issue 1764). One line per key: key<TAB>text.
+none	Nothing waits for you.
+heading	Waiting for you: {n}
+landing	A merge to approve
+range	Range {id} of {project} to approve: {issues}
+later	later
+quit	quit
+next	next
+refused.person	makiba answer with no arguments runs only in your own shell, with your person key.
+end	Done. What you left still waits; makiba status lists it.

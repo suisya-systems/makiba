@@ -2,6 +2,7 @@
 //! The library holds the code; `src/main.rs` only parses arguments and calls it (spec section 14).
 
 pub mod agents;
+pub mod answer_walk;
 pub mod base;
 pub mod build;
 pub mod channel;

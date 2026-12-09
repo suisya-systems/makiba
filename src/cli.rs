@@ -285,7 +285,7 @@ pub fn port() -> Result<u16, String> {
 }
 
 /// The person key, or none when the file is absent or empty.
-fn person_key() -> Option<String> {
+pub(crate) fn person_key() -> Option<String> {
     let key = std::fs::read_to_string(person_key_path()).ok()?;
     let key = key.trim();
     (!key.is_empty()).then(|| key.to_string())
@@ -554,11 +554,12 @@ pub enum Command {
         #[arg(long)]
         to: Option<String>,
     },
-    /// Answer a pending entry yes or no.
+    /// Answer a pending entry yes or no. With no arguments (Issue 1764): list what waits for the
+    /// person and go through it, answering or approving each in turn.
     Answer {
-        pending_id: i64,
+        pending_id: Option<i64>,
         #[arg(value_parser = ["yes", "no"])]
-        answer: String,
+        answer: Option<String>,
         #[arg(long)]
         note: Option<String>,
         #[arg(long)]
@@ -1029,6 +1030,13 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
             typed,
             decided_by,
         } => {
+            // Issue 1764: with no arguments it is the person's walk, which runs locally.
+            let (Some(pending_id), Some(answer)) = (pending_id, answer) else {
+                return Err(
+                    "answer names a pending id and yes or no; with no arguments at all it lists what waits"
+                        .into(),
+                );
+            };
             let mut args =
                 json!({"id": pending_id, "answer": answer, "note": none(note), "typed": typed});
             if let Some(d) = decided_by {
@@ -1644,6 +1652,17 @@ fn pass_preview(id: i64, yes: bool) -> Result<String, Refusal> {
 
 /// A verb that goes over the door: send it and print the answer.
 pub fn main(c: Command) -> ExitCode {
+    // Issue 1764: `answer` with no argument at all is the person's walk over what waits.
+    if let Command::Answer {
+        pending_id: None,
+        answer: None,
+        note: None,
+        typed: false,
+        decided_by: None,
+    } = &c
+    {
+        return crate::answer_walk::main();
+    }
     // Issue 1201: no key for the operator is refused before any preview or local read.
     if let Err(e) = sender_key() {
         eprintln!("makiba: usage: {e}");
