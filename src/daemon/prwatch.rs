@@ -1913,7 +1913,7 @@ fn record_result(
                 "ci_watch_failed",
                 json!({"repo": d.repo, "pr": d.pr, "head_oid": d.head, "reason": reason}),
                 format!(
-                    "The CI watch of {}#{} at {short} ended without a result: {reason}. Run `makiba pr pushed` again for this head to watch it again (`makiba pr rerun` when its failed jobs were rerun).",
+                    "The CI watch of {}#{} at {short} ended without a result: {reason}. Run `makiba pr pushed` again for this head to watch it again.",
                     d.repo, d.pr
                 ),
             ),

@@ -56,11 +56,11 @@ For a pull request it follows, `makibad` judges whether the head is ready for th
 
 ## An acceptance approval notice
 
-"The person approved pending merge entry <id> ... Post this comment on the pull request exactly as given ...": write the comment to a file and post it with `gh pr comment <n> --repo <owner>/<name> --body-file <file>`, changing nothing in it. Rerun the failed acceptance job and record the rerun (below). Once CI passed at that head and it can be queued, call merge `request` with the method the notice names; any other method, a new warning, or a second request after an attempt ended asks the person again.
+"The person approved pending merge entry <id> ... Post this comment on the pull request exactly as given ...": write the comment to a file and post it with `gh pr comment <n> --repo <owner>/<name> --body-file <file>`, changing nothing in it. Rerun the failed acceptance job (below). Once CI passed at that head and it can be queued, call merge `request` with the method the notice names; any other method, a new warning, or a second request after an attempt ended asks the person again.
 
 ## A rerun of failed jobs
 
-When a check failed for a cause outside the change (a flaky test), run `gh run rerun <run> --failed` and, in the same turn, call mcp__makiba__pr with `state` `rerun` and the same `repo`, `pr`, `head` and `task`: the head is watched again. A new commit is `pushed`, never `rerun`.
+When a check failed for a cause outside the change (a flaky test), run `gh run rerun <run> --failed`. makibad sees the new attempt of the head's runs and watches the head again; its notice tells the result. Call nothing for it. A new commit is `pushed`.
 
 ## makibad's own merge request
 
