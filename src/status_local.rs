@@ -409,6 +409,11 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
     v["task_states"] = json!(task_states(&conn, &v).map_err(sql)?);
     v["belt"] = Value::Array(crate::daemon::belt::read_belt(&conn).map_err(sql)?);
     v["next_work"] = next_work(&conn).map_err(sql)?;
+    // Issue 1782: the secretary's open duties, absent when there are none.
+    let duties = crate::daemon::duties::read_json(&conn).map_err(sql)?;
+    if !duties.is_empty() {
+        v["duties"] = json!(duties);
+    }
     let (build, behind) = build_behind(&conn);
     v["makibad"]["build_commit"] = json!(build);
     let words = shown_issue_words(&conn, &v).map_err(sql)?;

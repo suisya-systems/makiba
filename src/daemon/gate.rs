@@ -86,6 +86,10 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
 
 pub const TRAILER: &str = "Acceptance-Test";
+/// Issue 1794: the trailer key of an approved edit of an existing test that still passes at the
+/// test commit. The acceptance check runs it at both ends and never takes it as the proof; for the
+/// gate it is a declared path like any other (`find_manifest`), so it stays an edited test.
+pub const KEPT_TRAILER: &str = "Acceptance-Kept";
 const INFRA_NAMES: &[&str] = &[
     "conftest.py",
     "pytest.ini",
@@ -360,12 +364,15 @@ fn tree(repo: &Path, sha: &str) -> Result<Tree, Reject> {
 }
 
 /// The one commit of `base..head` that declares the test, with its paths; `None` when none does.
+/// The paths declared `Acceptance-Kept` (Issue 1794) are declared paths too.
 pub fn find_manifest(
     repo: &Path,
     base: &str,
     head: &str,
 ) -> Result<Option<(String, Vec<String>)>, Reject> {
-    let format = format!("--format=%H%x00%(trailers:key={TRAILER},valueonly,separator=%x1f)%x1e");
+    let format = format!(
+        "--format=%H%x00%(trailers:key={TRAILER},key={KEPT_TRAILER},valueonly,separator=%x1f)%x1e"
+    );
     let log = git(repo, &["log", &format, &format!("{base}..{head}")])?;
     let mut found = Vec::new();
     for rec in log.split('\u{1e}') {

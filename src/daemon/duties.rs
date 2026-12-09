@@ -1,0 +1,236 @@
+//! The secretary's open duties (Issue 1782), derived from `state.db` on every read and never
+//! stored, so the list is the same after a restart of `makibad` and after a renewal, and a duty
+//! drops off when the record that ends it appears. `status` carries it as `duties`, the
+//! secretary's launch task and every push to the secretary carry it as `text`.
+//!
+//! Only open runs (`queued`, `in_use`, `review`, `suspended`) owe anything: a closed run owes
+//! nothing, and a `parked` run waits for `makibad`'s own wake. Each kind, from its writers:
+//!
+//! - `done_not_pushed`: the run is at `review` and its newest `worker_reported` says `done`
+//!   (`door::report_saving`); ended by a later `branch_pushed` or `branch_updated` (`push`),
+//!   `fix_pushed` or `pr_opened` (`prwatch::register`), or by the run leaving `review` (a message
+//!   sends it back, a close ends it).
+//! - `answer_not_passed`: an answered question of the run with an answer time, and no message to
+//!   its worker that is the door's own answer (`Answer to pending entry <id> (`) nor any message
+//!   to its worker after the answer's own record, by event order (the door's answer message, or
+//!   `design_approved`; the answer time only where there is neither). An answer the door gives
+//!   the secretary on purpose (a stop makibad wrote for a range, a hold) is the secretary's to act
+//!   on and no duty, except the yes to a hold; an entry of a step auto mode refused never is. It
+//!   needs no judgment when `makibad` answered it (its own design approval) or it is a yes to a
+//!   hold.
+//! - `stop_unanswered`: the run's newest `worker_reported` says `blocked`, with no pending entry
+//!   of the run numbered after its `pending_max` (a report written before that field: created
+//!   since, by the clock) and no message to its worker since, by event order.
+
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+
+/// The most bytes of the block pushed to the secretary.
+const TEXT_MAX: usize = 8 * 1024;
+const HEAD: &str = "What the secretary owes, read from the records (state.db) now; a line drops off when the record that ends it appears:";
+const CUT: &str = "[cut: call the status tool for the rest of duties]";
+const JUDGMENT: &str = "Needs your judgment.";
+const NO_JUDGMENT: &str =
+    "Needs no judgment: makibad should do it itself; until it does, you do it.";
+
+/// One open duty of the secretary.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Duty {
+    pub task: String,
+    pub kind: &'static str,
+    pub record: String,
+    pub ends: &'static str,
+    pub judgment: bool,
+}
+
+impl Duty {
+    /// As `status` prints it.
+    pub fn to_json(&self) -> Value {
+        json!({"task": self.task, "kind": self.kind, "record": self.record, "ends": self.ends,
+               "judgment": self.judgment})
+    }
+
+    /// Its line in the launch task and in a push to the secretary.
+    pub fn line(&self) -> String {
+        format!(
+            "- {}: {}. Ends when you {}. {}",
+            self.task,
+            self.record,
+            self.ends,
+            if self.judgment { JUDGMENT } else { NO_JUDGMENT }
+        )
+    }
+}
+
+/// Every open duty, by task and then kind.
+pub fn read(conn: &Connection) -> rusqlite::Result<Vec<Duty>> {
+    let mut out = Vec::new();
+    let mut runs = conn.prepare(
+        "SELECT id, task_id, status FROM runs
+         WHERE status IN ('queued','in_use','review','suspended') ORDER BY task_id",
+    )?;
+    let runs = runs
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (run, task, status) in runs {
+        let worker = format!("{}{task}", crate::spec::WORKER_AGENT_PREFIX);
+        let report: Option<(i64, String, Option<String>)> = conn
+            .query_row(
+                "SELECT id, occurred_at, json_extract(payload_json, '$.state') FROM events
+                 WHERE run_id = ?1 AND kind = 'worker_reported' ORDER BY id DESC LIMIT 1",
+                [run],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+        if let Some((event, at, state)) = &report {
+            match state.as_deref() {
+                Some("done") if status == "review" => {
+                    let followed: bool = conn.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM events WHERE run_id = ?1 AND id > ?2
+                           AND kind IN ('branch_pushed','branch_updated','fix_pushed','pr_opened'))",
+                        params![run, event],
+                        |r| r.get(0),
+                    )?;
+                    if !followed {
+                        out.push(Duty {
+                            task: task.clone(),
+                            kind: "done_not_pushed",
+                            record: format!(
+                                "done report (event {event}, {at}), with no push, pull request record or close since"
+                            ),
+                            ends: "push its head with the push tool, or close the task",
+                            judgment: true,
+                        });
+                    }
+                }
+                Some("blocked") => {
+                    // An entry numbered after the report's `pending_max` (door.rs `report_saving`);
+                    // a report written before that field by the clock.
+                    let met: bool = conn.query_row(
+                        "SELECT EXISTS (
+                                  SELECT 1 FROM pending p, events r
+                                  WHERE r.id = ?4 AND p.run_id = ?1
+                                    AND CASE WHEN json_extract(r.payload_json, '$.pending_max')
+                                                  IS NOT NULL
+                                             THEN p.id > json_extract(r.payload_json, '$.pending_max')
+                                             ELSE julianday(p.created_at) >= julianday(?2) END)
+                             OR EXISTS (SELECT 1 FROM messages WHERE recipient = ?3
+                                          AND event_id > ?4)",
+                        params![run, at, worker, event],
+                        |r| r.get(0),
+                    )?;
+                    if !met {
+                        out.push(Duty {
+                            task: task.clone(),
+                            kind: "stop_unanswered",
+                            record: format!(
+                                "blocked report (event {event}, {at}), with no pending entry and no message to the worker since"
+                            ),
+                            ends: "answer the worker, or add a pending entry for the person",
+                            judgment: true,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        // `a.at`: the answer's own record, by event order: the door's answer message (to whoever it
+        // went) or makibad's `design_approved`; the answer time only where there is neither.
+        // `routed`: the door gave the answer to the secretary on purpose (door.rs `question`: a
+        // stop makibad wrote for a range, a hold), so what the worker hears is the secretary's to
+        // decide, except the yes to a hold, which the rules say is told to the worker. An entry of
+        // a step auto mode refused is never one: the door decides what reaches its worker.
+        let mut q = conn.prepare(
+            "WITH a AS (
+               SELECT p.*,
+                      max(coalesce((SELECT max(m.event_id) FROM messages m
+                                    WHERE m.body LIKE 'Answer to pending entry ' || p.id || ' (%'),
+                                   0),
+                          coalesce((SELECT max(e.id) FROM events e
+                                    WHERE e.kind = 'design_approved' AND e.run_id = p.run_id
+                                      AND json_extract(e.payload_json, '$.pending_id') = p.id),
+                                   0)) AS at,
+                      coalesce((json_extract(p.context_json, '$.by') = 'makibad'
+                                AND json_extract(p.context_json, '$.range_id') IS NOT NULL)
+                               OR json_extract(p.context_json, '$.hold') IS NOT NULL, 0) AS routed,
+                      coalesce(p.answer = 'yes'
+                               AND json_extract(p.context_json, '$.hold') IS NOT NULL, 0) AS hold_yes
+               FROM pending p
+               WHERE p.run_id = ?1 AND p.kind = 'question' AND p.status = 'answered'
+                 AND p.answered_at IS NOT NULL
+                 AND coalesce(json_extract(p.context_json, '$.stop_line'), '') != ?3)
+             SELECT a.id, a.answer, coalesce(a.answered_by, '-'), a.answered_at,
+                    coalesce(a.answered_by = 'makibad', 0) OR a.hold_yes
+             FROM a
+             WHERE (NOT a.routed OR a.hold_yes OR coalesce(a.answered_by = 'makibad', 0))
+               AND NOT EXISTS (
+                 SELECT 1 FROM messages m JOIN events e ON e.id = m.event_id
+                 WHERE m.recipient = ?2
+                   AND (m.body LIKE 'Answer to pending entry ' || a.id || ' (%'
+                        OR (a.at > 0 AND m.event_id > a.at)
+                        OR (a.at = 0
+                            AND julianday(e.occurred_at) >= julianday(a.answered_at))))
+             ORDER BY a.id",
+        )?;
+        let answers = q.query_map(params![run, worker, super::auto_refused::LINE], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<bool>>(4)?,
+            ))
+        })?;
+        for a in answers {
+            let (id, answer, by, at, mechanical) = a?;
+            out.push(Duty {
+                task: task.clone(),
+                kind: "answer_not_passed",
+                record: format!(
+                    "pending entry {id} answered {} by {by} at {at}, with no message to the worker since",
+                    answer.unwrap_or_default()
+                ),
+                ends: "send the worker the answer",
+                judgment: !mechanical.unwrap_or(false),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// `read` as `status` prints it.
+pub fn read_json(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
+    Ok(read(conn)?.iter().map(Duty::to_json).collect())
+}
+
+/// The head and one line per duty, at most `TEXT_MAX` bytes; `None` when there is none.
+pub fn text(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    let duties = read(conn)?;
+    if duties.is_empty() {
+        return Ok(None);
+    }
+    let mut text = HEAD.to_string();
+    for d in &duties {
+        let line = d.line();
+        if text.len() + 1 + line.len() + 1 + CUT.len() > TEXT_MAX {
+            text.push('\n');
+            text.push_str(CUT);
+            break;
+        }
+        text.push('\n');
+        text.push_str(&line);
+    }
+    Ok(Some(text))
+}
+
+/// The block pushed to the secretary after a batch, with no message id: it is read from the
+/// records at each push, not a message.
+pub fn wrapped(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    Ok(text(conn)?.map(|t| format!("<makiba from=\"makibad\" kind=\"duties\">\n{t}\n</makiba>")))
+}

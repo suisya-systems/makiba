@@ -449,7 +449,9 @@ pub mod close_command {
 /// compares them with this list, in path order. A field that is null there is one path, whatever
 /// it holds elsewhere. The ranges, the belt and the inside of `next_work` have lists of their own;
 /// `issue_words` and `projects[].unseen` (the landed pull requests the project's phase let through
-/// that the person has not marked seen), absent when there are none, are in no list.
+/// that the person has not marked seen), absent when there are none, are in no list; nor is
+/// `duties` (the secretary's open duties, `daemon::duties`, Issue 1782), absent when there are
+/// none, each `{task, kind, record, ends, judgment}`.
 pub const STATUS_FIELDS: &[(&str, &str)] = &[
     (
         "anomalies[].notice",
