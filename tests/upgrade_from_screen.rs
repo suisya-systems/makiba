@@ -571,9 +571,16 @@ fn a_restart_and_a_second_upgrade_wait_for_the_one_under_way() {
     assert_eq!(c.pid(), before);
     fs::remove_file(&hold).unwrap();
     assert!(first.wait().unwrap().success());
-    // The lock went with the run: the new makibad does not hold it.
+    // The lock went with the run: the new makibad does not hold it. The screen returns when the
+    // run writes its result, which is before the run's process exits and lets the lock go, so a
+    // lock still held is waited on (it was a flake under load: `WouldBlock`); one held for good
+    // fails by the wait.
     let bin = fs::File::open(c.p("prefix/bin")).unwrap();
-    bin.try_lock().unwrap();
+    wait_until("the run to let go of the lock", || match bin.try_lock() {
+        Ok(()) => true,
+        Err(fs::TryLockError::WouldBlock) => false,
+        Err(e) => panic!("the lock: {e}"),
+    });
 }
 
 /// A door that records the request as `makibad` does, leaves the run's result, and closes without

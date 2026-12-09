@@ -11,6 +11,14 @@
 //! A head whose request was refused for a merge-order wait that passes by itself (Issue 1663: the
 //! `acceptance_gate` record's `merge_order.waits`) is asked for again once none of the pull
 //! requests it waited for is open, after its readiness is read again against the base.
+//!
+//! A head whose newest merge request (anyone's) could not be run (Issue 1805) is asked for again,
+//! through the same gate, at the same head and by the same method, `AGAIN_AFTER_MS` after it
+//! ended, at most `AGAIN_TRIES` times: the gate answered `unavailable` with no pending entry, or
+//! the merge act ended `merge_unknown` with the pull request still open. The head must still be
+//! one makibad would ask for (told ready, no hold, no act); a refusal, a pending answer, an
+//! outcome of the person's `merge approve` or a merge act whose pull request could not be read is
+//! not asked again. Once the tries are used up, one `merge_auto_again_spent` and one notice say so.
 
 use super::door::{self, Door};
 use super::prwatch::ReadyCounted;
@@ -39,6 +47,12 @@ pub const IDEM_PREFIX: &str = "auto-merge:";
 /// nothing.
 const AGAIN: Duration = Duration::from_secs(60);
 
+/// Issue 1805: how many times makibad asks again for a head whose request could not be run.
+pub const AGAIN_TRIES: i64 = 3;
+
+/// Issue 1805: how long after such a request ended makibad asks again, in ms.
+pub const AGAIN_AFTER_MS: i64 = 5 * 60 * 1000;
+
 /// The idem of makibad's request of `head` of `repo#pr`: one per head, and one more per merge-order
 /// wait it follows (`after_gate`, the wait's record).
 pub(super) fn idem(repo: &str, pr: i64, head: &str, after_gate: Option<i64>) -> String {
@@ -51,6 +65,12 @@ pub(super) fn idem(repo: &str, pr: i64, head: &str, after_gate: Option<i64>) -> 
         Some(id) => format!("{one}#{id}"),
         None => one,
     }
+}
+
+/// Issue 1805: the idem of makibad's request of `head` of `repo#pr` asked again after the merge
+/// request `ended` could not be run.
+pub(super) fn again_idem(repo: &str, pr: i64, head: &str, ended: i64) -> String {
+    format!("{}#again-{ended}", idem(repo, pr, head, None))
 }
 
 /// `MAKIBA_AUTO_MERGE_AFTER_MS`, read once at start.
@@ -73,6 +93,122 @@ pub(super) struct Waiting {
     /// The `acceptance_gate` record of the merge-order wait that is over, when the head was
     /// requested before (Issue 1663).
     pub after_gate: Option<i64>,
+    /// Issue 1805: the request that could not be run, when the head is asked for again after it.
+    pub again: Option<Again>,
+}
+
+/// Issue 1805: the newest merge request of a head, which could not be run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Again {
+    /// Its command.
+    pub ended: i64,
+    /// `unavailable` or `not known`.
+    pub how: &'static str,
+    /// Its method.
+    pub method: String,
+    /// When it ended.
+    pub at: String,
+    /// How many times makibad has asked again for the head.
+    pub tries: i64,
+}
+
+/// Issue 1805: the newest merge request of `head` of `repo#pr`, anyone's, when it could not be
+/// run (the gate answered `unavailable` with no pending entry, or its act ended `merge_unknown`
+/// with the pull request open), no merge act of the head came after it and makibad has not asked
+/// again after it.
+fn again_due(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<Option<Again>> {
+    // The command, its method, the answer's status, whether it names a pending entry, its end.
+    type Newest = (i64, String, Option<String>, bool, Option<String>);
+    let newest: Option<Newest> = c
+        .query_row(
+            // Read as text only: a request refused for a malformed field is recorded too.
+            "SELECT id, CASE WHEN json_type(args_json, '$.method') = 'text'
+                             THEN json_extract(args_json, '$.method') ELSE 'squash' END,
+                    CASE WHEN json_type(result_json, '$.result.status') = 'text'
+                         THEN json_extract(result_json, '$.result.status') END,
+                    json_extract(result_json, '$.result.pending_id') IS NOT NULL, finished_at
+             FROM commands WHERE verb = 'merge'
+               AND coalesce(json_extract(args_json, '$.action'), 'request') = 'request'
+               AND lower(json_extract(args_json, '$.repo')) = lower(?1)
+               AND json_extract(args_json, '$.pr') = ?2
+               AND lower(json_extract(args_json, '$.head')) = lower(?3)
+             ORDER BY id DESC LIMIT 1",
+            params![repo, pr, head],
+            |q| Ok((q.get(0)?, q.get(1)?, q.get(2)?, q.get(3)?, q.get(4)?)),
+        )
+        .optional()?;
+    let Some((ended, method, status, pending, finished)) = newest else {
+        return Ok(None);
+    };
+    let (how, at) = match (status.as_deref(), finished) {
+        (Some("unavailable"), Some(at)) if !pending => ("unavailable", at),
+        _ => {
+            let unknown: Option<String> = c
+                .query_row(
+                    "SELECT u.occurred_at FROM events a JOIN events u
+                       ON u.kind = 'merge_unknown'
+                      AND json_extract(u.payload_json, '$.attempt') = a.id
+                     WHERE a.kind = 'merge_attempted'
+                       AND json_extract(a.payload_json, '$.command') = ?1
+                       AND json_extract(u.payload_json, '$.observed') = 'open'
+                     ORDER BY u.id LIMIT 1",
+                    [ended],
+                    |q| q.get(0),
+                )
+                .optional()?;
+            match unknown {
+                Some(at) => ("not known", at),
+                None => return Ok(None),
+            }
+        }
+    };
+    // A merge act of the head after it (the person's `merge approve`, whose command names no
+    // head, among them) takes the head out.
+    let later: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'merge_attempted'
+           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+           AND json_extract(payload_json, '$.pr') = ?2
+           AND lower(json_extract(payload_json, '$.head')) = lower(?3)
+           AND json_extract(payload_json, '$.command') > ?4)",
+        params![repo, pr, head, ended],
+        |q| q.get(0),
+    )?;
+    // So does the person's `merge approve` of an entry of the head after it, also one that
+    // ended with no act (its command names only the entry).
+    let approved: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM commands m JOIN pending p
+             ON p.id = json_extract(m.args_json, '$.id')
+           WHERE m.verb = 'merge' AND json_extract(m.args_json, '$.action') = 'approve'
+             AND m.id > ?4 AND json_valid(p.context_json)
+             AND lower(json_extract(p.context_json, '$.repo')) = lower(?1)
+             AND json_extract(p.context_json, '$.pr') = ?2
+             AND lower(json_extract(p.context_json, '$.head')) = lower(?3))",
+        params![repo, pr, head, ended],
+        |q| q.get(0),
+    )?;
+    let asked: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM commands WHERE verb = 'merge' AND actor = 'makibad'
+           AND idem = ?1)",
+        [again_idem(repo, pr, head, ended)],
+        |q| q.get(0),
+    )?;
+    if later || approved || asked {
+        return Ok(None);
+    }
+    let prefix = format!("{}#again-", idem(repo, pr, head, None));
+    let tries: i64 = c.query_row(
+        "SELECT count(*) FROM commands WHERE verb = 'merge' AND actor = 'makibad'
+           AND substr(idem, 1, length(?1)) = ?1",
+        [&prefix],
+        |q| q.get(0),
+    )?;
+    Ok(Some(Again {
+        ended,
+        how,
+        method,
+        at,
+        tries,
+    }))
 }
 
 /// Issue 1663: the record of the merge-order wait of `head` of `repo#pr` that is over: its newest
@@ -278,19 +414,44 @@ fn waiting_in(
     head: &str,
     after_gate: Option<i64>,
 ) -> Result<Option<Waiting>> {
+    Ok(match judge_in(c, follows, repo, pr, head, after_gate)? {
+        Judged::Waits(wt) => Some(wt),
+        _ => None,
+    })
+}
+
+/// What section 2's rule says of a head.
+enum Judged {
+    No,
+    Waits(Waiting),
+    /// Issue 1805: it would wait to be asked again, but the tries are used up.
+    Spent {
+        task: String,
+        again: Again,
+    },
+}
+
+fn judge_in(
+    c: &Connection,
+    follows: &[super::prwatch::Followed],
+    repo: &str,
+    pr: i64,
+    head: &str,
+    after_gate: Option<i64>,
+) -> Result<Judged> {
     let Some(f) = follows
         .iter()
         .find(|f| !f.closed && f.pr == pr && f.repo.eq_ignore_ascii_case(repo))
         .cloned()
     else {
-        return Ok(None);
+        return Ok(Judged::No);
     };
     let newest = super::prwatch::newest_head(c, &f.task)?;
     if !newest.is_some_and(|h| h.eq_ignore_ascii_case(head)) {
-        return Ok(None);
+        return Ok(Judged::No);
     }
     let Some(r) = super::prwatch::newest_readiness(c, &f.repo, pr, head)? else {
-        return Ok(None);
+        return Ok(Judged::No);
     };
     if r.verdict != "ready"
         || f.act
@@ -300,15 +461,26 @@ fn waiting_in(
         // `merge_check`), so it does not wait: the pass starts no request the door would refuse.
         || super::prwatch::update_running(c, &f.task)?.is_some()
     {
-        return Ok(None);
+        return Ok(Judged::No);
     }
-    let after_gate = if requested(c, &f.repo, pr, head)? {
+    let (after_gate, again) = if requested(c, &f.repo, pr, head)? {
         match wait_over(c, follows, &f.repo, pr, head, after_gate)? {
-            Some(id) => Some(id),
-            None => return Ok(None),
+            Some(id) => (Some(id), None),
+            // A request that follows a merge-order wait is that wait's or nothing.
+            None if after_gate.is_some() => return Ok(Judged::No),
+            None => match again_due(c, &f.repo, pr, head)? {
+                Some(a) if a.tries < AGAIN_TRIES => (None, Some(a)),
+                Some(a) => {
+                    return Ok(Judged::Spent {
+                        task: f.task,
+                        again: a,
+                    });
+                }
+                None => return Ok(Judged::No),
+            },
         }
     } else {
-        None
+        (None, None)
     };
     let since: String = c.query_row(
         "SELECT max(occurred_at) FROM events
@@ -318,11 +490,12 @@ fn waiting_in(
         params![r.id, f.task],
         |q| q.get(0),
     )?;
-    Ok(Some(Waiting {
+    Ok(Judged::Waits(Waiting {
         task: f.task,
         readiness: r.id,
         since,
         after_gate,
+        again,
     }))
 }
 
@@ -396,6 +569,7 @@ fn failed_waiting_in(
         readiness,
         since,
         after_gate: None,
+        again: None,
     }))
 }
 
@@ -472,6 +646,10 @@ fn stalled_one(
     // with no update running. A head it is still about to ask for is none of these.
     let not_ready = readiness.is_some_and(|r| r.verdict == "update" || r.verdict == "unknown");
     if !(held || not_ready || requested(c, repo, pr, head)?) {
+        return Ok(None);
+    }
+    // Issue 1805: a head makibad is to ask for again moves by itself.
+    if waiting_in(c, follows, repo, pr, head, None)?.is_some() {
         return Ok(None);
     }
     Ok(Some(waits_for(c, follows, &runs, (repo, pr, head), held)?))
@@ -695,7 +873,14 @@ impl AutoMerge {
             if self.running.contains_key(&key) {
                 continue;
             }
-            let waiting = waiting_in(w.conn(), &follows, &f.repo, f.pr, &head, None)?;
+            let waiting = match judge_in(w.conn(), &follows, &f.repo, f.pr, &head, None)? {
+                Judged::Waits(wt) => Some(wt),
+                Judged::Spent { task, again } => {
+                    spent(w, &task, &f.repo, f.pr, &head, &again)?;
+                    continue;
+                }
+                Judged::No => None,
+            };
             // Issue 1784: a head whose CI failed in `acceptance` alone, by construction, is asked
             // for at once, with no set time.
             let approvable = waiting.is_none();
@@ -729,6 +914,20 @@ impl AutoMerge {
                        "after_ms": after_ms, "waited_ms": waited as i64})
             };
             let mut read = None;
+            if let Some(a) = &wt.again {
+                let since: f64 = w.conn().query_row(
+                    "SELECT (julianday(?2) - julianday(?1)) * 86400000.0",
+                    params![a.at, now],
+                    |q| q.get(0),
+                )?;
+                if since < AGAIN_AFTER_MS as f64 {
+                    continue;
+                }
+                auto["again_of"] = json!(a.ended);
+                auto["again_how"] = json!(a.how);
+                auto["again_try"] = json!(a.tries + 1);
+                auto["method"] = json!(a.method);
+            }
             if let Some(id) = wt.after_gate {
                 if self
                     .again
@@ -760,6 +959,45 @@ impl AutoMerge {
         }
         Ok(())
     }
+}
+
+/// Issue 1805: once, that makibad asks no more for `head` of `repo#pr` after its request `again`
+/// could not be run: `merge_auto_again_spent` and one notice to the secretary, in one transaction.
+fn spent(
+    w: &StateWriter,
+    task: &str,
+    repo: &str,
+    pr: i64,
+    head: &str,
+    again: &Again,
+) -> Result<()> {
+    w.transaction(|w| {
+        let told: bool = w.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'merge_auto_again_spent'
+               AND json_extract(payload_json, '$.command') = ?1)",
+            [again.ended],
+            |q| q.get(0),
+        )?;
+        if told {
+            return Ok(());
+        }
+        let payload = json!({"repo": repo, "pr": pr, "head": head, "task_id": task,
+                             "tries": again.tries, "command": again.ended, "how": again.how});
+        w.append_event(&NewEvent {
+            kind: "merge_auto_again_spent",
+            actor: Some("makibad"),
+            payload: Some(&payload),
+            run_task_id: Some(task),
+            ..Default::default()
+        })?;
+        let short = &head[..head.len().min(7)];
+        let body = format!(
+            "makibad asked again for the merge of {repo}#{pr} at {short} {} times after it could not be run (unavailable or not known), and the last ended so too ({}): it asks no more for that head. Deal with the cause, then call merge for that head. https://github.com/{repo}/pull/{pr}",
+            again.tries, again.how
+        );
+        door::notice(w, AGENT_SECRETARY, task, &body)?;
+        Ok(())
+    })
 }
 
 /// The record of each request of makibad's the ledger holds with no `merge_auto_requested` yet:
@@ -866,6 +1104,16 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
             text(&verdict),
             text(&reason)
         ),
+        // Issue 1805.
+        "unavailable" if r["pending_id"].is_i64() => format!(
+            "GitHub could not be read, so the gate could not judge: {}. The gate's stop for the person is pending entry {}; makibad does not ask again.",
+            text(&reason),
+            text(&payload["pending_id"])
+        ),
+        "unavailable" => format!(
+            "GitHub could not be read, so the gate could not judge: {}. makibad asks again for that head itself, at most {AGAIN_TRIES} times, while it stays ready for the queue with no hold.",
+            text(&reason)
+        ),
         other => format!(
             "The door answered {other}: {}. Nothing runs.",
             text(&reason)
@@ -873,7 +1121,13 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
     };
     let minutes = auto["waited_ms"].as_i64().unwrap_or_default() / 60_000;
     let short = &head[..head.len().min(7)];
-    let why = if auto["approvable"].is_i64() {
+    let why = if auto["again_of"].is_i64() {
+        format!(
+            "its merge request at that head ended {}; ask {} of {AGAIN_TRIES}",
+            text(&auto["again_how"]),
+            text(&auto["again_try"])
+        )
+    } else if auto["approvable"].is_i64() {
         "its CI failed in acceptance alone, and every acceptance-check line of its log is approvable"
             .to_string()
     } else if auto["after_gate"].is_i64() {

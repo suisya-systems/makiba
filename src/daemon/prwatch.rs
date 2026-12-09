@@ -101,6 +101,11 @@ const DEFAULT_INTERVAL: Duration = Duration::from_secs(30);
 /// How long an empty or unreadable observation is retried (the carried empty-race budget).
 const DEFAULT_BUDGET: Duration = Duration::from_secs(300);
 
+/// The delay before makibad watches a head again after its watch ended without a result, and
+/// how many times it does (Issue 1806): `$MAKIBA_PRWATCH_RETRY_DELAY_MS`, `$MAKIBA_PRWATCH_RETRIES`.
+const DEFAULT_RETRY_DELAY: Duration = Duration::from_secs(60);
+const DEFAULT_RETRIES: i64 = 3;
+
 fn millis_env(name: &str, default: Duration) -> Duration {
     std::env::var(name)
         .ok()
@@ -1113,6 +1118,9 @@ pub struct PrWatch {
     gh: String,
     interval: Duration,
     budget: Duration,
+    /// Issue 1806: the delay and the number of watches again of a head that ended without a result.
+    retry_delay: Duration,
+    retries: i64,
     pollers: HashMap<i64, Poller>,
     tx: Sender<Finished>,
     rx: Receiver<Finished>,
@@ -1298,6 +1306,11 @@ impl PrWatch {
             gh: super::gh::program(),
             interval: millis_env("MAKIBA_PRWATCH_INTERVAL_MS", DEFAULT_INTERVAL),
             budget: millis_env("MAKIBA_PRWATCH_BUDGET_MS", DEFAULT_BUDGET),
+            retry_delay: millis_env("MAKIBA_PRWATCH_RETRY_DELAY_MS", DEFAULT_RETRY_DELAY),
+            retries: std::env::var("MAKIBA_PRWATCH_RETRIES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_RETRIES),
             pollers: HashMap::new(),
             tx,
             rx,
@@ -1411,6 +1424,8 @@ impl PrWatch {
                 Some(&sentence),
                 f.run_attempts.as_ref(),
                 f.lone_test_commit,
+                f.acceptance_approvable,
+                self.retries,
             ) {
                 Ok(()) => {
                     if f.acceptance_approvable
@@ -1508,6 +1523,7 @@ impl PrWatch {
             eprintln!("makibad: pr watch: cannot judge queue readiness: {e}");
         }
         end_merged(w)?;
+        watch_again(w, self.retry_delay, self.retries)?;
         let mut stmt = w.conn().prepare(
             "SELECT id, repo, pr, head_oid, started_at FROM pr_watches WHERE status = 'watching'",
         )?;
@@ -1908,7 +1924,7 @@ fn apply_with(
     merge: Option<&str>,
     run_attempts: Option<&Value>,
 ) -> Result<()> {
-    record_result(w, d, merge, run_attempts, false)
+    record_result(w, d, merge, run_attempts, false, false, 0)
 }
 
 /// What `makibad` tells the worker when CI failed at its test commit (Issue 1564).
@@ -1939,6 +1955,35 @@ fn tell_to_go_on(w: &StateWriter, d: &Done, task: &str) -> Result<bool> {
     Ok(due)
 }
 
+/// Issue 1803: the failed CI's notice `body` (the failed jobs' links and the log's excerpt) to the
+/// worker of `task`, whose run is at work, in review, queued or suspended (it reads the notice
+/// when it resumes) and not held (`auto_refused::HELD`): it finds the cause. Whether a rerun of a flaky job is worth it stays the secretary's: `makibad`
+/// reruns nothing. A parked run is woken by `wake_with_notice` instead. Whether it was sent.
+fn tell_the_failure(w: &StateWriter, task: &str, body: &str, d: &Done) -> Result<bool> {
+    let due: bool = w.conn().query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM runs r WHERE r.task_id = ?1
+                            AND r.status IN ('queued', 'in_use', 'review', 'suspended')
+                            AND NOT {})",
+            super::auto_refused::HELD
+        ),
+        [task],
+        |r| r.get(0),
+    )?;
+    if !due {
+        return Ok(false);
+    }
+    let excerpt = d.excerpt.as_deref().unwrap_or("");
+    let first = body.strip_suffix(excerpt).unwrap_or(body);
+    let agent = crate::spec::worker_agent_id(task);
+    let text = format!(
+        "{first} Find the cause of each failed job and fix it, then report as your rules say. Whether to rerun a job that looks flaky is the secretary's choice: do not rerun it yourself. makibad tells you this in the secretary's place.{excerpt}"
+    );
+    super::door::notice(w, &agent, task, &text)?;
+    super::door::sent_back(w, &agent)?;
+    Ok(true)
+}
+
 /// Write one result: the row, the event and the notice, together, with `merge` (Issue 387)
 /// appended to the notice of a passed result, and `run_attempts` (Issue 427) in the event of a
 /// failed one. For a failed result of a head that is its test commit alone (`lone_test_commit`,
@@ -1951,6 +1996,8 @@ fn record_result(
     merge: Option<&str>,
     run_attempts: Option<&Value>,
     lone_test_commit: bool,
+    acceptance_approvable: bool,
+    retries: i64,
 ) -> Result<()> {
     w.transaction(|w| {
         let (status, conclusion) = match &d.outcome {
@@ -1996,11 +2043,33 @@ fn record_result(
                 "ci_watch_failed",
                 json!({"repo": d.repo, "pr": d.pr, "head_oid": d.head, "reason": reason}),
                 format!(
-                    "The CI watch of {}#{} at {short} ended without a result: {reason}. Run `makiba pr pushed` again for this head to watch it again.",
-                    d.repo, d.pr
+                    "The CI watch of {}#{} at {short} ended without a result: {reason}. {}Run `makiba pr pushed` again for this head to watch it again.",
+                    d.repo,
+                    d.pr,
+                    if retries_done(w.conn(), &d.repo, d.pr, &d.head)? > 0 {
+                        "makibad watched this head again and it ended the same way. "
+                    } else {
+                        ""
+                    }
                 ),
             ),
         };
+        // Issue 1806: makibad watches the head again itself (`watch_again`); the secretary hears
+        // only once the tries are used up.
+        if let Outcome::Failed(reason) = &d.outcome
+            && retryable(reason)
+            && retries_done(w.conn(), &d.repo, d.pr, &d.head)? < retries
+            && ends_without_result(w.conn(), &d.repo, d.pr, &d.head)? < retries
+        {
+            w.append_event(&NewEvent {
+                kind,
+                actor: Some("makibad"),
+                payload: Some(&payload),
+                run_task_id: task.as_deref(),
+                ..Default::default()
+            })?;
+            return Ok(());
+        }
         if let (Outcome::Concluded(s, _), Some(runs)) = (&d.outcome, run_attempts)
             && s.status == "failed"
         {
@@ -2015,30 +2084,46 @@ fn record_result(
         })?;
         // A failed CI brings a parked run back with that reason (Issue 283). A watch that ended
         // without a result does not: it goes to the secretary only.
-        if let (Outcome::Concluded(s, _), Some(task)) = (&d.outcome, &task)
-            && s.status == "failed"
-        {
-            super::park::wake_with_notice(
+        let failed_task = match (&d.outcome, &task) {
+            (Outcome::Concluded(s, _), Some(task)) if s.status == "failed" => Some(task),
+            _ => None,
+        };
+        let woke = match failed_task {
+            Some(task) => super::park::wake_with_notice(
                 w,
                 task,
                 "ci_failed",
                 json!({"repo": d.repo, "pr": d.pr, "head_oid": d.head}),
                 &body,
-            )?;
-        }
-        let told = match (&d.outcome, &task) {
-            (Outcome::Concluded(s, _), Some(task)) if s.status == "failed" && lone_test_commit => {
-                tell_to_go_on(w, d, task)?
+            )?,
+            None => false,
+        };
+        let told = match failed_task {
+            Some(task) if lone_test_commit => tell_to_go_on(w, d, task)?,
+            _ => false,
+        };
+        // Issue 1803: any other failed head reaches the worker with the same links and log, unless
+        // the run was woken with this notice just now.
+        let sent = match failed_task {
+            Some(task) if !lone_test_commit && !woke && !acceptance_approvable => {
+                tell_the_failure(w, task, &body, d)?
             }
             _ => false,
         };
         // The sentence goes before the log's excerpt, which is data.
-        let body = if told {
+        let sentence = if told {
+            " makibad told the worker to go on."
+        } else if sent {
+            " makibad sent the worker this notice."
+        } else {
+            ""
+        };
+        let body = if sentence.is_empty() {
+            body
+        } else {
             let excerpt = d.excerpt.as_deref().unwrap_or("");
             let first = body.strip_suffix(excerpt).unwrap_or(&body);
-            format!("{first} makibad told the worker to go on.{excerpt}")
-        } else {
-            body
+            format!("{first}{sentence}{excerpt}")
         };
         // The notice (spec 5.4): the event, the message, the pending delivery with no attempt.
         let event = w.append_event(&NewEvent {
@@ -2741,6 +2826,183 @@ fn merged_via(
         Some(_) => return Ok(("hand", None)),
     };
     Ok((via, Some(attempt)))
+}
+
+/// Whether a watch that ended without a result for `reason` is watched again: a reason the
+/// poller wrote, never one that ended the row for a merge or a close (`end_row`).
+fn retryable(reason: &str) -> bool {
+    reason != "merged" && reason != "closed"
+}
+
+/// How many times makibad watched `head` of `repo#pr` again (`ci_watch_retried`).
+fn retries_done(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<i64> {
+    Ok(c.query_row(
+        "SELECT COUNT(*) FROM events WHERE kind = 'ci_watch_retried'
+           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+           AND json_extract(payload_json, '$.pr') = ?2
+           AND json_extract(payload_json, '$.head_oid') = ?3",
+        params![repo, pr, head],
+        |r| r.get(0),
+    )?)
+}
+
+/// How many watches of `head` of `repo#pr` already ended without a result (`ci_watch_failed`),
+/// so that an activation another path begins again (the attempt scout) cannot keep the
+/// secretary from hearing for good.
+fn ends_without_result(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<i64> {
+    Ok(c.query_row(
+        "SELECT COUNT(*) FROM events WHERE kind = 'ci_watch_failed'
+           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+           AND json_extract(payload_json, '$.pr') = ?2
+           AND json_extract(payload_json, '$.head_oid') = ?3",
+        params![repo, pr, head],
+        |r| r.get(0),
+    )?)
+}
+
+/// Issue 1806: each `failed` row whose newest watch result is a `ci_watch_failed` that ended
+/// without a result (not a merge or a close), of the head recorded last for a pull request that
+/// that is not closed or merged, finished at least `delay` ago, with tries left (`retries`), is watched
+/// again as a new activation: `watching`, with `ci_watch_retried` and `ci_watch_started`. The
+/// ledger holds the count, so the bound holds across a restart. A new head already replaced the
+/// row (`superseded`), so it is not read here.
+fn watch_again(w: &StateWriter, delay: Duration, retries: i64) -> Result<()> {
+    if retries <= 0 {
+        return Ok(());
+    }
+    let rows: Vec<(i64, String, i64, String, String, String)> = {
+        let mut q = w.conn().prepare(
+            "SELECT p.id, p.repo, p.pr, p.head_oid, r.task_id,
+                    (SELECT json_extract(e.payload_json, '$.reason') FROM events e
+                      WHERE e.kind = 'ci_watch_failed'
+                        AND lower(json_extract(e.payload_json, '$.repo')) = lower(p.repo)
+                        AND json_extract(e.payload_json, '$.pr') = p.pr
+                        AND json_extract(e.payload_json, '$.head_oid') = p.head_oid
+                      ORDER BY e.id DESC LIMIT 1)
+             FROM pr_watches p JOIN runs r ON r.id = p.run_id
+             WHERE p.status = 'failed' AND p.conclusion IS NULL
+               AND p.id = (SELECT max(q.id) FROM pr_watches q
+                           WHERE lower(q.repo) = lower(p.repo) AND q.pr = p.pr
+                             AND q.head_oid = p.head_oid)
+               AND (julianday('now') - julianday(p.finished_at)) * 86400000.0 >= ?1
+             ORDER BY p.id",
+        )?;
+        q.query_map([delay.as_millis() as f64], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+            ))
+        })?
+        .collect::<std::result::Result<_, _>>()?
+    };
+    for (id, repo, pr, head, task, reason) in rows {
+        // A pull request read closed, or merged, is not watched again (`end_merged` ends the
+        // rows of a merged one with the reason `merged`).
+        let gone: bool = w.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'pr_merged'
+               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_extract(payload_json, '$.pr') = ?2)
+             OR coalesce((SELECT kind = 'pr_closed' FROM events
+               WHERE kind IN ('pr_closed', 'pr_reopened', 'pr_opened', 'fix_pushed')
+               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_extract(payload_json, '$.pr') = ?2
+               ORDER BY id DESC LIMIT 1), 0)",
+            params![repo, pr],
+            |r| r.get(0),
+        )?;
+        if !retryable(&reason) || gone {
+            continue;
+        }
+        w.transaction(|w| {
+            let c = w.conn();
+            let current: Option<String> = c
+                .query_row(
+                    "SELECT json_extract(payload_json, '$.head_oid') FROM events
+                     WHERE kind IN ('pr_opened', 'fix_pushed')
+                       AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+                       AND json_extract(payload_json, '$.pr') = ?2
+                     ORDER BY id DESC LIMIT 1",
+                    params![repo, pr],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            let done = retries_done(c, &repo, pr, &head)?;
+            let old_stamp: String = c.query_row(
+                "SELECT started_at FROM pr_watches WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )?;
+            // The rerun this activation began as, with the attempt it took up (`take_up`).
+            let rerun: Option<Value> = c
+                .query_row(
+                    "SELECT payload_json FROM events WHERE kind = 'ci_rerun'
+                       AND json_extract(payload_json, '$.watch_id') = ?1
+                       AND json_extract(payload_json, '$.started_at') = ?2
+                     ORDER BY id DESC LIMIT 1",
+                    params![id, old_stamp],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|t| serde_json::from_str(&t).ok());
+            let n = if current.as_deref() == Some(head.as_str()) && done < retries {
+                c.execute(
+                    "UPDATE pr_watches SET status = 'watching', conclusion = NULL,
+                       finished_at = NULL, started_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                     WHERE id = ?1 AND status = 'failed'",
+                    [id],
+                )?
+            } else {
+                0
+            };
+            if n == 0 {
+                return Ok(());
+            }
+            let stamp: String = c.query_row(
+                "SELECT started_at FROM pr_watches WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )?;
+            let watched = json!({"repo": repo, "pr": pr, "head_oid": head});
+            let mut retried = watched.clone();
+            retried["watch_id"] = json!(id);
+            retried["started_at"] = json!(stamp);
+            retried["attempt"] = json!(done + 1);
+            // A watch that began as a rerun stays one (`is_rerun`).
+            for (kind, payload) in [
+                ("ci_watch_retried", &retried),
+                ("ci_rerun", &retried),
+                ("ci_watch_started", &watched),
+            ] {
+                let mut rerun_payload;
+                let payload = if kind == "ci_rerun" {
+                    let Some(old) = &rerun else { continue };
+                    rerun_payload = retried.clone();
+                    for k in ["run_id", "run_attempt"] {
+                        if let Some(v) = old.get(k) {
+                            rerun_payload[k] = v.clone();
+                        }
+                    }
+                    &rerun_payload
+                } else {
+                    payload
+                };
+                w.append_event(&NewEvent {
+                    kind,
+                    actor: Some("makibad"),
+                    payload: Some(payload),
+                    run_task_id: Some(&task),
+                    ..Default::default()
+                })?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 /// End the `watching` row `id` (`failed`) with its `ci_watch_failed` and `reason`, no notice.
