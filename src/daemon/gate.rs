@@ -2484,7 +2484,7 @@ changed by a merge of the base; otherwise the person is asked at the landing. {A
 
 /// What ends both of the paragraphs above.
 const AFTER_EVERYDAY: &str = "If makibad itself approved your design, the push still refuses an \
-edit of an existing test: ask as before. What your rules say about your commits, and about what \
+edit of an existing test its design review did not find to keep the same checks: ask as before. What your rules say about your commits, and about what \
 stays unchanged after the test commit, is as it was.";
 
 /// `everyday_only`'s definition, as the briefs say it.
@@ -2507,6 +2507,15 @@ you would ask about is not everyday, the person is asked about all of them.",
     )
 }
 
+/// The path half of `everyday_only`: `path` is covered by no line of the trust `list` nor by a
+/// built-in trust boundary, is no test setup by name, and its name does not say it guards safety.
+/// Issue 1758: a design approved by makibad and its push judge a test file by the same rule.
+pub(crate) fn everyday_path(path: &str, list: &[String]) -> bool {
+    !super::design_approval::touches(path, list, &|_| false)
+        && !is_infra(path)
+        && !named_for_safety(path)
+}
+
 /// Whether every path of `asked` (not empty) is an everyday test file of this pull request
 /// (docs/design/phase.md): `base` holds a readable list of safety tests that does not cover it
 /// (nor does a built-in trust boundary), its name does not say it guards safety
@@ -2525,9 +2534,7 @@ pub fn everyday_only(repo: &Path, base: &str, head: &str, asked: &[&str]) -> boo
     };
     !own.iter().any(|p| p.starts_with(".github/"))
         && asked.iter().all(|p| {
-            !super::design_approval::touches(p, &list, &|_| false)
-                && !is_infra(p)
-                && !named_for_safety(p)
+            everyday_path(p, &list)
                 && at_head
                     .get(*p)
                     .is_some_and(|(mode, _)| mode.starts_with("100"))

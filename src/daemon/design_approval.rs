@@ -10,6 +10,12 @@
 //! a trust boundary (`touches`), read at the round's base in the project's clone. Anything else
 //! escalates as before.
 //!
+//! Issue 1758: a design whose listed files that touch, and whose `edits_tests`, are all everyday
+//! existing tests (`everyday_test`) is approved too, when that round's reader also said
+//! `SAME-CHECKS: yes` and `PERSON-WORDS: none` of the design (`same_checks` true, `adds_words`
+//! false); the approval names those tests in `everyday_tests`, and the push lets their edits go.
+//! The merge gate judges the edits as before: it counts no answer of makibad's.
+//!
 //! The worker's list is only a claim: the push of a task whose one design approval is makibad's
 //! judges the branch's real changes by the same rule (`push_refusal`), and refuses a change that
 //! touches a trust boundary, so the person is asked.
@@ -137,6 +143,43 @@ fn existing_test(repo: &Path, base: &str, path: &str) -> bool {
     }
 }
 
+/// Issue 1758: whether `base` holds the file `path` as a test: one `gate::is_test` accepts that
+/// the base holds, or a `.rs` file whose content at base holds a test item (the rule the design
+/// round's `design-held-tests` marker uses).
+fn held_test(repo: &Path, base: &str, path: &str) -> bool {
+    if path.ends_with('/') {
+        return false;
+    }
+    let at = format!("{base}:{path}");
+    if gate::is_test(path) {
+        return git(repo, &["cat-file", "-e", &at]).is_some();
+    }
+    path.ends_with(".rs")
+        && git(repo, &["cat-file", "blob", &at])
+            .is_some_and(|t| gate::holds_tests(&String::from_utf8_lossy(&t)))
+}
+
+/// Issue 1758: whether `path` is a regular file of the tree `rev`.
+fn regular_at(repo: &Path, rev: &str, path: &str) -> bool {
+    git(repo, &["ls-tree", "-z", rev, "--", path]).is_some_and(|out| {
+        let line = String::from_utf8_lossy(&out);
+        line.split('\0').any(|l| {
+            l.split_once('\t')
+                .is_some_and(|(meta, name)| name == path && meta.starts_with("100"))
+        })
+    })
+}
+
+/// Issue 1758: whether `path`, a test file `base` holds, is an everyday test under `list`: a
+/// file, not a helper by the acceptance checker's classification (`gate::is_helper`), a regular
+/// file at `base`, and `gate::everyday_path`.
+fn everyday_test(repo: &Path, base: &str, path: &str, list: &[String]) -> bool {
+    !path.ends_with('/')
+        && !gate::is_helper(path)
+        && gate::everyday_path(path, list)
+        && regular_at(repo, base, path)
+}
+
 /// Whether `task` was dispatched `design_first` (Issue 337).
 fn design_first(c: &Connection, task: &str) -> rusqlite::Result<bool> {
     c.query_row(
@@ -162,21 +205,31 @@ fn approved_before(c: &Connection, task: &str) -> rusqlite::Result<bool> {
 
 /// What `decide` approves on: the review round, and the files read from its note.
 pub fn decide(c: &Connection, repos: &Path, id: i64) -> rusqlite::Result<Option<Value>> {
-    // A design entry with no `edits_tests` and no `owner` mark, still open.
-    let entry: Option<(String, String)> = c
+    // A design entry with no `owner` mark, still open; its `edits_tests` (Issue 1758), if any.
+    let entry: Option<(String, String, Option<String>)> = c
         .query_row(
-            "SELECT r.task_id, pr.slug FROM pending p
+            "SELECT r.task_id, pr.slug,
+                    CASE WHEN json_type(p.context_json, '$.edits_tests') IS NULL THEN NULL
+                         ELSE json_extract(p.context_json, '$.edits_tests') END
+             FROM pending p
              JOIN runs r ON r.id = p.run_id JOIN projects pr ON pr.id = r.project_id
              WHERE p.id = ?1 AND p.kind = 'question' AND p.status = 'open'
                AND json_extract(p.context_json, '$.kind') = 'design'
-               AND json_type(p.context_json, '$.edits_tests') IS NULL
                AND coalesce(json_extract(p.context_json, '$.owner'), 0) = 0",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((task, project)) = entry else {
+    let Some((task, project, edits)) = entry else {
         return Ok(None);
+    };
+    // An `edits_tests` that is not an array of paths is not judged: the person is asked.
+    let edits: Vec<String> = match edits {
+        None => Vec::new(),
+        Some(e) => match serde_json::from_str(&e) {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        },
     };
     if design_first(c, &task)? || approved_before(c, &task)? {
         return Ok(None);
@@ -227,11 +280,32 @@ pub fn decide(c: &Connection, repos: &Path, id: i64) -> rusqlite::Result<Option<
     let Some(list) = trust_list(&repo, base) else {
         return Ok(None);
     };
-    let existing = |p: &str| existing_test(&repo, base, p);
-    if files.iter().any(|f| touches(f, &list, &existing)) {
+    // Issue 1758: every path of `edits_tests` is one the note lists.
+    if edits.iter().any(|e| !files.contains(e)) {
         return Ok(None);
     }
-    Ok(Some(json!({
+    let existing = |p: &str| existing_test(&repo, base, p);
+    // Issue 1758: the files to judge are those that touch a trust boundary and those the entry
+    // names in `edits_tests`; each must be an everyday test the base holds, and then the round
+    // must have found that the design keeps the same checks and adds no word the person reads.
+    let judged: Vec<&String> = files
+        .iter()
+        .filter(|f| touches(f, &list, &existing) || edits.contains(f))
+        .collect();
+    let everyday = |f: &str| held_test(&repo, base, f) && everyday_test(&repo, base, f, &list);
+    if judged.iter().any(|f| !everyday(f)) {
+        return Ok(None);
+    }
+    let same = r["same_checks"] == json!(true) && r["adds_words"] == json!(false);
+    if !judged.is_empty() && !same {
+        return Ok(None);
+    }
+    let everyday_tests: Vec<&String> = if same {
+        files.iter().filter(|f| everyday(f)).collect()
+    } else {
+        Vec::new()
+    };
+    let mut on = json!({
         "review_command": command,
         "round": r["round"],
         "reader": r["reader"],
@@ -240,7 +314,34 @@ pub fn decide(c: &Connection, repos: &Path, id: i64) -> rusqlite::Result<Option<
         "base": base,
         "note_sha256": super::door::sha256_hex(note),
         "files": files,
-    })))
+    });
+    if !r["same_checks"].is_null() || !r["adds_words"].is_null() {
+        on["same_checks"] = r["same_checks"].clone();
+        on["adds_words"] = r["adds_words"].clone();
+        on["everyday_tests"] = json!(everyday_tests);
+    }
+    Ok(Some(on))
+}
+
+/// Issue 1758: the everyday tests of `task` that makibad's design approval covers
+/// (`approved_on.everyday_tests` of the design entry it answered yes); empty when none.
+pub fn everyday_tests(c: &Connection, task: &str) -> rusqlite::Result<Vec<String>> {
+    let on: Option<String> = c
+        .query_row(
+            "SELECT json_extract(p.context_json, '$.approved_on.everyday_tests') FROM pending p
+             JOIN runs r ON r.id = p.run_id
+             WHERE r.task_id = ?1 AND p.kind = 'question' AND p.status = 'answered'
+               AND p.answer = 'yes' AND p.answered_by = ?2
+               AND json_extract(p.context_json, '$.kind') = 'design'
+             ORDER BY p.id DESC LIMIT 1",
+            rusqlite::params![task, BY],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(on
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default())
 }
 
 /// Whether the one design approval of `task` is makibad's: an entry it answered yes, and none the
@@ -262,8 +363,10 @@ pub fn makibad_only(c: &Connection, task: &str) -> rusqlite::Result<bool> {
 /// may not go to origin, or `None`. Every path it changes against `base` (renames at both ends) is
 /// judged as `decide` judges a listed file, an existing test included whatever the test commit
 /// declares; and every test the gate finds edited against the merge base, with no test commit
-/// left out (unit tests in a source file), touches too.
-pub fn push_refusal(repo: &Path, base: &str, sent: &str) -> Option<String> {
+/// left out (unit tests in a source file), touches too. Issue 1758: a path of `allowed` (the
+/// approval's `everyday_tests`) that `sent` holds as a regular file and that is still an everyday
+/// test under the list at `base` (not a helper, `gate::everyday_path`) is not refused.
+pub fn push_refusal(repo: &Path, base: &str, sent: &str, allowed: &[String]) -> Option<String> {
     let nothing = "; nothing was pushed";
     let Some(list) = trust_list(repo, base) else {
         return Some(format!(
@@ -300,6 +403,12 @@ pub fn push_refusal(repo: &Path, base: &str, sent: &str) -> Option<String> {
     }
     found.sort();
     found.dedup();
+    found.retain(|p| {
+        !(allowed.contains(p)
+            && !gate::is_helper(p)
+            && gate::everyday_path(p, &list)
+            && regular_at(repo, sent, p))
+    });
     if found.is_empty() {
         return None;
     }

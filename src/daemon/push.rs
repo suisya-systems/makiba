@@ -93,6 +93,9 @@ struct Before {
     /// Issue 1422: the task's one design approval is makibad's (`design_approval::makibad_only`):
     /// its branch's changes are judged before they go (`design_approval::push_refusal`).
     makibad_approved: bool,
+    /// Issue 1758: the everyday tests makibad's design approval covers
+    /// (`design_approval::everyday_tests`), whose edits the push lets go.
+    designed_tests: Vec<String>,
     /// Issue 1487: the merge approval mode is `acceptance`.
     acceptance: bool,
     /// Issue 1487: the head of the task's newest passed diff review, when that review was asked to
@@ -242,6 +245,7 @@ impl Before {
             failed,
             design: design_wait(c, task)?,
             makibad_approved: super::design_approval::makibad_only(c, task)?,
+            designed_tests: super::design_approval::everyday_tests(c, task)?,
             open: Open::read(w, task)?,
         })
     }
@@ -1038,7 +1042,7 @@ fn approved_changes(
     if !j.before.makibad_approved {
         return Ok(());
     }
-    match super::design_approval::push_refusal(dir, base, sent) {
+    match super::design_approval::push_refusal(dir, base, sent, &j.before.designed_tests) {
         Some(why) => Err(why),
         None => Ok(()),
     }

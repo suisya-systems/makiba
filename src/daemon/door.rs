@@ -12364,6 +12364,10 @@ impl Door {
         if let Some(same) = a.same_checks {
             answer["same_checks"] = json!(same);
         }
+        // Issue 1758: a design round's verdict on words the person reads.
+        if let Some(adds) = a.adds_words {
+            answer["adds_words"] = json!(adds);
+        }
         // Issue 1103: the reader of this diff round was asked to check a refactor-only claim.
         if !design && snap.refactor.is_some() {
             answer["refactor_claimed"] = json!(true);
