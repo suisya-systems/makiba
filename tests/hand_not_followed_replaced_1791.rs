@@ -189,20 +189,6 @@ impl Org {
             .collect()
     }
 
-    /// How many ordinary holds (`merge_held` with `keep`) the task has.
-    fn holds(&self, task: &str) -> i64 {
-        self.w
-            .conn()
-            .query_row(
-                "SELECT count(*) FROM events h JOIN runs r ON r.id = h.run_id
-                 WHERE r.task_id = ?1 AND h.kind = 'merge_held'
-                   AND json_extract(h.payload_json, '$.keep') = 1",
-                [task],
-                |r| r.get(0),
-            )
-            .unwrap()
-    }
-
     /// Run the pass until the CI-passed notice of `repo#5` at `head` is written.
     fn until_passed_notice(&mut self, repo: &str, head: &str) -> String {
         let prefix = passed_prefix(repo, head);
