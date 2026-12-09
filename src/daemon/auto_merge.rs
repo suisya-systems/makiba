@@ -326,6 +326,79 @@ fn waiting_in(
     }))
 }
 
+/// Issue 1784: whether `head` of `repo#pr` waits for a merge request though its CI failed: the PR
+/// watch recorded that only `acceptance` failed with approvable lines only (`acceptance_approvable`,
+/// newer than the head's newest `ci_completed`), and nothing keeps makibad from asking, as
+/// `waiting_in` reads it. `readiness` of the answer is that record's id and `since` its time.
+pub(super) fn failed_waiting(
+    c: &Connection,
+    repo: &str,
+    pr: i64,
+    head: &str,
+) -> Result<Option<Waiting>> {
+    failed_waiting_in(c, &super::prwatch::followed(c, None)?, repo, pr, head)
+}
+
+fn failed_waiting_in(
+    c: &Connection,
+    follows: &[super::prwatch::Followed],
+    repo: &str,
+    pr: i64,
+    head: &str,
+) -> Result<Option<Waiting>> {
+    let Some(f) = follows
+        .iter()
+        .find(|f| !f.closed && f.pr == pr && f.repo.eq_ignore_ascii_case(repo))
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    let newest = super::prwatch::newest_head(c, &f.task)?;
+    if !newest.is_some_and(|h| h.eq_ignore_ascii_case(head)) {
+        return Ok(None);
+    }
+    let record: Option<(i64, String)> = c
+        .query_row(
+            "SELECT a.id, a.occurred_at FROM events a WHERE a.kind = 'acceptance_approvable'
+               AND lower(json_extract(a.payload_json, '$.repo')) = lower(?1)
+               AND json_extract(a.payload_json, '$.pr') = ?2
+               AND lower(json_extract(a.payload_json, '$.head_oid')) = lower(?3)
+               AND NOT EXISTS (SELECT 1 FROM events n WHERE n.kind = 'ci_completed' AND n.id > a.id
+                                 AND lower(json_extract(n.payload_json, '$.repo')) = lower(?1)
+                                 AND json_extract(n.payload_json, '$.pr') = ?2
+                                 AND lower(json_extract(n.payload_json, '$.head_oid')) = lower(?3))
+             ORDER BY a.id DESC LIMIT 1",
+            params![repo, pr, head],
+            |q| Ok((q.get(0)?, q.get(1)?)),
+        )
+        .optional()?;
+    let Some((readiness, since)) = record else {
+        return Ok(None);
+    };
+    // A watch at work on the head (a rerun of its CI) makes the record no word on it yet.
+    let watching: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pr_watches p JOIN runs r ON r.id = p.run_id
+           WHERE r.task_id = ?1 AND p.status = 'watching')",
+        [&f.task],
+        |q| q.get(0),
+    )?;
+    if watching
+        || f.act
+        || door::act_awaiting(c, &f.repo, pr)?.is_some()
+        || standing_hold(c, &f.task, &f.repo, pr, head)?.is_some()
+        || super::prwatch::update_running(c, &f.task)?.is_some()
+        || requested(c, &f.repo, pr, head)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(Waiting {
+        task: f.task,
+        readiness,
+        since,
+        after_gate: None,
+    }))
+}
+
 /// Issue 1587 (docs/design/auto-merge.md section 11): for each `(repo, pr, head)` of `passed`,
 /// open pull requests whose CI passed at `head`, what it waits for when nothing moves it, as
 /// `{what, number?, state?}` (empty when nothing is known); `None` while something does. Read
@@ -622,26 +695,39 @@ impl AutoMerge {
             if self.running.contains_key(&key) {
                 continue;
             }
-            let Some(wt) = waiting_in(w.conn(), &follows, &f.repo, f.pr, &head, None)? else {
+            let waiting = waiting_in(w.conn(), &follows, &f.repo, f.pr, &head, None)?;
+            // Issue 1784: a head whose CI failed in `acceptance` alone, by construction, is asked
+            // for at once, with no set time.
+            let approvable = waiting.is_none();
+            let found = match waiting {
+                Some(wt) => Some(wt),
+                None => failed_waiting_in(w.conn(), &follows, &f.repo, f.pr, &head)?,
+            };
+            let Some(wt) = found else {
                 continue;
             };
-            if self
-                .counted
-                .as_ref()
-                .is_some_and(|c| !c.holds(wt.readiness))
-            {
-                continue;
-            }
-            let waited: f64 = w.conn().query_row(
-                "SELECT (julianday(?2) - julianday(?1)) * 86400000.0",
-                params![wt.since, now],
-                |q| q.get(0),
-            )?;
-            if waited < after_ms as f64 {
-                continue;
-            }
-            let mut auto = json!({"task": wt.task, "readiness": wt.readiness, "since": wt.since,
-                                  "after_ms": after_ms, "waited_ms": waited as i64});
+            let mut auto = if approvable {
+                json!({"task": wt.task, "readiness": Value::Null, "since": wt.since,
+                       "approvable": wt.readiness, "after_ms": 0, "waited_ms": 0})
+            } else {
+                if self
+                    .counted
+                    .as_ref()
+                    .is_some_and(|c| !c.holds(wt.readiness))
+                {
+                    continue;
+                }
+                let waited: f64 = w.conn().query_row(
+                    "SELECT (julianday(?2) - julianday(?1)) * 86400000.0",
+                    params![wt.since, now],
+                    |q| q.get(0),
+                )?;
+                if waited < after_ms as f64 {
+                    continue;
+                }
+                json!({"task": wt.task, "readiness": wt.readiness, "since": wt.since,
+                       "after_ms": after_ms, "waited_ms": waited as i64})
+            };
             let mut read = None;
             if let Some(id) = wt.after_gate {
                 if self
@@ -749,7 +835,8 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
             .map(str::to_string)
             .unwrap_or_else(|| v.to_string())
     };
-    let waits = status == "refused" && r["waits"] == json!(true);
+    // A head of a failed acceptance is not asked for again after a merge-order wait.
+    let waits = status == "refused" && r["waits"] == json!(true) && !auto["approvable"].is_i64();
     let answer = match status.as_str() {
         "accepted" => {
             // Issue 1499: what the gate showed without asking.
@@ -786,7 +873,10 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
     };
     let minutes = auto["waited_ms"].as_i64().unwrap_or_default() / 60_000;
     let short = &head[..head.len().min(7)];
-    let why = if auto["after_gate"].is_i64() {
+    let why = if auto["approvable"].is_i64() {
+        "its CI failed in acceptance alone, and every acceptance-check line of its log is approvable"
+            .to_string()
+    } else if auto["after_gate"].is_i64() {
         "the pull requests its merge waited for are no longer open".to_string()
     } else {
         format!(
