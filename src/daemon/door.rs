@@ -1601,7 +1601,51 @@ fn design_approved(w: &StateWriter, id: i64) -> Result<Option<Value>, DoorError>
 
 fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
     let c = w.conn();
+    // Issue 1774: the turn whose unasked question this call covers; the commands row is its
+    // record, and the rule `unasked_question` reads it there.
+    if !matches!(
+        args.get("covers"),
+        None | Some(Value::Null) | Some(Value::String(_))
+    ) {
+        return Err(usage(
+            "the argument covers is a turn key such as \"<spawn>#<turn>\"",
+        ));
+    }
     match str_arg(args, "action")? {
+        "not_pending" => {
+            if role != Role::Secretary {
+                return Err(refuse(
+                    ErrorKind::Denied,
+                    "only the secretary says its own question needed no pending entry",
+                    "",
+                ));
+            }
+            let key = str_arg(args, "covers")?;
+            let why = str_arg(args, "why")?;
+            if !matches!(why, "no_question" | "no_task") {
+                return Err(usage(format!("why is no_question or no_task, not {why:?}")));
+            }
+            // Only a raised one: a clear of a turn not raised (yet) would hide its question.
+            let open: bool = c
+                .query_row(
+                    "SELECT COALESCE((SELECT kind FROM events
+                       WHERE kind IN ('anomaly_raised', 'anomaly_cleared')
+                         AND json_extract(payload_json, '$.rule') = 'unasked_question'
+                         AND json_extract(payload_json, '$.turn_key') = ?1
+                       ORDER BY id DESC LIMIT 1) = 'anomaly_raised', 0)",
+                    [key],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !open {
+                return Err(refuse(
+                    ErrorKind::NotFound,
+                    format!("no open unasked_question for the turn {key:?}"),
+                    "makiba status lists the open anomalies with their turns",
+                ));
+            }
+            Ok(json!({"covers": key, "why": why}))
+        }
         "add" => {
             let task = str_arg(args, "task")?;
             let q = str_arg(args, "question")?;
@@ -1786,7 +1830,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
         }
         "count" => answer_counts(c, args),
         other => Err(usage(format!(
-            "action is add, escalate, withdraw, list or count, not {other:?}"
+            "action is add, escalate, withdraw, list, count or not_pending, not {other:?}"
         ))),
     }
 }
@@ -13001,13 +13045,14 @@ fn tool(v: Verb) -> Value {
             &["task_id"],
         ),
         Verb::Pending => (
-            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it lets review set such an allowance. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them.",
+            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it lets review set such an allowance. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold.",
             Map::from_iter(
                 [
                     (
                         "action".into(),
-                        json!({"type": "string", "enum": ["add", "escalate", "withdraw", "list", "count"]}),
+                        json!({"type": "string", "enum": ["add", "escalate", "withdraw", "list", "count", "not_pending"]}),
                     ),
+                    ("covers".into(), text.clone()),
                     ("from".into(), text.clone()),
                     ("to".into(), text.clone()),
                     ("id".into(), json!({"type": "integer"})),
