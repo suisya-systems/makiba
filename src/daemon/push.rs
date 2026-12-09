@@ -1983,6 +1983,14 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<(i64, (S
                     .is_some_and(|r| !r.head.eq_ignore_ascii_case(head)) =>
             {
                 let record = record_head(w, j, head, *base_merge)?.unwrap_or_default();
+                // Asks for `pr pushed` unless makibad recorded this head itself.
+                asks_pr = !match &j.readiness {
+                    Some(r) => {
+                        super::door::newest_head(w, &r.repo, r.pr)?.as_deref()
+                            == Some(head.as_str())
+                    }
+                    None => false,
+                };
                 format!(
                     "The branch {} of {} already holds origin/{base}; nothing was merged. origin \
                      has it at {head}. {record} If the worker's tree is behind it, {}",
