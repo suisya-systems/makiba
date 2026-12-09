@@ -3971,6 +3971,16 @@ fn reported_head(text: &str) -> Option<&str> {
         .rfind(|t| t.len() == 40 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
+/// Issue 1808: whether a done report's text is only the one-line report of a worker that took the
+/// branch's update in, `fast-forwarded to <head>, nothing committed` (the worker rules), which
+/// brings no new work.
+fn fast_forward_only(text: &str) -> bool {
+    let line = text.trim().trim_end_matches('.');
+    line.strip_prefix("fast-forwarded to ")
+        .and_then(|rest| rest.strip_suffix(", nothing committed"))
+        .is_some_and(|head| !head.is_empty() && head.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
 /// Issue 1768: makibad's own push of the head a worker's done report names, accepted for its push
 /// pass (push.rs), which pushes it only when it is the branch's test commit and by the same checks
 /// as a `push` with `head`. Only for the first push of a code run: nothing pushed for the run, no
@@ -4125,6 +4135,10 @@ fn report_saving(
         let mut payload = json!({"task": task, "state": state, "review": review});
         if let Some(h) = reported {
             payload["head"] = json!(h);
+        }
+        // Issue 1808: a fast-forward line is no new work: the landing's close reads past it.
+        if state == "done" && fast_forward_only(text) {
+            payload["fast_forward_only"] = json!(true);
         }
         // Absent is not declared (Issue 1557): a note that could not be saved withdraws it, so
         // the secretary closes the task and saves it.
