@@ -1965,7 +1965,10 @@ fn set_aside(w: &StateWriter, role: Role, args: &Value) -> Response {
     let c = w.conn();
     let id = id_arg(args)?;
     let reason = str_arg(args, "reason")?.trim();
-    if reason.is_empty() || reason.contains('\n') || reason.chars().count() > SET_ASIDE_REASON_MAX {
+    let one_line = !reason
+        .chars()
+        .any(|ch| ch.is_control() || ch == '\u{2028}' || ch == '\u{2029}');
+    if reason.is_empty() || !one_line || reason.chars().count() > SET_ASIDE_REASON_MAX {
         return Err(usage(format!(
             "reason is one line of at most {SET_ASIDE_REASON_MAX} characters, saying why nothing needs the person"
         )));
