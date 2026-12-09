@@ -2075,7 +2075,7 @@ fn record_result(
         // The sentence goes before the log's excerpt, which is data.
         let sentence = if told {
             " makibad told the worker to go on."
-        } else if sent || woke {
+        } else if sent {
             " makibad sent the worker this notice."
         } else {
             ""
