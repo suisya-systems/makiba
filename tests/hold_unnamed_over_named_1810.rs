@@ -1,6 +1,7 @@
 //! Issue 1810, diff review round 1: an ordinary hold that names nothing, asked while a named hold
 //! stands, is not lifted when the named change lands; a hold that names a change is not put over
-//! one that names nothing, nor one that names the same number in another repository.
+//! one that names nothing, nor one that names the same number in another repository; an Issue is
+//! matched through the project whose repository it is in.
 //!
 //! The harness is `tests/hold_until_landed_1810.rs`'s: the door and the PR watch in this process,
 //! with a stand-in `gh`.
@@ -221,4 +222,21 @@ fn a_named_hold_in_another_repository_is_not_the_standing_one() {
     prwatch::register(&org.w, "pr_opened", "a", "o/other", 5, HEAD).unwrap();
     let r = org.hold("a", json!({"after_pr": LANDS}));
     assert_eq!(kind(&r), Some(ErrorKind::Conflict), "{r:?}");
+}
+
+/// Diff review round 4: an Issue of another project's repository is matched through that
+/// project's runs, as an order's is.
+#[test]
+fn an_issue_of_another_projects_repository_is_matched_through_that_project() {
+    let org = Org::new();
+    org.w
+        .ensure_project("q", None, Some("https://github.com/o/q"))
+        .unwrap();
+    prwatch::register(&org.w, "pr_opened", "c", "o/q", 5, HEAD).unwrap();
+    let held = org.hold("c", json!({"after_issue": 7})).unwrap();
+    assert_eq!(held["until"]["repo"], "o/q", "{held}");
+    assert_eq!(held["until"]["project"], "q", "{held}");
+    // The task's own project, for its own repository.
+    let own = org.hold("e", json!({"after_issue": 7})).unwrap();
+    assert_eq!(own["until"]["project"], SLUG, "{own}");
 }

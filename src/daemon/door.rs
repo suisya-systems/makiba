@@ -12172,7 +12172,7 @@ fn merge_hold(
         let until = match until {
             None => None,
             Some((after, number)) => {
-                let (project, url): (String, Option<String>) = w.conn().query_row(
+                let (own, url): (String, Option<String>) = w.conn().query_row(
                     "SELECT p.slug, p.origin_url FROM runs r JOIN projects p ON p.id = r.project_id
                      WHERE r.task_id = ?1",
                     [&task],
@@ -12186,10 +12186,48 @@ fn merge_hold(
                     return Ok(Err(refuse(
                         ErrorKind::Conflict,
                         format!(
-                            "project {project} of task {task} records no repository; nothing was recorded"
+                            "project {own} of task {task} records no repository; nothing was recorded"
                         ),
                         "hold it with no after_pr or after_issue, and lift it yourself",
                     )));
+                };
+                // An Issue is matched through the runs of the project whose recorded repository
+                // is `repo`, as an order's is (the task's own project when it is one of them).
+                let project = if after == "issue" {
+                    let found: Vec<String> = w
+                        .conn()
+                        .prepare(
+                            "SELECT slug, origin_url FROM projects WHERE status = 'active'
+                             ORDER BY slug",
+                        )?
+                        .query_map([], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                        .into_iter()
+                        .filter(|(_, url)| {
+                            url.as_deref()
+                                .and_then(super::triage::owner_repo_from_url)
+                                .is_some_and(|r| r.eq_ignore_ascii_case(&repo))
+                        })
+                        .map(|(slug, _)| slug)
+                        .collect();
+                    if found.contains(&own) {
+                        own
+                    } else if let [slug] = found.as_slice() {
+                        slug.clone()
+                    } else {
+                        return Ok(Err(refuse(
+                            ErrorKind::Conflict,
+                            format!(
+                                "the project of Issue {repo}#{number} cannot be told ({} active projects record {repo}); nothing was recorded",
+                                found.len()
+                            ),
+                            "hold it with no after_issue, and lift it yourself",
+                        )));
+                    }
+                } else {
+                    own
                 };
                 if after == "pr" && at.as_ref().is_some_and(|(_, pr, _)| *pr == number) {
                     return Ok(Err(usage("a pull request cannot wait for itself")));
@@ -12296,7 +12334,7 @@ fn merge_hold(
             let mut held = json!({"status": "held", "hold": hold});
             if let Some(until) = &until {
                 held["until"] = json!({"after": until["after"], "number": until["number"],
-                                       "repo": until["repo"]});
+                                       "repo": until["repo"], "project": until["project"]});
             }
             return Ok(Ok(answer(held)));
         }
