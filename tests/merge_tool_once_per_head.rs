@@ -1,10 +1,11 @@
 //! Issue 889: the merge tool, as the secretary's `tools/list` shows it, says that makibad's own
-//! request for a head happens once (any recorded merge request naming the head counts, Issue 844)
-//! and that every outcome of it other than an allowed one is the secretary's to act on, as
-//! skills/pull-request/SKILL.md says. The test runs the real binary, `makiba daemon` on the
-//! stand-in base, in a scratch folder that is also its `HOME` and its XDG folders, with the
-//! person's socket off (`MAKIBA_DOOR=none`), and reads the description over the MCP server with
-//! the secretary's token.
+//! request for a head happens once (any recorded merge request naming the head counts, Issue 844),
+//! and again only after a request that could not be run (Issue 1805: unavailable with no pending
+//! entry, or not known with the pull request open), and that every other outcome is the
+//! secretary's to act on, as skills/pull-request/SKILL.md says. The test runs the real binary,
+//! `makiba daemon` on the stand-in base, in a scratch folder that is also its `HOME` and its XDG
+//! folders, with the person's socket off (`MAKIBA_DOOR=none`), and reads the description over the
+//! MCP server with the secretary's token.
 
 mod common;
 
@@ -135,15 +136,28 @@ fn the_merge_tool_says_makibads_own_request_is_once_per_head_and_the_rest_is_the
         .unwrap_or_else(|| panic!("the secretary has no merge tool: {r}"));
     let description = merge["description"].as_str().unwrap();
     for part in [
-        "makibad asks for a head only once",
-        "once a merge request that names the head is recorded, yours or its own, makibad does not ask for that head again",
+        "makibad asks for a head once; once a merge request that names the head is recorded, yours or its own, it asks again only after a request that could not be run",
         "When its notice says the gate allowed its request, do not call merge for that head",
-        "every other outcome its notice names (pending, refused, unavailable, or a merge act's notice that says refused by GitHub or not known) is yours to act on, as the same answer to your own request would be",
-        "nothing asks again for that head unless you do",
+        "When a merge request at a head (yours or makibad's) ends unavailable with no pending entry, or its merge act ends not known with the pull request open, makibad asks again for that head itself, by the same method, at most 3 times",
+        "do not call merge for that head meanwhile",
+        "Every other outcome is yours to act on, as the same answer to your own request would be",
+        "unavailable naming a pending entry (the person's, as pending is)",
+        "any outcome of the person's merge approve",
     ] {
         assert!(
             description.contains(part),
             "the merge tool's description lacks {part:?}: {description}"
+        );
+    }
+    // Issue 1805: no sentence is left that says nothing is asked again.
+    for gone in [
+        "Nothing is retried",
+        "nothing asks again for that head unless you do",
+        "makibad does not ask for that head again",
+    ] {
+        assert!(
+            !description.contains(gone),
+            "the merge tool's description still says {gone:?}: {description}"
         );
     }
 }
