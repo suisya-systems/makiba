@@ -1,0 +1,766 @@
+//! makibad posts the acceptance approval's comment and reruns the failed jobs itself, after the
+//! person's signed approval (Issue 1786, slice 1).
+//!
+//! The person's `merge approve` of an entry whose acceptance fails by construction writes
+//! `acceptance_approved` (`door::acceptance_approved`) with the comment that carries the approval
+//! text and the person's signature. For each such approval A that is still due, this pass:
+//!
+//! 1. reads the pull request's comments and, when none is A's comment, posts it exactly;
+//! 2. then reruns the failed jobs of each failed workflow run of A's head, once per run, and
+//!    records the rerun as `pr` state `rerun` does (`prwatch::rerun`).
+//!
+//! Every step is recorded as an `acceptance_step` event {approval: A, step, ...}:
+//! `comment` (outcome `posted` or `present`), `rerun_asked` (run, attempt: written before the
+//! call), `rerun_called` (run: the call answered success), `rerun` (the step's end: `watch` is
+//! what `prwatch::rerun` did, or outcome `none_failed`), and `end` (outcome `withdrawn`, with
+//! why). A step that failed its tries is recorded with outcome `failed` and told to the secretary
+//! once. An approval with a `rerun` record or an outcome `failed` or `withdrawn` is no longer read:
+//! the first pass reads the open ones whole, later passes only the approvals newer than the last
+//! one read (only this pass ends one), so a pass's cost does not grow with ended approvals.
+//!
+//! A is due while it is the newest `acceptance_approved` of (repository, pull request, head); its
+//! head is the pull request's current head across every task (no other head of it was recorded,
+//! by any task, after A; the gate approved the head current then); a run follows
+//! the pull request and has not read it closed (`prwatch::followed`); and no `merge_attempted` at
+//! the head came after A. The merge request stays the secretary's (slice 2 moves it).
+//!
+//! GitHub is called on a spawned thread, one call in flight per approval and at most one act (a
+//! post or one rerun) per call. A is checked due under the writer before each call, and again in
+//! the transaction that writes `rerun_asked` before a rerun. A call's answer is taken up by a later
+//! pass. A failed call is tried again `again` later, three tries in all per step; before a step is
+//! made `failed`, a read shows whether GitHub applied the act whose answer was lost. Tries are
+//! counted in memory: after a restart a step has three more, and the read before every act keeps a
+//! try from acting twice.
+
+use super::gh::{GhError, run_gh};
+use crate::db::Result;
+use crate::db::writer::{NewEvent, StateWriter};
+use crate::spec::AGENT_SECRETARY;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// The event kind of a step of the pass.
+pub const KIND: &str = "acceptance_step";
+
+/// How many tries a step has before it fails.
+const TRIES: u32 = 3;
+
+/// How long a failed call, or a wait for runs still going, waits before the next read.
+pub const AGAIN: Duration = Duration::from_secs(60);
+
+/// The conclusions of a completed workflow run that are not a failure (`prwatch::bucket`'s pass
+/// and skipping); every other conclusion of a completed run is a failure.
+const NOT_FAILED: &[&str] = &["success", "skipped", "neutral"];
+
+/// The notice the person's acceptance approval of pending entry `id` sends the secretary.
+pub fn approval_notice(
+    id: i64,
+    (repo, pr, head, method): (&str, i64, &str, &str),
+    failures: &[String],
+    comment: &str,
+) -> String {
+    format!(
+        "The person approved pending merge entry {id} ({repo}#{pr} at {}, by {method}): acceptance fails by construction ({}). makibad posts this comment on the pull request and reruns the failed jobs at this head, and records the rerun; when the CI notice says passed at this head and it can be queued, ask merge again with method {method}. The comment:\n{comment}",
+        &head[..head.len().min(12)],
+        failures.join("; ")
+    )
+}
+
+/// A workflow run of the head, as GitHub lists it.
+#[derive(Debug, Clone)]
+struct Run {
+    id: i64,
+    attempt: i64,
+    completed: bool,
+    failed: bool,
+    conclusion: String,
+}
+
+/// What a call on GitHub answered.
+enum Answer {
+    Comments(std::result::Result<Vec<String>, String>),
+    Posted(std::result::Result<(), String>),
+    Runs(std::result::Result<Vec<Run>, String>),
+    Rerun(i64, std::result::Result<(), String>),
+}
+
+/// The approval as `acceptance_approved` holds it.
+#[derive(Clone)]
+struct Approval {
+    id: i64,
+    repo: String,
+    github: String,
+    pr: i64,
+    head: String,
+    task: String,
+    pending: i64,
+    comment: String,
+}
+
+/// The steps an approval has recorded.
+#[derive(Default)]
+struct Steps {
+    comment: bool,
+    /// run id -> the attempt it was at when the rerun was asked.
+    asked: HashMap<i64, i64>,
+    called: HashSet<i64>,
+}
+
+/// The `gh` program and the flag that ends every call of the pass, with what it started.
+#[derive(Clone)]
+struct Gh {
+    program: String,
+    cancel: Arc<AtomicBool>,
+}
+
+pub struct ApprovedSteps {
+    gh: Gh,
+    again: Duration,
+    running: HashMap<i64, JoinHandle<Answer>>,
+    answers: HashMap<i64, Answer>,
+    /// (approval, step) -> failed tries.
+    tries: HashMap<(i64, &'static str), u32>,
+    /// approval -> no call before this time.
+    not_before: HashMap<i64, Instant>,
+    /// Approvals whose comment this process tried to post.
+    posted: HashSet<i64>,
+    /// (approval, step) -> the last failed call's error, for the notice of a failed step.
+    last: HashMap<(i64, &'static str), String>,
+    /// The approvals not yet ended, read whole at the first pass and then only those newer than
+    /// `seen`: only this pass ends one, so a pass's cost does not grow with ended approvals.
+    open: Option<BTreeMap<i64, Approval>>,
+    /// The newest `acceptance_approved` read so far.
+    seen: i64,
+}
+
+impl Default for ApprovedSteps {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for ApprovedSteps {
+    /// Every call in flight is ended, its `gh` child killed, and its thread joined: makibad drops
+    /// the pass before it lets its lock go, so no call of this process lands after another makibad
+    /// has started (the PR watch's own rule).
+    fn drop(&mut self) {
+        self.gh.cancel.store(true, Ordering::SeqCst);
+        for (_, t) in std::mem::take(&mut self.running) {
+            let _ = t.join();
+        }
+    }
+}
+
+impl ApprovedSteps {
+    pub fn new() -> ApprovedSteps {
+        ApprovedSteps {
+            gh: Gh {
+                program: super::gh::program(),
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
+            again: AGAIN,
+            running: HashMap::new(),
+            answers: HashMap::new(),
+            tries: HashMap::new(),
+            not_before: HashMap::new(),
+            posted: HashSet::new(),
+            last: HashMap::new(),
+            open: None,
+            seen: 0,
+        }
+    }
+
+    /// Wait `again` after a failed call or a wait for runs still going (`AGAIN` by default).
+    pub fn again(mut self, again: Duration) -> ApprovedSteps {
+        self.again = again;
+        self
+    }
+
+    /// The calls still in flight.
+    pub fn in_flight(&self) -> usize {
+        self.running.len()
+    }
+
+    /// Wait for every call in flight to end; their answers are taken up by the next pass.
+    pub fn settle(&mut self) {
+        for (id, t) in std::mem::take(&mut self.running) {
+            if let Ok(a) = t.join() {
+                self.answers.insert(id, a);
+            }
+        }
+    }
+
+    /// One pass: take up the answers of the calls that ended, then go on with each open approval.
+    pub fn pass(&mut self, w: &StateWriter) -> Result<()> {
+        let done: Vec<i64> = self
+            .running
+            .iter()
+            .filter(|(_, t)| t.is_finished())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in done {
+            if let Some(t) = self.running.remove(&id)
+                && let Ok(a) = t.join()
+            {
+                self.answers.insert(id, a);
+            }
+        }
+        let upto = newest(w.conn())?;
+        if self.open.is_none() || upto > self.seen {
+            let after = if self.open.is_some() { self.seen } else { 0 };
+            let found = open(w.conn(), after, upto)?;
+            let known = self.open.get_or_insert_with(BTreeMap::new);
+            known.extend(found.into_iter().map(|a| (a.id, a)));
+            self.seen = upto;
+        }
+        let approvals: Vec<Approval> = self.open.iter().flat_map(|m| m.values().cloned()).collect();
+        for a in approvals {
+            if self.running.contains_key(&a.id) {
+                continue;
+            }
+            let answer = self.answers.remove(&a.id);
+            if let Some(why) = not_due(w.conn(), &a)? {
+                self.withdraw(w, &a, answer, &why)?;
+                continue;
+            }
+            let steps = steps(w.conn(), a.id)?;
+            if !steps.comment {
+                self.comment(w, &a, answer)?;
+            } else {
+                self.rerun(w, &a, answer, &steps)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a call for `a` may start now.
+    fn ready(&self, a: i64) -> bool {
+        self.not_before.get(&a).is_none_or(|t| Instant::now() >= *t)
+    }
+
+    /// One more failed try of `step` of `a`, which failed with `err`; the tries so far.
+    fn failed_try(&mut self, a: i64, step: &'static str, err: &str) -> u32 {
+        let n = self.tries.entry((a, step)).or_insert(0);
+        *n += 1;
+        let n = *n;
+        self.not_before.insert(a, Instant::now() + self.again);
+        self.last.insert((a, step), err.to_string());
+        n
+    }
+
+    /// `why`, with the last failed call's error of `step` of `a` when there was one.
+    fn with_last(&self, a: i64, step: &'static str, why: &str) -> String {
+        match self.last.get(&(a, step)) {
+            Some(e) if e != why => format!("{why} (last answer: {e})"),
+            _ => why.to_string(),
+        }
+    }
+
+    fn tries_of(&self, a: i64, step: &'static str) -> u32 {
+        self.tries.get(&(a, step)).copied().unwrap_or(0)
+    }
+
+    fn spawn(&mut self, a: i64, call: impl FnOnce() -> Answer + Send + 'static) {
+        self.not_before.remove(&a);
+        self.running.insert(a, std::thread::spawn(call));
+    }
+
+    /// A no longer due: an act whose answer came back is recorded, then its end.
+    fn withdraw(
+        &mut self,
+        w: &StateWriter,
+        a: &Approval,
+        answer: Option<Answer>,
+        why: &str,
+    ) -> Result<()> {
+        w.transaction(|w| {
+            match answer {
+                Some(Answer::Posted(Ok(()))) => {
+                    record(
+                        w,
+                        a,
+                        json!({"step": "comment", "outcome": "posted", "withdrawn": true}),
+                    )?;
+                }
+                Some(Answer::Rerun(run, Ok(()))) => {
+                    record(
+                        w,
+                        a,
+                        json!({"step": "rerun_called", "run": run, "withdrawn": true}),
+                    )?;
+                }
+                _ => {}
+            }
+            record(
+                w,
+                a,
+                json!({"step": "end", "outcome": "withdrawn", "why": why}),
+            )?;
+            Ok(())
+        })?;
+        self.forget(a.id);
+        Ok(())
+    }
+
+    fn forget(&mut self, a: i64) {
+        self.tries.retain(|(id, _), _| *id != a);
+        self.last.retain(|(id, _), _| *id != a);
+        self.not_before.remove(&a);
+        self.posted.remove(&a);
+        if let Some(open) = self.open.as_mut() {
+            open.remove(&a);
+        }
+    }
+
+    /// The step `failed`, and one notice to the secretary.
+    fn fail(&mut self, w: &StateWriter, a: &Approval, step: &'static str, why: &str) -> Result<()> {
+        let what = if step == "comment" {
+            "post the approval comment"
+        } else {
+            "rerun the failed jobs"
+        };
+        w.transaction(|w| {
+            record(w, a, json!({"step": step, "outcome": "failed", "reason": why}))?;
+            super::door::notice(
+                w,
+                AGENT_SECRETARY,
+                &a.task,
+                &format!(
+                    "makibad could not {what} for the person's approval in pending entry {} ({}#{} at {}): {why}. Tell the person.",
+                    a.pending,
+                    a.repo,
+                    a.pr,
+                    &a.head[..a.head.len().min(12)]
+                ),
+            )?;
+            Ok(())
+        })?;
+        self.forget(a.id);
+        Ok(())
+    }
+
+    /// Step 1: the comment.
+    fn comment(&mut self, w: &StateWriter, a: &Approval, answer: Option<Answer>) -> Result<()> {
+        const STEP: &str = "comment";
+        match answer {
+            Some(Answer::Comments(Ok(bodies))) => {
+                let want = a.comment.trim_end_matches(['\n', '\r']);
+                if bodies
+                    .iter()
+                    .any(|b| b.trim_end_matches(['\n', '\r']) == want)
+                {
+                    let outcome = if self.posted.contains(&a.id) {
+                        "posted"
+                    } else {
+                        "present"
+                    };
+                    record(w, a, json!({"step": STEP, "outcome": outcome}))?;
+                    self.tries.remove(&(a.id, STEP));
+                } else if self.tries_of(a.id, STEP) >= TRIES {
+                    let why = self.with_last(a.id, STEP, "the comment is not on the pull request");
+                    self.fail(w, a, STEP, &why)?;
+                } else {
+                    let (gh, ep, body) = (self.gh.clone(), comments_ep(a), a.comment.clone());
+                    self.posted.insert(a.id);
+                    self.spawn(a.id, move || Answer::Posted(post(&gh, &ep, &body)));
+                }
+            }
+            Some(Answer::Comments(Err(e))) => {
+                if self.failed_try(a.id, STEP, &e) >= TRIES {
+                    self.fail(w, a, STEP, &e)?;
+                }
+            }
+            Some(Answer::Posted(Ok(()))) => {
+                record(w, a, json!({"step": STEP, "outcome": "posted"}))?;
+                self.tries.remove(&(a.id, STEP));
+            }
+            // A post whose answer failed may still have been applied: the next read decides, also
+            // after the last try.
+            Some(Answer::Posted(Err(e))) => {
+                self.failed_try(a.id, STEP, &e);
+            }
+            Some(Answer::Runs(_) | Answer::Rerun(..)) | None => {
+                if self.ready(a.id) {
+                    let (gh, ep) = (self.gh.clone(), comments_ep(a));
+                    self.spawn(a.id, move || Answer::Comments(read_comments(&gh, &ep)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Step 2: the rerun of the failed runs of the head.
+    fn rerun(
+        &mut self,
+        w: &StateWriter,
+        a: &Approval,
+        answer: Option<Answer>,
+        steps: &Steps,
+    ) -> Result<()> {
+        const STEP: &str = "rerun";
+        match answer {
+            Some(Answer::Runs(Ok(runs))) => self.decide(w, a, &runs, steps)?,
+            Some(Answer::Runs(Err(e))) => {
+                if self.failed_try(a.id, STEP, &e) >= TRIES {
+                    self.fail(w, a, STEP, &e)?;
+                }
+            }
+            Some(Answer::Rerun(run, Ok(()))) => {
+                record(w, a, json!({"step": "rerun_called", "run": run}))?;
+            }
+            // Whether GitHub took it up is read from the run's attempt by the next read.
+            Some(Answer::Rerun(_, Err(e))) => {
+                self.failed_try(a.id, STEP, &e);
+            }
+            Some(Answer::Comments(_) | Answer::Posted(_)) | None => {
+                if self.ready(a.id) {
+                    let (gh, ep) = (self.gh.clone(), runs_ep(a));
+                    self.spawn(a.id, move || Answer::Runs(read_runs(&gh, &ep)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// What the runs read call for.
+    fn decide(&mut self, w: &StateWriter, a: &Approval, runs: &[Run], steps: &Steps) -> Result<()> {
+        const STEP: &str = "rerun";
+        let mut failed_unasked = None;
+        let mut not_taken = None;
+        let mut going = false;
+        for r in runs {
+            match steps.asked.get(&r.id) {
+                Some(at) => {
+                    let taken = steps.called.contains(&r.id) || r.attempt > *at || !r.completed;
+                    if !taken && r.failed && not_taken.is_none() {
+                        not_taken = Some(r.clone());
+                    }
+                }
+                None if !r.completed => going = true,
+                None if r.failed && failed_unasked.is_none() => failed_unasked = Some(r.clone()),
+                None => {}
+            }
+        }
+        if let Some(r) = failed_unasked {
+            if self.tries_of(a.id, STEP) >= TRIES {
+                let why = self.with_last(
+                    a.id,
+                    STEP,
+                    &format!("run {} ({}) was not rerun", r.id, r.conclusion),
+                );
+                return self.fail(w, a, STEP, &why);
+            }
+            let asked = w.transaction(|w| {
+                if not_due(w.conn(), a)?.is_some() {
+                    return Ok(false);
+                }
+                record(
+                    w,
+                    a,
+                    json!({"step": "rerun_asked", "run": r.id, "attempt": r.attempt}),
+                )?;
+                Ok(true)
+            })?;
+            if asked {
+                self.spawn_rerun(a, r.id);
+            }
+        } else if let Some(r) = not_taken {
+            if self.tries_of(a.id, STEP) >= TRIES {
+                let why = self.with_last(
+                    a.id,
+                    STEP,
+                    &format!("GitHub did not rerun run {} ({})", r.id, r.conclusion),
+                );
+                return self.fail(w, a, STEP, &why);
+            }
+            if not_due(w.conn(), a)?.is_none() {
+                self.spawn_rerun(a, r.id);
+            }
+        } else if going {
+            self.not_before.insert(a.id, Instant::now() + self.again);
+        } else {
+            let asked: Vec<i64> = {
+                let mut v: Vec<i64> = steps.asked.keys().copied().collect();
+                v.sort_unstable();
+                v
+            };
+            w.transaction(|w| {
+                if asked.is_empty() {
+                    record(w, a, json!({"step": STEP, "outcome": "none_failed"}))?;
+                    return Ok(());
+                }
+                // `prwatch::rerun` answers `watching` both for a watch it took up again and for one
+                // it left active: the status before the call tells them apart.
+                let active: bool = w.conn().query_row(
+                    "SELECT coalesce((SELECT status = 'watching' FROM pr_watches
+                       WHERE lower(repo) = lower(?1) AND pr = ?2 AND head_oid = ?3
+                       ORDER BY id DESC LIMIT 1), 0)",
+                    params![a.repo, a.pr, a.head],
+                    |r| r.get(0),
+                )?;
+                let watch = match super::prwatch::rerun(w, &a.task, &a.repo, a.pr, &a.head)? {
+                    Ok(_) if active => json!("watching"),
+                    Ok(_) => json!("taken_up"),
+                    Err(super::prwatch::RerunRefused::Passed) => json!("passed"),
+                    Err(e) => json!({"ended": format!("{e:?}")}),
+                };
+                record(w, a, json!({"step": STEP, "runs": asked, "watch": watch}))?;
+                Ok(())
+            })?;
+            self.forget(a.id);
+        }
+        Ok(())
+    }
+
+    fn spawn_rerun(&mut self, a: &Approval, run: i64) {
+        let gh = self.gh.clone();
+        let ep = format!("repos/{}/actions/runs/{run}/rerun-failed-jobs", a.github);
+        self.spawn(a.id, move || {
+            Answer::Rerun(
+                run,
+                call(&gh, &["api", "--method", "POST", &ep]).map(|_| ()),
+            )
+        });
+    }
+}
+
+fn comments_ep(a: &Approval) -> String {
+    format!("repos/{}/issues/{}/comments", a.github, a.pr)
+}
+
+fn runs_ep(a: &Approval) -> String {
+    format!(
+        "repos/{}/actions/runs?head_sha={}&per_page=100",
+        a.github, a.head
+    )
+}
+
+fn call(gh: &Gh, args: &[&str]) -> std::result::Result<String, String> {
+    run_gh(&gh.program, args, &gh.cancel).map_err(|e| match e {
+        GhError::Missing => "no gh program".into(),
+        GhError::Cancelled => "the call was cancelled".into(),
+        // GitHub's own words are on stderr; the start of them is kept.
+        GhError::Failed(f) => match f.stderr.trim() {
+            "" => f.message,
+            said => format!(
+                "{}: {}",
+                f.message,
+                said.chars().take(300).collect::<String>()
+            ),
+        },
+    })
+}
+
+/// Every comment's body, one JSON string a line, so a body's own lines keep it whole.
+fn read_comments(gh: &Gh, ep: &str) -> std::result::Result<Vec<String>, String> {
+    let out = call(
+        gh,
+        &["api", "--paginate", ep, "--jq", ".[] | .body | tojson"],
+    )?;
+    out.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            serde_json::from_str::<String>(l)
+                .map_err(|e| format!("a comment's body could not be read: {e}"))
+        })
+        .collect()
+}
+
+/// Post `body` as it is: a raw field, never read as a file or a number.
+fn post(gh: &Gh, ep: &str, body: &str) -> std::result::Result<(), String> {
+    call(
+        gh,
+        &["api", "--method", "POST", ep, "-f", &format!("body={body}")],
+    )
+    .map(|_| ())
+}
+
+fn read_runs(gh: &Gh, ep: &str) -> std::result::Result<Vec<Run>, String> {
+    let out = call(
+        gh,
+        &[
+            "api",
+            "--paginate",
+            ep,
+            "--jq",
+            ".workflow_runs[] | {id, run_attempt, status, conclusion}",
+        ],
+    )?;
+    out.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let v: Value =
+                serde_json::from_str(l).map_err(|e| format!("a run could not be read: {e}"))?;
+            let conclusion = v["conclusion"].as_str().unwrap_or("").to_ascii_lowercase();
+            let completed = v["status"].as_str() == Some("completed");
+            Ok(Run {
+                id: v["id"].as_i64().ok_or("a run has no id")?,
+                attempt: v["run_attempt"].as_i64().unwrap_or(1),
+                completed,
+                failed: completed && !NOT_FAILED.contains(&conclusion.as_str()),
+                conclusion,
+            })
+        })
+        .collect()
+}
+
+fn record(w: &StateWriter, a: &Approval, mut payload: Value) -> Result<i64> {
+    payload["approval"] = json!(a.id);
+    payload["repo"] = json!(a.repo);
+    payload["pr"] = json!(a.pr);
+    payload["head"] = json!(a.head);
+    w.append_event(&NewEvent {
+        kind: KIND,
+        actor: Some("makibad"),
+        payload: Some(&payload),
+        run_task_id: (!a.task.is_empty()).then_some(a.task.as_str()),
+        ..Default::default()
+    })
+}
+
+/// The newest `acceptance_approved` (0: none), read through the kind's index.
+fn newest(c: &Connection) -> Result<i64> {
+    Ok(c.query_row(
+        "SELECT coalesce(max(id), 0) FROM events WHERE kind = 'acceptance_approved'",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// The approvals after `after` and up to `upto` not yet ended: no `rerun` record, no outcome
+/// `failed` or `withdrawn`.
+fn open(c: &Connection, after: i64, upto: i64) -> Result<Vec<Approval>> {
+    let rows: Vec<(i64, String)> = c
+        .prepare(
+            "SELECT a.id, a.payload_json FROM events a
+             WHERE a.kind = 'acceptance_approved' AND a.id > ?1 AND a.id <= ?2
+               AND NOT EXISTS (SELECT 1 FROM events s WHERE s.kind = 'acceptance_step'
+                                 AND json_extract(s.payload_json, '$.approval') = a.id
+                                 AND (json_extract(s.payload_json, '$.step') = 'rerun'
+                                      OR json_extract(s.payload_json, '$.outcome')
+                                         IN ('failed', 'withdrawn')))
+             ORDER BY a.id",
+        )?
+        .query_map([after, upto], |r| {
+            Ok((
+                r.get(0)?,
+                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, p)| {
+            let p: Value = serde_json::from_str(&p).unwrap_or_default();
+            let s = |k: &str| p[k].as_str().unwrap_or_default().to_string();
+            let repo = s("repo");
+            let github = p["github_repo"]
+                .as_str()
+                .filter(|g| !g.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| repo.clone());
+            Approval {
+                id,
+                github,
+                repo,
+                pr: p["pr"].as_i64().unwrap_or_default(),
+                head: s("head"),
+                task: s("task_id"),
+                pending: p["pending_id"].as_i64().unwrap_or_default(),
+                comment: s("comment"),
+            }
+        })
+        .collect())
+}
+
+fn steps(c: &Connection, a: i64) -> Result<Steps> {
+    let rows: Vec<String> = c
+        .prepare(
+            "SELECT payload_json FROM events WHERE kind = 'acceptance_step' AND id > ?1
+               AND json_extract(payload_json, '$.approval') = ?1 ORDER BY id",
+        )?
+        .query_map([a], |r| {
+            r.get::<_, Option<String>>(0).map(Option::unwrap_or_default)
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut s = Steps::default();
+    for p in rows {
+        let p: Value = serde_json::from_str(&p).unwrap_or_default();
+        match p["step"].as_str() {
+            Some("comment") if p["outcome"] != json!("failed") => s.comment = true,
+            Some("rerun_asked") => {
+                if let (Some(run), Some(at)) = (p["run"].as_i64(), p["attempt"].as_i64()) {
+                    s.asked.insert(run, at);
+                }
+            }
+            Some("rerun_called") => {
+                if let Some(run) = p["run"].as_i64() {
+                    s.called.insert(run);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(s)
+}
+
+/// Why `a` is no longer due, or None while it is.
+fn not_due(c: &Connection, a: &Approval) -> Result<Option<String>> {
+    if a.repo.is_empty() || a.head.is_empty() || a.pr <= 0 || a.comment.is_empty() {
+        return Ok(Some("the approval's record lacks a field".into()));
+    }
+    let newer: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'acceptance_approved' AND id > ?4
+           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+           AND json_extract(payload_json, '$.pr') = ?2
+           AND json_extract(payload_json, '$.head') = ?3)",
+        params![a.repo, a.pr, a.head, a.id],
+        |r| r.get(0),
+    )?;
+    if newer {
+        return Ok(Some("a newer approval of the head".into()));
+    }
+    // The pull request's current head across tasks (as `belt::pr_head_sql` reads it), read only
+    // among the heads recorded after the approval: the gate approved the head current then, so
+    // only a later one can replace it, and the read does not grow with the pull request's history.
+    let later: Option<String> = c
+        .query_row(
+            "SELECT json_extract(payload_json, '$.head_oid') FROM events
+             WHERE kind IN ('pr_opened', 'fix_pushed') AND id > ?3
+               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_extract(payload_json, '$.pr') = ?2
+             ORDER BY id DESC LIMIT 1",
+            params![a.repo, a.pr, a.id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    if later.is_some_and(|h: String| !h.eq_ignore_ascii_case(&a.head)) {
+        return Ok(Some(
+            "another head is the pull request's current head".into(),
+        ));
+    }
+    let followed = super::prwatch::followed(c, Some(&a.task))?
+        .into_iter()
+        .any(|f| !f.closed && f.pr == a.pr && f.repo.eq_ignore_ascii_case(&a.repo));
+    if !followed {
+        return Ok(Some("the pull request is no longer followed open".into()));
+    }
+    let attempted: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'merge_attempted' AND id > ?4
+           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+           AND json_extract(payload_json, '$.pr') = ?2
+           AND json_extract(payload_json, '$.head') = ?3)",
+        params![a.repo, a.pr, a.head, a.id],
+        |r| r.get(0),
+    )?;
+    if attempted {
+        return Ok(Some("a merge attempt at the head came after it".into()));
+    }
+    Ok(None)
+}
