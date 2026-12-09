@@ -25,6 +25,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -366,8 +367,10 @@ fn hook_comes_to(dir: &Path, command: &str, want: i32) {
 }
 
 /// A stand-in for a running suite: an executable named `cargo-nextest` that sleeps, started with
-/// its working folder `dir`. Killed and reaped when dropped.
-struct Running(Child);
+/// its working folder `dir`. Killed and reaped when dropped, with the `sleep` it started: a
+/// process of the shell's group that was forked and had not yet run `sleep` kept the name
+/// `cargo-nextest` and the folder for a moment after the shell died (a flake under load).
+struct Running(Child, PathBuf);
 
 impl Running {
     fn start(dir: &Path) -> Running {
@@ -378,19 +381,30 @@ impl Running {
         let child = Command::new(&program)
             .args(["nextest", "run"])
             .current_dir(dir)
+            .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        Running(child)
+        Running(child, dir.to_path_buf())
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
+        // SAFETY: kill has no preconditions; the group is the child's own (`process_group(0)`).
+        unsafe {
+            libc::kill(-(self.0.id() as libc::pid_t), libc::SIGKILL);
+        }
         let _ = self.0.kill();
         let _ = self.0.wait();
+        // A killed process is gone from /proc only once it has exited: wait for that, so that the
+        // next ask does not meet a suite that no longer runs.
+        let until = Instant::now() + WAIT;
+        while makiba::daemon::suite::running(&self.1) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
