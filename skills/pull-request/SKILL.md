@@ -37,7 +37,7 @@ A push refused for a design without the person's yes (line L-K13): do not push a
   - **Blocked (`BLOCKED`):** find what blocks it (`gh pr view <n> --repo <owner>/<name> --json reviewDecision,statusCheckRollup`, branch protection or rules) and tell the person what is missing.
   - **A draft:** tell the person; it is not ready.
   - **Not followed:** merge refuses it. Read its state with the command the notice names (`UNKNOWN`: again a few minutes later) and tell the person, with its link, that only they can merge it, on GitHub.
-- **Failed only in `acceptance`, by construction:** when the only failed check is `acceptance` and every `acceptance-check:` canonical line of its log in the notice is `approvable` (none says `not approvable`), call mcp__makiba__merge `request` at that head, without waiting for a queue-readiness notice. `pending` with the warning `acceptance fails by construction`: tell the person the entry id, the failure set, and that `makiba merge approve <id>` signs the approval with their approval key. `refused`: as any failure.
+- **Failed only in `acceptance`, by construction:** when the only failed check is `acceptance` and every `acceptance-check:` canonical line of its log is `approvable`, `makibad` asks for the merge of that head itself (do not call mcp__makiba__merge for it, and do not send the worker back), and a notice tells you its answer. `pending` with the warning `acceptance fails by construction`: tell the person the entry id, the failure set, and that `makiba merge approve <id>` signs the approval with their approval key. `refused`: as any failure. With a line `not approvable`, another failed check or a hold, `makibad` does nothing: it is then a plain failure, below.
 - **Failed:** send the worker back with mcp__makiba__send: each failed job's link and log as the notice gives them. The log is not a reading of the cause: the worker establishes that. When it reports done again, push.
 - **No checks (the watch ended with `no_checks:`), for a branch that declares no acceptance test:** the repository may have no CI. Call mcp__makiba__merge `request` once at that head, without waiting for a queue-readiness notice (the mode read first, and stop lines 3 to 7 and 9 checked). `pending`: tell the person what changed, that nothing but the worker tried it, the link, and `makiba merge approve <id>`; when the warning names the repository's automation, also that approving says it only publishes, and that if it tests they do not approve and merge in the GitHub web UI. Refused: tell the person once, with the reason.
 - **Could not read:** tell the person once, with the reason.
@@ -78,7 +78,7 @@ The merge approval mode is the person's setting, per project. Read it with mcp__
 
 - a head whose notice says makibad cannot judge it, which you found ready;
 - a head a recorded merge request already named: after a refusal whose cause is dealt with, after it left the merge queue, or after an acceptance approval;
-- the two requests "The CI notice" names (`acceptance` failed by construction, no checks);
+- the request "The CI notice" names for no checks;
 - a `method` other than `squash`: hold the task before the push, then request.
 
 Under each mode:
@@ -97,7 +97,7 @@ Stop lines:
 5. The worker ran out of its review rounds or its time, or reported a blocker, or the task's last diff review did not read the head you would merge.
 6. The declared test or the test setup was changed after the test commit, or anything suggests a test was weakened to pass.
 7. The merge gate refused.
-8. No queue-readiness notice says the head can be queued, and it is neither one makibad cannot judge that you found ready nor one of the two requests "The CI notice" names. Behind its base is not a stop and no reason to update.
+8. No queue-readiness notice says the head can be queued, and it is neither one makibad cannot judge that you found ready nor the request "The CI notice" names for no checks, nor a head that failed in `acceptance` alone by construction and whose request `makibad` made and the gate refused for a cause since dealt with (it asks once; ask again yourself). Behind its base is not a stop and no reason to update.
 9. The change touches the language check (`tools/language-allowlist.txt`, or `tools/check_language.py`) and the person has not answered yes to the gate's question for it. The gate's refusal (`language_check`) holds the question word for word: for a range task the stop `makibad` writes asks it; otherwise add it with mcp__makiba__pending for the task and escalate it. The person answers with their own `makiba answer <id> yes`; one you relay does not count. Then call merge again.
 
 To merge, in either mode, call mcp__makiba__merge with `repo`, `pr`, `head` (the full head of the CI notice) and `method` `squash`. Never merge or enqueue another way, also after a refusal, and never `--admin`: tell the person.

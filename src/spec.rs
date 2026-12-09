@@ -120,6 +120,7 @@ pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
     "queue_dequeue_ended",
     "merge_queue_entered",
     "merge_auto_requested",
+    "acceptance_approvable",
     "merge_held",
     "merge_hold_lifted",
     "acceptance_approved",
