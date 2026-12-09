@@ -271,7 +271,10 @@ impl Secretary {
             let brief = match (&given, before) {
                 (Some((_, text)), _) => launch_brief(w, Some(text), None)?,
                 (None, true) => launch_brief(w, None, None)?,
-                (None, false) => BRIEF.to_string(),
+                (None, false) => match super::duties::text(w.conn())? {
+                    Some(duties) => format!("{BRIEF}\n\n{duties}"),
+                    None => BRIEF.to_string(),
+                },
             };
             let spawn = match super::launch::add_launch(
                 w,
@@ -712,8 +715,12 @@ fn unused_handover(w: &StateWriter) -> Result<Option<(i64, String)>> {
 /// What `state.db` holds open, for a secretary with no handover: the open pending entries and
 /// the running tasks.
 fn state_text(w: &StateWriter) -> Result<String> {
-    let mut text =
-        String::from("No handover was left. What state.db holds open:\n\nOpen pending entries:\n");
+    let mut text = String::from("No handover was left. What state.db holds open:\n\n");
+    // Issue 1782: the duties first, so that a cut of the tail keeps them.
+    if let Some(duties) = super::duties::text(w.conn())? {
+        text.push_str(&format!("{duties}\n\n"));
+    }
+    text.push_str("Open pending entries:\n");
     let mut q = w.conn().prepare(
         "SELECT p.id, p.status, r.task_id, p.question FROM pending p
          LEFT JOIN runs r ON r.id = p.run_id
@@ -760,9 +767,34 @@ fn launch_brief(w: &StateWriter, handover: Option<&str>, renewal: Option<i64>) -
         None => text.to_string(),
     };
     Ok(match handover {
-        Some(h) => resume_brief_with(&first(h), &records(w, renewal)?),
+        Some(h) => {
+            let brief = resume_brief_with(&first(h), &records(w, renewal)?);
+            // Issue 1782: the duties last, with room kept for them, so that the cut of a long
+            // handover and its records never takes them.
+            match super::duties::text(w.conn())? {
+                Some(duties) => with_duties(brief, &format!("\n\n{duties}")),
+                None => brief,
+            }
+        }
         None => resume_brief(&first(&state_text(w)?)),
     })
+}
+
+/// `brief` cut, when it must be, so that `tail` follows it within `HANDOVER_MAX` bytes.
+fn with_duties(mut brief: String, tail: &str) -> String {
+    if brief.len() + tail.len() > HANDOVER_MAX {
+        if let Some(cut) = brief.strip_suffix(RECORDS_CUT) {
+            brief.truncate(cut.len());
+        }
+        let mut end = HANDOVER_MAX.saturating_sub(tail.len() + RECORDS_CUT.len());
+        while !brief.is_char_boundary(end) {
+            end -= 1;
+        }
+        brief.truncate(end);
+        brief.push_str(RECORDS_CUT);
+    }
+    brief.push_str(tail);
+    brief
 }
 
 /// What the records say now: the messages delivered to the secretary since `DELIVERED_WINDOW_S`
