@@ -245,8 +245,8 @@ fn record(w: &StateWriter, s: &Scene, screen: &[String]) -> Result<()> {
     };
     w.transaction(|w| {
         w.conn().execute(
-            "INSERT INTO pending (run_id, kind, question, prompt_text, prompt_sum)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO pending (run_id, kind, question, prompt_text, prompt_sum, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'escalated')",
             params![s.run, kind, question, text, sum],
         )?;
         let id = w.conn().last_insert_rowid();

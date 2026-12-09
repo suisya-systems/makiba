@@ -65,7 +65,7 @@ A reading that comes from outside makiba, in your answer or in the person's note
 
 ## A worker's permission prompt
 
-`makibad` records the prompt as an entry itself: do not `add` one. `escalate` it (it needs no parts), read the screen with mcp__makiba__peek, and tell the person what it asks, with the entry id.
+`makibad` records the prompt as an entry itself: do not `add` one, and it is escalated already. Read the screen with mcp__makiba__peek, and tell the person what it asks, with the entry id.
 
-- A recognized prompt (kind `prompt`): carry the person's answer. On `stale` nothing was typed: withdraw the entry if it is still open. On `unavailable` no key was pressed: answer again. On `internal`, do not answer again: look with mcp__makiba__peek and the pending list, and tell the person what you see.
+- A recognized prompt (kind `prompt`): carry the person's answer. On `stale` nothing was typed: withdraw the entry if it is still pending. On `unavailable` no key was pressed: answer again. On `internal`, do not answer again: look with mcp__makiba__peek and the pending list, and tell the person what you see.
 - One it does not recognize (kind `question`, its text says so) takes no yes or no: tell the person to answer it in the worker's terminal themselves. `makibad` withdraws the entry once the worker is past it.
