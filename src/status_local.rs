@@ -1376,14 +1376,31 @@ pub fn pending_entry_lines(p: &Value) -> String {
 /// form, the first line of each part, masked as `--json` is.
 fn pending_text(conn: &Connection) -> String {
     let rows = pending(conn).unwrap_or_default();
-    if rows.is_empty() {
-        return "pending: none\n".into();
-    }
-    let mut text = String::from("pending:\n");
+    let mut text = if rows.is_empty() {
+        String::from("pending: none\n")
+    } else {
+        String::from("pending:\n")
+    };
     for p in &rows {
         text.push_str(&pending_entry_lines(p));
     }
+    text.push_str(&set_aside_lines(conn));
     Mask::new(conn).text(&text)
+}
+
+/// Issue 1637: the entries the secretary set aside, each with its reason: not waiting for an
+/// answer, and the person may still answer or withdraw each. Empty when there is none.
+fn set_aside_lines(conn: &Connection) -> String {
+    let aside = crate::daemon::door::set_aside_entries(conn).unwrap_or_default();
+    if aside.is_empty() {
+        return String::new();
+    }
+    let mut text = String::from("set aside by the secretary (not waiting for you):\n");
+    for (id, question, reason) in aside {
+        let first = question.lines().next().unwrap_or_default();
+        text.push_str(&format!("  #{id} {first}\n    reason: {reason}\n"));
+    }
+    text
 }
 
 /// The CI watches under way.

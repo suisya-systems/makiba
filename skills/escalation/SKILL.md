@@ -15,7 +15,7 @@ Answer a blocked worker yourself where you can, with mcp__makiba__send. Only wha
    - For a design entry whose design edits test files that were there before the task's test commit, add also `edits_tests`: the existing test files the design edits, each named word for word in the question's first line.
    - Add `owner` `true` only where the person has said that the decision is theirs, or a rule requires it (Issue 1631): the operator then cannot answer it, nor `makibad` approve such a design itself.
    - Add `plain`, the question once more in the conversation language, for someone who does not know makiba: everyday words, with no file name, no number and no term of makiba's own. The person sees it first, so it must ask the same thing: a yes to it is a yes to the English question.
-2. `escalate` the `id`. Nothing reaches the person by it. When it comes back `answered` by `makibad` (a design, Issue 1422), do not put it to the person: tell the worker it is approved.
+2. `escalate` the `id`. Nothing reaches the person by it. When it comes back `answered` by `makibad` (a design, Issue 1422), do not put it to the person: `makibad` tells the worker the answer itself, and nothing is left for you to do.
 3. Put it to the person yourself, in the `plain` words, so they can decide from them alone: the question, why it is asked, what yes and no lead to, your recommendation with its reason; for an entry with `edits_tests` each of its files, exactly; the entry id last. The answer is yes or no (with a note), never named options. End your turn.
 
 Withdraw an entry no longer needed (`action` `withdraw`).
@@ -54,6 +54,8 @@ A worker's report that begins with `Auto mode refused:` (Issue 1473): for a rang
 One exception: the step was refused again after the person's yes, and they say yes to the entry that asks whether to end the task and build it again. Then dispatch one new task with `issue` and the approved design as its brief (none: the task's own brief, with `design_first` if its range has it), and once that is accepted close the old task with `abandon`. The new brief never says that the step is allowed, nor how to get it past auto mode, and does not carry the yes. If the new task is refused too, start no third one: keep it and tell the person.
 
 A step of your own (Issue 1586): do not run it again in any form, have nothing else run it, and add no entry: `makibad` writes the person's entry and tells you its id; put it to the person, who alone answers it. Only their yes to an entry that asks whether to try the step once more lets you run it, once, as it was.
+
+When nothing needed that step of your own (the task went on without it, or its result is no longer wanted), you may instead set its entry aside: `pending` with action `set_aside`, the entry's id and a one-line `reason`. It then leaves the person's list and stays listed with your reason, and they can still answer or withdraw it. It is never run, never answered by you and never withdrawn by you. Without a reason from you the entry stays on the person's list. A worker's entry cannot be set aside.
 
 ## A hold you set
 
