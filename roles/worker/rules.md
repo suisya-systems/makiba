@@ -62,7 +62,7 @@ No test commit is made for:
 - a change of only Markdown or files under `docs/`, or of only tests under `tests/`, with or without such documents, that leaves the test setup alone;
 - a change that alters no behaviour and nothing under `.github/`: before the diff review, which checks the claim, a commit carries the trailer `Refactor-Only: <what is restructured and why behaviour is unchanged>`;
 - a task that goes on with a branch already at origin;
-- a repository whose default branch has no CI (no CI service's file, and no workflow but ones that start on nothing but a push to the default branch or by hand), unless the brief says it has CI: the test, where one fits, goes with the change, and your done report says how you tried it.
+- a repository whose default branch has no CI (no file under `.github/workflows/`, or only workflows that each start on nothing but a push to the default branch and by hand (`workflow_dispatch`), with no other filter or trigger; and no other CI service's file such as `.circleci/` or `.gitlab-ci.yml`), unless the brief says it has CI: the test, where one fits, goes with the change, no commit carries `Acceptance-Test`, and your done report says how you tried it.
 
 Tests removed or edited under `tests/` beside comment-only edits of a source file cannot be pushed as one under merge_approval_mode `acceptance`. Cut it: this task builds the tests, with any documents and no test commit; the comments leave as a later `Refactor-Only` change. Before the first commit, `report` `blocked` with the design, that slice's Issue text and every existing test file this task changes or deletes (edits_tests).
 
