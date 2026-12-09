@@ -1098,6 +1098,91 @@ pub fn merge_of_base_onto(repo: &Path, base: &str, prev: &str, head: &str) -> bo
     }
 }
 
+/// Issue 1759: the person's approval of a landing given at `approved` carries to `head` when
+/// `head` descends from `approved`, every commit after `approved` that the base does not hold is
+/// a merge commit with a parent in `base`, and the branch's own change to the base is the same
+/// patch at both heads: the same files, the same lines removed and added at the same places, with
+/// the same context; only the blob ids of git's `index` lines may differ, as a file the base
+/// changed elsewhere has a new blob at both ends. A git that fails is "does not carry".
+pub fn approval_carries(repo: &Path, base: &str, approved: &str, head: &str) -> bool {
+    if approved == head || !descends(repo, approved, head) {
+        return false;
+    }
+    let Ok(list) = git(
+        repo,
+        &[
+            "rev-list",
+            "--parents",
+            head,
+            &format!("^{approved}"),
+            &format!("^{base}"),
+        ],
+    ) else {
+        return false;
+    };
+    let in_base = |p: &str| git_ok(repo, &["merge-base", "--is-ancestor", p, base]);
+    let mut merges = 0;
+    for line in list.lines() {
+        let ids: Vec<&str> = line.split_whitespace().collect();
+        let [_, p1, p2] = ids[..] else {
+            return false;
+        };
+        if !in_base(p1) && !in_base(p2) {
+            return false;
+        }
+        merges += 1;
+    }
+    let own = |x: &str| -> Option<Vec<u8>> {
+        let mb = git(repo, &["merge-base", base, x]).ok()?;
+        // The patch's bytes as git wrote them, with the context and the joining of hunks named
+        // here, not taken from the configuration.
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args([
+                "-c",
+                HOOKS_OFF,
+                "diff",
+                "--binary",
+                "--no-color",
+                "--no-textconv",
+                "--no-ext-diff",
+                "--no-renames",
+                "--ignore-submodules=none",
+                "--unified=3",
+                "--inter-hunk-context=0",
+                mb.trim(),
+                x,
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        // A header line `index <old>..<new>[ <mode>]` keeps all but its blob ids, so a mode the
+        // base changed still differs; a line of the patch's content starts with ' ', '+' or '-',
+        // and a line of a binary patch holds no space.
+        let mut patch = Vec::with_capacity(out.stdout.len());
+        for l in out.stdout.split_inclusive(|b| *b == b'\n') {
+            match l.strip_prefix(b"index ") {
+                Some(rest) if l.windows(2).any(|w| w == b"..") => {
+                    let ids = rest
+                        .iter()
+                        .position(|b| *b == b' ' || *b == b'\n')
+                        .unwrap_or(rest.len());
+                    patch.extend_from_slice(b"index");
+                    patch.extend_from_slice(&rest[ids..]);
+                }
+                _ => patch.extend_from_slice(l),
+            }
+        }
+        Some(patch)
+    };
+    merges > 0 && matches!((own(approved), own(head)), (Some(a), Some(b)) if a == b)
+}
+
 /// The commits after the head `read` that a diff review read, up to `head` (Issue 344): `(all,
 /// not_merges)`, oldest first. `all` is `read..head` less the commits of the base (which a
 /// merge of the base brings), or `base..head` when `read` is not an ancestor of `head` (a rebase,
@@ -1462,6 +1547,10 @@ pub struct Verdict {
     /// Issue 663: the person's yes to a `tests` stop of an earlier head that holds for this one
     /// (`tests_carry`): the pending entry's id and the head it was given at; `None` otherwise.
     pub tests_carried: Option<(i64, String)>,
+    /// Issue 1759: the person's approval of a landing at an earlier head that carries to this one
+    /// (`approval_carries`): the approved merge entry's id and the head it was approved at;
+    /// `None` otherwise.
+    pub merge_carried: Option<(i64, String)>,
     /// Issue 843: the pending entries the person answered yes that name, in `edits_tests`, every
     /// existing test this head edits (design-tests-approval.md); `None` otherwise.
     pub tests_designed: Option<Vec<i64>>,
