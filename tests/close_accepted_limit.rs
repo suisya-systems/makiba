@@ -348,12 +348,28 @@ fn without_the_persons_acceptance_the_close_is_refused() {
     // The secretary's own yes.
     let by_secretary = org.accepted(&org.secretary, "t", FINDING, REASON, "yes");
     conflict(org.close(&org.secretary, limit_close("t", Some(by_secretary))));
+    // The entries of the limit's question the person answers below, each escalated so that the
+    // next add opens a new one: all asked before the person answers one, as a question the person
+    // answered is not asked again (Issue 1775).
+    let escalated = |why: &str| {
+        let id = org.ask_person("t", &question("t", FINDING), why);
+        org.ask(
+            &org.secretary,
+            "pending",
+            json!({"action": "escalate", "id": id}),
+        )
+        .unwrap();
+        id
+    };
+    let no = escalated(REASON);
+    let other_reason = escalated("another reason");
+    let before = escalated(REASON);
+    // A question not answered yet, asked with the others.
+    let open = org.ask_person("t", &question("t", FINDING), REASON);
     // The person's no.
-    let no = org.ask_person("t", &question("t", FINDING), REASON);
     org.answer(&org.person, no, "no");
     conflict(org.close(&org.secretary, limit_close("t", Some(no))));
     // A question not answered yet.
-    let open = org.ask_person("t", &question("t", FINDING), REASON);
     conflict(org.close(&org.secretary, limit_close("t", Some(open))));
     // The person's yes for another task.
     let elsewhere = org.accepted(&org.person, "other", FINDING, REASON, "yes");
@@ -366,11 +382,9 @@ fn without_the_persons_acceptance_the_close_is_refused() {
     let other_limit = org.accepted(&org.person, "t", "another finding", REASON, "yes");
     conflict(org.close(&org.secretary, limit_close("t", Some(other_limit))));
     // The person's yes with another reason.
-    let other_reason = org.ask_person("t", &question("t", FINDING), "another reason");
     org.answer(&org.person, other_reason, "yes");
     conflict(org.close(&org.secretary, limit_close("t", Some(other_reason))));
     // The person's yes given before the worker's last diff review.
-    let before = org.ask_person("t", &question("t", FINDING), REASON);
     org.answer(&org.person, before, "yes");
     org.review("t", 1, "2999-01-01T00:00:00.000Z");
     conflict(org.close(&org.secretary, limit_close("t", Some(before))));

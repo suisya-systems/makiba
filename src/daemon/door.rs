@@ -1599,6 +1599,97 @@ fn design_approved(w: &StateWriter, id: i64) -> Result<Option<Value>, DoorError>
     ))
 }
 
+/// A question's words for comparison (Issue 1775): lower case, one space between words, no
+/// closing `?`, `.` or `!`.
+fn question_key(text: &str) -> String {
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    words
+        .trim_end_matches(['?', '.', '!'])
+        .trim_end()
+        .to_lowercase()
+}
+
+/// Issue 1775: `pending add` of `question` for `task` is refused when an answered entry of the
+/// same task, or of a run of the same project whose `issue_refs` names an Issue the task's run
+/// names, already decides it: the same question answered other than yes, or the step its answer
+/// leads to (its `if_yes` for a yes, its `if_no` for a no). The refusal names that entry and its
+/// answer. Only the newest answer of a question decides, newest by the door's record of what
+/// answered it, as `language_approval` reads it; a newer answer the person did not give decides
+/// nothing. A yes never keeps its own question from being asked again: makibad's checks read the
+/// person's yes to the exact question of the run and may ask for it anew (a known limit asked
+/// before the last diff review, `accepted_limit`).
+fn answered_decides(c: &Connection, task: &str, question: &str) -> Result<(), DoorError> {
+    let key = question_key(question);
+    let mut q = c
+        .prepare(
+            "SELECT p.id, p.question, p.answer, p.context_json, o.task_id,
+                    p.answered_by = 'person' FROM pending p
+               JOIN runs o ON o.id = p.run_id
+               JOIN runs r ON r.task_id = ?1
+              WHERE p.kind = 'question' AND p.status = 'answered' AND p.answer IS NOT NULL
+                AND (o.id = r.id
+                  OR (o.project_id = r.project_id AND EXISTS (
+                        SELECT 1
+                          FROM json_each(CASE WHEN json_valid(o.issue_refs)
+                                              THEN o.issue_refs ELSE '[]' END) a
+                          JOIN json_each(CASE WHEN json_valid(r.issue_refs)
+                                              THEN r.issue_refs ELSE '[]' END) b
+                            ON a.value = b.value)))
+              ORDER BY (SELECT max(c.id) FROM commands c
+                         WHERE c.status IN ('accepted', 'done')
+                           AND (c.verb = 'answer' OR (c.verb = 'pending'
+                                AND json_extract(c.args_json, '$.action') = 'escalate'))
+                           AND json_extract(c.args_json, '$.id') = p.id) DESC NULLS FIRST,
+                       p.id DESC",
+        )
+        .map_err(internal)?;
+    let rows = q
+        .query_map([task], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, bool>(5)?,
+            ))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+        .map_err(internal)?;
+    let mut seen = std::collections::HashSet::new();
+    for (id, asked, answer, context, of, by_person) in rows {
+        let asked_key = question_key(&asked);
+        // Newest first: an older answer of a question already seen is superseded.
+        if !seen.insert(asked_key.clone()) || !by_person {
+            continue;
+        }
+        let step = PendingContext::lossy(&context)
+            .value()
+            .get(format!("if_{answer}"))
+            .and_then(Value::as_str)
+            .map(question_key);
+        // The entry's own question is never its step: a yes leaves it askable.
+        let how = if asked_key == key {
+            if answer == "yes" {
+                continue;
+            }
+            "already asked this question"
+        } else if step.as_deref() == Some(key.as_str()) {
+            "already decided this step"
+        } else {
+            continue;
+        };
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "pending entry {id} of task {of} {how}, and it was answered {answer:?}: {asked:?}"
+            ),
+            "act on that answer; do not ask the person again",
+        ));
+    }
+    Ok(())
+}
+
 fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
     let c = w.conn();
     // Issue 1774: the turn whose unasked question this call covers; the commands row is its
@@ -1697,6 +1788,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
             if !run_exists(w, task)? {
                 return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
             }
+            answered_decides(c, task, q)?;
             // The same question of the same task, still open, is that entry (pending_decisions.py
             // `append`); once escalated, withdrawn or answered, it opens a new one. An entry made
             // from a screen is never it. The parts given are written into its context (Issue 255).
