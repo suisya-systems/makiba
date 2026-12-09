@@ -183,7 +183,8 @@ impl Triage {
         let Some(due) = due(w, self.interval_ms, self.every_ms)? else {
             return Ok(());
         };
-        let free = self.capacity.saturating_sub(super::dispatch::busy(w)?);
+        let capacity = super::dispatch::stored_capacity(w.conn())?.unwrap_or(self.capacity);
+        let free = capacity.saturating_sub(super::dispatch::busy(w)?);
         let projects: Vec<(String, Option<String>)> = {
             let mut st = w.conn().prepare(
                 "SELECT slug, origin_url FROM projects WHERE status = 'active' ORDER BY slug",

@@ -15,7 +15,7 @@ use serde_json::json;
 
 /// The default of `max_concurrent_workers`.
 pub const DEFAULT_CAPACITY: usize = 4;
-/// Where the organization setting is read from until the `config` verb exists (M6).
+/// Where the organization setting is read from while the person has set none.
 pub const CAPACITY_ENV: &str = "MAKIBA_MAX_CONCURRENT_WORKERS";
 
 /// `max_concurrent_workers`: the variable when it holds a number, otherwise the default.
@@ -24,6 +24,24 @@ pub fn capacity_from_env() -> usize {
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(DEFAULT_CAPACITY)
+}
+
+/// A number the person may set (Issue 1740): digits only, from 1.
+pub fn capacity_value(value: &str) -> Option<usize> {
+    let n: u32 = value.parse().ok()?;
+    (n >= 1 && value.bytes().all(|b| b.is_ascii_digit())).then_some(n as usize)
+}
+
+/// The number the person set with `config set max_concurrent_workers`, if any. Read at each use,
+/// so it holds with no restart.
+pub(super) fn stored_capacity(c: &rusqlite::Connection) -> rusqlite::Result<Option<usize>> {
+    let stored = super::language::get(c, "", super::settings::CAPACITY_KEY)?;
+    Ok(stored.and_then(|v| capacity_value(&v)))
+}
+
+/// `max_concurrent_workers`: the person's number, otherwise [`capacity_from_env`].
+pub(super) fn capacity(c: &rusqlite::Connection) -> rusqlite::Result<usize> {
+    Ok(stored_capacity(c)?.unwrap_or_else(capacity_from_env))
 }
 
 /// A launch of `l` has been taken: its `run_taken` event exists.
@@ -112,7 +130,8 @@ impl Dispatch {
     fn take_one(&self, w: &StateWriter) -> Result<Option<String>> {
         // With the count full, only a run of a triage lane is taken: its worker is on top of
         // `max_concurrent_workers`, and the belt admitted it by the lane's own count (Issue 1430).
-        let lanes_only = busy(w)? >= self.capacity;
+        let capacity = stored_capacity(w.conn())?.unwrap_or(self.capacity);
+        let lanes_only = busy(w)? >= capacity;
         // The oldest queued run whose newest launch is `planned` and not taken yet; a run that
         // waits only for the person is not launched while it waits, and a lane's run only while
         // its lane has room (`lane_has_room`).

@@ -5202,8 +5202,7 @@ fn show(w: &StateWriter, actor: &str, args: &Value) -> Response {
 }
 
 /// `config` (spec section 12, Issue 48). A set is a `config_set` event in the command's own
-/// transaction; `max_concurrent_workers` is not stored yet. `config` is
-/// the person's verb alone, so each set is told to the secretary in the same transaction (Issue
+/// transaction. `config` is the person's verb alone, so each set is told to the secretary in the same transaction (Issue
 /// 612); a project's artifact language has its own notice, which says what to do with it.
 fn config(w: &StateWriter, actor: &str, args: &Value) -> Response {
     let r = config_value(w, actor, args)?;
@@ -5263,6 +5262,9 @@ fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
     }
     if key == super::gate::MODE_KEY {
         return mode_setting(w, actor, action, args);
+    }
+    if key == super::settings::CAPACITY_KEY {
+        return capacity_setting(w, actor, action, args);
     }
     let Some((kind, per_project)) = super::language::kind_of(key) else {
         return match action {
@@ -5347,6 +5349,40 @@ fn expected(w: &StateWriter, project: &str, key: &str, args: &Value) -> Result<(
         format!("{key} changed since it was read: {now:?}; nothing set"),
         "",
     ))
+}
+
+/// `config get|set max_concurrent_workers` (Issue 1740): the organization's, a number from 1.
+/// Stored as `config_set`; the dispatcher, the belt, the triage and the reads take it at each use
+/// (`dispatch::stored_capacity`).
+fn capacity_setting(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {
+    let key = super::settings::CAPACITY_KEY;
+    if args
+        .get("project")
+        .and_then(Value::as_str)
+        .is_some_and(|p| !p.is_empty())
+    {
+        return Err(usage(format!("{key} is the organization's: no --project")));
+    }
+    let shown = |v: Option<&str>| json!({"key": key, "project": "", "value": v});
+    if action == "get" {
+        let v = super::language::get(w.conn(), "", key).map_err(internal)?;
+        return Ok(shown(v.as_deref()));
+    }
+    let value = str_arg(args, "value")?;
+    let Some(n) = super::dispatch::capacity_value(value) else {
+        return Err(usage(format!(
+            "{key} is a whole number from 1, not {value:?}"
+        )));
+    };
+    let value = n.to_string();
+    w.append_event(&NewEvent {
+        kind: "config_set",
+        actor: Some(actor),
+        payload: Some(&json!({"project": "", "key": key, "value": value})),
+        ..Default::default()
+    })
+    .map_err(internal)?;
+    Ok(shown(Some(&value)))
 }
 
 /// `config get|set allowed_repo_owners` (Issue 184): the organization's, a comma list of GitHub

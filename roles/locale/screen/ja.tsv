@@ -451,10 +451,10 @@ settings.cancel	キャンセル
 settings.send	設定する
 settings.unset	未設定
 settings.unknown	不明
-settings.not_here	ここではまだ変更できません。
 settings.hint.list	カンマ区切りで入力します。空にすると、なしになります。
 settings.hint.checks	カンマ区切りで入力します。
 settings.hint.path	プログラムの絶対パスを入力します。空にするとオフになります。
+settings.hint.number	1 以上の整数を入力してください。
 settings.lang.en	英語
 settings.lang.ja	日本語
 setting.conversation_language	makiba があなたと話す言語
