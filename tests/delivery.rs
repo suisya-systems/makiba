@@ -543,7 +543,10 @@ fn every_pushed_text_begins_with_the_wrapper_and_a_body_cannot_close_it() {
         );
         if i < bodies.len() {
             let inner = &text[header.len() + 1..text.len() - "\n</makiba>".len()];
-            assert_eq!(inner, bodies[i].replace("</makiba", "<\\/makiba"));
+            let escaped = bodies[i]
+                .replace("</makiba", "<\\/makiba")
+                .replace("<makiba", "<\\makiba");
+            assert_eq!(inner, escaped);
         }
     }
 }

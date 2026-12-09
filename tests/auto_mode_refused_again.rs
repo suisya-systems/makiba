@@ -456,7 +456,10 @@ fn its_yes_goes_to_the_secretary_who_starts_one_new_task_and_ends_this_one() {
     let told = org.secretary_told();
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(
-        told[0].contains("as a new task?") && told[0].ends_with(": yes"),
+        told[0].contains("as a new task?")
+            && told[0].starts_with(&format!(
+                "Answer to pending entry {id} (quoted below): yes\n"
+            )),
         "{told:?}"
     );
     // Held until it is closed.
@@ -526,7 +529,13 @@ fn a_no_holds_it_and_a_later_yes_goes_to_the_secretary() {
     assert_eq!(org.told().len(), 1, "{:?}", org.told());
     let told = org.secretary_told();
     assert!(
-        told.len() == 2 && told[0].ends_with(": no") && told[1].ends_with(": yes"),
+        told.len() == 2
+            && told[0].starts_with(&format!(
+                "Answer to pending entry {id} (quoted below): no\n"
+            ))
+            && told[1].starts_with(&format!(
+                "Answer to pending entry {id} (quoted below): yes\n"
+            )),
         "{told:?}"
     );
     assert_eq!(org.answer(&org.person, id, "yes"), Err(ErrorKind::Conflict));
