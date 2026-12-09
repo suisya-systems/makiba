@@ -2012,8 +2012,14 @@ fn record_result(
                 "ci_watch_failed",
                 json!({"repo": d.repo, "pr": d.pr, "head_oid": d.head, "reason": reason}),
                 format!(
-                    "The CI watch of {}#{} at {short} ended without a result: {reason}. makibad watched this head again and it ended the same way; record it with `makiba pr pushed` to watch it once more.",
-                    d.repo, d.pr
+                    "The CI watch of {}#{} at {short} ended without a result: {reason}. {}Run `makiba pr pushed` again for this head to watch it again.",
+                    d.repo,
+                    d.pr,
+                    if retries_done(w.conn(), &d.repo, d.pr, &d.head)? > 0 {
+                        "makibad watched this head again and it ended the same way. "
+                    } else {
+                        ""
+                    }
                 ),
             ),
         };
@@ -2802,7 +2808,6 @@ fn watch_again(w: &StateWriter, delay: Duration, retries: i64) -> Result<()> {
     if retries <= 0 {
         return Ok(());
     }
-    let follows = followed(w.conn(), None)?;
     let rows: Vec<(i64, String, i64, String, String, String)> = {
         let mut q = w.conn().prepare(
             "SELECT p.id, p.repo, p.pr, p.head_oid, r.task_id,
@@ -2832,14 +2837,17 @@ fn watch_again(w: &StateWriter, delay: Duration, retries: i64) -> Result<()> {
     for (id, repo, pr, head, task, reason) in rows {
         // A pull request read closed, or merged, is not watched again (`end_merged` ends the
         // rows of a merged one with the reason `merged`).
-        let gone = follows.iter().any(|f| {
-            f.task == task && f.pr == pr && f.closed && f.repo.eq_ignore_ascii_case(&repo)
-        }) || w.conn().query_row(
+        let gone: bool = w.conn().query_row(
             "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'pr_merged'
                AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-               AND json_extract(payload_json, '$.pr') = ?2)",
+               AND json_extract(payload_json, '$.pr') = ?2)
+             OR coalesce((SELECT kind = 'pr_closed' FROM events
+               WHERE kind IN ('pr_closed', 'pr_reopened')
+               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_extract(payload_json, '$.pr') = ?2
+               ORDER BY id DESC LIMIT 1), 0)",
             params![repo, pr],
-            |r| r.get::<_, bool>(0),
+            |r| r.get(0),
         )?;
         if !retryable(&reason) || gone {
             continue;
@@ -2859,6 +2867,12 @@ fn watch_again(w: &StateWriter, delay: Duration, retries: i64) -> Result<()> {
                 .optional()?
                 .flatten();
             let done = retries_done(c, &repo, pr, &head)?;
+            let old_stamp: String = c.query_row(
+                "SELECT started_at FROM pr_watches WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )?;
+            let rerun = is_rerun(w, id, &old_stamp)?;
             let n = if current.as_deref() == Some(head.as_str()) && done < retries {
                 c.execute(
                     "UPDATE pr_watches SET status = 'watching', conclusion = NULL,
@@ -2882,10 +2896,13 @@ fn watch_again(w: &StateWriter, delay: Duration, retries: i64) -> Result<()> {
             retried["watch_id"] = json!(id);
             retried["started_at"] = json!(stamp);
             retried["attempt"] = json!(done + 1);
-            for (kind, payload) in [
-                ("ci_watch_retried", &retried),
-                ("ci_watch_started", &watched),
-            ] {
+            // A watch that began as a rerun stays one (`is_rerun`).
+            let mut events = vec![("ci_watch_retried", &retried)];
+            if rerun {
+                events.push(("ci_rerun", &retried));
+            }
+            events.push(("ci_watch_started", &watched));
+            for (kind, payload) in events {
                 w.append_event(&NewEvent {
                     kind,
                     actor: Some("makibad"),
