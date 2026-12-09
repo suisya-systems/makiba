@@ -4137,7 +4137,12 @@ fn report_saving(
             payload["head"] = json!(h);
         }
         // Issue 1808: a fast-forward line is no new work: the landing's close reads past it.
-        if state == "done" && fast_forward_only(text) {
+        if state == "done"
+            && fast_forward_only(text)
+            && ["note", "note_topic", "lessons", "nothing_open"]
+                .iter()
+                .all(|k| args.get(*k).is_none_or(Value::is_null))
+        {
             payload["fast_forward_only"] = json!(true);
         }
         // Absent is not declared (Issue 1557): a note that could not be saved withdraws it, so
