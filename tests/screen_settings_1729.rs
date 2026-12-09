@@ -305,11 +305,9 @@ fn the_groups_set_apart_what_a_person_changes_and_show_the_values() {
     assert_eq!((&e["value"], &e["set"]), (&json!("en"), &json!(false)));
     assert_eq!(org.entry("en", None, "notify_command")["kind"], "path");
     let e = org.entry("en", None, "max_concurrent_workers");
-    assert_eq!(
-        (&e["kind"], &e["confirm"]),
-        (&json!("number"), &Value::Null)
-    );
-    assert_eq!(e["hint_words"], "It cannot be changed here yet.");
+    let confirm = json!({"act": "setting", "key": "max_concurrent_workers", "project": null});
+    assert_eq!((&e["kind"], &e["confirm"]), (&json!("number"), &confirm));
+    assert_eq!(e["hint_words"], "A whole number, 1 or more.");
 }
 
 #[test]
@@ -501,7 +499,11 @@ fn a_typed_value_has_its_line_as_one_word() {
     let of = |key: &str, project: Value| json!({"confirm": {"act": "setting", "key": key, "project": project}});
     null(of("asking", json!("acme")), "fewest");
     null(of("phase", json!("acme")), "early");
-    null(of("max_concurrent_workers", Value::Null), "3");
+    null(of("max_concurrent_workers", Value::Null), "x");
+    assert_eq!(
+        screen::confirmed(&of("max_concurrent_workers", Value::Null), "3"),
+        "makiba config set max_concurrent_workers '3'"
+    );
     null(of("no_such_setting", Value::Null), "x");
     null(of("network_hosts", Value::Null), "example.com");
     null(of("allowed_repo_owners", json!("acme")), "acme");
