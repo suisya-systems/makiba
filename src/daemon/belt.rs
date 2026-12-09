@@ -609,37 +609,31 @@ fn propose(w: &StateWriter, actor: &str, args: &Value) -> Response {
         ledger_for_lane(w, slug)?;
     }
     let store = || -> Result<i64> {
-        w.conn().execute(
-            "INSERT INTO ranges (project_id, issues_json, takes, at_once, budget_tasks, brief_head,
-                                 replaces, proposed_by, budget_hours, budget_fixes, follow_ups,
-                                 design_ahead)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![
+        let mut extra = json!({"replaces_ignored": ignored});
+        if lane {
+            extra["lane"] = json!(LANE_TRIAGE);
+        }
+        let id = insert_proposal(
+            w,
+            &NewRange {
                 project,
-                json!(issues).to_string(),
+                slug,
+                issues: &issues,
                 takes,
                 at_once,
                 budget,
                 head,
-                replaces.as_ref().map(|g| g.id),
+                replaces: replaces.as_ref().map(|g| g.id),
                 actor,
                 hours,
                 fixes,
                 follow_ups,
-                design_ahead
-            ],
+                design_ahead,
+                design_first,
+                model: model.as_deref(),
+            },
+            extra,
         )?;
-        let id = w.conn().last_insert_rowid();
-        let mut proposed = json!({"range_id": id, "project": slug,
-                                  "replaces": replaces.as_ref().map(|g| g.id),
-                                  "replaces_ignored": ignored, "design_first": design_first});
-        if let Some(m) = &model {
-            proposed["model"] = json!(m);
-        }
-        if lane {
-            proposed["lane"] = json!(LANE_TRIAGE);
-        }
-        event(w, "range_proposed", actor, None, proposed)?;
         // A draft replaced by a newer draft ends now; an active or paused one at the approval.
         if let Some(old) = replaces.as_ref().filter(|g| g.status == "proposed") {
             end_range(w, old.id, "replaced", actor)?;
@@ -648,6 +642,180 @@ fn propose(w: &StateWriter, actor: &str, args: &Value) -> Response {
     };
     let id = store().map_err(db)?;
     Ok(json!({"id": id, "status": "proposed", "replaces_ignored": ignored}))
+}
+
+/// The terms of a proposed range, as `propose` checked them or as `draft_successor` copied them.
+struct NewRange<'a> {
+    project: i64,
+    slug: &'a str,
+    issues: &'a [i64],
+    takes: &'a str,
+    at_once: i64,
+    budget: i64,
+    head: &'a str,
+    replaces: Option<i64>,
+    actor: &'a str,
+    hours: Option<f64>,
+    fixes: i64,
+    follow_ups: &'a str,
+    design_ahead: bool,
+    design_first: bool,
+    model: Option<&'a str>,
+}
+
+/// The `ranges` row of a proposal and its `range_proposed`, whose payload also holds `extra`'s
+/// fields; the new range's id. The one writer of a proposal, for `propose` and `draft_successor`.
+fn insert_proposal(w: &StateWriter, r: &NewRange, extra: Value) -> Result<i64> {
+    w.conn().execute(
+        "INSERT INTO ranges (project_id, issues_json, takes, at_once, budget_tasks, brief_head,
+                             replaces, proposed_by, budget_hours, budget_fixes, follow_ups,
+                             design_ahead)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            r.project,
+            json!(r.issues).to_string(),
+            r.takes,
+            r.at_once,
+            r.budget,
+            r.head,
+            r.replaces,
+            r.actor,
+            r.hours,
+            r.fixes,
+            r.follow_ups,
+            r.design_ahead
+        ],
+    )?;
+    let id = w.conn().last_insert_rowid();
+    let mut proposed = json!({"range_id": id, "project": r.slug, "replaces": r.replaces,
+                              "replaces_ignored": null, "design_first": r.design_first});
+    if let Some(m) = r.model {
+        proposed["model"] = json!(m);
+    }
+    for (k, v) in extra.as_object().into_iter().flatten() {
+        proposed[k] = v.clone();
+    }
+    event(w, "range_proposed", r.actor, None, proposed)?;
+    Ok(id)
+}
+
+/// Issue 1793: the next range of the active ordinary range `id`, drafted by makibad once 3 or
+/// fewer of its admitted candidates are left, before it runs out. Once per range (any
+/// `range_proposed` naming it in `successor_of`, whatever became of it), and not while another
+/// ordinary proposal of the project waits for the person. The draft is a proposal like any other:
+/// only the person's approval makes it active and replaces `id`; until then nothing changes. It
+/// has the range's terms and takes every Issue the range still holds: admitted, or left out only
+/// for now. makibad tells the secretary, who tells the person. In the caller's transaction.
+///
+/// The gate read on every fill is a count over the range's candidate rows by key (the run of a
+/// candidate's task, the range's skips) and two lookups of a few rows; the chain's dispatches
+/// are read only past it.
+fn draft_successor(w: &StateWriter, id: i64, project: i64, slug: &str) -> Result<()> {
+    let due: bool = w.conn().query_row(
+        &format!(
+            "SELECT NOT EXISTS (SELECT 1 FROM events e WHERE e.kind = 'range_proposed'
+                      AND json_extract(e.payload_json, '$.successor_of') = ?1)
+               AND NOT EXISTS (SELECT 1 FROM ranges p WHERE p.project_id = ?2
+                      AND p.status = 'proposed' AND NOT {})
+               AND (SELECT count(*) FROM range_candidates c WHERE c.range_id = ?1
+                      AND c.admitted = 1
+                      AND NOT EXISTS (SELECT 1 FROM runs t WHERE t.task_id = 'r' || ?1 || '-' || c.issue)
+                      AND NOT EXISTS (SELECT 1 FROM events s WHERE s.kind = 'belt_skipped'
+                            AND json_extract(s.payload_json, '$.range_id') = ?1
+                            AND json_extract(s.payload_json, '$.issue') = c.issue)) <= 3",
+            lane_sql("p.id")
+        ),
+        params![id, project],
+        |r| r.get(0),
+    )?;
+    if !due {
+        return Ok(());
+    }
+    let left = |extra: &str| -> Result<Vec<i64>> {
+        Ok(w.conn()
+            .prepare(&format!(
+                "{CHAIN} SELECT c.issue FROM range_candidates c WHERE c.range_id = ?1
+                   AND {NOT_TAKEN}
+                   AND NOT EXISTS (SELECT 1 FROM runs t WHERE t.task_id = 'r' || ?1 || '-' || c.issue)
+                   AND {extra}
+                 ORDER BY c.position"
+            ))?
+            .query_map([id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    };
+    let admitted = left("c.admitted = 1")?;
+    if admitted.len() > 3 {
+        return Ok(());
+    }
+    let issues = left(
+        "(c.admitted = 1 OR c.left_out_why LIKE 'waits_for%' OR c.left_out_why LIKE 'unreadable%'
+          OR c.left_out_why LIKE 'dependency_unreadable%'
+          OR c.left_out_why LIKE 'goal_clause_unreadable%')",
+    )?;
+    type Terms = (String, i64, i64, String, Option<f64>, i64, String, bool);
+    let (takes, at_once, budget, head, hours, fixes, follow_ups, design_ahead): Terms =
+        w.conn().query_row(
+            "SELECT takes, at_once, budget_tasks, brief_head, budget_hours, budget_fixes,
+                    follow_ups, design_ahead FROM ranges WHERE id = ?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
+        )?;
+    if issues.is_empty() && takes.trim().is_empty() {
+        return Ok(());
+    }
+    let model = model(w.conn(), id)?;
+    let draft = insert_proposal(
+        w,
+        &NewRange {
+            project,
+            slug,
+            issues: &issues,
+            takes: &takes,
+            at_once,
+            budget,
+            head: &head,
+            replaces: Some(id),
+            actor: "makibad",
+            hours,
+            fixes,
+            follow_ups: &follow_ups,
+            design_ahead,
+            design_first: design_first(w.conn(), id)?,
+            model: model.as_deref(),
+        },
+        json!({"successor_of": id}),
+    )?;
+    let mut takes_what = if issues.is_empty() {
+        String::new()
+    } else {
+        named(&issues)
+    };
+    if !takes.trim().is_empty() {
+        if !takes_what.is_empty() {
+            takes_what.push_str(" and ");
+        }
+        takes_what.push_str(&format!("what the condition `{}` takes", takes.trim()));
+    }
+    super::door::notice_untasked(
+        w,
+        crate::spec::AGENT_SECRETARY,
+        &format!(
+            "makibad drafted range {draft} of project {slug} to follow range {id}, which has {} admitted candidates left: it takes {takes_what}, with the same budget and slots, and replaces range {id} when the person approves it. Nothing changes until then. Tell the person it waits for their `makiba range approve {draft}`.",
+            admitted.len()
+        ),
+    )?;
+    Ok(())
 }
 
 /// The `lane` of a proposal (Issue 1430): absent for an ordinary range, `triage` for a lane.
@@ -3068,6 +3236,10 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
                     break;
                 };
                 out.push(dispatch(w, agent, id, &slug, &head, &next)?);
+            }
+            // A spent budget is the person's to widen: its stop asks them, and no draft is made.
+            if !lane && !hours_past && taken(w)? < budget {
+                draft_successor(w, id, project, &slug)?;
             }
             // A budget reached while it keeps a candidate out is a stop of the range (belt.md
             // section 5, line 4): once per budget. A range that finishes what it planned asks nothing.
