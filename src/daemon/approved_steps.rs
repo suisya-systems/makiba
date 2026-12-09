@@ -117,6 +117,8 @@ pub struct ApprovedSteps {
     not_before: HashMap<i64, Instant>,
     /// Approvals whose comment this process tried to post.
     posted: HashSet<i64>,
+    /// (approval, step) -> the last failed call's error, for the notice of a failed step.
+    last: HashMap<(i64, &'static str), String>,
 }
 
 impl Default for ApprovedSteps {
@@ -135,6 +137,7 @@ impl ApprovedSteps {
             tries: HashMap::new(),
             not_before: HashMap::new(),
             posted: HashSet::new(),
+            last: HashMap::new(),
         }
     }
 
@@ -197,13 +200,22 @@ impl ApprovedSteps {
         self.not_before.get(&a).is_none_or(|t| Instant::now() >= *t)
     }
 
-    /// One more failed try of `step` of `a`; the tries so far.
-    fn failed_try(&mut self, a: i64, step: &'static str) -> u32 {
+    /// One more failed try of `step` of `a`, which failed with `err`; the tries so far.
+    fn failed_try(&mut self, a: i64, step: &'static str, err: &str) -> u32 {
         let n = self.tries.entry((a, step)).or_insert(0);
         *n += 1;
         let n = *n;
         self.not_before.insert(a, Instant::now() + self.again);
+        self.last.insert((a, step), err.to_string());
         n
+    }
+
+    /// `why`, with the last failed call's error of `step` of `a` when there was one.
+    fn with_last(&self, a: i64, step: &'static str, why: &str) -> String {
+        match self.last.get(&(a, step)) {
+            Some(e) if e != why => format!("{why} (last answer: {e})"),
+            _ => why.to_string(),
+        }
     }
 
     fn tries_of(&self, a: i64, step: &'static str) -> u32 {
@@ -254,6 +266,7 @@ impl ApprovedSteps {
 
     fn forget(&mut self, a: i64) {
         self.tries.retain(|(id, _), _| *id != a);
+        self.last.retain(|(id, _), _| *id != a);
         self.not_before.remove(&a);
         self.posted.remove(&a);
     }
@@ -303,7 +316,8 @@ impl ApprovedSteps {
                     record(w, a, json!({"step": STEP, "outcome": outcome}))?;
                     self.tries.remove(&(a.id, STEP));
                 } else if self.tries_of(a.id, STEP) >= TRIES {
-                    self.fail(w, a, STEP, "the comment is not on the pull request")?;
+                    let why = self.with_last(a.id, STEP, "the comment is not on the pull request");
+                    self.fail(w, a, STEP, &why)?;
                 } else {
                     let (gh, ep, body) = (self.gh.clone(), comments_ep(a), a.comment.clone());
                     self.posted.insert(a.id);
@@ -311,7 +325,7 @@ impl ApprovedSteps {
                 }
             }
             Some(Answer::Comments(Err(e))) => {
-                if self.failed_try(a.id, STEP) >= TRIES {
+                if self.failed_try(a.id, STEP, &e) >= TRIES {
                     self.fail(w, a, STEP, &e)?;
                 }
             }
@@ -321,8 +335,8 @@ impl ApprovedSteps {
             }
             // A post whose answer failed may still have been applied: the next read decides, also
             // after the last try.
-            Some(Answer::Posted(Err(_))) => {
-                self.failed_try(a.id, STEP);
+            Some(Answer::Posted(Err(e))) => {
+                self.failed_try(a.id, STEP, &e);
             }
             Some(Answer::Runs(_) | Answer::Rerun(..)) | None => {
                 if self.ready(a.id) {
@@ -346,7 +360,7 @@ impl ApprovedSteps {
         match answer {
             Some(Answer::Runs(Ok(runs))) => self.decide(w, a, &runs, steps)?,
             Some(Answer::Runs(Err(e))) => {
-                if self.failed_try(a.id, STEP) >= TRIES {
+                if self.failed_try(a.id, STEP, &e) >= TRIES {
                     self.fail(w, a, STEP, &e)?;
                 }
             }
@@ -354,8 +368,8 @@ impl ApprovedSteps {
                 record(w, a, json!({"step": "rerun_called", "run": run}))?;
             }
             // Whether GitHub took it up is read from the run's attempt by the next read.
-            Some(Answer::Rerun(_, Err(_))) => {
-                self.failed_try(a.id, STEP);
+            Some(Answer::Rerun(_, Err(e))) => {
+                self.failed_try(a.id, STEP, &e);
             }
             Some(Answer::Comments(_) | Answer::Posted(_)) | None => {
                 if self.ready(a.id) {
@@ -388,12 +402,12 @@ impl ApprovedSteps {
         }
         if let Some(r) = failed_unasked {
             if self.tries_of(a.id, STEP) >= TRIES {
-                return self.fail(
-                    w,
-                    a,
+                let why = self.with_last(
+                    a.id,
                     STEP,
                     &format!("run {} ({}) was not rerun", r.id, r.conclusion),
                 );
+                return self.fail(w, a, STEP, &why);
             }
             let asked = w.transaction(|w| {
                 if not_due(w.conn(), a)?.is_some() {
@@ -411,12 +425,12 @@ impl ApprovedSteps {
             }
         } else if let Some(r) = not_taken {
             if self.tries_of(a.id, STEP) >= TRIES {
-                return self.fail(
-                    w,
-                    a,
+                let why = self.with_last(
+                    a.id,
                     STEP,
                     &format!("GitHub did not rerun run {} ({})", r.id, r.conclusion),
                 );
+                return self.fail(w, a, STEP, &why);
             }
             if not_due(w.conn(), a)?.is_none() {
                 self.spawn_rerun(a, r.id);
@@ -484,7 +498,15 @@ fn call(gh: &str, args: &[&str]) -> std::result::Result<String, String> {
     run_gh(gh, args, &AtomicBool::new(false)).map_err(|e| match e {
         GhError::Missing => "no gh program".into(),
         GhError::Cancelled => "the call was cancelled".into(),
-        GhError::Failed(f) => f.message,
+        // GitHub's own words are on stderr; the start of them is kept.
+        GhError::Failed(f) => match f.stderr.trim() {
+            "" => f.message,
+            said => format!(
+                "{}: {}",
+                f.message,
+                said.chars().take(300).collect::<String>()
+            ),
+        },
     })
 }
 
