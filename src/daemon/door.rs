@@ -1599,6 +1599,75 @@ fn design_approved(w: &StateWriter, id: i64) -> Result<Option<Value>, DoorError>
     ))
 }
 
+/// A question's words for comparison (Issue 1775): lower case, one space between words, no
+/// closing `?`, `.` or `!`.
+fn question_key(text: &str) -> String {
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    words
+        .trim_end_matches(['?', '.', '!'])
+        .trim_end()
+        .to_lowercase()
+}
+
+/// Issue 1775: `pending add` of `question` for `task` is refused when an answered entry of the
+/// same task, or of a run of the same project whose `issue_refs` names an Issue the task's run
+/// names, already decides it: the same question, or the step its answer leads to (its `if_yes`
+/// for a yes, its `if_no` for a no). The refusal names that entry and its answer.
+fn answered_decides(c: &Connection, task: &str, question: &str) -> Result<(), DoorError> {
+    let key = question_key(question);
+    let mut q = c
+        .prepare(
+            "SELECT p.id, p.question, p.answer, p.context_json, o.task_id FROM pending p
+               JOIN runs o ON o.id = p.run_id
+               JOIN runs r ON r.task_id = ?1
+              WHERE p.status = 'answered' AND p.answer IS NOT NULL AND p.answered_by = 'person'
+                AND (o.id = r.id
+                  OR (o.project_id = r.project_id AND EXISTS (
+                        SELECT 1
+                          FROM json_each(CASE WHEN json_valid(o.issue_refs)
+                                              THEN o.issue_refs ELSE '[]' END) a
+                          JOIN json_each(CASE WHEN json_valid(r.issue_refs)
+                                              THEN r.issue_refs ELSE '[]' END) b
+                            ON a.value = b.value)))
+              ORDER BY p.id",
+        )
+        .map_err(internal)?;
+    let rows = q
+        .query_map([task], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+        .map_err(internal)?;
+    for (id, asked, answer, context, of) in rows {
+        let step = PendingContext::lossy(&context)
+            .value()
+            .get(format!("if_{answer}"))
+            .and_then(Value::as_str)
+            .map(question_key);
+        let how = if question_key(&asked) == key {
+            "already asked this question"
+        } else if step.as_deref() == Some(key.as_str()) {
+            "already decided this step"
+        } else {
+            continue;
+        };
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "pending entry {id} of task {of} {how}, and it was answered {answer:?}: {asked:?}"
+            ),
+            "act on that answer; do not ask the person again",
+        ));
+    }
+    Ok(())
+}
+
 fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
     let c = w.conn();
     match str_arg(args, "action")? {
@@ -1653,6 +1722,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
             if !run_exists(w, task)? {
                 return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
             }
+            answered_decides(c, task, q)?;
             // The same question of the same task, still open, is that entry (pending_decisions.py
             // `append`); once escalated, withdrawn or answered, it opens a new one. An entry made
             // from a screen is never it. The parts given are written into its context (Issue 255).
