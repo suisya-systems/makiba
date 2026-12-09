@@ -2897,12 +2897,14 @@ fn watch_again(w: &StateWriter, delay: Duration, retries: i64) -> Result<()> {
             retried["started_at"] = json!(stamp);
             retried["attempt"] = json!(done + 1);
             // A watch that began as a rerun stays one (`is_rerun`).
-            let mut events = vec![("ci_watch_retried", &retried)];
-            if rerun {
-                events.push(("ci_rerun", &retried));
-            }
-            events.push(("ci_watch_started", &watched));
-            for (kind, payload) in events {
+            for (kind, payload) in [
+                ("ci_watch_retried", &retried),
+                ("ci_rerun", &retried),
+                ("ci_watch_started", &watched),
+            ] {
+                if kind == "ci_rerun" && !rerun {
+                    continue;
+                }
                 w.append_event(&NewEvent {
                     kind,
                     actor: Some("makibad"),
