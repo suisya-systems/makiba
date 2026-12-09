@@ -1592,7 +1592,24 @@ fn design_approved(w: &StateWriter, id: i64) -> Result<Option<Value>, DoorError>
         ..Default::default()
     })
     .map_err(internal)?;
-    // A parked run whose last question is answered waits for nobody (Issue 283).
+    // Issue 1804: the worker is told the answer as an answer of the door is, and a parked run is
+    // woken by it, named as such (Issue 283).
+    let question: String = w
+        .conn()
+        .query_row("SELECT question FROM pending WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .map_err(internal)?;
+    let worker = crate::spec::worker_agent_id(&task);
+    super::park::unpark(w, &task, "answer", json!(id)).map_err(internal)?;
+    store_message(
+        w,
+        by,
+        &worker,
+        "message",
+        Some(&task),
+        &format!("Answer to pending entry {id} ({question}): yes"),
+    )?;
     super::park::settle(w).map_err(internal)?;
     Ok(Some(
         json!({"id": id, "status": "answered", "answered_by": by, "approved_on": on}),
