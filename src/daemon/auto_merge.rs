@@ -130,19 +130,59 @@ fn wait_over(
     Ok((!open && !asked).then_some(id))
 }
 
-/// The kept hold of `task` that stands, if any (Issue 1556, section 4): a `merge_held` with
-/// `keep` on its run that no lift, landing or close of the run follows. A new head, a close or a
-/// replacement of its pull request does not end it.
+/// The kept hold of `task` that stands, if any (Issue 1556, section 4): its ordinary hold
+/// (`ordinary_hold`), else its hold for the person (`person_hold`, Issue 1754). Each stands on its
+/// own: the end of one does not end the other.
 pub(super) fn kept_hold(c: &Connection, task: &str) -> Result<Option<i64>> {
+    match ordinary_hold(c, task)? {
+        Some(id) => Ok(Some(id)),
+        None => Ok(person_hold(c, task)?.map(|(id, _)| id)),
+    }
+}
+
+/// The ordinary kept hold of `task` that stands, if any: a `merge_held` with `keep` and no
+/// `pending_id` on its run that no lift of an ordinary hold (no `pending_id`), landing or close
+/// of the run follows. A new head, a close or a replacement of its pull request does not end it.
+pub(super) fn ordinary_hold(c: &Connection, task: &str) -> Result<Option<i64>> {
     Ok(c.query_row(
         "SELECT h.id FROM events h JOIN runs r ON r.id = h.run_id
          WHERE r.task_id = ?1 AND h.kind = 'merge_held'
            AND json_extract(h.payload_json, '$.keep') = 1
+           AND json_extract(h.payload_json, '$.pending_id') IS NULL
            AND NOT EXISTS (SELECT 1 FROM events e WHERE e.run_id = h.run_id AND e.id > h.id
-                             AND e.kind IN ('merge_hold_lifted', 'pr_merged', 'run_closed'))
+                             AND (e.kind IN ('pr_merged', 'run_closed')
+                                  OR (e.kind = 'merge_hold_lifted'
+                                      AND json_extract(e.payload_json, '$.pending_id') IS NULL)))
          ORDER BY h.id DESC LIMIT 1",
         [task],
         |q| q.get(0),
+    )
+    .optional()?)
+}
+
+/// The hold of `task` for the person's answer that stands, with its pending entry, if any (Issue
+/// 1754): the run's newest `merge_held` with a `pending_id`, while no lift of that entry, landing
+/// or close of the run follows it and its entry is neither withdrawn nor answered yes. A newer
+/// hold for the person replaces it; an ordinary lift does not end it.
+pub(super) fn person_hold(c: &Connection, task: &str) -> Result<Option<(i64, i64)>> {
+    Ok(c.query_row(
+        "SELECT h.id, json_extract(h.payload_json, '$.pending_id') FROM events h
+         JOIN runs r ON r.id = h.run_id
+         WHERE h.id = (SELECT max(n.id) FROM events n WHERE n.run_id = r.id
+                         AND n.kind = 'merge_held'
+                         AND json_extract(n.payload_json, '$.pending_id') IS NOT NULL)
+           AND r.task_id = ?1
+           AND NOT EXISTS (SELECT 1 FROM events e WHERE e.run_id = h.run_id AND e.id > h.id
+                             AND (e.kind IN ('pr_merged', 'run_closed')
+                                  OR (e.kind = 'merge_hold_lifted'
+                                      AND json_extract(e.payload_json, '$.pending_id')
+                                          = json_extract(h.payload_json, '$.pending_id'))))
+           AND EXISTS (SELECT 1 FROM pending p
+                         WHERE p.id = json_extract(h.payload_json, '$.pending_id')
+                           AND (p.status IN ('open', 'escalated')
+                                OR (p.status = 'answered' AND p.answer IS NOT 'yes')))",
+        [task],
+        |q| Ok((q.get(0)?, q.get(1)?)),
     )
     .optional()?)
 }
@@ -163,9 +203,15 @@ pub(super) fn standing_hold(
 }
 
 /// A hold with no `keep`: the pull request's newest `merge_held` names the head, and neither a
-/// lift of the pull request or of the run, nor a head recorded, a close, a landing or the run's
-/// close on the task's run follows it.
-fn old_hold(c: &Connection, task: &str, repo: &str, pr: i64, head: &str) -> Result<Option<i64>> {
+/// lift of the pull request or of the run, nor a head recorded, a close, a landing, the run's
+/// close or an ordinary kept hold recorded over it (Issue 1754) on the task's run follows it.
+pub(super) fn old_hold(
+    c: &Connection,
+    task: &str,
+    repo: &str,
+    pr: i64,
+    head: &str,
+) -> Result<Option<i64>> {
     Ok(c.query_row(
         "SELECT h.id FROM events h
          WHERE h.id = (SELECT max(id) FROM events WHERE kind = 'merge_held'
@@ -178,8 +224,11 @@ fn old_hold(c: &Connection, task: &str, repo: &str, pr: i64, head: &str) -> Resu
                              AND json_extract(l.payload_json, '$.pr') = ?2)
            AND NOT EXISTS (SELECT 1 FROM events e JOIN runs r ON r.id = e.run_id
                              WHERE r.task_id = ?4 AND e.id > h.id
-                               AND e.kind IN ('merge_hold_lifted', 'pr_opened', 'fix_pushed',
-                                              'pr_closed', 'pr_merged', 'run_closed'))",
+                               AND (e.kind IN ('merge_hold_lifted', 'pr_opened', 'fix_pushed',
+                                               'pr_closed', 'pr_merged', 'run_closed')
+                                    OR (e.kind = 'merge_held'
+                                        AND json_extract(e.payload_json, '$.keep') = 1
+                                        AND json_extract(e.payload_json, '$.pending_id') IS NULL)))",
         params![repo, pr, head, task],
         |q| q.get(0),
     )

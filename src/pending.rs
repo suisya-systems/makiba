@@ -239,6 +239,11 @@ impl PendingContext {
             .filter(|a| ["yes", "no", "none"].contains(a))
     }
 
+    /// The hold (its `merge_held` event) whose question for the person this entry is (Issue 1754).
+    pub fn hold(&self) -> Option<i64> {
+        self.0["hold"].as_i64()
+    }
+
     /// Whether a merge entry asks the person to merge the pull request by hand (Issue 1447).
     pub fn hand(&self) -> bool {
         self.0["hand"] == true

@@ -2015,6 +2015,27 @@ fn place_words(c: &Ctx, place: &str) -> String {
 /// The words of a stage or a `why` the screen knows; else the record's text as written.
 /// `repo` is the repository of the item's project, when recorded.
 fn detail(c: &Ctx, item: &Value, repo: Option<&str>) -> Value {
+    let mut parts = vec![own_detail(c, item, repo)];
+    parts.extend(held_questions(item));
+    joined(&parts)
+}
+
+/// Issue 1754: each question for the person that holds a pull request the item or candidate
+/// waits for (`held`), as `#<issue>: <its first line>`, in the order it waits for them. The
+/// question is the secretary's own text.
+fn held_questions(item: &Value) -> Vec<Value> {
+    arr(&item["held"])
+        .iter()
+        .map(|h| {
+            let first = str_of(&h["question"])
+                .and_then(|q| q.lines().next())
+                .unwrap_or_default();
+            json!(format!("#{}: {first}", h["issue"]))
+        })
+        .collect()
+}
+
+fn own_detail(c: &Ctx, item: &Value, repo: Option<&str>) -> Value {
     let task = str_of(&item["task_id"]);
     // The item's pull request: the row of its current pull request (`current_repo`,
     // `current_pr`, Issue 569: also a second run on a shared open pull request, which
@@ -2311,10 +2332,12 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
                     // Issue 1532: the title on GitHub stands beside the person's own here, where
                     // they approve.
                     let own = c.words(repo, &k["issue"], &k["title"]);
-                    let detail = match own {
-                        Some(_) => joined(&[k["title"].clone(), waits]),
-                        None => waits,
+                    let mut parts = match own {
+                        Some(_) => vec![k["title"].clone(), waits],
+                        None => vec![waits],
                     };
+                    parts.extend(held_questions(k));
+                    let detail = joined(&parts);
                     let mut entry = json!({"issue": k["issue"], "title": own_title(own, &k["title"]),
                            "ref": c.reference(&project, &k["issue"]),
                            "design_only_waits": k["design_only_waits"], "detail": detail});

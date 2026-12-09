@@ -2786,6 +2786,8 @@ fn apply_state(w: &StateWriter, d: &StateDone) -> Result<bool> {
                 super::door::hand_merged(w, repo, pr)?;
                 // Issue 432: a pending merge of a pull request that landed is nobody's to approve.
                 super::door::withdraw_merge_entries(w, task, repo, pr, None, false, "the pull request landed")?;
+                // Issue 1754: the landing ends the run's holds, and their questions with them.
+                super::door::withdraw_hold_questions(w, task)?;
                 let at = v["mergedAt"].as_str().unwrap_or("an unknown time");
                 // A parked run whose pull request landed is brought back with that reason, and
                 // told (Issue 283).

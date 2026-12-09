@@ -4769,18 +4769,84 @@ fn candidates(c: &Connection, id: i64) -> rusqlite::Result<Vec<Value>> {
         "SELECT issue, title, admitted, left_out_why, waits_json, body FROM range_candidates
          WHERE range_id = ?1 ORDER BY waits_json IS NOT NULL, position",
     )?;
-    q.query_map([id], |r| {
-        let waits: Option<String> = r.get(4)?;
-        let body: String = r.get(5)?;
-        Ok(
-            json!({"issue": r.get::<_, i64>(0)?, "title": r.get::<_, String>(1)?,
-                  "admitted": r.get::<_, i64>(2)? == 1,
-                  "left_out_why": r.get::<_, Option<String>>(3)?,
-                  "model": issue_model(&body),
-                  "design_only_waits": waits.and_then(|w| serde_json::from_str::<Value>(&w).ok())}),
-        )
-    })?
-    .collect()
+    let mut out: Vec<Value> = q
+        .query_map([id], |r| {
+            let waits: Option<String> = r.get(4)?;
+            let body: String = r.get(5)?;
+            Ok(
+                json!({"issue": r.get::<_, i64>(0)?, "title": r.get::<_, String>(1)?,
+                      "admitted": r.get::<_, i64>(2)? == 1,
+                      "left_out_why": r.get::<_, Option<String>>(3)?,
+                      "model": issue_model(&body),
+                      "design_only_waits": waits.and_then(|w| serde_json::from_str::<Value>(&w).ok())}),
+            )
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for k in &mut out {
+        let waits: Vec<i64> = k["design_only_waits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_i64)
+            .collect();
+        k["held"] = held_for(c, id, &waits, &[])?;
+    }
+    Ok(out)
+}
+
+/// Issue 1754: of the Issues `issues` an item of range `range` waits for, each whose pull request
+/// is held for the person's answer, as `{issue, pending_id, question}`, in that order; null when
+/// none is. The task of an Issue is the one `tasks` names beside it (a design-only dispatch's
+/// `waits_tasks`), else the open run whose `issue_refs` names it.
+fn held_for(
+    c: &Connection,
+    range: i64,
+    issues: &[i64],
+    tasks: &[String],
+) -> rusqlite::Result<Value> {
+    let sqlite = |e: crate::db::Error| match e {
+        crate::db::Error::Sqlite(e) => e,
+        other => rusqlite::Error::InvalidParameterName(other.to_string()),
+    };
+    if issues.is_empty() {
+        return Ok(Value::Null);
+    }
+    let slug: String = c.query_row(
+        "SELECT p.slug FROM ranges g JOIN projects p ON p.id = g.project_id WHERE g.id = ?1",
+        [range],
+        |r| r.get(0),
+    )?;
+    let mut out = Vec::new();
+    for (i, issue) in issues.iter().enumerate() {
+        let task = match tasks.get(i) {
+            Some(t) => Some(t.clone()),
+            None => c
+                .query_row(
+                    "SELECT o.task_id FROM runs o
+                     JOIN json_each(CASE WHEN json_valid(o.issue_refs) THEN o.issue_refs
+                                         ELSE '[]' END) j
+                     WHERE o.status NOT IN ('completed', 'abandoned') AND j.value = ?1
+                     ORDER BY o.id LIMIT 1",
+                    [issue_ref(&slug, *issue)],
+                    |r| r.get(0),
+                )
+                .optional()?,
+        };
+        let Some(task) = task else { continue };
+        let Some((_, id)) = super::auto_merge::person_hold(c, &task).map_err(sqlite)? else {
+            continue;
+        };
+        let question: String =
+            c.query_row("SELECT question FROM pending WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })?;
+        out.push(json!({"issue": issue, "pending_id": id, "question": question}));
+    }
+    Ok(if out.is_empty() {
+        Value::Null
+    } else {
+        json!(out)
+    })
 }
 
 const PLACES: [&str; 7] = [
@@ -4956,7 +5022,7 @@ fn newest_event_at(c: &Connection, run: i64, kind: &str) -> rusqlite::Result<Opt
 fn item(issue: &Value, title: Value, place: &str) -> Value {
     json!({"issue": issue, "title": title, "place": place, "why": null, "stage": null,
            "since": null, "task_id": null, "pr": null, "pr_title": null, "current_repo": null,
-           "current_pr": null})
+           "current_pr": null, "held": null})
 }
 
 /// The item of the run of `task`, dispatched for `issue` (belt.md 7.1): its place, stage, why and
@@ -5018,6 +5084,16 @@ fn run_item(c: &Connection, issue: i64, task: &str) -> rusqlite::Result<Option<V
         |r| r.get(0),
     )?;
     let open_wait = super::ahead::open_wait(c, task)?;
+    // Issue 1754: what it waits for that is held for the person's answer.
+    if let Some(wait) = &open_wait {
+        let range: Option<i64> =
+            c.query_row("SELECT range_id FROM runs WHERE id = ?1", [run], |r| {
+                r.get(0)
+            })?;
+        if let Some(range) = range {
+            it["held"] = held_for(c, range, &wait.issues, &wait.tasks)?;
+        }
+    }
     if let Some((why, since)) = stop {
         it["place"] = json!("waiting_person");
         it["why"] = json!(why.lines().next().unwrap_or_default());
@@ -5230,6 +5306,12 @@ fn items(
             (true, _) if budget_spent => "budget".into(),
             (true, _) => kept_out(c, id, range, issue, &body, waits.as_deref())?,
         });
+        // Issue 1754: what it waits for that is held for the person's answer.
+        let waited: Vec<i64> = waits
+            .as_deref()
+            .and_then(|w| serde_json::from_str(w).ok())
+            .unwrap_or_default();
+        it["held"] = held_for(c, id, &waited, &[])?;
         out.push(it);
     }
     Ok(out)
