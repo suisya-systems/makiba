@@ -53,10 +53,12 @@
 //! true, with the entries ahead). While a request is open, a read out of the queue does not end
 //! the act as `left the queue`. The membership read also reads each open wait's entries ahead;
 //! once each is merged, closed or out of the queue, and the pull request itself is read open, out
-//! of the queue, with its own base, `end_wait` writes the closing record and tells the secretary
-//! which update to run; makibad writes no `update` command and never updates the branch after a
-//! wait (narrowed on 2026-11-28). The secretary's update that merged nothing, or the same head
-//! recorded again, lets that head be judged again (`wait_released`).
+//! of the queue, with its own base, `end_wait` writes the closing record and, for a run with a
+//! code worktree, an `update` command of its own with that base (Issue 1807), which the push pass
+//! runs as a readiness update: the new head is recorded and watched. A run with no code worktree
+//! is told what to do instead. The update named by the closing record (or another update of that
+//! base) that merged nothing, or the same head recorded again, lets that head be judged again
+//! (`wait_released`).
 //!
 //! The merge state (Issue 387, in place of claude-org-ja's conflict announce): the same state read
 //! carries `mergeable`, `mergeStateStatus` and `isDraft`, and each open read is brought back to
@@ -3292,7 +3294,7 @@ pub(super) fn dequeue_key_holds(
 }
 
 /// The project's default branch of `task`'s run, and whether the run has a code worktree.
-fn run_base(c: &Connection, task: &str) -> Result<Option<(String, bool)>> {
+pub(super) fn run_base(c: &Connection, task: &str) -> Result<Option<(String, bool)>> {
     Ok(c.query_row(
         "SELECT COALESCE(p.default_branch, 'main'),
                 (SELECT worktree FROM run_launch WHERE run_id = r.id AND kind = 'code'
@@ -3461,13 +3463,14 @@ fn apply_waits_seen(w: &StateWriter, read: &MemberRead, seen: &mut GoneSeen) -> 
     Ok(())
 }
 
-/// End `wait` (Issue 575, narrowed on 2026-11-28), in one transaction, when it is still open for
-/// the same follow and head and the pull request has no act awaiting its landing, no open stay
-/// and no `update` running: a second `queue_readiness` (`waiting` false, `left`: each entry ahead
-/// and how it left, `pr_base`: the branch the pull request targets as the read that ended the wait
-/// shows it, `command` null) and one notice telling the secretary to update the branch with that
-/// base. makibad writes no `update` command and never updates or pushes the branch itself.
-/// Whether it wrote.
+/// End `wait` (Issue 575), in one transaction, when it is still open for the same follow and head
+/// and the pull request has no act awaiting its landing, no open stay and no `update` running: a
+/// second `queue_readiness` (`waiting` false, `left`: each entry ahead and how it left, `pr_base`:
+/// the branch the pull request targets as the read that ended the wait shows it) and one notice to
+/// the secretary. For a run with a code worktree (Issue 1807) the record's `command` is makibad's
+/// own `update` of the waited head with that base, written here as the readiness pass writes one
+/// (`readiness`: the record), which the push pass runs and whose new head it records and watches;
+/// for a run with none, `command` is null and the notice says what to do. Whether it wrote.
 fn end_wait(w: &StateWriter, wait: &Wait, left: &[(i64, &str)], pr_base: &str) -> Result<bool> {
     let task = wait.f.task.as_str();
     w.transaction(|w| {
@@ -3493,7 +3496,7 @@ fn end_wait(w: &StateWriter, wait: &Wait, left: &[(i64, &str)], pr_base: &str) -
             .iter()
             .map(|(n, how)| json!({"pr": n, "how": how}))
             .collect();
-        w.append_event(&NewEvent {
+        let record = w.append_event(&NewEvent {
             kind: "queue_readiness",
             actor: Some("makibad"),
             payload: Some(&json!({
@@ -3506,6 +3509,25 @@ fn end_wait(w: &StateWriter, wait: &Wait, left: &[(i64, &str)], pr_base: &str) -
             run_task_id: Some(task),
             ..Default::default()
         })?;
+        // Issue 1807: makibad's own update with the pull request's base, as the readiness pass
+        // writes one, named by the record.
+        let command = if has_worktree {
+            let args = json!({"task": task, "base": pr_base, "repo": repo, "pr": pr,
+                              "head": now.head, "readiness": record});
+            w.conn().execute(
+                "INSERT INTO commands (actor, verb, args_json) VALUES ('makibad', 'update', ?1)",
+                [args.to_string()],
+            )?;
+            let command = w.conn().last_insert_rowid();
+            w.conn().execute(
+                "UPDATE events SET payload_json = json_set(payload_json, '$.command', ?1)
+                 WHERE id = ?2",
+                params![command, record],
+            )?;
+            Some(command)
+        } else {
+            None
+        };
         let why = if left.is_empty() {
             "it was taken out of the merge queue as UNMERGEABLE, with no entry ahead of it"
                 .to_string()
@@ -3518,9 +3540,9 @@ fn end_wait(w: &StateWriter, wait: &Wait, left: &[(i64, &str)], pr_base: &str) -
         };
         let at = &now.head[..now.head.len().min(7)];
         let link = format!("https://github.com/{repo}/pull/{pr}");
-        let what = if has_worktree {
+        let what = if let Some(command) = command {
             format!(
-                "makibad does not update the branch itself: call update with task {task} and base {pr_base}. Once the new head is recorded (pr pushed) and its CI passes, makibad tells you whether it can be queued; if the update merges nothing, makibad judges {at} again."
+                "makibad is updating it with {pr_base} (update command {command}): it records and watches the new head, and tells you whether it can be queued once its CI passes; if the update merges nothing, makibad judges {at} again. Do not call update for it."
             )
         } else {
             format!(
@@ -3545,8 +3567,9 @@ fn end_wait(w: &StateWriter, wait: &Wait, left: &[(i64, &str)], pr_base: &str) -
 /// record's `pr_base` ended `done` and no `branch_updated` of the task followed the record (the
 /// update merged nothing), or the same head was recorded again (`fix_pushed`, `pr pushed`). An
 /// update the door recorded (its `command_received`) is after the record only when that event
-/// came after it, by event id (Issue 925: the wall clock can step back between the two); only an
-/// update with no `command_received` is placed by its time.
+/// came after it, by event id (Issue 925: the wall clock can step back between the two); the
+/// update the record names (`command`, makibad's own, Issue 1807) is after it by that name alone;
+/// only another update with no `command_received` is placed by its time.
 fn wait_released(c: &Connection, task: &str, record: i64, head: &str) -> Result<bool> {
     Ok(c.query_row(
         "SELECT
@@ -3554,7 +3577,8 @@ fn wait_released(c: &Connection, task: &str, record: i64, head: &str) -> Result<
                     WHERE c.verb = 'update' AND c.status = 'done'
                       AND json_extract(c.args_json, '$.task') = ?1
                       AND json_extract(c.args_json, '$.base') = json_extract(e.payload_json, '$.pr_base')
-                      AND (EXISTS (SELECT 1 FROM events r
+                      AND (c.id = json_extract(e.payload_json, '$.command')
+                           OR EXISTS (SELECT 1 FROM events r
                                     WHERE r.kind = 'command_received' AND r.id > e.id
                                       AND json_extract(r.payload_json, '$.command_id') = c.id)
                            OR (NOT EXISTS (SELECT 1 FROM events r
