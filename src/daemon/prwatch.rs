@@ -1990,7 +1990,26 @@ fn record_result(
         }
         // CI passed on a pull request no run follows: only the person can merge it, and makibad
         // makes that request itself, which holds the task (Issue 1791).
-        if unfollowed && let Some(task) = &task {
+        // Only for the task's current pull request: a result of one the task replaced asks nothing.
+        let current: bool = match (&task, unfollowed) {
+            (Some(task), true) => w
+                .conn()
+                .query_row(
+                    &format!(
+                        "SELECT lower({repo}) = lower(?2) AND {pr} = ?3 FROM runs r
+                         WHERE r.task_id = ?1",
+                        repo = super::belt::current_pr_sql("r", "repo"),
+                        pr = super::belt::current_pr_sql("r", "pr"),
+                    ),
+                    params![task, d.repo, d.pr],
+                    |r| r.get::<_, Option<bool>>(0),
+                )
+                .optional()?
+                .flatten()
+                .unwrap_or(false),
+            _ => false,
+        };
+        if current && let Some(task) = &task {
             if super::auto_merge::ordinary_hold(w.conn(), task)?.is_none() {
                 w.append_event(&NewEvent {
                     kind: "merge_held",
