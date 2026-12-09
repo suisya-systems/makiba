@@ -811,35 +811,6 @@ pub fn only_approvable_acceptance(
         })
 }
 
-/// Issue 1784: the record that the result just written is a failure of `acceptance` alone with
-/// approvable lines only; the pass of makibad's own merge requests asks for the head on it. Only
-/// the activation the poller was started for counts.
-fn record_approvable(w: &StateWriter, d: &Done) -> Result<()> {
-    w.transaction(|w| {
-        let task: Option<String> = w
-            .conn()
-            .query_row(
-                "SELECT r.task_id FROM pr_watches p JOIN runs r ON r.id = p.run_id
-                 WHERE p.id = ?1 AND p.started_at = ?2 AND p.status = 'completed'
-                   AND p.conclusion = 'failed'",
-                params![d.id, d.stamp],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(task) = task else {
-            return Ok(());
-        };
-        w.append_event(&NewEvent {
-            kind: "acceptance_approvable",
-            actor: Some("makibad"),
-            payload: Some(&json!({"repo": d.repo, "pr": d.pr, "head_oid": d.head})),
-            run_task_id: Some(&task),
-            ..Default::default()
-        })?;
-        Ok(())
-    })
-}
-
 /// The part of the notice for the failed Actions job `id`. `None`: cancelled.
 fn job_part(
     gh: &str,
@@ -1418,20 +1389,21 @@ impl PrWatch {
                 self.queued.push((f, received));
                 continue;
             };
+            let unfollowed = matches!(&d.outcome, Outcome::Concluded(s, _) if s.status == "passed")
+                && !follows
+                    .iter()
+                    .any(|o| o.pr == d.pr && o.repo.eq_ignore_ascii_case(&d.repo));
             match record_result(
                 w,
                 d,
                 Some(&sentence),
                 f.run_attempts.as_ref(),
                 f.lone_test_commit,
+                unfollowed,
+                f.acceptance_approvable,
                 self.retries,
             ) {
                 Ok(()) => {
-                    if f.acceptance_approvable
-                        && let Err(e) = record_approvable(w, d)
-                    {
-                        eprintln!("makibad: pr watch {}: cannot record approvable: {e}", d.id);
-                    }
                     if let Some(class) = class {
                         let key = told_key(&d.repo, d.pr, &d.head);
                         self.ci_seen.insert(key.clone(), received);
@@ -1923,7 +1895,38 @@ fn apply_with(
     merge: Option<&str>,
     run_attempts: Option<&Value>,
 ) -> Result<()> {
-    record_result(w, d, merge, run_attempts, false, 0)
+    record_result(w, d, merge, run_attempts, false, false, false, 0)
+}
+
+/// Issue 1816: write a failed result of watch `id`, started at `stamp`, as the poller's does, with
+/// `acceptance_approvable` for the record of Issue 1784. For tests of the one transaction only.
+pub fn record_failed_result(
+    w: &StateWriter,
+    id: i64,
+    stamp: &str,
+    repo: &str,
+    pr: i64,
+    head: &str,
+    acceptance_approvable: bool,
+) -> Result<()> {
+    let d = Done {
+        id,
+        stamp: stamp.to_string(),
+        repo: repo.to_string(),
+        pr,
+        head: head.to_string(),
+        outcome: Outcome::Concluded(
+            Summary {
+                status: "failed",
+                fail_count: 1,
+                pending_count: 0,
+                total: 2,
+            },
+            1,
+        ),
+        excerpt: None,
+    };
+    record_result(w, &d, None, None, false, false, acceptance_approvable, 0)
 }
 
 /// What `makibad` tells the worker when CI failed at its test commit (Issue 1564).
@@ -1954,18 +1957,50 @@ fn tell_to_go_on(w: &StateWriter, d: &Done, task: &str) -> Result<bool> {
     Ok(due)
 }
 
+/// Issue 1803: the failed CI's notice `body` (the failed jobs' links and the log's excerpt) to the
+/// worker of `task`, whose run is at work, in review, queued or suspended (it reads the notice
+/// when it resumes) and not held (`auto_refused::HELD`): it finds the cause. Whether a rerun of a flaky job is worth it stays the secretary's: `makibad`
+/// reruns nothing. A parked run is woken by `wake_with_notice` instead. Whether it was sent.
+fn tell_the_failure(w: &StateWriter, task: &str, body: &str, d: &Done) -> Result<bool> {
+    let due: bool = w.conn().query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM runs r WHERE r.task_id = ?1
+                            AND r.status IN ('queued', 'in_use', 'review', 'suspended')
+                            AND NOT {})",
+            super::auto_refused::HELD
+        ),
+        [task],
+        |r| r.get(0),
+    )?;
+    if !due {
+        return Ok(false);
+    }
+    let excerpt = d.excerpt.as_deref().unwrap_or("");
+    let first = body.strip_suffix(excerpt).unwrap_or(body);
+    let agent = crate::spec::worker_agent_id(task);
+    let text = format!(
+        "{first} Find the cause of each failed job and fix it, then report as your rules say. Whether to rerun a job that looks flaky is the secretary's choice: do not rerun it yourself. makibad tells you this in the secretary's place.{excerpt}"
+    );
+    super::door::notice(w, &agent, task, &text)?;
+    super::door::sent_back(w, &agent)?;
+    Ok(true)
+}
+
 /// Write one result: the row, the event and the notice, together, with `merge` (Issue 387)
 /// appended to the notice of a passed result, and `run_attempts` (Issue 427) in the event of a
 /// failed one. For a failed result of a head that is its test commit alone (`lone_test_commit`,
 /// Issue 1564) the worker is told to go on, and the secretary's notice says so and is held. Only
 /// the activation the poller was started for may conclude the row, so a late result of a
 /// superseded watch writes nothing.
+#[allow(clippy::too_many_arguments)]
 fn record_result(
     w: &StateWriter,
     d: &Done,
     merge: Option<&str>,
     run_attempts: Option<&Value>,
     lone_test_commit: bool,
+    unfollowed: bool,
+    acceptance_approvable: bool,
     retries: i64,
 ) -> Result<()> {
     w.transaction(|w| {
@@ -2053,30 +2088,60 @@ fn record_result(
         })?;
         // A failed CI brings a parked run back with that reason (Issue 283). A watch that ended
         // without a result does not: it goes to the secretary only.
-        if let (Outcome::Concluded(s, _), Some(task)) = (&d.outcome, &task)
-            && s.status == "failed"
-        {
-            super::park::wake_with_notice(
+        let failed_task = match (&d.outcome, &task) {
+            (Outcome::Concluded(s, _), Some(task)) if s.status == "failed" => Some(task),
+            _ => None,
+        };
+        let woke = match failed_task {
+            Some(task) => super::park::wake_with_notice(
                 w,
                 task,
                 "ci_failed",
                 json!({"repo": d.repo, "pr": d.pr, "head_oid": d.head}),
                 &body,
-            )?;
+            )?,
+            None => false,
+        };
+        // Issue 1816: makibad's own merge request of a head whose only failed check is an
+        // approvable acceptance (Issue 1784) is recorded with the result, never after it.
+        if let (Outcome::Concluded(s, _), Some(task)) = (&d.outcome, &task)
+            && s.status == "failed"
+            && acceptance_approvable
+        {
+            w.append_event(&NewEvent {
+                kind: "acceptance_approvable",
+                actor: Some("makibad"),
+                payload: Some(&json!({"repo": d.repo, "pr": d.pr, "head_oid": d.head})),
+                run_task_id: Some(task),
+                ..Default::default()
+            })?;
         }
-        let told = match (&d.outcome, &task) {
-            (Outcome::Concluded(s, _), Some(task)) if s.status == "failed" && lone_test_commit => {
-                tell_to_go_on(w, d, task)?
+        let told = match failed_task {
+            Some(task) if lone_test_commit => tell_to_go_on(w, d, task)?,
+            _ => false,
+        };
+        // Issue 1803: any other failed head reaches the worker with the same links and log, unless
+        // the run was woken with this notice just now.
+        let sent = match failed_task {
+            Some(task) if !lone_test_commit && !woke && !acceptance_approvable => {
+                tell_the_failure(w, task, &body, d)?
             }
             _ => false,
         };
         // The sentence goes before the log's excerpt, which is data.
-        let body = if told {
+        let sentence = if told {
+            " makibad told the worker to go on."
+        } else if sent {
+            " makibad sent the worker this notice."
+        } else {
+            ""
+        };
+        let body = if sentence.is_empty() {
+            body
+        } else {
             let excerpt = d.excerpt.as_deref().unwrap_or("");
             let first = body.strip_suffix(excerpt).unwrap_or(&body);
-            format!("{first} makibad told the worker to go on.{excerpt}")
-        } else {
-            body
+            format!("{first}{sentence}{excerpt}")
         };
         // The notice (spec 5.4): the event, the message, the pending delivery with no attempt.
         let event = w.append_event(&NewEvent {
@@ -2102,6 +2167,62 @@ fn record_result(
         // It asks nothing of the secretary (Issue 1555).
         if told {
             super::delivery::hold(w, message)?;
+        }
+        // CI passed on a pull request no run follows: only the person can merge it, and makibad
+        // makes that request itself, which holds the task (Issue 1791).
+        // Only for the task's current pull request: a result of one the task replaced asks nothing.
+        let current: bool = match (&task, unfollowed) {
+            (Some(task), true) => w
+                .conn()
+                .query_row(
+                    &format!(
+                        "SELECT lower({repo}) = lower(?2) AND {pr} = ?3 FROM runs r
+                         WHERE r.task_id = ?1",
+                        repo = super::belt::current_pr_sql("r", "repo"),
+                        pr = super::belt::current_pr_sql("r", "pr"),
+                    ),
+                    params![task, d.repo, d.pr],
+                    |r| r.get::<_, Option<bool>>(0),
+                )
+                .optional()?
+                .flatten()
+                .unwrap_or(false),
+            _ => false,
+        };
+        // A request for this head that already exists, in any state, stands as it is: it keeps
+        // its reason and order, and one withdrawn is not made again.
+        let asked: bool = current
+            && w.conn().query_row(
+                "SELECT EXISTS (SELECT 1 FROM pending WHERE kind = 'merge'
+                   AND json_extract(context_json, '$.hand') = 1
+                   AND lower(json_extract(context_json, '$.repo')) = lower(?1)
+                   AND json_extract(context_json, '$.pr') = ?2
+                   AND lower(json_extract(context_json, '$.head')) = lower(?3))",
+                params![d.repo, d.pr, d.head],
+                |r| r.get(0),
+            )?;
+        if current && !asked && let Some(task) = &task {
+            if super::auto_merge::ordinary_hold(w.conn(), task)?.is_none() {
+                w.append_event(&NewEvent {
+                    kind: "merge_held",
+                    actor: Some("makibad"),
+                    payload: Some(&json!({"keep": true, "task_id": task,
+                                          "reason": "not followed", "by": "makibad"})),
+                    run_task_id: Some(task),
+                    ..Default::default()
+                })?;
+            }
+            let h = super::belt::HandMerge {
+                task,
+                repo: &d.repo,
+                pr: d.pr,
+                head: &d.head,
+                cause: "told",
+                reason: "not followed",
+                gate_event: None,
+                after_prs: &[],
+            };
+            super::belt::hand_alone(w, &h, &[])?;
         }
         Ok(())
     })
@@ -2169,7 +2290,8 @@ pub(super) fn followed(c: &Connection, task: Option<&str>) -> Result<Vec<Followe
                    OR (NOT {closed} AND r.completed_at IS NOT NULL
                        AND julianday('now') - julianday(r.completed_at) <= 1.0
                        AND ((r.range_id IS NULL AND r.status = 'completed')
-                            OR r.status = 'abandoned'))) AS plain,
+                            OR r.status = 'abandoned'))
+                   OR {hand_waits}) AS plain,
                   EXISTS (SELECT 1 FROM events a WHERE a.kind = 'merge_attempted'
                           AND {attempted}) AS attempted,
                   EXISTS (SELECT 1 FROM events d WHERE d.kind = 'merge_dequeued'
@@ -2185,6 +2307,12 @@ pub(super) fn followed(c: &Connection, task: Option<&str>) -> Result<Vec<Followe
         pr = current_pr_sql("r", "pr"),
         closed = pr_closed_sql("r"),
         awaited = AWAITED,
+        // Issue 1847: a request for the person's hand merge of the pull request keeps the run's
+        // pull request followed, so the merge is read and closes the request.
+        hand_waits = "EXISTS (SELECT 1 FROM pending h WHERE h.run_id = r.id AND h.kind = 'merge'
+                       AND h.status = 'escalated' AND json_extract(h.context_json, '$.hand') = 1
+                       AND lower(json_extract(h.context_json, '$.repo')) = lower(r.repo)
+                       AND json_extract(h.context_json, '$.pr') = r.pr)",
         merged = of_current("e"),
         attempted = of_current("a"),
         dequeued = of_current("d"),
@@ -3901,7 +4029,7 @@ fn merge_sentence(seen: MergeSeen, repo: &str, pr: i64) -> String {
         }
         MergeSeen::NotFollowed => {
             return format!(
-                " makibad does not read this pull request's merge state (not followed): read it with gh pr view {pr} --repo {repo} --json mergeStateStatus,headRefOid,state,isDraft before telling anyone it is ready."
+                " makibad does not read this pull request's merge state (not followed): read it with gh pr view {pr} --repo {repo} --json mergeStateStatus,headRefOid,state,isDraft before telling anyone it is ready. Where it is its task's current pull request, makibad asks the person to merge it by hand itself, and a notice names the request."
             );
         }
     };

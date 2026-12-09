@@ -712,6 +712,8 @@ fn a_clean_merge_of_the_base_after_the_reviewed_head_is_allowed_under_human() {
     assert!(unread(&v).is_empty(), "{v}");
 }
 
+/// The name is the one src/lines.rs holds; since Issue 1849 only a resolving merge with more in it
+/// is refused.
 #[test]
 fn a_merge_of_the_base_with_a_conflict_resolved_is_refused() {
     if !in_mode(
@@ -720,35 +722,54 @@ fn a_merge_of_the_base_with_a_conflict_resolved_is_refused() {
     ) {
         return;
     }
-    let mut c = Case::new("rhconflict");
-    c.land();
-    let reviewed = c.ci_all(7);
-    // The base changes the line the fix changed: the join stops, and is resolved by hand.
-    move_base(
-        &mut c,
-        &[("calc.py", Some("def add(a, b):\n    return a - b - 0\n"))],
-    );
-    git_may_fail(&c, &[M, "-q", "--no-edit", "main"]);
-    std::fs::write(c.origin.join("calc.py"), FIXED).unwrap();
-    c.git(&["add", "calc.py"]);
-    c.git(&["commit", "-q", "--no-edit"]);
-    let head = c.ci_all(7);
-    assert_eq!(
-        c.git(&["rev-list", "--parents", "-n1", &head])
-            .split(' ')
-            .count(),
-        3
-    );
-    c.tie(7, &head, "code");
-    c.clean_review(&reviewed);
-    let v = c.gate_at(7, &head);
-    assert_eq!(
-        (&v["verdict"], &v["allow"]),
-        (&json!("review_missing"), &json!(false)),
-        "{v}"
-    );
-    assert_eq!(v["review"]["state"], json!("stale"), "{v}");
-    assert_eq!(unread(&v), vec![head.clone()], "{v}");
+    // Issue 1849: a merge that resolves its conflict and nothing else keeps the review; one that
+    // also adds a file is refused as before.
+    for (name, more) in [("rhconflict", false), ("rhconflictmore", true)] {
+        let mut c = Case::new(name);
+        c.land();
+        let reviewed = c.ci_all(7);
+        // The base changes the line the fix changed: the join stops, and is resolved by hand.
+        move_base(
+            &mut c,
+            &[("calc.py", Some("def add(a, b):\n    return a - b - 0\n"))],
+        );
+        git_may_fail(&c, &[M, "-q", "--no-edit", "main"]);
+        std::fs::write(c.origin.join("calc.py"), FIXED).unwrap();
+        c.git(&["add", "calc.py"]);
+        if more {
+            std::fs::write(c.origin.join("notes.py"), "x = 1\n").unwrap();
+            c.git(&["add", "notes.py"]);
+        }
+        c.git(&["commit", "-q", "--no-edit"]);
+        let head = c.ci_all(7);
+        assert_eq!(
+            c.git(&["rev-list", "--parents", "-n1", &head])
+                .split(' ')
+                .count(),
+            3
+        );
+        c.tie(7, &head, "code");
+        c.clean_review(&reviewed);
+        let v = c.gate_at(7, &head);
+        if more {
+            assert_eq!(
+                (&v["verdict"], &v["allow"]),
+                (&json!("review_missing"), &json!(false)),
+                "{v}"
+            );
+            assert_eq!(v["review"]["state"], json!("stale"), "{v}");
+            assert_eq!(unread(&v), vec![head.clone()], "{v}");
+        } else {
+            assert_eq!(
+                (&v["verdict"], &v["allow"], &v["warn"]),
+                (&json!("passed"), &json!(true), &json!(false)),
+                "{v}"
+            );
+            assert_eq!(v["review"]["state"], json!("passed"), "{v}");
+            assert_eq!(v["review"]["resolved"], json!([head]), "{v}");
+            assert!(unread(&v).is_empty(), "{v}");
+        }
+    }
 }
 
 #[test]
