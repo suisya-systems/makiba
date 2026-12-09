@@ -1366,6 +1366,8 @@ fn resolves_only(
             "--name-only",
             "--no-renames",
             "--no-ext-diff",
+            // A submodule set `ignore = all` must not hide its own change.
+            "--ignore-submodules=none",
             &made,
             &format!("{c}^{{tree}}"),
         ],

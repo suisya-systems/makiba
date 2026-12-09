@@ -5,7 +5,8 @@
 //! - A plain text conflict resolved inside the markers is a merge (the control).
 //! - Not a merge: a modify/delete conflict kept as merge-tree left it, a binary conflict kept as
 //!   merge-tree left it, markers committed unresolved, a conflict in a declared test kept as
-//!   merge-tree left it, and an edit between marker-like lines the file already held.
+//!   merge-tree left it, an edit between marker-like lines the file already held, and a submodule
+//!   moved in the merge commit though `.gitmodules` sets it `ignore = all`.
 //!
 //! Plain git repositories in a temporary folder; the gate's public reader is called directly.
 
@@ -205,4 +206,47 @@ fn an_edit_between_marker_like_lines_the_file_held_is_unread() {
             Some(b"a\n<<<<<<< not git\nevil\n>>>>>>> not git\nBX\n"),
         )],
     ));
+}
+
+#[test]
+fn a_submodule_moved_beside_the_resolution_is_unread_though_set_ignore_all() {
+    let gitlink = |dir: &Path, id: &str| {
+        ok(
+            dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{id},s"),
+            ],
+        );
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    ok(dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(
+        dir.join(".gitmodules"),
+        "[submodule \"s\"]\n\tpath = s\n\turl = ./x\n\tignore = all\n",
+    )
+    .unwrap();
+    ok(dir, &["add", "--", ".gitmodules"]);
+    gitlink(dir, &"1".repeat(40));
+    commit(dir, "base", &[("f.txt", Some(START))]);
+    ok(dir, &["checkout", "-q", "-b", "feature"]);
+    let read = commit(dir, "branch", &[("f.txt", Some(b"a\nB\nc\n"))]);
+    ok(dir, &["checkout", "-q", "main"]);
+    commit(dir, "main moves", &[("f.txt", Some(b"a\nX\nc\n"))]);
+    ok(dir, &["checkout", "-q", "feature"]);
+    assert!(
+        !git(dir, &["merge", "-q", "--no-edit", "main"])
+            .status
+            .success()
+    );
+    std::fs::write(dir.join("f.txt"), b"a\nBX\nc\n").unwrap();
+    ok(dir, &["add", "--", "f.txt"]);
+    gitlink(dir, &"2".repeat(40));
+    ok(dir, &["commit", "-q", "--no-edit"]);
+    let head = ok(dir, &["rev-parse", "HEAD"]);
+    let (_, not_merges) = gate::after_review_resolved(dir, "main", &read, &head).unwrap();
+    assert_eq!(not_merges, vec![head]);
 }
