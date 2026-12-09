@@ -1625,14 +1625,18 @@ impl Push {
                         CASE c.verb WHEN 'update' THEN
                           COALESCE(json_extract(c.args_json, '$.base'), '') END,
                         CASE c.verb WHEN 'push' THEN COALESCE(json_extract(c.args_json, '$.head'),
-                          json_extract(c.args_json, '$.reported')) END,
+                          CASE WHEN c.actor = 'makibad'
+                                 AND json_type(c.args_json, '$.reported') = 'text'
+                               THEN json_extract(c.args_json, '$.reported') END) END,
                         COALESCE(p.default_branch, 'main'),
                         CASE c.verb WHEN 'update' THEN json_extract(c.args_json, '$.readiness') END,
                         json_extract(c.args_json, '$.repo'), json_extract(c.args_json, '$.pr'),
                         json_extract(c.args_json, '$.head'),
                         CASE WHEN c.verb = 'push' AND c.actor = 'makibad'
-                               AND json_extract(c.args_json, '$.reported') IS NOT NULL
-                             THEN COALESCE(json_extract(c.args_json, '$.report'), 0) END
+                               AND json_type(c.args_json, '$.reported') = 'text'
+                             THEN CASE json_type(c.args_json, '$.report')
+                                  WHEN 'integer' THEN json_extract(c.args_json, '$.report')
+                                  ELSE 0 END END
                  FROM commands c JOIN runs r ON r.task_id = json_extract(c.args_json, '$.task')
                  LEFT JOIN projects p ON p.id = r.project_id
                  WHERE c.verb IN ('push', 'update') AND c.status = 'accepted' ORDER BY c.id",
