@@ -4065,6 +4065,16 @@ fn reported_head(text: &str) -> Option<&str> {
         .rfind(|t| t.len() == 40 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
+/// Issue 1808: whether a done report's text is only the one-line report of a worker that took the
+/// branch's update in, `fast-forwarded to <head>, nothing committed` (the worker rules), which
+/// brings no new work.
+fn fast_forward_only(text: &str) -> bool {
+    let line = text.trim().trim_end_matches('.');
+    line.strip_prefix("fast-forwarded to ")
+        .and_then(|rest| rest.strip_suffix(", nothing committed"))
+        .is_some_and(|head| !head.is_empty() && head.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
 /// Issue 1768: makibad's own push of the head a worker's done report names, accepted for its push
 /// pass (push.rs), which pushes it only when it is the branch's test commit and by the same checks
 /// as a `push` with `head`. Only for the first push of a code run: nothing pushed for the run, no
@@ -4299,6 +4309,15 @@ fn report_saving(
         let mut payload = json!({"task": task, "state": state, "review": review});
         if let Some(h) = reported {
             payload["head"] = json!(h);
+        }
+        // Issue 1808: a fast-forward line is no new work: the landing's close reads past it.
+        if state == "done"
+            && fast_forward_only(text)
+            && ["note", "note_topic", "lessons", "nothing_open"]
+                .iter()
+                .all(|k| args.get(*k).is_none_or(Value::is_null))
+        {
+            payload["fast_forward_only"] = json!(true);
         }
         // Absent is not declared (Issue 1557): a note that could not be saved withdraws it, so
         // the secretary closes the task and saves it.
@@ -10702,8 +10721,8 @@ fn no_signature(id: i64) -> DoorError {
 
 /// The person's signed acceptance approval of entry `id` (Issue 592, docs/design/acceptance-
 /// approval.md 4.4 (2)), in the open transaction that consumed the entry: `acceptance_approved`
-/// with the comment the secretary posts (the approval text, `---`, the signature), and one notice
-/// telling the secretary to post it and rerun the failed acceptance job. No attempt: the next
+/// with the comment makibad posts (the approval text, `---`, the signature; `approved_steps`, Issue
+/// 1786, which also reruns the failed jobs), and one notice telling the secretary so. No attempt: the next
 /// request at this head and method lands on it once the rerun passes. The answer.
 #[allow(clippy::too_many_arguments)]
 fn acceptance_approved(
@@ -10752,10 +10771,13 @@ fn acceptance_approved(
         w,
         crate::spec::AGENT_SECRETARY,
         task,
-        &format!(
-            "The person approved pending merge entry {id} ({repo}#{pr} at {}, by {method}): acceptance fails by construction ({}). Post this comment on the pull request exactly as given (write it to a file and post it with --body-file), rerun the failed acceptance job (its failed jobs; makibad sees the new attempt and watches the head again), and when the CI notice says passed at this head ask merge again with method {method}. The comment:\n{comment}",
-            &head[..head.len().min(12)],
-            j.failures.join("; ")
+        // Issue 1786: makibad posts the comment and reruns the failed jobs itself
+        // (`approved_steps`).
+        &super::approved_steps::approval_notice(
+            id,
+            (repo, pr, head, method),
+            &j.failures,
+            &comment,
         ),
     )?;
     Ok(
@@ -13666,7 +13688,7 @@ fn tool(v: Verb) -> Value {
             &["state", "task"],
         ),
         Verb::Merge => (
-            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Nothing is retried: ask again once the cause is dealt with. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. The person's approval of a landing carries to a later head when every commit since is a merge of the base and the branch's own diff to the base is the same patch, by the same method, with no warning they were not shown and no hold for their answer: the answer is then accepted with approval_carried naming the approved head and entry, and no entry is made. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then tells you to post the signed comment exactly and rerun the failed acceptance job, and the next request at that head and method, once CI passed there, lands on that approval. makibad itself asks for such a head, at once, when its CI failed in acceptance alone and every acceptance-check line of that job's log is approvable (not when one says not approvable, another check failed or a hold stands): do not call merge for it, and its notice gives the answer. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it. A head makibad told you can be queued and that no merge request named is asked for by makibad itself, at once (after the set time MAKIBA_AUTO_MERGE_AFTER_MS when one is set), through the same gate, and you get a notice afterwards: do not call merge on that notice, and when a pull request must wait, hold it before the head you push can be ready. makibad asks for a head only once: once a merge request that names the head is recorded, yours or its own, makibad does not ask for that head again. When its notice says the gate allowed its request, do not call merge for that head; every other outcome its notice names (pending, refused, unavailable, or a merge act's notice that says refused by GitHub or not known) is yours to act on, as the same answer to your own request would be: nothing asks again for that head unless you do. action hold with reason and either task (the task id, also before any pull request is recorded) or repo and pr keeps makibad from asking for the merge of that task's pull request itself (for example, to land another one first); the hold stays across new heads and ends only at action lift (task, or repo and pr; optional reason), a landing or the run's close. A hold for the person's answer takes for_person true and its question: reason is the question, with background, if_yes, if_no, recommend and why (plain once a conversation language is set; stop_kind and recommend_answer for a range task; owner as pending takes it); makibad makes the task's escalated pending entry from them in the same call (pending_id in the answer), and refuses the hold without them. Only the person's yes to that entry, its withdrawal, a landing or the run's close ends such a hold; its no keeps it; lift ends only the ordinary hold beside it. A hold does not stop your own request. A refusal only the person's own merge on GitHub passes (no declared test, an edited existing test outside a range, a protected path changed) at a head whose CI and review passed makes a hand-merge request for the person, which the merge closes; tell the person its link. action hand with repo, pr and reason (one line) makes one in any other case the person must merge by hand, at the newest recorded head, with a hold; action withdraw with its id withdraws it.",
+            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Nothing is retried: ask again once the cause is dealt with. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. The person's approval of a landing carries to a later head when every commit since is a merge of the base and the branch's own diff to the base is the same patch, by the same method, with no warning they were not shown and no hold for their answer: the answer is then accepted with approval_carried naming the approved head and entry, and no entry is made. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then posts the signed comment and reruns the failed jobs itself, and the next request at that head and method, once CI passed there, lands on that approval. makibad itself asks for such a head, at once, when its CI failed in acceptance alone and every acceptance-check line of that job's log is approvable (not when one says not approvable, another check failed or a hold stands): do not call merge for it, and its notice gives the answer. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it. A head makibad told you can be queued and that no merge request named is asked for by makibad itself, at once (after the set time MAKIBA_AUTO_MERGE_AFTER_MS when one is set), through the same gate, and you get a notice afterwards: do not call merge on that notice, and when a pull request must wait, hold it before the head you push can be ready. makibad asks for a head only once: once a merge request that names the head is recorded, yours or its own, makibad does not ask for that head again. When its notice says the gate allowed its request, do not call merge for that head; every other outcome its notice names (pending, refused, unavailable, or a merge act's notice that says refused by GitHub or not known) is yours to act on, as the same answer to your own request would be: nothing asks again for that head unless you do. action hold with reason and either task (the task id, also before any pull request is recorded) or repo and pr keeps makibad from asking for the merge of that task's pull request itself (for example, to land another one first); the hold stays across new heads and ends only at action lift (task, or repo and pr; optional reason), a landing or the run's close. A hold for the person's answer takes for_person true and its question: reason is the question, with background, if_yes, if_no, recommend and why (plain once a conversation language is set; stop_kind and recommend_answer for a range task; owner as pending takes it); makibad makes the task's escalated pending entry from them in the same call (pending_id in the answer), and refuses the hold without them. Only the person's yes to that entry, its withdrawal, a landing or the run's close ends such a hold; its no keeps it; lift ends only the ordinary hold beside it. A hold does not stop your own request. A refusal only the person's own merge on GitHub passes (no declared test, an edited existing test outside a range, a protected path changed) at a head whose CI and review passed makes a hand-merge request for the person, which the merge closes; tell the person its link. action hand with repo, pr and reason (one line) makes one in any other case the person must merge by hand, at the newest recorded head, with a hold; action withdraw with its id withdraws it.",
             Map::from_iter([
                 (
                     "action".into(),
