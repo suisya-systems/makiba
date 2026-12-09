@@ -378,10 +378,11 @@ fn only_the_person_answers_or_withdraws_it_and_never_typed() {
     let told = org.told();
     assert_eq!(told.len(), before + 1, "{told:?}");
     assert!(
-        told[before].starts_with(&format!("Answer to pending entry {id} (")),
+        told[before].starts_with(&format!(
+            "Answer to pending entry {id} (quoted below): yes\n"
+        )),
         "{told:?}"
     );
-    assert!(told[before].ends_with("): yes"), "{told:?}");
     assert_eq!(org.entries().len(), 1);
     assert_eq!(org.entries()[0].1, "answered");
 }
@@ -422,15 +423,20 @@ fn a_step_refused_again_gets_no_second_retry() {
         "{told:?}"
     );
     org.answer(&org.person, again, "no").unwrap();
-    assert!(org.told().last().unwrap().ends_with("): no"));
+    assert!(org.told().last().unwrap().starts_with(&format!(
+        "Answer to pending entry {again} (quoted below): no\n"
+    )));
     // The next one offers no retry either.
     org.refused("toolu_4", STEP);
     org.pass();
     let entries = org.entries();
     assert_eq!(entries.len(), 3, "{entries:?}");
     assert_eq!(entries[2].3["again"], true);
-    org.answer(&org.person, entries[2].0, "yes").unwrap();
-    assert!(org.told().last().unwrap().ends_with("): yes"));
+    let third = entries[2].0;
+    org.answer(&org.person, third, "yes").unwrap();
+    assert!(org.told().last().unwrap().starts_with(&format!(
+        "Answer to pending entry {third} (quoted below): yes\n"
+    )));
 }
 
 #[test]
