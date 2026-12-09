@@ -405,11 +405,21 @@ impl Case {
         self.ask(key, "answer", json!({"id": id, "answer": answer}));
     }
 
-    /// The question asked of `task`, answered by `key`; the entry's id.
-    fn approve(&self, key: &str, task: &str, question: &str, answer: &str) -> i64 {
-        let id = self.add_question(task, question);
-        self.answer(key, id, answer);
-        id
+    /// `n` entries of the same question of `task`, each escalated so that the next add opens a new
+    /// one; all asked before any is answered, as a question the person answered is not asked
+    /// again (Issue 1775).
+    fn asked(&self, task: &str, question: &str, n: usize) -> Vec<i64> {
+        (0..n)
+            .map(|_| {
+                let id = self.add_question(task, question);
+                self.ask(
+                    &self.secretary,
+                    "pending",
+                    json!({"action": "escalate", "id": id}),
+                );
+                id
+            })
+            .collect()
     }
 
     /// `<mode> <oid>` of `path` at `head`, as `git ls-tree` reads it.
@@ -518,8 +528,11 @@ impl Case {
 fn a_newer_no_decides_though_the_clock_stepped_back() {
     let c = Case::new("o1");
     let (head, q) = the_305_case(&c);
-    let yes = c.approve(&c.person, "t305", &q, "yes");
-    let no = c.approve(&c.person, "t305", &q, "no");
+    let [yes, no] = c.asked("t305", &q, 2)[..] else {
+        unreachable!()
+    };
+    c.answer(&c.person, yes, "yes");
+    c.answer(&c.person, no, "no");
     c.stamp(yes, LATE);
     c.stamp(no, EARLY);
     assert_refused(&c.gate_at(305, &head), &q);
@@ -530,8 +543,11 @@ fn a_newer_no_decides_though_the_clock_stepped_back() {
 fn a_newer_yes_decides_though_the_clock_stepped_back() {
     let c = Case::new("o2");
     let (head, q) = the_305_case(&c);
-    let no = c.approve(&c.person, "t305", &q, "no");
-    let yes = c.approve(&c.person, "t305", &q, "yes");
+    let [no, yes] = c.asked("t305", &q, 2)[..] else {
+        unreachable!()
+    };
+    c.answer(&c.person, no, "no");
+    c.answer(&c.person, yes, "yes");
     c.stamp(no, LATE);
     c.stamp(yes, EARLY);
     assert_allowed(&c.gate_at(305, &head));
@@ -579,7 +595,19 @@ fn the_older_entry_answered_last_decides_and_a_refused_repeat_does_not() {
 fn an_entry_makibad_answered_itself_is_placed_by_its_escalation() {
     let c = Case::new("o4");
     let (head, q) = the_305_case(&c);
-    let yes = c.approve(&c.person, "t305", &q, "yes");
+    let [yes, again] = c.asked("t305", &q, 2)[..] else {
+        unreachable!()
+    };
+    let own = c.ask(
+        &c.secretary,
+        "pending",
+        json!({"action": "add", "task": "t305", "question": q, "background": "b", "if_yes": "y",
+               "if_no": "n", "recommend": "r", "why": "w", "stop_kind": "design",
+               "recommend_answer": "yes"}),
+    )["id"]
+        .as_i64()
+        .unwrap();
+    c.answer(&c.person, yes, "yes");
     let round = json!({"verdict": "passed", "kind": "design", "reader": "codex", "round": 1,
                        "allowed": 1, "head": c.base, "base": c.base,
                        "findings": {"blocker": 0, "major": 0, "minor": 0}});
@@ -595,15 +623,6 @@ fn an_entry_makibad_answered_itself_is_placed_by_its_escalation() {
                 json!({"result": round}).to_string()
             ],
         )
-        .unwrap();
-    let own = c.ask(
-        &c.secretary,
-        "pending",
-        json!({"action": "add", "task": "t305", "question": q, "background": "b", "if_yes": "y",
-               "if_no": "n", "recommend": "r", "why": "w", "stop_kind": "design",
-               "recommend_answer": "yes"}),
-    )["id"]
-        .as_i64()
         .unwrap();
     c.ask(
         &c.secretary,
@@ -625,7 +644,7 @@ fn an_entry_makibad_answered_itself_is_placed_by_its_escalation() {
     }
 
     // The person's yes after it is the newest again.
-    let again = c.approve(&c.person, "t305", &q, "yes");
+    c.answer(&c.person, again, "yes");
     c.stamp(again, EARLY);
     c.stamp(own, LATE);
     assert_allowed(&c.gate_at(305, &head));
