@@ -7997,6 +7997,20 @@ impl Door {
             let_through.sort();
             let_through.dedup();
         }
+        // Issue 1765: why each is listed, as far as makiba knows: an edited test, or a changed helper.
+        let mut let_why = serde_json::Map::new();
+        if !let_through.is_empty() {
+            if designed.is_none() {
+                for p in &edited {
+                    let_why.insert(p.clone(), json!("test_edited"));
+                }
+            }
+            if let Some(v) = &event {
+                for c in &v.helpers_changed {
+                    let_why.insert(c.path.clone(), json!("helper_changed"));
+                }
+            }
+        }
         if !edited.is_empty() {
             let Warned { line, part } = edited_warning(&edited);
             if allow
@@ -8650,6 +8664,7 @@ impl Door {
             pass,
             language: language_ok,
             let_through,
+            let_why,
             same_through,
             merge_carried: event
                 .as_ref()
@@ -8774,6 +8789,8 @@ struct Judged {
     /// Issue 1535: the everyday test files this verdict lets through by the project's phase; an
     /// attempt that needs no person's key records them (`merge_attempted`'s `phase_passed`).
     let_through: Vec<String>,
+    /// Issue 1765: the reason of each path of `let_through` (`phase_passed_why`).
+    let_why: serde_json::Map<String, Value>,
     /// Issue 1694: the edited tests this verdict lets through by the diff review's verdict;
     /// recorded as `let_through` is (`merge_attempted`'s `same_checks_passed`).
     same_through: Vec<String>,
@@ -8808,7 +8825,9 @@ pub(crate) fn phase_unseen(c: &Connection, project: &str) -> rusqlite::Result<Ve
     // keeps the landings outside, where a search for each attempt's landings would read them all.
     let mut landed = c.prepare(
         "SELECT json_extract(a.payload_json, '$.repo'), json_extract(a.payload_json, '$.pr'),
-                json_extract(a.payload_json, '$.phase_passed'), m.id
+                json_extract(a.payload_json, '$.phase_passed'), m.id,
+                json_extract(m.payload_json, '$.title'),
+                json_extract(a.payload_json, '$.phase_passed_why')
          FROM events m
          CROSS JOIN events a ON a.id = json_extract(m.payload_json, '$.attempt')
          JOIN runs r ON r.task_id = json_extract(a.payload_json, '$.task_id')
@@ -8819,23 +8838,34 @@ pub(crate) fn phase_unseen(c: &Connection, project: &str) -> rusqlite::Result<Ve
     )?;
     let mut rows = landed.query(params![project])?;
     let mut known = std::collections::HashSet::new();
-    let mut by_pr: Vec<(String, i64, Value, i64)> = Vec::new();
+    let mut by_pr: Vec<(String, i64, Value, i64, Value)> = Vec::new();
     while let Some(r) = rows.next()? {
         let (repo, pr, paths, mark): (String, i64, String, i64) =
             (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
         let paths = serde_json::from_str::<Value>(&paths).unwrap_or(Value::Null);
+        // Issue 1765: the pull request's title, and why each path is listed where it was recorded.
+        let title: Option<String> = r.get(4)?;
+        let why: Option<String> = r.get(5)?;
+        let extra = json!({"pr_title": title,
+            "why": why.and_then(|w| serde_json::from_str::<Value>(&w).ok())});
         // A pull request that more than one run follows has one landing record per run: the first
         // stands for it, so a later one does not bring back what was marked.
         if known.insert((repo.clone(), pr)) {
-            by_pr.push((repo, pr, paths, mark));
+            by_pr.push((repo, pr, paths, mark, extra));
         }
     }
     Ok(by_pr
         .into_iter()
-        .filter(|(.., mark)| *mark > seen)
-        .map(
-            |(repo, pr, paths, mark)| json!({"repo": repo, "pr": pr, "paths": paths, "mark": mark}),
-        )
+        .filter(|(_, _, _, mark, _)| *mark > seen)
+        .map(|(repo, pr, paths, mark, extra)| {
+            let mut row = json!({"repo": repo, "pr": pr, "paths": paths, "mark": mark});
+            for k in ["pr_title", "why"] {
+                if !extra[k].is_null() {
+                    row[k] = extra[k].clone();
+                }
+            }
+            row
+        })
         .collect())
 }
 
@@ -10061,6 +10091,7 @@ fn merge_attempt(
     // decision, so nothing of it is listed as let through.
     if approved_by.is_none() && j.pass.is_none() && !j.let_through.is_empty() {
         payload["phase_passed"] = json!(j.let_through);
+        payload["phase_passed_why"] = Value::Object(j.let_why.clone());
     }
     if approved_by.is_none() && j.pass.is_none() && !j.same_through.is_empty() {
         payload["same_checks_passed"] = json!(j.same_through);

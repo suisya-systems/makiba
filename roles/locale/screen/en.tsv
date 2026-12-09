@@ -433,6 +433,9 @@ phase.early	Phase: early
 phase.stable	Phase: stable
 unseen.count	{n} to look at later
 unseen.mark	Mark seen
+unseen.about	Changes that landed without you looking at them, in this project's early phase.
+unseen.why.test_edited	a test file changed
+unseen.why.helper_changed	a test helper file changed
 asking.question	How much do you want to be asked about this repository?
 asking.every	About every change. Nothing lands until you say yes.
 asking.flagged	Only when makiba needs you (recommended). A change that passes CI and makiba's checks lands by itself. You are asked about the rest, and some of it you merge on GitHub.
