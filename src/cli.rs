@@ -385,7 +385,7 @@ pub enum Command {
         release: Option<String>,
     },
     /// `upgrade`: take the base release this makiba pins, asking once before the base's
-    /// terminals end. From a login shell.
+    /// terminals end. From a login shell. `installer`: print the installer of that release.
     Base {
         action: String,
         #[arg(long)]

@@ -23,23 +23,16 @@ Type every command in your own login shell, not inside Claude Code: `makiba up`,
 
 ## 2. Install makiba and its base
 
-makiba itself (see [installing.md](installing.md) for the options, updates and the checks):
+One command installs both (see [installing.md](installing.md) for the options, updates and the checks):
 
 ```sh
-curl -fsSL -o install.sh https://github.com/suisya-systems/makiba/releases/download/v0.5.0/install.sh && sh install.sh --version 0.5.0
+curl -fsSL -o install.sh https://github.com/suisya-systems/makiba/releases/latest/download/install.sh && sh install.sh --with-base
 makiba --version
 ```
 
-It installs `~/.local/bin/makiba`; the second line must print `makiba 0.5.0` or newer. If it says `~/.local/bin` is not in your `PATH`, add it.
+It needs a release after 0.5.0; for 0.5.0 itself, see ["0.5.0 and older"](installing.md#050-and-older). It installs `~/.local/bin/makiba` and the base, `~/.local/bin/herdr-core` and `~/.local/bin/hc`, after checking the SHA-256 of both downloads; if a check fails, it places neither. If it says `~/.local/bin` is not in your `PATH`, add it.
 
-The base, herdr-core, runs the agents' terminals. makiba 0.5.0 runs only against herdr-core 0.1.22 and refuses any other version. The release archive does not carry the base's installer, so take it from the same tag:
-
-```sh
-curl -fsSL -o install-base.sh https://raw.githubusercontent.com/suisya-systems/makiba/v0.5.0/scripts/install-base.sh
-MAKIBA_BASE_PINNED=0.1.22 bash install-base.sh ~/.local
-```
-
-It installs `~/.local/bin/herdr-core` and `~/.local/bin/hc`, after checking the download's SHA-256 against herdr-core's manifest. It exits 3 if another `herdr-core` or `hc` comes first in your `PATH` (or in `HC_BIN`), and names it; remove that one or put `~/.local/bin` first. Later moves of the pin are in [upgrading-the-base.md](upgrading-the-base.md).
+The base, herdr-core, runs the agents' terminals. makiba runs only against the one version it pins, which the command picks for you. It exits 10 if another `herdr-core` or `hc` comes first in your `PATH` (or in `HC_BIN`), and names it; remove that one or put `~/.local/bin` first. Later moves of the pin are in [upgrading-the-base.md](upgrading-the-base.md).
 
 ## 3. First launch
 
