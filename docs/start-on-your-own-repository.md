@@ -1,6 +1,6 @@
 # Start on your own repository
 
-This page takes you from nothing to makiba working on a GitHub repository of yours: install, first launch, preparing the repository, its goals, your first request, and what you will be asked. It is written for makiba 0.5.0. Words in angle brackets are yours to fill in: `<OWNER/NAME>` is your repository, `<slug>` the short name makiba gives it.
+This page takes you from nothing to makiba working on a GitHub repository of yours: install, first launch, preparing the repository, its goals, your first request, and what you will be asked. It is written for makiba 0.5.1. Words in angle brackets are yours to fill in: `<OWNER/NAME>` is your repository, `<slug>` the short name makiba gives it.
 
 Type every command in your own login shell, not inside Claude Code: `makiba up`, `makiba down` and `makiba base upgrade` refuse to run when a `CLAUDE*` variable or a base terminal's `HC_*` variable is set.
 
