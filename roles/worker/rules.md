@@ -35,8 +35,8 @@ Before you change an existing test, a file under `.github/`, a script, a hook, t
 
 ## Git and GitHub
 
-- You have no GitHub credential: never write to GitHub, and do not look for a login or a token. The secretary pushes.
-- Your `origin` is the project's repository on this machine. When `git fetch origin` does not bring the base you need, `send` the secretary "base is stale: need origin/<branch> at or after <sha, or: the latest>" and end the turn; once it answers, fetch and rebase.
+- You have no GitHub credential: never write to GitHub, and do not look for a login or a token. makibad or the secretary pushes.
+- Your `origin` is the project's repository on this machine. When `git fetch origin` does not bring the base you need, `send` the secretary "base is stale: need origin/<branch> at or after <sha, or: the latest>" and end the turn; makibad fetches the project's repository and tells you when origin is there, and then you fetch and rebase. When it cannot, the secretary is told.
 - When you are told that your pushed branch was updated at origin, run `git fetch origin`, then `git merge --ff-only origin/<your branch>`, and `report` `done` in one line ("fast-forwarded to <sha>, nothing committed"). If you have committed since, run `git merge origin/<your branch>` instead: never rebase a pushed branch.
 - Commit as its own command, not chained with others.
 - Nothing operator-private goes into a file you commit, a commit message or a branch name: a person's name, e-mail address or account, a path of the person's machine, a host, URL or identifier of an internal system, a customer's data, a secret, the name or the content of another private repository, or anything else the person would not publish. Write `<home>`, `example.com`, "another project". When the task cannot be done without it, or it is tracked already, say so in your report; never rewrite history to remove it.

@@ -977,7 +977,7 @@ fn request_task(w: &StateWriter, verb: &str, args: &Value) -> rusqlite::Result<R
 }
 
 /// One `commands` row and its `command_received` event. Returns the row's id.
-fn insert_command(
+pub(super) fn insert_command(
     w: &StateWriter,
     actor: &str,
     verb: &str,
@@ -1109,8 +1109,13 @@ fn run(
             let to = str_arg(args, "to")?;
             let text = str_arg(args, "text")?;
             recipient(w, role, to)?;
-            let id = store_message(w, actor, to, "message", None, text)?;
-            Ok(json!({"id": id}))
+            match super::project::base_stale(w, role, actor, to, text).map_err(internal)? {
+                Some(answer) => Ok(answer),
+                None => {
+                    let id = store_message(w, actor, to, "message", None, text)?;
+                    Ok(json!({"id": id}))
+                }
+            }
         }
         Verb::Report => report_saving(w, actor, role, args, undo),
         Verb::Suite => suite(w, actor, role, args),
@@ -1592,7 +1597,24 @@ fn design_approved(w: &StateWriter, id: i64) -> Result<Option<Value>, DoorError>
         ..Default::default()
     })
     .map_err(internal)?;
-    // A parked run whose last question is answered waits for nobody (Issue 283).
+    // Issue 1804: the worker is told the answer as an answer of the door is, and a parked run is
+    // woken by it, named as such (Issue 283).
+    let question: String = w
+        .conn()
+        .query_row("SELECT question FROM pending WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .map_err(internal)?;
+    let worker = crate::spec::worker_agent_id(&task);
+    super::park::unpark(w, &task, "answer", json!(id)).map_err(internal)?;
+    store_message(
+        w,
+        by,
+        &worker,
+        "message",
+        Some(&task),
+        &format!("Answer to pending entry {id} ({question}): yes"),
+    )?;
     super::park::settle(w).map_err(internal)?;
     Ok(Some(
         json!({"id": id, "status": "answered", "answered_by": by, "approved_on": on}),
@@ -1703,6 +1725,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
         ));
     }
     match str_arg(args, "action")? {
+        "set_aside" => set_aside(w, role, args),
         "not_pending" => {
             if role != Role::Secretary {
                 return Err(refuse(
@@ -1865,7 +1888,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
             let (to, from) = if action == "escalate" {
                 ("escalated", "('open')")
             } else {
-                ("withdrawn", "('open','escalated')")
+                ("withdrawn", "('open','escalated','set_aside')")
             };
             let changed = c
                 .execute(
@@ -1918,13 +1941,105 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                 })
                 .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
                 .map_err(internal)?;
-            Ok(json!({"entries": rows}))
+            // Issue 1637: the entries set aside are listed apart: none of them waits for an answer.
+            let aside: Vec<Value> = set_aside_entries(c)
+                .map_err(internal)?
+                .into_iter()
+                .map(|(id, question, reason)| {
+                    json!({"id": id, "question": question, "reason": reason})
+                })
+                .collect();
+            Ok(json!({"entries": rows, "set_aside": aside}))
         }
         "count" => answer_counts(c, args),
         other => Err(usage(format!(
-            "action is add, escalate, withdraw, list, count or not_pending, not {other:?}"
+            "action is add, escalate, withdraw, set_aside, list, count or not_pending, not {other:?}"
         ))),
     }
+}
+
+/// The longest reason the secretary gives when it sets an entry aside.
+const SET_ASIDE_REASON_MAX: usize = 200;
+
+/// The entries set aside (Issue 1637), oldest first: each with its id, question and reason.
+pub(crate) fn set_aside_entries(c: &Connection) -> rusqlite::Result<Vec<(i64, String, String)>> {
+    c.prepare(
+        "SELECT id, question, coalesce(json_extract(context_json, '$.set_aside'), '')
+         FROM pending WHERE status = 'set_aside' AND json_valid(context_json) ORDER BY id",
+    )?
+    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    .collect()
+}
+
+/// `pending set_aside` (Issue 1637): the secretary sets aside its own refused-step entry, with a
+/// one-line reason. Only the secretary's entry of a step auto mode refused for the secretary
+/// itself (no run, `subject` secretary) that still waits (escalated); a worker's entry, one the
+/// person answered or withdrew, and any other entry are refused. The entry leaves the person's
+/// list, is neither answered nor withdrawn, and the person can still answer or withdraw it.
+fn set_aside(w: &StateWriter, role: Role, args: &Value) -> Response {
+    if role != Role::Secretary {
+        return Err(refuse(
+            ErrorKind::Denied,
+            "only the secretary sets aside its own refused step",
+            "",
+        ));
+    }
+    let c = w.conn();
+    let id = id_arg(args)?;
+    let reason = str_arg(args, "reason")?.trim();
+    let one_line = !reason
+        .chars()
+        .any(|ch| ch.is_control() || ch == '\u{2028}' || ch == '\u{2029}');
+    if reason.is_empty() || !one_line || reason.chars().count() > SET_ASIDE_REASON_MAX {
+        return Err(usage(format!(
+            "reason is one line of at most {SET_ASIDE_REASON_MAX} characters, saying why nothing needs the person"
+        )));
+    }
+    let row: Option<(String, bool)> = c
+        .query_row(
+            "SELECT status, run_id IS NULL
+                    AND json_extract(context_json, '$.stop_line') = ?2
+                    AND json_extract(context_json, '$.subject') = 'secretary'
+             FROM pending WHERE id = ?1 AND json_valid(context_json)",
+            params![id, super::auto_refused::LINE],
+            |r| Ok((r.get(0)?, r.get::<_, Option<bool>>(1)?.unwrap_or(false))),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((status, own)) = row else {
+        return Err(refuse(
+            ErrorKind::NotFound,
+            format!("no pending entry {id}"),
+            "",
+        ));
+    };
+    if !own {
+        return Err(refuse(
+            ErrorKind::Denied,
+            format!(
+                "pending entry {id} is not a step auto mode refused for the secretary: only that entry is set aside"
+            ),
+            "",
+        ));
+    }
+    let changed = c
+        .execute(
+            "UPDATE pending SET status = 'set_aside',
+               context_json = json_set(context_json, '$.set_aside', ?2)
+             WHERE id = ?1 AND status = 'escalated'",
+            params![id, reason],
+        )
+        .map_err(internal)?;
+    if changed == 0 {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "pending entry {id} is {status}; only one that waits for the person is set aside"
+            ),
+            "",
+        ));
+    }
+    Ok(json!({"id": id, "status": "set_aside", "reason": reason}))
 }
 
 /// `pending count` (Issue 1519): the answers of a period by who decided and who entered them, and
@@ -2332,7 +2447,7 @@ impl Question {
                 "UPDATE pending SET status = 'answered', answer = ?1, answered_by = ?2,
                    answered_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
                    context_json = json_patch(context_json, json_object('decided_by', ?4))
-                 WHERE id = ?3 AND (status IN ('open','escalated')
+                 WHERE id = ?3 AND (status IN ('open','escalated','set_aside')
                    OR (status = 'answered' AND answer = 'no' AND ?1 = 'yes'
                        AND json_extract(context_json, '$.stop_line') = 'auto_mode'))",
                 params![
@@ -2536,7 +2651,8 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
             )
             .map_err(internal)
     };
-    let live = ["open", "escalated"].contains(&status.as_str()) || (retry && was_no()?);
+    let live =
+        ["open", "escalated", "set_aside"].contains(&status.as_str()) || (retry && was_no()?);
     if !live {
         return Err(refuse(
             ErrorKind::Conflict,
@@ -3281,6 +3397,9 @@ fn read_issue(args: &Value, origin: Option<&str>, n: i64) -> IssueRead {
     })
 }
 
+/// The forms of a skill candidate (skills/curate).
+const FORMS: [&str; 4] = ["check", "rule", "role-item", "skill"];
+
 /// `dispatch` (spec section 12): a `queued` run, its first `run_launch` row and `delegate_sent`.
 /// The caller's transaction holds them together with the command's record. `issue` is the read of
 /// the Issue it names, made before the transaction (Issue 317): its text follows the brief, and the
@@ -3377,6 +3496,22 @@ fn dispatch(
             .as_bool()
             .ok_or_else(|| usage("design_first is true or false"))?,
     };
+    // Issue 1792: the pattern and the form of an approved skill candidate's task, which makibad
+    // writes into the landing record when its pull request merges (form_landed.rs).
+    let candidate = match (opt("pattern"), opt("form")) {
+        (None, None) => None,
+        (Some(pattern), Some(form)) => {
+            kebab("pattern", pattern)?;
+            if !FORMS.contains(&form) {
+                return Err(usage(format!(
+                    "form is one of {}, not {form:?}",
+                    FORMS.join(", ")
+                )));
+            }
+            Some((pattern, form))
+        }
+        _ => return Err(usage("pattern and form are given together")),
+    };
     // Issue 1513: the model the dispatch names, else the one its Issue's line chooses.
     let model = opt("model").or(match (issue, issue_read) {
         (Some(_), Some(Ok(read))) => read.model,
@@ -3407,6 +3542,10 @@ fn dispatch(
         let mut sent = json!({"task_id": task, "spawn_id": spawn, "kind": kind});
         if design_first {
             sent["design_first"] = json!(true);
+        }
+        if let Some((pattern, form)) = candidate {
+            sent["pattern"] = json!(pattern);
+            sent["form"] = json!(form);
         }
         // Issue 1437: the Issue's own title, which `title` (the task's) need not be.
         if let (Some(_), Some(Ok(read))) = (issue, issue_read)
@@ -3926,12 +4065,24 @@ fn reported_head(text: &str) -> Option<&str> {
         .rfind(|t| t.len() == 40 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
+/// Issue 1808: whether a done report's text is only the one-line report of a worker that took the
+/// branch's update in, `fast-forwarded to <head>, nothing committed` (the worker rules), which
+/// brings no new work.
+fn fast_forward_only(text: &str) -> bool {
+    let line = text.trim().trim_end_matches('.');
+    line.strip_prefix("fast-forwarded to ")
+        .and_then(|rest| rest.strip_suffix(", nothing committed"))
+        .is_some_and(|head| !head.is_empty() && head.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
 /// Issue 1768: makibad's own push of the head a worker's done report names, accepted for its push
 /// pass (push.rs), which pushes it only when it is the branch's test commit and by the same checks
 /// as a `push` with `head`. Only for the first push of a code run: nothing pushed for the run, no
 /// push or update of the task under way or done, and no pull request recorded or being opened for
-/// the project's branch. The command's id, or `None`.
-fn auto_push(w: &StateWriter, task: &str, head: &str) -> Result<Option<i64>, DoorError> {
+/// the project's branch. Issue 1780: otherwise, for a code run whose current pull request is open
+/// and a head it has not recorded last, makibad's own push of that head as a fix, when
+/// `push::fix_refusal` finds no reason against it and no push or update of the task is under way.
+fn auto_push(w: &StateWriter, task: &str, head: &str) -> Result<Auto, DoorError> {
     let first: bool = w
         .conn()
         .query_row(
@@ -3960,14 +4111,70 @@ fn auto_push(w: &StateWriter, task: &str, head: &str) -> Result<Option<i64>, Doo
         .optional()
         .map_err(internal)?
         .unwrap_or(false);
-    if !first {
-        return Ok(None);
-    }
-    let args = json!({"task": task, "reported": head});
     let r: Response = Ok(json!({"task": task, "status": "accepted"}));
+    if first {
+        let args = json!({"task": task, "reported": head});
+        return insert_command(w, "makibad", "push", &args, None, "accepted", &r)
+            .map(Auto::First)
+            .ok_or_else(|| internal("cannot record makibad's own push"));
+    }
+    // Issue 1780: a fix of the run's open pull request.
+    let code: bool = w
+        .conn()
+        .query_row(
+            "SELECT l.kind = 'code' FROM run_launch l JOIN runs r ON r.id = l.run_id
+             WHERE r.task_id = ?1 ORDER BY l.id DESC LIMIT 1",
+            [task],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .unwrap_or(false);
+    if !code {
+        return Ok(Auto::Not);
+    }
+    let Some((repo, pr)) = super::push::open_pr(w.conn(), task).map_err(internal)? else {
+        return Ok(Auto::Not);
+    };
+    if newest_head(w, &repo, pr).map_err(internal)?.as_deref() == Some(head) {
+        return Ok(Auto::Not);
+    }
+    let under_way: Option<(i64, String)> = w
+        .conn()
+        .query_row(
+            "SELECT id, verb FROM commands WHERE verb IN ('push', 'update')
+               AND status = 'accepted' AND json_valid(args_json)
+               AND json_extract(args_json, '$.task') = ?1
+             ORDER BY id LIMIT 1",
+            [task],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    if let Some((id, verb)) = under_way {
+        return Ok(Auto::Refused(format!(
+            "a {verb} of the task is under way (command {id})"
+        )));
+    }
+    if let Err(why) = super::push::fix_refusal(w.conn(), task).map_err(internal)? {
+        return Ok(Auto::Refused(why));
+    }
+    let args = json!({"task": task, "reported": head, "fix": true});
     insert_command(w, "makibad", "push", &args, None, "accepted", &r)
-        .map(Some)
+        .map(|id| Auto::Fix(id, repo, pr))
         .ok_or_else(|| internal("cannot record makibad's own push"))
+}
+
+/// What a worker's done report that names a head asks of makibad's own push.
+enum Auto {
+    /// Nothing: the push stays the secretary's, as before.
+    Not,
+    /// Issue 1768: the push of the first test commit, the command's id.
+    First(i64),
+    /// Issue 1780: the push of a fix of the pull request `repo#pr`, the command's id.
+    Fix(i64, String, i64),
+    /// Issue 1780: a fix head makibad does not push, and why.
+    Refused(String),
 }
 
 /// `report` for a caller that keeps no undo list (this file's tests).
@@ -4042,15 +4249,37 @@ fn report_saving(
     // the report can name it; the report's message id goes in after.
     let auto = match (state, role, reported_head(text)) {
         ("done", Role::Worker, Some(head)) => auto_push(w, task, head)?,
-        _ => None,
+        _ => Auto::Not,
     };
-    if let Some(command) = auto {
-        body.push_str(&format!(
-            "\n\n[makiba] makibad pushes the head this report names itself if it is the branch's \
-             test commit alone (push command {command}), and tells you either way; do not push it \
-             before that notice."
-        ));
-    }
+    let auto = match auto {
+        Auto::First(command) => {
+            body.push_str(&format!(
+                "\n\n[makiba] makibad pushes the head this report names itself if it is the \
+                 branch's test commit alone (push command {command}), and tells you either way; \
+                 do not push it before that notice."
+            ));
+            Some(command)
+        }
+        // Issue 1780.
+        Auto::Fix(command, repo, pr) => {
+            body.push_str(&format!(
+                "\n\n[makiba] makibad pushes the head this report names itself as a fix of \
+                 {repo}#{pr} if its passed diff review carries to it and no yes of the person is \
+                 awaited when the push starts (push command {command}), and tells you if it does \
+                 not; do not push it before that notice."
+            ));
+            Some(command)
+        }
+        Auto::Refused(why) => {
+            let head = reported_head(text).unwrap_or_default();
+            body.push_str(&format!(
+                "\n\n[makiba] makibad does not push the head {head} this report names: {why}. \
+                 Push it as before when it should go."
+            ));
+            None
+        }
+        Auto::Not => None,
+    };
     let id = store_message(
         w,
         actor,
@@ -4080,6 +4309,15 @@ fn report_saving(
         let mut payload = json!({"task": task, "state": state, "review": review});
         if let Some(h) = reported {
             payload["head"] = json!(h);
+        }
+        // Issue 1808: a fast-forward line is no new work: the landing's close reads past it.
+        if state == "done"
+            && fast_forward_only(text)
+            && ["note", "note_topic", "lessons", "nothing_open"]
+                .iter()
+                .all(|k| args.get(*k).is_none_or(Value::is_null))
+        {
+            payload["fast_forward_only"] = json!(true);
         }
         // Absent is not declared (Issue 1557): a note that could not be saved withdraws it, so
         // the secretary closes the task and saves it.
@@ -4994,7 +5232,7 @@ fn note_headings(text: &str) -> Result<(), DoorError> {
 // ponytail: makibad dying between the file's publication and the commit leaves the note without
 // its record, so a retry of the same idem saves a second copy (never a lost note). A stored
 // intent reconciled at start would close it.
-fn note(w: &StateWriter, actor: &str, args: &Value) -> Response {
+pub(super) fn note(w: &StateWriter, actor: &str, args: &Value) -> Response {
     let task = str_arg(args, "task")?;
     let topic = str_arg(args, "topic")?;
     let text = str_arg(args, "text")?;
@@ -10483,8 +10721,8 @@ fn no_signature(id: i64) -> DoorError {
 
 /// The person's signed acceptance approval of entry `id` (Issue 592, docs/design/acceptance-
 /// approval.md 4.4 (2)), in the open transaction that consumed the entry: `acceptance_approved`
-/// with the comment the secretary posts (the approval text, `---`, the signature), and one notice
-/// telling the secretary to post it and rerun the failed acceptance job. No attempt: the next
+/// with the comment makibad posts (the approval text, `---`, the signature; `approved_steps`, Issue
+/// 1786, which also reruns the failed jobs), and one notice telling the secretary so. No attempt: the next
 /// request at this head and method lands on it once the rerun passes. The answer.
 #[allow(clippy::too_many_arguments)]
 fn acceptance_approved(
@@ -10533,10 +10771,13 @@ fn acceptance_approved(
         w,
         crate::spec::AGENT_SECRETARY,
         task,
-        &format!(
-            "The person approved pending merge entry {id} ({repo}#{pr} at {}, by {method}): acceptance fails by construction ({}). Post this comment on the pull request exactly as given (write it to a file and post it with --body-file), rerun the failed acceptance job (its failed jobs; makibad sees the new attempt and watches the head again), and when the CI notice says passed at this head ask merge again with method {method}. The comment:\n{comment}",
-            &head[..head.len().min(12)],
-            j.failures.join("; ")
+        // Issue 1786: makibad posts the comment and reruns the failed jobs itself
+        // (`approved_steps`).
+        &super::approved_steps::approval_notice(
+            id,
+            (repo, pr, head, method),
+            &j.failures,
+            &comment,
         ),
     )?;
     Ok(
@@ -13212,7 +13453,7 @@ fn tool(v: Verb) -> Value {
             &["state", "repo", "pr", "head", "task"],
         ),
         Verb::Push => (
-            "Have makibad push a worker's branch: the run's worktree, on its branch, clean, pushed as its head to the same branch at origin, never forced. With head (the full id of the branch's test commit, the one with the Acceptance-Test trailer), that commit alone is pushed. A worker's first test commit, reported done, makibad pushes itself: no call is needed for it. A head past the test commit is refused until a failed CI run is recorded at the test commit on a pull request of the branch, recorded by this task or by another task on the same branch of the project. Answers accepted. A new head of the run's open pull request makibad records itself, with no notice. Otherwise a notice tells you the head pushed (then record it with pr) or why it failed.",
+            "Have makibad push a worker's branch: the run's worktree, on its branch, clean, pushed as its head to the same branch at origin, never forced. With head (the full id of the branch's test commit, the one with the Acceptance-Test trailer), that commit alone is pushed. A worker's first test commit, reported done, makibad pushes itself: no call is needed for it; so is a fix head a worker reports done on an open pull request whose diff review passed with no blocker and no major, when the report says makibad pushes it. A head past the test commit is refused until a failed CI run is recorded at the test commit on a pull request of the branch, recorded by this task or by another task on the same branch of the project. Answers accepted. A new head of the run's open pull request makibad records itself, with no notice. Otherwise a notice tells you the head pushed (then record it with pr) or why it failed.",
             Map::from_iter([("task".into(), text.clone()), ("head".into(), text.clone())]),
             &["task"],
         ),
@@ -13227,7 +13468,7 @@ fn tool(v: Verb) -> Value {
             &[],
         ),
         Verb::Dispatch => (
-            "Dispatch a task: a queued run and its first launch. kind is code or document; project is required for code. The brief is the task text itself. issue: the Issue number the task works on, so that a range does not dispatch it again. model: the Claude Code model the task runs on; none: the Issue's line Model: opus or Model: sonnet, else the default. design_first: true only when the person asked to see the task's design themselves (a trust boundary alone is no reason): makibad then refuses the task's test commit (Acceptance-Test), at the push and in the worker's commit hook, until a pending entry of the task with stop_kind design is answered yes by the person.",
+            "Dispatch a task: a queued run and its first launch. kind is code or document; project is required for code. The brief is the task text itself. issue: the Issue number the task works on, so that a range does not dispatch it again. model: the Claude Code model the task runs on; none: the Issue's line Model: opus or Model: sonnet, else the default. pattern and form, given together: the pattern and the form (check, rule, role-item or skill) of an approved skill candidate the task makes; makibad then saves the landing record when the task's pull request merges. design_first: true only when the person asked to see the task's design themselves (a trust boundary alone is no reason): makibad then refuses the task's test commit (Acceptance-Test), at the push and in the worker's commit hook, until a pending entry of the task with stop_kind design is answered yes by the person.",
             Map::from_iter([
                 (
                     "kind".into(),
@@ -13241,6 +13482,8 @@ fn tool(v: Verb) -> Value {
                 ("branch".into(), text.clone()),
                 ("issue".into(), json!({"type": "integer"})),
                 ("design_first".into(), json!({"type": "boolean"})),
+                ("pattern".into(), text.clone()),
+                ("form".into(), text.clone()),
             ]),
             &["kind", "task_id", "title", "brief"],
         ),
@@ -13258,13 +13501,14 @@ fn tool(v: Verb) -> Value {
             &["task_id"],
         ),
         Verb::Pending => (
-            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it lets review set such an allowance. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold.",
+            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it lets review set such an allowance. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them. set_aside (id, reason) is the secretary's own: it sets aside the entry of a step auto mode refused for the secretary when nothing needs it, with a one-line reason; the entry leaves the person's list but stays listed with the reason, and the person can still answer or withdraw it. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold.",
             Map::from_iter(
                 [
                     (
                         "action".into(),
-                        json!({"type": "string", "enum": ["add", "escalate", "withdraw", "list", "count", "not_pending"]}),
+                        json!({"type": "string", "enum": ["add", "escalate", "withdraw", "set_aside", "list", "count", "not_pending"]}),
                     ),
+                    ("reason".into(), text.clone()),
                     ("covers".into(), text.clone()),
                     ("from".into(), text.clone()),
                     ("to".into(), text.clone()),
@@ -13444,7 +13688,7 @@ fn tool(v: Verb) -> Value {
             &["state", "task"],
         ),
         Verb::Merge => (
-            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Nothing is retried: ask again once the cause is dealt with. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. The person's approval of a landing carries to a later head when every commit since is a merge of the base and the branch's own diff to the base is the same patch, by the same method, with no warning they were not shown and no hold for their answer: the answer is then accepted with approval_carried naming the approved head and entry, and no entry is made. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then tells you to post the signed comment exactly and rerun the failed acceptance job, and the next request at that head and method, once CI passed there, lands on that approval. makibad itself asks for such a head, at once, when its CI failed in acceptance alone and every acceptance-check line of that job's log is approvable (not when one says not approvable, another check failed or a hold stands): do not call merge for it, and its notice gives the answer. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it. A head makibad told you can be queued and that no merge request named is asked for by makibad itself, at once (after the set time MAKIBA_AUTO_MERGE_AFTER_MS when one is set), through the same gate, and you get a notice afterwards: do not call merge on that notice, and when a pull request must wait, hold it before the head you push can be ready. makibad asks for a head only once: once a merge request that names the head is recorded, yours or its own, makibad does not ask for that head again. When its notice says the gate allowed its request, do not call merge for that head; every other outcome its notice names (pending, refused, unavailable, or a merge act's notice that says refused by GitHub or not known) is yours to act on, as the same answer to your own request would be: nothing asks again for that head unless you do. action hold with reason and either task (the task id, also before any pull request is recorded) or repo and pr keeps makibad from asking for the merge of that task's pull request itself (for example, to land another one first); the hold stays across new heads and ends only at action lift (task, or repo and pr; optional reason), a landing or the run's close. A hold for the person's answer takes for_person true and its question: reason is the question, with background, if_yes, if_no, recommend and why (plain once a conversation language is set; stop_kind and recommend_answer for a range task; owner as pending takes it); makibad makes the task's escalated pending entry from them in the same call (pending_id in the answer), and refuses the hold without them. Only the person's yes to that entry, its withdrawal, a landing or the run's close ends such a hold; its no keeps it; lift ends only the ordinary hold beside it. A hold does not stop your own request. A refusal only the person's own merge on GitHub passes (no declared test, an edited existing test outside a range, a protected path changed) at a head whose CI and review passed makes a hand-merge request for the person, which the merge closes; tell the person its link. action hand with repo, pr and reason (one line) makes one in any other case the person must merge by hand, at the newest recorded head, with a hold; action withdraw with its id withdraws it.",
+            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Nothing is retried: ask again once the cause is dealt with. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. The person's approval of a landing carries to a later head when every commit since is a merge of the base and the branch's own diff to the base is the same patch, by the same method, with no warning they were not shown and no hold for their answer: the answer is then accepted with approval_carried naming the approved head and entry, and no entry is made. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then posts the signed comment and reruns the failed jobs itself, and the next request at that head and method, once CI passed there, lands on that approval. makibad itself asks for such a head, at once, when its CI failed in acceptance alone and every acceptance-check line of that job's log is approvable (not when one says not approvable, another check failed or a hold stands): do not call merge for it, and its notice gives the answer. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it. A head makibad told you can be queued and that no merge request named is asked for by makibad itself, at once (after the set time MAKIBA_AUTO_MERGE_AFTER_MS when one is set), through the same gate, and you get a notice afterwards: do not call merge on that notice, and when a pull request must wait, hold it before the head you push can be ready. makibad asks for a head only once: once a merge request that names the head is recorded, yours or its own, makibad does not ask for that head again. When its notice says the gate allowed its request, do not call merge for that head; every other outcome its notice names (pending, refused, unavailable, or a merge act's notice that says refused by GitHub or not known) is yours to act on, as the same answer to your own request would be: nothing asks again for that head unless you do. action hold with reason and either task (the task id, also before any pull request is recorded) or repo and pr keeps makibad from asking for the merge of that task's pull request itself (for example, to land another one first); the hold stays across new heads and ends only at action lift (task, or repo and pr; optional reason), a landing or the run's close. A hold for the person's answer takes for_person true and its question: reason is the question, with background, if_yes, if_no, recommend and why (plain once a conversation language is set; stop_kind and recommend_answer for a range task; owner as pending takes it); makibad makes the task's escalated pending entry from them in the same call (pending_id in the answer), and refuses the hold without them. Only the person's yes to that entry, its withdrawal, a landing or the run's close ends such a hold; its no keeps it; lift ends only the ordinary hold beside it. A hold does not stop your own request. A refusal only the person's own merge on GitHub passes (no declared test, an edited existing test outside a range, a protected path changed) at a head whose CI and review passed makes a hand-merge request for the person, which the merge closes; tell the person its link. action hand with repo, pr and reason (one line) makes one in any other case the person must merge by hand, at the newest recorded head, with a hold; action withdraw with its id withdraws it.",
             Map::from_iter([
                 (
                     "action".into(),
