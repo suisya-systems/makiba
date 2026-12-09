@@ -8,10 +8,11 @@
 //!
 //! The turn: each `terminal_turn` of the newest secretary terminal (its `spawn_id`), taken once
 //! per `(spawn_id, turn)` (the monitor writes the current turn again after a restart). Its final
-//! words are the newest run of the agent's own text lines, written at or before the recorded end,
-//! that the end of those lines or a next prompt closes (an end recorded late, after the next
-//! prompt, still finds them); the turn runs from the last prompt before them to the last of them,
-//! by the conversation's own times, so the next turn's prompt or calls are not counted.
+//! words are a run of the agent's own text lines, written at or before the recorded end, that the
+//! end of those lines or a next prompt closes: the newest such run, and the one the turn's own
+//! next prompt closes, for an end recorded late (`final_replies`); the turn runs from the last
+//! prompt before them to the last of them, by the conversation's own times, so the next turn's
+//! prompt or calls are not counted.
 //! The secretary's final words are what its terminal shows the person: workers are written to
 //! through `send`. They ask when a question mark, outside code, ends a sentence (`question`).
 //!
@@ -159,7 +160,8 @@ impl SecretaryTurns {
             None => payload["unreadable"] = json!(true),
             Some(lines) => {
                 let until = parse_time(at).unwrap_or(i64::MAX);
-                if let Some(r) = final_reply(&lines, parse_time(&started_after), until) {
+                let replies = final_replies(&lines, parse_time(&started_after), until);
+                if let Some(r) = replies.iter().find(|r| question(&r.text).is_some()) {
                     let start = r
                         .prompt_at
                         .as_deref()
@@ -238,22 +240,48 @@ fn pending_in_turn(w: &StateWriter, start: i64, end: i64) -> Result<bool> {
     )?)
 }
 
-/// The final words of the turn that ended at `until` (milliseconds): among the lines written at
-/// or before it, the newest run of text lines that the end of those lines or a prompt closes
-/// (a turn end recorded late, after the next prompt, still finds them). `None` when no such run
-/// is there, or when it was written at or before `after` (a turn before).
-pub fn final_reply(lines: &[TurnLine], after: Option<i64>, until: i64) -> Option<Reply> {
+/// What may be the final words of the turn that ended at `until` (milliseconds), among the lines
+/// written at or before it, most likely first; the caller reads each and takes the first that
+/// asks, leaning to alarm. A turn's words end where the lines written by then end, or just before
+/// a prompt. Two places are read:
+/// - the newest run of text so closed: the turn's own final words when its end was recorded in
+///   time, and also when a message reached it mid-turn;
+/// - the run closed by the first prompt after the turn's own prompt (its first prompt after
+///   `after`): the turn's words when its end was recorded late, after the next turn had begun
+///   (a restart dates it at the resync), whose own words are then the newest.
+///
+/// A run written at or before `after` is a turn before and is left out.
+pub fn final_replies(lines: &[TurnLine], after: Option<i64>, until: i64) -> Vec<Reply> {
     let upto: Vec<&TurnLine> = lines
         .iter()
         .filter(|l| parse_time(&l.at).is_some_and(|t| t <= until))
         .collect();
-    // Where a turn's words can end: at the end of what was written by then, or just before a
-    // prompt (the next turn's, when the end was recorded late). The newest such place with text
-    // before it; the words of a turn before are left out by `after`.
-    let closed = (0..=upto.len())
+    let text_before = |e: usize| e > 0 && matches!(upto[e - 1].what, Said::Text(_));
+    let newest = (0..=upto.len())
         .rev()
         .filter(|&e| e == upto.len() || upto[e].what == Said::Prompt)
-        .find(|&e| e > 0 && matches!(upto[e - 1].what, Said::Text(_)))?;
+        .find(|&e| text_before(e));
+    let own = after.and_then(|a| {
+        let start = upto
+            .iter()
+            .position(|l| l.what == Said::Prompt && parse_time(&l.at).is_some_and(|t| t > a))?;
+        let next = (start + 1..upto.len()).find(|&e| upto[e].what == Said::Prompt)?;
+        text_before(next).then_some(next)
+    });
+    let mut out: Vec<Reply> = Vec::new();
+    for closed in [newest, own].into_iter().flatten() {
+        if let Some(r) = run_before(&upto, closed, after)
+            && !out.contains(&r)
+        {
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// The run of text lines that ends just before `closed`, with the last prompt before it; `None`
+/// when it was written at or before `after`.
+fn run_before(upto: &[&TurnLine], closed: usize, after: Option<i64>) -> Option<Reply> {
     let mut start = closed;
     while start > 0 && matches!(upto[start - 1].what, Said::Text(_)) {
         start -= 1;
@@ -393,16 +421,47 @@ mod tests {
             line("10", Said::Text("Next turn.".into())),
         ];
         let until = parse_time("2026-12-09T10:00:06.000Z").unwrap();
-        let r = final_reply(&lines, None, until).unwrap();
+        let r = first(&lines, None, until).unwrap();
         assert_eq!(r.text, "Shall I merge?\nOr wait?");
         assert_eq!(r.prompt_at.as_deref(), Some("2026-12-09T10:00:01.000Z"));
         assert_eq!(r.final_at, "2026-12-09T10:00:05.000Z");
         // Words written before the turn's start are a turn before.
         let after = parse_time("2026-12-09T10:00:05.000Z");
-        assert_eq!(final_reply(&lines, after, until), None);
+        assert_eq!(final_replies(&lines, after, until), vec![]);
         // A turn that ends on a tool call has no final words.
         let until = parse_time("2026-12-09T10:00:03.000Z").unwrap();
-        assert_eq!(final_reply(&lines, None, until), None);
+        assert_eq!(final_replies(&lines, None, until), vec![]);
+    }
+
+    fn first(lines: &[TurnLine], after: Option<i64>, until: i64) -> Option<Reply> {
+        final_replies(lines, after, until).into_iter().next()
+    }
+
+    /// Diff review round 2: the end of turn 1 recorded after turn 2 had begun and written words.
+    /// The newest words are turn 2's; turn 1's own, closed by turn 2's prompt, are read too, so
+    /// its question is not lost.
+    #[test]
+    fn a_late_turn_end_after_the_next_turns_words_still_reads_its_own() {
+        let lines = vec![
+            line("01", Said::Prompt),
+            line("05", Said::Text("Shall I merge?".into())),
+            line("09", Said::Prompt),
+            line("10", Said::Text("Looking.".into())),
+        ];
+        let after = parse_time("2026-12-09T10:00:00.500Z");
+        let until = parse_time("2026-12-09T10:00:11.000Z").unwrap();
+        let replies = final_replies(&lines, after, until);
+        let texts: Vec<&str> = replies.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, ["Looking.", "Shall I merge?"]);
+        let asking = replies
+            .iter()
+            .find(|r| question(&r.text).is_some())
+            .unwrap();
+        assert_eq!(
+            asking.prompt_at.as_deref(),
+            Some("2026-12-09T10:00:01.000Z")
+        );
+        assert_eq!(asking.final_at, "2026-12-09T10:00:05.000Z");
     }
 
     /// The monitor may record a turn's end after the next prompt was written (a restart dates it
@@ -417,7 +476,7 @@ mod tests {
             line("10", Said::Other),
         ];
         let until = parse_time("2026-12-09T10:00:11.000Z").unwrap();
-        let r = final_reply(&lines, None, until).unwrap();
+        let r = first(&lines, None, until).unwrap();
         assert_eq!(r.text, "Shall I merge?\nOr wait?");
         assert_eq!(r.prompt_at.as_deref(), Some("2026-12-09T10:00:01.000Z"));
         assert_eq!(r.final_at, "2026-12-09T10:00:05.000Z");
@@ -428,6 +487,6 @@ mod tests {
             line("03", Said::Other),
             line("09", Said::Prompt),
         ];
-        assert_eq!(final_reply(&lines, None, until), None);
+        assert_eq!(final_replies(&lines, None, until), vec![]);
     }
 }
