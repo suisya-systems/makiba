@@ -18,6 +18,10 @@
 #     or one that leads outside the tree through a symbolic link (at the test commit or at HEAD; at
 #     HEAD also a Python test that is no longer a file), fails, not approvably, and is not run
 #     (Issue 995). See docs/acceptance-check.md;
+#   - it may also declare "Acceptance-Kept: <path>" (Issue 1794): an approved edit of an existing
+#     test (a target file its parent holds) that must pass at that commit and at HEAD; it counts as
+#     declared for rules 2 and 4 but never as the target that must fail, so a commit that declares
+#     only kept tests fails;
 #   - the test commit is not a merge, and the branch's own commits after it leave the declared
 #     paths, every path the test commit changed, the test infrastructure by file name wherever it
 #     is (gate.rs INFRA_NAMES, INFRA_PREFIXES; Issue 576), every file under tests/ that is not a
@@ -60,8 +64,12 @@ set -u
 # them (src/daemon/gate.rs, find_manifest): "./tests/a.rs" and "tests//a.rs" declare tests/a.rs.
 # A declaration that is nothing but such segments ("." or "./") stays declared, as ".", and fails
 # as no test target; it does not vanish into "nothing declared".
+#   declared <sha> [key]: the values of the trailer key (Acceptance-Test when none is given).
+# Acceptance-Kept (Issue 1794) declares an approved edit of an existing test that still passes at
+# the test commit: protected like a declared test, run at the test commit and at head, never the
+# proof.
 declared() {
-  git log -1 --format='%(trailers:key=Acceptance-Test,valueonly)' "$1" |
+  git log -1 --format="%(trailers:key=${2:-Acceptance-Test},valueonly)" "$1" |
     sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' -e 's#//*#/#g' -e ':a' -e 's#\(^\|/\)\./#\1#' -e 'ta' \
       -e 's#/\.$##' -e 's#^$#.#'
 }
@@ -80,12 +88,16 @@ is_test_file() { case $1 in tests/*) ! is_py "$1" && ! rs_name "$1" >/dev/null ;
 # A test helper by place (Issue 372), which a test commit may change without declaring it.
 is_helper() { case $1 in tests/common/* | tests/fixtures/*) is_test_file "$1" ;; *) false ;; esac; }
 is_declared() { local p; while IFS= read -r p; do under "$1" "$p" && return 0; done <<<"$paths"; return 1; }
+# A path declared Acceptance-Kept ($kept, Issue 1794): rule 4 protects it whether or not the test
+# commit changed it.
+is_kept() { local p; while IFS= read -r p; do [ -n "$p" ] && under "$1" "$p" && return 0; done <<<"${kept:-}"; return 1; }
 # The one rule of what a test commit may change (Issue 361): a path under a path the commit
 # declares, or a test helper. Prints every other path the commit changes, one per line. The merge
 # gate (src/daemon/gate.rs, test_commit_refusals) runs it through --test-commit.
 refused_in_test_commit() { # refused_in_test_commit <sha>; fails when git cannot list the changes
   local paths f list
-  paths=$(declared "$1")
+  # A kept path (Acceptance-Kept, Issue 1794) is declared too.
+  paths=$(declared "$1"; declared "$1" Acceptance-Kept)
   # NUL-delimited: git would quote a name with non-ASCII bytes, a tab or a quote, and the quoted
   # form would match no declared path and no helper. Listed into a file first, so that a failed
   # git diff fails this function instead of reading as "nothing changed".
@@ -284,7 +296,7 @@ rule4_records() {
     [ -n "$f" ] || continue
     if under "$f" .github || is_infra "$f"; then
       printf 'no\0%s\0' "$f"
-    elif is_declared "$f" || [ -n "${in_test_commit[$f]+x}" ] || [ "$f" = scripts/acceptance-check.sh ]; then
+    elif is_declared "$f" || is_kept "$f" || [ -n "${in_test_commit[$f]+x}" ] || [ "$f" = scripts/acceptance-check.sh ]; then
       printf 'approvable\0%s\0' "$f"
     elif is_test_file "$f" && ! is_helper "$f"; then
       printf 'no\0%s\0' "$f"
@@ -304,7 +316,8 @@ if [ "${1:-}" = --after-test-commit ]; then
   [ -n "$first" ] || exit 0
   # pipefail: a failed git log in declared() is an error here, not "nothing declared".
   paths=$(set -o pipefail; declared "$first") || { echo "acceptance-check: cannot read the declarations of $first" >&2; exit 2; }
-  [ -n "$paths" ] || exit 0
+  kept=$(set -o pipefail; declared "$first" Acceptance-Kept) || { echo "acceptance-check: cannot read the declarations of $first" >&2; exit 2; }
+  [ -n "$paths" ] || [ -n "$kept" ] || exit 0
   declare -A in_test_commit=()
   read_in_test_commit "$first" || { echo "acceptance-check: cannot list the changes of the test commit $first" >&2; exit 2; }
   list=$(mktemp) && recs=$(mktemp) || exit 2
@@ -403,15 +416,23 @@ base=$(git rev-parse --verify "$1^{commit}" 2>/dev/null) || { echo "acceptance-c
 commits=$(git rev-list --reverse --first-parent "$head" --not "$1")
 first=$(printf '%s\n' "$commits" | head -1)
 [ -n "$first" ] && paths=$(declared "$first") || paths=
+[ -n "$first" ] && kept=$(declared "$first" Acceptance-Kept) || kept=
 for c in $(printf '%s\n' "$commits" | tail -n +2); do
   [ -z "$(declared "$c")" ] || no "commit $c declares Acceptance-Test but is not the first commit of the branch"
+  [ -z "$(declared "$c" Acceptance-Kept)" ] || no "commit $c declares Acceptance-Kept but is not the first commit of the branch"
 done
+# A kept test is never the proof (Issue 1794): with no Acceptance-Test path, nothing proves the change.
+if [ -z "$paths" ] && [ -n "$kept" ]; then
+  no "test commit $first declares only Acceptance-Kept ($(echo $kept)); at least one Acceptance-Test must fail at the test commit"
+  finish
+fi
 if [ -z "$paths" ]; then
   [ "$bad" -eq 0 ] || finish
   echo "acceptance-check: no Acceptance-Test trailer on the first commit; nothing to check"
   echo "ACCEPTANCE: none"; exit 0
 fi
 echo "acceptance-check: test commit $first declares: $(echo $paths)"
+[ -z "$kept" ] || echo "acceptance-check: test commit $first declares as kept: $(echo $kept)"
 [ "$(git rev-list --parents -n 1 "$first" | wc -w)" -eq 2 ] || no "test commit $first is a merge; no join commit may come before or at the test commit"
 
 # 1. the test commit changes only declared paths and test helpers
@@ -503,6 +524,33 @@ while IFS= read -r line; do
 done < <(classify "$work/t")
 tests=$(printf '%s' "$tests" | sed '/^$/d')
 [ -n "$tests" ] || no "no declared path is a test target; declare at least one that fails at the test commit"
+# The kept tests (Issue 1794), classified after the guard above, so a kept target never stands in
+# for the proof: each an existing test file (the test commit's parent holds it) that is a test
+# target at the test commit, and not also declared Acceptance-Test. Lines as in $tests.
+kept_tests=
+proof_paths=$paths
+while IFS= read -r p; do
+  [ -n "$p" ] || continue
+  p=${p%/}
+  if printf '%s\n' "$proof_paths" | sed 's#/$##' | grep -qxF -- "$p"; then
+    no "$p is declared both Acceptance-Test and Acceptance-Kept"; continue
+  fi
+  paths=$p
+  line=$(classify "$work/t")
+  kind=${line%% *} rest=${line#* }
+  if [ "$kind" = bad ]; then
+    no "kept $rest"
+  elif { [ "$kind" != rs ] && [ "$kind" != py ]; } || [ "$(printf '%s\n' "$line" | wc -l)" -ne 1 ] ||
+    [ ! -f "$work/t/$p" ] || [ -L "$work/t/$p" ]; then
+    no "kept path $p is not a test target file at the test commit $first"
+  elif ! git cat-file -e "$first^:$p" 2>/dev/null; then
+    no "kept path $p is not an existing test: the parent of the test commit $first does not hold it"
+  else
+    kept_tests+="$line"$'\n'
+  fi
+done <<<"$kept"
+paths=$proof_paths
+kept_tests=$(printf '%s' "$kept_tests" | sed '/^$/d')
 
 # Each worktree builds into its own target/, whatever the environment or a cargo config file says:
 # one folder shared by the two worktrees (or by two runs) lets cargo reuse a build made from the
@@ -573,7 +621,7 @@ leaves() {
     for f in "tests/$n.rs" "tests/$n/main.rs"; do
       if [ -e "$1/$f" ] && ! inside "$1" "$f"; then echo "$f leads outside the tree"; fi
     done
-  done <<<"$tests"
+  done <<<"$tests"$'\n'"$kept_tests" # the kept tests too (Issue 1794)
 }
 left=$(leaves "$work/h")
 if [ -n "$left" ]; then
@@ -581,19 +629,10 @@ if [ -n "$left" ]; then
   finish
 fi
 ran() { sed -n 's/^running \([0-9][0-9]*\) tests\{0,1\}$/\1/p' "$work/out" | head -1; }
-while read -r kind t n; do
-  [ -n "$kind" ] || continue
+# at_head <kind> <path> <target name>: a declared or kept test must pass at head.
+at_head() {
+  local kind=$1 t=$2 n=$3 rc res
   if [ "$kind" = py ]; then
-    if ! cfg_t=$(py_found "$work/t" "$t"); then
-      cannot_ask "$t" "the test commit $first"
-    else
-      run_py "$work/t" "$t" "$cfg_t"
-      case $? in
-        0) no "$t passes at the test commit $first; it must fail before the fix" ;;
-        5) no "$t collects no test at the test commit $first; it must fail before the fix" ;;
-        *) echo "acceptance-check: $t fails at the test commit (expected)" ;;
-      esac
-    fi
     if ! cfg_h=$(py_found "$work/h" "$t"); then
       cannot_ask "$t" "head $head"
     elif run_py "$work/h" "$t" "$cfg_h"; then
@@ -601,19 +640,7 @@ while read -r kind t n; do
     else
       no "$t fails at head $head:"; sed 's/^/  /' "$work/out" | tail -20
     fi
-    continue
-  fi
-  run_rs "$work/t" "$n" "the test commit"; rc=$?
-  if grep -qF "error: could not compile \`makiba\` (test \"$n\")" "$work/out"; then
-    echo "acceptance-check: $t does not compile at the test commit (expected: counts as failing)"
-  elif [ "$(ran)" = 0 ]; then
-    no "$t runs no test at the test commit $first; it must fail before the fix"
-  elif [ "$rc" -eq 0 ]; then
-    no "$t passes at the test commit $first; it must fail before the fix"
-  elif [ -n "$(ran)" ]; then
-    echo "acceptance-check: $t fails at the test commit (expected)"
-  else
-    no "could not run $t at the test commit $first:"; sed 's/^/  /' "$work/out" | tail -20
+    return 0
   fi
   run_rs "$work/h" "$n" head; rc=$?
   res=$(grep '^test result: ' "$work/out" | head -1)
@@ -634,7 +661,59 @@ while read -r kind t n; do
   else
     no "$t does not pass at head $head: $res"
   fi
+}
+while read -r kind t n; do
+  [ -n "$kind" ] || continue
+  if [ "$kind" = py ]; then
+    if ! cfg_t=$(py_found "$work/t" "$t"); then
+      cannot_ask "$t" "the test commit $first"
+    else
+      run_py "$work/t" "$t" "$cfg_t"
+      case $? in
+        0) no "$t passes at the test commit $first; it must fail before the fix" ;;
+        5) no "$t collects no test at the test commit $first; it must fail before the fix" ;;
+        *) echo "acceptance-check: $t fails at the test commit (expected)" ;;
+      esac
+    fi
+    at_head "$kind" "$t" "$n"
+    continue
+  fi
+  run_rs "$work/t" "$n" "the test commit"; rc=$?
+  if grep -qF "error: could not compile \`makiba\` (test \"$n\")" "$work/out"; then
+    echo "acceptance-check: $t does not compile at the test commit (expected: counts as failing)"
+  elif [ "$(ran)" = 0 ]; then
+    no "$t runs no test at the test commit $first; it must fail before the fix"
+  elif [ "$rc" -eq 0 ]; then
+    no "$t passes at the test commit $first; it must fail before the fix"
+  elif [ -n "$(ran)" ]; then
+    echo "acceptance-check: $t fails at the test commit (expected)"
+  else
+    no "could not run $t at the test commit $first:"; sed 's/^/  /' "$work/out" | tail -20
+  fi
+  at_head "$kind" "$t" "$n"
 done <<<"$tests"
+# The kept tests (Issue 1794): each passes at the test commit and is judged at head as above.
+while read -r kind t n; do
+  [ -n "$kind" ] || continue
+  passed=
+  if [ "$kind" = py ]; then
+    if ! cfg_t=$(py_found "$work/t" "$t"); then
+      cannot_ask "$t" "the test commit $first"; at_head "$kind" "$t" "$n"; continue
+    fi
+    run_py "$work/t" "$t" "$cfg_t" && passed=1
+  else
+    # At least one test passed: `running N tests` counts ignored tests too.
+    run_rs "$work/t" "$n" "the test commit" &&
+      grep -qE '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$work/out" && passed=1
+  fi
+  if [ -n "$passed" ]; then
+    echo "acceptance-check: $t (kept) passes at the test commit (expected)"
+  else
+    no "$t is declared Acceptance-Kept but fails at the test commit $first; a kept test must pass there (one that proves the change is declared Acceptance-Test):"
+    sed 's/^/  /' "$work/out" | tail -20
+  fi
+  at_head "$kind" "$t" "$n"
+done <<<"$kept_tests"
 
 for f in "${helpers_changed[@]}"; do
   echo "acceptance-check: test helper $f changed after the test commit; the person accepts it at the merge"

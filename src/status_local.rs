@@ -977,7 +977,7 @@ fn anomalies(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
             let entry = json!({"task_id": subject["task_id"], "rule": subject["rule"],
                                "since": e["occurred_at"], "turn": about["turn"],
                                "turn_ended_at": about["ended_at"],
-                               "question": about["question"]});
+                               "question": about["question"], "head": subject["head"]});
             let told = e["id"].as_i64().filter(|_| !suppressed);
             open.push((subject, entry, told));
         }

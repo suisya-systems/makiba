@@ -43,6 +43,8 @@ pub fn decide(kind: &str) -> Decision {
         "holding_unreadable" => d(true, "actionable"),
         // Issue 1774: the secretary adds the pending entry, or records that none was meant.
         "unasked_question" => d(true, "actionable"),
+        // Issue 1770: the secretary pushes the head or asks why it is not pushed.
+        "unpushed_head" => d(true, "actionable"),
         _ => d(true, "unknown_kind"),
     }
 }
