@@ -170,13 +170,26 @@ fn again_due(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<Option<A
         params![repo, pr, head, ended],
         |q| q.get(0),
     )?;
+    // So does the person's `merge approve` of an entry of the head after it, also one that
+    // ended with no act (its command names only the entry).
+    let approved: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM commands m JOIN pending p
+             ON p.id = json_extract(m.args_json, '$.id')
+           WHERE m.verb = 'merge' AND json_extract(m.args_json, '$.action') = 'approve'
+             AND m.id > ?4 AND json_valid(p.context_json)
+             AND lower(json_extract(p.context_json, '$.repo')) = lower(?1)
+             AND json_extract(p.context_json, '$.pr') = ?2
+             AND lower(json_extract(p.context_json, '$.head')) = lower(?3))",
+        params![repo, pr, head, ended],
+        |q| q.get(0),
+    )?;
     let asked: bool = c.query_row(
         "SELECT EXISTS (SELECT 1 FROM commands WHERE verb = 'merge' AND actor = 'makibad'
            AND idem = ?1)",
         [again_idem(repo, pr, head, ended)],
         |q| q.get(0),
     )?;
-    if later || asked {
+    if later || approved || asked {
         return Ok(None);
     }
     let prefix = format!("{}#again-", idem(repo, pr, head, None));
