@@ -30,16 +30,18 @@ fn at_v13() -> Connection {
     conn
 }
 
-fn rows(conn: &Connection) -> Vec<(i64, String, String, String, Option<String>)> {
-    let mut q = conn
-        .prepare("SELECT id, status, question, context_json, answer FROM pending ORDER BY id")
-        .unwrap();
-    q.query_map([], |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-    })
+/// Every column of every row, as one JSON text.
+fn rows(conn: &Connection) -> String {
+    conn.query_row(
+        "SELECT json_group_array(json_object('id', id, 'created_at', created_at, 'run_id', run_id,
+                'kind', kind, 'question', question, 'context', context_json,
+                'prompt_text', prompt_text, 'prompt_sum', prompt_sum, 'status', status,
+                'answer', answer, 'answered_by', answered_by, 'answered_at', answered_at))
+         FROM (SELECT * FROM pending ORDER BY id)",
+        [],
+        |r| r.get(0),
+    )
     .unwrap()
-    .map(Result::unwrap)
-    .collect()
 }
 
 #[test]
@@ -64,7 +66,7 @@ fn v14_keeps_every_row_and_admits_set_aside() {
         "v13 refuses the status"
     );
     let before = rows(&conn);
-    assert_eq!(before.len(), 4);
+    assert_eq!(before.matches("\"id\"").count(), 4);
 
     db::migrate(&mut conn).unwrap();
     db::migrate(&mut conn).unwrap();
