@@ -1389,12 +1389,17 @@ impl PrWatch {
                 self.queued.push((f, received));
                 continue;
             };
+            let unfollowed = matches!(&d.outcome, Outcome::Concluded(s, _) if s.status == "passed")
+                && !follows
+                    .iter()
+                    .any(|o| o.pr == d.pr && o.repo.eq_ignore_ascii_case(&d.repo));
             match record_result(
                 w,
                 d,
                 Some(&sentence),
                 f.run_attempts.as_ref(),
                 f.lone_test_commit,
+                unfollowed,
                 f.acceptance_approvable,
                 self.retries,
             ) {
@@ -1890,7 +1895,7 @@ fn apply_with(
     merge: Option<&str>,
     run_attempts: Option<&Value>,
 ) -> Result<()> {
-    record_result(w, d, merge, run_attempts, false, false, 0)
+    record_result(w, d, merge, run_attempts, false, false, false, 0)
 }
 
 /// Issue 1816: write a failed result of watch `id`, started at `stamp`, as the poller's does, with
@@ -1921,7 +1926,7 @@ pub fn record_failed_result(
         ),
         excerpt: None,
     };
-    record_result(w, &d, None, None, false, acceptance_approvable, 0)
+    record_result(w, &d, None, None, false, false, acceptance_approvable, 0)
 }
 
 /// What `makibad` tells the worker when CI failed at its test commit (Issue 1564).
@@ -1987,12 +1992,14 @@ fn tell_the_failure(w: &StateWriter, task: &str, body: &str, d: &Done) -> Result
 /// Issue 1564) the worker is told to go on, and the secretary's notice says so and is held. Only
 /// the activation the poller was started for may conclude the row, so a late result of a
 /// superseded watch writes nothing.
+#[allow(clippy::too_many_arguments)]
 fn record_result(
     w: &StateWriter,
     d: &Done,
     merge: Option<&str>,
     run_attempts: Option<&Value>,
     lone_test_commit: bool,
+    unfollowed: bool,
     acceptance_approvable: bool,
     retries: i64,
 ) -> Result<()> {
@@ -2160,6 +2167,62 @@ fn record_result(
         // It asks nothing of the secretary (Issue 1555).
         if told {
             super::delivery::hold(w, message)?;
+        }
+        // CI passed on a pull request no run follows: only the person can merge it, and makibad
+        // makes that request itself, which holds the task (Issue 1791).
+        // Only for the task's current pull request: a result of one the task replaced asks nothing.
+        let current: bool = match (&task, unfollowed) {
+            (Some(task), true) => w
+                .conn()
+                .query_row(
+                    &format!(
+                        "SELECT lower({repo}) = lower(?2) AND {pr} = ?3 FROM runs r
+                         WHERE r.task_id = ?1",
+                        repo = super::belt::current_pr_sql("r", "repo"),
+                        pr = super::belt::current_pr_sql("r", "pr"),
+                    ),
+                    params![task, d.repo, d.pr],
+                    |r| r.get::<_, Option<bool>>(0),
+                )
+                .optional()?
+                .flatten()
+                .unwrap_or(false),
+            _ => false,
+        };
+        // A request for this head that already exists, in any state, stands as it is: it keeps
+        // its reason and order, and one withdrawn is not made again.
+        let asked: bool = current
+            && w.conn().query_row(
+                "SELECT EXISTS (SELECT 1 FROM pending WHERE kind = 'merge'
+                   AND json_extract(context_json, '$.hand') = 1
+                   AND lower(json_extract(context_json, '$.repo')) = lower(?1)
+                   AND json_extract(context_json, '$.pr') = ?2
+                   AND lower(json_extract(context_json, '$.head')) = lower(?3))",
+                params![d.repo, d.pr, d.head],
+                |r| r.get(0),
+            )?;
+        if current && !asked && let Some(task) = &task {
+            if super::auto_merge::ordinary_hold(w.conn(), task)?.is_none() {
+                w.append_event(&NewEvent {
+                    kind: "merge_held",
+                    actor: Some("makibad"),
+                    payload: Some(&json!({"keep": true, "task_id": task,
+                                          "reason": "not followed", "by": "makibad"})),
+                    run_task_id: Some(task),
+                    ..Default::default()
+                })?;
+            }
+            let h = super::belt::HandMerge {
+                task,
+                repo: &d.repo,
+                pr: d.pr,
+                head: &d.head,
+                cause: "told",
+                reason: "not followed",
+                gate_event: None,
+                after_prs: &[],
+            };
+            super::belt::hand_alone(w, &h, &[])?;
         }
         Ok(())
     })
@@ -3964,7 +4027,7 @@ fn merge_sentence(seen: MergeSeen, repo: &str, pr: i64) -> String {
         }
         MergeSeen::NotFollowed => {
             return format!(
-                " makibad does not read this pull request's merge state (not followed): read it with gh pr view {pr} --repo {repo} --json mergeStateStatus,headRefOid,state,isDraft before telling anyone it is ready."
+                " makibad does not read this pull request's merge state (not followed): read it with gh pr view {pr} --repo {repo} --json mergeStateStatus,headRefOid,state,isDraft before telling anyone it is ready. Where it is its task's current pull request, makibad asks the person to merge it by hand itself, and a notice names the request."
             );
         }
     };
