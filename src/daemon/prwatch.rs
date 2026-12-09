@@ -1857,14 +1857,15 @@ fn tell_to_go_on(w: &StateWriter, d: &Done, task: &str) -> Result<bool> {
 }
 
 /// Issue 1803: the failed CI's notice `body` (the failed jobs' links and the log's excerpt) to the
-/// worker of `task`, whose run is at work or in review and not held (`auto_refused::HELD`): it
-/// finds the cause. Whether a rerun of a flaky job is worth it stays the secretary's: `makibad`
+/// worker of `task`, whose run is at work, in review, queued or suspended (it reads the notice
+/// when it resumes) and not held (`auto_refused::HELD`): it finds the cause. Whether a rerun of a flaky job is worth it stays the secretary's: `makibad`
 /// reruns nothing. A parked run is woken by `wake_with_notice` instead. Whether it was sent.
 fn tell_the_failure(w: &StateWriter, task: &str, body: &str, d: &Done) -> Result<bool> {
     let due: bool = w.conn().query_row(
         &format!(
             "SELECT EXISTS (SELECT 1 FROM runs r WHERE r.task_id = ?1
-                            AND r.status IN ('in_use', 'review') AND NOT {})",
+                            AND r.status IN ('queued', 'in_use', 'review', 'suspended')
+                            AND NOT {})",
             super::auto_refused::HELD
         ),
         [task],
