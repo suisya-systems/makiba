@@ -1169,7 +1169,25 @@ fn judged_head(
 /// For a readiness update (Issue 475): whether the head it ends with is a merge commit of the base
 /// onto the judged head (`gate::merge_of_base_onto`, as the door judges `pr pushed`, Issue 1194).
 fn judged_merge(dir: &Path, j: &Job, base: &str, d: Done) -> Done {
-    let Some(r) = &j.readiness else { return d };
+    let Some(r) = &j.readiness else {
+        // Issue 1809: the secretary's update, recorded against the head it started from.
+        return match d {
+            Done::Updated { old, new, .. } => {
+                let base_merge = gate::merge_of_base_onto(
+                    dir,
+                    &format!("refs/remotes/origin/{base}"),
+                    &old,
+                    &new,
+                );
+                Done::Updated {
+                    old,
+                    new,
+                    base_merge,
+                }
+            }
+            other => other,
+        };
+    };
     let merged = |head: &str| {
         gate::merge_of_base_onto(dir, &format!("refs/remotes/origin/{base}"), &r.head, head)
     };
