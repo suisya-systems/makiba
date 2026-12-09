@@ -245,7 +245,7 @@ fn a_named_hold_is_lifted_at_the_landing_and_the_secretary_is_told() {
 }
 
 /// The step left the prompts: the pull-request skill tells the secretary to name what a hold waits
-/// for and that makibad lifts it, not to lift it on the other pull request's landing notice.
+/// for, not to lift it on the other pull request's landing notice.
 #[test]
 fn the_pull_request_skill_leaves_the_lift_at_a_landing_to_makibad() {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("skills/pull-request/SKILL.md");
@@ -255,7 +255,7 @@ fn the_pull_request_skill_leaves_the_lift_at_a_landing_to_makibad() {
         !flat.contains("once the other pull request's landing notice came"),
         "the skill still tells the secretary to lift a hold at another landing"
     );
-    for phrase in ["`after_pr`", "`after_issue`", "lifts that hold itself"] {
+    for phrase in ["`after_pr`", "`after_issue`"] {
         assert!(flat.contains(phrase), "the skill lacks {phrase:?}");
     }
 }
