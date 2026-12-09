@@ -2425,6 +2425,151 @@ pub fn edited_tests(
     Ok(out)
 }
 
+// ---- the release bump (Issue 1757) -------------------------------------------------------------
+
+/// The release-version test whose bump to the next release is no question to the person.
+pub const RELEASE_TEST: &str = "tests/release_version.rs";
+
+/// A blob's bytes as UTF-8; `None` when git fails or the bytes are not UTF-8.
+fn blob_text(repo: &Path, id: &str) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["-c", HOOKS_OFF, "cat-file", "blob", id])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+/// `N.N.N`, ASCII digits only.
+fn plain_version(v: &str) -> bool {
+    let parts: Vec<&str> = v.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The value of the one line of `lines` that is exactly `<prefix>"<v>";`, with its index.
+fn const_line(lines: &[&str], prefix: &str) -> Option<(usize, String)> {
+    let mut found = lines.iter().enumerate().filter_map(|(i, l)| {
+        l.strip_prefix(prefix)
+            .and_then(|r| r.strip_prefix('"'))
+            .and_then(|r| r.strip_suffix("\";"))
+            .map(|v| (i, v.to_string()))
+    });
+    let one = found.next()?;
+    found.next().is_none().then_some(one)
+}
+
+/// The release-version test split into its head block of `//!` lines and the rest, with the
+/// RELEASE and PREVIOUS values and their lines in the rest. `None` unless each const line is
+/// there once, its value is `N.N.N`, and no other line of the rest before either const holds `"`
+/// or `/*` (so neither can be inside a string or a block comment).
+struct ReleaseText<'a> {
+    head: Vec<&'a str>,
+    rest: Vec<&'a str>,
+    at: [usize; 2],
+    release: String,
+    previous: String,
+}
+
+fn release_text(text: &str) -> Option<ReleaseText<'_>> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let n = lines.iter().take_while(|l| l.starts_with("//!")).count();
+    let (head, rest) = (lines[..n].to_vec(), lines[n..].to_vec());
+    let (r, release) = const_line(&rest, "const RELEASE: &str = ")?;
+    let (p, previous) = const_line(&rest, "const PREVIOUS: &str = ")?;
+    let last = r.max(p);
+    let open = rest[..last]
+        .iter()
+        .enumerate()
+        .any(|(i, l)| i != r && i != p && (l.contains('"') || l.contains("/*")));
+    (plain_version(&release) && plain_version(&previous) && !open).then_some(ReleaseText {
+        head,
+        rest,
+        at: [r, p],
+        release,
+        previous,
+    })
+}
+
+/// `line` with every `a` and `b` replaced in one pass by `a2` and `b2` (no replacement is read
+/// again, so two moves cannot chain).
+fn move_versions(line: &str, a: &str, a2: &str, b: &str, b2: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while !rest.is_empty() {
+        if rest.starts_with(a) {
+            out.push_str(a2);
+            rest = &rest[a.len()..];
+        } else if rest.starts_with(b) {
+            out.push_str(b2);
+            rest = &rest[b.len()..];
+        } else {
+            let c = rest.chars().next().unwrap_or_default();
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
+}
+
+/// Whether the pull request's own change of `RELEASE_TEST` (from the merge base of `base` and
+/// `head` to `head`) only moves it to the next release (Issue 1757): RELEASE becomes the version
+/// of Cargo.toml at head (its first line `version = "..."`, as scripts/check-tag.sh reads it),
+/// PREVIOUS becomes the RELEASE it pinned before, the versions move in its head block of `//!`
+/// lines and nowhere else, and every other line stays byte for byte. Both are regular UTF-8
+/// files. A read that fails is "no": the person is asked as before.
+pub fn release_bump(repo: &Path, base: &str, head: &str) -> bool {
+    let Ok(mb) = git(repo, &["merge-base", base, head]) else {
+        return false;
+    };
+    let (Ok(at_mb), Ok(at_head)) = (tree(repo, mb.trim()), tree(repo, head)) else {
+        return false;
+    };
+    let text = |t: &Tree, p: &str| {
+        t.get(p)
+            .filter(|(mode, _)| mode == "100644")
+            .and_then(|(_, id)| blob_text(repo, id))
+    };
+    let (Some(old), Some(new), Some(cargo)) = (
+        text(&at_mb, RELEASE_TEST),
+        text(&at_head, RELEASE_TEST),
+        text(&at_head, "Cargo.toml"),
+    ) else {
+        return false;
+    };
+    let version = cargo.split('\n').find_map(|l| {
+        l.strip_prefix("version = \"")
+            .and_then(|r| r.strip_suffix('"'))
+    });
+    let (Some(o), Some(n), Some(version)) = (release_text(&old), release_text(&new), version)
+    else {
+        return false;
+    };
+    n.release == version
+        && n.previous == o.release
+        && n.release != o.release
+        && o.head.len() == n.head.len()
+        && o.rest.len() == n.rest.len()
+        && o.at == n.at
+        && o.head
+            .iter()
+            .zip(&n.head)
+            .all(|(a, b)| move_versions(a, &o.release, &n.release, &o.previous, &n.previous) == *b)
+        && o.rest
+            .iter()
+            .zip(&n.rest)
+            .enumerate()
+            .all(|(i, (a, b))| o.at.contains(&i) || a == b)
+}
+
 // ---- everyday test files (Issue 1535) ----------------------------------------------------------
 
 /// The names that say a test guards safety, as the start of a name; so does `hook` anywhere in it.
