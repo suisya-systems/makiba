@@ -7,19 +7,11 @@ Type every command in your own login shell, not inside Claude Code: `makiba up`,
 ## 1. What you need
 
 - Linux (x86_64 or aarch64, glibc 2.35 or newer) or macOS (Apple silicon or Intel). Under Windows, use WSL.
-- Claude Code 2.1.326 or newer, logged in. `makiba up` refuses an older one.
-- git 2.38 or newer. `makiba up` refuses an older one.
-- The GitHub CLI, logged in: `gh auth status` must show your account. makiba reads GitHub and clones through it, and `makibad` pushes with your git credentials.
-- `curl`, `tar`, `sha256sum` (or `shasum`), and for the base's installer `bash` and `python3`.
-- `ssh-keygen` (on Debian and Ubuntu, the package `openssh-client`). Without it `makiba up` goes on, but makes no approval key and says so.
-- On Linux, `bubblewrap` and `socat`. Every agent runs in Claude Code's sandbox, which needs both, and does not start without it. The sign is the `secretary:` line of `makiba status`: first `gone; makibad relaunches it`, then `gone: relaunched twice in 10 minutes and stopped; run makiba up`. makiba also prints a line `sandbox: not found on this shell's PATH: ...`, in `makiba up` and under that `secretary:` line, which names the missing program and its package. Install what is missing and run `makiba up`. bubblewrap must also be allowed to make namespaces, which a container may refuse: `bwrap --ro-bind / / --proc /proc --dev /dev --unshare-pid -- true` must exit 0. The review of a worker's change by a second reader runs in bubblewrap too, so on macOS it cannot start at 0.5.2: under the merge approval mode `human` each such merge comes to you with a warning, and under `acceptance` you merge it in the GitHub web UI.
-- `XDG_RUNTIME_DIR` set, to a folder only you can read. A systemd login on Linux sets it; a container and macOS usually do not. Without it `makiba up` fails with `makibad exited at once`, and `makibad.log` says `neither MAKIBA_DOOR nor XDG_RUNTIME_DIR is set`. To set it yourself, put these lines in your shell's profile, so that every shell has the same value:
-
-  ```sh
-  export XDG_RUNTIME_DIR="$HOME/.makiba-run"
-  mkdir -p -m 700 "$XDG_RUNTIME_DIR"
-  ```
+- Claude Code, logged in.
+- For the install line below: `curl`, `tar` and `sha256sum` (or `shasum`), and for its base `bash` and `python3`.
 - A GitHub repository with a default branch, which you can administer.
+
+`makiba up` checks the rest of what makiba needs on this machine and prints one list of what is missing, each with the line that installs or mends it here.
 
 ## 2. Install makiba and its base
 
@@ -110,6 +102,8 @@ makiba config set required_checks "<checks>" --project <slug>
 **CI, if you have it.** CI is optional, and it is the stronger proof. See section 5.
 
 ## 5. CI: optional, and the stronger proof
+
+The review of a worker's change by a second reader runs in bubblewrap, so on macOS it cannot start at 0.5.2: under the merge approval mode `human` each such merge comes to you with a warning, and under `acceptance` you merge it in the GitHub web UI.
 
 With CI, `makibad` merges a pull request only when CI passed at its exact head, and its proof is a run apart from the worker.
 

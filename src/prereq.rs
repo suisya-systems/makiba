@@ -1,0 +1,307 @@
+//! What `makiba up` lists as missing on this machine, each with the line that installs or mends
+//! it on this system (Issue 1865). The checks are `makiba doctor`'s (`doctor::problems`); this
+//! module only says them, in English as `up` speaks. It reads only: nothing is installed,
+//! offered or written, and no variable of this process is set.
+
+use std::io::Write;
+use std::path::PathBuf;
+
+/// What a check of section 1 of the start page found wrong.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Problem {
+    /// No `claude` on `PATH`.
+    ClaudeMissing,
+    /// `claude --version` failed or names a version makiba does not support: what it said.
+    ClaudeVersion(String),
+    /// git is missing or older than `run_repo::GIT_LOWEST`: what `git --version` said.
+    Git(String),
+    /// No `gh` on `PATH`.
+    GhMissing,
+    /// `gh auth status` failed.
+    GhLogin,
+    /// Programs not found on `PATH`, by the name checked (`sha256sum` stands for either it or
+    /// `shasum`).
+    Programs(Vec<String>),
+    /// On Linux, the programs of Claude Code's sandbox (`bwrap`, `socat`) not found on `PATH`.
+    Sandbox(Vec<String>),
+    /// bubblewrap is found but cannot make namespaces: the line that must succeed.
+    Bwrap(String),
+    /// Neither XDG_RUNTIME_DIR nor MAKIBA_DOOR is set.
+    Runtime,
+    /// XDG_RUNTIME_DIR is not a folder only this user can read; true when it is a directory of
+    /// this user, which `chmod 700` mends.
+    RuntimeOpen(PathBuf, bool),
+}
+
+/// The family of this system's package manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    /// apt; `ubuntu` when the system is Ubuntu or says it is like Ubuntu.
+    Debian { ubuntu: bool },
+    /// dnf.
+    Fedora,
+    /// pacman.
+    Arch,
+    /// Homebrew.
+    Mac,
+    /// Anything else: the package names only.
+    Other,
+}
+
+/// The family an `/etc/os-release` text names, by its `ID` and `ID_LIKE`.
+pub fn family_of(os_release: &str) -> Family {
+    let mut ids: Vec<String> = Vec::new();
+    for line in os_release.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "ID" || key.trim() == "ID_LIKE" {
+            let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
+            ids.extend(value.split_whitespace().map(str::to_ascii_lowercase));
+        }
+    }
+    let has = |names: &[&str]| ids.iter().any(|i| names.contains(&i.as_str()));
+    if has(&["ubuntu"]) {
+        Family::Debian { ubuntu: true }
+    } else if has(&["debian"]) {
+        Family::Debian { ubuntu: false }
+    } else if has(&["fedora", "rhel", "centos"]) {
+        Family::Fedora
+    } else if has(&["arch"]) {
+        Family::Arch
+    } else {
+        Family::Other
+    }
+}
+
+/// This system's family: macOS by the build, else `/etc/os-release`.
+pub fn this_family() -> Family {
+    if cfg!(target_os = "macos") {
+        return Family::Mac;
+    }
+    match std::fs::read_to_string("/etc/os-release") {
+        Ok(text) => family_of(&text),
+        Err(_) => Family::Other,
+    }
+}
+
+/// The package that holds `program` in `family`.
+pub fn package(family: Family, program: &str) -> &'static str {
+    use Family::*;
+    match (program, family) {
+        ("bwrap", _) => "bubblewrap",
+        ("ssh-keygen", Debian { .. } | Other) => "openssh-client",
+        ("ssh-keygen", Fedora) => "openssh-clients",
+        ("ssh-keygen", Arch | Mac) => "openssh",
+        ("sha256sum", _) => "coreutils",
+        ("python3", Arch | Mac) => "python",
+        ("python3", _) => "python3",
+        ("gh", Arch) => "github-cli",
+        ("gh", _) => "gh",
+        ("socat", _) => "socat",
+        ("curl", _) => "curl",
+        ("tar", _) => "tar",
+        ("bash", _) => "bash",
+        ("git", _) => "git",
+        _ => "",
+    }
+}
+
+/// The line that installs `programs` in `family`, one package each, in their order.
+pub fn install_line(family: Family, programs: &[&str]) -> String {
+    let mut pkgs: Vec<&str> = Vec::new();
+    for p in programs {
+        let name = match package(family, p) {
+            "" => *p,
+            name => name,
+        };
+        if !pkgs.contains(&name) {
+            pkgs.push(name);
+        }
+    }
+    let pkgs = pkgs.join(" ");
+    match family {
+        Family::Debian { .. } => format!("sudo apt-get install -y {pkgs}"),
+        Family::Fedora => format!("sudo dnf install -y {pkgs}"),
+        Family::Arch => format!("sudo pacman -S --needed {pkgs}"),
+        Family::Mac => format!("brew install {pkgs}"),
+        Family::Other => format!("install {pkgs} with your system's package manager"),
+    }
+}
+
+/// The line that installs git when it is missing or too old: on Ubuntu from the git team's PPA,
+/// whose git is new enough where the release's is not.
+pub fn git_line(family: Family) -> String {
+    match family {
+        Family::Debian { ubuntu: true } => "sudo add-apt-repository -y ppa:git-core/ppa && sudo apt-get update && sudo apt-get install -y git".into(),
+        _ => install_line(family, &["git"]),
+    }
+}
+
+/// `s` as one word of a POSIX shell: in single quotes, a `'` written as `'\''`.
+pub fn quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// One line, whatever a value holds: control characters become spaces.
+fn one_line(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// The lines `up` prints for `problems` in `family`: none when nothing is wrong, else a heading
+/// and one item per problem, each with its line, a profile's lines indented under it.
+pub fn lines(family: Family, problems: &[Problem]) -> Vec<String> {
+    if problems.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec!["makiba up: missing on this machine:".to_string()];
+    let gh_missing = problems.contains(&Problem::GhMissing);
+    // Every program not found, on one line.
+    let names: Vec<&str> = problems
+        .iter()
+        .flat_map(|p| match p {
+            Problem::Programs(n) | Problem::Sandbox(n) => n.as_slice(),
+            _ => &[],
+        })
+        .map(String::as_str)
+        .collect();
+    let mut programs_said = false;
+    for p in problems {
+        match p {
+            Problem::ClaudeMissing => out.push(
+                "- Claude Code (the command claude) is not installed: curl -fsSL https://claude.ai/install.sh | bash".into(),
+            ),
+            Problem::ClaudeVersion(found) => out.push(format!(
+                "- Claude Code cannot be used ({}; makiba needs {}): claude update",
+                one_line(found),
+                crate::agents::version::SUPPORTED
+            )),
+            Problem::Git(found) => {
+                let (a, b) = crate::daemon::run_repo::GIT_LOWEST;
+                out.push(format!(
+                    "- git {a}.{b} or newer is needed (found: {}): {}",
+                    one_line(found),
+                    git_line(family)
+                ));
+            }
+            Problem::GhMissing => out.push(format!(
+                "- the GitHub CLI (the command gh) is not installed: {}, then gh auth login",
+                install_line(family, &["gh"])
+            )),
+            Problem::GhLogin if !gh_missing => {
+                out.push("- the GitHub CLI is not logged in: gh auth login".into())
+            }
+            Problem::GhLogin => {}
+            Problem::Programs(_) | Problem::Sandbox(_) if !programs_said => {
+                programs_said = true;
+                out.push(format!(
+                    "- programs not found: {}: {}",
+                    names.join(", "),
+                    install_line(family, &names)
+                ));
+            }
+            Problem::Programs(_) | Problem::Sandbox(_) => {}
+            Problem::Bwrap(line) => out.push(format!(
+                "- bubblewrap cannot make a sandbox here, so the secretary and the workers cannot start. Let it make namespaces; this must succeed: {}",
+                one_line(line)
+            )),
+            Problem::Runtime => {
+                out.push("- XDG_RUNTIME_DIR is not set: add these two lines to your shell's login profile, then open a new shell:".into());
+                out.push("    export XDG_RUNTIME_DIR=\"$HOME/.makiba-run\"".into());
+                out.push("    mkdir -p -m 700 \"$XDG_RUNTIME_DIR\"".into());
+            }
+            Problem::RuntimeOpen(dir, mine) => {
+                let dir = quote(&one_line(&dir.display().to_string()));
+                out.push(if *mine {
+                    format!("- XDG_RUNTIME_DIR is not a folder only you can read: chmod 700 {dir}")
+                } else {
+                    format!("- XDG_RUNTIME_DIR is not a folder only you can read: {dir}")
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Check this machine and print what is missing to `out`, output errors ignored: nothing is
+/// acted on from it.
+pub fn list(out: &mut dyn Write) {
+    let text: String = lines(this_family(), &crate::doctor::problems())
+        .iter()
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let _ = out.write_all(text.as_bytes());
+    let _ = out.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_family_comes_from_id_and_id_like() {
+        assert_eq!(
+            family_of("NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\n"),
+            Family::Debian { ubuntu: true }
+        );
+        assert_eq!(
+            family_of("ID=linuxmint\nID_LIKE=\"ubuntu debian\"\n"),
+            Family::Debian { ubuntu: true }
+        );
+        assert_eq!(family_of("ID=debian\n"), Family::Debian { ubuntu: false });
+        assert_eq!(
+            family_of("ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\n"),
+            Family::Fedora
+        );
+        assert_eq!(family_of("ID=fedora\n"), Family::Fedora);
+        assert_eq!(family_of("ID=endeavouros\nID_LIKE=arch\n"), Family::Arch);
+        assert_eq!(family_of("ID=alpine\n"), Family::Other);
+        assert_eq!(family_of(""), Family::Other);
+    }
+
+    #[test]
+    fn each_family_has_its_install_line() {
+        let all = ["gh", "ssh-keygen", "python3", "bwrap", "socat", "sha256sum"];
+        let deb = Family::Debian { ubuntu: false };
+        assert_eq!(
+            install_line(deb, &all),
+            "sudo apt-get install -y gh openssh-client python3 bubblewrap socat coreutils"
+        );
+        assert_eq!(
+            install_line(Family::Fedora, &all),
+            "sudo dnf install -y gh openssh-clients python3 bubblewrap socat coreutils"
+        );
+        assert_eq!(
+            install_line(Family::Arch, &all),
+            "sudo pacman -S --needed github-cli openssh python bubblewrap socat coreutils"
+        );
+        assert_eq!(
+            install_line(Family::Mac, &["gh", "python3", "sha256sum"]),
+            "brew install gh python coreutils"
+        );
+        assert_eq!(
+            install_line(Family::Other, &["curl", "bwrap"]),
+            "install curl bubblewrap with your system's package manager"
+        );
+        assert_eq!(git_line(deb), "sudo apt-get install -y git");
+        assert!(git_line(Family::Debian { ubuntu: true }).contains("ppa:git-core/ppa"));
+    }
+
+    #[test]
+    fn a_path_in_a_command_is_one_shell_word() {
+        assert_eq!(quote("/run/a b"), "'/run/a b'");
+        assert_eq!(quote("/x/it's $HOME"), r"'/x/it'\''s $HOME'");
+        let open = Problem::RuntimeOpen(PathBuf::from("/r/a 'b' $c"), true);
+        assert_eq!(
+            lines(Family::Other, &[open])[1],
+            r"- XDG_RUNTIME_DIR is not a folder only you can read: chmod 700 '/r/a '\''b'\'' $c'"
+        );
+    }
+
+    #[test]
+    fn nothing_wrong_prints_nothing() {
+        assert!(lines(Family::Other, &[]).is_empty());
+    }
+}
