@@ -2045,6 +2045,14 @@ fn record_result(
                     d.excerpt.as_deref().unwrap_or("")
                 ),
             ),
+            Outcome::Failed(reason) if known_without_ci(w.conn(), &d.repo, reason)? => (
+                "ci_watch_failed",
+                json!({"repo": d.repo, "pr": d.pr, "head_oid": d.head, "reason": reason}),
+                format!(
+                    "The CI watch of {}#{} at {short} ended without a result: {reason}. The project's default branch held no CI file when it was fetched and no CI result was ever recorded for this repository, so makibad does not watch this head again: ask for its landing now with mcp__makiba__merge `request` at this head.",
+                    d.repo, d.pr,
+                ),
+            ),
             Outcome::Failed(reason) => (
                 "ci_watch_failed",
                 json!({"repo": d.repo, "pr": d.pr, "head_oid": d.head, "reason": reason}),
@@ -2061,9 +2069,11 @@ fn record_result(
             ),
         };
         // Issue 1806: makibad watches the head again itself (`watch_again`); the secretary hears
-        // only once the tries are used up.
+        // only once the tries are used up. Issue 1892: not a `no_checks:` end in a repository
+        // known to have no CI, which the secretary hears at once.
         if let Outcome::Failed(reason) = &d.outcome
             && retryable(reason)
+            && !known_without_ci(w.conn(), &d.repo, reason)?
             && retries_done(w.conn(), &d.repo, d.pr, &d.head)? < retries
             && ends_without_result(w.conn(), &d.repo, d.pr, &d.head)? < retries
         {
@@ -2917,6 +2927,27 @@ fn retryable(reason: &str) -> bool {
     reason != "merged" && reason != "closed"
 }
 
+/// Issue 1892: whether a watch of `repo` that ended for `reason` is a `no_checks:` end in a
+/// repository known to have no CI: the newest fetch of its project (`project` command) found no
+/// CI file on the default branch, and no `ci_completed` was ever recorded for it. Such an end is
+/// not watched again; the merge gate reads the base itself when the landing is asked for.
+fn known_without_ci(c: &Connection, repo: &str, reason: &str) -> Result<bool> {
+    if !reason.starts_with("no_checks:") {
+        return Ok(false);
+    }
+    Ok(c.query_row(
+        "SELECT coalesce((SELECT json_extract(result_json, '$.result.no_ci') = 1 FROM commands
+           WHERE verb = 'project' AND status = 'done'
+             AND lower(json_extract(result_json, '$.result.repo')) = lower(?1)
+             AND json_extract(result_json, '$.result.no_ci') IS NOT NULL
+           ORDER BY id DESC LIMIT 1), 0)
+         AND NOT EXISTS (SELECT 1 FROM events WHERE kind = 'ci_completed'
+           AND lower(json_extract(payload_json, '$.repo')) = lower(?1))",
+        [repo],
+        |r| r.get(0),
+    )?)
+}
+
 /// How many times makibad watched `head` of `repo#pr` again (`ci_watch_retried`).
 fn retries_done(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<i64> {
     Ok(c.query_row(
@@ -2997,7 +3028,7 @@ fn watch_again(w: &StateWriter, delay: Duration, retries: i64) -> Result<()> {
             params![repo, pr],
             |r| r.get(0),
         )?;
-        if !retryable(&reason) || gone {
+        if !retryable(&reason) || gone || known_without_ci(w.conn(), &repo, &reason)? {
             continue;
         }
         w.transaction(|w| {
