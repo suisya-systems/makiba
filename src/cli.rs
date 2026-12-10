@@ -240,7 +240,22 @@ pub fn setup_main(repo: &str, slug: Option<&str>, read: Option<i64>, yes: bool) 
         (Some(read), Some(slug)) => {
             crate::daemon::setup::apply_read(repo, slug, read, yes, &mut door, &mut input, &mut out)
         }
-        _ => crate::daemon::setup::run(repo, slug, &gh, &mut door, &mut input, &mut out),
+        _ => {
+            // Issue 1869: the approval key's line for the pull request setup offers, read as
+            // `makiba approval-key` reads it, in this process.
+            let offer = crate::daemon::setup::Offer {
+                signer: approval_signer_line(&approval_key_path()),
+            };
+            crate::daemon::setup::run_offering(
+                repo,
+                slug,
+                &gh,
+                Some(offer),
+                &mut door,
+                &mut input,
+                &mut out,
+            )
+        }
     };
     match done {
         Ok(()) => exit(EXIT_OK),
