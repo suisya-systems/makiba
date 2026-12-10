@@ -2047,7 +2047,8 @@ fn record_result(
             ),
             Outcome::Failed(reason) if known_without_ci(w.conn(), &d.repo, reason)? => (
                 "ci_watch_failed",
-                json!({"repo": d.repo, "pr": d.pr, "head_oid": d.head, "reason": reason}),
+                json!({"repo": d.repo, "pr": d.pr, "head_oid": d.head, "reason": reason,
+                       "no_ci": true}),
                 format!(
                     "The CI watch of {}#{} at {short} ended without a result: {reason}. The project's default branch held no CI file when it was fetched and no CI result was ever recorded for this repository, so makibad does not watch this head again: ask for its landing now with mcp__makiba__merge `request` at this head.",
                     d.repo, d.pr,
@@ -2974,6 +2975,23 @@ fn ends_without_result(c: &Connection, repo: &str, pr: i64, head: &str) -> Resul
     )?)
 }
 
+/// Issue 1892: whether the newest end without a result of `head` of `repo#pr` was told to the
+/// secretary at once as one of a repository known to have no CI (`no_ci` in its
+/// `ci_watch_failed`). An end held for a watch again is watched again even when the repository
+/// became known to have no CI since: its next end is the one told.
+fn told_without_ci(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT coalesce((SELECT json_extract(payload_json, '$.no_ci') = 1 FROM events
+           WHERE kind = 'ci_watch_failed'
+             AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+             AND json_extract(payload_json, '$.pr') = ?2
+             AND json_extract(payload_json, '$.head_oid') = ?3
+           ORDER BY id DESC LIMIT 1), 0)",
+        params![repo, pr, head],
+        |r| r.get(0),
+    )?)
+}
+
 /// Issue 1806: each `failed` row whose newest watch result is a `ci_watch_failed` that ended
 /// without a result (not a merge or a close), of the head recorded last for a pull request that
 /// that is not closed or merged, finished at least `delay` ago, with tries left (`retries`), is watched
@@ -3028,7 +3046,7 @@ fn watch_again(w: &StateWriter, delay: Duration, retries: i64) -> Result<()> {
             params![repo, pr],
             |r| r.get(0),
         )?;
-        if !retryable(&reason) || gone || known_without_ci(w.conn(), &repo, &reason)? {
+        if !retryable(&reason) || gone || told_without_ci(w.conn(), &repo, pr, &head)? {
             continue;
         }
         w.transaction(|w| {
