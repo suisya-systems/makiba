@@ -7,7 +7,8 @@
 //! secretary is told afterwards, from the ledger (`merge_auto_requested` and one notice). A hold
 //! (`merge` action `hold`), recorded before the head is ready, keeps it from being asked until it
 //! is lifted. Nor is one asked for while a push of its branch waits for the order of skills and
-//! roles (Issue 1867, `serial::push_held`): it is asked once that push has ended.
+//! roles (Issue 1867), or is accepted and may still come to (Issue 1876, `serial::push_held`): it
+//! is asked once that push has ended.
 //!
 //! A head whose request was refused for a merge-order wait that passes by itself (Issue 1663: the
 //! `acceptance_gate` record's `merge_order.waits`) is asked for again once none of the pull

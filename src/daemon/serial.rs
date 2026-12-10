@@ -80,10 +80,15 @@ pub(crate) fn recorded_shared(c: &Connection, task: &str) -> rusqlite::Result<bo
     Ok(newest == Some(true))
 }
 
-/// Issue 1867: whether a command of a run of `task`'s branch has waited and not yet ended, so a
-/// newer head of the branch has not gone to origin: makibad asks for no merge meanwhile. Unlike
-/// `push_waits_sql`, this still holds after `push_resumes`, while the push runs.
+/// Whether a newer head of `task`'s branch may be held back from origin by the order: makibad asks
+/// for no merge meanwhile.
 pub(crate) fn push_held(c: &Connection, task: &str) -> rusqlite::Result<bool> {
+    Ok(has_waited(c, task)? || may_wait(c, task)?)
+}
+
+/// Issue 1867: whether a command of a run of `task`'s branch has waited and not yet ended. Unlike
+/// `push_waits_sql`, this still holds after `push_resumes`, while the push runs.
+fn has_waited(c: &Connection, task: &str) -> rusqlite::Result<bool> {
     c.query_row(
         "SELECT EXISTS (SELECT 1
          FROM runs me JOIN runs r ON r.project_id = me.project_id
@@ -95,6 +100,65 @@ pub(crate) fn push_held(c: &Connection, task: &str) -> rusqlite::Result<bool> {
                               THEN json_extract(e.payload_json, '$.command') END
          WHERE me.task_id = ?1)",
         [task],
+        |r| r.get(0),
+    )
+}
+
+/// Issue 1876: whether a push or update of `task`'s branch is `accepted` and may still come to
+/// wait: it has no `push_waits` yet, and its job decides that from what holds when it starts
+/// (push.rs), which the records do not keep. So it may wait while a holder stands, when a branch
+/// has been released since it was accepted (the job may have started before that), and while a
+/// push of another branch is ahead of it and its own branch holds no place yet.
+fn may_wait(c: &Connection, task: &str) -> rusqlite::Result<bool> {
+    // The branch's `accepted` commands: the newest id and the oldest time.
+    let (newest, since): (Option<i64>, Option<String>) = c.query_row(
+        "SELECT max(m.id), min(m.received_at)
+         FROM commands m
+         JOIN runs r ON r.task_id = CASE WHEN json_valid(m.args_json)
+                                         THEN json_extract(m.args_json, '$.task') END
+         JOIN runs me ON me.project_id = r.project_id
+              AND COALESCE(me.branch, 'makiba/' || me.task_id)
+                  = COALESCE(r.branch, 'makiba/' || r.task_id)
+         WHERE me.task_id = ?1 AND m.verb IN ('push', 'update') AND m.status = 'accepted'",
+        [task],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let (Some(newest), Some(since)) = (newest, since) else {
+        return Ok(false);
+    };
+    if holder(c, task)?.is_some() {
+        return Ok(true);
+    }
+    let released: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1
+         FROM runs me JOIN runs r ON r.project_id = me.project_id
+              AND COALESCE(r.branch, 'makiba/' || r.task_id)
+                  <> COALESCE(me.branch, 'makiba/' || me.task_id)
+         JOIN events e ON e.run_id = r.id
+              AND e.kind IN ('pr_merged', 'pr_closed', 'run_closed')
+         WHERE me.task_id = ?1 AND e.occurred_at >= ?2)",
+        [task, &since],
+        |r| r.get(0),
+    )?;
+    if released {
+        return Ok(true);
+    }
+    if recorded_shared(c, task)? {
+        return Ok(false);
+    }
+    // One push of a project runs at a time, oldest first: only an older one can take a place
+    // before this one is judged.
+    c.query_row(
+        "SELECT EXISTS (SELECT 1
+         FROM commands m
+         JOIN runs r ON r.task_id = CASE WHEN json_valid(m.args_json)
+                                         THEN json_extract(m.args_json, '$.task') END
+         JOIN runs me ON me.project_id = r.project_id
+              AND COALESCE(me.branch, 'makiba/' || me.task_id)
+                  <> COALESCE(r.branch, 'makiba/' || r.task_id)
+         WHERE me.task_id = ?1 AND m.verb IN ('push', 'update') AND m.status = 'accepted'
+           AND m.id < ?2)",
+        rusqlite::params![task, newest],
         |r| r.get(0),
     )
 }
