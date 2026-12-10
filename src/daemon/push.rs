@@ -37,6 +37,7 @@ use super::gate;
 use super::pr_open::{self, Commit};
 use super::prepare::Places;
 use super::run_repo;
+use super::serial;
 use crate::db::Result;
 use crate::db::writer::{NewEvent, StateWriter};
 use crate::hooks::git_hook::find;
@@ -116,6 +117,10 @@ struct Before {
     /// Issue 1780: for a fix, `fix_refusal` as read when the job starts. Issue 1640: for a
     /// reported first push, `first_refusal`.
     fix_judged: Option<std::result::Result<String, String>>,
+    /// Issue 1845: another task's branch holds a shared push back (`serial::holder`), and the
+    /// design's files that tell a test commit of a shared task; read when the job starts.
+    held_back: bool,
+    design_files: Vec<String>,
 }
 
 /// Issue 1558: the run's current pull request as read when the job starts, with what the `pr`
@@ -259,6 +264,8 @@ impl Before {
             reported: None,
             fix: false,
             fix_judged: None,
+            held_back: serial::holder(c, task)?.is_some(),
+            design_files: serial::design_files(c, task)?,
         })
     }
 }
@@ -665,6 +672,8 @@ enum Done {
         check: Option<std::result::Result<bool, String>>,
         /// Issue 1575: for a branch that never had a pull request, what GitHub holds for it.
         branch_pr: Option<BranchPr>,
+        /// Issue 1845: whether the head sent is of a task that goes one at a time.
+        shared: bool,
     },
     /// `update`: origin's head of the branch before and after; `base_merge` (a readiness update,
     /// Issue 475): `new` is a merge commit of the base onto the judged head (Issue 1194).
@@ -672,9 +681,19 @@ enum Done {
         old: String,
         new: String,
         base_merge: bool,
+        shared: bool,
     },
+    /// Issue 1845: nothing was sent, the worktree's `head` waits for another task's pull
+    /// request.
+    Waits { head: String },
     /// `update`: nothing to merge or push; origin's head of the branch, and `base_merge` as above.
-    Current { head: String, base_merge: bool },
+    /// `shared` (Issue 1845): whether that head is of a task that goes one at a time; a run of
+    /// this command stopped before its record may have sent it.
+    Current {
+        head: String,
+        base_merge: bool,
+        shared: bool,
+    },
     /// `update`: the merge of the base conflicts in `files`; nothing was merged or pushed. The
     /// command fails, as any `update` that did not do its work.
     Conflict { files: String },
@@ -1135,6 +1154,11 @@ fn work(places: &Places, j: &Job) -> Outcome {
             before_ci(&repo, j, &base, &sent)?;
             first_push(&repo, j, &base, &sent)?;
             approved_changes(&repo, j, &base, &sent)?;
+            // Issue 1845: last of the checks, so that a refusal is told at once.
+            let shared = serial::shared(&repo, &base, &sent, &j.before.design_files)?;
+            if shared && j.before.held_back {
+                return Ok(Done::Waits { head: sent });
+            }
             // Issue 654: whether what is sent is the branch's test commit alone (with `head` or
             // not): the run's fix is then due, and it keeps counting (`belt::FIX_DUE`). A read
             // that fails says no; it never stops the push.
@@ -1157,6 +1181,7 @@ fn work(places: &Places, j: &Job) -> Outcome {
                 test_commit,
                 check,
                 branch_pr,
+                shared,
             })
         }
         Some(base) => update(&repo, j, base, &head).map(|d| judged_merge(&repo, j, base, d)),
@@ -1212,7 +1237,9 @@ fn judged_merge(dir: &Path, j: &Job, base: &str, d: Done) -> Done {
     let Some(r) = &j.readiness else {
         // Issue 1809: the secretary's update, recorded against the head it started from.
         return match d {
-            Done::Updated { old, new, .. } => {
+            Done::Updated {
+                old, new, shared, ..
+            } => {
                 let base_merge = gate::merge_of_base_onto(
                     dir,
                     &format!("refs/remotes/origin/{base}"),
@@ -1223,6 +1250,7 @@ fn judged_merge(dir: &Path, j: &Job, base: &str, d: Done) -> Done {
                     old,
                     new,
                     base_merge,
+                    shared,
                 }
             }
             other => other,
@@ -1232,17 +1260,24 @@ fn judged_merge(dir: &Path, j: &Job, base: &str, d: Done) -> Done {
         gate::merge_of_base_onto(dir, &format!("refs/remotes/origin/{base}"), &r.head, head)
     };
     match d {
-        Done::Updated { old, new, .. } => {
+        Done::Updated {
+            old, new, shared, ..
+        } => {
             let base_merge = merged(&new);
             Done::Updated {
                 old,
                 new,
                 base_merge,
+                shared,
             }
         }
-        Done::Current { head, .. } => {
+        Done::Current { head, shared, .. } => {
             let base_merge = merged(&head);
-            Done::Current { head, base_merge }
+            Done::Current {
+                head,
+                base_merge,
+                shared,
+            }
         }
         other => other,
     }
@@ -1322,8 +1357,8 @@ fn not_reviewed(
 /// not go to origin by makibad's own push, or `None`, all judged on `m`: the review read when the
 /// job started (`first_refusal`) carries to it (`not_reviewed`); a test is placed first wherever
 /// one could cover the change, as under `acceptance` whatever the mode (`lacks_test`); and it
-/// changes nothing under skills/ or roles/, whose tasks go one at a time (Issue 1845), an order
-/// the secretary keeps.
+/// changes nothing under skills/ or roles/, whose tasks go one at a time (Issue 1845,
+/// serial.rs).
 fn not_ready(
     dir: &Path,
     j: &Job,
@@ -1362,7 +1397,7 @@ fn not_ready(
         .map(|p| {
             format!(
                 "it changes {p}: tasks that edit skills/ or roles/ go one at a time (Issue \
-                 1845), an order the secretary keeps"
+                 1845), and makibad pushes no such first head by itself"
             )
         }))
 }
@@ -1577,6 +1612,7 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
         };
         if is_ancestor(dir, head, &old)? && pushed_before(&old)? {
             return Ok(Done::Current {
+                shared: shared_at_origin(dir, j, &old),
                 head: old,
                 base_merge: false,
             });
@@ -1599,6 +1635,7 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
     };
     if new == old {
         return Ok(Done::Current {
+            shared: shared_at_origin(dir, j, &new),
             head: new,
             base_merge: false,
         });
@@ -1610,6 +1647,14 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
     // Issue 1422: the head that goes, the merge included (a base other than the default branch
     // can bring changes of its own).
     approved_changes(dir, j, &judged, &new)?;
+    // Issue 1845.
+    let shared = serial::shared(dir, &judged, &new, &j.before.design_files)?;
+    if shared && j.before.held_back {
+        // Not the merge commit, which no report names: the head it was made from waits.
+        return Ok(Done::Waits {
+            head: head.to_string(),
+        });
+    }
     push_head(dir, &new, &j.branch).map_err(|e| {
         format!("the merged head {new} was not pushed: {e}; nothing changed at origin, update or push again")
     })?;
@@ -1617,7 +1662,21 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
         old,
         new,
         base_merge: false,
+        shared,
     })
+}
+
+/// Issue 1845: `serial::shared` of a head an update found at origin, judged against the default
+/// branch as a head about to go is (`judged_base`), never the update's own base, which may hold
+/// the change. A head that cannot be judged counts as shared: it is at origin, and what it
+/// changes is not known.
+fn shared_at_origin(dir: &Path, j: &Job, head: &str) -> bool {
+    judged_base(dir, j)
+        .and_then(|base| serial::shared(dir, &base, head, &j.before.design_files))
+        .unwrap_or_else(|e| {
+            eprintln!("makibad: update of {}: {e}", j.task);
+            true
+        })
 }
 
 /// What `merge` made: the merge commit, or the files of the conflict.
@@ -1903,6 +1962,17 @@ impl Push {
             {
                 continue;
             }
+            // Issue 1845: a command that waits starts again once no holder stands.
+            if serial::command_waits(w.conn(), j.command)? {
+                if closed(w.conn(), &j.task)? {
+                    end_closed_wait(w, &j)?;
+                    continue;
+                }
+                if serial::holder(w.conn(), &j.task)?.is_some() {
+                    continue;
+                }
+                append_wait(w, &j, "push_resumes", None)?;
+            }
             let default_branch = std::mem::take(&mut j.before.default_branch);
             let (reported, fix) = (j.before.reported, j.before.fix);
             j.before = Before::read(w, &j.task, default_branch)?;
@@ -2138,6 +2208,36 @@ fn record_pushed(
     }
 }
 
+/// Issue 1845: a `push_waits` (with the head not sent) or a `push_resumes` of the command.
+fn append_wait(w: &StateWriter, j: &Job, kind: &str, head: Option<&str>) -> Result<()> {
+    let mut payload = json!({"task_id": j.task, "command": j.command});
+    if let Some(head) = head {
+        payload["head"] = json!(head);
+    }
+    w.append_event(&NewEvent {
+        kind,
+        actor: Some("makibad"),
+        payload: Some(&payload),
+        run_task_id: Some(&j.task),
+        ..Default::default()
+    })?;
+    Ok(())
+}
+
+/// Issue 1845: a command that waits for a run closed meanwhile pushes nothing.
+fn end_closed_wait(w: &StateWriter, j: &Job) -> Result<()> {
+    w.transaction(|w| {
+        w.conn().execute(
+            &format!(
+                "UPDATE commands SET status = 'rejected', finished_at = {NOW}
+                 WHERE id = ?1 AND status = 'accepted'"
+            ),
+            [j.command],
+        )?;
+        append_wait(w, j, "push_resumes", None)
+    })
+}
+
 /// An attempt's id and the text to send; none where the pull request is there already.
 type Made = (i64, Option<(String, String)>);
 
@@ -2146,6 +2246,11 @@ type Made = (i64, Option<(String, String)>);
 /// are returned to be sent.
 fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
     let mut made = None;
+    // Issue 1845: it stays `accepted` and nothing is told.
+    if let Ok(Done::Waits { head }) = outcome {
+        append_wait(w, j, "push_waits", Some(head))?;
+        return Ok(None);
+    }
     w.transaction(|w| {
         let (status, kind) = match outcome {
             Err(_) | Ok(Done::Conflict { .. }) => ("failed", Some("conflict")),
@@ -2163,6 +2268,23 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
             return Ok(());
         }
         let base = j.base.as_deref().unwrap_or_default();
+        // Issue 1845: what holds the others back is read from the record of what is at origin.
+        // Its own kind: `branch_updated` says the branch moved, which a wait's release reads
+        // (`prwatch::wait_released`).
+        if let Ok(Done::Current { head, shared, .. }) = outcome
+            && *shared != serial::recorded_shared(w.conn(), &j.task)?
+        {
+            w.append_event(&NewEvent {
+                kind: "branch_found",
+                actor: Some("makibad"),
+                payload: Some(&json!({
+                    "task_id": j.task, "branch": j.branch, "base": base,
+                    "head": head, "shared": shared,
+                })),
+                run_task_id: Some(&j.task),
+                ..Default::default()
+            })?;
+        }
         // Issue 1642: the notice asks nothing of the secretary, so it waits for another message.
         let mut held = false;
         // Issue 1800: a push's notice asks for a `pr` record unless it is held.
@@ -2173,12 +2295,13 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
                 test_commit,
                 check,
                 branch_pr,
+                shared,
             }) => {
                 w.append_event(&NewEvent {
                     kind: "branch_pushed",
                     actor: Some("makibad"),
                     payload: Some(&json!({"task_id": j.task, "branch": j.branch, "head": head,
-                                          "test_commit": test_commit})),
+                                          "test_commit": test_commit, "shared": shared})),
                     run_task_id: Some(&j.task),
                     ..Default::default()
                 })?;
@@ -2259,13 +2382,14 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
                 old,
                 new,
                 base_merge,
+                shared,
             }) => {
                 w.append_event(&NewEvent {
                     kind: "branch_updated",
                     actor: Some("makibad"),
                     payload: Some(&json!({
                         "task_id": j.task, "branch": j.branch, "base": base,
-                        "old": old, "new": new,
+                        "old": old, "new": new, "shared": shared,
                     })),
                     run_task_id: Some(&j.task),
                     ..Default::default()
@@ -2308,10 +2432,12 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
                     j.branch, j.task
                 )
             }
-            Ok(Done::Current { head, base_merge })
-                if j.readiness
-                    .as_ref()
-                    .is_some_and(|r| !r.head.eq_ignore_ascii_case(head)) =>
+            Ok(Done::Current {
+                head, base_merge, ..
+            }) if j
+                .readiness
+                .as_ref()
+                .is_some_and(|r| !r.head.eq_ignore_ascii_case(head)) =>
             {
                 let record = record_head(w, j, head, *base_merge)?.unwrap_or_default();
                 // Asks for `pr pushed` unless makibad recorded this head itself.
@@ -2385,6 +2511,8 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
                     j.task
                 )
             }
+            // Returned above: a waiting command has not ended.
+            Ok(Done::Waits { .. }) => return Ok(()),
             Err(why) => {
                 eprintln!("makibad: {} of {}: {why}", j.verb, j.task);
                 format!(

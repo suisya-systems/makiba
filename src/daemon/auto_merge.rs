@@ -604,6 +604,13 @@ fn stalled_one(
         .iter()
         .filter(|f| !f.closed && f.pr == pr && f.repo.eq_ignore_ascii_case(repo))
         .collect();
+    // Issue 1845: a push of a run of it waits for another task's pull request; said before an
+    // `update` under way counts as work, since that update is the one that waits.
+    for f in &runs {
+        if let Some(other) = super::serial::waits_for_pr(c, &f.task)? {
+            return Ok(Some(vec![json!({"what": "pr", "number": other})]));
+        }
+    }
     let (mut current, mut held) = (false, false);
     for f in &runs {
         current |=

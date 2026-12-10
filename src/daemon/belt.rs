@@ -127,9 +127,13 @@ pub const WAITING: &str = concat!(
 /// alone until its next done report; after the fix's done it waits for its push and CI, and does
 /// not count, whatever head `pr` records later. The done report is read from its message, which
 /// `report` writes before the belt fills.
-pub const FIX_DUE: &str = "(r.status = 'review'
+pub const FIX_DUE: &str = concat!(
+    "(r.status = 'review'
   AND (SELECT fl.kind FROM run_launch fl WHERE fl.run_id = r.id ORDER BY fl.id DESC LIMIT 1)
       = 'code'
+  AND NOT ",
+    super::serial::push_waits_sql!("r.id", ""),
+    "
   AND (
     (NOT EXISTS (SELECT 1 FROM events fp WHERE fp.run_id = r.id
                  AND fp.kind IN ('branch_pushed', 'pr_opened', 'fix_pushed'))
@@ -145,7 +149,8 @@ pub const FIX_DUE: &str = "(r.status = 'review'
                                AND fc.status = 'done'
                                AND json_extract(fc.args_json, '$.task') = r.task_id
                                AND json_extract(fc.args_json, '$.head')
-                                   = json_extract(fp.payload_json, '$.head'))))))";
+                                   = json_extract(fp.payload_json, '$.head'))))))"
+);
 
 /// `chain`: the range `?1` and every range it replaced (each `ended` `replaced`). Their runs stay
 /// theirs (where a run came from), and count for the range that replaced them. A range replaced
@@ -5378,6 +5383,15 @@ fn run_item(c: &Connection, issue: i64, task: &str) -> rusqlite::Result<Option<V
         if status == "parked" {
             it["stage"] = json!("parked");
         }
+    } else if status == "review"
+        && let Some(pr) = super::serial::waits_for_pr(c, task)?
+    {
+        // Issue 1845: its push waits for the other task's pull request.
+        it["place"] = json!("review");
+        if let Some(at) = newest_event_at(c, run, "run_in_review")? {
+            it["since"] = json!(at);
+        }
+        it["stage"] = json!(format!("waits_landing #{pr}"));
     } else if landing && let Some(wait) = &open_wait {
         it["place"] = json!("review");
         // In review since its newest design report (spec 5.8: it waits from there).
