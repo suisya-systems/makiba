@@ -1587,6 +1587,12 @@ pub fn run_offering(
                           "project": p, "value": value, "expect": had});
         let _ = match door("config", args) {
             Ok(_) => writeln!(out, "Applied {k}."),
+            // The door may have set it before its answer was lost: not known.
+            Err((ErrorKind::Unavailable | ErrorKind::Internal, e)) => writeln!(
+                out,
+                "Not known whether {k} was applied: {}. Run makiba config get required_checks --project {p} to see it.",
+                shown(&e)
+            ),
             Err((kind, e)) => writeln!(
                 out,
                 "Not applied {k}: {}: {}. Nothing else changed by it.",
