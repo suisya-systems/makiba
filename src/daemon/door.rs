@@ -2798,7 +2798,47 @@ fn answer(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
         super::park::unpark(w, task, "answer", json!(q.id)).map_err(internal)?;
     }
     let id = store_message(w, actor, &q.to, "message", q.task.as_deref(), &q.body)?;
+    auto_mode_withheld(w, &q, id).map_err(internal)?;
     q.answered(w, actor, role, id)
+}
+
+/// Issue 1855, in the caller's transaction: a yes to try a step auto mode refused once more, sent
+/// to the worker as message `message`, is marked `retry_of` (its entry) on its `message_sent`. The
+/// yes to ending the task fails each such message of the task's worker not yet delivered, so that
+/// neither a push nor `inbox` gives it after that yes.
+fn auto_mode_withheld(w: &StateWriter, q: &Question, message: i64) -> rusqlite::Result<()> {
+    let Some(task) = q.task.as_deref() else {
+        return Ok(());
+    };
+    if q.answer != "yes" || !auto_mode_entry(w.conn(), q.id)? {
+        return Ok(());
+    }
+    let worker = worker_agent_id(task);
+    if q.to == worker {
+        w.conn().execute(
+            "UPDATE events SET payload_json = json_set(payload_json, '$.retry_of', ?2)
+             WHERE id = (SELECT event_id FROM messages WHERE id = ?1)",
+            params![message, q.id],
+        )?;
+        return Ok(());
+    }
+    let ends: bool = w.conn().query_row(
+        "SELECT coalesce(json_extract(context_json, '$.again') = 1, 0) FROM pending WHERE id = ?1",
+        [q.id],
+        |r| r.get(0),
+    )?;
+    if ends {
+        w.conn().execute(
+            "UPDATE event_deliveries SET status = 'failed',
+               last_error = 'the person said yes to ending the task'
+             WHERE status = 'pending' AND recipient = ?1
+               AND source_event_id IN (
+                 SELECT id FROM events WHERE kind = 'message_sent'
+                   AND json_extract(payload_json, '$.retry_of') IS NOT NULL)",
+            [worker],
+        )?;
+    }
+    Ok(())
 }
 
 /// What the answer of a prompt read before its reservation: the entry, its episode and the key.
