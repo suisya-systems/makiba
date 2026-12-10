@@ -1328,6 +1328,32 @@ fn open_pull(
             "making branch {SETUP_BRANCH}: {e}. If the branch is there, delete branch {SETUP_BRANCH} on GitHub, then run makiba setup again"
         )
     })?;
+    // Diff review round 3: a write GitHub refuses after the branch was made (the default branch
+    // moved between the reads) removes the branch again, so the next setup can make it.
+    let written = write_and_open(gh, repo, branch, files).map_err(|e| {
+        let path = format!("repos/{repo}/git/refs/heads/{SETUP_BRANCH}");
+        match api(&["api", "-X", "DELETE", &path]) {
+            Ok(_) => format!(
+                "{e}. The branch {SETUP_BRANCH} is removed again: run makiba setup again"
+            ),
+            Err(d) => format!(
+                "{e}. Removing branch {SETUP_BRANCH} failed too ({d}): delete branch {SETUP_BRANCH} on GitHub, then run makiba setup again"
+            ),
+        }
+    })?;
+    let pr = json("opening the pull request", written)?;
+    Ok(pr["html_url"].as_str().unwrap_or_default().to_string())
+}
+
+/// Write `files` on [`SETUP_BRANCH`] and open the pull request into `branch`: GitHub's answer to
+/// the opening, or the step that failed and why.
+fn write_and_open(
+    gh: &str,
+    repo: &str,
+    branch: &str,
+    files: &[PullFile],
+) -> Result<String, String> {
+    let api = |args: &[&str]| run_gh(gh, args, &AtomicBool::new(false)).map_err(gh_error);
     for f in files {
         let message = format!("makiba setup: add {}", f.words);
         let mut args = vec![
@@ -1356,7 +1382,7 @@ fn open_pull(
     let body = format!(
         "makiba setup {repo} opened this pull request: it adds {words}.\n\nmakiba never merges it and never asks for it: land it when you want it."
     );
-    let pr = api(&[
+    api(&[
         "api",
         "-X",
         "POST",
@@ -1370,9 +1396,7 @@ fn open_pull(
         &format!("body={body}"),
         &format!("repos/{repo}/pulls"),
     ])
-    .map_err(|e| format!("opening the pull request: {e}"))?;
-    let pr = json("opening the pull request", pr)?;
-    Ok(pr["html_url"].as_str().unwrap_or_default().to_string())
+    .map_err(|e| format!("opening the pull request: {e}"))
 }
 
 /// [`run`], and with `offer` the pull request of Issue 1869 as the last item, opened after the
