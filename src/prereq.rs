@@ -154,7 +154,9 @@ pub fn install_line(family: Family, programs: &[&str]) -> String {
     }
     let pkgs = pkgs.join(" ");
     match family {
-        Family::Debian { .. } => format!("sudo apt-get install -y {pkgs}"),
+        Family::Debian { .. } => {
+            format!("sudo apt-get update && sudo apt-get install -y {pkgs}")
+        }
         Family::Fedora => format!("sudo dnf install -y {pkgs}"),
         Family::Arch => format!("sudo pacman -S --needed {pkgs}"),
         Family::Mac => format!("brew install {pkgs}"),
@@ -771,7 +773,7 @@ mod tests {
         let deb = Family::Debian { ubuntu: false };
         assert_eq!(
             install_line(deb, &all),
-            "sudo apt-get install -y gh openssh-client python3 bubblewrap socat coreutils"
+            "sudo apt-get update && sudo apt-get install -y gh openssh-client python3 bubblewrap socat coreutils"
         );
         assert_eq!(
             install_line(Family::Fedora, &all),
@@ -789,7 +791,10 @@ mod tests {
             install_line(Family::Other, &["curl", "bwrap"]),
             "install curl bubblewrap with your system's package manager"
         );
-        assert_eq!(git_line(deb), "sudo apt-get install -y git");
+        assert_eq!(
+            git_line(deb),
+            "sudo apt-get update && sudo apt-get install -y git"
+        );
         assert!(git_line(Family::Debian { ubuntu: true }).contains("ppa:git-core/ppa"));
     }
 
