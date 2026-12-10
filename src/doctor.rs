@@ -205,6 +205,8 @@ fn requirements(r: &mut Report) {
                 let vals = [url.clone(), ("x", dir.display().to_string())];
                 r.wrong("runtime_open", "runtime", &vals);
             }
+            // `up`'s own items (`prereq::add_identity`): `problems` never holds them.
+            Problem::Identity { .. } | Problem::IdentityRefused(_) => {}
         }
     }
 }
