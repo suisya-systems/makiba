@@ -596,3 +596,133 @@ fn a_command_left_accepted_after_its_push_ends_done_on_the_next_start() {
         1
     );
 }
+
+// Issue 1873: a done report that also names the base in full, after the test commit.
+
+/// The head of the run's worktree: before the worker's first commit, the base.
+fn head_of(o: &Org) -> String {
+    git(&o.worktree, &["rev-parse", "HEAD"])
+}
+
+/// The report's text: the test commit first, then the base in full.
+fn naming_the_base(test: &str, base: &str) -> String {
+    format!("test commit {test}: fails without the change. Started from {base}.")
+}
+
+/// Push `head` from the worktree to the run's branch at `remote`, as a push of makibad's that
+/// reached it before makibad stopped.
+fn push_to(o: &Org, remote: &Path, head: &str) {
+    let to = format!("{head}:refs/heads/{}", o.branch);
+    git(&o.worktree, &["push", "-q", &remote.to_string_lossy(), &to]);
+}
+
+/// A second bare repository that the project's clone pushes to, while it fetches from `o.origin`.
+fn push_destination(o: &Org) -> PathBuf {
+    let bare = root().join(format!("push-{}.git", o.name));
+    git(root(), &["init", "-q", "--bare", &bare.to_string_lossy()]);
+    git(
+        &root().join("repos").join(&o.name),
+        &[
+            "config",
+            &format!("url.{}.pushInsteadOf", bare.display()),
+            &format!("https://github.com/{}", o.repo),
+        ],
+    );
+    bare
+}
+
+/// The run's branch in the bare repository `remote`, if it is there.
+fn branch_at(o: &Org, remote: &Path) -> Option<String> {
+    let full = format!("refs/heads/{}", o.branch);
+    let refs = git(
+        root(),
+        &["ls-remote", "--heads", &remote.to_string_lossy(), &full],
+    );
+    refs.split_whitespace().next().map(str::to_string)
+}
+
+/// makibad's own push of `o`'s report is handed back, and nothing reaches origin.
+fn assert_handed_back(o: &mut Org) {
+    o.start();
+    assert_eq!(o.own_push_ended(), "rejected");
+    assert_eq!(o.at_origin(), None, "nothing goes to origin");
+    assert_eq!(o.posts(), 0);
+}
+
+#[test]
+fn a_report_that_names_the_base_after_its_test_commit_pushes_the_test_commit() {
+    let mut o = org("namesbase");
+    let base = head_of(&o);
+    let head = o.test_commit();
+    o.opens_at(&head);
+    o.report_done(&naming_the_base(&head, &base));
+    o.start();
+    assert_eq!(o.own_push_ended(), "done");
+    o.wait_recorded();
+    o.assert_pushed_by_makibad(&head);
+}
+
+#[test]
+fn a_report_that_names_the_base_ends_done_after_its_push_reached_the_push_destination() {
+    let mut o = org("basereplay");
+    let destination = push_destination(&o);
+    let base = head_of(&o);
+    let head = o.test_commit();
+    o.report_done(&naming_the_base(&head, &base));
+    push_to(&o, &destination, &head);
+    o.commit("The change");
+    o.start();
+    assert_eq!(o.own_push_ended(), "done");
+    assert_eq!(branch_at(&o, &destination), Some(head.clone()));
+    assert_eq!(
+        o.count(&format!(
+            "SELECT count(*) FROM events WHERE kind = 'branch_pushed'
+               AND json_extract(payload_json, '$.head') = '{head}'"
+        )),
+        1
+    );
+}
+
+#[test]
+fn a_test_commit_at_the_fetch_origin_alone_is_not_taken_for_a_push_that_ran() {
+    let mut o = org("fetchonly");
+    let destination = push_destination(&o);
+    let base = head_of(&o);
+    let head = o.test_commit();
+    o.report_done(&naming_the_base(&head, &base));
+    push_to(&o, &o.origin, &head);
+    o.commit("The change");
+    o.start();
+    assert_eq!(o.own_push_ended(), "rejected");
+    assert_eq!(branch_at(&o, &destination), None);
+}
+
+#[test]
+fn a_commit_before_the_test_commit_does_not_go_on_a_report_that_names_the_base() {
+    let mut o = org("beforetest");
+    let base = head_of(&o);
+    o.commit("A change before the test");
+    let head = o.test_commit();
+    o.report_done(&naming_the_base(&head, &base));
+    assert_handed_back(&mut o);
+}
+
+#[test]
+fn a_branch_past_its_test_commit_is_handed_back_on_a_report_that_names_the_base() {
+    let mut o = org("pastbase");
+    let base = head_of(&o);
+    let head = o.test_commit();
+    o.commit("The change");
+    o.report_done(&naming_the_base(&head, &base));
+    assert_handed_back(&mut o);
+}
+
+#[test]
+fn a_named_head_that_is_not_on_the_base_does_not_stand_for_the_test_commit() {
+    let mut o = org("otherhead");
+    let head = o.test_commit();
+    let other = o.commit("A commit the branch no longer holds");
+    git(&o.worktree, &["reset", "-q", "--hard", &head]);
+    o.report_done(&format!("test commit {head}, once at {other}."));
+    assert_handed_back(&mut o);
+}
