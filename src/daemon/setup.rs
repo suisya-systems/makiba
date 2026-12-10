@@ -1096,7 +1096,8 @@ const TRUST_HEADER: &str = "# makiba always asks the person about a design that 
                             # One path on each line; a folder ends with /\n";
 
 /// The top-most folders of `files` (each ending `/`) whose last name is one of
-/// [`TEST_FOLDER_NAMES`], sorted, none inside another, each a plain path.
+/// [`TEST_FOLDER_NAMES`], sorted, none inside another, each a plain path that the trust list
+/// reads as a path: one starting with `#` would read as a comment and protect nothing.
 fn test_folders(files: &[&str]) -> Vec<String> {
     let mut found = BTreeSet::new();
     for f in files {
@@ -1111,7 +1112,7 @@ fn test_folders(files: &[&str]) -> Vec<String> {
     }
     found
         .into_iter()
-        .filter(|f| super::design_approval::plain(f))
+        .filter(|f| super::design_approval::plain(f) && !f.starts_with('#'))
         .collect()
 }
 
