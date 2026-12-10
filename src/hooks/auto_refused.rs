@@ -45,10 +45,14 @@ fn keep(payload: &Value, who: Option<&str>) -> Result<(), String> {
     if id.is_empty() || tool.is_empty() {
         return Err("no tool call is named".into());
     }
-    // The whole step (Issue 1496): a Bash command, else the tool's input.
+    // The whole step (Issue 1496): a Bash command, to its last character (Issue 1855: a final
+    // newline is kept), else the tool's input.
     let mut step = String::new();
     if tool == "Bash" {
-        step = super::command(payload);
+        step = payload["tool_input"]["command"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
     }
     if step.is_empty() {
         step = payload["tool_input"].to_string();

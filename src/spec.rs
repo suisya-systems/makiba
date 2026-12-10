@@ -337,6 +337,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.repo",
     "$.request",
     "$.restart",
+    "$.retry_of",
     "$.result",
     "$.review.state",
     "$.review_round_asked",
