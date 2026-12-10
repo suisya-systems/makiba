@@ -98,3 +98,32 @@ fn the_persons_own_add_is_not_refused_for_a_stop() {
     );
     o.add(&o.person, "May it be built?", design).unwrap();
 }
+
+#[test]
+fn a_stop_line_alone_does_not_join_decisions_of_different_kinds() {
+    let diff = json!({"stop_line": "budget", "review_rounds": 6});
+    for (first, second) in [
+        (
+            diff.clone(),
+            json!({"stop_line": "budget", "review_rounds": 4, "review_kind": "design"}),
+        ),
+        (
+            json!({"stop_line": "budget"}),
+            json!({"stop_line": "budget", "stop_kind": "design"}),
+        ),
+        (
+            json!({"stop_line": "budget", "stop_kind": "design"}),
+            json!({"stop_line": "budget"}),
+        ),
+    ] {
+        let o = Org::new();
+        let a = o.added(&o.secretary, "Question 6 or 4 design rounds, first?", first);
+        o.escalate(a).unwrap();
+        let b = o.added(
+            &o.secretary,
+            "Question 6 or 4 design rounds, second?",
+            second,
+        );
+        o.escalate(b).unwrap();
+    }
+}

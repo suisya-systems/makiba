@@ -1806,7 +1806,10 @@ fn asked_already(
                       (?2 AND json_extract(p.context_json, '$.kind') = 'design')
                       OR (?3 AND json_extract(p.context_json, '$.review_rounds') IS NOT NULL
                           AND coalesce(json_extract(p.context_json, '$.review_kind'), 'diff') = ?5)
-                      OR (?4 != 'own' AND json_extract(p.context_json, '$.asks_line') = ?4), 0)
+                      OR (?4 != 'own' AND json_extract(p.context_json, '$.asks_line') = ?4
+                          AND NOT ?2 AND coalesce(json_extract(p.context_json, '$.kind'), '') != 'design'
+                          AND NOT (?3 AND json_extract(p.context_json, '$.review_rounds') IS NOT NULL
+                                   AND coalesce(json_extract(p.context_json, '$.review_kind'), 'diff') != ?5)), 0)
                END
              ORDER BY p.id LIMIT 1",
             params![
