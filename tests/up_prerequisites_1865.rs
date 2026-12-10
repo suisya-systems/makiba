@@ -314,6 +314,12 @@ fn a_machine_with_nothing_missing_gets_no_list_and_up_runs_to_its_end() {
     h.program("bwrap", "exit 0");
     h.program("socat", "exit 0");
     make_key(&h.path("config/makiba/approval.key"));
+    // Issue 1894: a git author identity is one of the things not missing.
+    fs::write(
+        h.path("home/.gitconfig"),
+        "[user]\n\tname = Test\n\temail = test@example.com\n",
+    )
+    .unwrap();
     let state = h.path("state/makiba");
     fs::create_dir_all(&state).unwrap();
     let lock = OpenOptions::new()
