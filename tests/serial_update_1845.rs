@@ -501,3 +501,70 @@ fn a_pushed_merge_found_after_a_restart_holds_the_others() {
 fn a_pushed_head_found_after_a_restart_holds_the_others() {
     recovered("recoveredhead", false);
 }
+
+#[test]
+fn a_removal_found_after_a_restart_releases_the_others() {
+    let mut o = org("recoveredremoval");
+    let (a, b) = (o.task("a"), o.task("b"));
+    skill(&a, "a");
+    skill(&b, "b");
+    o.start();
+    o.push(&b);
+    std::fs::remove_file(b.worktree.join("skills/b/SKILL.md")).unwrap();
+    git(&b.worktree, &["add", "-A", "skills"]);
+    code(&b);
+    let origin = o.origin.to_string_lossy().into_owned();
+    let to = format!("HEAD:refs/heads/makiba/{}", b.id);
+    git(&b.worktree, &["push", "-q", &origin, &to]);
+    let update = o.ask(&b, "update");
+    assert_eq!(o.ended(update), "done");
+    o.push(&a);
+}
+
+#[test]
+fn a_recovered_update_from_another_base_is_judged_against_the_default_branch() {
+    let mut o = org("recoveredbase");
+    let (a, b) = (o.task("a"), o.task("b"));
+    skill(&a, "a");
+    code(&b);
+    // Another base that holds a skill the default branch does not.
+    let clone = root().join("repos").join(&o.name);
+    git(&clone, &["checkout", "-q", "-b", "side"]);
+    commit_in(&clone, "side", &[("skills/side/SKILL.md", "side\n")]);
+    git(&clone, &["push", "-q", "origin", "side"]);
+    git(&clone, &["checkout", "-q", "main"]);
+    let origin = o.origin.to_string_lossy().into_owned();
+    git(&b.worktree, &["fetch", "-q", &origin, "side"]);
+    let at = head(&b);
+    let tree = git(
+        &b.worktree,
+        &["merge-tree", "--write-tree", &at, "FETCH_HEAD"],
+    );
+    let sent = git(
+        &b.worktree,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &at,
+            "-p",
+            "FETCH_HEAD",
+            "-m",
+            "Merge origin/side",
+        ],
+    );
+    let to = format!("{sent}:refs/heads/makiba/{}", b.id);
+    git(&b.worktree, &["push", "-q", &origin, &to]);
+    o.start();
+    let r = o.door.handle(
+        Some(&o.secretary),
+        "update",
+        json!({"task": b.id, "base": "side"}),
+        None,
+        true,
+    );
+    assert!(r.is_ok(), "update: {r:?}");
+    let update = o.count("SELECT max(id) FROM commands");
+    assert_eq!(o.ended(update), "done");
+    o.waits(&a, "push");
+}

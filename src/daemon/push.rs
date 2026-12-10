@@ -687,12 +687,12 @@ enum Done {
     /// request.
     Waits { head: String },
     /// `update`: nothing to merge or push; origin's head of the branch, and `base_merge` as above.
-    /// `shared` (Issue 1845): that head is of a task that goes one at a time; a run of this
-    /// command stopped before its record may have sent it, so it is recorded.
+    /// `shared` (Issue 1845): whether that head is of a task that goes one at a time (`None`:
+    /// not read); a run of this command stopped before its record may have sent it.
     Current {
         head: String,
         base_merge: bool,
-        shared: bool,
+        shared: Option<bool>,
     },
     /// `update`: the merge of the base conflicts in `files`; nothing was merged or pushed. The
     /// command fails, as any `update` that did not do its work.
@@ -1612,7 +1612,7 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
         };
         if is_ancestor(dir, head, &old)? && pushed_before(&old)? {
             return Ok(Done::Current {
-                shared: serial::shared(dir, &base_id, &old, &j.before.design_files)?,
+                shared: shared_at_origin(dir, j, &old),
                 head: old,
                 base_merge: false,
             });
@@ -1635,7 +1635,7 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
     };
     if new == old {
         return Ok(Done::Current {
-            shared: serial::shared(dir, &base_id, &new, &j.before.design_files)?,
+            shared: shared_at_origin(dir, j, &new),
             head: new,
             base_merge: false,
         });
@@ -1664,6 +1664,16 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
         base_merge: false,
         shared,
     })
+}
+
+/// Issue 1845: `serial::shared` of a head an update found at origin, judged against the default
+/// branch as a head about to go is (`judged_base`), never the update's own base, which may hold
+/// the change. `None`: it cannot be read, and nothing is recorded.
+fn shared_at_origin(dir: &Path, j: &Job, head: &str) -> Option<bool> {
+    judged_base(dir, j)
+        .and_then(|base| serial::shared(dir, &base, head, &j.before.design_files))
+        .map_err(|e| eprintln!("makibad: update of {}: {e}", j.task))
+        .ok()
 }
 
 /// What `merge` made: the merge commit, or the files of the conflict.
@@ -2257,15 +2267,18 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
         let base = j.base.as_deref().unwrap_or_default();
         // Issue 1845: what holds the others back is read from the record of what is at origin.
         if let Ok(Done::Current {
-            head, shared: true, ..
+            head,
+            shared: Some(shared),
+            ..
         }) = outcome
+            && *shared != serial::recorded_shared(w.conn(), &j.task)?
         {
             w.append_event(&NewEvent {
                 kind: "branch_updated",
                 actor: Some("makibad"),
                 payload: Some(&json!({
                     "task_id": j.task, "branch": j.branch, "base": base,
-                    "old": head, "new": head, "shared": true,
+                    "old": head, "new": head, "shared": shared,
                 })),
                 run_task_id: Some(&j.task),
                 ..Default::default()

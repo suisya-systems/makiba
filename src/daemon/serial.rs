@@ -59,6 +59,26 @@ pub(crate) fn command_waits(c: &Connection, command: i64) -> rusqlite::Result<bo
     Ok(newest.as_deref() == Some("push_waits"))
 }
 
+/// The newest `shared` the records of `task`'s branch say; false where none does.
+pub(crate) fn recorded_shared(c: &Connection, task: &str) -> rusqlite::Result<bool> {
+    let newest: Option<bool> = c
+        .query_row(
+            "SELECT json_extract(e.payload_json, '$.shared')
+             FROM runs me JOIN runs r ON r.project_id = me.project_id
+                  AND COALESCE(r.branch, 'makiba/' || r.task_id)
+                      = COALESCE(me.branch, 'makiba/' || me.task_id)
+             JOIN events e ON e.run_id = r.id
+             WHERE me.task_id = ?1 AND e.kind IN ('branch_pushed', 'branch_updated')
+               AND json_valid(e.payload_json)
+               AND json_extract(e.payload_json, '$.shared') IS NOT NULL
+             ORDER BY e.id DESC LIMIT 1",
+            [task],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(newest == Some(true))
+}
+
 /// Whether `path` is of a folder whose tasks go one at a time.
 fn of_shared_folder(path: &str) -> bool {
     path.starts_with("skills/") || path.starts_with("roles/")
