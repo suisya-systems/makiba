@@ -113,7 +113,8 @@ struct Before {
     reported: Option<i64>,
     /// Issue 1780: that push is of a fix of the run's open pull request.
     fix: bool,
-    /// Issue 1780: for a fix, `fix_refusal` as read when the job starts.
+    /// Issue 1780: for a fix, `fix_refusal` as read when the job starts. Issue 1640: for a
+    /// reported first push, `first_refusal`.
     fix_judged: Option<std::result::Result<String, String>>,
 }
 
@@ -310,6 +311,22 @@ pub(crate) fn fix_refusal(
     Ok(Ok(head))
 }
 
+/// Issue 1640: whether a first head a worker reported done that is not the branch's test commit
+/// alone may go to origin by makibad's own push, as `fix_refusal` judges a fix, and also no kept
+/// hold of the task stands (`auto_merge::kept_hold`: the secretary's or the person's).
+pub(crate) fn first_refusal(
+    c: &rusqlite::Connection,
+    task: &str,
+) -> Result<std::result::Result<String, String>> {
+    if let Some(id) = super::auto_merge::kept_hold(c, task)? {
+        return Ok(Err(format!(
+            "a hold of the task stands (event {id}), and makibad pushes no head of a held task \
+             itself"
+        )));
+    }
+    fix_refusal(c, task)
+}
+
 /// Issue 337 (line L-K13): why the test commit of `task` may not be committed or pushed yet, or
 /// `None`. A task needs the person's approval of its design when its `delegate_sent` carries
 /// `design_first` (the secretary's `dispatch`, or a range proposed with it); the approval is a
@@ -504,17 +521,33 @@ fn first_push(dir: &Path, j: &Job, base: &str, sent: &str) -> std::result::Resul
 /// and changes a file a test could cover (not a document, a test, `.github/` or a manifest), and
 /// is not a refactor-only change its diff review checked.
 fn untested(dir: &Path, j: &Job, base: &str, sent: &str) -> Option<String> {
+    lacks_test(dir, j, base, sent, j.before.acceptance)
+        .ok()
+        .flatten()
+}
+
+/// `untested`'s question, with the mode given (`acceptance`) and a read that fails returned as
+/// such. Issue 1640: makibad's own push of a reported first head asks it as under `acceptance`
+/// whatever the mode, and a read that fails refuses that push.
+fn lacks_test(
+    dir: &Path,
+    j: &Job,
+    base: &str,
+    sent: &str,
+    acceptance: bool,
+) -> std::result::Result<Option<String>, String> {
     let mend = "the order cannot be mended once it is pushed: send the worker back to the section \
                 Test first of its rules";
-    if let Some((m, _)) = gate::find_manifest(dir, base, sent).ok()? {
-        let e = gate::check_first(dir, &m, base, sent).err()?;
-        return Some(format!("{}, and {mend}.", e.0));
+    if let Some((m, _)) = gate::find_manifest(dir, base, sent).map_err(|e| e.0)? {
+        return Ok(gate::check_first(dir, &m, base, sent)
+            .err()
+            .map(|e| format!("{}, and {mend}.", e.0)));
     }
-    if !j.before.acceptance {
-        return None;
+    if !acceptance {
+        return Ok(None);
     }
-    let file = gate::own_paths(dir, base, sent)
-        .ok()?
+    let Some(file) = gate::own_paths(dir, base, sent)
+        .map_err(|e| e.0)?
         .into_iter()
         .find(|p| {
             let name = p.rsplit('/').next().unwrap_or(p);
@@ -523,7 +556,10 @@ fn untested(dir: &Path, j: &Job, base: &str, sent: &str) -> Option<String> {
                     .iter()
                     .any(|d| p.starts_with(d))
                 || MANIFESTS.contains(&name))
-        })?;
+        })
+    else {
+        return Ok(None);
+    };
     // The head the review read, or one past it by clean merges of the base alone, as the gate
     // carries a review.
     let reviewed = j.before.refactor_reviewed.as_deref().is_some_and(|read| {
@@ -534,15 +570,15 @@ fn untested(dir: &Path, j: &Job, base: &str, sent: &str) -> Option<String> {
         && gate::refactor_declared(dir, base, sent).is_some()
         && gate::leaves_github(dir, base, sent)
     {
-        return None;
+        return Ok(None);
     }
-    Some(format!(
+    Ok(Some(format!(
         "the branch declares no acceptance test ({}) and changes {file}, which a test could cover, \
          so the merge gate would not land it by itself, and {mend}, which also says what a change \
          that alters no behaviour carries instead. If no test of the change can fail first, tell \
          the person.",
         gate::TRAILER
-    ))
+    )))
 }
 
 /// Whether a workflow at `base` runs on pull requests (`on_pull_request`).
@@ -1079,10 +1115,14 @@ fn work(places: &Places, j: &Job) -> Outcome {
                     m.clone()
                 }
                 Some(m) if j.before.reported.is_some() => {
-                    if let Some(why) = not_test_commit(&repo, &base, &head, m)? {
+                    // Issue 1640: a head that is not the test commit alone goes when the records
+                    // let it.
+                    if let Some(not) = not_test_commit(&repo, &base, &head, m)?
+                        && let Some(why) = not_ready(&repo, j, &base, &head, m)?
+                    {
                         return Ok(Done::NotPushed {
                             head: m.clone(),
-                            why,
+                            why: format!("{not}, and {why}"),
                         });
                     }
                     m.clone()
@@ -1276,6 +1316,55 @@ fn not_reviewed(
             others.join(", ")
         )
     }))
+}
+
+/// Issue 1640: why the first head `m` a done report names, not the branch's test commit alone, may
+/// not go to origin by makibad's own push, or `None`, all judged on `m`: the review read when the
+/// job started (`first_refusal`) carries to it (`not_reviewed`); a test is placed first wherever
+/// one could cover the change, as under `acceptance` whatever the mode (`lacks_test`); and it
+/// changes nothing under skills/ or roles/, whose tasks go one at a time (Issue 1845), an order
+/// the secretary keeps.
+fn not_ready(
+    dir: &Path,
+    j: &Job,
+    base: &str,
+    head: &str,
+    m: &str,
+) -> std::result::Result<Option<String>, String> {
+    let reviewed = match &j.before.fix_judged {
+        Some(Ok(reviewed)) => reviewed,
+        Some(Err(why)) => return Ok(Some(why.clone())),
+        None => {
+            return Ok(Some(
+                "its review was not judged when the push started".into(),
+            ));
+        }
+    };
+    if let Some(why) = not_reviewed(dir, base, head, m, reviewed)? {
+        return Ok(Some(why));
+    }
+    match lacks_test(dir, j, base, m, true) {
+        Ok(None) => {}
+        Ok(Some(why)) => return Ok(Some(why)),
+        Err(e) => {
+            return Ok(Some(format!(
+                "whether a test is placed first cannot be read ({e})"
+            )));
+        }
+    }
+    let paths = match gate::own_paths(dir, base, m) {
+        Ok(p) => p,
+        Err(e) => return Ok(Some(format!("its changed files cannot be read ({})", e.0))),
+    };
+    Ok(paths
+        .iter()
+        .find(|p| p.starts_with("skills/") || p.starts_with("roles/"))
+        .map(|p| {
+            format!(
+                "it changes {p}: tasks that edit skills/ or roles/ go one at a time (Issue \
+                 1845), an order the secretary keeps"
+            )
+        }))
 }
 
 /// The commit first, so no branch name can read as a force (`+`). Scanned first (Issue 231); no
@@ -1831,6 +1920,10 @@ impl Push {
                     ),
                     Some(_) => fix_refusal(w.conn(), &j.task)?,
                 });
+            } else if reported.is_some() {
+                // Issue 1640: a first head that is not the test commit alone is judged as a fix
+                // is, and a hold of the task stops it.
+                j.before.fix_judged = Some(first_refusal(w.conn(), &j.task)?);
             }
             self.running.insert(j.command);
             if let Some(wt) = &j.worktree {
@@ -2110,6 +2203,17 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
                                 .map(|(id, text)| (id, if exists { None } else { Some(text) }));
                             match made {
                                 // Issue 1768: a push no one asked for is told, asking nothing.
+                                // Issue 1640: a reviewed head that is not the test commit.
+                                Some(_) if j.before.reported.is_some() && !*test_commit => {
+                                    held = true;
+                                    format!(
+                                        "makibad pushed the head {head} of {} on its done report \
+                                         (its diff review passed with no blocker and no major) \
+                                         and opens and records its pull request itself; nothing \
+                                         is asked of you.",
+                                        j.task
+                                    )
+                                }
                                 Some(_) if j.before.reported.is_some() => {
                                     held = true;
                                     format!(
