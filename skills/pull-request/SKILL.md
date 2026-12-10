@@ -51,7 +51,7 @@ For a pull request it follows, `makibad` judges whether the head is ready for th
 - **"... can be queued: ..."**: the one ready signal of that head. `makibad` asks for the merge itself.
 - **"makibad is updating ..."** or **"... is held from the merge queue ..."**: do not ask for the merge of that head and do not call update. Wait for the next notices; on a conflict `makibad` tells the worker, and its done report is dealt with as in step 3.
 - **"makibad cannot judge ..."**: judge it by hand by the rule and tell the person what you found, with the link.
-- **"makibad took ... out of the merge queue ..."**: call update only once the notice that its wait has ended asks you to.
+- **"makibad took ... out of the merge queue ..."**: do not queue it and do not call update: when its wait ends, makibad updates the branch itself. For a run with no code worktree, the notice that the wait has ended says what to do.
 - **"makibad could not take ... out of the merge queue"**: tell the person, who takes it out on GitHub.
 
 ## An acceptance approval notice

@@ -9959,23 +9959,36 @@ pub(super) fn merge_dequeued_unmergeable(
         run_task_id: Some(task),
         ..Default::default()
     })?;
-    let then = if ahead.is_empty() {
-        format!(
-            "It has no entry ahead of it; once GitHub shows it out of the queue, makibad tells you to update the branch with {base}"
+    // Issue 1807: with a code worktree, makibad updates the branch itself when the wait ends.
+    let itself = super::prwatch::run_base(w.conn(), task)?.is_some_and(|(_, wt)| wt);
+    let (act, rest) = if itself {
+        (
+            format!("makibad updates the branch with {base} itself"),
+            "Do not queue it or call update meanwhile.",
         )
+    } else {
+        (
+            format!("tells you to update the branch with {base}"),
+            "makibad does not update it itself. Do not queue it meanwhile.",
+        )
+    };
+    let then = if ahead.is_empty() {
+        let who = if itself { "" } else { "makibad " };
+        format!("It has no entry ahead of it; once GitHub shows it out of the queue, {who}{act}")
     } else {
         let named: Vec<String> = ahead.iter().map(|n| format!("#{n}")).collect();
         format!(
-            "It waits for {} to land or leave the queue, then tells you to update the branch with {base}",
+            "It waits for {} to land or leave the queue, then {act}",
             named.join(", ")
         )
     };
+    let sep = if itself { "." } else { ";" };
     notice(
         w,
         crate::spec::AGENT_SECRETARY,
         task,
         &format!(
-            "makibad took {repo}#{pr} at {head} out of the merge queue: GitHub marked its entry UNMERGEABLE (it conflicts with an entry ahead of it). {then}; makibad does not update it itself. Do not queue it meanwhile."
+            "makibad took {repo}#{pr} at {head} out of the merge queue: GitHub marked its entry UNMERGEABLE (it conflicts with an entry ahead of it). {then}{sep} {rest}"
         ),
     )?;
     Ok(id)
