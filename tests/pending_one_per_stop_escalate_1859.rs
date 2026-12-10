@@ -5,11 +5,14 @@ use makiba::base::stub::Stub;
 use makiba::daemon::door::{Door, Response, issue_key};
 use makiba::db::writer::{RunUpsert, StateWriter};
 use makiba::spec::{ErrorKind, Role};
+use rusqlite::Connection;
 use serde_json::{Value, json};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 struct Org {
     _tmp: tempfile::TempDir,
+    db: PathBuf,
     door: Door,
     secretary: String,
     person: String,
@@ -18,7 +21,8 @@ struct Org {
 impl Org {
     fn new() -> Org {
         let tmp = tempfile::tempdir().unwrap();
-        let w = StateWriter::open(&tmp.path().join("state.db")).unwrap();
+        let db = tmp.path().join("state.db");
+        let w = StateWriter::open(&db).unwrap();
         w.upsert_run(&RunUpsert {
             task_id: "t1",
             project_slug: "p",
@@ -31,6 +35,7 @@ impl Org {
         let door = Door::new(w, Arc::new(Stub::new()), "fake".into());
         Org {
             _tmp: tmp,
+            db,
             door,
             secretary,
             person,
@@ -125,5 +130,41 @@ fn a_stop_line_alone_does_not_join_decisions_of_different_kinds() {
             second,
         );
         o.escalate(b).unwrap();
+    }
+}
+
+#[test]
+fn a_budget_question_and_a_review_round_question_do_not_block_each_other() {
+    let budget = json!({"stop_line": "budget"});
+    let rounds = json!({"stop_line": "budget", "review_rounds": 6});
+    for (first, second) in [(budget.clone(), rounds.clone()), (rounds, budget)] {
+        let o = Org::new();
+        let a = o.added(&o.secretary, "Question 6, first?", first);
+        o.escalate(a).unwrap();
+        let b = o.added(&o.secretary, "Question 6, second?", second);
+        o.escalate(b).unwrap();
+    }
+}
+
+#[test]
+fn a_hand_merge_request_does_not_block_a_design_or_review_round_question() {
+    let o = Org::new();
+    Connection::open(&o.db)
+        .unwrap()
+        .execute(
+            "INSERT INTO pending (run_id, kind, question, context_json, status)
+             VALUES ((SELECT id FROM runs WHERE task_id = 't1'), 'merge', 'Merge it yourself.',
+                     '{\"hand\":true}', 'escalated')",
+            [],
+        )
+        .unwrap();
+    for more in [
+        json!({"stop_line": "tests", "stop_kind": "design"}),
+        json!({"stop_line": "gate", "review_rounds": 6}),
+    ] {
+        let id = o.added(&o.secretary, "Question 6, of the design?", more);
+        o.escalate(id).unwrap();
+        o.pending(&o.secretary, json!({"action": "withdraw", "id": id}))
+            .unwrap();
     }
 }

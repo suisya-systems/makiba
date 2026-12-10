@@ -1779,7 +1779,8 @@ fn answered_decides(c: &Connection, task: &str, question: &str) -> Result<(), Do
 /// question `makibad` wrote (unless the add is a design or review-round question, or its
 /// `stop_line` names another line); a hand-merge request, which takes no yes or no, when the
 /// add's `stop_line` is `gate` or `tests`; or the secretary's own escalated design question,
-/// review-round question of the same kind, or question of the same `stop_line`. One of the
+/// review-round question of the same kind, or question of the same `stop_line`. A design or
+/// review-round question is only ever the same stop as one of its own kind. One of the
 /// secretary's still `open` has not reached the person and refuses nothing.
 fn asked_already(
     c: &Connection,
@@ -1797,7 +1798,7 @@ fn asked_already(
                AND CASE
                  WHEN p.kind = 'merge'
                  THEN coalesce(json_extract(p.context_json, '$.hand') = 1
-                               AND ?4 IN ('gate', 'tests'), 0)
+                               AND NOT ?2 AND NOT ?3 AND ?4 IN ('gate', 'tests'), 0)
                  WHEN coalesce(json_extract(p.context_json, '$.by') = 'makibad', 0)
                  THEN NOT ?2 AND NOT ?3
                       AND (?4 IS NULL
@@ -1806,10 +1807,10 @@ fn asked_already(
                       (?2 AND json_extract(p.context_json, '$.kind') = 'design')
                       OR (?3 AND json_extract(p.context_json, '$.review_rounds') IS NOT NULL
                           AND coalesce(json_extract(p.context_json, '$.review_kind'), 'diff') = ?5)
-                      OR (?4 != 'own' AND json_extract(p.context_json, '$.asks_line') = ?4
-                          AND NOT ?2 AND coalesce(json_extract(p.context_json, '$.kind'), '') != 'design'
-                          AND NOT (?3 AND json_extract(p.context_json, '$.review_rounds') IS NOT NULL
-                                   AND coalesce(json_extract(p.context_json, '$.review_kind'), 'diff') != ?5)), 0)
+                      OR (NOT ?2 AND NOT ?3
+                          AND coalesce(json_extract(p.context_json, '$.kind'), '') != 'design'
+                          AND json_extract(p.context_json, '$.review_rounds') IS NULL
+                          AND ?4 != 'own' AND json_extract(p.context_json, '$.asks_line') = ?4), 0)
                END
              ORDER BY p.id LIMIT 1",
             params![
