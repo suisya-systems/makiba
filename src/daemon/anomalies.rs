@@ -670,7 +670,12 @@ fn unpushed_heads(w: &StateWriter, now: i64) -> Result<Vec<Subject>> {
                         AND json_extract(o.payload_json, '$.head_oid') = rep.head)))
             AND NOT EXISTS (SELECT 1 FROM pr_watches p
                              WHERE p.run_id = rep.run AND p.head_oid = rep.head)
+            AND NOT {waits}
           ORDER BY run",
+        waits = super::serial::push_waits_sql!(
+            "rep.run",
+            " AND json_extract(pw.payload_json, '$.head') = rep.head"
+        ),
         at = ms("e.occurred_at")
     ))?;
     let rows = q.query_map(params![now, UNPUSHED_HEAD_MS], |r| {

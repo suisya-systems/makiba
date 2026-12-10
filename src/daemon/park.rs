@@ -453,6 +453,9 @@ pub fn read_fields(c: &rusqlite::Connection, task: &str, status: &str) -> rusqli
     } else if let Some(landing) = super::ahead::waiting_field(c, task)? {
         // A design-only run waiting for a landing (Issue 284).
         out.insert("waiting".into(), landing);
+    } else if let Some(pr) = super::serial::waits_for_pr(c, task)? {
+        // Issue 1845: a push waiting for another task's pull request.
+        out.insert("waiting".into(), super::serial::waiting_field(pr));
     }
     if status != "parked" {
         let woken: Option<(String, String)> = c
