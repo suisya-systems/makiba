@@ -269,11 +269,14 @@ fn login_profile(shell: &Path, home: &Path, zdotdir: Option<&Path>) -> Option<Pa
     }
 }
 
-/// The profile's bytes, read through one descriptor opened without blocking and checked as a
-/// regular file; `Ok(None)` when it does not exist.
-fn read_profile(path: &Path) -> Result<Option<Vec<u8>>, ProfileError> {
+/// A file by its device and inode, as `fstat` gives them.
+type FileId = (u64, u64);
+
+/// The profile's bytes and the file they were read from, read through one descriptor opened
+/// without blocking and checked as a regular file; `Ok(None)` when it does not exist.
+fn read_profile(path: &Path) -> Result<Option<(Vec<u8>, FileId)>, ProfileError> {
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let mut f = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -283,12 +286,13 @@ fn read_profile(path: &Path) -> Result<Option<Vec<u8>>, ProfileError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(ProfileError::Io(e)),
     };
-    if !f.metadata().map_err(ProfileError::Io)?.is_file() {
+    let m = f.metadata().map_err(ProfileError::Io)?;
+    if !m.is_file() {
         return Err(ProfileError::NotRegular);
     }
     let mut body = Vec::new();
     f.read_to_end(&mut body).map_err(ProfileError::Io)?;
-    Ok(Some(body))
+    Ok(Some((body, (m.dev(), m.ino()))))
 }
 
 enum ProfileError {
@@ -323,19 +327,29 @@ fn make_runtime(dir: &Path) -> std::io::Result<()> {
 }
 
 /// The two lines added at the end of `profile` in one write, after a newline when its last byte
-/// is not one; the file is opened without blocking and must be a regular file.
-fn append_lines(profile: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{FileExt, OpenOptionsExt};
-    let f = std::fs::OpenOptions::new()
-        .read(true)
+/// is not one. The file must be the one read before the question (`read`): when there was none,
+/// it is created and nothing at the path is followed (`O_EXCL`); when there was one, the file
+/// opened must be that same regular file, so a path changed while the question waited is refused.
+/// It is opened without blocking.
+fn append_lines(profile: &Path, read: Option<FileId>) -> std::io::Result<()> {
+    use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true)
         .append(true)
-        .create(true)
         .mode(0o644)
-        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(profile)?;
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    if read.is_none() {
+        open.create_new(true);
+    }
+    let f = open.open(profile)?;
     let m = f.metadata()?;
     if !m.is_file() {
         return Err(std::io::Error::other("not a regular file"));
+    }
+    if read.is_some_and(|id| id != (m.dev(), m.ino())) {
+        return Err(std::io::Error::other(
+            "it changed while the question waited",
+        ));
     }
     let mut buf = String::new();
     if m.len() > 0 {
@@ -417,7 +431,7 @@ pub fn offer_runtime(
         }
         Err(_) => false,
     };
-    let holds = body.as_deref().is_some_and(|b| {
+    let holds = body.as_ref().is_some_and(|(b, _)| {
         String::from_utf8_lossy(b)
             .lines()
             .any(|l| l.trim() == EXPORT_LINE)
@@ -463,7 +477,7 @@ pub fn offer_runtime(
         );
         return Offer::Stop;
     }
-    if let Err(e) = append_lines(&profile) {
+    if let Err(e) = append_lines(&profile, body.map(|(_, id)| id)) {
         say(
             err,
             format!(
