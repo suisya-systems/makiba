@@ -15,6 +15,16 @@ fn main() -> ExitCode {
     if let Some(code) = makiba::upgrade::internal(&args) {
         return code;
     }
+    // Issue 1895: `makiba` alone names `up` before the help until makibad has made its ledger. A
+    // ledger that cannot be looked for is not called missing.
+    if args.is_empty()
+        && matches!(
+            makiba::daemon::state_dir().join("state.db").try_exists(),
+            Ok(false)
+        )
+    {
+        eprintln!("makiba: next, in your own login shell, run: makiba up");
+    }
     let parsed = match Makiba::try_parse_from(std::env::args()) {
         Ok(m) => m,
         Err(e) => {
