@@ -127,12 +127,12 @@ echo "install.sh: makiba $mver ($target) installed at $bindir/makiba"
 [ "$replaced" = no ] || echo "install.sh: an installed makiba was replaced; a running one keeps the old file until 'makiba down' and 'makiba up'"
 case ":$PATH:" in *":$bindir:"*) ;; *) echo "install.sh: $bindir is not in PATH" ;; esac
 [ "$other" = no ] || { echo "install.sh: makiba and the base are installed, but another herdr-core or hc comes first, as said above" >&2; exit 10; }
-# The last line names the next command, as it runs when typed: by its full path when PATH has no DIR/bin.
-case ":$PATH:" in
-  *":$bindir:"*) run=makiba ;;
-  *)
-    case $bindir in /*) run=$bindir/makiba ;; *) run=$(CDPATH= cd -- "$bindir" && pwd)/makiba ;; esac
-    case $run in *[!A-Za-z0-9_./-]*) run="'$(printf '%s' "$run" | sed "s/'/'\\\\''/g")'" ;; esac
-    ;;
-esac
-echo "install.sh: next, in your own login shell, run: $run up"
+# The last line names the next command, as it runs when typed: by its full path unless PATH finds this
+# file first. printf, since some shells' echo reads a backslash in the path.
+if [ "$(command -v makiba 2>/dev/null)" = "$bindir/makiba" ]; then
+  run=makiba
+else
+  case $bindir in /*) run=$bindir/makiba ;; *) run=$(CDPATH= cd -- "$bindir" && pwd)/makiba ;; esac
+  case $run in *[!A-Za-z0-9_./-]*) run="'$(printf '%s' "$run" | sed "s/'/'\\\\''/g")'" ;; esac
+fi
+printf '%s\n' "install.sh: next, in your own login shell, run: $run up"
