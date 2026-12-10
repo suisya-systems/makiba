@@ -92,6 +92,8 @@ struct OpenIssue {
     updated_at: String,
     /// Put aside on purpose, or itself a finding of the triage: never a stall.
     aside: bool,
+    /// `Triage: backlog` or the label: makibad adds it to no successor draft (Issue 1858).
+    backlog: bool,
 }
 
 /// An open Issue a merged pull request of its repository names as built (Issue 745).
@@ -827,6 +829,8 @@ fn open_issue(repo: &str, of: &[(String, String)], issue: &Value) -> Option<Open
             || wd::refs::label_names(issue)
                 .iter()
                 .any(|l| l == "backlog" || l == "triage"),
+        backlog: wd::triage_tier(body) == 2
+            || wd::refs::label_names(issue).iter().any(|l| l == "backlog"),
     })
 }
 
@@ -1223,6 +1227,9 @@ fn record(
         let mut stalled = stalls(w, o, stall_after)?;
         let stall_body = stall_notice(&mut stalled);
         payload["stalled"] = json!(stalled);
+        let backlog = o.issues.iter().filter(|i| i.backlog);
+        payload["backlog_refs"] = json!(backlog.map(|i| &i.reference).collect::<Vec<_>>());
+        payload["project_repos"] = json!(o.projects);
         w.append_event(&NewEvent {
             kind: "work_discovery_scanned",
             actor: Some("makibad"),
