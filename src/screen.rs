@@ -374,14 +374,15 @@ impl<'a> Ctx<'a> {
         )
     }
 
-    /// The person's words for the Issue of `task`, where the task's title is the Issue's.
+    /// The person's words for the Issue of `task`: those written for the title the Issue is given
+    /// words for (`runs[].issue_title`, Issue 1904: a one-off task's own title may differ), else
+    /// for the task's title.
     fn words_of_task(&self, task: &str) -> Option<&'a Value> {
         let project = self.project_of_task(task)?;
-        self.words(
-            self.repo_of(&project),
-            &self.issue_of_task(task),
-            &self.title_of_task(task),
-        )
+        let (repo, issue) = (self.repo_of(&project), self.issue_of_task(task));
+        let named = self.run(task).map_or(&Value::Null, |r| &r["issue_title"]);
+        self.words(repo, &issue, named)
+            .or_else(|| self.words(repo, &issue, &self.title_of_task(task)))
     }
 
     fn title_of_task(&self, task: &str) -> Value {

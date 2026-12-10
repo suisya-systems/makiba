@@ -336,8 +336,9 @@ fn recorded_titles(
 /// newest scan and the candidates of the ranges not ended, the title read last; for an Issue none
 /// of those has, the Issue's title of a run not closed, with the event 0. That title is the one a
 /// pending entry shows (`pending[].issue`): a range's run's own, else the one its dispatch read
-/// (a one-off task's own title may differ from the Issue's), else the run's.
-pub(super) fn named_titles(
+/// (a one-off task's own title may differ from the Issue's), else the run's. `status` gives it as
+/// `runs[].issue_title` (Issue 1904), the title the screen matches a task's words against.
+pub(crate) fn named_titles(
     c: &Connection,
     project: i64,
     slug: &str,

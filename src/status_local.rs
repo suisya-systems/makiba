@@ -7,6 +7,7 @@ use crate::pending::PendingContext;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -762,17 +763,21 @@ fn task_states(conn: &Connection, read: &Value) -> rusqlite::Result<Vec<Value>> 
 /// The runs not closed (Issue 168): a `failed` run stays until it is closed. A run waiting for
 /// the person carries `waiting`, and one woken from parking `unparked` (Issue 283). Each run
 /// carries its `title`, its start (`since`, its dispatch), its `issue` and its `range_id`, null
-/// for a one-off task (Issue 407).
+/// for a one-off task (Issue 407), and `issue_title`, the title its Issue is given words for
+/// (`language::named_titles`, Issue 1904).
 fn runs(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
     let mut all = rows(
         conn,
         "SELECT r.task_id, l.kind, l.model, p.slug AS project, r.status, l.stage, l.failed_reason,
-                r.title, r.dispatched_at AS since, r.range_id, r.issue_refs FROM runs r
+                r.title, r.dispatched_at AS since, r.range_id, r.issue_refs, r.project_id,
+                p.origin_url FROM runs r
          JOIN projects p ON p.id = r.project_id
          LEFT JOIN run_launch l ON l.id = (SELECT max(id) FROM run_launch WHERE run_id = r.id)
          WHERE r.status NOT IN ('completed', 'abandoned') ORDER BY r.id",
         [],
     )?;
+    // The titles of one project's Issues, by project.
+    let mut named = BTreeMap::new();
     for run in &mut all {
         let task = run["task_id"].as_str().unwrap_or_default().to_string();
         let status = run["status"].as_str().unwrap_or_default().to_string();
@@ -780,6 +785,25 @@ fn runs(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         let refs = fields.remove("issue_refs").unwrap_or_default();
         let issue = own_issue(fields["project"].as_str().unwrap_or_default(), &refs);
         fields.insert("issue".into(), json!(issue));
+        let project = fields.remove("project_id").and_then(|v| v.as_i64());
+        let origin = fields.remove("origin_url").unwrap_or_default();
+        let repo = origin.as_str().and_then(crate::daemon::owner_repo_from_url);
+        let title = match (project, repo, issue) {
+            (Some(id), Some(repo), Some(n)) => {
+                let titles = match named.entry(id) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => {
+                        let slug = fields["project"].as_str().unwrap_or_default();
+                        e.insert(crate::daemon::language::named_titles(
+                            conn, id, slug, &repo,
+                        )?)
+                    }
+                };
+                titles.get(&n).map(|(_, t)| t.clone())
+            }
+            _ => None,
+        };
+        fields.insert("issue_title".into(), json!(title));
         if let Value::Object(more) = crate::daemon::park::read_fields(conn, &task, &status)? {
             run.as_object_mut()
                 .expect("a row is an object")
