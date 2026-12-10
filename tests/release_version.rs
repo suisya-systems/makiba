@@ -8,8 +8,8 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-const RELEASE: &str = "0.5.3";
-const PREVIOUS: &str = "0.5.2";
+const RELEASE: &str = "0.5.4";
+const PREVIOUS: &str = "0.5.3";
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
