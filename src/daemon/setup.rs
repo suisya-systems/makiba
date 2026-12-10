@@ -1249,7 +1249,7 @@ pub fn run_then_app(
     let _ = writeln!(
         out,
         "app: to see this organization in the app, run on the app's machine: {}",
-        crate::base::app_register_command(&super::base_session())
+        crate::base::app::app_register_command(&super::base_session())
     );
     let _ = out.flush();
     done
