@@ -687,7 +687,13 @@ enum Done {
     /// request.
     Waits { head: String },
     /// `update`: nothing to merge or push; origin's head of the branch, and `base_merge` as above.
-    Current { head: String, base_merge: bool },
+    /// `shared` (Issue 1845): that head is of a task that goes one at a time; a run of this
+    /// command stopped before its record may have sent it, so it is recorded.
+    Current {
+        head: String,
+        base_merge: bool,
+        shared: bool,
+    },
     /// `update`: the merge of the base conflicts in `files`; nothing was merged or pushed. The
     /// command fails, as any `update` that did not do its work.
     Conflict { files: String },
@@ -1265,9 +1271,13 @@ fn judged_merge(dir: &Path, j: &Job, base: &str, d: Done) -> Done {
                 shared,
             }
         }
-        Done::Current { head, .. } => {
+        Done::Current { head, shared, .. } => {
             let base_merge = merged(&head);
-            Done::Current { head, base_merge }
+            Done::Current {
+                head,
+                base_merge,
+                shared,
+            }
         }
         other => other,
     }
@@ -1602,6 +1612,7 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
         };
         if is_ancestor(dir, head, &old)? && pushed_before(&old)? {
             return Ok(Done::Current {
+                shared: serial::shared(dir, &base_id, &old, &j.before.design_files)?,
                 head: old,
                 base_merge: false,
             });
@@ -1624,6 +1635,7 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
     };
     if new == old {
         return Ok(Done::Current {
+            shared: serial::shared(dir, &base_id, &new, &j.before.design_files)?,
             head: new,
             base_merge: false,
         });
@@ -2243,6 +2255,22 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
             return Ok(());
         }
         let base = j.base.as_deref().unwrap_or_default();
+        // Issue 1845: what holds the others back is read from the record of what is at origin.
+        if let Ok(Done::Current {
+            head, shared: true, ..
+        }) = outcome
+        {
+            w.append_event(&NewEvent {
+                kind: "branch_updated",
+                actor: Some("makibad"),
+                payload: Some(&json!({
+                    "task_id": j.task, "branch": j.branch, "base": base,
+                    "old": head, "new": head, "shared": true,
+                })),
+                run_task_id: Some(&j.task),
+                ..Default::default()
+            })?;
+        }
         // Issue 1642: the notice asks nothing of the secretary, so it waits for another message.
         let mut held = false;
         // Issue 1800: a push's notice asks for a `pr` record unless it is held.
@@ -2390,10 +2418,12 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
                     j.branch, j.task
                 )
             }
-            Ok(Done::Current { head, base_merge })
-                if j.readiness
-                    .as_ref()
-                    .is_some_and(|r| !r.head.eq_ignore_ascii_case(head)) =>
+            Ok(Done::Current {
+                head, base_merge, ..
+            }) if j
+                .readiness
+                .as_ref()
+                .is_some_and(|r| !r.head.eq_ignore_ascii_case(head)) =>
             {
                 let record = record_head(w, j, head, *base_merge)?.unwrap_or_default();
                 // Asks for `pr pushed` unless makibad recorded this head itself.

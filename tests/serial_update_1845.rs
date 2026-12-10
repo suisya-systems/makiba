@@ -1,5 +1,7 @@
-//! Issue 1845: an `update` that waits sends a merge commit the worker never saw; the head the
-//! worker reported is the one that waits, so it raises no `unpushed_head`.
+//! Issue 1845, what `update` records. An update that waits would send a merge commit the worker
+//! never saw: the head the worker reported is the one that waits, so it raises no
+//! `unpushed_head`. An update that `makibad` pushed and had not recorded when it stopped finds
+//! origin holding it, and the branch still holds the others back.
 //!
 //! The world is that of tests/serial_shared_folders_1845.rs.
 
@@ -449,4 +451,53 @@ fn the_reported_head_of_a_waiting_update_is_not_left_behind() {
     reported(&o, &b, &reported_head);
     o.waits(&b, "update");
     assert!(!o.unpushed(&b, &reported_head));
+}
+
+/// `makibad` stopped between an update's push and its record: origin holds what it sent.
+fn recovered(name: &str, merge: bool) {
+    let mut o = org(name);
+    let (a, b) = (o.task("a"), o.task("b"));
+    skill(&a, "a");
+    skill(&b, "b");
+    let origin = o.origin.to_string_lossy().into_owned();
+    let mut sent = head(&b);
+    if merge {
+        let clone = root().join("repos").join(&o.name);
+        commit_in(&clone, "move", &[("moved.txt", "moved\n")]);
+        git(&clone, &["push", "-q", "origin", "main"]);
+        git(&b.worktree, &["fetch", "-q", &origin, "main"]);
+        let tree = git(
+            &b.worktree,
+            &["merge-tree", "--write-tree", &sent, "FETCH_HEAD"],
+        );
+        sent = git(
+            &b.worktree,
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                &sent,
+                "-p",
+                "FETCH_HEAD",
+                "-m",
+                "Merge origin/main",
+            ],
+        );
+    }
+    let to = format!("{sent}:refs/heads/makiba/{}", b.id);
+    git(&b.worktree, &["push", "-q", &origin, &to]);
+    o.start();
+    let update = o.ask(&b, "update");
+    assert_eq!(o.ended(update), "done");
+    o.waits(&a, "push");
+}
+
+#[test]
+fn a_pushed_merge_found_after_a_restart_holds_the_others() {
+    recovered("recoveredmerge", true);
+}
+
+#[test]
+fn a_pushed_head_found_after_a_restart_holds_the_others() {
+    recovered("recoveredhead", false);
 }
