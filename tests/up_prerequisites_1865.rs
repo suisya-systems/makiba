@@ -45,9 +45,9 @@ fn family() -> (&'static str, &'static str) {
     }
     let has = |n: &[&str]| ids.iter().any(|i| n.contains(&i.as_str()));
     if has(&["ubuntu"]) {
-        ("sudo apt-get install -y", "ubuntu")
+        ("sudo apt-get update && sudo apt-get install -y", "ubuntu")
     } else if has(&["debian"]) {
-        ("sudo apt-get install -y", "debian")
+        ("sudo apt-get update && sudo apt-get install -y", "debian")
     } else if has(&["fedora", "rhel", "centos"]) {
         ("sudo dnf install -y", "fedora")
     } else if has(&["arch"]) {
