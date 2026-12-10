@@ -2102,8 +2102,20 @@ pub fn main(args: &[String]) -> ExitCode {
     // anything else; nothing is refused here that `run` did not refuse before. Inside an agent
     // `run` refuses at once, and nothing is listed.
     if agent_variable().is_none() {
-        let problems = crate::doctor::problems();
+        let mut problems = crate::doctor::problems();
+        crate::prereq::add_identity(&mut problems);
         crate::prereq::list(&problems, &mut std::io::stdout().lock());
+        // Issue 1894: a missing git identity is set only after a yes; asked first, as a yes to
+        // the next question stops `up`.
+        let identity = crate::prereq::offer_identity(
+            &problems,
+            &mut std::io::stdin().lock(),
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+        );
+        if identity == crate::prereq::Offer::Stop {
+            return ExitCode::from(1);
+        }
         // Issue 1870: XDG_RUNTIME_DIR unset: one question before anything changes; after a yes
         // `up` stops here, before the lock, with exit 1 and no failure recorded.
         let offer = crate::prereq::offer_runtime(

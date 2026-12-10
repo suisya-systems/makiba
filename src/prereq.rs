@@ -3,9 +3,15 @@
 //! module only says them, in English as `up` speaks. The list reads only: nothing is installed or
 //! written by it. When XDG_RUNTIME_DIR is not set, `offer_runtime` asks once whether to add the
 //! list's two lines to the login profile (Issue 1870); no variable of this process is ever set.
+//! A missing git author identity is `up`'s own item (`add_identity`, not `doctor`'s), and
+//! `offer_identity` writes it to git's global configuration only after a yes (Issue 1894).
 
+use crate::daemon::gh;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 /// What a check of section 1 of the start page found wrong.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +38,17 @@ pub enum Problem {
     /// XDG_RUNTIME_DIR is not a folder only this user can read; true when it is a directory of
     /// this user, which `chmod 700` mends.
     RuntimeOpen(PathBuf, bool),
+    /// git has no author identity (Issue 1894): the value for each of `user.name` and
+    /// `user.email` that is missing; `proposed` when the values come from the `gh` login, not
+    /// placeholders.
+    Identity {
+        name: Option<String>,
+        email: Option<String>,
+        proposed: bool,
+    },
+    /// git cannot make a commit identity and setting a missing value would not mend it: what
+    /// git said.
+    IdentityRefused(String),
 }
 
 /// The family of this system's package manager.
@@ -213,6 +230,16 @@ pub fn lines(family: Family, problems: &[Problem]) -> Vec<String> {
                 out.push("    export XDG_RUNTIME_DIR=\"$HOME/.makiba-run\"".into());
                 out.push("    mkdir -p -m 700 \"$XDG_RUNTIME_DIR\"".into());
             }
+            Problem::Identity { name, email, .. } => {
+                out.push("- git has no author identity, so a worker's commit would stop; set it with these lines:".into());
+                for (key, value) in keys(name, email) {
+                    out.push(format!("    git config --global {key} {}", quote(value)));
+                }
+            }
+            Problem::IdentityRefused(line) => out.push(format!(
+                "- git cannot make a commit identity: {}",
+                one_line(line)
+            )),
             Problem::RuntimeOpen(dir, mine) => {
                 let dir = quote(&one_line(&dir.display().to_string()));
                 out.push(if *mine {
@@ -247,7 +274,8 @@ const MKDIR_LINE: &str = "mkdir -p -m 700 \"$XDG_RUNTIME_DIR\"";
 pub enum Offer {
     /// Go on as before: nothing was changed.
     Continue,
-    /// Stop with exit 1, recording no failure: the profile was changed, or changing it failed.
+    /// Stop with exit 1, recording no failure: the profile was changed, or changing it (or git's
+    /// identity) failed.
     Stop,
 }
 
@@ -495,6 +523,205 @@ pub fn offer_runtime(
         ),
     );
     Offer::Stop
+}
+
+/// The longest `gh` is waited for.
+const GH_WAIT: Duration = Duration::from_secs(15);
+
+/// The missing keys of an identity with their values.
+fn keys<'a>(
+    name: &'a Option<String>,
+    email: &'a Option<String>,
+) -> impl Iterator<Item = (&'static str, &'a str)> {
+    [("user.name", name), ("user.email", email)]
+        .into_iter()
+        .filter_map(|(key, value)| Some((key, value.as_deref()?)))
+}
+
+/// `git args` in `/`, so no repository's configuration counts, and without the variables of this
+/// shell that name an identity or a configuration: a worker's base may not have them.
+fn git(args: &[&str]) -> std::io::Result<Output> {
+    let mut c = Command::new("git");
+    c.current_dir("/").args(args).stdin(Stdio::null());
+    for (name, _) in std::env::vars_os() {
+        let n = name.to_string_lossy();
+        if ["GIT_AUTHOR_", "GIT_COMMITTER_", "GIT_CONFIG"]
+            .iter()
+            .any(|p| n.starts_with(p))
+            || n == "GIT_DIR"
+            || n == "EMAIL"
+        {
+            c.env_remove(&name);
+        }
+    }
+    c.output()
+}
+
+/// The last line `git` wrote to stderr.
+fn said(out: std::io::Result<Output>) -> String {
+    match out {
+        Ok(o) => String::from_utf8_lossy(&o.stderr)
+            .trim()
+            .lines()
+            .last()
+            .map_or_else(|| o.status.to_string(), str::to_string),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// Whether git makes both identities of a commit from its configuration and `set` (`key=value`),
+/// never from a guess; else what it said.
+fn accepts(set: &[String]) -> Result<(), String> {
+    for ident in ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"] {
+        let mut args = vec!["-c", "user.useConfigOnly=true"];
+        for s in set {
+            args.extend(["-c", s.as_str()]);
+        }
+        args.extend(["var", ident]);
+        let out = git(&args);
+        if !out.as_ref().is_ok_and(|o| o.status.success()) {
+            return Err(said(out));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `key` has a value that is not blank.
+fn has(key: &str) -> Result<bool, String> {
+    let out = git(&["config", "--get", key]);
+    match &out {
+        Ok(o) if o.status.success() => Ok(!String::from_utf8_lossy(&o.stdout).trim().is_empty()),
+        Ok(o) if o.status.code() == Some(1) => Ok(false),
+        _ => Err(said(out)),
+    }
+}
+
+/// The name and GitHub noreply address of the `gh` login, when they can be read.
+fn gh_identity() -> Option<(String, String)> {
+    let out = gh::run_gh_for(
+        &gh::program(),
+        &["api", "user", "--hostname", "github.com"],
+        &AtomicBool::new(false),
+        GH_WAIT,
+    )
+    .ok()?;
+    let user: serde_json::Value = serde_json::from_str(&out).ok()?;
+    let id = user["id"].as_u64()?;
+    let login = one_line(user["login"].as_str().filter(|l| !l.is_empty())?);
+    let name = user["name"]
+        .as_str()
+        .filter(|n| !n.trim().is_empty())
+        .map_or_else(|| login.clone(), one_line);
+    Some((name, format!("{id}+{login}@users.noreply.github.com")))
+}
+
+/// What is wrong with git's author identity: none when git makes one as configured.
+fn identity() -> Option<Problem> {
+    let refused = accepts(&[]).err()?;
+    let (name, email) = match (has("user.name"), has("user.email")) {
+        (Ok(name), Ok(email)) => (name, email),
+        (Err(line), _) | (_, Err(line)) => return Some(Problem::IdentityRefused(line)),
+    };
+    if name && email {
+        return Some(Problem::IdentityRefused(refused));
+    }
+    let proposal = gh_identity();
+    let proposed = proposal.is_some();
+    let (n, e) = proposal.unwrap_or_else(|| ("Your Name".into(), "you@example.com".into()));
+    let (name, email) = ((!name).then_some(n), (!email).then_some(e));
+    let set: Vec<String> = keys(&name, &email)
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    Some(match accepts(&set) {
+        Ok(()) => Problem::Identity {
+            name,
+            email,
+            proposed,
+        },
+        Err(line) => Problem::IdentityRefused(line),
+    })
+}
+
+/// Issue 1894: put what is wrong with git's author identity into `problems`, before the items of
+/// XDG_RUNTIME_DIR, whose question speaks of the lines above it. Nothing is looked at when git
+/// itself is already listed.
+pub fn add_identity(problems: &mut Vec<Problem>) {
+    if problems.iter().any(|p| matches!(p, Problem::Git(_))) {
+        return;
+    }
+    let Some(found) = identity() else {
+        return;
+    };
+    let at = problems
+        .iter()
+        .position(|p| matches!(p, Problem::Runtime | Problem::RuntimeOpen(..)))
+        .unwrap_or(problems.len());
+    problems.insert(at, found);
+}
+
+/// Issue 1894: when `problems` proposes the missing identity, ask once and, after a yes only, set
+/// each missing key in git's global configuration. Not asked where an `includeIf` is configured:
+/// a global value could win over a folder's own identity.
+pub fn offer_identity(
+    problems: &[Problem],
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Offer {
+    let Some((name, email)) = problems.iter().find_map(|p| match p {
+        Problem::Identity {
+            name,
+            email,
+            proposed: true,
+        } => Some((name, email)),
+        _ => None,
+    }) else {
+        return Offer::Continue;
+    };
+    let conditional = git(&["config", "--includes", "--get-regexp", "^includeif\\."]);
+    if !conditional.is_ok_and(|o| o.status.code() == Some(1)) {
+        return Offer::Continue;
+    }
+    let what: Vec<String> = keys(name, email)
+        .map(|(k, v)| format!("{k} to {}", quote(v)))
+        .collect();
+    let _ = write!(
+        out,
+        "makiba up: set git's global {}? [y/N] ",
+        what.join(" and ")
+    );
+    let _ = out.flush();
+    let mut answer = String::new();
+    match input.read_line(&mut answer) {
+        Ok(0) => {
+            let _ = writeln!(out);
+            return Offer::Continue;
+        }
+        Ok(_) if answer.trim().eq_ignore_ascii_case("y") => {}
+        _ => return Offer::Continue,
+    }
+    for (key, value) in keys(name, email) {
+        let set = git(&["config", "--global", key, value]);
+        if !set.as_ref().is_ok_and(|o| o.status.success()) {
+            let _ = writeln!(
+                err,
+                "makiba up: cannot set git's identity: {}",
+                one_line(&said(set))
+            );
+            return Offer::Stop;
+        }
+    }
+    if let Err(line) = accepts(&[]) {
+        let _ = writeln!(
+            err,
+            "makiba up: git still cannot make a commit identity: {}",
+            one_line(&line)
+        );
+        return Offer::Stop;
+    }
+    let _ = writeln!(out, "makiba up: git's global configuration now has them.");
+    let _ = out.flush();
+    Offer::Continue
 }
 
 #[cfg(test)]
