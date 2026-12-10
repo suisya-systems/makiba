@@ -1098,9 +1098,12 @@ pub fn run(
     let mut args = record;
     args["action"] = "propose".into();
     let kept = door("setup", args)?;
-    // Issue 1868: the items applied after the kept ones, each on its own; never kept.
+    // Issue 1868: the items applied after the kept ones, each on its own; never kept. The checks
+    // only where the door compares `expect`: an older one would replace a set made meanwhile.
     let checks = match (&project, &required) {
-        (Some(p), Some(read)) if !read.is_empty() => checks_item(p, read, door)?,
+        (Some(p), Some(read)) if !read.is_empty() && kept["checks_expect"] == json!(true) => {
+            checks_item(p, read, door)?
+        }
         _ => None,
     };
     let mut extra: Vec<String> = Vec::new();
