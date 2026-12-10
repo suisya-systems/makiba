@@ -80,6 +80,25 @@ pub(crate) fn recorded_shared(c: &Connection, task: &str) -> rusqlite::Result<bo
     Ok(newest == Some(true))
 }
 
+/// Issue 1867: whether a command of a run of `task`'s branch has waited and not yet ended, so a
+/// newer head of the branch has not gone to origin: makibad asks for no merge meanwhile. Unlike
+/// `push_waits_sql`, this still holds after `push_resumes`, while the push runs.
+pub(crate) fn push_held(c: &Connection, task: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1
+         FROM runs me JOIN runs r ON r.project_id = me.project_id
+              AND COALESCE(r.branch, 'makiba/' || r.task_id)
+                  = COALESCE(me.branch, 'makiba/' || me.task_id)
+         JOIN events e ON e.run_id = r.id AND e.kind = 'push_waits'
+         JOIN commands m ON m.status = 'accepted'
+              AND m.id = CASE WHEN json_valid(e.payload_json)
+                              THEN json_extract(e.payload_json, '$.command') END
+         WHERE me.task_id = ?1)",
+        [task],
+        |r| r.get(0),
+    )
+}
+
 /// Whether `path` is of a folder whose tasks go one at a time.
 fn of_shared_folder(path: &str) -> bool {
     path.starts_with("skills/") || path.starts_with("roles/")
