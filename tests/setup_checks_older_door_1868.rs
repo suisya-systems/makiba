@@ -44,7 +44,7 @@ fn setup(older: bool) -> String {
         "repos_acme_shop_branches_main_protection_required_status_checks",
         r#"{"contexts": ["tests"]}"#,
     );
-    let mut call = |verb: &str, args: Value| {
+    let call = |verb: &str, args: Value| {
         door.handle(Some(&person), verb, args, None, false)
             .map_err(|e| (e.kind, e.message))
     };
