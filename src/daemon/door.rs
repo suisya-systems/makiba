@@ -8089,10 +8089,22 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
     let mut ci = gate::Ci::new(&program);
     let failed = |sha: &str| Ok(rows.failed.contains(sha));
     // Issue 592: the newest acceptance approval of this head, of any method, is the one judged.
+    // Issue 1801: with none of this head, the newest of an earlier head that this head carries
+    // (only clean merges of the base after it, the set's paths and the checker as they were).
     let approval = rows
         .approvals
         .iter()
-        .rfind(|(_, a)| a["head"].as_str() == Some(head));
+        .rfind(|(_, a)| a["head"].as_str() == Some(head))
+        .or_else(|| {
+            if no_result || failed_here {
+                return None;
+            }
+            rows.approvals.iter().rev().find(|(_, a)| {
+                a["head"].as_str().is_some_and(|signed| {
+                    gate::acceptance_carries(&clone, &base, signed, head, &approval_set(a))
+                })
+            })
+        });
     let judged = if no_result {
         let required = project.and_then(|(.., r)| r.clone());
         let pin = rows.pin.as_ref();
@@ -8125,12 +8137,7 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
             })
             .map_err(|e| gate::Reject(format!("{no_pass}; not failed by construction: {}", e.0)))
     } else if let Some((id, a)) = approval {
-        let set: Vec<String> = a["set"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|r| r.as_str().map(String::from))
-            .collect();
+        let set = approval_set(a);
         let pending = a["pending_id"].as_i64().unwrap_or_default();
         gate::evaluate_approved(
             &clone,
@@ -11120,11 +11127,22 @@ fn acceptance_approved(
     )
 }
 
+/// The failure set an `acceptance_approved` payload approved (its `set`).
+fn approval_set(a: &Value) -> Vec<String> {
+    a["set"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.as_str().map(String::from))
+        .collect()
+}
+
 /// Issue 592 (docs/design/acceptance-approval.md 4.4 (3)): the pending entry of the person's
 /// acceptance approval that authorizes a request by `method` at `head`, read in the request's
-/// transaction. Only the very approval the gate judged (`j.approved_in`, the newest of the head
-/// of any method) authorizes, and only when it was given for `method`, no attempt at the head came
-/// after it (any later `merge_attempted` there spends it), and every warning of the verdict other
+/// transaction. Only the very approval the gate judged (`j.approved_in`: the newest of the head of
+/// any method, or, with none of the head, the one of an earlier head the head carries, Issue 1801)
+/// authorizes, and only when it was given for `method`, no attempt of the pull request at any head
+/// came after it (any later `merge_attempted` spends it), and every warning of the verdict other
 /// than the approved-in one was among the warnings the person was shown with it.
 fn approved_landing(
     w: &StateWriter,
@@ -11137,21 +11155,36 @@ fn approved_landing(
     let (Some((event, pending)), Some(line)) = (j.approved_in, j.approved_line.as_deref()) else {
         return Ok(None);
     };
-    let of_head = "lower(json_extract(payload_json, '$.repo')) = lower(?1)
-                   AND json_extract(payload_json, '$.pr') = ?2
-                   AND json_extract(payload_json, '$.head') = ?3";
+    let of_pr = "lower(json_extract(payload_json, '$.repo')) = lower(?1)
+                 AND json_extract(payload_json, '$.pr') = ?2";
     let newest: Option<(i64, Option<String>)> = w
         .conn()
         .query_row(
             &format!(
-                "SELECT id, payload_json FROM events WHERE kind = 'acceptance_approved' AND {of_head}
+                "SELECT id, payload_json FROM events WHERE kind = 'acceptance_approved' AND {of_pr}
+                   AND json_extract(payload_json, '$.head') = ?3
                  ORDER BY id DESC LIMIT 1"
             ),
             params![repo, pr, head],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some((id, Some(payload))) = newest else {
+    // Issue 1801: with no approval of the head, the carried one the gate judged, read by its id.
+    let judged = match newest {
+        Some(own) => Some(own),
+        None => w
+            .conn()
+            .query_row(
+                &format!(
+                    "SELECT id, payload_json FROM events WHERE kind = 'acceptance_approved'
+                       AND {of_pr} AND id = ?3"
+                ),
+                params![repo, pr, event],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?,
+    };
+    let Some((id, Some(payload))) = judged else {
         return Ok(None);
     };
     let a: Value = serde_json::from_str(&payload).unwrap_or_default();
@@ -11163,10 +11196,10 @@ fn approved_landing(
     }
     let spent: bool = w.conn().query_row(
         &format!(
-            "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'merge_attempted' AND id > ?4
-               AND {of_head})"
+            "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'merge_attempted' AND id > ?3
+               AND {of_pr})"
         ),
-        params![repo, pr, head, event],
+        params![repo, pr, event],
         |r| r.get(0),
     )?;
     if spent {
