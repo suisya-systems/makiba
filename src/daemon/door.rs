@@ -6526,7 +6526,10 @@ fn setup_after_checked(args: &Value, record: &mut Value) -> Result<(), DoorError
     let Some(branch) = args["branch"].as_str() else {
         return Ok(());
     };
-    let ref_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/');
+    // Diff review round 1: what git refuses in a branch name is refused, nothing else (`+` and
+    // letters beyond ASCII are names GitHub's default branch may have); it is shown escaped and
+    // sent in a path escaped.
+    let ref_char = |c: char| !c.is_control() && !c.is_whitespace() && !"~^:?*[\\".contains(c);
     if branch.is_empty()
         || branch.len() > 255
         || branch.starts_with('-')
@@ -6535,6 +6538,10 @@ fn setup_after_checked(args: &Value, record: &mut Value) -> Result<(), DoorError
         return Err(bad("the branch is not a plain branch name"));
     }
     record["branch"] = branch.into();
+    if let Some(why) = args["pull_unread"].as_str() {
+        let why: String = super::setup::shown(why).chars().take(512).collect();
+        record["pull_unread"] = why.into();
+    }
     let checks = &args["checks"];
     if !checks.is_null() {
         let value = super::setup::text(checks, "value");

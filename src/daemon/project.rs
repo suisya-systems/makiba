@@ -769,7 +769,13 @@ fn finish_prepare(
         let (answer, body) = match &r {
             Ok(record) => {
                 let read = super::door::keep_asked_setup(w, record)?;
-                let body = match record["slug"].as_str() {
+                // Issue 1865: the pull request a commit that could not be read left out.
+                let unread = record["pull_unread"].as_str().map(|why| {
+                    format!(
+                        " The pull request of .github/trust-paths and the approval key's line is not offered: {why}. Prepare again to offer it."
+                    )
+                });
+                let mut body = match record["slug"].as_str() {
                     None => format!(
                         "The preparation of {repo} (read {read}) could not choose a project name. The person's screen says why and offers no approval. Ask the person for a name and prepare again with slug."
                     ),
@@ -785,6 +791,9 @@ fn finish_prepare(
                         "The preparation of {repo} is ready (read {read}, project {slug}). Nothing is set or registered yet. Only the person approves it: on their screen, or with makiba setup {repo} --slug {slug} --read {read} in their own shell. Tell them it waits for their approval."
                     ),
                 };
+                if record["slug"].is_string() {
+                    body.push_str(unread.as_deref().unwrap_or_default());
+                }
                 (Ok(json!({"read": read})), body)
             }
             Err(e) => (

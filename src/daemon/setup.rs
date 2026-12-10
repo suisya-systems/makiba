@@ -1107,9 +1107,24 @@ pub(super) fn read_kept(
     if reading.history {
         record["ruleset"] = true.into();
     }
-    if reading.whole
-        && let Ok(commit) = branch_commit(gh, repo, &reading.branch, cancel)
-    {
+    // Diff review round 1: a commit that cannot be read leaves the pull request out, and says why
+    // (`pull_unread`, which the notice to the secretary carries), never as nothing to apply.
+    let commit = match reading.whole {
+        true => match branch_commit(gh, repo, &reading.branch, cancel) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                record["pull_unread"] = format!(
+                    "cannot read the commit of {} ({})",
+                    shown(&reading.branch),
+                    shown(&e)
+                )
+                .into();
+                None
+            }
+        },
+        false => None,
+    };
+    if let Some(commit) = commit {
         record["commit"] = commit.into();
         let trust = (!reading.trust_list).then(|| proposed_trust_list(&reading.test_folders));
         let line = if reading.signers.is_some() {
@@ -1367,13 +1382,33 @@ fn kept_pull_files(gh: &str, record: &Value, offer: &Offer) -> Result<Vec<PullFi
                     "{SIGNERS_FILE} at the commit read is not the file read; run makiba setup again"
                 ));
             }
-            let content = unbase64(text(&file, "content"))
-                .and_then(|b| String::from_utf8(b).ok())
-                .ok_or_else(|| {
-                    format!(
-                        "{SIGNERS_FILE} at the commit read is not text GitHub sent whole; run makiba setup again"
-                    )
-                })?;
+            let not_whole = || {
+                format!(
+                    "{SIGNERS_FILE} at the commit read is not text GitHub sent whole; run makiba setup again"
+                )
+            };
+            // Diff review round 1: GitHub sends a large file without its content (`encoding`
+            // "none"); it is then read raw at the same commit, never taken as empty.
+            let bytes = if text(&file, "encoding") == "base64" {
+                unbase64(text(&file, "content")).ok_or_else(not_whole)?
+            } else {
+                let raw = ["api", "-H", "Accept: application/vnd.github.raw", &path];
+                run_gh(gh, &raw, &AtomicBool::new(false))
+                    .map_err(|e| {
+                        format!(
+                            "cannot read {SIGNERS_FILE} at the commit read ({}); run makiba setup again",
+                            shown(&gh_error(e))
+                        )
+                    })?
+                    .into_bytes()
+            };
+            if file["size"]
+                .as_u64()
+                .is_some_and(|n| n != bytes.len() as u64)
+            {
+                return Err(not_whole());
+            }
+            let content = String::from_utf8(bytes).map_err(|_| not_whole())?;
             (content, Some(id.to_string()))
         }
     };
