@@ -305,7 +305,7 @@ fn the_secretary_pushes_no_code_task_that_is_out_of_order() {
         "skills/pull-request/SKILL.md",
         &[
             "A code task's branch declares an acceptance test: the worker rules (section \"Test first\")",
-            "Before the first push of a code task, see that its first commit declares the test, or that the change is one those rules make no test commit for; otherwise do not push",
+            "For a first push it hands back to you, see that the branch's first commit declares the test, or that the change is one those rules make no test commit for; otherwise do not push",
             "the branch can be mended only before the push",
         ],
     );
