@@ -1,10 +1,11 @@
 //! What `makiba up` lists as missing on this machine, each with the line that installs or mends
 //! it on this system (Issue 1865). The checks are `makiba doctor`'s (`doctor::problems`); this
-//! module only says them, in English as `up` speaks. It reads only: nothing is installed,
-//! offered or written, and no variable of this process is set.
+//! module only says them, in English as `up` speaks. The list reads only: nothing is installed or
+//! written by it. When XDG_RUNTIME_DIR is not set, `offer_runtime` asks once whether to add the
+//! list's two lines to the login profile (Issue 1870); no variable of this process is ever set.
 
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 
 /// What a check of section 1 of the start page found wrong.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,15 +226,261 @@ pub fn lines(family: Family, problems: &[Problem]) -> Vec<String> {
     out
 }
 
-/// Check this machine and print what is missing to `out`, output errors ignored: nothing is
-/// acted on from it.
-pub fn list(out: &mut dyn Write) {
-    let text: String = lines(this_family(), &crate::doctor::problems())
+/// Print what `problems` says is missing to `out`, output errors ignored: nothing is acted on
+/// from it.
+pub fn list(problems: &[Problem], out: &mut dyn Write) {
+    let text: String = lines(this_family(), problems)
         .iter()
         .map(|l| format!("{l}\n"))
         .collect();
     let _ = out.write_all(text.as_bytes());
     let _ = out.flush();
+}
+
+/// The line that makes `XDG_RUNTIME_DIR` set in a login shell, as the list says it.
+const EXPORT_LINE: &str = "export XDG_RUNTIME_DIR=\"$HOME/.makiba-run\"";
+/// The line that makes its folder, as the list says it.
+const MKDIR_LINE: &str = "mkdir -p -m 700 \"$XDG_RUNTIME_DIR\"";
+
+/// What `up` does after `offer_runtime`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    /// Go on as before: nothing was changed.
+    Continue,
+    /// Stop with exit 1, recording no failure: the profile was changed, or changing it failed.
+    Stop,
+}
+
+/// The login profile `shell` reads in `home`: bash's first of `.bash_profile`, `.bash_login`,
+/// `.profile` that exists (else `.profile`), zsh's `${ZDOTDIR:-$HOME}/.zprofile`; none for
+/// another shell.
+fn login_profile(shell: &Path, home: &Path, zdotdir: Option<&Path>) -> Option<PathBuf> {
+    match shell.file_name()?.to_str()? {
+        "bash" => {
+            let names = [".bash_profile", ".bash_login", ".profile"];
+            let first = names
+                .iter()
+                .map(|n| home.join(n))
+                .find(|p| std::fs::symlink_metadata(p).is_ok());
+            Some(first.unwrap_or_else(|| home.join(".profile")))
+        }
+        "zsh" => Some(zdotdir.unwrap_or(home).join(".zprofile")),
+        _ => None,
+    }
+}
+
+/// The profile's bytes, read through one descriptor opened without blocking and checked as a
+/// regular file; `Ok(None)` when it does not exist.
+fn read_profile(path: &Path) -> Result<Option<Vec<u8>>, ProfileError> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(ProfileError::Io(e)),
+    };
+    if !f.metadata().map_err(ProfileError::Io)?.is_file() {
+        return Err(ProfileError::NotRegular);
+    }
+    let mut body = Vec::new();
+    f.read_to_end(&mut body).map_err(ProfileError::Io)?;
+    Ok(Some(body))
+}
+
+enum ProfileError {
+    NotRegular,
+    Io(std::io::Error),
+}
+
+/// This user's id.
+fn me() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// `dir` made if missing with mode 0o700, then opened without following a link, checked as a
+/// folder of this user, and set to 0o700 through that descriptor.
+fn make_runtime(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)?;
+    let m = f.metadata()?;
+    if !m.is_dir() || m.uid() != me() {
+        return Err(std::io::Error::other("not a folder of yours"));
+    }
+    f.set_permissions(std::fs::Permissions::from_mode(0o700))
+}
+
+/// The two lines added at the end of `profile` in one write, after a newline when its last byte
+/// is not one; the file is opened without blocking and must be a regular file.
+fn append_lines(profile: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(profile)?;
+    let m = f.metadata()?;
+    if !m.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let mut buf = String::new();
+    if m.len() > 0 {
+        let mut last = [0u8; 1];
+        f.read_exact_at(&mut last, m.len() - 1)?;
+        if last[0] != b'\n' {
+            buf.push('\n');
+        }
+    }
+    buf.push_str(&format!("{EXPORT_LINE}\n{MKDIR_LINE}\n"));
+    (&f).write_all(buf.as_bytes())?;
+    f.sync_all()
+}
+
+/// The variable `name` from this process's environment, when set and not empty.
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Issue 1870: when `problems` says XDG_RUNTIME_DIR (and MAKIBA_DOOR) is not set, offer once to
+/// make `~/.makiba-run` and add the list's two lines to the login profile of `$SHELL`. Lines go to
+/// `out`, a failure after a yes to `err`; the answer is one line of `input`.
+pub fn offer_runtime(
+    problems: &[Problem],
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Offer {
+    use std::os::unix::fs::MetadataExt;
+    if !problems.contains(&Problem::Runtime) {
+        return Offer::Continue;
+    }
+    let (Some(shell), Some(home)) = (env_path("SHELL"), env_path("HOME")) else {
+        return Offer::Continue;
+    };
+    let zdotdir = env_path("ZDOTDIR");
+    let Some(profile) = login_profile(&shell, &home, zdotdir.as_deref()) else {
+        return Offer::Continue;
+    };
+    let p = one_line(&profile.display().to_string());
+    let q = quote(&p);
+    let say = |out: &mut dyn Write, line: String| {
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    };
+    let body = match read_profile(&profile) {
+        Ok(body) => body,
+        Err(ProfileError::NotRegular) => {
+            say(
+                out,
+                format!("makiba up: {p} is not a regular file: add the two lines above yourself"),
+            );
+            return Offer::Continue;
+        }
+        Err(ProfileError::Io(e)) => {
+            say(
+                out,
+                format!(
+                    "makiba up: cannot read {p}: {}: add the two lines above yourself",
+                    one_line(&e.to_string())
+                ),
+            );
+            return Offer::Continue;
+        }
+    };
+    let runtime = home.join(".makiba-run");
+    let runtime_there = match std::fs::symlink_metadata(&runtime) {
+        Ok(m) if m.is_dir() && m.uid() == me() => true,
+        Ok(_) => {
+            say(
+                out,
+                "makiba up: ~/.makiba-run is there and is not a folder of yours: remove or rename \
+                 it, then run makiba up again"
+                    .into(),
+            );
+            return Offer::Continue;
+        }
+        Err(_) => false,
+    };
+    let holds = body.as_deref().is_some_and(|b| {
+        String::from_utf8_lossy(b)
+            .lines()
+            .any(|l| l.trim() == EXPORT_LINE)
+    });
+    if holds {
+        let mkdir = if runtime_there {
+            ""
+        } else {
+            "run mkdir -p -m 700 ~/.makiba-run, then "
+        };
+        say(
+            out,
+            format!(
+                "makiba up: {p} already holds the line {EXPORT_LINE}, but this shell does not \
+                 have the variable: {mkdir}open a new login shell, or run . {q} in this one. If \
+                 it is still unset there, something in {p} skips or undoes that line: edit it by \
+                 hand."
+            ),
+        );
+        return Offer::Continue;
+    }
+    let _ = write!(
+        out,
+        "makiba up: make ~/.makiba-run (mode 700) and add the two lines above to {p}? [y/N] "
+    );
+    let _ = out.flush();
+    let mut answer = String::new();
+    match input.read_line(&mut answer) {
+        Ok(0) => {
+            say(out, String::new());
+            return Offer::Continue;
+        }
+        Ok(_) if answer.trim().eq_ignore_ascii_case("y") => {}
+        _ => return Offer::Continue,
+    }
+    if let Err(e) = make_runtime(&runtime) {
+        say(
+            err,
+            format!(
+                "makiba up: cannot make ~/.makiba-run: {}",
+                one_line(&e.to_string())
+            ),
+        );
+        return Offer::Stop;
+    }
+    if let Err(e) = append_lines(&profile) {
+        say(
+            err,
+            format!(
+                "makiba up: cannot add the lines to {p}: {}",
+                one_line(&e.to_string())
+            ),
+        );
+        return Offer::Stop;
+    }
+    say(
+        out,
+        format!(
+            "makiba up: {p} now sets XDG_RUNTIME_DIR. Open a new login shell, or run . {q} in \
+             this one, then makiba up again."
+        ),
+    );
+    Offer::Stop
 }
 
 #[cfg(test)]
