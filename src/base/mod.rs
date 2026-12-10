@@ -7,6 +7,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub mod app;
 pub mod compat;
 mod herdr;
 pub mod settings_names;
@@ -47,11 +48,7 @@ pub fn app_labels(org: &str, name: &str) -> BTreeMap<String, String> {
     ])
 }
 
-/// What the person runs on herdr-app's machine so that the app dials the base's place `session`
-/// (`makiba up`, Issue 196). Measured with herdr-app on Windows and the base in WSL.
-pub fn app_register_command(session: &str) -> String {
-    format!("hc.exe machine add wsl --name {session} --session {session}")
-}
+pub use app::app_register_command;
 
 /// What `makiba up` says when the core that `Base::start` started for `session` runs `found`, not
 /// the pinned release (Issue 382): the versions, the file and pid of the process serving the

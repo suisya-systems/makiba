@@ -239,6 +239,7 @@ pub fn setup_main(repo: &str, slug: Option<&str>, read: Option<i64>, yes: bool) 
     let done = match (read, slug) {
         (Some(read), Some(slug)) => {
             crate::daemon::setup::apply_read(repo, slug, read, yes, &mut door, &mut input, &mut out)
+                .inspect_err(|(kind, e)| eprintln!("makiba: {}: {e}", kind.as_str()))
         }
         _ => {
             // Issue 1869: the approval key's line for the pull request setup offers, read as
@@ -246,7 +247,8 @@ pub fn setup_main(repo: &str, slug: Option<&str>, read: Option<i64>, yes: bool) 
             let offer = crate::daemon::setup::Offer {
                 signer: approval_signer_line(&approval_key_path()),
             };
-            crate::daemon::setup::run_offering(
+            // Issue 1868: the error, then the app line, are written by the wrapper.
+            crate::daemon::setup::run_offering_then_app(
                 repo,
                 slug,
                 &gh,
@@ -254,15 +256,13 @@ pub fn setup_main(repo: &str, slug: Option<&str>, read: Option<i64>, yes: bool) 
                 &mut door,
                 &mut input,
                 &mut out,
+                &mut std::io::stderr(),
             )
         }
     };
     match done {
         Ok(()) => exit(EXIT_OK),
-        Err((kind, e)) => {
-            eprintln!("makiba: {}: {e}", kind.as_str());
-            exit(kind.exit_code())
-        }
+        Err((kind, _)) => exit(kind.exit_code()),
     }
 }
 

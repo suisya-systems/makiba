@@ -6300,6 +6300,7 @@ fn required_checks(w: &StateWriter, actor: &str, action: &str, args: &Value) -> 
         return Ok(shown(v.as_deref()));
     }
     let value = super::required_checks::value(str_arg(args, "value")?).map_err(usage)?;
+    expected(w, project, key, args)?;
     w.append_event(&NewEvent {
         kind: "config_set",
         actor: Some(actor),
@@ -6730,7 +6731,9 @@ fn setup_verb(w: &StateWriter, actor: &str, args: &Value) -> Response {
         "propose" => {
             let read = event("setup_proposed", &setup_checked(args)?)?;
             // Issue 1726: this door takes `asking` at `apply`. A command asks only a door that does.
-            Ok(json!({"read": read, "asking": true}))
+            // Issue 1868: its `required_checks` set compares `expect`; a command proposes the
+            // checks only to a door that does.
+            Ok(json!({"read": read, "asking": true, "checks_expect": true}))
         }
         "show" => setup_asked_read(w, args),
         "apply" => {

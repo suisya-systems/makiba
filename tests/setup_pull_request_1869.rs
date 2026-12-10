@@ -77,7 +77,11 @@ impl Shop {
             "repos_acme_shop_git_trees_main_recursive_1",
             &json!({"truncated": truncated, "tree": tree}).to_string(),
         );
-        shop.answer("repos_acme_shop_rules_branches_main", "[]\n");
+        // Both history rules active, so that setup proposes no ruleset (Issue 1868).
+        shop.answer(
+            "repos_acme_shop_rules_branches_main",
+            "[{\"type\": \"deletion\"}, {\"type\": \"non_fast_forward\"}]\n",
+        );
         shop.answer(OPEN_PULLS, "[]\n");
         shop.answer(REF, r#"{"object": {"sha": "base-sha"}}"#);
         shop.answer(REFS, r#"{"ref": "refs/heads/makiba-setup"}"#);

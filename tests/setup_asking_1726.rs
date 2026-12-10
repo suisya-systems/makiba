@@ -64,7 +64,11 @@ impl Shop {
             "repos_acme_shop_git_trees_main_recursive_1",
             json!({"truncated": truncated, "tree": tree}).to_string(),
         );
-        write("repos_acme_shop_rules_branches_main", "[]\n".into());
+        // Both history rules active, so that setup proposes no ruleset (Issue 1868).
+        write(
+            "repos_acme_shop_rules_branches_main",
+            "[{\"type\": \"deletion\"}, {\"type\": \"non_fast_forward\"}]\n".into(),
+        );
         let shop = Shop {
             tmp,
             door,

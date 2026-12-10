@@ -180,7 +180,11 @@ impl Host {
                 "repos_acme_shop_git_trees_main_recursive_1",
                 tree.to_string(),
             ),
-            ("repos_acme_shop_rules_branches_main", "[]".into()),
+            // Both history rules active, so that setup proposes no ruleset (Issue 1868).
+            (
+                "repos_acme_shop_rules_branches_main",
+                r#"[{"type": "deletion"}, {"type": "non_fast_forward"}]"#.into(),
+            ),
             (
                 "repos_acme_shop_pulls_head_acme:makiba-setup_state_open",
                 "[]".into(),
