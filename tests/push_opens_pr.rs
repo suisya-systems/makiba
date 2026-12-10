@@ -2,8 +2,9 @@
 //! form and records it.
 //!
 //! - One POST, from the project's default branch. The title is the first commit's subject; the
-//!   body says `Closes #N` or `Part of #N`, the review at the opening and the commit messages, in
-//!   the project's artifact language.
+//!   body says `Closes #N` for the run's Issue, or `Part of #N` when a commit says so on a line of
+//!   its own and none says `Closes #N` (Issue 1857), the review at the opening and the commit
+//!   messages, in the project's artifact language.
 //! - Copied text holds no mention and no Issue reference.
 //! - A pull request of the branch that is there already is not opened again.
 //! - The POST is sent once: a failed or unknown outcome is read back, never sent again, and an
@@ -446,7 +447,7 @@ fn a_first_push_opens_the_pull_request_and_records_it() {
     let body = o.posted("body");
     assert!(
         body.starts_with(
-            "Part of #7\n\nAt opening: no review\n\nCommit messages at opening:\n\n````\n"
+            "Closes #7\n\nAt opening: no review\n\nCommit messages at opening:\n\n````\n"
         ),
         "{body}"
     );
@@ -520,9 +521,57 @@ fn the_fixed_words_follow_the_artifact_language() {
     assert_eq!(o.ended(), "recorded");
     let body = o.posted("body");
     assert!(
-        body.starts_with(&format!("Part of #7\n\n{}\n\n```\n", JA.trim_end())),
+        body.starts_with(&format!("Closes #7\n\n{}\n\n```\n", JA.trim_end())),
         "{body}"
     );
+}
+
+#[test]
+fn a_run_that_says_it_builds_a_part_leaves_its_issue_open() {
+    let mut o = org("part");
+    let head = o.commit("The first half\n\nLeft: the second half.\n\nPart of #7");
+    o.on_post_opens(&head, "");
+    o.post_answers();
+    o.start();
+    o.push();
+    assert_eq!(o.ended(), "recorded");
+    let body = o.posted("body");
+    assert!(
+        body.starts_with("Part of #7\n\nAt opening: no review\n"),
+        "{body}"
+    );
+    assert!(body.contains("\nLeft: the second half.\n"), "{body}");
+}
+
+#[test]
+fn a_closing_line_holds_beside_a_part_line() {
+    let mut o = org("both-lines");
+    o.commit("The test\n\nCloses #7");
+    let head = o.commit("The change\n\nPart of #7");
+    o.on_post_opens(&head, "");
+    o.post_answers();
+    o.start();
+    o.push();
+    assert_eq!(o.ended(), "recorded");
+    let body = o.posted("body");
+    assert!(body.starts_with("Closes #7\n\n"), "{body}");
+}
+
+#[test]
+fn a_run_with_no_issue_names_none() {
+    let mut o = org("no-issue");
+    o.write()
+        .conn()
+        .execute("UPDATE runs SET issue_refs = NULL", [])
+        .unwrap();
+    let head = o.commit("One change");
+    o.on_post_opens(&head, "");
+    o.post_answers();
+    o.start();
+    o.push();
+    assert_eq!(o.ended(), "recorded");
+    let body = o.posted("body");
+    assert!(body.starts_with("At opening: no review\n"), "{body}");
 }
 
 #[test]
