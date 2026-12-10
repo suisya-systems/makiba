@@ -842,17 +842,7 @@ pub fn apply_read(
         json!({"action": "show", "repo": repo, "read": read, "slug": slug}),
     )?;
     let items = item_lines(&record);
-    let mut report = format!("makiba setup {repo}: read {read}, as kept; nothing changed yet.\n\n");
-    // Issue 1584: a read the secretary asked for was never shown in a shell, so the sentence of
-    // how a change is checked there is said before the question.
-    if let (Some("secretary"), Some(word)) =
-        (record["asked_by"].as_str(), record["ci_words"].as_str())
-    {
-        let status = door("status", json!({}))?;
-        let lang = status["conversation_language"].as_str().unwrap_or("en");
-        let said = crate::words::Words::new(lang).get(&format!("setup.{word}"));
-        report.push_str(&format!("{said}\n\n"));
-    }
+    let mut report = kept_report(repo, read, &record, door)?;
     report.push_str(&numbered(&items));
     if yes {
         show(&report, out)?;
@@ -1091,6 +1081,355 @@ pub(super) fn read_proposal(
     })
 }
 
+/// Issue 1865: [`read_proposal`] for the preparation `makibad` makes at the secretary's request,
+/// the record also holding what [`run_offering`] applies after the door's items: the default
+/// branch as read, the checks it requires, the missing history rules, and the pull request's files
+/// with the commit they were read at. The approval key is not read here: whether its line is in
+/// the signers file is left `unknown` where the file is there. With the word of how a change is
+/// checked there.
+pub(super) fn read_kept(
+    repo: &str,
+    slug: Option<&str>,
+    gh: &str,
+    door: &mut dyn FnMut(&str, Value) -> Result<Value, Failure>,
+    cancel: &AtomicBool,
+) -> Result<(Value, Option<&'static str>), Failure> {
+    let reading = read_proposal(repo, slug, gh, door, cancel)?;
+    let mut record = reading.record;
+    record["branch"] = reading.branch.clone().into();
+    let project = record["slug"].as_str().map(String::from);
+    if let (Some(p), Some(read)) = (project, &reading.required)
+        && !read.is_empty()
+        && let Some((_, value, had)) = checks_item(&p, read, door)?
+    {
+        record["checks"] = json!({"value": value, "had": had});
+    }
+    if reading.history {
+        record["ruleset"] = true.into();
+    }
+    if reading.whole
+        && let Ok(commit) = branch_commit(gh, repo, &reading.branch, cancel)
+    {
+        record["commit"] = commit.into();
+        let trust = (!reading.trust_list).then(|| proposed_trust_list(&reading.test_folders));
+        let line = if reading.signers.is_some() {
+            "unknown"
+        } else {
+            "missing"
+        };
+        record["pull"] = json!({"trust_list": trust, "signers": reading.signers, "line": line});
+    }
+    Ok((record, reading.ci_words))
+}
+
+/// Issue 1865: the items of a kept read that are applied after the door's, each on its own, in
+/// that order: the required checks, the ruleset, the pull request.
+pub(super) fn after_lines(record: &Value) -> Vec<Vec<String>> {
+    let mut items = Vec::new();
+    let branch = text(record, "branch");
+    let checks = &record["checks"];
+    if checks.is_object() {
+        items.push(vec![checks_line(
+            text(record, "slug"),
+            text(checks, "value"),
+            text(checks, "had"),
+            branch,
+        )]);
+    }
+    if record["ruleset"] == json!(true) {
+        items.push(vec![ruleset_line(branch)]);
+    }
+    if let Some(adds) = pull_adds(record) {
+        items.push(vec![format!(
+            "pull request to {} from branch {SETUP_BRANCH}: adds {adds}. You land it; makiba never asks for it",
+            text(record, "repo")
+        )]);
+    }
+    items
+}
+
+/// What the kept pull request adds, in words; None when the record holds none.
+fn pull_adds(record: &Value) -> Option<String> {
+    let pull = &record["pull"];
+    if !pull.is_object() {
+        return None;
+    }
+    let mut adds = Vec::new();
+    if let Some(list) = pull["trust_list"].as_array() {
+        let list: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
+        adds.push(format!("{TRUST_FILE} ({})", list.join(", ")));
+    }
+    match text(pull, "line") {
+        "missing" => adds.push(format!("the approval key's line to {SIGNERS_FILE}")),
+        "unknown" => adds.push(format!(
+            "the approval key's line to {SIGNERS_FILE} if it is not there yet"
+        )),
+        _ => {}
+    }
+    (!adds.is_empty()).then(|| adds.join(" and "))
+}
+
+/// Issue 1865: [`apply_read`], with the items of [`after_lines`] too, applied after the door's as
+/// [`run_offering`] applies them: `gh` is the person's, and `offer` holds the approval key's line.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_read_offering(
+    repo: &str,
+    slug: &str,
+    read: i64,
+    yes: bool,
+    gh: &str,
+    offer: &Offer,
+    door: &mut dyn FnMut(&str, Value) -> Result<Value, Failure>,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<(), Failure> {
+    let record = door(
+        "setup",
+        json!({"action": "show", "repo": repo, "read": read, "slug": slug}),
+    )?;
+    let items = item_lines(&record);
+    let after = after_lines(&record);
+    let mut all = items.clone();
+    all.extend(after.iter().cloned());
+    let mut report = kept_report(repo, read, &record, door)?;
+    report.push_str(&numbered(&all));
+    let (first, last) = (items.len() + 1, all.len());
+    report.push_str(&match after.len() {
+        0 => String::new(),
+        1 => format!(
+            "Item {first} is applied after the rest, on its own: if it fails, it is said and changes nothing else.\n"
+        ),
+        _ => format!(
+            "Items {first} to {last} are applied after the rest, each on its own: one that fails is said and changes nothing else.\n"
+        ),
+    });
+    if yes {
+        show(&report, out)?;
+    } else if !asked(report, all.len(), input, out)? {
+        return Ok(());
+    }
+    apply(repo, Some(slug), read, items.len(), None, door, out)?;
+    apply_after(&record, gh, offer, door, out, first)
+}
+
+/// The kept read's report before its items, as [`apply_read`] and [`apply_read_offering`] show it.
+fn kept_report(
+    repo: &str,
+    read: i64,
+    record: &Value,
+    door: &mut dyn FnMut(&str, Value) -> Result<Value, Failure>,
+) -> Result<String, Failure> {
+    let mut report = format!("makiba setup {repo}: read {read}, as kept; nothing changed yet.\n\n");
+    // Issue 1584: a read the secretary asked for was never shown in a shell, so the sentence of
+    // how a change is checked there is said before the question.
+    if let (Some("secretary"), Some(word)) =
+        (record["asked_by"].as_str(), record["ci_words"].as_str())
+    {
+        let status = door("status", json!({}))?;
+        let lang = status["conversation_language"].as_str().unwrap_or("en");
+        let said = crate::words::Words::new(lang).get(&format!("setup.{word}"));
+        report.push_str(&format!("{said}\n\n"));
+    }
+    Ok(report)
+}
+
+/// Apply the kept read's [`after_lines`], numbered from `first`, each on its own and said after its
+/// own outcome. None of them when the default branch is no longer the one read.
+fn apply_after(
+    record: &Value,
+    gh: &str,
+    offer: &Offer,
+    door: &mut dyn FnMut(&str, Value) -> Result<Value, Failure>,
+    out: &mut dyn Write,
+    first: usize,
+) -> Result<(), Failure> {
+    let count = after_lines(record).len();
+    if count == 0 {
+        return Ok(());
+    }
+    let repo = text(record, "repo");
+    let kept = text(record, "branch");
+    let which = match count {
+        1 => format!("{first}"),
+        _ => format!("{first} to {}", first + count - 1),
+    };
+    let path = format!("repos/{repo}");
+    let now = run_gh(gh, &["api", &path], &AtomicBool::new(false))
+        .map_err(gh_error)
+        .and_then(|t| {
+            serde_json::from_str::<Value>(&t).map_err(|e| format!("the answer is not JSON: {e}"))
+        })
+        .map(|v| text(&v, "default_branch").to_string());
+    match now {
+        Ok(b) if b == kept => {}
+        Ok(b) => {
+            let _ = writeln!(
+                out,
+                "Not applied {which}: the default branch of {repo} is now {}, not {}; run makiba setup again.",
+                shown(&b),
+                shown(kept)
+            );
+            return Ok(());
+        }
+        Err(e) => {
+            let _ = writeln!(
+                out,
+                "Not applied {which}: cannot read the default branch of {repo} ({}); run makiba setup again.",
+                shown(&e)
+            );
+            return Ok(());
+        }
+    }
+    let mut k = first - 1;
+    let checks = &record["checks"];
+    if checks.is_object() {
+        k += 1;
+        let (value, had) = (text(checks, "value"), text(checks, "had"));
+        apply_checks(k, text(record, "slug"), value, had, door, out);
+    }
+    if record["ruleset"] == json!(true) {
+        k += 1;
+        apply_ruleset(k, gh, repo, out);
+    }
+    if pull_adds(record).is_none() {
+        return Ok(());
+    }
+    k += 1;
+    let commit = text(record, "commit");
+    match kept_pull_files(gh, record, offer) {
+        Err(why) => {
+            let _ = writeln!(out, "Not applied {k}: {why}.");
+            Ok(())
+        }
+        Ok(files) if files.is_empty() => {
+            let _ = writeln!(
+                out,
+                "Nothing to add for {k}: {TRUST_FILE} is there and the approval key's line is there already."
+            );
+            Ok(())
+        }
+        Ok(files) => match open_pull(gh, repo, kept, commit, &files) {
+            Ok(url) => {
+                let _ = writeln!(out, "Applied {k}: pull request {}", shown(&url));
+                Ok(())
+            }
+            Err(e) => {
+                let _ = writeln!(out, "Not applied {k}: {}.", shown(&e));
+                Err((ErrorKind::Unavailable, e))
+            }
+        },
+    }
+}
+
+/// The files of the kept pull request, made from the kept commit: the trust list where it was
+/// missing, and the signers file of that commit with the approval key's line where it lacks it. The
+/// signers file is read at that commit and must be the one read; one that was missing is made new,
+/// so GitHub refuses it where it is there. Empty when nothing is to be added; Err why it is not
+/// applied.
+fn kept_pull_files(gh: &str, record: &Value, offer: &Offer) -> Result<Vec<PullFile>, String> {
+    let repo = text(record, "repo");
+    let commit = text(record, "commit");
+    let pull = &record["pull"];
+    let line = match &offer.signer {
+        Ok(line) => line.trim().to_string(),
+        Err(e) => return Err(format!("approval key: {}; run makiba up first", shown(e))),
+    };
+    let mut files = Vec::new();
+    if let Some(list) = pull["trust_list"].as_array() {
+        let list: Vec<String> = list
+            .iter()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect();
+        files.push(trust_file(&list));
+    }
+    let (content, sha) = match pull["signers"].as_str() {
+        None => (String::new(), None),
+        Some(id) => {
+            let path = format!(
+                "repos/{repo}/contents/{SIGNERS_FILE}?ref={}",
+                path_part(commit)
+            );
+            let file = run_gh(gh, &["api", &path], &AtomicBool::new(false))
+                .map_err(gh_error)
+                .and_then(|t| {
+                    serde_json::from_str::<Value>(&t)
+                        .map_err(|e| format!("the answer is not JSON: {e}"))
+                })
+                .map_err(|e| {
+                    format!(
+                        "cannot read {SIGNERS_FILE} at the commit read ({}); run makiba setup again",
+                        shown(&e)
+                    )
+                })?;
+            if text(&file, "sha") != id {
+                return Err(format!(
+                    "{SIGNERS_FILE} at the commit read is not the file read; run makiba setup again"
+                ));
+            }
+            let content = unbase64(text(&file, "content"))
+                .and_then(|b| String::from_utf8(b).ok())
+                .ok_or_else(|| {
+                    format!(
+                        "{SIGNERS_FILE} at the commit read is not text GitHub sent whole; run makiba setup again"
+                    )
+                })?;
+            (content, Some(id.to_string()))
+        }
+    };
+    if !content.lines().any(|l| l.trim() == line) {
+        let mut content = content;
+        if !content.is_empty() && !content.ends_with('\n') {
+            content.push('\n');
+        }
+        content.push_str(&line);
+        content.push('\n');
+        files.push(PullFile {
+            path: SIGNERS_FILE,
+            content,
+            sha,
+            words: format!("the approval key's line to {SIGNERS_FILE}"),
+        });
+    }
+    if files.is_empty() {
+        return Ok(files);
+    }
+    match open_from_setup(gh, repo) {
+        Ok(None) => Ok(files),
+        Ok(Some(number)) => Err(format!(
+            "pull request #{number} from {SETUP_BRANCH} is open: land or close it, then run makiba setup again"
+        )),
+        Err(e) => Err(format!(
+            "cannot read whether a pull request from {SETUP_BRANCH} is open ({e})"
+        )),
+    }
+}
+
+/// Standard base64, as GitHub's contents API gives a file: line breaks skipped, padding taken.
+fn unbase64(text: &str) -> Option<Vec<u8>> {
+    let mut bits = 0u32;
+    let mut n = 0;
+    let mut bytes = Vec::new();
+    for c in text.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' => continue,
+            _ => return None,
+        };
+        bits = bits << 6 | v as u32;
+        n += 6;
+        if n >= 8 {
+            n -= 8;
+            bytes.push((bits >> n) as u8);
+        }
+    }
+    Some(bytes)
+}
+
 /// Read, propose, keep, ask once, apply. `door` sends one request with the caller's key and gives its
 /// result or its refusal; `gh` is the program that reads GitHub. Ok when nothing was refused. It
 /// offers no pull request: [`run_offering`] does.
@@ -1189,19 +1528,7 @@ fn pull_files(
     if files.is_empty() {
         return (String::new(), files);
     }
-    let path = format!("repos/{repo}/git/ref/heads/{}", path_part(branch));
-    let head = run_gh(gh, &["api", &path], &AtomicBool::new(false))
-        .map_err(gh_error)
-        .and_then(|t| {
-            serde_json::from_str::<Value>(&t).map_err(|e| format!("the answer is not JSON: {e}"))
-        })
-        .and_then(|v| {
-            v["object"]["sha"]
-                .as_str()
-                .map(str::to_string)
-                .ok_or_else(|| "no object.sha".to_string())
-        });
-    match head {
+    match branch_commit(gh, repo, branch, &AtomicBool::new(false)) {
         Ok(sha) => (sha, files),
         Err(e) => {
             let missing = files.iter().map(|f| f.path).collect::<Vec<_>>();
@@ -1214,6 +1541,27 @@ fn pull_files(
             (String::new(), Vec::new())
         }
     }
+}
+
+/// The commit `branch` is at, or why it cannot be read.
+fn branch_commit(
+    gh: &str,
+    repo: &str,
+    branch: &str,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    let path = format!("repos/{repo}/git/ref/heads/{}", path_part(branch));
+    run_gh(gh, &["api", &path], cancel)
+        .map_err(gh_error)
+        .and_then(|t| {
+            serde_json::from_str::<Value>(&t).map_err(|e| format!("the answer is not JSON: {e}"))
+        })
+        .and_then(|v| {
+            v["object"]["sha"]
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| "no object.sha".to_string())
+        })
 }
 
 /// What the pull request would write, before the commit it is made from is read.
@@ -1232,21 +1580,7 @@ fn missing_files(
     let api = |args: &[&str]| run_gh(gh, args, &AtomicBool::new(false)).map_err(gh_error);
     let mut files = Vec::new();
     if !trust_list {
-        let mut list: Vec<String> = super::design_approval::BUILT_IN
-            .iter()
-            .map(|b| b.to_string())
-            .collect();
-        for f in folders {
-            if !list.contains(f) {
-                list.push(f.clone());
-            }
-        }
-        files.push(PullFile {
-            path: TRUST_FILE,
-            content: format!("{TRUST_HEADER}{}\n", list.join("\n")),
-            sha: None,
-            words: format!("{TRUST_FILE} ({})", shown(&list.join(", "))),
-        });
+        files.push(trust_file(&proposed_trust_list(folders)));
     }
     match &offer.signer {
         Err(e) => questions.push(format!("approval key: {}; run makiba up first", shown(e))),
@@ -1289,41 +1623,68 @@ fn missing_files(
     if files.is_empty() {
         return files;
     }
-    let owner = repo.split('/').next().unwrap_or_default();
-    let path = format!("repos/{repo}/pulls?head={owner}:{SETUP_BRANCH}&state=open");
-    let open = api(&["api", &path]).and_then(|t| {
-        serde_json::from_str::<Value>(&t).map_err(|e| format!("the answer is not JSON: {e}"))
-    });
     let missing = files
         .iter()
         .map(|f| f.path)
         .collect::<Vec<_>>()
         .join(" and ");
-    match open {
+    match open_from_setup(gh, repo) {
         Err(e) => {
             questions.push(format!(
-                "cannot read whether a pull request from {SETUP_BRANCH} is open ({}); {missing} are not proposed",
-                shown(&e)
+                "cannot read whether a pull request from {SETUP_BRANCH} is open ({e}); {missing} are not proposed"
             ));
             Vec::new()
         }
-        Ok(v) => match v.as_array().and_then(|a| a.first()) {
-            None if v.is_array() => files,
-            None => {
-                questions.push(format!(
-                    "cannot read whether a pull request from {SETUP_BRANCH} is open (the answer is not a list); {missing} are not proposed"
-                ));
-                Vec::new()
-            }
-            Some(pr) => {
-                questions.push(format!(
-                    "pull request #{} from {SETUP_BRANCH} is open; {missing} still missing on {}: land or close it, then run makiba setup again",
-                    pr["number"],
-                    shown(branch)
-                ));
-                Vec::new()
-            }
-        },
+        Ok(None) => files,
+        Ok(Some(number)) => {
+            questions.push(format!(
+                "pull request #{number} from {SETUP_BRANCH} is open; {missing} still missing on {}: land or close it, then run makiba setup again",
+                shown(branch)
+            ));
+            Vec::new()
+        }
+    }
+}
+
+/// The trust list proposed for a repository without one: the built-in paths, then its test
+/// folders.
+fn proposed_trust_list(folders: &[String]) -> Vec<String> {
+    let mut list: Vec<String> = super::design_approval::BUILT_IN
+        .iter()
+        .map(|b| b.to_string())
+        .collect();
+    for f in folders {
+        if !list.contains(f) {
+            list.push(f.clone());
+        }
+    }
+    list
+}
+
+/// The trust list file of `list`, made new.
+fn trust_file(list: &[String]) -> PullFile {
+    PullFile {
+        path: TRUST_FILE,
+        content: format!("{TRUST_HEADER}{}\n", list.join("\n")),
+        sha: None,
+        words: format!("{TRUST_FILE} ({})", shown(&list.join(", "))),
+    }
+}
+
+/// The number of the pull request open from [`SETUP_BRANCH`], None when none is; or why it cannot
+/// be read, as shown.
+fn open_from_setup(gh: &str, repo: &str) -> Result<Option<String>, String> {
+    let owner = repo.split('/').next().unwrap_or_default();
+    let path = format!("repos/{repo}/pulls?head={owner}:{SETUP_BRANCH}&state=open");
+    let v = run_gh(gh, &["api", &path], &AtomicBool::new(false))
+        .map_err(gh_error)
+        .and_then(|t| {
+            serde_json::from_str::<Value>(&t).map_err(|e| format!("the answer is not JSON: {e}"))
+        })
+        .map_err(|e| shown(&e))?;
+    match v.as_array() {
+        None => Err("the answer is not a list".into()),
+        Some(a) => Ok(a.first().map(|pr| pr["number"].to_string())),
     }
 }
 
@@ -1481,17 +1842,10 @@ pub fn run_offering(
     };
     let mut extra: Vec<String> = Vec::new();
     if let Some((p, value, had)) = &checks {
-        let now = if had.is_empty() { "not set" } else { had };
-        extra.push(format!(
-            "required_checks of {p}: {value} (what {} requires; now {now})",
-            shown(&branch)
-        ));
+        extra.push(checks_line(p, value, had, &branch));
     }
     if history {
-        extra.push(format!(
-            "ruleset of {} on GitHub: \"Restrict deletions\" and \"Block force pushes\", enforcement active, no bypass list (created with your gh login, which can also remove it)",
-            shown(&branch)
-        ));
+        extra.push(ruleset_line(&branch));
     }
     // A door of an older makibad takes no answer, so it is not asked for.
     let choose = choose && kept["asking"] == json!(true);
@@ -1583,39 +1937,11 @@ pub fn run_offering(
     let mut k = n;
     if let Some((p, value, had)) = &checks {
         k += 1;
-        let args = json!({"action": "set", "key": super::required_checks::KEY,
-                          "project": p, "value": value, "expect": had});
-        let _ = match door("config", args) {
-            Ok(_) => writeln!(out, "Applied {k}."),
-            // The door may have set it before its answer was lost: not known.
-            Err((ErrorKind::Unavailable | ErrorKind::Internal, e)) => writeln!(
-                out,
-                "Not known whether {k} was applied: {}. Run makiba config get required_checks --project {p} to see it.",
-                shown(&e)
-            ),
-            Err((kind, e)) => writeln!(
-                out,
-                "Not applied {k}: {}: {}. Nothing else changed by it.",
-                kind.as_str(),
-                shown(&e)
-            ),
-        };
+        apply_checks(k, p, value, had, door, out);
     }
     if history {
         k += 1;
-        let _ = match create_ruleset(gh, repo) {
-            Ok(()) => writeln!(out, "Applied {k}."),
-            Err((true, e)) => writeln!(
-                out,
-                "Not applied {k}: {}. Nothing else changed by it.",
-                shown(&e)
-            ),
-            Err((false, e)) => writeln!(
-                out,
-                "Not known whether {k} was applied: {}. Look at the repository's rulesets before you run makiba setup again.",
-                shown(&e)
-            ),
-        };
+        apply_ruleset(k, gh, repo, out);
     }
     if asking.is_some() {
         let when = if register {
@@ -1676,13 +2002,81 @@ pub fn run_offering_then_app(
         let _ = writeln!(err, "makiba: {}: {e}", kind.as_str());
         let _ = err.flush();
     }
+    write_app_line(out);
+    done
+}
+
+/// The line that adds this organization to the app (Issue 1868).
+pub fn write_app_line(out: &mut dyn Write) {
     let _ = writeln!(
         out,
         "app: to see this organization in the app, run on the app's machine: {}",
         crate::base::app::app_register_command(&super::base_session())
     );
     let _ = out.flush();
-    done
+}
+
+/// The item that sets the project `p`'s `required_checks` to `value`.
+fn checks_line(p: &str, value: &str, had: &str, branch: &str) -> String {
+    let now = if had.is_empty() { "not set" } else { had };
+    format!(
+        "required_checks of {p}: {value} (what {} requires; now {now})",
+        shown(branch)
+    )
+}
+
+/// The item that creates the ruleset of [`create_ruleset`].
+fn ruleset_line(branch: &str) -> String {
+    format!(
+        "ruleset of {} on GitHub: \"Restrict deletions\" and \"Block force pushes\", enforcement active, no bypass list (created with your gh login, which can also remove it)",
+        shown(branch)
+    )
+}
+
+/// Item `k`: set the project `p`'s `required_checks` to `value` where it is still `had`, and say
+/// how it went.
+fn apply_checks(
+    k: usize,
+    p: &str,
+    value: &str,
+    had: &str,
+    door: &mut dyn FnMut(&str, Value) -> Result<Value, Failure>,
+    out: &mut dyn Write,
+) {
+    let args = json!({"action": "set", "key": super::required_checks::KEY,
+                      "project": p, "value": value, "expect": had});
+    let _ = match door("config", args) {
+        Ok(_) => writeln!(out, "Applied {k}."),
+        // The door may have set it before its answer was lost: not known.
+        Err((ErrorKind::Unavailable | ErrorKind::Internal, e)) => writeln!(
+            out,
+            "Not known whether {k} was applied: {}. Run makiba config get required_checks --project {p} to see it.",
+            shown(&e)
+        ),
+        Err((kind, e)) => writeln!(
+            out,
+            "Not applied {k}: {}: {}. Nothing else changed by it.",
+            kind.as_str(),
+            shown(&e)
+        ),
+    };
+}
+
+/// Item `k`: create the ruleset of [`create_ruleset`] and say how it went.
+fn apply_ruleset(k: usize, gh: &str, repo: &str, out: &mut dyn Write) {
+    let _ = match create_ruleset(gh, repo) {
+        Ok(()) => writeln!(out, "Applied {k}."),
+        Err((true, e)) => writeln!(
+            out,
+            "Not applied {k}: {}. Nothing else changed by it.",
+            shown(&e)
+        ),
+        Err((false, e)) => writeln!(
+            out,
+            "Not known whether {k} was applied: {}. Look at the repository's rulesets before you run makiba setup again.",
+            shown(&e)
+        ),
+    };
 }
 
 /// Issue 1868: the project's `required_checks` to propose, as (project, new value, value read),

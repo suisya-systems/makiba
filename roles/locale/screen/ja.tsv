@@ -386,6 +386,10 @@ setup.note.taken	名前 {x} は別のリポジトリが使っています。別�
 setup.note.invalid	{x} はプロジェクト名にできません。別の名前で準備し直してください
 setup.note.changed	読み取った後に設定が変わりました。準備し直してください
 setup.note.fetching	プロジェクト {x} を複製しています
+setup.note.checks	「はい」と答えると、makiba は取り込む前に {repo} と同じチェック {x} の成功も求めるようになります
+setup.note.ruleset	「はい」と答えると、makiba は {repo} の既定のブランチを削除や強制プッシュから守るルールも GitHub に追加します。あなたの GitHub ログインで作るため、同じログインで外すこともできます
+setup.note.pull	「はい」と答えると、makiba は {x} を追加するプルリクエストも {repo} に 1 件開きます。取り込むのはあなたで、makiba は取り込みません
+setup.note.pull_line	承認鍵の行が .github/acceptance-approvers にまだなければ、それも追加します
 own.merge.question	{pr} をマージしますか?
 own.merge.if_yes	makiba がもう一度確認してから、マージするか GitHub のマージキューに入れます。確認で新しい指摘が出た場合や、確認か GitHub で断られた場合は、何もマージされません。
 own.merge.if_no	何もマージされません。窓口には、指示がない限りこのバージョンについて改めて尋ねないよう伝えます。断るには: {cmd}

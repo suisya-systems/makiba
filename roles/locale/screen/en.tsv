@@ -387,6 +387,10 @@ setup.note.taken	The name {x} belongs to another repository: prepare again with 
 setup.note.invalid	{x} cannot be a project name: prepare again with another name
 setup.note.changed	Settings changed since this was read: prepare again
 setup.note.fetching	Project {x} is being copied now
+setup.note.checks	On yes, makiba also requires the checks {x} before it merges, as {repo} does
+setup.note.ruleset	On yes, makiba also adds a rule on GitHub so that {repo}'s default branch cannot be deleted or force-pushed; made with your GitHub login, which can also remove it
+setup.note.pull	On yes, makiba also opens one pull request to {repo} that adds {x}; you merge it, makiba never does
+setup.note.pull_line	If the approval key's line is not in .github/acceptance-approvers yet, it adds that too
 own.merge.question	Should {pr} be merged?
 own.merge.if_yes	makiba checks it once more and then merges it, or puts it in GitHub's merge queue. If that check finds something new, or the check or GitHub refuses it, nothing is merged.
 own.merge.if_no	Nothing is merged, and the secretary is told not to ask again for this version unless you say so. To refuse: {cmd}

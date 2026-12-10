@@ -688,6 +688,8 @@ struct Known {
     status: Value,
     /// `network_hosts` of every slug the reading can choose.
     hosts: std::collections::HashMap<String, String>,
+    /// Issue 1865: `required_checks` of every slug the reading can choose.
+    checks: std::collections::HashMap<String, String>,
 }
 
 impl Known {
@@ -704,9 +706,11 @@ impl Known {
         };
         let name = parse_repo(repo).map(|(_, n)| n.to_ascii_lowercase());
         let mut hosts = std::collections::HashMap::new();
+        let mut checks = std::collections::HashMap::new();
         let slugs = projects.iter().map(|(s, _)| s.as_str());
         for s in slugs.chain(slug).chain(name.as_deref()) {
             hosts.insert(s.to_string(), setting(s, HOSTS_KEY)?);
+            checks.insert(s.to_string(), setting(s, super::required_checks::KEY)?);
         }
         let listed: Vec<Value> = projects
             .iter()
@@ -717,6 +721,7 @@ impl Known {
             owners: setting("", OWNERS_KEY)?,
             status: json!({"projects": listed, "conversation_language": lang}),
             hosts,
+            checks,
         })
     }
 }
@@ -736,13 +741,16 @@ fn read_for_secretary(
             let project = args["project"].as_str().unwrap_or_default();
             Ok(json!({"value": known.hosts.get(project)}))
         }
+        ("config", Some(super::required_checks::KEY)) => {
+            let project = args["project"].as_str().unwrap_or_default();
+            Ok(json!({"value": known.checks.get(project)}))
+        }
         ("status", _) => Ok(known.status.clone()),
         _ => Err((ErrorKind::Unavailable, format!("{verb} is not read here"))),
     };
-    let reading = super::setup::read_proposal(repo, slug, gh, &mut door, cancel)
+    let (mut record, ci_words) = super::setup::read_kept(repo, slug, gh, &mut door, cancel)
         .map_err(|(kind, why)| refuse(kind, why, ""))?;
-    let mut record = reading.record;
-    if let Some(word) = reading.ci_words {
+    if let Some(word) = ci_words {
         record["ci_words"] = word.into();
     }
     Ok(record)
@@ -765,9 +773,14 @@ fn finish_prepare(
                     None => format!(
                         "The preparation of {repo} (read {read}) could not choose a project name. The person's screen says why and offers no approval. Ask the person for a name and prepare again with slug."
                     ),
-                    Some(_) if super::setup::item_lines(record).is_empty() => format!(
-                        "The preparation of {repo} found nothing to apply: nothing waits for the person."
-                    ),
+                    Some(_)
+                        if super::setup::item_lines(record).is_empty()
+                            && super::setup::after_lines(record).is_empty() =>
+                    {
+                        format!(
+                            "The preparation of {repo} found nothing to apply: nothing waits for the person."
+                        )
+                    }
                     Some(slug) => format!(
                         "The preparation of {repo} is ready (read {read}, project {slug}). Nothing is set or registered yet. Only the person approves it: on their screen, or with makiba setup {repo} --slug {slug} --read {read} in their own shell. Tell them it waits for their approval."
                     ),

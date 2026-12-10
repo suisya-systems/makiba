@@ -6434,7 +6434,10 @@ fn setup_blocked(conn: &Connection, record: &Value) -> rusqlite::Result<Option<&
 pub fn setups(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
     let mut out = Vec::new();
     for mut record in setup_kept(conn)? {
-        if super::setup::item_lines(&record).is_empty() && !record["slug"].is_null() {
+        if super::setup::item_lines(&record).is_empty()
+            && super::setup::after_lines(&record).is_empty()
+            && !record["slug"].is_null()
+        {
             continue;
         }
         record["blocked"] = json!(setup_blocked(conn, &record)?);
@@ -6511,7 +6514,80 @@ pub(super) fn setup_checked(args: &Value) -> Result<Value, DoorError> {
     if let Some(w @ ("no_ci" | "publish_only")) = args["ci_words"].as_str() {
         record["ci_words"] = w.into();
     }
+    setup_after_checked(args, &mut record)?;
     Ok(record)
+}
+
+/// Issue 1865: the fields of a proposal that [`super::setup::after_lines`] reads, each checked:
+/// the default branch as read, the checks it requires, the missing history rules, and the pull
+/// request with the commit it is made from. A proposal without the branch keeps none of them.
+fn setup_after_checked(args: &Value, record: &mut Value) -> Result<(), DoorError> {
+    let bad = |what: &str| usage(format!("setup propose: {what}"));
+    let Some(branch) = args["branch"].as_str() else {
+        return Ok(());
+    };
+    let ref_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/');
+    if branch.is_empty()
+        || branch.len() > 255
+        || branch.starts_with('-')
+        || !branch.chars().all(ref_char)
+    {
+        return Err(bad("the branch is not a plain branch name"));
+    }
+    record["branch"] = branch.into();
+    let checks = &args["checks"];
+    if !checks.is_null() {
+        let value = super::setup::text(checks, "value");
+        let kept =
+            |n: &&str| !n.contains(',') && super::required_checks::value(n).as_deref() == Ok(*n);
+        let names = super::setup::parts(value);
+        if names.is_empty() || !names.iter().all(kept) || !checks["had"].is_string() {
+            return Err(bad("the checks are not names required_checks keeps"));
+        }
+        record["checks"] = json!({"value": value, "had": super::setup::text(checks, "had")});
+    }
+    if args["ruleset"] == json!(true) {
+        record["ruleset"] = true.into();
+    }
+    let pull = &args["pull"];
+    if pull.is_null() {
+        return Ok(());
+    }
+    let token =
+        |v: &str, ok: &dyn Fn(char) -> bool| !v.is_empty() && v.len() <= 128 && v.chars().all(ok);
+    let commit = super::setup::text(args, "commit");
+    let commit_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    if !token(commit, &commit_char) {
+        return Err(bad("the commit is not a plain id"));
+    }
+    let signers = match &pull["signers"] {
+        Value::Null => Value::Null,
+        Value::String(id) if token(id, &|c: char| c.is_ascii_graphic()) => json!(id),
+        _ => return Err(bad("the signers file's id is not a plain id")),
+    };
+    let trust_list = match &pull["trust_list"] {
+        Value::Null => Value::Null,
+        Value::Array(list) => {
+            let mut paths = Vec::new();
+            for p in list {
+                match p.as_str() {
+                    Some(p) if super::design_approval::plain(p) && !p.starts_with('#') => {
+                        paths.push(p)
+                    }
+                    _ => return Err(bad("a trust path is not a plain path")),
+                }
+            }
+            json!(paths)
+        }
+        _ => return Err(bad("the trust list is not a list")),
+    };
+    let line = match super::setup::text(pull, "line") {
+        l @ ("missing" | "unknown" | "present") => l,
+        _ => return Err(bad("the signers line is missing, unknown or present")),
+    };
+    record["commit"] = commit.into();
+    record["pull"] = json!({"trust_list": trust_list, "signers": signers, "line": line});
+    Ok(())
 }
 
 /// Issue 1584: the door's half of the secretary's `project` with `prepare`: refuse at once, or
@@ -6753,7 +6829,11 @@ fn setup_verb(w: &StateWriter, actor: &str, args: &Value) -> Response {
                 return Err(refuse(ErrorKind::Conflict, why, ""));
             }
             // A project name still to be chosen has nothing to set it on.
-            if super::setup::item_lines(&record).is_empty() && (asking.is_none() || slug.is_empty())
+            // Issue 1865: a read whose items are all applied after the door's (`setup::after_lines`)
+            // is applied here with nothing set.
+            if super::setup::item_lines(&record).is_empty()
+                && super::setup::after_lines(&record).is_empty()
+                && (asking.is_none() || slug.is_empty())
             {
                 return Err(refuse(ErrorKind::Conflict, "nothing to apply", ""));
             }
