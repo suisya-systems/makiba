@@ -683,7 +683,8 @@ enum Done {
         base_merge: bool,
         shared: bool,
     },
-    /// Issue 1845: nothing was sent, `head` waits for another task's pull request.
+    /// Issue 1845: nothing was sent, the worktree's `head` waits for another task's pull
+    /// request.
     Waits { head: String },
     /// `update`: nothing to merge or push; origin's head of the branch, and `base_merge` as above.
     Current { head: String, base_merge: bool },
@@ -1637,7 +1638,10 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
     // Issue 1845.
     let shared = serial::shared(dir, &judged, &new, &j.before.design_files)?;
     if shared && j.before.held_back {
-        return Ok(Done::Waits { head: new });
+        // Not the merge commit, which no report names: the head it was made from waits.
+        return Ok(Done::Waits {
+            head: head.to_string(),
+        });
     }
     push_head(dir, &new, &j.branch).map_err(|e| {
         format!("the merged head {new} was not pushed: {e}; nothing changed at origin, update or push again")
