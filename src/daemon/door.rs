@@ -11209,6 +11209,18 @@ fn auto_still_waits(
     pr: i64,
     head: &str,
 ) -> Result<(), DoorError> {
+    // Issue 1867: a push of the branch began to wait after the pass started this request.
+    if let Some(task) = args["auto"]["task"].as_str()
+        && super::serial::push_held(w.conn(), task).map_err(internal)?
+    {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "{repo}#{pr} at {head} no longer waits for a merge request; nothing was recorded"
+            ),
+            "",
+        ));
+    }
     // Issue 1663: after a merge-order wait, read from that wait's record, not the one this
     // request's gate has just written.
     let after_gate = args["auto"]["after_gate"].as_i64();
