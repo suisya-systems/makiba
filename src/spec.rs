@@ -779,6 +779,10 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
         "runs[].issue",
         "the Issue number of the run in its own project, null when none",
     ),
+    (
+        "runs[].issue_title",
+        "the Issue's title the person's words are written for, null without an Issue",
+    ),
     ("runs[].kind", "the kind of the newest launch"),
     (
         "runs[].model",
