@@ -444,7 +444,6 @@ asking.type	1、2、3 のどれかを入力してください(Enter なら後で
 asking.set	設定しました。
 asking.later	リポジトリの複製が終わると設定されます。
 asking.unset	選ばれませんでした。この設定は変わっていません。次の setup でもう一度聞きます。
-asking.trust_list	あと一つ、あなたの作業が必要です。このリポジトリにはファイル .github/trust-paths がありません。追加するまでは、承認を待つ設計と既存のテストの変更は、毎回あなたに確認します。追加するには、次のページを開いてファイルをコミットしてください:
 settings.open	設定
 settings.close	閉じる
 settings.main	よく変える設定

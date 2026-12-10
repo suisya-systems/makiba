@@ -445,7 +445,6 @@ asking.type	Type 1, 2 or 3 (Enter: decide later):
 asking.set	Set.
 asking.later	makiba sets this when it has copied the repository.
 asking.unset	Not chosen. Nothing about this changed, and the next setup asks again.
-asking.trust_list	One step is left for you: the repository has no file .github/trust-paths. Until it does, each design that waits for approval and each change to an existing test still comes to you. To add it, open this page and commit the file:
 settings.open	Settings
 settings.close	Close
 settings.main	Settings you may want to change

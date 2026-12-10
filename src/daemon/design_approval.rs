@@ -55,7 +55,7 @@ fn git(repo: &Path, args: &[&str]) -> Option<Vec<u8>> {
 }
 
 /// A repository-relative path of plain components, or a folder of them ending in `/`.
-fn plain(p: &str) -> bool {
+pub(crate) fn plain(p: &str) -> bool {
     let body = p.strip_suffix('/').unwrap_or(p);
     !body.is_empty()
         && !p.starts_with('/')

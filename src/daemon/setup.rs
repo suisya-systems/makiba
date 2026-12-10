@@ -313,6 +313,10 @@ struct Ready {
     unread: bool,
     /// `.github/trust-paths` is listed, or may be there past a list cut short.
     trust_list: bool,
+    /// The test folders the file list shows ([`test_folders`]).
+    test_folders: Vec<String>,
+    /// [`SIGNERS_FILE`]'s object id, when it is listed (Issue 1869).
+    signers: Option<String>,
 }
 
 /// A required check was read. A read of the checks that failed is its own question and does not
@@ -587,6 +591,13 @@ fn read_github(
         publishes: publishes == Some(true),
         unread: publishes.is_none(),
         trust_list: !whole || files.contains(&super::design_approval::TRUST_FILE),
+        test_folders: test_folders(&files),
+        signers: tree["tree"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|e| e["type"] == json!("blob") && e["path"] == json!(SIGNERS_FILE))
+            .map(|e| text(e, "sha").to_string()),
     };
     for p in files {
         let name = file_name(p);
@@ -857,6 +868,11 @@ pub(super) struct Reading {
     lang: String,
     choose: bool,
     trust_list: bool,
+    /// What the pull request of Issue 1869 needs from the read: the file list is whole, its test
+    /// folders, and the signers file's object id.
+    whole: bool,
+    test_folders: Vec<String>,
+    signers: Option<String>,
     refused: BTreeMap<String, (String, String)>,
     ready: Vec<String>,
     questions: Vec<String>,
@@ -982,6 +998,9 @@ pub(super) fn read_proposal(
         ready.no_ci().then_some("no_ci")
     };
     let trust_list = ready.trust_list;
+    let whole = ready.whole;
+    let test_folders = ready.test_folders.clone();
+    let signers = ready.signers.clone();
     let (ready, ready_questions) = ready_lines(&branch, &ready, say, goals);
     questions.extend(ready_questions);
 
@@ -1035,6 +1054,9 @@ pub(super) fn read_proposal(
                 .any(|p| p["slug"] == json!(s) && p["merge_approval_mode_set"].is_string())
         }),
         trust_list,
+        whole,
+        test_folders,
+        signers,
         refused: hosts.refused,
         ready,
         questions,
@@ -1042,11 +1064,285 @@ pub(super) fn read_proposal(
 }
 
 /// Read, propose, keep, ask once, apply. `door` sends one request with the caller's key and gives its
-/// result or its refusal; `gh` is the program that reads GitHub. Ok when nothing was refused.
+/// result or its refusal; `gh` is the program that reads GitHub. Ok when nothing was refused. It
+/// offers no pull request: [`run_offering`] does.
 pub fn run(
     repo: &str,
     slug: Option<&str>,
     gh: &str,
+    door: &mut dyn FnMut(&str, Value) -> Result<Value, Failure>,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<(), Failure> {
+    run_offering(repo, slug, gh, None, door, input, out)
+}
+
+/// What the person's own `makiba setup` may open on the repository (Issue 1869): one pull request
+/// that adds what is missing of [`TRUST_FILE`] and the approval key's line in [`SIGNERS_FILE`].
+pub struct Offer {
+    /// The approval key's line for [`SIGNERS_FILE`], or why it cannot be read.
+    pub signer: Result<String, String>,
+}
+
+/// The branch the pull request is opened from.
+const SETUP_BRANCH: &str = "makiba-setup";
+/// The signers file of the acceptance check (`docs/acceptance-check.md`).
+const SIGNERS_FILE: &str = ".github/acceptance-approvers";
+use super::design_approval::TRUST_FILE;
+/// The names of a folder that holds tests.
+const TEST_FOLDER_NAMES: &[&str] = &["tests", "test", "spec", "__tests__"];
+/// The lines a proposed trust list starts with.
+const TRUST_HEADER: &str = "# makiba always asks the person about a design that changes a path listed here.\n\
+                            # One path on each line; a folder ends with /\n";
+
+/// The top-most folders of `files` (each ending `/`) whose last name is one of
+/// [`TEST_FOLDER_NAMES`], sorted, none inside another, each a plain path.
+fn test_folders(files: &[&str]) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    for f in files {
+        let parts: Vec<&str> = f.split('/').collect();
+        // The last part is the file's own name.
+        if let Some(i) = parts[..parts.len() - 1]
+            .iter()
+            .position(|p| TEST_FOLDER_NAMES.contains(p))
+        {
+            found.insert(format!("{}/", parts[..=i].join("/")));
+        }
+    }
+    found
+        .into_iter()
+        .filter(|f| super::design_approval::plain(f))
+        .collect()
+}
+
+/// A file the pull request writes: its path, whole content, and the object id it replaces.
+struct PullFile {
+    path: &'static str,
+    content: String,
+    sha: Option<String>,
+    /// What the item says it adds.
+    words: String,
+}
+
+/// Standard base64 with padding, as GitHub's contents API takes a file.
+fn base64(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::new();
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= c.len() {
+                s.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                s.push('=');
+            }
+        }
+    }
+    s
+}
+
+/// The files of the pull request, and the questions of what could not be read. None of them when
+/// the file list is cut short, nothing is missing, or a pull request from [`SETUP_BRANCH`] is open.
+fn pull_files(
+    gh: &str,
+    repo: &str,
+    branch: &str,
+    // The file list is whole, the trust list is there, the test folders, the signers file's id.
+    reading: (bool, bool, &[String], Option<&str>),
+    offer: &Offer,
+    questions: &mut Vec<String>,
+) -> Vec<PullFile> {
+    let (whole, trust_list, folders, signers) = reading;
+    if !whole {
+        return Vec::new();
+    }
+    let api = |args: &[&str]| run_gh(gh, args, &AtomicBool::new(false)).map_err(gh_error);
+    let mut files = Vec::new();
+    if !trust_list {
+        let mut list: Vec<String> = super::design_approval::BUILT_IN
+            .iter()
+            .map(|b| b.to_string())
+            .collect();
+        for f in folders {
+            if !list.contains(f) {
+                list.push(f.clone());
+            }
+        }
+        files.push(PullFile {
+            path: TRUST_FILE,
+            content: format!("{TRUST_HEADER}{}\n", list.join("\n")),
+            sha: None,
+            words: format!("{TRUST_FILE} ({})", shown(&list.join(", "))),
+        });
+    }
+    match &offer.signer {
+        Err(e) => questions.push(format!("approval key: {}; run makiba up first", shown(e))),
+        Ok(line) => {
+            let line = line.trim();
+            let had = match signers {
+                None => Ok(None),
+                Some(sha) => {
+                    let path = format!(
+                        "repos/{repo}/contents/{SIGNERS_FILE}?ref={}",
+                        path_part(branch)
+                    );
+                    api(&["api", "-H", "Accept: application/vnd.github.raw", &path])
+                        .map(|t| Some((t, sha.to_string())))
+                }
+            };
+            match had {
+                Err(e) => questions.push(format!(
+                    "{SIGNERS_FILE}: cannot read it from GitHub ({}); does it hold the approval key's line?",
+                    shown(&e)
+                )),
+                Ok(Some((t, _))) if t.lines().any(|l| l.trim() == line) => {}
+                Ok(had) => {
+                    let (mut content, sha) = had.unwrap_or_default();
+                    if !content.is_empty() && !content.ends_with('\n') {
+                        content.push('\n');
+                    }
+                    content.push_str(line);
+                    content.push('\n');
+                    files.push(PullFile {
+                        path: SIGNERS_FILE,
+                        content,
+                        sha: (!sha.is_empty()).then_some(sha),
+                        words: format!("the approval key's line to {SIGNERS_FILE}"),
+                    });
+                }
+            }
+        }
+    }
+    if files.is_empty() {
+        return files;
+    }
+    let owner = repo.split('/').next().unwrap_or_default();
+    let path = format!("repos/{repo}/pulls?head={owner}:{SETUP_BRANCH}&state=open");
+    let open = api(&["api", &path]).and_then(|t| {
+        serde_json::from_str::<Value>(&t).map_err(|e| format!("the answer is not JSON: {e}"))
+    });
+    let missing = files
+        .iter()
+        .map(|f| f.path)
+        .collect::<Vec<_>>()
+        .join(" and ");
+    match open {
+        Err(e) => {
+            questions.push(format!(
+                "cannot read whether a pull request from {SETUP_BRANCH} is open ({}); {missing} are not proposed",
+                shown(&e)
+            ));
+            Vec::new()
+        }
+        Ok(v) => match v.as_array().and_then(|a| a.first()) {
+            None if v.is_array() => files,
+            None => {
+                questions.push(format!(
+                    "cannot read whether a pull request from {SETUP_BRANCH} is open (the answer is not a list); {missing} are not proposed"
+                ));
+                Vec::new()
+            }
+            Some(pr) => {
+                questions.push(format!(
+                    "pull request #{} from {SETUP_BRANCH} is open; {missing} still missing on {}: land or close it, then run makiba setup again",
+                    pr["number"],
+                    shown(branch)
+                ));
+                Vec::new()
+            }
+        },
+    }
+}
+
+/// Open the pull request of `files` on `branch` with the person's `gh`: its URL, or the step that
+/// failed and why.
+fn open_pull(gh: &str, repo: &str, branch: &str, files: &[PullFile]) -> Result<String, String> {
+    let api = |args: &[&str]| run_gh(gh, args, &AtomicBool::new(false)).map_err(gh_error);
+    let json = |step: &str, t: String| {
+        serde_json::from_str::<Value>(&t)
+            .map_err(|e| format!("{step}: the answer is not JSON: {e}"))
+    };
+    let path = format!("repos/{repo}/git/ref/heads/{}", path_part(branch));
+    let step = format!("reading {path}");
+    let head = json(
+        &step,
+        api(&["api", &path]).map_err(|e| format!("{step}: {e}"))?,
+    )?;
+    let sha = head["object"]["sha"]
+        .as_str()
+        .ok_or_else(|| format!("{step}: no object.sha"))?
+        .to_string();
+    api(&[
+        "api",
+        "-X",
+        "POST",
+        "-f",
+        &format!("ref=refs/heads/{SETUP_BRANCH}"),
+        "-f",
+        &format!("sha={sha}"),
+        &format!("repos/{repo}/git/refs"),
+    ])
+    .map_err(|e| {
+        format!(
+            "making branch {SETUP_BRANCH}: {e}. If the branch is there, delete branch {SETUP_BRANCH} on GitHub, then run makiba setup again"
+        )
+    })?;
+    for f in files {
+        let message = format!("makiba setup: add {}", f.words);
+        let mut args = vec![
+            "api".to_string(),
+            "-X".into(),
+            "PUT".into(),
+            "-f".into(),
+            format!("message={message}"),
+            "-f".into(),
+            format!("content={}", base64(f.content.as_bytes())),
+            "-f".into(),
+            format!("branch={SETUP_BRANCH}"),
+        ];
+        if let Some(sha) = &f.sha {
+            args.extend(["-f".into(), format!("sha={sha}")]);
+        }
+        args.push(format!("repos/{repo}/contents/{}", path_part(f.path)));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        api(&args).map_err(|e| format!("writing {}: {e}", f.path))?;
+    }
+    let words = files
+        .iter()
+        .map(|f| f.words.as_str())
+        .collect::<Vec<_>>()
+        .join(" and ");
+    let body = format!(
+        "makiba setup {repo} opened this pull request: it adds {words}.\n\nmakiba never merges it and never asks for it: land it when you want it."
+    );
+    let pr = api(&[
+        "api",
+        "-X",
+        "POST",
+        "-f",
+        "title=makiba setup: trust paths and the approval key's line",
+        "-f",
+        &format!("head={SETUP_BRANCH}"),
+        "-f",
+        &format!("base={branch}"),
+        "-f",
+        &format!("body={body}"),
+        &format!("repos/{repo}/pulls"),
+    ])
+    .map_err(|e| format!("opening the pull request: {e}"))?;
+    let pr = json("opening the pull request", pr)?;
+    Ok(pr["html_url"].as_str().unwrap_or_default().to_string())
+}
+
+/// [`run`], and with `offer` the pull request of Issue 1869 as the last item, opened after the
+/// others are applied, only from here: the kept proposal does not hold it.
+pub fn run_offering(
+    repo: &str,
+    slug: Option<&str>,
+    gh: &str,
+    offer: Option<Offer>,
     door: &mut dyn FnMut(&str, Value) -> Result<Value, Failure>,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
@@ -1058,11 +1354,25 @@ pub fn run(
         lang,
         choose,
         trust_list,
+        whole,
+        test_folders,
+        signers,
         refused,
         ready,
-        questions,
+        mut questions,
     } = read_proposal(repo, slug, gh, door, &AtomicBool::new(false))?;
     let items = item_lines(&record);
+    let pull = match &offer {
+        Some(o) => pull_files(
+            gh,
+            repo,
+            &branch,
+            (whole, trust_list, &test_folders, signers.as_deref()),
+            o,
+            &mut questions,
+        ),
+        None => Vec::new(),
+    };
     let register = record["register"] == json!(true);
     let mut args = record;
     args["action"] = "propose".into();
@@ -1078,12 +1388,34 @@ pub fn run(
         "makiba setup {repo}: read from GitHub at {}; nothing changed yet.\n\n",
         shown(&branch)
     );
-    if items.is_empty() {
-        text.push_str("Nothing to apply.\n");
-    } else {
-        text.push_str("Proposed, applied together on yes:\n");
-        text.push_str(&numbered(&items));
+    let n = items.len();
+    let mut all = items.clone();
+    if !pull.is_empty() {
+        let adds = pull
+            .iter()
+            .map(|f| f.words.as_str())
+            .collect::<Vec<_>>()
+            .join(" and ");
+        let after = if n > 0 {
+            ", opened after the items above"
+        } else {
+            ""
+        };
+        all.push(vec![format!(
+            "pull request to {repo} from branch {SETUP_BRANCH}{after}: adds {adds}. You land it; makiba never asks for it"
+        )]);
     }
+    match (n, pull.is_empty()) {
+        (0, true) => text.push_str("Nothing to apply.\n"),
+        (_, true) => text.push_str("Proposed, applied together on yes:\n"),
+        (0, false) => text.push_str("Proposed on yes:\n"),
+        (1, false) => text.push_str("Proposed on one yes: 1, then 2:\n"),
+        (_, false) => text.push_str(&format!(
+            "Proposed on one yes: 1 to {n} together, then {}:\n",
+            n + 1
+        )),
+    }
+    text.push_str(&numbered(&all));
     if !refused.is_empty() {
         text.push_str("Not proposed:\n");
         for (h, (source, why)) in &refused {
@@ -1100,10 +1432,10 @@ pub fn run(
             text.push_str(&format!("- {q}\n"));
         }
     }
-    if items.is_empty() {
+    if all.is_empty() {
         let _ = out.write_all(shown_lines(&text).as_bytes());
         let _ = out.flush();
-    } else if !asked(text, items.len(), input, out)? {
+    } else if !asked(text, all.len(), input, out)? {
         return Ok(());
     }
     let words = crate::words::Words::new(&lang);
@@ -1112,23 +1444,35 @@ pub fn run(
     } else {
         None
     };
-    if items.is_empty() && asking.is_none() {
-        return Ok(());
+    if n > 0 || asking.is_some() {
+        apply(repo, None, read, n, asking, door, out)?;
     }
-    apply(repo, None, read, items.len(), asking, door, out)?;
-    if let Some(name) = asking {
+    if asking.is_some() {
         let when = if register {
             "asking.later"
         } else {
             "asking.set"
         };
         let _ = writeln!(out, "{}", words.get(when));
-        if name != ASKING[0].0 && !trust_list {
-            let link = trust_link(repo, &branch);
-            let _ = writeln!(out, "{}\n{link}", words.get("asking.trust_list"));
+    }
+    if pull.is_empty() {
+        return Ok(());
+    }
+    match open_pull(gh, repo, &branch, &pull) {
+        Ok(url) => {
+            let _ = writeln!(out, "Applied {}: pull request {}", n + 1, shown(&url));
+            Ok(())
+        }
+        Err(e) => {
+            let applied = match n {
+                0 => String::new(),
+                1 => " 1 is applied.".into(),
+                _ => format!(" 1 to {n} are applied."),
+            };
+            let _ = writeln!(out, "Not applied {}: {}.{applied}", n + 1, shown(&e));
+            Err((ErrorKind::Unavailable, e))
         }
     }
-    Ok(())
 }
 
 /// Ask how much the person wants to be asked: the name of the answer in [`ASKING`], None for any
@@ -1159,20 +1503,6 @@ fn ask_asking(
         let _ = writeln!(out, "\n{}", words.get("asking.unset"));
     }
     Ok(name)
-}
-
-/// GitHub's page for a new file, filled in with a trust list that names no path: the person
-/// commits it there. `setup` writes nothing into the repository.
-fn trust_link(repo: &str, branch: &str) -> String {
-    let enc = |s: &str| path_part(s).replace('/', "%2F");
-    let start = "# makiba always asks the person about a design that changes a path listed here.\n\
-                 # One path on each line; a folder ends with /\n";
-    format!(
-        "https://github.com/{repo}/new/{}?filename={}&value={}",
-        path_part(branch),
-        enc(super::design_approval::TRUST_FILE),
-        enc(start)
-    )
 }
 
 #[cfg(test)]
