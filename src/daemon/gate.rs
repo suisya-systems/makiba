@@ -1061,6 +1061,66 @@ pub fn descends(repo: &Path, ancestor: &str, head: &str) -> bool {
     )
 }
 
+/// The most merges of the base a signed acceptance approval carries over (Issue 1801), as the
+/// checker's `carries` counts them.
+pub const CARRY_STEPS: usize = 64;
+
+/// Issue 1801: the person's signed acceptance approval of the failure set `set` at `signed`
+/// carries to `head`, as scripts/acceptance-check.sh's `carries` judges it: walking `head`'s first
+/// parents down to `signed`, at most `CARRY_STEPS` steps, every commit is a clean merge of the
+/// base onto the next (`pushed_base_merge`), and every path of `set` (`changed <p>`, `ignored <p>
+/// <n>`) and the checker has the same tree entry (mode, type, object; a folder's tree included)
+/// at `signed` and at `head`. A git that fails is "does not carry".
+pub fn acceptance_carries(
+    repo: &Path,
+    base: &str,
+    signed: &str,
+    head: &str,
+    set: &[String],
+) -> bool {
+    let signed = signed.to_ascii_lowercase();
+    if signed == head.to_ascii_lowercase() || !descends(repo, &signed, head) {
+        return false;
+    }
+    let mut c = head.to_ascii_lowercase();
+    let mut steps = 0;
+    while c != signed {
+        steps += 1;
+        if steps > CARRY_STEPS {
+            return false;
+        }
+        let Ok(line) = git(repo, &["rev-list", "--parents", "-n", "1", &c]) else {
+            return false;
+        };
+        let ids: Vec<&str> = line.split_whitespace().collect();
+        let [_, first, _] = ids[..] else {
+            return false;
+        };
+        let first = first.to_string();
+        if !pushed_base_merge(repo, base, &first, &c) {
+            return false;
+        }
+        c = first;
+    }
+    let entry = |sha: &str, path: &str| -> Option<String> {
+        let out = git(repo, &["ls-tree", "--full-tree", sha, "--", path]).ok()?;
+        Some(
+            out.lines()
+                .next()
+                .map(|l| l.split('\t').next().unwrap_or_default().to_string())
+                .unwrap_or_default(),
+        )
+    };
+    let checker = format!("changed {CHECKER_PATH}");
+    set.iter()
+        .map(String::as_str)
+        .chain([checker.as_str()])
+        .all(|r| {
+            let path = r.split(' ').nth(1).unwrap_or_default();
+            matches!((entry(&signed, path), entry(head, path)), (Some(a), Some(b)) if a == b)
+        })
+}
+
 /// `head`'s only new commit over `prev` is a clean merge of the base (Issue 358, the fix budget):
 /// `head` has two parents, `prev` and a commit of `base`, and its tree is the one git's own merge
 /// of those two writes with no conflict (what `update` pushes). A merge that resolved a conflict
