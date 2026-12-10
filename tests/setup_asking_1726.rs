@@ -233,13 +233,14 @@ fn a_new_project_carries_the_answer_with_its_registration() {
     }
 }
 
-/// Where a choice needs the trust list and the repository has none, GitHub's page that adds it.
+/// Where a choice needs the trust list and the repository has none, no page to add it by hand is
+/// printed any more: the pull request `makiba setup` offers adds it (Issue 1869).
 #[test]
 fn a_choice_that_needs_the_trust_list_says_how_to_add_it() {
     for (typed, paths, shown) in [
         ("1\n", &["README.md"][..], false),
-        ("2\n", &["README.md"], true),
-        ("3\n", &["README.md"], true),
+        ("2\n", &["README.md"], false),
+        ("3\n", &["README.md"], false),
         ("\n", &["README.md"], false),
         ("3\n", &["README.md", TRUST], false),
     ] {
