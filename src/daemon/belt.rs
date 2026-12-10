@@ -699,22 +699,192 @@ fn insert_proposal(w: &StateWriter, r: &NewRange, extra: Value) -> Result<i64> {
     Ok(id)
 }
 
+/// For a candidate `c`: its range holds it, admitted or left out only for now.
+const HELD_CANDIDATE: &str = "(c.admitted = 1 OR c.left_out_why LIKE 'waits_for%'
+    OR c.left_out_why LIKE 'unreadable%' OR c.left_out_why LIKE 'dependency_unreadable%'
+    OR c.left_out_why LIKE 'goal_clause_unreadable%')";
+
+/// The Issues range `id` lists.
+fn listed_by(c: &Connection, id: i64) -> Result<BTreeSet<i64>> {
+    let issues: String =
+        c.query_row("SELECT issues_json FROM ranges WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })?;
+    Ok(serde_json::from_str(&issues).unwrap_or_default())
+}
+
+/// The Issues range `id` holds (Issue 1858): listed, a candidate admitted or left out only for
+/// now (or as dispatched), dispatched in its chain or skipped by it.
+fn held_by(w: &StateWriter, id: i64) -> Result<BTreeSet<i64>> {
+    let mut held = listed_by(w.conn(), id)?;
+    for sql in [
+        format!(
+            "SELECT c.issue FROM range_candidates c WHERE c.range_id = ?1
+               AND ({HELD_CANDIDATE} OR c.left_out_why LIKE 'dispatched %')"
+        ),
+        format!(
+            "{CHAIN} SELECT json_extract(e.payload_json, '$.issue') FROM events e
+             WHERE e.kind IN ('belt_dispatched', 'belt_skipped')
+               AND json_extract(e.payload_json, '$.issue') IS NOT NULL
+               AND ({TAKES} OR e.kind = 'belt_skipped'
+                    AND json_extract(e.payload_json, '$.range_id') = ?1)"
+        ),
+    ] {
+        let mut q = w.conn().prepare(&sql)?;
+        for issue in q.query_map([id], |r| r.get(0))? {
+            held.insert(issue?);
+        }
+    }
+    Ok(held)
+}
+
+/// The Issues of the project a successor of range `id` may add (Issue 1858): the candidates of
+/// the newest triage scan for the range's repository, in the scan's order, that the range does
+/// not hold, that no open run names and that are not backlog.
+fn triage_others(w: &StateWriter, id: i64, project: i64, slug: &str) -> Result<Vec<i64>> {
+    let scan: Option<String> = w
+        .conn()
+        .query_row(
+            "SELECT payload_json FROM events WHERE kind = 'work_discovery_scanned'
+               AND json_extract(payload_json, '$.status') IS NOT 'error'
+             ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let scan: Value = scan
+        .and_then(|p| serde_json::from_str(&p).ok())
+        .unwrap_or_default();
+    // The repository the range was read from; without one, the project's URL. No git runs here:
+    // this is on every tick while the draft is due.
+    let repo = match read_repo(w.conn(), id)? {
+        Some(r) => Some(r),
+        None => w
+            .conn()
+            .query_row(
+                "SELECT origin_url FROM projects WHERE id = ?1",
+                [project],
+                |r| r.get::<_, Option<String>>(0),
+            )?
+            .and_then(|u| super::triage::owner_repo_from_url(&u)),
+    };
+    let Some(repo) = repo else {
+        return Ok(Vec::new());
+    };
+    // A candidate of the only repository scanned names none.
+    let sole = scan["repos"]
+        .as_array()
+        .filter(|r| r.len() == 1)
+        .and_then(|r| r[0].as_str());
+    let backlog: BTreeSet<String> = scan["backlog_refs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| Some(r.as_str()?.to_lowercase()))
+        .collect();
+    let open: BTreeSet<String> = w
+        .conn()
+        .prepare(
+            "SELECT j.value FROM runs o
+               JOIN json_each(CASE WHEN json_valid(o.issue_refs) THEN o.issue_refs
+                                   ELSE '[]' END) j
+              WHERE o.status NOT IN ('completed', 'abandoned')",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut seen = held_by(w, id)?;
+    let mut out = Vec::new();
+    for c in scan["candidates"].as_array().into_iter().flatten() {
+        let of_repo = c["repo"]
+            .as_str()
+            .or(sole)
+            .is_some_and(|r| r.eq_ignore_ascii_case(&repo));
+        let Some(n) = c["issue"].as_i64().filter(|_| of_repo) else {
+            continue;
+        };
+        if !backlog.contains(&format!("{repo}#{n}").to_lowercase())
+            && !open.contains(&format!("{slug}#{n}"))
+            && seen.insert(n)
+        {
+            out.push(n);
+        }
+    }
+    Ok(out)
+}
+
+/// Issue 1858: end makibad's own successor draft of range `id` once every Issue it lists or
+/// admits is one the range holds, and tell the secretary. Such an end does not count for "once
+/// per range" (`repeats`).
+fn end_repeating_drafts(w: &StateWriter, id: i64, slug: &str) -> Result<()> {
+    let drafts: Vec<i64> = w
+        .conn()
+        .prepare(
+            "SELECT id FROM ranges WHERE replaces = ?1 AND status = 'proposed'
+               AND proposed_by = 'makibad'",
+        )?
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if drafts.is_empty() {
+        return Ok(());
+    }
+    let held = held_by(w, id)?;
+    for draft in drafts {
+        let mut takes = listed_by(w.conn(), draft)?;
+        let mut q = w
+            .conn()
+            .prepare("SELECT issue FROM range_candidates WHERE range_id = ?1 AND admitted = 1")?;
+        for issue in q.query_map([draft], |r| r.get(0))? {
+            takes.insert(issue?);
+        }
+        if takes.is_empty() || !takes.is_subset(&held) {
+            continue;
+        }
+        w.conn().execute(
+            "UPDATE ranges SET status = 'ended', ended_reason = 'replaced',
+               ended_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+             WHERE id = ?1",
+            [draft],
+        )?;
+        event(
+            w,
+            "range_ended",
+            "makibad",
+            None,
+            json!({"range_id": draft, "reason": "replaced", "repeats": true}),
+        )?;
+        super::door::notice_untasked(
+            w,
+            crate::spec::AGENT_SECRETARY,
+            &format!(
+                "makibad ended draft {draft} of project {slug}: it takes no Issue that range {id} does not hold. Tell the person it needs no approval."
+            ),
+        )?;
+    }
+    Ok(())
+}
+
 /// Issue 1793: the next range of the active ordinary range `id`, drafted by makibad once 3 or
-/// fewer of its admitted candidates are left, before it runs out. Once per range (any
-/// `range_proposed` naming it in `successor_of`, whatever became of it), and not while another
+/// fewer of its admitted candidates are left, before it runs out, and only when the triage has an
+/// Issue the range does not hold (Issue 1858). Once per range (any `range_proposed` naming it in
+/// `successor_of`, whatever became of it but an end as a repeat), and not while another
 /// ordinary proposal of the project waits for the person. The draft is a proposal like any other:
 /// only the person's approval makes it active and replaces `id`; until then nothing changes. It
-/// has the range's terms and takes every Issue the range still holds: admitted, or left out only
-/// for now. makibad tells the secretary, who tells the person. In the caller's transaction.
+/// has the range's terms and takes every Issue the range still holds (admitted, or left out only
+/// for now), so that the approval drops none, and then the triage's others. makibad tells the
+/// secretary, who tells the person. In the caller's transaction.
 ///
 /// The gate read on every fill is a count over the range's candidate rows by key (the run of a
-/// candidate's task, the range's skips) and two lookups of a few rows; the chain's dispatches
-/// are read only past it.
+/// candidate's task, the range's skips) and two lookups of a few rows; the chain's dispatches and
+/// the newest scan are read only past it.
 fn draft_successor(w: &StateWriter, id: i64, project: i64, slug: &str) -> Result<()> {
     let due: bool = w.conn().query_row(
         &format!(
             "SELECT NOT EXISTS (SELECT 1 FROM events e WHERE e.kind = 'range_proposed'
-                      AND json_extract(e.payload_json, '$.successor_of') = ?1)
+                      AND json_extract(e.payload_json, '$.successor_of') = ?1
+                      AND NOT EXISTS (SELECT 1 FROM events x WHERE x.kind = 'range_ended'
+                            AND json_extract(x.payload_json, '$.range_id')
+                                = json_extract(e.payload_json, '$.range_id')
+                            AND json_extract(x.payload_json, '$.repeats') = 1))
                AND NOT EXISTS (SELECT 1 FROM ranges p WHERE p.project_id = ?2
                       AND p.status = 'proposed' AND NOT {})
                AND (SELECT count(*) FROM range_candidates c WHERE c.range_id = ?1
@@ -747,11 +917,12 @@ fn draft_successor(w: &StateWriter, id: i64, project: i64, slug: &str) -> Result
     if admitted.len() > 3 {
         return Ok(());
     }
-    let issues = left(
-        "(c.admitted = 1 OR c.left_out_why LIKE 'waits_for%' OR c.left_out_why LIKE 'unreadable%'
-          OR c.left_out_why LIKE 'dependency_unreadable%'
-          OR c.left_out_why LIKE 'goal_clause_unreadable%')",
-    )?;
+    let others = triage_others(w, id, project, slug)?;
+    if others.is_empty() {
+        return Ok(());
+    }
+    let waiting = left(HELD_CANDIDATE)?;
+    let issues: Vec<i64> = waiting.iter().chain(&others).copied().collect();
     type Terms = (String, i64, i64, String, Option<f64>, i64, String, bool);
     let (takes, at_once, budget, head, hours, fixes, follow_ups, design_ahead): Terms =
         w.conn().query_row(
@@ -771,9 +942,6 @@ fn draft_successor(w: &StateWriter, id: i64, project: i64, slug: &str) -> Result
                 ))
             },
         )?;
-    if issues.is_empty() && takes.trim().is_empty() {
-        return Ok(());
-    }
     let model = model(w.conn(), id)?;
     let draft = insert_proposal(
         w,
@@ -796,16 +964,14 @@ fn draft_successor(w: &StateWriter, id: i64, project: i64, slug: &str) -> Result
         },
         json!({"successor_of": id}),
     )?;
-    let mut takes_what = if issues.is_empty() {
+    let mut takes_what = if waiting.is_empty() {
         String::new()
     } else {
-        named(&issues)
+        format!("{}, which range {id} still holds, and ", named(&waiting))
     };
+    takes_what.push_str(&format!("{} from the triage", named(&others)));
     if !takes.trim().is_empty() {
-        if !takes_what.is_empty() {
-            takes_what.push_str(" and ");
-        }
-        takes_what.push_str(&format!("what the condition `{}` takes", takes.trim()));
+        takes_what.push_str(&format!(" and what the condition `{}` takes", takes.trim()));
     }
     super::door::notice_untasked(
         w,
@@ -3237,6 +3403,9 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
                     break;
                 };
                 out.push(dispatch(w, agent, id, &slug, &head, &next)?);
+            }
+            if !lane {
+                end_repeating_drafts(w, id, &slug)?;
             }
             // A spent budget is the person's to widen: its stop asks them, and no draft is made.
             if !lane && !hours_past && taken(w)? < budget {
