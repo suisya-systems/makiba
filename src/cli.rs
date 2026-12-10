@@ -239,15 +239,22 @@ pub fn setup_main(repo: &str, slug: Option<&str>, read: Option<i64>, yes: bool) 
     let done = match (read, slug) {
         (Some(read), Some(slug)) => {
             crate::daemon::setup::apply_read(repo, slug, read, yes, &mut door, &mut input, &mut out)
+                .inspect_err(|(kind, e)| eprintln!("makiba: {}: {e}", kind.as_str()))
         }
-        _ => crate::daemon::setup::run(repo, slug, &gh, &mut door, &mut input, &mut out),
+        // Issue 1868: the error, then the app line, are written by the wrapper.
+        _ => crate::daemon::setup::run_then_app(
+            repo,
+            slug,
+            &gh,
+            &mut door,
+            &mut input,
+            &mut out,
+            &mut std::io::stderr(),
+        ),
     };
     match done {
         Ok(()) => exit(EXIT_OK),
-        Err((kind, e)) => {
-            eprintln!("makiba: {}: {e}", kind.as_str());
-            exit(kind.exit_code())
-        }
+        Err((kind, _)) => exit(kind.exit_code()),
     }
 }
 

@@ -6300,6 +6300,7 @@ fn required_checks(w: &StateWriter, actor: &str, action: &str, args: &Value) -> 
         return Ok(shown(v.as_deref()));
     }
     let value = super::required_checks::value(str_arg(args, "value")?).map_err(usage)?;
+    expected(w, project, key, args)?;
     w.append_event(&NewEvent {
         kind: "config_set",
         actor: Some(actor),

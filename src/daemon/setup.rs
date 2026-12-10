@@ -36,6 +36,12 @@
 //! - Only `y` or `yes` applies, or `--read <n> --yes`. The door applies the whole read in one
 //!   transaction: the values come from the record, each setting with `expect`, the
 //!   value it was read as, and anything refused leaves nothing applied.
+//! - Issue 1868: `run` alone (never the kept proposal, `--read` or a screen) also proposes the
+//!   checks the default branch requires as the project's `required_checks`, when they differ and
+//!   drop none it expects, and a ruleset with the two history rules where one is missing. They are
+//!   applied after the kept items, each on its own (`required_checks` with `expect`, the ruleset
+//!   with the person's `gh`); one that fails is said and changes nothing else. `run_then_app`
+//!   prints the app line last.
 
 use super::gh::{GhError, run_gh};
 use super::required_checks::{Protection, Readiness, readiness, rule_names};
@@ -860,6 +866,24 @@ pub(super) struct Reading {
     refused: BTreeMap<String, (String, String)>,
     ready: Vec<String>,
     questions: Vec<String>,
+    /// Issue 1868: an active ruleset rule "Restrict deletions" or "Block force pushes" is missing,
+    /// as read; a failed read is a question, not this.
+    history: bool,
+    /// Issue 1868: the checks the default branch requires (protection and rulesets, sorted), when
+    /// both were read.
+    required: Option<Vec<String>>,
+}
+
+/// The checks of the default branch, as `ready_lines` reads them: both reads good, the union.
+fn required_read(branch: &Readiness) -> Option<Vec<String>> {
+    let protection = match &branch.protection {
+        Ok(Protection::Checks(n)) => n.clone(),
+        Ok(Protection::NoChecks | Protection::NotProtected) => Vec::new(),
+        Ok(Protection::Hidden(_)) | Err(_) => return None,
+    };
+    let (rulesets, _) = branch.rules.as_ref().ok()?;
+    let all: BTreeSet<String> = protection.into_iter().chain(rulesets.clone()).collect();
+    Some(all.into_iter().collect())
 }
 
 /// Read the repository and derive the proposal, for `setup` and for the preparation `makibad`
@@ -982,6 +1006,8 @@ pub(super) fn read_proposal(
         ready.no_ci().then_some("no_ci")
     };
     let trust_list = ready.trust_list;
+    let history = matches!(&ready.branch.rules, Ok((_, missing)) if !missing.is_empty());
+    let required = required_read(&ready.branch);
     let (ready, ready_questions) = ready_lines(&branch, &ready, say, goals);
     questions.extend(ready_questions);
 
@@ -1038,6 +1064,8 @@ pub(super) fn read_proposal(
         refused: hosts.refused,
         ready,
         questions,
+        history,
+        required,
     })
 }
 
@@ -1061,12 +1089,35 @@ pub fn run(
         refused,
         ready,
         questions,
+        history,
+        required,
     } = read_proposal(repo, slug, gh, door, &AtomicBool::new(false))?;
     let items = item_lines(&record);
     let register = record["register"] == json!(true);
+    let project = record["slug"].as_str().map(String::from);
     let mut args = record;
     args["action"] = "propose".into();
     let kept = door("setup", args)?;
+    // Issue 1868: the items applied after the kept ones, each on its own; never kept.
+    let checks = match (&project, &required) {
+        (Some(p), Some(read)) if !read.is_empty() => checks_item(p, read, door)?,
+        _ => None,
+    };
+    let mut extra: Vec<String> = Vec::new();
+    if let Some((p, value, had)) = &checks {
+        let now = if had.is_empty() { "not set" } else { had };
+        extra.push(format!(
+            "required_checks of {p}: {value} (what {} requires; now {now})",
+            shown(&branch)
+        ));
+    }
+    if history {
+        extra.push(format!(
+            "ruleset of {} on GitHub: \"Restrict deletions\" and \"Block force pushes\", enforcement active, no bypass list (created with your gh login, which can also remove it)",
+            shown(&branch)
+        ));
+    }
+    let count = items.len() + extra.len();
     // A door of an older makibad takes no answer, so it is not asked for.
     let choose = choose && kept["asking"] == json!(true);
     let read = kept["read"]
@@ -1078,11 +1129,23 @@ pub fn run(
         "makiba setup {repo}: read from GitHub at {}; nothing changed yet.\n\n",
         shown(&branch)
     );
-    if items.is_empty() {
+    if count == 0 {
         text.push_str("Nothing to apply.\n");
     } else {
         text.push_str("Proposed, applied together on yes:\n");
-        text.push_str(&numbered(&items));
+        let mut all = items.clone();
+        all.extend(extra.iter().map(|l| vec![l.clone()]));
+        text.push_str(&numbered(&all));
+        let first = items.len() + 1;
+        text.push_str(&match extra.len() {
+            0 => String::new(),
+            1 => format!(
+                "Item {first} is applied after the rest, on its own: if it fails, it is said and changes nothing else.\n"
+            ),
+            _ => format!(
+                "Items {first} to {count} are applied after the rest, each on its own: one that fails is said and changes nothing else.\n"
+            ),
+        });
     }
     if !refused.is_empty() {
         text.push_str("Not proposed:\n");
@@ -1100,10 +1163,10 @@ pub fn run(
             text.push_str(&format!("- {q}\n"));
         }
     }
-    if items.is_empty() {
+    if count == 0 {
         let _ = out.write_all(shown_lines(&text).as_bytes());
         let _ = out.flush();
-    } else if !asked(text, items.len(), input, out)? {
+    } else if !asked(text, count, input, out)? {
         return Ok(());
     }
     let words = crate::words::Words::new(&lang);
@@ -1112,10 +1175,43 @@ pub fn run(
     } else {
         None
     };
-    if items.is_empty() && asking.is_none() {
+    if count == 0 && asking.is_none() {
         return Ok(());
     }
-    apply(repo, None, read, items.len(), asking, door, out)?;
+    if !items.is_empty() || asking.is_some() {
+        apply(repo, None, read, items.len(), asking, door, out)?;
+    }
+    let mut n = items.len();
+    if let Some((p, value, had)) = &checks {
+        n += 1;
+        let args = json!({"action": "set", "key": super::required_checks::KEY,
+                          "project": p, "value": value, "expect": had});
+        let _ = match door("config", args) {
+            Ok(_) => writeln!(out, "Applied {n}."),
+            Err((kind, e)) => writeln!(
+                out,
+                "Not applied {n}: {}: {}. Nothing else changed by it.",
+                kind.as_str(),
+                shown(&e)
+            ),
+        };
+    }
+    if history {
+        n += 1;
+        let _ = match create_ruleset(gh, repo) {
+            Ok(()) => writeln!(out, "Applied {n}."),
+            Err((true, e)) => writeln!(
+                out,
+                "Not applied {n}: {}. Nothing else changed by it.",
+                shown(&e)
+            ),
+            Err((false, e)) => writeln!(
+                out,
+                "Not known whether {n} was applied: {}. Look at the repository's rulesets before you run makiba setup again.",
+                shown(&e)
+            ),
+        };
+    }
     if let Some(name) = asking {
         let when = if register {
             "asking.later"
@@ -1129,6 +1225,111 @@ pub fn run(
         }
     }
     Ok(())
+}
+
+/// `run`, then the line that adds this organization to the app (Issue 1868), once and last,
+/// whatever was answered; `run`'s error, if any, is written to `err` before it.
+pub fn run_then_app(
+    repo: &str,
+    slug: Option<&str>,
+    gh: &str,
+    door: &mut dyn FnMut(&str, Value) -> Result<Value, Failure>,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), Failure> {
+    let done = run(repo, slug, gh, door, input, out);
+    if let Err((kind, e)) = &done {
+        let _ = writeln!(err, "makiba: {}: {e}", kind.as_str());
+        let _ = err.flush();
+    }
+    let _ = writeln!(
+        out,
+        "app: to see this organization in the app, run on the app's machine: {}",
+        crate::base::app_register_command(&super::base_session())
+    );
+    let _ = out.flush();
+    done
+}
+
+/// Issue 1868: the project's `required_checks` to propose, as (project, new value, value read),
+/// when the branch's checks `read` differ from it and drop none of it; None otherwise, and for a
+/// name the setting would not keep as it is.
+fn checks_item(
+    project: &str,
+    read: &[String],
+    door: &mut dyn FnMut(&str, Value) -> Result<Value, Failure>,
+) -> Result<Option<(String, String, String)>, Failure> {
+    let kept_as_is = |n: &String| {
+        !n.contains(',') && super::required_checks::value(n).as_deref() == Ok(n.as_str())
+    };
+    if !read.iter().all(kept_as_is) {
+        return Ok(None);
+    }
+    let had = stored(&door(
+        "config",
+        json!({"action": "get", "key": super::required_checks::KEY, "project": project}),
+    )?);
+    let old: BTreeSet<&str> = had
+        .split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .collect();
+    let new: BTreeSet<&str> = read.iter().map(String::as_str).collect();
+    if old == new || !old.is_subset(&new) {
+        return Ok(None);
+    }
+    let value = read.join(",");
+    Ok(Some((project.to_string(), value, had)))
+}
+
+/// Issue 1868: create the ruleset of the default branch with the two history rules, active, with
+/// no bypass, with the person's `gh`. An error is (refused, why): refused when GitHub or `gh` said
+/// no, so nothing was made; otherwise it is not known whether it was made.
+fn create_ruleset(gh: &str, repo: &str) -> Result<(), (bool, String)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let body = json!({
+        "name": "makiba history rules",
+        "target": "branch",
+        "enforcement": "active",
+        "bypass_actors": [],
+        "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+        "rules": [{"type": "deletion"}, {"type": "non_fast_forward"}],
+    });
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let path = std::env::temp_dir().join(format!(
+        "makiba-ruleset-{}-{nanos}.json",
+        std::process::id()
+    ));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .and_then(|mut f| f.write_all(body.to_string().as_bytes()));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&path);
+        return Err((true, format!("cannot write the ruleset to send it: {e}")));
+    }
+    let file = path.to_string_lossy().into_owned();
+    let path_api = format!("repos/{repo}/rulesets");
+    let args = ["api", "-X", "POST", &path_api, "--input", &file];
+    let sent = run_gh(gh, &args, &AtomicBool::new(false));
+    let _ = std::fs::remove_file(&path);
+    match sent {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let refused = match &e {
+                GhError::Missing => true,
+                GhError::Cancelled => false,
+                GhError::Failed(f) => f.exit == Some(1) && f.stderr.contains("(HTTP 4"),
+            };
+            Err((refused, gh_error(e)))
+        }
+    }
 }
 
 /// Ask how much the person wants to be asked: the name of the answer in [`ASKING`], None for any
@@ -1162,7 +1363,7 @@ fn ask_asking(
 }
 
 /// GitHub's page for a new file, filled in with a trust list that names no path: the person
-/// commits it there. `setup` writes nothing into the repository.
+/// commits it there. `setup` writes no file into the repository.
 fn trust_link(repo: &str, branch: &str) -> String {
     let enc = |s: &str| path_part(s).replace('/', "%2F");
     let start = "# makiba always asks the person about a design that changes a path listed here.\n\
