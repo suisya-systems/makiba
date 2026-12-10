@@ -9,6 +9,7 @@
 
 use crate::base::{BaseError, version as base_version};
 use crate::daemon::gh::{self, GhError};
+use crate::prereq::Problem;
 use crate::words::Words;
 use serde_json::Value;
 use std::cmp::Ordering;
@@ -88,6 +89,14 @@ fn var(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// A directory of this user's.
+fn mine(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    std::fs::metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == me)
+}
+
 /// A folder of this user's that nobody else may read.
 fn private(dir: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -96,68 +105,107 @@ fn private(dir: &Path) -> bool {
     std::fs::metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == me && m.mode() & 0o077 == 0)
 }
 
-/// Section 1 of the start page.
-fn requirements(r: &mut Report) {
-    let want = ("want", crate::agents::version::SUPPORTED.to_string());
+/// Section 1 of the start page: what is wrong, in the order the page names it (Issue 1865: `up`
+/// lists the same).
+pub(crate) fn problems() -> Vec<Problem> {
+    let mut found = Vec::new();
     match run("claude", &["--version"]) {
-        Err(GhError::Missing) => r.wrong("claude_missing", "claude_missing", &[]),
-        Err(e) => {
-            let vals = [want, ("found", message(e))];
-            r.wrong("claude_version", "claude_version", &vals);
-        }
+        Err(GhError::Missing) => found.push(Problem::ClaudeMissing),
+        Err(e) => found.push(Problem::ClaudeVersion(message(e))),
         Ok(text) if crate::agents::version::check(&text).is_err() => {
-            r.wrong("claude_version", "claude_version", &[want, ("found", text)]);
+            found.push(Problem::ClaudeVersion(text))
         }
         Ok(_) => {}
     }
     let git = run("git", &["--version"]).unwrap_or_else(message);
     if crate::daemon::run_repo::git_new_enough(&git) != Some(true) {
-        let (a, b) = crate::daemon::run_repo::GIT_LOWEST;
-        let vals = [("want", format!("{a}.{b}")), ("found", git)];
-        r.wrong("git", "git", &vals);
+        found.push(Problem::Git(git));
     }
     match run(
         &gh::program(),
         &["auth", "status", "--hostname", "github.com"],
     ) {
-        Err(GhError::Missing) => r.wrong("gh_missing", "gh_missing", &[]),
-        Err(_) => r.wrong("gh_login", "gh_login", &[]),
+        Err(GhError::Missing) => found.push(Problem::GhMissing),
+        Err(_) => found.push(Problem::GhLogin),
         Ok(_) => {}
     }
-    let mut missing: Vec<&str> = ["curl", "tar", "bash", "python3", "ssh-keygen"]
+    let mut missing: Vec<String> = ["curl", "tar", "bash", "python3", "ssh-keygen"]
         .into_iter()
-        .filter(|p| !found(p))
+        .filter(|p| !self::found(p))
+        .map(String::from)
         .collect();
-    if !found("sha256sum") && !found("shasum") {
-        missing.push("sha256sum");
+    if !self::found("sha256sum") && !self::found("shasum") {
+        missing.push("sha256sum".into());
     }
     if !missing.is_empty() {
-        r.wrong("programs", "programs", &[("x", missing.join(", "))]);
+        found.push(Problem::Programs(missing));
     }
     if cfg!(target_os = "linux") {
-        let missing: Vec<&str> = [("bwrap", "bwrap (bubblewrap)"), ("socat", "socat")]
+        let missing: Vec<String> = ["bwrap", "socat"]
             .into_iter()
-            .filter(|(p, _)| !found(p))
-            .map(|(_, named)| named)
+            .filter(|p| !self::found(p))
+            .map(String::from)
             .collect();
         if !missing.is_empty() {
-            r.wrong("sandbox", "sandbox", &[("x", missing.join(", "))]);
+            found.push(Problem::Sandbox(missing));
         }
         let mut args = BWRAP.to_vec();
         args.push("true");
-        if found("bwrap") && run("bwrap", &args).is_err() {
-            let line = format!("bwrap {}", args.join(" "));
-            r.wrong("bwrap", "bwrap", &[("x", line)]);
+        if self::found("bwrap") && run("bwrap", &args).is_err() {
+            found.push(Problem::Bwrap(format!("bwrap {}", args.join(" "))));
         }
     }
-    let url = ("url", PAGE.to_string());
     match var("XDG_RUNTIME_DIR") {
-        None if var("MAKIBA_DOOR").is_none() => r.wrong("runtime", "runtime", &[url]),
+        None if var("MAKIBA_DOOR").is_none() => found.push(Problem::Runtime),
         Some(dir) if !private(&dir) => {
-            let vals = [url, ("x", dir.display().to_string())];
-            r.wrong("runtime_open", "runtime", &vals);
+            let mine = mine(&dir);
+            found.push(Problem::RuntimeOpen(dir, mine));
         }
         _ => {}
+    }
+    found
+}
+
+/// Section 1 of the start page, said as `makiba doctor` says it.
+fn requirements(r: &mut Report) {
+    let want = ("want", crate::agents::version::SUPPORTED.to_string());
+    let url = ("url", PAGE.to_string());
+    for p in problems() {
+        match p {
+            Problem::ClaudeMissing => r.wrong("claude_missing", "claude_missing", &[]),
+            Problem::ClaudeVersion(found) => r.wrong(
+                "claude_version",
+                "claude_version",
+                &[want.clone(), ("found", found)],
+            ),
+            Problem::Git(found) => {
+                let (a, b) = crate::daemon::run_repo::GIT_LOWEST;
+                let vals = [("want", format!("{a}.{b}")), ("found", found)];
+                r.wrong("git", "git", &vals);
+            }
+            Problem::GhMissing => r.wrong("gh_missing", "gh_missing", &[]),
+            Problem::GhLogin => r.wrong("gh_login", "gh_login", &[]),
+            Problem::Programs(names) => r.wrong("programs", "programs", &[("x", names.join(", "))]),
+            Problem::Sandbox(names) => {
+                let named: Vec<&str> = names
+                    .iter()
+                    .map(|n| {
+                        if n == "bwrap" {
+                            "bwrap (bubblewrap)"
+                        } else {
+                            n.as_str()
+                        }
+                    })
+                    .collect();
+                r.wrong("sandbox", "sandbox", &[("x", named.join(", "))]);
+            }
+            Problem::Bwrap(line) => r.wrong("bwrap", "bwrap", &[("x", line)]),
+            Problem::Runtime => r.wrong("runtime", "runtime", std::slice::from_ref(&url)),
+            Problem::RuntimeOpen(dir, _) => {
+                let vals = [url.clone(), ("x", dir.display().to_string())];
+                r.wrong("runtime_open", "runtime", &vals);
+            }
+        }
     }
 }
 
