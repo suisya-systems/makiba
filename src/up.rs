@@ -2098,6 +2098,12 @@ pub fn main(args: &[String]) -> ExitCode {
         eprint!("makiba: bad arguments for up\n{USAGE}");
         return ExitCode::from(ErrorKind::Usage.exit_code() as u8);
     }
+    // Issue 1865: what is missing on this machine, each with its install line, said once before
+    // anything else; nothing is refused here that `run` did not refuse before. Inside an agent
+    // `run` refuses at once, and nothing is listed.
+    if agent_variable().is_none() {
+        crate::prereq::list(&mut std::io::stdout().lock());
+    }
     // Held until `up` ends: no `base upgrade` stops or replaces the base meanwhile, and none
     // that runs lets this `up` start the old core between its stop and its rename (Issue 422).
     let session = crate::daemon::base_session();

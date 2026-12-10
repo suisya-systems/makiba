@@ -221,15 +221,18 @@ pub(super) fn text(
     let title = first(&plain(subject), TITLE_MAX).0.to_string();
     let mut parts = Vec::new();
     if let Some(n) = issue {
-        // GitHub's own words, in every language: a commit message says it closes the Issue.
-        let closes = format!("Closes #{n}");
-        let said = commits
-            .iter()
-            .any(|c| c.message.lines().any(|l| l.trim() == closes));
-        parts.push(if said {
-            closes
+        // GitHub's own words, in every language. The Issue is closed unless a commit says the run
+        // builds a part of it (Issue 1857). A closing line wins: GitHub closes from the commit.
+        let (closes, part) = (format!("Closes #{n}"), format!("Part of #{n}"));
+        let says = |line: &str| {
+            commits
+                .iter()
+                .any(|c| c.message.lines().any(|l| l.trim() == line))
+        };
+        parts.push(if says(&part) && !says(&closes) {
+            part
         } else {
-            format!("Part of #{n}")
+            closes
         });
     }
     parts.push(w.fill("pr.open.review", &[("s", review_words(&w, review, head))]));

@@ -16,6 +16,7 @@ pub mod hooks;
 pub mod lines;
 pub mod metrics;
 pub mod pending;
+pub mod prereq;
 pub mod restart;
 pub mod screen;
 pub mod screen_verb;

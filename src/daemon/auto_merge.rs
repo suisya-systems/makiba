@@ -6,7 +6,9 @@
 //! would be (`Door::merge_by_makibad`): the gate judges it, and a stop of the gate stops it. The
 //! secretary is told afterwards, from the ledger (`merge_auto_requested` and one notice). A hold
 //! (`merge` action `hold`), recorded before the head is ready, keeps it from being asked until it
-//! is lifted.
+//! is lifted. Nor is one asked for while a push of its branch waits for the order of skills and
+//! roles (Issue 1867), or is accepted and may still come to (Issue 1876, `serial::push_held`): it
+//! is asked once that push has ended.
 //!
 //! A head whose request was refused for a merge-order wait that passes by itself (Issue 1663: the
 //! `acceptance_gate` record's `merge_order.waits`) is asked for again once none of the pull
@@ -604,6 +606,13 @@ fn stalled_one(
         .iter()
         .filter(|f| !f.closed && f.pr == pr && f.repo.eq_ignore_ascii_case(repo))
         .collect();
+    // Issue 1845: a push of a run of it waits for another task's pull request; said before an
+    // `update` under way counts as work, since that update is the one that waits.
+    for f in &runs {
+        if let Some(other) = super::serial::waits_for_pr(c, &f.task)? {
+            return Ok(Some(vec![json!({"what": "pr", "number": other})]));
+        }
+    }
     let (mut current, mut held) = (false, false);
     for f in &runs {
         current |=
@@ -891,6 +900,11 @@ impl AutoMerge {
             let Some(wt) = found else {
                 continue;
             };
+            // Issue 1867: here and not in `judge_in`, so the head still counts as one makibad
+            // will ask for, and the "can be queued" notice stays one that wakes nobody.
+            if super::serial::push_held(w.conn(), &wt.task)? {
+                continue;
+            }
             let mut auto = if approvable {
                 json!({"task": wt.task, "readiness": Value::Null, "since": wt.since,
                        "approvable": wt.readiness, "after_ms": 0, "waited_ms": 0})

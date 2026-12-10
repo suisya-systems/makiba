@@ -2785,6 +2785,9 @@ fn one_off(c: &Ctx) -> Value {
                 )
             } else if let Some(p) = pending {
                 (2, c.w.get("place.needs_you"), p["created_at"].clone())
+            } else if let Some(pr) = r["waiting"]["pr"].as_i64() {
+                // Issue 1845: it waits for another task's pull request, not for the person.
+                (3, c.w.fill("stage.waits_landing", &[n(pr)]), Value::Null)
             } else if !r["waiting"].is_null() {
                 (2, c.w.get("place.needs_you"), Value::Null)
             } else if r["status"] == "suspended" {
