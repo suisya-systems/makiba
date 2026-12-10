@@ -1773,21 +1773,27 @@ fn answered_decides(c: &Connection, task: &str, question: &str) -> Result<(), Do
     Ok(())
 }
 
-/// Issue 1859: `pending add` of a question of `task`, whose context is `context`, is refused when
-/// an unanswered entry of the task already asks about the same stop, naming that entry: a stop
+/// Issue 1859: the secretary's `pending add` of a question of `task`, whose context is `context`,
+/// or its `escalate` of the entry `own`, is refused when another unanswered entry of the task
+/// already asks about the same stop, naming that entry: a stop
 /// question `makibad` wrote (unless the add is a design or review-round question, or its
 /// `stop_line` names another line); a hand-merge request, which takes no yes or no, when the
 /// add's `stop_line` is `gate` or `tests`; or the secretary's own escalated design question,
 /// review-round question of the same kind, or question of the same `stop_line`. One of the
 /// secretary's still `open` has not reached the person and refuses nothing.
-fn asked_already(c: &Connection, task: &str, context: &Value) -> Result<(), DoorError> {
+fn asked_already(
+    c: &Connection,
+    task: &str,
+    context: &Value,
+    own: Option<i64>,
+) -> Result<(), DoorError> {
     let design = context["kind"] == "design";
     let rounds = context.get("review_rounds").is_some();
     let open: Option<(i64, String)> = c
         .query_row(
             "SELECT p.id, p.question FROM pending p JOIN runs r ON r.id = p.run_id
              WHERE r.task_id = ?1 AND p.status IN ('open', 'escalated') AND p.prompt_text IS NULL
-               AND json_valid(p.context_json)
+               AND json_valid(p.context_json) AND p.id IS NOT ?6
                AND CASE
                  WHEN p.kind = 'merge'
                  THEN coalesce(json_extract(p.context_json, '$.hand') = 1
@@ -1809,6 +1815,7 @@ fn asked_already(c: &Connection, task: &str, context: &Value) -> Result<(), Door
                 rounds,
                 context["asks_line"].as_str(),
                 context["review_kind"].as_str().unwrap_or("diff"),
+                own,
             ],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -1819,7 +1826,7 @@ fn asked_already(c: &Connection, task: &str, context: &Value) -> Result<(), Door
         Some((id, asked)) => Err(refuse(
             ErrorKind::Conflict,
             format!("pending entry {id} of task {task} is already open for this stop: {asked:?}"),
-            "the person is asked once: act on that entry (a merge entry is closed by the merge); a question of another stop says so with stop_line (budget, tests, gate or own), and your own design or review-round question is withdrawn before it is asked otherwise",
+            "the person is asked once: act on that entry (a merge entry is closed by the merge); a question of another stop says so with the pending tool's stop_line (budget, tests, gate or own), and your own design or review-round question is withdrawn before it is asked otherwise",
         )),
     }
 }
@@ -1956,7 +1963,9 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                 .map_err(internal)?;
                 return Ok(json!({"id": id, "status": "open"}));
             }
-            asked_already(c, task, &context)?;
+            if role == Role::Secretary {
+                asked_already(c, task, &context, None)?;
+            }
             c.execute(
                 "INSERT INTO pending (run_id, kind, question, context_json)
                  VALUES ((SELECT id FROM runs WHERE task_id = ?1), 'question', ?2, ?3)",
@@ -2001,6 +2010,22 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                 // Issue 1529: not the person's own escalate, which has no way to give plain words.
                 if role == Role::Secretary {
                     missing_plain(c, id)?;
+                    // Issue 1859: two drafts of one stop may both be open; one is put forward.
+                    let draft: Option<(String, String)> = c
+                        .query_row(
+                            "SELECT r.task_id, p.context_json FROM pending p
+                             JOIN runs r ON r.id = p.run_id
+                             WHERE p.id = ?1 AND p.status = 'open' AND p.kind = 'question'
+                               AND p.prompt_text IS NULL AND json_valid(p.context_json)",
+                            [id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()
+                        .map_err(internal)?;
+                    if let Some((task, context)) = draft {
+                        let context = PendingContext::lossy(&context);
+                        asked_already(c, &task, context.value(), Some(id))?;
+                    }
                 }
                 // Issue 1422: a design whose review passed and whose files touch no trust
                 // boundary is approved by makibad itself, on the review it rests on.
