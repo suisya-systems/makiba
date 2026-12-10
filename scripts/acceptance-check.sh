@@ -358,10 +358,35 @@ approvable() { # approvable <record> <path> <text>: a failure the owner may appr
   if plain "$2"; then records+=("$1"); else other=1; fi
 }
 sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -d' ' -f1; }
+# carries <signed>: 0 when the head carries the approval signed at the earlier head <signed>
+# (Issue 1801): walking the head's first parents down to <signed>, at most 64 steps, every commit
+# is a merge whose second parent the base holds and whose tree is git's clean merge of its two
+# parents, and every path of the failure set and this script has the same tree entry (mode, type,
+# object) at <signed> and at the head. The same rule as the merge gate's `acceptance_carries`.
+# Prints why not.
+carries() {
+  local signed=$1 c=$head n=0 ids merged r path
+  git merge-base --is-ancestor "$signed" "$head" 2>/dev/null || { echo "it is not an ancestor of the head"; return 1; }
+  while [ "$c" != "$signed" ]; do
+    n=$((n + 1))
+    [ "$n" -le 64 ] || { echo "more than 64 merges follow it"; return 1; }
+    read -r -a ids < <(git rev-list --parents -n 1 "$c")
+    [ "${#ids[@]}" -eq 3 ] || { echo "$c is not a merge"; return 1; }
+    git merge-base --is-ancestor "${ids[2]}" "$base" 2>/dev/null || { echo "$c merges ${ids[2]}, which the base does not hold"; return 1; }
+    merged=$(git merge-tree --write-tree "${ids[1]}" "${ids[2]}" 2>/dev/null) || { echo "$c is not a clean merge"; return 1; }
+    [ "${merged%%$'\n'*}" = "$(git rev-parse "$c^{tree}")" ] || { echo "$c is not git's clean merge of its parents"; return 1; }
+    c=${ids[1]}
+  done
+  for r in "${records[@]}" "changed scripts/acceptance-check.sh"; do
+    read -r _ path _ <<<"$r"
+    [ "$(git ls-tree --full-tree "$signed" -- "$path" | cut -f1)" = "$(git ls-tree --full-tree "$head" -- "$path" | cut -f1)" ] \
+      || { echo "$path differs from it"; return 1; }
+  done
+}
 # approved: 0 when a file of $approvals holds the owner's signed approval of this run's failure set
 # (4.3). The signers come from the base only. Prints why each file is not accepted.
 approved() {
-  local repo=${GITHUB_REPOSITORY:-} ref=${GITHUB_REF:-} pr set digest signers f name text sig p expect
+  local repo=${GITHUB_REPOSITORY:-} ref=${GITHUB_REF:-} pr set digest signers f name text sig p expect at why
   if [ "$other" -ne 0 ] || [ "${#records[@]}" -eq 0 ]; then
     echo "acceptance-check: approvals not read: a failure is not approvable"; return 1
   fi
@@ -383,13 +408,22 @@ approved() {
     # The approval text: the lines before the first line "---"; the signature: the lines after it.
     awk -v t="$text" -v s="$sig" 'f { print > s; next } $0 == "---" { f = 1; next } { print > t }' "$f" </dev/null
     p=$(sed -n '6s/^pending \([0-9][0-9]*\)$/\1/p' "$text")
-    expect="makiba-acceptance-approval v1"$'\n'"repo $repo"$'\n'"pr $pr"$'\n'"head $head"$'\n'"failures $digest"$'\n'"pending $p"$'\n'"$set"
+    # Issue 1801: a text that names an earlier head is judged as signed there, and accepted only
+    # when the head carries it.
+    at=$(sed -n '4s/^head \([0-9a-f]\{40\}\)$/\1/p' "$text")
+    [ -n "$at" ] || at=$head
+    expect="makiba-acceptance-approval v1"$'\n'"repo $repo"$'\n'"pr $pr"$'\n'"head $at"$'\n'"failures $digest"$'\n'"pending $p"$'\n'"$set"
     if [ -z "$p" ]; then
       echo "acceptance-check: approval $name not accepted: not of the form makiba-acceptance-approval v1"
     elif ! printf '%s' "$expect" | cmp -s - "$text"; then
       echo "acceptance-check: approval $name not accepted: it names another repository, pull request, head or failure set"
     elif ! ssh-keygen -Y verify -f "$signers" -I makiba-owner -n makiba-acceptance-approval -s "$sig" <"$text" >/dev/null 2>&1; then
       echo "acceptance-check: approval $name not accepted: no valid signature by a key of the base's .github/acceptance-approvers"
+    elif [ "$at" != "$head" ] && ! why=$(carries "$at"); then
+      echo "acceptance-check: approval $name not accepted: signed at $at, which $head does not carry ($why)"
+    elif [ "$at" != "$head" ]; then
+      echo "acceptance-check: approved by the owner (pending $p, signed at $at, carried over clean merges of the base): $(printf '%s\n' "${records[@]}" | paste -sd ';' - | sed 's/;/; /g')"
+      rm -f "$signers" "$text" "$sig"; return 0
     else
       echo "acceptance-check: approved by the owner (pending $p): $(printf '%s\n' "${records[@]}" | paste -sd ';' - | sed 's/;/; /g')"
       rm -f "$signers" "$text" "$sig"; return 0

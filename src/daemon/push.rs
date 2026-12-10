@@ -655,11 +655,18 @@ fn on_pull_request(text: &str) -> bool {
 
 /// Whether `branch` is already where `push_head` sends it.
 fn at_origin(dir: &Path, branch: &str) -> std::result::Result<bool, String> {
+    Ok(origin_head(dir, branch)?.is_some())
+}
+
+/// The head of `branch` where `push_head` sends it, if the branch is there.
+fn origin_head(dir: &Path, branch: &str) -> std::result::Result<Option<String>, String> {
     let full = format!("refs/heads/{branch}");
     let refs = remote(dir, &["ls-remote", "--heads", &push_url(dir)?, &full])?;
-    Ok(refs
-        .lines()
-        .any(|l| l.split_whitespace().nth(1) == Some(full.as_str())))
+    Ok(refs.lines().find_map(|l| {
+        let mut words = l.split_whitespace();
+        let sha = words.next()?;
+        (words.next() == Some(full.as_str())).then(|| sha.to_string())
+    }))
 }
 
 /// What a thread did.
@@ -1134,6 +1141,9 @@ fn work(places: &Places, j: &Job) -> Outcome {
                     m.clone()
                 }
                 Some(m) if j.before.reported.is_some() => {
+                    // Issue 1873: a report that writes the base last names it as its head.
+                    let m = &lone_test_commit(&repo, &base, &head, &j.branch, m)
+                        .unwrap_or_else(|| m.clone());
                     // Issue 1640: a head that is not the test commit alone goes when the records
                     // let it.
                     if let Some(not) = not_test_commit(&repo, &base, &head, m)?
@@ -1318,6 +1328,21 @@ fn not_test_commit(
             )),
         },
     )
+}
+
+/// Issue 1873: the test commit that goes in place of the head `m` a done report names, when `m` is
+/// on the base, so no work of the branch: the test commit of the branch at `head` that is its only
+/// commit outside the base and either is `head` or is already where the push goes (a push that ran
+/// before makibad stopped, the worker having gone on). A read that fails says none.
+fn lone_test_commit(dir: &Path, base: &str, head: &str, branch: &str, m: &str) -> Option<String> {
+    if !is_ancestor(dir, m, base).ok()? {
+        return None;
+    }
+    let (t, _) = gate::find_manifest(dir, base, head).ok()??;
+    let outside = git(dir, &["rev-list", "--count", &format!("{base}..{t}")]).ok()?;
+    let alone = outside == "1"
+        && (t == head || origin_head(dir, branch).ok()?.as_deref() == Some(t.as_str()));
+    alone.then_some(t)
 }
 
 /// Issue 1780: why the fix `m` a done report names may not go to origin on the review of

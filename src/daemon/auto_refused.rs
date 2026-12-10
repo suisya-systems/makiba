@@ -538,22 +538,32 @@ fn stopped_event(
 const RECOMMEND: &str = "None: makiba cannot tell why it was refused.";
 const WHY: &str = "The refusal names only its kind.";
 
+/// The mark right after the last character of a step that starts or ends in whitespace.
+const END: &str = "[end of step]";
+
 /// The question, which asks `ask` of a step of `whose` refused, or refused `again`, with the whole
-/// step in front of the person: in it, or below it when it has more lines than one. A control
-/// character is shown escaped, so that a terminal hides nothing.
+/// step in front of the person, to the last character: in it, or below it when it has more lines
+/// than one. A step that starts or ends in whitespace is shown below it, with `END` right after its
+/// last character, so that a trailing space or newline is seen (Issue 1861). A control character
+/// is shown escaped, so that a terminal hides nothing.
 fn question(whose: &str, r: &Refusal, again: bool, ask: &str) -> String {
     let mut step = String::new();
-    for c in r.text("step").trim().chars() {
+    for c in r.text("step").chars() {
         if c.is_control() && c != '\n' && c != '\t' {
             step.extend(c.escape_default());
         } else {
             step.push(c);
         }
     }
-    let (shown, below) = if step.contains('\n') {
-        ("the whole step is below", format!("\n\n{step}\n"))
+    let (shown, below) = if step.trim() != step {
+        (
+            format!("the whole step is below, up to the mark {END}"),
+            format!("\n\n{step}{END}\n"),
+        )
+    } else if step.contains('\n') {
+        ("the whole step is below".into(), format!("\n\n{step}\n"))
     } else {
-        (step.as_str(), String::new())
+        (step.clone(), String::new())
     };
     let after = if again { " again after your yes" } else { "" };
     format!(
