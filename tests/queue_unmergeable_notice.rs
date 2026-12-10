@@ -1,16 +1,15 @@
-//! Issue 575, narrowed by the owner on 2026-11-28 (docs/design/queue-unmergeable.md): makibad
-//! picks up a pull request whose merge queue entry turns `UNMERGEABLE`, and leaves the update to
-//! the secretary.
+//! Issue 575 (docs/design/queue-unmergeable.md), with Issue 1807: makibad picks up a pull request
+//! whose merge queue entry turns `UNMERGEABLE`, and updates the branch itself when its wait ends.
 //!
 //! - A queue act whose entry is `UNMERGEABLE` is taken out of the queue once (the
 //!   `dequeuePullRequest` mutation, recorded before it is sent), with `merge_dequeued` (`why`
 //!   `unmergeable`) and one notice; it is not told as having left the queue without landing.
 //! - It waits while an entry ahead of it is still queued (the `merge` verb refuses it meanwhile).
-//!   When the wait ends, makibad writes the closing `queue_readiness` and tells the secretary once
-//!   which update to run; it writes no `update` command and never updates or pushes the branch.
-//! - The secretary's `update` through the door then brings the branch up to date; its new head,
-//!   recorded with `pr pushed`, is told "can be queued" once its CI passed. When the entry ahead
-//!   left without landing, that update merges nothing and the same head is told "can be queued".
+//!   When the wait ends, makibad writes the closing `queue_readiness`, one `update` of its own
+//!   named by it, and one notice saying so (Issue 1807).
+//! - That update brings the branch up to date; makibad records its new head itself, which is told
+//!   "can be queued" once its CI passed. When the entry ahead left without landing, that update
+//!   merges nothing and the same head is told "can be queued". The secretary calls nothing.
 //! - A pull request queued by hand is taken out only when `MAKIBA_UNMERGEABLE_HAND` is `dequeue`.
 //!
 //! The world, as `tests/queue_ready.rs`: `makibad` runs in this process on a state database of its
@@ -596,20 +595,6 @@ impl World {
         )
     }
 
-    /// The secretary's `update` of the task with `main`, through the door.
-    fn secretary_update(&self) -> makiba::daemon::door::Response {
-        self.door("update", json!({"task": self.task, "base": "main"}))
-    }
-
-    /// The secretary's `pr pushed` of the pull request at `head`, through the door.
-    fn record_pushed(&self, head: &str) -> makiba::daemon::door::Response {
-        self.door(
-            "pr",
-            json!({"state": "pushed", "repo": self.name, "pr": self.pr, "head": head,
-                   "task": self.task}),
-        )
-    }
-
     /// Wait until `done` holds, or panic with what makibad wrote.
     fn until(&self, what: &str, done: impl Fn(&World) -> bool) {
         let until = Instant::now() + WAIT;
@@ -673,10 +658,10 @@ fn wait_ends(w: &World, head: &str) -> Vec<String> {
 
 /// The design's case 1: makibad's queue act turns `UNMERGEABLE` behind PR 2 (which no run
 /// follows); it is taken out once and waits while PR 2 is queued; when PR 2 has landed, makibad
-/// tells the secretary once to update it and updates nothing itself; the secretary's update
-/// through the door produces a new head, which is told "can be queued" once its CI passed.
+/// runs one update of its own (Issue 1807), records the new head itself, and that head is told
+/// "can be queued" once its CI passed; the secretary calls nothing.
 #[test]
-fn an_unmergeable_queue_act_is_dequeued_once_and_the_secretary_is_told_to_update_it() {
+fn an_unmergeable_queue_act_is_dequeued_once_and_makibad_updates_it_when_the_wait_ends() {
     let _one = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let mut w = World::new("qa", 1);
     let h1 = w.fork("a.txt", "a\n");
@@ -743,61 +728,20 @@ fn an_unmergeable_queue_act_is_dequeued_once_and_the_secretary_is_told_to_update
     assert!(e.message.contains("not ready for the queue"), "{e:?}");
     assert_eq!(attempts.len(), 1, "no attempt added: {attempts:?}");
 
-    // PR 2 lands: the wait ends with one notice and no update by makibad.
+    // PR 2 lands: the wait ends with one notice and one update of makibad's own.
     let l1 = w.land("ahead.txt", "ahead\n");
     // Merged before out of the queue, so that no read sees it open out of the queue between.
     w.set(2, "state", "MERGED");
     w.set(2, "queue", "out");
     w.until("the end of the wait", |w| !closings(w, &h1).is_empty());
-    std::thread::sleep(TEN_INTERVALS);
-    let closed = closings(&w, &h1);
-    let updates_after = w.updates();
-    let notices_after = w.notices();
-    let told = wait_ends(&w, &h1);
-    assert_eq!(closed.len(), 1, "one end of the wait: {closed:?}");
-    assert_eq!(
-        closed[0]["left"],
-        json!([{"pr": 2, "how": "merged"}]),
-        "{closed:?}"
-    );
-    assert_eq!(closed[0]["command"], Value::Null, "{closed:?}");
-    assert!(
-        updates_after.is_empty(),
-        "makibad wrote an update: {updates_after:?}"
-    );
-    assert_eq!(
-        w.origin_head(),
-        h1,
-        "origin's branch moved without an update"
-    );
-    assert!(w.payloads("branch_updated").is_empty());
-    assert!(w.payloads("fix_pushed").is_empty());
-    assert_eq!(
-        told.len(),
-        1,
-        "the wait's end told once: {notices_after:#?}"
-    );
-    assert!(told[0].contains("#2 merged"), "{told:?}");
-    let run_it = format!("call update with task {} and base main", w.task);
-    assert!(told[0].contains(&run_it), "{told:?}");
-    let h1_ready = format!("{}#{} at {} {READY}", w.name, w.pr, short(&h1));
-    assert!(
-        !notices_after.iter().any(|n| n.contains(&h1_ready)),
-        "told ready before any update: {notices_after:#?}"
-    );
-
-    // The secretary's update through the door, then its new head recorded with pr pushed.
-    let accepted = w
-        .secretary_update()
-        .expect("the secretary's update is accepted");
-    assert_eq!(accepted["status"], "accepted", "{accepted}");
-    w.until("the secretary's update done", |w| {
+    w.until("makibad's update done", |w| {
         w.updates().iter().any(|u| u.1 != "accepted")
     });
     let updates = w.updates();
-    assert_eq!(updates.len(), 1, "{updates:?}");
-    assert_eq!(updates[0].0, "secretary", "{updates:?}");
+    assert_eq!(updates.len(), 1, "one update: {updates:?}");
+    assert_eq!(updates[0].0, "makibad", "{updates:?}");
     assert_eq!(updates[0].1, "done", "{updates:?}; {:#?}", w.notices());
+    assert_eq!(updates[0].2["base"], "main", "{updates:?}");
     let h2 = w.origin_head();
     assert_ne!(h2, h1, "the update moved origin's branch");
     assert!(holds(&w.origin, &l1, &h2), "{h2} does not hold L1");
@@ -806,15 +750,61 @@ fn an_unmergeable_queue_act_is_dequeued_once_and_the_secretary_is_told_to_update
     assert_eq!(moved.len(), 1, "{moved:?}");
     assert_eq!(moved[0]["old"].as_str(), Some(h1.as_str()), "{moved:?}");
     assert_eq!(moved[0]["new"].as_str(), Some(h2.as_str()), "{moved:?}");
-    w.record_pushed(&h2)
-        .expect("the secretary records the new head");
+    // makibad recorded the new head itself: no `pr pushed` of the secretary.
     let ready = format!("{}#{} at {} {READY}", w.name, w.pr, short(&h2));
     w.until("the new head told ready", |w| {
         w.notices().iter().any(|n| n.contains(&ready))
     });
     std::thread::sleep(TEN_INTERVALS);
+    let closed = closings(&w, &h1);
     let notices = w.notices();
     let updates = w.updates();
+    let told = wait_ends(&w, &h1);
+    assert_eq!(closed.len(), 1, "one end of the wait: {closed:?}");
+    assert_eq!(
+        closed[0]["left"],
+        json!([{"pr": 2, "how": "merged"}]),
+        "{closed:?}"
+    );
+    let ids: Vec<i64> = w
+        .read()
+        .prepare("SELECT id FROM commands WHERE verb = 'update' ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(closed[0]["command"], json!(ids[0]), "{closed:?}");
+    let pushed = w.payloads("fix_pushed");
+    assert_eq!(pushed.len(), 1, "the new head recorded once: {pushed:?}");
+    assert_eq!(
+        pushed[0]["head_oid"].as_str(),
+        Some(h2.as_str()),
+        "{pushed:?}"
+    );
+    assert_eq!(told.len(), 1, "the wait's end told once: {notices:#?}");
+    assert!(told[0].contains("#2 merged"), "{told:?}");
+    assert!(
+        told[0].contains("makibad is updating it with main"),
+        "{told:?}"
+    );
+    assert!(!told[0].contains("call update with"), "{told:?}");
+    let dequeue_told: Vec<&String> = notices
+        .iter()
+        .filter(|n| n.contains("out of the merge queue") && n.contains("o/qa#1"))
+        .collect();
+    assert!(
+        dequeue_told
+            .iter()
+            .any(|n| n.contains("makibad updates the branch with main itself")),
+        "{dequeue_told:#?}"
+    );
+    assert!(
+        !dequeue_told
+            .iter()
+            .any(|n| n.contains("does not update it itself")),
+        "{dequeue_told:#?}"
+    );
     assert_eq!(
         notices.iter().filter(|n| n.contains(&ready)).count(),
         1,
@@ -832,10 +822,10 @@ fn an_unmergeable_queue_act_is_dequeued_once_and_the_secretary_is_told_to_update
     );
     assert_eq!(w.dequeue_calls().len(), 1, "one dequeue sent");
     assert_eq!(w.payloads("merge_dequeued").len(), 1, "one merge_dequeued");
-    assert_eq!(updates.len(), 1, "only the secretary's update: {updates:?}");
+    assert_eq!(updates.len(), 1, "only makibad's one update: {updates:?}");
     assert!(
-        !updates.iter().any(|u| u.0 == "makibad"),
-        "an update of makibad: {updates:?}"
+        !updates.iter().any(|u| u.0 != "makibad"),
+        "an update of another actor: {updates:?}"
     );
     w.stop();
 }
@@ -883,11 +873,10 @@ fn an_unmergeable_entry_queued_by_hand_is_left_to_the_owner_unless_turned_on() {
 }
 
 /// The design's case 3: the entry ahead leaves the queue without landing and `main` does not move:
-/// makibad tells the secretary once to update it, the secretary's update merges nothing, and the
-/// same head is told "can be queued" again.
+/// makibad runs one update of its own (Issue 1807), which merges nothing, and the same head is
+/// told "can be queued" again; the secretary calls nothing.
 #[test]
-fn a_dequeued_head_whose_entry_ahead_left_without_landing_is_ready_again_after_the_secretarys_update()
- {
+fn a_dequeued_head_whose_entry_ahead_left_without_landing_is_ready_again_after_makibads_update() {
     let _one = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let mut w = World::new("qc", 4);
     let h1 = w.fork("c.txt", "c\n");
@@ -899,50 +888,33 @@ fn a_dequeued_head_whose_entry_ahead_left_without_landing_is_ready_again_after_t
     w.until("the wait for the entry ahead", |w| waiting(w, &h1));
     w.set(5, "queue", "out");
     w.until("the end of the wait", |w| !closings(w, &h1).is_empty());
+    let ready = format!("{}#{} at {} {READY}", w.name, w.pr, short(&h1));
+    w.until("the head told ready again", |w| {
+        w.notices().iter().any(|n| n.contains(&ready))
+    });
     std::thread::sleep(TEN_INTERVALS);
     let closed = closings(&w, &h1);
-    let notices_after = w.notices();
     let told = wait_ends(&w, &h1);
-    let ready = format!("{}#{} at {} {READY}", w.name, w.pr, short(&h1));
+    let updates = w.updates();
+    let notices = w.notices();
+    let decided = w.readiness_of(&h1);
+    w.stop();
+
     assert_eq!(closed.len(), 1, "one end of the wait: {closed:?}");
     assert_eq!(
         closed[0]["left"],
         json!([{"pr": 5, "how": "left the queue"}]),
         "{closed:?}"
     );
-    assert!(
-        w.updates().is_empty(),
-        "makibad wrote an update: {:?}",
-        w.updates()
-    );
-    assert_eq!(
-        told.len(),
-        1,
-        "the wait's end told once: {notices_after:#?}"
-    );
+    assert_eq!(told.len(), 1, "the wait's end told once: {notices:#?}");
     assert!(told[0].contains("#5 left the queue"), "{told:?}");
-    let run_it = format!("call update with task {} and base main", w.task);
-    assert!(told[0].contains(&run_it), "{told:?}");
     assert!(
-        !notices_after.iter().any(|n| n.contains(&ready)),
-        "told ready before the update: {notices_after:#?}"
+        told[0].contains("makibad is updating it with main"),
+        "{told:?}"
     );
-
-    let accepted = w
-        .secretary_update()
-        .expect("the secretary's update is accepted");
-    assert_eq!(accepted["status"], "accepted", "{accepted}");
-    w.until("the head told ready again", |w| {
-        w.notices().iter().any(|n| n.contains(&ready))
-    });
-    std::thread::sleep(TEN_INTERVALS);
-    let updates = w.updates();
-    let notices = w.notices();
-    let decided = w.readiness_of(&h1);
-    w.stop();
-
+    assert!(!told[0].contains("call update with"), "{told:?}");
     assert_eq!(updates.len(), 1, "one update: {updates:?}");
-    assert_eq!(updates[0].0, "secretary", "{updates:?}");
+    assert_eq!(updates[0].0, "makibad", "{updates:?}");
     assert_eq!(updates[0].1, "done", "{updates:?}; {notices:#?}");
     assert!(
         w.payloads("branch_updated").is_empty(),

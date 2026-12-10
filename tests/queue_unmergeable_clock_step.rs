@@ -1,23 +1,25 @@
-//! Issue 925: the end of a wait for the entries ahead (Issue 575) is released by the secretary's
-//! update that came after it, also when the wall clock stepped back between the two, so that the
-//! update's `received_at` reads earlier than the closing record's `occurred_at`.
+//! Issue 925: the end of a wait for the entries ahead (Issue 575) is released by the update that
+//! came after it, also when the wall clock stepped back between the two, so that the update's
+//! `received_at` reads earlier than the closing record's `occurred_at`. Since Issue 1807 that
+//! update is makibad's own, written with the closing record and named by it (`command`).
 //!
 //! Seen under a large parallel run on a WSL host: the clock stepped back about 1 s between the
-//! closing `queue_readiness` and the secretary's `update`; the update ended `done` and merged
-//! nothing, yet the head was never judged again and tests/queue_unmergeable_notice.rs case 3
-//! waited past its 60 s. Here the step is made by moving the closing record's `occurred_at` one
-//! hour ahead once it is written, before the update is sent: the record then reads as written
-//! after the update, though it was written before it.
+//! closing `queue_readiness` and the `update`; the update ended `done` and merged nothing, yet the
+//! head was never judged again and tests/queue_unmergeable_notice.rs case 3 waited past its 60 s.
+//! Here the step is made by a trigger of the test's state database that moves the closing record's
+//! `occurred_at` one hour ahead as it is written, in the same transaction as makibad's update: the
+//! record then reads as written after the update, though it was written before it, and nothing
+//! reads it before the step.
 //!
 //! The world is that of tests/queue_unmergeable_notice.rs (its case 3): makibad in this process on
 //! a state database of its own, a local bare `origin`, `gh` a stand-in script answering from files
-//! per pull request, the secretary's steps through the door.
+//! per pull request.
 
 mod common;
 
 use common::makibad;
 use makiba::base::stub::Stub;
-use makiba::daemon::door::{Door, issue_key};
+use makiba::daemon::door::issue_key;
 use makiba::daemon::prwatch;
 use makiba::db::writer::{NewEvent, RunUpsert, StateWriter};
 use makiba::spec::Role;
@@ -256,7 +258,6 @@ struct World {
     /// `o/<slug>`.
     name: String,
     pr: i64,
-    secretary: String,
     stop: Arc<AtomicBool>,
     daemon: Option<JoinHandle<Result<(), String>>>,
 }
@@ -288,7 +289,7 @@ impl World {
         let branch = format!("makiba/{task}");
         let worktree = home.join("workers").join(slug).join(&task);
         let w = StateWriter::open(&state.join("state.db")).unwrap();
-        let secretary = issue_key(&w, Role::Secretary, "secretary", None, None).unwrap();
+        issue_key(&w, Role::Secretary, "secretary", None, None).unwrap();
         World {
             state,
             repo,
@@ -298,7 +299,6 @@ impl World {
             branch,
             name: format!("o/{slug}"),
             pr,
-            secretary,
             stop: Arc::new(AtomicBool::new(false)),
             daemon: None,
         }
@@ -520,21 +520,6 @@ impl World {
         )
     }
 
-    /// The door's `verb` with `args`, as the secretary.
-    fn door(&self, verb: &str, args: Value) -> makiba::daemon::door::Response {
-        let door = Door::new(
-            StateWriter::open(&self.state.join("state.db")).unwrap(),
-            Arc::new(Stub::new()),
-            "fake".into(),
-        );
-        door.handle(Some(&self.secretary), verb, args, None, true)
-    }
-
-    /// The secretary's `update` of the task with `main`, through the door.
-    fn secretary_update(&self) -> makiba::daemon::door::Response {
-        self.door("update", json!({"task": self.task, "base": "main"}))
-    }
-
     /// Wait until `done` holds, or panic with what makibad wrote.
     fn until(&self, what: &str, done: impl Fn(&World) -> bool) {
         let until = Instant::now() + WAIT;
@@ -596,34 +581,26 @@ fn wait_ends(w: &World, head: &str) -> Vec<String> {
         .collect()
 }
 
-/// The clock step: the closing record of `head`'s wait (its only one) moved one hour ahead of the
-/// time now, as a record written just before the wall clock stepped back would read once the step
-/// is undone. Its event id.
-fn step_back_after_closing(w: &World, head: &str) -> i64 {
+/// The clock step, made before makibad starts: a trigger that moves each closing record of a wait
+/// (`queue_readiness` with `waiting` false) one hour ahead of the time now as it is written, as a
+/// record written just before the wall clock stepped back reads once the step is undone.
+fn step_back_after_closing(w: &World) {
     let c = Connection::open(w.state.join("state.db")).unwrap();
     c.busy_timeout(WAIT).unwrap();
-    let id: i64 = c
-        .query_row(
-            "SELECT id FROM events WHERE kind = 'queue_readiness'
-               AND json_extract(payload_json, '$.head_oid') = ?1
-               AND json_extract(payload_json, '$.waiting') = 0",
-            [head],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let moved = c
-        .execute(
-            "UPDATE events SET occurred_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+1 hour')
-              WHERE id = ?1",
-            [id],
-        )
-        .unwrap();
-    assert_eq!(moved, 1);
-    id
+    c.execute_batch(
+        "CREATE TRIGGER clock_step AFTER INSERT ON events
+           WHEN NEW.kind = 'queue_readiness'
+            AND json_extract(NEW.payload_json, '$.waiting') = 0
+         BEGIN
+           UPDATE events SET occurred_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+1 hour')
+            WHERE id = NEW.id;
+         END;",
+    )
+    .unwrap();
 }
 
 /// The case of tests/queue_unmergeable_notice.rs case 3 (the entry ahead left the queue without
-/// landing, the secretary's update merges nothing), with the clock stepped back between the end of
+/// landing, makibad's own update merges nothing), with the clock stepped back between the end of
 /// the wait and the update: the head is told "can be queued" again once, as without the step.
 #[test]
 fn the_end_of_a_wait_is_released_by_a_later_update_after_the_clock_stepped_back() {
@@ -633,34 +610,13 @@ fn the_end_of_a_wait_is_released_by_a_later_update_after_the_clock_stepped_back(
     w.queued(6, 2, "UNMERGEABLE");
     w.other_in_queue(7, 1);
     w.act(&h1);
+    step_back_after_closing(&w);
     w.start();
 
     w.until("the wait for the entry ahead", |w| waiting(w, &h1));
     w.set(7, "queue", "out");
     w.until("the end of the wait", |w| !closings(w, &h1).is_empty());
-    let closing = step_back_after_closing(&w, &h1);
     let ready = format!("{}#{} at {} {READY}", w.name, w.pr, short(&h1));
-    assert_eq!(wait_ends(&w, &h1).len(), 1, "{:#?}", w.notices());
-
-    let accepted = w
-        .secretary_update()
-        .expect("the secretary's update is accepted");
-    assert_eq!(accepted["status"], "accepted", "{accepted}");
-    // The step holds: the update was received after the closing record was written, and its time
-    // reads earlier than the record's.
-    let (later, earlier): (bool, bool) = w
-        .read()
-        .query_row(
-            "SELECT r.id > e.id, c.received_at < e.occurred_at
-               FROM commands c, events e, events r
-              WHERE c.verb = 'update' AND e.id = ?1 AND r.kind = 'command_received'
-                AND json_extract(r.payload_json, '$.command_id') = c.id",
-            [closing],
-            |q| Ok((q.get(0)?, q.get(1)?)),
-        )
-        .unwrap();
-    assert!(later && earlier, "no clock step made: {later} {earlier}");
-
     w.until("the head told ready again", |w| {
         w.notices().iter().any(|n| n.contains(&ready))
     });
@@ -668,10 +624,27 @@ fn the_end_of_a_wait_is_released_by_a_later_update_after_the_clock_stepped_back(
     let updates = w.updates();
     let notices = w.notices();
     let decided = w.readiness_of(&h1);
+    // The step held: the closing record names makibad's update, whose time reads earlier than
+    // the record's.
+    let (named, earlier): (bool, bool) = w
+        .read()
+        .query_row(
+            "SELECT c.id = json_extract(e.payload_json, '$.command'),
+                    c.received_at < e.occurred_at
+               FROM commands c, events e
+              WHERE c.verb = 'update' AND e.kind = 'queue_readiness'
+                AND json_extract(e.payload_json, '$.head_oid') = ?1
+                AND json_extract(e.payload_json, '$.waiting') = 0",
+            [&h1],
+            |q| Ok((q.get(0)?, q.get(1)?)),
+        )
+        .unwrap();
     w.stop();
+    assert!(named && earlier, "no clock step made: {named} {earlier}");
+    assert_eq!(wait_ends(&w, &h1).len(), 1, "{notices:#?}");
 
     assert_eq!(updates.len(), 1, "one update: {updates:?}");
-    assert_eq!(updates[0].0, "secretary", "{updates:?}");
+    assert_eq!(updates[0].0, "makibad", "{updates:?}");
     assert_eq!(updates[0].1, "done", "{updates:?}; {notices:#?}");
     assert!(
         w.payloads("branch_updated").is_empty(),
