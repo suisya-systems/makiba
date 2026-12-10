@@ -47,6 +47,10 @@ fn a_test_folder_that_would_read_as_a_comment_is_not_proposed() {
             "repos_acme_shop_pulls_head_acme:makiba-setup_state_open",
             "[]".into(),
         ),
+        (
+            "repos_acme_shop_git_ref_heads_main",
+            r#"{"object": {"sha": "s1"}}"#.into(),
+        ),
     ] {
         std::fs::write(answers.join(name), body).unwrap();
     }

@@ -1144,13 +1144,55 @@ fn base64(bytes: &[u8]) -> String {
     s
 }
 
-/// The files of the pull request, and the questions of what could not be read. None of them when
-/// the file list is cut short, nothing is missing, or a pull request from [`SETUP_BRANCH`] is open.
+/// The commit of `branch` the pull request is made from and its files, read before the question,
+/// so that a branch that moves while it stands does not change what is written (diff review round
+/// 2); the questions of what could not be read. No files when the file list is cut short, nothing
+/// is missing, a pull request from [`SETUP_BRANCH`] is open, or the commit cannot be read.
 fn pull_files(
     gh: &str,
     repo: &str,
     branch: &str,
     // The file list is whole, the trust list is there, the test folders, the signers file's id.
+    reading: (bool, bool, &[String], Option<&str>),
+    offer: &Offer,
+    questions: &mut Vec<String>,
+) -> (String, Vec<PullFile>) {
+    let files = missing_files(gh, repo, branch, reading, offer, questions);
+    if files.is_empty() {
+        return (String::new(), files);
+    }
+    let path = format!("repos/{repo}/git/ref/heads/{}", path_part(branch));
+    let head = run_gh(gh, &["api", &path], &AtomicBool::new(false))
+        .map_err(gh_error)
+        .and_then(|t| {
+            serde_json::from_str::<Value>(&t).map_err(|e| format!("the answer is not JSON: {e}"))
+        })
+        .and_then(|v| {
+            v["object"]["sha"]
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| "no object.sha".to_string())
+        });
+    match head {
+        Ok(sha) => (sha, files),
+        Err(e) => {
+            let missing = files.iter().map(|f| f.path).collect::<Vec<_>>();
+            questions.push(format!(
+                "cannot read the commit of {} ({}); {} are not proposed",
+                shown(branch),
+                shown(&e),
+                missing.join(" and ")
+            ));
+            (String::new(), Vec::new())
+        }
+    }
+}
+
+/// What the pull request would write, before the commit it is made from is read.
+fn missing_files(
+    gh: &str,
+    repo: &str,
+    branch: &str,
     reading: (bool, bool, &[String], Option<&str>),
     offer: &Offer,
     questions: &mut Vec<String>,
@@ -1257,24 +1299,20 @@ fn pull_files(
     }
 }
 
-/// Open the pull request of `files` on `branch` with the person's `gh`: its URL, or the step that
-/// failed and why.
-fn open_pull(gh: &str, repo: &str, branch: &str, files: &[PullFile]) -> Result<String, String> {
+/// Open the pull request of `files` into `branch` with the person's `gh`, its branch made at the
+/// commit `sha` they were read at: its URL, or the step that failed and why.
+fn open_pull(
+    gh: &str,
+    repo: &str,
+    branch: &str,
+    sha: &str,
+    files: &[PullFile],
+) -> Result<String, String> {
     let api = |args: &[&str]| run_gh(gh, args, &AtomicBool::new(false)).map_err(gh_error);
     let json = |step: &str, t: String| {
         serde_json::from_str::<Value>(&t)
             .map_err(|e| format!("{step}: the answer is not JSON: {e}"))
     };
-    let path = format!("repos/{repo}/git/ref/heads/{}", path_part(branch));
-    let step = format!("reading {path}");
-    let head = json(
-        &step,
-        api(&["api", &path]).map_err(|e| format!("{step}: {e}"))?,
-    )?;
-    let sha = head["object"]["sha"]
-        .as_str()
-        .ok_or_else(|| format!("{step}: no object.sha"))?
-        .to_string();
     api(&[
         "api",
         "-X",
@@ -1363,7 +1401,7 @@ pub fn run_offering(
         mut questions,
     } = read_proposal(repo, slug, gh, door, &AtomicBool::new(false))?;
     let items = item_lines(&record);
-    let pull = match &offer {
+    let (base, pull) = match &offer {
         Some(o) => pull_files(
             gh,
             repo,
@@ -1372,7 +1410,7 @@ pub fn run_offering(
             o,
             &mut questions,
         ),
-        None => Vec::new(),
+        None => (String::new(), Vec::new()),
     };
     let register = record["register"] == json!(true);
     let mut args = record;
@@ -1459,7 +1497,7 @@ pub fn run_offering(
     if pull.is_empty() {
         return Ok(());
     }
-    match open_pull(gh, repo, &branch, &pull) {
+    match open_pull(gh, repo, &branch, &base, &pull) {
         Ok(url) => {
             let _ = writeln!(out, "Applied {}: pull request {}", n + 1, shown(&url));
             Ok(())
