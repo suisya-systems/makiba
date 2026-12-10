@@ -3304,12 +3304,72 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
                             OR c.left_out_why LIKE 'dispatched %' AND {NOT_TAKEN})"
                 ),
                 [id],
-            )? == 0
+            )? == built_waits(w, id)?
         {
             end_range(w, id, "used_up", "makibad")?;
         }
     }
     Ok(out)
+}
+
+/// Issue 1856: how many candidates of range `id` its newest read left out as `waits_for` only for
+/// Issues its chain already built, which hold the range open no more. A `#d` is built when it was
+/// dispatched in the chain and the run of that dispatch closed with its pull request merged
+/// (`pr_merged`), and the newest complete read began after that close (its `through`, which a
+/// chain run's `run_closed` makes due): GitHub closes an Issue at the merge of a pull request that
+/// closes it, so one such a read still finds open will not close by itself. A wait that names an
+/// Issue of another repository, or any `#d` not built so, still holds the range open.
+fn built_waits(w: &StateWriter, id: i64) -> Result<i64> {
+    let Some(read) = fresh_read(w, id)? else {
+        return Ok(0);
+    };
+    let through: Option<i64> = w.conn().query_row(
+        "SELECT json_extract(payload_json, '$.through') FROM events WHERE id = ?1",
+        [read],
+        |r| r.get(0),
+    )?;
+    let Some(through) = through else {
+        return Ok(0);
+    };
+    let waits: Vec<String> = w
+        .conn()
+        .prepare(
+            "SELECT left_out_why FROM range_candidates
+             WHERE range_id = ?1 AND left_out_why LIKE 'waits_for%'",
+        )?
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let built = |d: i64| -> Result<bool> {
+        Ok(count(
+            w,
+            &format!(
+                "{CHAIN} SELECT count(*) FROM events e JOIN runs r ON r.id = e.run_id
+                 WHERE e.kind = 'belt_dispatched'
+                   AND json_extract(e.payload_json, '$.range_id') IN (SELECT id FROM chain)
+                   AND json_extract(e.payload_json, '$.issue') = ?2
+                   AND r.status = 'completed'
+                   AND EXISTS (SELECT 1 FROM events m WHERE m.run_id = r.id
+                                 AND m.kind = 'pr_merged')
+                   AND EXISTS (SELECT 1 FROM events c WHERE c.run_id = r.id
+                                 AND c.kind = 'run_closed' AND c.id <= ?3)"
+            ),
+            params![id, d, through],
+        )? > 0)
+    };
+    let mut n = 0;
+    'candidates: for why in waits {
+        let mut any = false;
+        for dep in why.trim_start_matches("waits_for").split_whitespace() {
+            match dep.strip_prefix('#').and_then(|d| d.parse::<i64>().ok()) {
+                Some(d) if built(d)? => any = true,
+                _ => continue 'candidates,
+            }
+        }
+        if any {
+            n += 1;
+        }
+    }
+    Ok(n)
 }
 
 // ---- the read --------------------------------------------------------------------------------
