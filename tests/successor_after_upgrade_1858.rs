@@ -1,0 +1,206 @@
+//! Issue 1858, what an earlier makibad left behind.
+//!
+//! - A triage scan recorded before this makibad started may not say which Issues are backlog: no
+//!   draft takes from it, and the next scan is used.
+//! - An earlier makibad drafted a range with a condition and no Issues. Once such a draft's read
+//!   is complete and holds nothing the range does not, it is ended; before that read it stays.
+//!
+//! No daemon: the rows are written as `makibad` writes them and `belt::fill` runs in this process.
+
+mod common;
+
+use makiba::daemon::belt::fill;
+use makiba::db::writer::{NewEvent, RunUpsert, StateWriter};
+use rusqlite::params;
+use serde_json::{Value, json};
+use std::sync::{Once, OnceLock};
+
+static HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
+static INIT: Once = Once::new();
+
+/// The folders the tests share and a `gh` that refuses every call.
+fn init() {
+    INIT.call_once(|| {
+        let home = HOME.get_or_init(|| tempfile::tempdir().unwrap());
+        let script = home.path().join("gh");
+        common::exe::write(&script, "#!/bin/sh\nexit 2\n");
+        for d in ["repos", "workers", "docs", "knowledge"] {
+            std::fs::create_dir_all(home.path().join(d)).unwrap();
+        }
+        // SAFETY: before this call returns no test of this file has started a thread of its own.
+        unsafe {
+            std::env::set_var("MAKIBA_GH", &script);
+            std::env::set_var("MAKIBA_REPOS_DIR", home.path().join("repos"));
+            std::env::set_var("MAKIBA_WORKERS_DIR", home.path().join("workers"));
+            std::env::set_var("MAKIBA_DOCS_DIR", home.path().join("docs"));
+            std::env::set_var("MAKIBA_KNOWLEDGE_DIR", home.path().join("knowledge"));
+        }
+    });
+}
+
+struct Org {
+    _tmp: tempfile::TempDir,
+    w: StateWriter,
+    project: i64,
+}
+
+impl Org {
+    fn new() -> Org {
+        init();
+        let tmp = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&tmp.path().join("state.db")).unwrap();
+        let project = w
+            .ensure_project("p", None, Some("https://github.com/o/p"))
+            .unwrap();
+        Org {
+            _tmp: tmp,
+            w,
+            project,
+        }
+    }
+
+    fn event(&self, kind: &str, payload: Value) -> i64 {
+        self.w
+            .append_event(&NewEvent {
+                kind,
+                actor: Some("makibad"),
+                payload: Some(&payload),
+                ..Default::default()
+            })
+            .unwrap()
+    }
+
+    /// A range of `issues` in `status`, with its `range_proposed`.
+    fn range(&self, issues: &[i64], status: &str, by: &str, replaces: Option<i64>) -> i64 {
+        self.w
+            .conn()
+            .execute(
+                "INSERT INTO ranges (project_id, issues_json, takes, at_once, budget_tasks,
+                                     brief_head, proposed_by, status, replaces, follow_ups,
+                                     approval_mode, approved_by, approved_at)
+                 VALUES (?1, ?2, 'label:belt', 1, 20, 'Head.', ?3, ?4, ?5, 'inside',
+                         CASE WHEN ?4 = 'active' THEN 'human' END,
+                         CASE WHEN ?4 = 'active' THEN 'person' END,
+                         CASE WHEN ?4 = 'active' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') END)",
+                params![
+                    self.project,
+                    json!(issues).to_string(),
+                    by,
+                    status,
+                    replaces
+                ],
+            )
+            .unwrap();
+        let id = self.w.conn().last_insert_rowid();
+        let mut proposed = json!({"range_id": id, "project": "p"});
+        if let Some(old) = replaces {
+            proposed["successor_of"] = json!(old);
+        }
+        self.event("range_proposed", proposed);
+        id
+    }
+
+    fn read(&self, id: i64, admitted: &[i64]) {
+        let approved = self.event("range_approved", json!({"range_id": id}));
+        let read = self.event(
+            "range_read",
+            json!({"range_id": id, "complete": true, "activation": approved, "repo": "o/p"}),
+        );
+        for (pos, issue) in admitted.iter().enumerate() {
+            self.w
+                .conn()
+                .execute(
+                    "INSERT INTO range_candidates (range_id, read_id, position, issue, title,
+                                                   body, admitted)
+                     VALUES (?1, ?2, ?3, ?4, 'T', 'B', 1)",
+                    params![id, read, pos as i64, issue],
+                )
+                .unwrap();
+        }
+    }
+
+    /// An active range of `issues`, read, whose one slot is taken.
+    fn active(&self, issues: &[i64]) -> i64 {
+        let id = self.range(issues, "active", "secretary", None);
+        self.read(id, issues);
+        self.w
+            .upsert_run(&RunUpsert {
+                task_id: "other-1",
+                project_slug: "p",
+                title: Some("other work"),
+                status: Some("in_use"),
+                ..Default::default()
+            })
+            .unwrap();
+        self.w
+            .conn()
+            .execute(
+                "UPDATE runs SET range_id = ?1 WHERE task_id = 'other-1'",
+                [id],
+            )
+            .unwrap();
+        id
+    }
+
+    fn fill(&self) {
+        self.w
+            .transaction(|w| fill(w, "fake"))
+            .unwrap_or_else(|e| panic!("fill: {e:?}"));
+    }
+
+    fn status(&self, id: i64) -> String {
+        self.w
+            .conn()
+            .query_row("SELECT status FROM ranges WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    /// The listed Issues of every proposed range.
+    fn proposed(&self) -> Vec<String> {
+        let mut q = self
+            .w
+            .conn()
+            .prepare("SELECT issues_json FROM ranges WHERE status = 'proposed' ORDER BY id")
+            .unwrap();
+        q.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+}
+
+#[test]
+fn a_scan_from_before_the_start_gives_no_draft() {
+    let org = Org::new();
+    org.active(&[1, 2]);
+    // #9 is backlog, which a scan of an earlier makibad does not say.
+    org.event(
+        "work_discovery_scanned",
+        json!({"status": "ok", "repos": ["o/p"], "candidates": [{"repo": null, "issue": 9}]}),
+    );
+    org.event("dispatcher_started", json!("version"));
+    org.fill();
+    assert_eq!(org.proposed(), Vec::<String>::new());
+
+    org.event(
+        "work_discovery_scanned",
+        json!({"status": "ok", "repos": ["o/p"], "backlog_refs": ["o/p#9"],
+               "candidates": [{"repo": null, "issue": 9}, {"repo": null, "issue": 10}]}),
+    );
+    org.fill();
+    assert_eq!(org.proposed(), vec!["[1,2,10]".to_string()]);
+}
+
+#[test]
+fn an_empty_condition_draft_that_adds_nothing_is_ended_once_read() {
+    let org = Org::new();
+    let src = org.active(&[1, 2]);
+    let draft = org.range(&[], "proposed", "makibad", Some(src));
+    org.fill();
+    assert_eq!(org.status(draft), "proposed", "not read yet");
+    org.read(draft, &[]);
+    org.fill();
+    assert_eq!(org.status(draft), "ended");
+}

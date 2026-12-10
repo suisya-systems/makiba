@@ -740,13 +740,16 @@ fn held_by(w: &StateWriter, id: i64) -> Result<BTreeSet<i64>> {
 
 /// The Issues of the project a successor of range `id` may add (Issue 1858): the candidates of
 /// the newest triage scan for the range's repository, in the scan's order, that the range does
-/// not hold, that no open run names and that are not backlog.
+/// not hold, that no open run names and that are not backlog. Only a scan recorded since this
+/// makibad started: an earlier one's may not say which are backlog.
 fn triage_others(w: &StateWriter, id: i64, project: i64, slug: &str) -> Result<Vec<i64>> {
     let scan: Option<String> = w
         .conn()
         .query_row(
             "SELECT payload_json FROM events WHERE kind = 'work_discovery_scanned'
                AND json_extract(payload_json, '$.status') IS NOT 'error'
+               AND id > coalesce((SELECT max(id) FROM events
+                                   WHERE kind = 'dispatcher_started'), 0)
              ORDER BY id DESC LIMIT 1",
             [],
             |r| r.get(0),
@@ -812,9 +815,10 @@ fn triage_others(w: &StateWriter, id: i64, project: i64, slug: &str) -> Result<V
     Ok(out)
 }
 
-/// Issue 1858: end makibad's own successor draft of range `id` once every Issue it lists or
-/// admits is one the range holds, and tell the secretary. Such an end does not count for "once
-/// per range" (`repeats`).
+/// Issue 1858: end makibad's own successor draft of range `id` once every Issue it lists, admits
+/// or leaves out only for now is one the range holds, and tell the secretary. A draft with a
+/// condition and no listed Issue (as an earlier makibad drafted) is judged only once read. Such
+/// an end does not count for "once per range" (`repeats`).
 fn end_repeating_drafts(w: &StateWriter, id: i64, slug: &str) -> Result<()> {
     let drafts: Vec<i64> = w
         .conn()
@@ -830,13 +834,16 @@ fn end_repeating_drafts(w: &StateWriter, id: i64, slug: &str) -> Result<()> {
     let held = held_by(w, id)?;
     for draft in drafts {
         let mut takes = listed_by(w.conn(), draft)?;
-        let mut q = w
-            .conn()
-            .prepare("SELECT issue FROM range_candidates WHERE range_id = ?1 AND admitted = 1")?;
+        if takes.is_empty() && newest_complete_read(w, draft)?.is_none() {
+            continue;
+        }
+        let mut q = w.conn().prepare(&format!(
+            "SELECT c.issue FROM range_candidates c WHERE c.range_id = ?1 AND {HELD_CANDIDATE}"
+        ))?;
         for issue in q.query_map([draft], |r| r.get(0))? {
             takes.insert(issue?);
         }
-        if takes.is_empty() || !takes.is_subset(&held) {
+        if !takes.is_subset(&held) {
             continue;
         }
         w.conn().execute(
