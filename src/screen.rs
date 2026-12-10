@@ -1729,6 +1729,35 @@ fn setups(c: &Ctx) -> Vec<Value> {
             if let Some(why) = blocked {
                 notes.push(c.w.fill(&format!("setup.note.{why}"), &of_repo));
             }
+            // Issue 1865: what the approval also does after the items above, after every other
+            // note, so a frame of today draws it.
+            let checks = text(&s["checks"]["value"]);
+            if !checks.is_empty() {
+                let list = checks.split(',').collect::<Vec<_>>().join(", ");
+                let vals = [("repo", repo.clone()), ("x", list)];
+                notes.push(c.w.fill("setup.note.checks", &vals));
+            }
+            if s["ruleset"] == true {
+                notes.push(c.w.fill("setup.note.ruleset", &[("repo", repo.clone())]));
+            }
+            let pull = &s["pull"];
+            if pull.is_object() {
+                let line = text(&pull["line"]);
+                let mut files = Vec::new();
+                if pull["trust_list"].is_array() {
+                    files.push(".github/trust-paths");
+                }
+                if line != "present" {
+                    files.push(".github/acceptance-approvers");
+                }
+                if !files.is_empty() {
+                    let vals = [("repo", repo.clone()), ("x", files.join(", "))];
+                    notes.push(c.w.fill("setup.note.pull", &vals));
+                }
+                if line == "unknown" {
+                    notes.push(c.w.get("setup.note.pull_line").to_string());
+                }
+            }
             let to_approve = setup_to_approve(s);
             let approve = to_approve.map(|slug| {
                 let mut ctl = control(c, "setup.approve", Value::Null);

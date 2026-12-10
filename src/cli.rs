@@ -236,17 +236,23 @@ pub fn setup_main(repo: &str, slug: Option<&str>, read: Option<i64>, yes: bool) 
     let gh = crate::daemon::gh::program();
     let mut input = std::io::stdin().lock();
     let mut out = std::io::stdout().lock();
+    // Issue 1869: the approval key's line for the pull request setup offers, read as
+    // `makiba approval-key` reads it, in this process.
+    let offer = crate::daemon::setup::Offer {
+        signer: approval_signer_line(&approval_key_path()),
+    };
     let done = match (read, slug) {
         (Some(read), Some(slug)) => {
-            crate::daemon::setup::apply_read(repo, slug, read, yes, &mut door, &mut input, &mut out)
-                .inspect_err(|(kind, e)| eprintln!("makiba: {}: {e}", kind.as_str()))
+            // Issue 1865: a kept read applies what `setup` would apply after the door's items too,
+            // and the app line is written last, as `setup` writes it.
+            let done = crate::daemon::setup::apply_read_offering(
+                repo, slug, read, yes, &gh, &offer, &mut door, &mut input, &mut out,
+            )
+            .inspect_err(|(kind, e)| eprintln!("makiba: {}: {e}", kind.as_str()));
+            crate::daemon::setup::write_app_line(&mut out);
+            done
         }
         _ => {
-            // Issue 1869: the approval key's line for the pull request setup offers, read as
-            // `makiba approval-key` reads it, in this process.
-            let offer = crate::daemon::setup::Offer {
-                signer: approval_signer_line(&approval_key_path()),
-            };
             // Issue 1868: the error, then the app line, are written by the wrapper.
             crate::daemon::setup::run_offering_then_app(
                 repo,
