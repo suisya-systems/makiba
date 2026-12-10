@@ -79,9 +79,10 @@ impl Refusal {
         self.text("tool") == o.text("tool") && self.text("step") == o.text("step")
     }
 
-    /// Whether `said` is this step, whole.
+    /// Whether `said` is this step, whole, to the last character (Issue 1855): a trailing escaped
+    /// space or a final newline makes another step.
     fn is_step(&self, said: &str) -> bool {
-        let step = self.text("step").trim();
+        let step = self.text("step");
         said == step
             || (self.text("tool") != "Bash"
                 && serde_json::from_str::<Value>(said)
@@ -97,21 +98,23 @@ impl Refusal {
             })
     }
 
-    /// `said` without the tool's name before it.
+    /// `said` without the tool's name before it; its end is kept as it is.
     fn after_tool<'a>(&self, said: &'a str) -> Option<&'a str> {
         let rest = said.strip_prefix(self.text("tool"))?;
         let cut = rest.strip_prefix(':').unwrap_or(rest);
-        (cut.len() < rest.len() || rest.starts_with(char::is_whitespace)).then(|| cut.trim())
+        (cut.len() < rest.len() || rest.starts_with(char::is_whitespace)).then(|| cut.trim_start())
     }
 }
 
 /// What `text` holds inside the backticks or the code fence it begins with, closed by as many
-/// backticks; all of `text` when it begins with none.
+/// backticks, to the last character (a fence's body without the line ends of its own two lines);
+/// all of `text` when it begins with none, without the spaces before it, unless it ends in a space
+/// or a line end: that may be the step's own or not, so such a text names nothing (Issue 1855).
 fn unquoted(text: &str) -> Option<&str> {
     let rest = text.trim_start_matches('`');
     let n = text.len() - rest.len();
     if n == 0 {
-        return Some(text.trim());
+        return (text.trim_end().len() == text.len()).then(|| text.trim_start());
     }
     let fence = n >= 3;
     let start = match rest.find('\n') {
@@ -126,7 +129,13 @@ fn unquoted(text: &str) -> Option<&str> {
         let open = at + i;
         at = open + (body[open..].len() - body[open..].trim_start_matches('`').len());
         if at - open == n && (!fence || body[..open].ends_with('\n')) {
-            return Some(body[..open].trim());
+            let inside = &body[..open];
+            return Some(if fence {
+                let inside = inside.strip_prefix('\n').unwrap_or(inside);
+                inside.strip_suffix('\n').unwrap_or(inside)
+            } else {
+                inside
+            });
         }
     }
     None
@@ -139,7 +148,7 @@ fn unquoted(text: &str) -> Option<&str> {
 /// Claude Code takes `cd <folder> && ` out of a command when the session is in that folder, before
 /// the hook is given the command; the worker reports what it typed (Issue 1724).
 fn named<'a>(refusals: &[&'a Refusal], said: &str, home: Option<&str>) -> Option<&'a Refusal> {
-    let said = said.trim();
+    let said = said.trim_start();
     let after = |r: &Refusal| {
         let outside = r.after_tool(said).and_then(unquoted);
         let inside = unquoted(said).and_then(|s| r.after_tool(s));
@@ -160,7 +169,7 @@ fn named<'a>(refusals: &[&'a Refusal], said: &str, home: Option<&str>) -> Option
                 .into_iter()
                 .flatten()
                 .filter_map(|s| s.strip_prefix(cd.as_deref()?))
-                .any(|s| r.is_step(s.trim()))
+                .any(|s| r.is_step(s))
     };
     let part = |r: &Refusal| after(r).into_iter().flatten().any(|s| r.is_part(s));
     let mut fit: Vec<&Refusal> = refusals.iter().copied().filter(|r| whole(r)).collect();
