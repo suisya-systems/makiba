@@ -7,7 +7,7 @@ The terminals run on herdr-core, behind one module so that it can be replaced.
 
 To run it on your own repository, follow [Start on your own repository](docs/start-on-your-own-repository.md).
 
-## What 0.5.2 is for
+## What 0.5.3 is for
 
 - One person, on their own Linux or macOS machine, working on their own GitHub repositories. Under Windows, the Linux build runs in WSL.
 - You talk to the secretary in plain words. It writes the Issues, proposes a range of them to work on, and asks you what only you can decide.
@@ -16,7 +16,7 @@ To run it on your own repository, follow [Start on your own repository](docs/sta
 - You approve with your own key, from your own shell or on [the screen](#the-screen): a range, a design `makibad` does not approve by itself, and a merge. Under the default merge approval mode, `human`, that is every merge. Under `acceptance` it is only a merge the gate warns about.
 - `makiba setup OWNER/NAME` prepares a repository with one answer.
 
-## What it is not for, at 0.5.2
+## What it is not for, at 0.5.3
 
 - Windows itself: the release targets are `linux-x86_64`, `linux-aarch64`, `macos-aarch64` and `macos-x86_64` ([docs/installing.md](docs/installing.md)).
 - Repositories outside GitHub: a project is always `OWNER/NAME` on github.com.

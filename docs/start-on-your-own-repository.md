@@ -1,6 +1,6 @@
 # Start on your own repository
 
-This page takes you from nothing to makiba working on a GitHub repository of yours: install, first launch, preparing the repository, its goals, your first request, and what you will be asked. It is written for makiba 0.5.2. Words in angle brackets are yours to fill in: `<OWNER/NAME>` is your repository, `<slug>` the short name makiba gives it.
+This page takes you from nothing to makiba working on a GitHub repository of yours: install, first launch, preparing the repository, its goals, your first request, and what you will be asked. It is written for makiba 0.5.3. Words in angle brackets are yours to fill in: `<OWNER/NAME>` is your repository, `<slug>` the short name makiba gives it.
 
 Type every command in your own login shell, not inside Claude Code: `makiba up`, `makiba down` and `makiba base upgrade` refuse to run when a `CLAUDE*` variable or a base terminal's `HC_*` variable is set.
 
@@ -94,7 +94,7 @@ Choices 2 and 3 ask you less once the repository has the file `.github/trust-pat
 
 ## 5. CI: optional, and the stronger proof
 
-The review of a worker's change by a second reader runs in bubblewrap, so on macOS it cannot start at 0.5.2: under the merge approval mode `human` each such merge comes to you with a warning, and under `acceptance` you merge it in the GitHub web UI.
+The review of a worker's change by a second reader runs in bubblewrap, so on macOS it cannot start at 0.5.3: under the merge approval mode `human` each such merge comes to you with a warning, and under `acceptance` you merge it in the GitHub web UI.
 
 With CI, `makibad` merges a pull request only when CI passed at its exact head, and its proof is a run apart from the worker.
 
