@@ -1773,6 +1773,68 @@ fn answered_decides(c: &Connection, task: &str, question: &str) -> Result<(), Do
     Ok(())
 }
 
+/// Issue 1859: the secretary's `pending add` of a question of `task`, whose context is `context`,
+/// or its `escalate` of the entry `own`, is refused when another unanswered entry of the task
+/// already asks about the same stop, naming that entry: a stop
+/// question `makibad` wrote (unless the add is a design or review-round question, or its
+/// `stop_line` names another line); a hand-merge request, which takes no yes or no, when the
+/// add's `stop_line` is `gate` or `tests`; or the secretary's own escalated design question,
+/// review-round question of the same kind, or question of the same `stop_line`. A design or
+/// review-round question is only ever the same stop as one of its own kind. One of the
+/// secretary's still `open` has not reached the person and refuses nothing.
+fn asked_already(
+    c: &Connection,
+    task: &str,
+    context: &Value,
+    own: Option<i64>,
+) -> Result<(), DoorError> {
+    let design = context["kind"] == "design";
+    let rounds = context.get("review_rounds").is_some();
+    let open: Option<(i64, String)> = c
+        .query_row(
+            "SELECT p.id, p.question FROM pending p JOIN runs r ON r.id = p.run_id
+             WHERE r.task_id = ?1 AND p.status IN ('open', 'escalated') AND p.prompt_text IS NULL
+               AND json_valid(p.context_json) AND p.id IS NOT ?6
+               AND CASE
+                 WHEN p.kind = 'merge'
+                 THEN coalesce(json_extract(p.context_json, '$.hand') = 1
+                               AND NOT ?2 AND NOT ?3 AND ?4 IN ('gate', 'tests'), 0)
+                 WHEN coalesce(json_extract(p.context_json, '$.by') = 'makibad', 0)
+                 THEN NOT ?2 AND NOT ?3
+                      AND (?4 IS NULL
+                           OR coalesce(?4 = json_extract(p.context_json, '$.stop_line'), 0))
+                 ELSE p.status = 'escalated' AND coalesce(
+                      (?2 AND json_extract(p.context_json, '$.kind') = 'design')
+                      OR (?3 AND json_extract(p.context_json, '$.review_rounds') IS NOT NULL
+                          AND coalesce(json_extract(p.context_json, '$.review_kind'), 'diff') = ?5)
+                      OR (NOT ?2 AND NOT ?3
+                          AND coalesce(json_extract(p.context_json, '$.kind'), '') != 'design'
+                          AND json_extract(p.context_json, '$.review_rounds') IS NULL
+                          AND ?4 != 'own' AND json_extract(p.context_json, '$.asks_line') = ?4), 0)
+               END
+             ORDER BY p.id LIMIT 1",
+            params![
+                task,
+                design,
+                rounds,
+                context["asks_line"].as_str(),
+                context["review_kind"].as_str().unwrap_or("diff"),
+                own,
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    match open {
+        None => Ok(()),
+        Some((id, asked)) => Err(refuse(
+            ErrorKind::Conflict,
+            format!("pending entry {id} of task {task} is already open for this stop: {asked:?}"),
+            "the person is asked once: act on that entry (a merge entry is closed by the merge); a question of another stop says so with the pending tool's stop_line (budget, tests, gate or own), and your own design or review-round question is withdrawn before it is asked otherwise",
+        )),
+    }
+}
+
 fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
     let c = w.conn();
     // Issue 1774: the turn whose unasked question this call covers; the commands row is its
@@ -1869,6 +1931,16 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                 }
                 Some(_) => return Err(usage("the argument owner is true or false")),
             }
+            // Issue 1859: the line of the stop the question is about, or `own` for none.
+            match args.get("stop_line") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(l)) if ["budget", "tests", "gate", "own"].contains(&&**l) => {
+                    if let Value::Object(m) = &mut context {
+                        m.insert("asks_line".into(), json!(l));
+                    }
+                }
+                Some(_) => return Err(usage("stop_line is budget, tests, gate or own")),
+            }
             if !run_exists(w, task)? {
                 return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
             }
@@ -1894,6 +1966,9 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                 )
                 .map_err(internal)?;
                 return Ok(json!({"id": id, "status": "open"}));
+            }
+            if role == Role::Secretary {
+                asked_already(c, task, &context, None)?;
             }
             c.execute(
                 "INSERT INTO pending (run_id, kind, question, context_json)
@@ -1939,6 +2014,22 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                 // Issue 1529: not the person's own escalate, which has no way to give plain words.
                 if role == Role::Secretary {
                     missing_plain(c, id)?;
+                    // Issue 1859: two drafts of one stop may both be open; one is put forward.
+                    let draft: Option<(String, String)> = c
+                        .query_row(
+                            "SELECT r.task_id, p.context_json FROM pending p
+                             JOIN runs r ON r.id = p.run_id
+                             WHERE p.id = ?1 AND p.status = 'open' AND p.kind = 'question'
+                               AND p.prompt_text IS NULL AND json_valid(p.context_json)",
+                            [id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()
+                        .map_err(internal)?;
+                    if let Some((task, context)) = draft {
+                        let context = PendingContext::lossy(&context);
+                        asked_already(c, &task, context.value(), Some(id))?;
+                    }
                 }
                 // Issue 1422: a design whose review passed and whose files touch no trust
                 // boundary is approved by makibad itself, on the review it rests on.
@@ -7998,10 +8089,22 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
     let mut ci = gate::Ci::new(&program);
     let failed = |sha: &str| Ok(rows.failed.contains(sha));
     // Issue 592: the newest acceptance approval of this head, of any method, is the one judged.
+    // Issue 1801: with none of this head, the newest of an earlier head that this head carries
+    // (only clean merges of the base after it, the set's paths and the checker as they were).
     let approval = rows
         .approvals
         .iter()
-        .rfind(|(_, a)| a["head"].as_str() == Some(head));
+        .rfind(|(_, a)| a["head"].as_str() == Some(head))
+        .or_else(|| {
+            if no_result || failed_here {
+                return None;
+            }
+            rows.approvals.iter().rev().find(|(_, a)| {
+                a["head"].as_str().is_some_and(|signed| {
+                    gate::acceptance_carries(&clone, &base, signed, head, &approval_set(a))
+                })
+            })
+        });
     let judged = if no_result {
         let required = project.and_then(|(.., r)| r.clone());
         let pin = rows.pin.as_ref();
@@ -8034,12 +8137,7 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
             })
             .map_err(|e| gate::Reject(format!("{no_pass}; not failed by construction: {}", e.0)))
     } else if let Some((id, a)) = approval {
-        let set: Vec<String> = a["set"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|r| r.as_str().map(String::from))
-            .collect();
+        let set = approval_set(a);
         let pending = a["pending_id"].as_i64().unwrap_or_default();
         gate::evaluate_approved(
             &clone,
@@ -11029,11 +11127,22 @@ fn acceptance_approved(
     )
 }
 
+/// The failure set an `acceptance_approved` payload approved (its `set`).
+fn approval_set(a: &Value) -> Vec<String> {
+    a["set"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.as_str().map(String::from))
+        .collect()
+}
+
 /// Issue 592 (docs/design/acceptance-approval.md 4.4 (3)): the pending entry of the person's
 /// acceptance approval that authorizes a request by `method` at `head`, read in the request's
-/// transaction. Only the very approval the gate judged (`j.approved_in`, the newest of the head
-/// of any method) authorizes, and only when it was given for `method`, no attempt at the head came
-/// after it (any later `merge_attempted` there spends it), and every warning of the verdict other
+/// transaction. Only the very approval the gate judged (`j.approved_in`: the newest of the head of
+/// any method, or, with none of the head, the one of an earlier head the head carries, Issue 1801)
+/// authorizes, and only when it was given for `method`, no attempt of the pull request at any head
+/// came after it (any later `merge_attempted` spends it), and every warning of the verdict other
 /// than the approved-in one was among the warnings the person was shown with it.
 fn approved_landing(
     w: &StateWriter,
@@ -11046,21 +11155,36 @@ fn approved_landing(
     let (Some((event, pending)), Some(line)) = (j.approved_in, j.approved_line.as_deref()) else {
         return Ok(None);
     };
-    let of_head = "lower(json_extract(payload_json, '$.repo')) = lower(?1)
-                   AND json_extract(payload_json, '$.pr') = ?2
-                   AND json_extract(payload_json, '$.head') = ?3";
+    let of_pr = "lower(json_extract(payload_json, '$.repo')) = lower(?1)
+                 AND json_extract(payload_json, '$.pr') = ?2";
     let newest: Option<(i64, Option<String>)> = w
         .conn()
         .query_row(
             &format!(
-                "SELECT id, payload_json FROM events WHERE kind = 'acceptance_approved' AND {of_head}
+                "SELECT id, payload_json FROM events WHERE kind = 'acceptance_approved' AND {of_pr}
+                   AND json_extract(payload_json, '$.head') = ?3
                  ORDER BY id DESC LIMIT 1"
             ),
             params![repo, pr, head],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some((id, Some(payload))) = newest else {
+    // Issue 1801: with no approval of the head, the carried one the gate judged, read by its id.
+    let judged = match newest {
+        Some(own) => Some(own),
+        None => w
+            .conn()
+            .query_row(
+                &format!(
+                    "SELECT id, payload_json FROM events WHERE kind = 'acceptance_approved'
+                       AND {of_pr} AND id = ?3"
+                ),
+                params![repo, pr, event],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?,
+    };
+    let Some((id, Some(payload))) = judged else {
         return Ok(None);
     };
     let a: Value = serde_json::from_str(&payload).unwrap_or_default();
@@ -11072,10 +11196,10 @@ fn approved_landing(
     }
     let spent: bool = w.conn().query_row(
         &format!(
-            "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'merge_attempted' AND id > ?4
-               AND {of_head})"
+            "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'merge_attempted' AND id > ?3
+               AND {of_pr})"
         ),
-        params![repo, pr, head, event],
+        params![repo, pr, event],
         |r| r.get(0),
     )?;
     if spent {
@@ -11118,6 +11242,18 @@ fn auto_still_waits(
     pr: i64,
     head: &str,
 ) -> Result<(), DoorError> {
+    // Issue 1867: a push of the branch began to wait after the pass started this request.
+    if let Some(task) = args["auto"]["task"].as_str()
+        && super::serial::push_held(w.conn(), task).map_err(internal)?
+    {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "{repo}#{pr} at {head} no longer waits for a merge request; nothing was recorded"
+            ),
+            "",
+        ));
+    }
     // Issue 1663: after a merge-order wait, read from that wait's record, not the one this
     // request's gate has just written.
     let after_gate = args["auto"]["after_gate"].as_i64();
@@ -13922,7 +14058,7 @@ fn tool(v: Verb) -> Value {
             &["task_id"],
         ),
         Verb::Pending => (
-            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it lets review set such an allowance. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them. set_aside (id, reason) is the secretary's own: it sets aside the entry of a step auto mode refused for the secretary when nothing needs it, with a one-line reason; the entry leaves the person's list but stays listed with the reason, and the person can still answer or withdraw it. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold.",
+            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. The person is asked once: add is refused, with the entry's number, while an unanswered entry of the task asks about the same stop (a stop question makibad wrote, or your own escalated design or review-round question). stop_line (budget, tests, gate) names the stop your question is about, own says it is about none of them; a stop makibad writes later of that line takes your entry's place. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it lets review set such an allowance. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them. set_aside (id, reason) is the secretary's own: it sets aside the entry of a step auto mode refused for the secretary when nothing needs it, with a one-line reason; the entry leaves the person's list but stays listed with the reason, and the person can still answer or withdraw it. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold.",
             Map::from_iter(
                 [
                     (
@@ -13943,6 +14079,10 @@ fn tool(v: Verb) -> Value {
                     (
                         "recommend_answer".into(),
                         json!({"type": "string", "enum": ["yes", "no", "none"]}),
+                    ),
+                    (
+                        "stop_line".into(),
+                        json!({"type": "string", "enum": ["budget", "tests", "gate", "own"]}),
                     ),
                     (
                         "edits_tests".into(),

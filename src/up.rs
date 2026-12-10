@@ -2102,7 +2102,19 @@ pub fn main(args: &[String]) -> ExitCode {
     // anything else; nothing is refused here that `run` did not refuse before. Inside an agent
     // `run` refuses at once, and nothing is listed.
     if agent_variable().is_none() {
-        crate::prereq::list(&mut std::io::stdout().lock());
+        let problems = crate::doctor::problems();
+        crate::prereq::list(&problems, &mut std::io::stdout().lock());
+        // Issue 1870: XDG_RUNTIME_DIR unset: one question before anything changes; after a yes
+        // `up` stops here, before the lock, with exit 1 and no failure recorded.
+        let offer = crate::prereq::offer_runtime(
+            &problems,
+            &mut std::io::stdin().lock(),
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+        );
+        if offer == crate::prereq::Offer::Stop {
+            return ExitCode::from(1);
+        }
     }
     // Held until `up` ends: no `base upgrade` stops or replaces the base meanwhile, and none
     // that runs lets this `up` start the old core between its stop and its rename (Issue 422).
