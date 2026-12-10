@@ -1,9 +1,11 @@
-//! Issue 1858, what an earlier makibad left behind.
+//! Issue 1858, the successor draft beyond its first cases.
 //!
 //! - A triage scan recorded before this makibad started may not say which Issues are backlog: no
 //!   draft takes from it, and the next scan is used.
 //! - An earlier makibad drafted a range with a condition and no Issues. Once such a draft's read
 //!   is complete and holds nothing the range does not, it is ended; before that read it stays.
+//! - An Issue that runs in another project of the same repository is not taken.
+//! - A draft read after its range ended is still ended when it repeats it.
 //!
 //! No daemon: the rows are written as `makibad` writes them and `belt::fill` runs in this process.
 
@@ -219,4 +221,49 @@ fn a_condition_draft_with_listed_issues_is_judged_only_once_read() {
     org.read(draft, &[1, 2, 7]);
     org.fill();
     assert_eq!(org.status(draft), "proposed", "#7 is not in the range");
+}
+
+#[test]
+fn an_issue_running_in_another_project_of_the_repository_is_not_taken() {
+    let org = Org::new();
+    org.active(&[1, 2]);
+    org.w
+        .ensure_project("q", None, Some("https://github.com/o/p"))
+        .unwrap();
+    org.w
+        .upsert_run(&RunUpsert {
+            task_id: "other-2",
+            project_slug: "q",
+            title: Some("other work"),
+            status: Some("in_use"),
+            ..Default::default()
+        })
+        .unwrap();
+    org.w
+        .conn()
+        .execute(
+            r#"UPDATE runs SET issue_refs = '["q#9"]' WHERE task_id = 'other-2'"#,
+            [],
+        )
+        .unwrap();
+    org.event(
+        "work_discovery_scanned",
+        json!({"status": "ok", "repos": ["o/p"], "candidates": [{"repo": null, "issue": 9}]}),
+    );
+    org.fill();
+    assert_eq!(org.proposed(), Vec::<String>::new());
+}
+
+#[test]
+fn a_draft_read_after_its_range_ended_is_ended_when_it_repeats_it() {
+    let org = Org::new();
+    let src = org.active(&[1, 2]);
+    let draft = org.range(&[1, 2], "proposed", "makibad", Some(src));
+    org.w
+        .conn()
+        .execute("UPDATE ranges SET status = 'ended' WHERE id = ?1", [src])
+        .unwrap();
+    org.read(draft, &[1, 2]);
+    org.fill();
+    assert_eq!(org.status(draft), "ended");
 }

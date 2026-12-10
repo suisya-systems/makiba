@@ -795,6 +795,17 @@ fn triage_others(w: &StateWriter, id: i64, project: i64, slug: &str) -> Result<V
         )?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    // Every project of the repository names the Issue as `<its slug>#<n>`.
+    let mut slugs = vec![slug.to_string()];
+    let mut q = w
+        .conn()
+        .prepare("SELECT slug, origin_url FROM projects WHERE origin_url IS NOT NULL")?;
+    for project in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (other, url) = project?;
+        if super::triage::owner_repo_from_url(&url).is_some_and(|r| r.eq_ignore_ascii_case(&repo)) {
+            slugs.push(other);
+        }
+    }
     let mut seen = held_by(w, id)?;
     let mut out = Vec::new();
     for c in scan["candidates"].as_array().into_iter().flatten() {
@@ -806,7 +817,7 @@ fn triage_others(w: &StateWriter, id: i64, project: i64, slug: &str) -> Result<V
             continue;
         };
         if !backlog.contains(&format!("{repo}#{n}").to_lowercase())
-            && !open.contains(&format!("{slug}#{n}"))
+            && !slugs.iter().any(|s| open.contains(&format!("{s}#{n}")))
             && seen.insert(n)
         {
             out.push(n);
@@ -815,24 +826,23 @@ fn triage_others(w: &StateWriter, id: i64, project: i64, slug: &str) -> Result<V
     Ok(out)
 }
 
-/// Issue 1858: end makibad's own successor draft of range `id` once every Issue it lists, admits
-/// or leaves out only for now is one the range holds, and tell the secretary. A draft with a
+/// Issue 1858: end each successor draft of makibad's own once every Issue it lists, admits or
+/// leaves out only for now is one the range it replaces holds, also when that range has ended,
+/// and tell the secretary. A draft with a
 /// condition may take more than it lists, so it is judged only once read. Such an end does not
 /// count for "once per range" (`repeats`).
-fn end_repeating_drafts(w: &StateWriter, id: i64, slug: &str) -> Result<()> {
-    let drafts: Vec<i64> = w
+fn end_repeating_drafts(w: &StateWriter) -> Result<()> {
+    let drafts: Vec<(i64, i64, String)> = w
         .conn()
         .prepare(
-            "SELECT id FROM ranges WHERE replaces = ?1 AND status = 'proposed'
-               AND proposed_by = 'makibad'",
+            "SELECT g.id, g.replaces, p.slug FROM ranges g JOIN projects p ON p.id = g.project_id
+             WHERE g.status = 'proposed' AND g.proposed_by = 'makibad'
+               AND g.replaces IS NOT NULL",
         )?
-        .query_map([id], |r| r.get(0))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    if drafts.is_empty() {
-        return Ok(());
-    }
-    let held = held_by(w, id)?;
-    for draft in drafts {
+    for (draft, id, slug) in drafts {
+        let held = held_by(w, id)?;
         let conditional: bool = w.conn().query_row(
             "SELECT trim(takes) != '' FROM ranges WHERE id = ?1",
             [draft],
@@ -3372,6 +3382,7 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
         })?
         .collect::<std::result::Result<_, _>>()?
     };
+    end_repeating_drafts(w)?;
     let mut out = Vec::new();
     for (id, at_once, budget, head, slug, recorded, past_now, approved_at, hours, project, lane) in
         ranges
@@ -3415,9 +3426,6 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
                     break;
                 };
                 out.push(dispatch(w, agent, id, &slug, &head, &next)?);
-            }
-            if !lane {
-                end_repeating_drafts(w, id, &slug)?;
             }
             // A spent budget is the person's to widen: its stop asks them, and no draft is made.
             if !lane && !hours_past && taken(w)? < budget {
