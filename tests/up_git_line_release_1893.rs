@@ -6,7 +6,7 @@
 use makiba::prereq::{family_of, git_line};
 
 const PPA: &str = "sudo apt-get update && sudo apt-get install -y software-properties-common && sudo add-apt-repository -y ppa:git-core/ppa && sudo apt-get update && sudo apt-get install -y git";
-const DISTRO: &str = "sudo apt-get install -y git";
+const DISTRO: &str = "sudo apt-get update && sudo apt-get install -y git";
 
 fn line(os_release: &str) -> String {
     git_line(family_of(os_release))
