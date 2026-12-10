@@ -817,8 +817,8 @@ fn triage_others(w: &StateWriter, id: i64, project: i64, slug: &str) -> Result<V
 
 /// Issue 1858: end makibad's own successor draft of range `id` once every Issue it lists, admits
 /// or leaves out only for now is one the range holds, and tell the secretary. A draft with a
-/// condition and no listed Issue (as an earlier makibad drafted) is judged only once read. Such
-/// an end does not count for "once per range" (`repeats`).
+/// condition may take more than it lists, so it is judged only once read. Such an end does not
+/// count for "once per range" (`repeats`).
 fn end_repeating_drafts(w: &StateWriter, id: i64, slug: &str) -> Result<()> {
     let drafts: Vec<i64> = w
         .conn()
@@ -833,10 +833,15 @@ fn end_repeating_drafts(w: &StateWriter, id: i64, slug: &str) -> Result<()> {
     }
     let held = held_by(w, id)?;
     for draft in drafts {
-        let mut takes = listed_by(w.conn(), draft)?;
-        if takes.is_empty() && newest_complete_read(w, draft)?.is_none() {
+        let conditional: bool = w.conn().query_row(
+            "SELECT trim(takes) != '' FROM ranges WHERE id = ?1",
+            [draft],
+            |r| r.get(0),
+        )?;
+        if conditional && newest_complete_read(w, draft)?.is_none() {
             continue;
         }
+        let mut takes = listed_by(w.conn(), draft)?;
         let mut q = w.conn().prepare(&format!(
             "SELECT c.issue FROM range_candidates c WHERE c.range_id = ?1 AND {HELD_CANDIDATE}"
         ))?;

@@ -204,3 +204,19 @@ fn an_empty_condition_draft_that_adds_nothing_is_ended_once_read() {
     org.fill();
     assert_eq!(org.status(draft), "ended");
 }
+
+#[test]
+fn a_condition_draft_with_listed_issues_is_judged_only_once_read() {
+    let org = Org::new();
+    let src = org.active(&[1, 2]);
+    let draft = org.range(&[1, 2], "proposed", "makibad", Some(src));
+    org.fill();
+    assert_eq!(
+        org.status(draft),
+        "proposed",
+        "its condition may take more than it lists"
+    );
+    org.read(draft, &[1, 2, 7]);
+    org.fill();
+    assert_eq!(org.status(draft), "proposed", "#7 is not in the range");
+}
