@@ -3,8 +3,8 @@
 //! it with `makiba range approve <id>`.
 //!
 //! - The draft is a `proposed` range by makibad that replaces the range, with the same condition,
-//!   budget, slots and brief head, and every Issue the range still holds (admitted, or left out
-//!   only for now); its `range_proposed` names the range in `successor_of`. makibad tells the
+//!   budget, slots and brief head, every Issue the range still holds (admitted, or left out only
+//!   for now) and then the triage's Issues the range does not hold (Issue 1858); its `range_proposed` names the range in `successor_of`. makibad tells the
 //!   secretary, naming `makiba range approve <id>`.
 //! - Four admitted candidates left: no draft. Three: the draft. It is written once per range, also
 //!   after it was replaced or ended; not while another ordinary proposal of the project waits for
@@ -119,7 +119,7 @@ impl Org {
         let secretary = issue_key(&w, Role::Secretary, "secretary", None, None).unwrap();
         let door = Door::new(w, Arc::new(Stub::new()), "fake".into());
         let w = StateWriter::open(&db).unwrap();
-        Org {
+        let org = Org {
             _tmp: tmp,
             db,
             w,
@@ -127,7 +127,22 @@ impl Org {
             person,
             secretary,
             project,
-        }
+        };
+        // Issue 1858: a draft needs an Issue the range does not hold.
+        org.scan(&[90]);
+        org
+    }
+
+    /// A triage scan of the project's repository whose candidates are `issues`.
+    fn scan(&self, issues: &[i64]) {
+        let candidates: Vec<Value> = issues
+            .iter()
+            .map(|n| json!({"repo": null, "issue": n}))
+            .collect();
+        self.event(
+            "work_discovery_scanned",
+            json!({"status": "ok", "repos": ["o/p"], "candidates": candidates}),
+        );
     }
 
     fn conn(&self) -> Connection {
@@ -449,7 +464,7 @@ fn the_draft_comes_at_three_left_with_the_ranges_terms_and_a_notice() {
     assert_eq!(row["status"], json!("proposed"), "{row}");
     assert_eq!(row["proposed_by"], json!("makibad"), "{row}");
     assert_eq!(row["replaces"], json!(src), "{row}");
-    assert_eq!(row["issues"], json!([3, 4, 5, 6]), "{row}");
+    assert_eq!(row["issues"], json!([3, 4, 5, 6, 90]), "{row}");
     let old = org.row(src);
     for k in [
         "takes",
@@ -482,7 +497,7 @@ fn a_read_that_leaves_three_or_fewer_drafts_with_no_dispatch() {
     org.busy(src, "other-1");
     assert!(org.fill().is_empty(), "the one slot is taken");
     let draft = org.draft_of(src);
-    assert_eq!(org.row(draft)["issues"], json!([1, 2]));
+    assert_eq!(org.row(draft)["issues"], json!([1, 2, 90]));
     assert_eq!(org.notices_naming(draft).len(), 1);
 }
 
@@ -509,7 +524,7 @@ fn a_pending_proposal_holds_the_draft_until_it_ends() {
     org.end(other);
     assert!(org.fill().is_empty(), "the slots are still taken");
     let draft = org.draft_of(src);
-    assert_eq!(org.row(draft)["issues"], json!([3, 4, 5]));
+    assert_eq!(org.row(draft)["issues"], json!([3, 4, 5, 90]));
 }
 
 #[test]
@@ -638,7 +653,7 @@ fn a_skip_counts_at_once() {
         .unwrap_or_else(|e| panic!("skip: {e:?}"));
     org.fill();
     let draft = org.draft_of(src);
-    assert_eq!(org.row(draft)["issues"], json!([1, 2, 3]));
+    assert_eq!(org.row(draft)["issues"], json!([1, 2, 3, 90]));
 }
 
 #[test]
@@ -673,6 +688,8 @@ fn a_lane_and_a_range_with_nothing_left_get_no_draft() {
     t.proposed = json!({"lane": "triage"});
     let lane = org.active(&t, &[Cand::In(1), Cand::In(2)]);
     let list = org.active(&Terms::list(&[3], 1), &[Cand::In(3)]);
+    // The only Issue the triage has is one the list range holds, and the lane does not.
+    org.scan(&[3]);
     org.fill();
     org.fill();
     assert!(org.drafts_of(lane).is_empty(), "a lane gets no draft");
