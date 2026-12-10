@@ -261,8 +261,18 @@ fn each_found_problem_is_listed_with_its_own_remedy() {
     );
 
     let (a, b) = makiba::daemon::run_repo::GIT_LOWEST;
-    let git = if fam == "ubuntu" {
-        "sudo add-apt-repository -y ppa:git-core/ppa && sudo apt-get update && sudo apt-get install -y git".to_string()
+    // An Ubuntu takes the PPA only where its release's own git is below the floor (Issue 1893).
+    let release = fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let value = |key: &str| {
+        release
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.trim_matches(|c| c == '"' || c == '\''))
+    };
+    let codename = value("UBUNTU_CODENAME").or_else(|| value("VERSION_CODENAME"));
+    let git = if fam == "ubuntu" && matches!(codename, None | Some("focal" | "jammy")) {
+        "sudo apt-get update && sudo apt-get install -y software-properties-common && sudo add-apt-repository -y ppa:git-core/ppa && sudo apt-get update && sudo apt-get install -y git".to_string()
     } else {
         install(&["git"])
     };

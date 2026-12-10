@@ -54,7 +54,8 @@ pub enum Problem {
 /// The family of this system's package manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
-    /// apt; `ubuntu` when the system is Ubuntu or says it is like Ubuntu.
+    /// apt; `ubuntu` when git comes from the git team's PPA: the system is Ubuntu or says it is
+    /// like Ubuntu, of a release whose own git is below `run_repo::GIT_LOWEST` or of none named.
     Debian { ubuntu: bool },
     /// dnf.
     Fedora,
@@ -66,21 +67,35 @@ pub enum Family {
     Other,
 }
 
-/// The family an `/etc/os-release` text names, by its `ID` and `ID_LIKE`.
+/// The Ubuntu releases the binary or a build of it may run on whose own git is below the floor.
+const UBUNTU_OLD_GIT: [&str; 2] = ["focal", "jammy"];
+
+/// The family an `/etc/os-release` text names, by its `ID` and `ID_LIKE`, and for Ubuntu by the
+/// release's codename: `UBUNTU_CODENAME`, which a system built on Ubuntu names too, else
+/// `VERSION_CODENAME`.
 pub fn family_of(os_release: &str) -> Family {
     let mut ids: Vec<String> = Vec::new();
+    let (mut ubuntu_codename, mut version_codename) = (None, None);
     for line in os_release.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        if key.trim() == "ID" || key.trim() == "ID_LIKE" {
-            let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
-            ids.extend(value.split_whitespace().map(str::to_ascii_lowercase));
+        let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
+        match key.trim() {
+            "ID" | "ID_LIKE" => {
+                ids.extend(value.split_whitespace().map(str::to_ascii_lowercase));
+            }
+            "UBUNTU_CODENAME" if !value.is_empty() => ubuntu_codename = Some(value),
+            "VERSION_CODENAME" if !value.is_empty() => version_codename = Some(value),
+            _ => {}
         }
     }
     let has = |names: &[&str]| ids.iter().any(|i| names.contains(&i.as_str()));
     if has(&["ubuntu"]) {
-        Family::Debian { ubuntu: true }
+        let old_git = ubuntu_codename
+            .or(version_codename)
+            .is_none_or(|c| UBUNTU_OLD_GIT.contains(&c));
+        Family::Debian { ubuntu: old_git }
     } else if has(&["debian"]) {
         Family::Debian { ubuntu: false }
     } else if has(&["fedora", "rhel", "centos"]) {
@@ -147,11 +162,12 @@ pub fn install_line(family: Family, programs: &[&str]) -> String {
     }
 }
 
-/// The line that installs git when it is missing or too old: on Ubuntu from the git team's PPA,
-/// whose git is new enough where the release's is not.
+/// The line that installs git when it is missing or too old: on an Ubuntu whose release's git is
+/// not new enough from the git team's PPA, after what `add-apt-repository` comes in, which a
+/// minimal install lacks.
 pub fn git_line(family: Family) -> String {
     match family {
-        Family::Debian { ubuntu: true } => "sudo add-apt-repository -y ppa:git-core/ppa && sudo apt-get update && sudo apt-get install -y git".into(),
+        Family::Debian { ubuntu: true } => "sudo apt-get update && sudo apt-get install -y software-properties-common && sudo add-apt-repository -y ppa:git-core/ppa && sudo apt-get update && sudo apt-get install -y git".into(),
         _ => install_line(family, &["git"]),
     }
 }
