@@ -108,14 +108,13 @@ impl Refusal {
 
 /// What `text` holds inside the backticks or the code fence it begins with, closed by as many
 /// backticks, to the last character (a fence's body without the line ends of its own two lines);
-/// all of `text` when it begins with none, without the spaces around it, unless a backslash is
-/// then its last character: the space after it may be the step's own (Issue 1855).
+/// all of `text` when it begins with none, without the spaces before it, unless it ends in a space
+/// or a line end: that may be the step's own or not, so such a text names nothing (Issue 1855).
 fn unquoted(text: &str) -> Option<&str> {
     let rest = text.trim_start_matches('`');
     let n = text.len() - rest.len();
     if n == 0 {
-        let t = text.trim();
-        return (!t.ends_with('\\') || t.len() == text.trim_start().len()).then_some(t);
+        return (text.trim_end().len() == text.len()).then(|| text.trim_start());
     }
     let fence = n >= 3;
     let start = match rest.find('\n') {
