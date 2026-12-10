@@ -1538,6 +1538,9 @@ pub(super) fn stop(w: &StateWriter, s: &Stop) -> Result<(i64, bool)> {
         params![s.task, s.question, context.to_string()],
     )?;
     let id = w.conn().last_insert_rowid();
+    if let Some(task) = s.task {
+        replaces_asked(w, task, [s.line, s.line], id)?;
+    }
     let reason = s.question.lines().next().unwrap_or_default();
     event(
         w,
@@ -1653,7 +1656,58 @@ pub(super) fn hand_merge(w: &StateWriter, h: &HandMerge, more: Value) -> Result<
                  'escalated')",
         params![h.task, h.question(), context.to_string()],
     )?;
-    Ok((w.conn().last_insert_rowid(), true))
+    let id = w.conn().last_insert_rowid();
+    replaces_asked(w, h.task, ["gate", "tests"], id)?;
+    Ok((id, true))
+}
+
+/// Issue 1859: `makibad`'s new entry `new` for a stop of `task`, of line `lines`, takes the place
+/// of the question the secretary asked about that stop before (`pending add`'s `stop_line`): that
+/// entry is withdrawn, its owner's mark goes over, and the secretary is told. A design question, a
+/// hold's question and one that asks for review rounds stay: an answer to them does more.
+fn replaces_asked(w: &StateWriter, task: &str, lines: [&str; 2], new: i64) -> Result<()> {
+    let asked: Vec<(i64, bool)> = w
+        .conn()
+        .prepare(
+            "SELECT p.id, coalesce(json_extract(p.context_json, '$.owner') = 1, 0)
+             FROM pending p JOIN runs r ON r.id = p.run_id
+             WHERE r.task_id = ?1 AND p.kind = 'question' AND p.status IN ('open', 'escalated')
+               AND p.prompt_text IS NULL AND p.id != ?4 AND json_valid(p.context_json)
+               AND json_extract(p.context_json, '$.asks_line') IN (?2, ?3)
+               AND json_extract(p.context_json, '$.by') IS NULL
+               AND json_extract(p.context_json, '$.hold') IS NULL
+               AND json_extract(p.context_json, '$.review_rounds') IS NULL
+               AND coalesce(json_extract(p.context_json, '$.kind'), '') != 'design'
+             ORDER BY p.id",
+        )?
+        .query_map(params![task, lines[0], lines[1], new], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    for (id, owner) in asked {
+        w.conn().execute(
+            "UPDATE pending SET status = 'withdrawn',
+               context_json = json_set(context_json, '$.withdrawn_by', 'makibad')
+             WHERE id = ?1",
+            [id],
+        )?;
+        if owner {
+            w.conn().execute(
+                "UPDATE pending SET context_json = json_set(context_json, '$.owner', json('true'))
+                 WHERE id = ?1",
+                [new],
+            )?;
+        }
+        super::door::notice(
+            w,
+            crate::spec::AGENT_SECRETARY,
+            task,
+            &format!(
+                "Your pending entry {id} asked about the same stop as pending entry {new} and is withdrawn: only entry {new} stays. Put only that one to the person."
+            ),
+        )?;
+    }
+    Ok(())
 }
 
 /// The hand-merge request `h` outside a range: the entry, and a notice to the secretary, which

@@ -191,6 +191,7 @@ pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
     "ahead_task",
     "approval",
     "approved_on",
+    "asks_line",
     "background",
     "by",
     "cause",
