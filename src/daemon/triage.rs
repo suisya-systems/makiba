@@ -1229,6 +1229,7 @@ fn record(
         payload["stalled"] = json!(stalled);
         let backlog = o.issues.iter().filter(|i| i.backlog);
         payload["backlog_refs"] = json!(backlog.map(|i| &i.reference).collect::<Vec<_>>());
+        payload["project_repos"] = json!(o.projects);
         w.append_event(&NewEvent {
             kind: "work_discovery_scanned",
             actor: Some("makibad"),

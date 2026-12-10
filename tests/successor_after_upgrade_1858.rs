@@ -7,15 +7,21 @@
 //! - An Issue that runs in another project of the same repository is not taken.
 //! - A draft read after its range ended is still ended when it repeats it.
 //!
-//! No daemon: the rows are written as `makibad` writes them and `belt::fill` runs in this process.
+//! The belt cases run `belt::fill` in this process on rows written as `makibad` writes them. The
+//! scan case runs `makibad` in this process on the stand-in base.
 
 mod common;
 
+use common::makibad;
+use makiba::base::Base;
+use makiba::base::stub::Stub;
 use makiba::daemon::belt::fill;
 use makiba::db::writer::{NewEvent, RunUpsert, StateWriter};
 use rusqlite::params;
 use serde_json::{Value, json};
-use std::sync::{Once, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once, OnceLock};
+use std::time::{Duration, Instant};
 
 static HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
 static INIT: Once = Once::new();
@@ -25,7 +31,11 @@ fn init() {
     INIT.call_once(|| {
         let home = HOME.get_or_init(|| tempfile::tempdir().unwrap());
         let script = home.path().join("gh");
-        common::exe::write(&script, "#!/bin/sh\nexit 2\n");
+        // Every list is empty; any other call fails.
+        common::exe::write(
+            &script,
+            "#!/bin/sh\ncase \"$1 $2\" in \"issue list\"|\"pr list\") echo '[]' ;; *) exit 2 ;; esac\n",
+        );
         for d in ["repos", "workers", "docs", "knowledge"] {
             std::fs::create_dir_all(home.path().join(d)).unwrap();
         }
@@ -36,6 +46,8 @@ fn init() {
             std::env::set_var("MAKIBA_WORKERS_DIR", home.path().join("workers"));
             std::env::set_var("MAKIBA_DOCS_DIR", home.path().join("docs"));
             std::env::set_var("MAKIBA_KNOWLEDGE_DIR", home.path().join("knowledge"));
+            std::env::set_var("MAKIBA_TRIAGE_INTERVAL_MS", "500");
+            std::env::set_var("MAKIBA_DOOR", "none");
         }
     });
 }
@@ -227,9 +239,7 @@ fn a_condition_draft_with_listed_issues_is_judged_only_once_read() {
 fn an_issue_running_in_another_project_of_the_repository_is_not_taken() {
     let org = Org::new();
     org.active(&[1, 2]);
-    org.w
-        .ensure_project("q", None, Some("https://github.com/o/p"))
-        .unwrap();
+    org.w.ensure_project("q", None, None).unwrap();
     org.w
         .upsert_run(&RunUpsert {
             task_id: "other-2",
@@ -248,10 +258,63 @@ fn an_issue_running_in_another_project_of_the_repository_is_not_taken() {
         .unwrap();
     org.event(
         "work_discovery_scanned",
-        json!({"status": "ok", "repos": ["o/p"], "candidates": [{"repo": null, "issue": 9}]}),
+        json!({"status": "ok", "repos": ["o/p"], "project_repos": [["p", "o/p"], ["q", "o/p"]],
+               "candidates": [{"repo": null, "issue": 9}]}),
     );
     org.fill();
     assert_eq!(org.proposed(), Vec::<String>::new());
+}
+
+#[test]
+fn the_triage_scan_records_each_projects_repository() {
+    init();
+    let dir = tempfile::tempdir().unwrap();
+    let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+    w.ensure_project("scan", None, Some("https://github.com/o/scan"))
+        .unwrap();
+    w.upsert_run(&RunUpsert {
+        task_id: "t1",
+        project_slug: "scan",
+        title: Some("T"),
+        status: Some("in_use"),
+        ..Default::default()
+    })
+    .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread = {
+        let (dir, stop) = (dir.path().to_path_buf(), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            makibad::run_until(&dir, &|| Box::new(Stub::new()) as Box<dyn Base>, stop)
+        })
+    };
+    w.append_event(&NewEvent {
+        kind: "run_closed",
+        actor: Some("makibad"),
+        run_task_id: Some("t1"),
+        ..Default::default()
+    })
+    .unwrap();
+    // The cap is only a hang watchdog.
+    let until = Instant::now() + Duration::from_secs(60);
+    let scan: Value = loop {
+        let found: Option<String> = w
+            .conn()
+            .query_row(
+                "SELECT payload_json FROM events WHERE kind = 'work_discovery_scanned'
+                 ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(p) = found {
+            break serde_json::from_str(&p).unwrap();
+        }
+        assert!(Instant::now() < until, "timed out waiting for a scan");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    stop.store(true, Ordering::SeqCst);
+    let _ = thread.join();
+    assert_eq!(scan["project_repos"], json!([["scan", "o/scan"]]), "{scan}");
 }
 
 #[test]

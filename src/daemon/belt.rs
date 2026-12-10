@@ -796,14 +796,11 @@ fn triage_others(w: &StateWriter, id: i64, project: i64, slug: &str) -> Result<V
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     // Every project of the repository names the Issue as `<its slug>#<n>`.
-    let mut slugs = vec![slug.to_string()];
-    let mut q = w
-        .conn()
-        .prepare("SELECT slug, origin_url FROM projects WHERE origin_url IS NOT NULL")?;
-    for project in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-        let (other, url) = project?;
-        if super::triage::owner_repo_from_url(&url).is_some_and(|r| r.eq_ignore_ascii_case(&repo)) {
-            slugs.push(other);
+    // The scan resolved each project's repository, from its clone where it records no URL.
+    let mut slugs = vec![slug];
+    for p in scan["project_repos"].as_array().into_iter().flatten() {
+        if p[1].as_str().is_some_and(|r| r.eq_ignore_ascii_case(&repo)) {
+            slugs.extend(p[0].as_str());
         }
     }
     let mut seen = held_by(w, id)?;
