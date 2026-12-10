@@ -60,6 +60,7 @@ pub const EVENT_KINDS_NEW: &[&str] = &[
     "fix_pushed",
     "branch_pushed",
     "branch_updated",
+    "branch_found",
     "push_waits",
     "push_resumes",
     "pr_open_attempted",

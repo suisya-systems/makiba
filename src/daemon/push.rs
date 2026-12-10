@@ -687,12 +687,12 @@ enum Done {
     /// request.
     Waits { head: String },
     /// `update`: nothing to merge or push; origin's head of the branch, and `base_merge` as above.
-    /// `shared` (Issue 1845): whether that head is of a task that goes one at a time (`None`:
-    /// not read); a run of this command stopped before its record may have sent it.
+    /// `shared` (Issue 1845): whether that head is of a task that goes one at a time; a run of
+    /// this command stopped before its record may have sent it.
     Current {
         head: String,
         base_merge: bool,
-        shared: Option<bool>,
+        shared: bool,
     },
     /// `update`: the merge of the base conflicts in `files`; nothing was merged or pushed. The
     /// command fails, as any `update` that did not do its work.
@@ -1668,12 +1668,15 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
 
 /// Issue 1845: `serial::shared` of a head an update found at origin, judged against the default
 /// branch as a head about to go is (`judged_base`), never the update's own base, which may hold
-/// the change. `None`: it cannot be read, and nothing is recorded.
-fn shared_at_origin(dir: &Path, j: &Job, head: &str) -> Option<bool> {
+/// the change. A head that cannot be judged counts as shared: it is at origin, and what it
+/// changes is not known.
+fn shared_at_origin(dir: &Path, j: &Job, head: &str) -> bool {
     judged_base(dir, j)
         .and_then(|base| serial::shared(dir, &base, head, &j.before.design_files))
-        .map_err(|e| eprintln!("makibad: update of {}: {e}", j.task))
-        .ok()
+        .unwrap_or_else(|e| {
+            eprintln!("makibad: update of {}: {e}", j.task);
+            true
+        })
 }
 
 /// What `merge` made: the merge commit, or the files of the conflict.
@@ -2266,19 +2269,17 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
         }
         let base = j.base.as_deref().unwrap_or_default();
         // Issue 1845: what holds the others back is read from the record of what is at origin.
-        if let Ok(Done::Current {
-            head,
-            shared: Some(shared),
-            ..
-        }) = outcome
+        // Its own kind: `branch_updated` says the branch moved, which a wait's release reads
+        // (`prwatch::wait_released`).
+        if let Ok(Done::Current { head, shared, .. }) = outcome
             && *shared != serial::recorded_shared(w.conn(), &j.task)?
         {
             w.append_event(&NewEvent {
-                kind: "branch_updated",
+                kind: "branch_found",
                 actor: Some("makibad"),
                 payload: Some(&json!({
                     "task_id": j.task, "branch": j.branch, "base": base,
-                    "old": head, "new": head, "shared": shared,
+                    "head": head, "shared": shared,
                 })),
                 run_task_id: Some(&j.task),
                 ..Default::default()

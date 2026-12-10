@@ -1,7 +1,8 @@
-//! Issue 1845, what `update` records. An update that waits would send a merge commit the worker
-//! never saw: the head the worker reported is the one that waits, so it raises no
+//! Issue 1845, what the records say of who holds. An update that waits would send a merge commit
+//! the worker never saw: the head the worker reported is the one that waits, so it raises no
 //! `unpushed_head`. An update that `makibad` pushed and had not recorded when it stopped finds
-//! origin holding it, and the branch still holds the others back.
+//! origin holding it: what the default branch says of that head is recorded, and a head that
+//! cannot be judged holds. A pull request recorded again after a close holds again.
 //!
 //! The world is that of tests/serial_shared_folders_1845.rs.
 
@@ -489,6 +490,11 @@ fn recovered(name: &str, merge: bool) {
     o.start();
     let update = o.ask(&b, "update");
     assert_eq!(o.ended(update), "done");
+    // Nothing moved: no record that reads as an update that merged (a wait's release reads it).
+    assert_eq!(
+        o.count("SELECT count(*) FROM events WHERE kind = 'branch_updated'"),
+        0
+    );
     o.waits(&a, "push");
 }
 
@@ -566,5 +572,49 @@ fn a_recovered_update_from_another_base_is_judged_against_the_default_branch() {
     assert!(r.is_ok(), "update: {r:?}");
     let update = o.count("SELECT max(id) FROM commands");
     assert_eq!(o.ended(update), "done");
+    o.waits(&a, "push");
+}
+
+#[test]
+fn a_recovered_head_that_cannot_be_judged_holds_the_others() {
+    let mut o = org("recoveredunread");
+    let (a, b) = (o.task("a"), o.task("b"));
+    skill(&a, "a");
+    code(&b);
+    let origin = o.origin.to_string_lossy().into_owned();
+    let to = format!("HEAD:refs/heads/makiba/{}", b.id);
+    git(&b.worktree, &["push", "-q", &origin, &to]);
+    // The default branch cannot be fetched.
+    o.write()
+        .conn()
+        .execute(
+            "UPDATE projects SET default_branch = 'gone' WHERE slug = ?1",
+            [&o.name],
+        )
+        .unwrap();
+    o.start();
+    let update = o.ask(&b, "update");
+    assert_eq!(o.ended(update), "done");
+    o.write()
+        .conn()
+        .execute(
+            "UPDATE projects SET default_branch = 'main' WHERE slug = ?1",
+            [&o.name],
+        )
+        .unwrap();
+    o.waits(&a, "push");
+}
+
+#[test]
+fn a_pull_request_recorded_again_after_a_close_holds_again() {
+    let mut o = org("recordedagain");
+    let (a, b) = (o.task("a"), o.task("b"));
+    skill(&a, "a");
+    skill(&b, "b");
+    o.start();
+    o.push(&b);
+    o.opened(&b, 2);
+    o.over(&b, "pr_closed", 2);
+    o.opened(&b, 2);
     o.waits(&a, "push");
 }

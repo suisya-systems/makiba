@@ -1,6 +1,7 @@
 //! Issue 1845: tasks that edit `skills/` or `roles/` go to origin one at a time.
 //!
-//! A branch is **shared** by its newest `branch_pushed` or `branch_updated` that says so
+//! A branch is **shared** by its newest `branch_pushed`, `branch_updated` or `branch_found` (an
+//! update that found its head at origin) that says so
 //! (`shared`, judged on the head sent: `shared`). A **holder** of a branch is another branch of
 //! the same project that is shared, with a run neither completed nor abandoned, whose pull
 //! request is neither merged nor read closed, and that has been shared since before this one (or
@@ -68,7 +69,7 @@ pub(crate) fn recorded_shared(c: &Connection, task: &str) -> rusqlite::Result<bo
                   AND COALESCE(r.branch, 'makiba/' || r.task_id)
                       = COALESCE(me.branch, 'makiba/' || me.task_id)
              JOIN events e ON e.run_id = r.id
-             WHERE me.task_id = ?1 AND e.kind IN ('branch_pushed', 'branch_updated')
+             WHERE me.task_id = ?1 AND e.kind IN ('branch_pushed', 'branch_updated', 'branch_found')
                AND json_valid(e.payload_json)
                AND json_extract(e.payload_json, '$.shared') IS NOT NULL
              ORDER BY e.id DESC LIMIT 1",
@@ -147,8 +148,9 @@ pub(crate) fn holder(c: &Connection, task: &str) -> rusqlite::Result<Option<Stri
                      THEN json_extract(e.payload_json, '$.shared') END
          FROM events e JOIN runs r ON r.id = e.run_id
          WHERE r.project_id = ?1
-           AND e.kind IN ('branch_pushed', 'branch_updated', 'pr_merged', 'pr_closed',
-                          'pr_reopened')
+           AND e.kind IN ('branch_pushed', 'branch_updated', 'branch_found', 'pr_merged',
+                          'pr_closed',
+                          'pr_reopened', 'pr_opened', 'fix_pushed')
          ORDER BY e.id",
     )?;
     let mut rows = records.query([project])?;
@@ -159,11 +161,14 @@ pub(crate) fn holder(c: &Connection, task: &str) -> rusqlite::Result<Option<Stri
         match (kind.as_str(), said) {
             ("pr_merged", _) => (b.since, b.shared) = (None, false),
             ("pr_closed", _) => b.since = None,
-            ("pr_reopened", _) if b.shared => b.since = b.since.or(Some(id)),
-            ("branch_pushed" | "branch_updated", Some(true)) => {
+            // Open again, as `belt::pr_closed_sql` reads a close undone.
+            ("pr_reopened" | "pr_opened" | "fix_pushed", _) if b.shared => {
+                b.since = b.since.or(Some(id));
+            }
+            ("branch_pushed" | "branch_updated" | "branch_found", Some(true)) => {
                 (b.since, b.shared) = (b.since.or(Some(id)), true);
             }
-            ("branch_pushed" | "branch_updated", Some(false)) => {
+            ("branch_pushed" | "branch_updated" | "branch_found", Some(false)) => {
                 (b.since, b.shared) = (None, false);
             }
             _ => {}
