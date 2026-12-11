@@ -274,8 +274,7 @@ fn nothing_listens(socket: &Path) -> bool {
 }
 
 fn core_of(session: &str) -> Result<Core, Failure> {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    let socket = super::herdr::socket_path(runtime.as_deref(), session);
+    let socket = super::session_socket(session);
     match super::connect_session_for_start(session, Duration::from_secs(10)).hello() {
         Ok(info) => Ok(Core::Running(info.version)),
         Err(BaseError::UnsupportedVersion { found, .. }) => Ok(Core::Running(found)),

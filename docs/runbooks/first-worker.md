@@ -100,7 +100,7 @@ What each variable moves, and who reads it:
 
 `sq "<query>"` opens `state.db` read-only and prints one line per row, the columns joined by `|` and a NULL as empty (the same shape as the `sqlite3` program's default output, which the first run's copies in section 9.1 have). It takes one query per call.
 
-Not set on purpose: `HC_SESSION` (`makiba up` refuses to run with it set; `hcs` gives it to `hc` one call at a time), `HOME` (Claude Code's login is in the real home), `XDG_RUNTIME_DIR` (the core's socket is `$XDG_RUNTIME_DIR/herdr-core/$SESSION.sock`, or `/tmp/herdr-core/...` when it is not set, and the session name is already scratch), `MAKIBA_BASE`, `MAKIBA_LAUNCH_AGENT`, `MAKIBA_FAKE_AGENT`, `MAKIBA_VERIFY_TIMEOUT_MS` and `MAKIBA_DOOR=none` (test seams; the run uses the real ones). `HC_BIN` may be set to a specific `hc`.
+Not set on purpose: `HC_SESSION` (`makiba up` refuses to run with it set; `hcs` gives it to `hc` one call at a time), `HOME` (Claude Code's login is in the real home), `XDG_RUNTIME_DIR` (the core's socket is `$XDG_RUNTIME_DIR/herdr-core/$SESSION.sock`, or `$XDG_STATE_HOME/herdr-core/$SESSION/$SESSION.sock`, under `$RUN`, when it is not set, and the session name is already scratch), `MAKIBA_BASE`, `MAKIBA_LAUNCH_AGENT`, `MAKIBA_FAKE_AGENT`, `MAKIBA_VERIFY_TIMEOUT_MS` and `MAKIBA_DOOR=none` (test seams; the run uses the real ones). `HC_BIN` may be set to a specific `hc`.
 
 Snapshot of the person's default places, to show at the end that nothing there changed. Take it when no probe is running (precondition 8):
 
@@ -331,7 +331,7 @@ sleep 3; sq "SELECT id, kind FROM events ORDER BY id DESC LIMIT 3"
 hcs kill "$W"; hcs rm "$W"
 hcs server stop
 pgrep -af "$SESSION" || echo "no process of this session is left"
-ls "${XDG_RUNTIME_DIR:-/tmp}/herdr-core/" 2>/dev/null | grep -c "$SESSION"
+if [ -n "$XDG_RUNTIME_DIR" ]; then ls "$XDG_RUNTIME_DIR/herdr-core/"; else ls "$XDG_STATE_HOME/herdr-core/$SESSION/"; fi 2>/dev/null | grep -c "$SESSION"
 snap > "$RUN/defaults-after.txt"; diff "$RUN/defaults-before.txt" "$RUN/defaults-after.txt" && echo "the default places are unchanged"
 ```
 

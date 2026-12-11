@@ -425,12 +425,52 @@ pub fn environment_gaps(found: &[(Vec<u8>, Vec<u8>)]) -> Vec<String> {
         .collect()
 }
 
-/// `$XDG_RUNTIME_DIR/herdr-core/<session>.sock`; `/tmp` when the variable is not set, as the base does.
+/// `<runtime_dir>/herdr-core/<session>.sock`, `/tmp` for `None`: the socket in the runtime layout
+/// under an explicit root (the stand-in core's, `socket_len::core_socket`).
 pub fn socket_path(runtime_dir: Option<&Path>, session: &str) -> PathBuf {
     runtime_dir
         .unwrap_or(Path::new("/tmp"))
         .join("herdr-core")
         .join(format!("{session}.sock"))
+}
+
+/// Where the base keeps the sockets of its sessions (Issue 1926, measured on 0.1.22): with a
+/// runtime folder, every session's socket in `<runtime>/herdr-core/`; without one, a folder per
+/// session in `<state home>/herdr-core/`, holding its socket; with neither, `/tmp/herdr-core/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SocketPlace {
+    /// `<folder>/<session>.sock`.
+    Runtime(PathBuf),
+    /// `<folder>/<session>/<session>.sock`.
+    State(PathBuf),
+}
+
+impl SocketPlace {
+    /// The place for a runtime folder and a state home, each `None` when not set (an empty value
+    /// counts as not set, as the base reads it).
+    pub fn of(runtime_dir: Option<&Path>, state_home: Option<&Path>) -> SocketPlace {
+        match (runtime_dir, state_home) {
+            (Some(r), _) => SocketPlace::Runtime(r.join("herdr-core")),
+            (None, Some(s)) => SocketPlace::State(s.join("herdr-core")),
+            (None, None) => SocketPlace::Runtime(PathBuf::from("/tmp/herdr-core")),
+        }
+    }
+
+    /// The folder holding every session's socket (or its folder).
+    pub fn folder(&self) -> &Path {
+        match self {
+            SocketPlace::Runtime(f) | SocketPlace::State(f) => f,
+        }
+    }
+
+    /// The socket of `session`.
+    pub fn socket(&self, session: &str) -> PathBuf {
+        let name = format!("{session}.sock");
+        match self {
+            SocketPlace::Runtime(f) => f.join(name),
+            SocketPlace::State(f) => f.join(session).join(name),
+        }
+    }
 }
 
 /// `<state home>/herdr-core/<session>/files` (Issue 1440): where the base's `terminal.put` keeps a
@@ -443,14 +483,16 @@ pub fn attachments_root(state_home: &Path, session: &str) -> PathBuf {
 /// The commands, the socket folder and the folders of herdr-core (spec section 6.2), and the
 /// configuration folder `start` gives the core: at its default place in `folders`, which the
 /// static role settings name, and at `config_home`, where it is resolved, with the socket folder.
-pub fn denies(runtime_dir: Option<&Path>, config_home: &Path) -> BaseDenies {
-    let socket_dir = socket_path(runtime_dir, "x")
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
+/// In the state layout `/tmp/herdr-core`, the folder named before Issue 1926, stays denied too.
+pub fn denies(place: &SocketPlace, config_home: &Path) -> BaseDenies {
+    let mut resolved = vec![place.folder().to_path_buf()];
+    if let SocketPlace::State(_) = place {
+        resolved.push(PathBuf::from("/tmp/herdr-core"));
+    }
+    resolved.push(config_home.to_path_buf());
     BaseDenies {
         commands: ["hc", "herdr-core", "herdr-app"].map(String::from).into(),
-        resolved: vec![socket_dir, config_home.to_path_buf()],
+        resolved,
         folders: [
             "~/.config/herdr-core",
             "~/.config/herdr-app",

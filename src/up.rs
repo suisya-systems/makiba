@@ -1152,8 +1152,9 @@ fn base_agents_that_may_read_key(dir: &Path, key: &Path) -> BaseScan {
             };
         }
     };
-    for session in sessions {
-        let socket = base::session_socket(&session);
+    // Each socket as it was listed: in the state layout a holder's socket sits in its session's
+    // folder, not where its name alone would place it (Issue 1926).
+    for (session, socket) in sessions {
         // Only a socket nothing listens at, or one gone, is a stopped session: the base's own
         // error names every failure to connect alike, so the socket is tried here first.
         if let Err(e) = crate::transport::connect(&socket) {
@@ -1165,7 +1166,7 @@ fn base_agents_that_may_read_key(dir: &Path, key: &Path) -> BaseScan {
             failed.get_or_insert(format!("cannot connect to session {session}: {e}"));
             continue;
         }
-        let the_base = base::connect_session(&session, timeout);
+        let the_base = base::connect(&socket, timeout);
         if let Err(e) = the_base.hello() {
             lines.push(format!(
                 "session {session}: did not answer hello as the base"
