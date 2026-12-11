@@ -114,6 +114,8 @@ struct Before {
     reported: Option<i64>,
     /// Issue 1780: that push is of a fix of the run's open pull request.
     fix: bool,
+    /// Issue 1902: the last id the report names, when it is not the head.
+    last: Option<String>,
     /// Issue 1780: for a fix, `fix_refusal` as read when the job starts. Issue 1640: for a
     /// reported first push, `first_refusal`.
     fix_judged: Option<std::result::Result<String, String>>,
@@ -262,6 +264,7 @@ impl Before {
             designed_tests: super::design_approval::everyday_tests(c, task)?,
             open: Open::read(w, task)?,
             reported: None,
+            last: None,
             fix: false,
             fix_judged: None,
             held_back: serial::holder(c, task)?.is_some(),
@@ -1144,14 +1147,23 @@ fn work(places: &Places, j: &Job) -> Outcome {
                     // Issue 1873: a report that writes the base last names it as its head.
                     let m = &lone_test_commit(&repo, &base, &head, &j.branch, m)
                         .unwrap_or_else(|| m.clone());
+                    let not = not_test_commit(&repo, &base, &head, m)?;
+                    // Issue 1902: a head named before another id goes with no review only where
+                    // Issue 1873 takes it in that id's place; else its review decides.
+                    let past = j.before.last.as_deref().is_some_and(|last| {
+                        lone_test_commit(&repo, &base, &head, &j.branch, last).as_ref() != Some(m)
+                    });
                     // Issue 1640: a head that is not the test commit alone goes when the records
                     // let it.
-                    if let Some(not) = not_test_commit(&repo, &base, &head, m)?
+                    if (not.is_some() || past)
                         && let Some(why) = not_ready(&repo, j, &base, &head, m)?
                     {
                         return Ok(Done::NotPushed {
                             head: m.clone(),
-                            why: format!("{not}, and {why}"),
+                            why: match not {
+                                Some(not) => format!("{not}, and {why}"),
+                                None => why,
+                            },
                         });
                     }
                     m.clone()
@@ -1943,7 +1955,8 @@ impl Push {
                                   ELSE 0 END END,
                         c.verb = 'push' AND c.actor = 'makibad'
                           AND json_type(c.args_json, '$.reported') = 'text'
-                          AND json_type(c.args_json, '$.fix') = 'true'
+                          AND json_type(c.args_json, '$.fix') = 'true',
+                        json_extract(c.args_json, '$.last')
                  FROM commands c JOIN runs r ON r.task_id = json_extract(c.args_json, '$.task')
                  LEFT JOIN projects p ON p.id = r.project_id
                  WHERE c.verb IN ('push', 'update') AND c.status = 'accepted' ORDER BY c.id",
@@ -1963,6 +1976,7 @@ impl Push {
                         default_branch: r.get(8)?,
                         reported: r.get(13)?,
                         fix: r.get::<_, Option<bool>>(14)?.unwrap_or(false),
+                        last: r.get(15)?,
                         ..Default::default()
                     },
                     readiness: match (
@@ -2000,8 +2014,10 @@ impl Push {
             }
             let default_branch = std::mem::take(&mut j.before.default_branch);
             let (reported, fix) = (j.before.reported, j.before.fix);
+            let last = j.before.last.take();
             j.before = Before::read(w, &j.task, default_branch)?;
             j.before.reported = reported;
+            j.before.last = last;
             // Issue 1780: a fix is judged again as the job starts: a question for the person or a
             // review round recorded since the report counts, and a fix goes only to a pull
             // request still read open.
