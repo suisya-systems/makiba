@@ -5834,14 +5834,20 @@ fn ending(
         return Ok(None);
     };
     // The first scans since the close, not the newest, so that the row keeps its words once the
-    // Issue is taken up; and only those, since the status read pays this for each such row.
+    // Issue is taken up; and only those, since the status read pays this for each such row. A
+    // failed scan listed nothing, and one under way at the close (`through_close_id` before it)
+    // read the labels of before: neither counts.
     let backlog: bool = c.query_row(
         "SELECT EXISTS (SELECT 1
-           FROM (SELECT payload_json FROM events
-                  WHERE kind = 'work_discovery_scanned'
-                    AND id > (SELECT max(id) FROM events
-                               WHERE run_id = ?1 AND kind = 'run_closed')
-                  ORDER BY id LIMIT ?3) s,
+           FROM (SELECT e.payload_json
+                   FROM events e,
+                        (SELECT max(id) AS id FROM events
+                          WHERE run_id = ?1 AND kind = 'run_closed') closed
+                  WHERE e.kind = 'work_discovery_scanned' AND e.id > closed.id
+                    AND json_extract(e.payload_json, '$.status') IS NOT 'error'
+                    AND (json_type(e.payload_json, '$.through_close_id') IS NULL
+                         OR json_extract(e.payload_json, '$.through_close_id') >= closed.id)
+                  ORDER BY e.id LIMIT ?3) s,
                 json_each(s.payload_json, '$.backlog_refs') j
           WHERE lower(j.value) = ?2)",
         params![
