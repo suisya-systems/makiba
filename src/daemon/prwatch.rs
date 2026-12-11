@@ -844,38 +844,45 @@ fn progress_line(text: &str) -> bool {
         .any(|end| text.ends_with(end))
 }
 
-/// Issue 1948: the checker's lines of the failed GitHub Actions job `acceptance` among `entries`,
-/// when its log holds the line `acceptance-check: not approvable`: in log order, each written as
-/// `acceptance-check: <text>` and cut at `CHECK_LINE_CHARS`, without the success-path lines
-/// (`progress_line`). Past `CHECK_LINES`, the first ones, how many more, and the `not approvable`
-/// line last. A log read only in its last `LOG_KEEP` bytes says so first. `None`: no such job,
-/// a log that cannot be read, or no `not approvable` line.
+/// Issue 1948: the checker's lines of a failed GitHub Actions job `acceptance` among `entries`
+/// whose log holds the line `acceptance-check: not approvable` (the first such job, in the order
+/// of `entries`; one before it whose log cannot be read or holds no such line is passed over):
+/// in log order, each written as `acceptance-check: <text>` and cut at `CHECK_LINE_CHARS`,
+/// without the success-path lines (`progress_line`). Past `CHECK_LINES`, the first ones, how many
+/// more, and the `not approvable` line last. A log read only in its last `LOG_KEEP` bytes says so
+/// first. `None`: no such job, or none whose log could be read and holds that line.
 pub fn not_approvable_lines(
     gh: &str,
     repo: &str,
     entries: &[Value],
     cancel: &AtomicBool,
 ) -> Option<Vec<String>> {
-    let id = entries
+    entries
         .iter()
         .filter(|e| bucket(e) == "fail")
-        .find(|e| {
+        .filter(|e| {
             e.get("app").and_then(Value::as_str) == Some("github-actions")
                 && e.get("name")
                     .or_else(|| e.get("context"))
                     .and_then(Value::as_str)
                     == Some(ACCEPTANCE_JOB)
         })
-        .and_then(|e| e.get("id").and_then(Value::as_i64))?;
-    let (raw, cut) = super::gh::run_gh_tail(
-        gh,
-        &["api", &format!("repos/{repo}/actions/jobs/{id}/logs")],
-        cancel,
-        LOG_KEEP,
-    )
-    .ok()?;
-    let log = String::from_utf8_lossy(&raw);
-    let texts: Vec<&str> = super::gate::checker_lines(&log).collect();
+        .filter_map(|e| e.get("id").and_then(Value::as_i64))
+        .find_map(|id| {
+            let (raw, cut) = super::gh::run_gh_tail(
+                gh,
+                &["api", &format!("repos/{repo}/actions/jobs/{id}/logs")],
+                cancel,
+                LOG_KEEP,
+            )
+            .ok()?;
+            log_lines_not_approvable(&String::from_utf8_lossy(&raw), cut)
+        })
+}
+
+/// The lines `not_approvable_lines` keeps of one job's `log` (`cut`: only its tail was read).
+fn log_lines_not_approvable(log: &str, cut: bool) -> Option<Vec<String>> {
+    let texts: Vec<&str> = super::gate::checker_lines(log).collect();
     if !texts.contains(&"not approvable") {
         return None;
     }
