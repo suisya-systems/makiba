@@ -540,6 +540,8 @@ fn run(secretary: bool) -> Result<(), Failure> {
     };
     crate::up::check_claude()?;
     crate::up::check_git()?;
+    // Issue 1919: before the stop, since the start at the end would fail without a door place.
+    crate::up::check_door_place("base upgrade")?;
     if std::env::var("MAKIBA_BASE").as_deref() == Ok("stub") {
         return Err((
             ErrorKind::Unavailable,

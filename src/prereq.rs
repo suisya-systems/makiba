@@ -328,9 +328,9 @@ pub fn list(problems: &[Problem], out: &mut dyn Write) {
 }
 
 /// The line that makes `XDG_RUNTIME_DIR` set in a login shell, as the list says it.
-const EXPORT_LINE: &str = "export XDG_RUNTIME_DIR=\"$HOME/.makiba-run\"";
+pub(crate) const EXPORT_LINE: &str = "export XDG_RUNTIME_DIR=\"$HOME/.makiba-run\"";
 /// The line that makes its folder, as the list says it.
-const MKDIR_LINE: &str = "mkdir -p -m 700 \"$XDG_RUNTIME_DIR\"";
+pub(crate) const MKDIR_LINE: &str = "mkdir -p -m 700 \"$XDG_RUNTIME_DIR\"";
 
 /// What `up` does after `offer_runtime`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
