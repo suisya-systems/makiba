@@ -225,7 +225,7 @@ merge.ci.running	still running
 merge.ci.not_read	not read
 merge.ci.none	no CI: only the worker has tried this
 merge.ci.publish	no CI: only the worker has tried this; a yes also says the automation only publishes
-setup.no_ci	makiba found no CI in this repository, so a second reader reads each change and you say yes. You can ask makiba to add CI.
+setup.no_ci	makiba found no CI in this repository, so each change waits for your yes. A second reader reads each change to code; a change to documents only is not read. A code change no reader passed comes to you with a warning, or under the merge mode acceptance you merge it on GitHub yourself. You can ask makiba to add CI.
 setup.publish_only	makiba found only automation that starts once a change is in. So while a change leaves it as it is and nothing else checks it, a second reader reads it and you say yes. A yes also says the automation only publishes. You can ask makiba to add CI.
 merge.review.passed	review passed: {a}, {b}, {c}
 merge.review.found	review found: {a}, {b}, {c}

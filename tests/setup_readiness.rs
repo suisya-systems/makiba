@@ -21,7 +21,7 @@ use std::sync::{Arc, OnceLock};
 const HEADING: &str = "Readiness (read only, nothing here is applied):";
 const NONE_CHECK: &str = "- .github/acceptance-check: none (optional). A test-first pull request needs a CI job that failed at its test commit and passes at its newest commit";
 const NONE_CI: &str = "- CI workflows: none";
-const SAID: &str = "- makiba found no CI in this repository, so a second reader reads each change and you say yes. You can ask makiba to add CI.";
+const SAID: &str = "- makiba found no CI in this repository, so each change waits for your yes. A second reader reads each change to code; a change to documents only is not read. A code change no reader passed comes to you with a warning, or under the merge mode acceptance you merge it on GitHub yourself. You can ask makiba to add CI.";
 const NONE_GOALS: &str = "- goal ledger: none (optional). Without it work discovery proposes no Issue and a triage lane is refused";
 const HELD: &str = "- history rules of main: \"Restrict deletions\" and \"Block force pushes\" are active (whether your login may bypass them is not read)";
 const LIFTED: &str =
