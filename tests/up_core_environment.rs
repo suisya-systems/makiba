@@ -226,6 +226,8 @@ impl Setup {
             .env("MAKIBA_DOCS_DIR", self.path("docs"))
             .env("MAKIBA_WORKERS_DIR", self.path("workers"))
             .env("MAKIBA_REPOS_DIR", self.path("repos"))
+            // A WSL shell: only there `up` prints the app line (Issue 1913).
+            .env("WSL_DISTRO_NAME", "Ubuntu")
             .env(common::stand_in::ENV.0, common::stand_in::ENV.1);
         c.output().unwrap()
     }

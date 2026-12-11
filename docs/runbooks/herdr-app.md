@@ -7,7 +7,7 @@ herdr-app shows a terminal when two things hold (measured, [probes.md](https://g
 
 ## 1. Register the session (once per session name)
 
-`makiba up` prints the line, with the session's name, after it starts the base:
+In a WSL shell (`WSL_DISTRO_NAME` or `WSL_INTEROP` set), `makiba up` prints the line, with the session's name, after it starts the base:
 
 ```
 app: to see this organization in the app, run on the app's machine: hc.exe machine add wsl --name <session> --session <session>

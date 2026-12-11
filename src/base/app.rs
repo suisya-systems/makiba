@@ -6,3 +6,12 @@
 pub fn app_register_command(session: &str) -> String {
     format!("hc.exe machine add wsl --name {session} --session {session}")
 }
+
+/// Whether this shell is a WSL one, the only place the line above is printed (Issue 1913): WSL
+/// sets `WSL_DISTRO_NAME` and `WSL_INTEROP` in it. The kernel's name is not read, as a container
+/// on a WSL2 kernel has it too.
+pub fn on_wsl() -> bool {
+    ["WSL_DISTRO_NAME", "WSL_INTEROP"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()))
+}

@@ -289,7 +289,7 @@ pub fn lines(family: Family, problems: &[Problem]) -> Vec<String> {
                 one_line(line)
             )),
             Problem::Runtime => {
-                out.push("- XDG_RUNTIME_DIR is not set: add these two lines to your shell's login profile, then open a new shell:".into());
+                out.push("- XDG_RUNTIME_DIR is not set: add these two lines to your shell's login profile, then open a new shell and run makiba up again from there:".into());
                 out.push("    export XDG_RUNTIME_DIR=\"$HOME/.makiba-run\"".into());
                 out.push("    mkdir -p -m 700 \"$XDG_RUNTIME_DIR\"".into());
             }

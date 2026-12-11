@@ -219,7 +219,7 @@ fn every_missing_program_is_listed_once_with_its_install_line_and_nothing_is_wri
             programs.join(", "),
             install(&programs)
         ),
-        "- XDG_RUNTIME_DIR is not set: add these two lines to your shell's login profile, then open a new shell:".to_string(),
+        "- XDG_RUNTIME_DIR is not set: add these two lines to your shell's login profile, then open a new shell and run makiba up again from there:".to_string(),
         "    export XDG_RUNTIME_DIR=\"$HOME/.makiba-run\"".to_string(),
         "    mkdir -p -m 700 \"$XDG_RUNTIME_DIR\"".to_string(),
     ];
