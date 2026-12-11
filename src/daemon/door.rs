@@ -2619,6 +2619,8 @@ impl Question {
         // Issue 1371: the person's own yes to the language check question is a pass of holder
         // `language`, recorded with the answer; the merge attempt that lands by it claims it.
         self.language_passed(w, actor).map_err(internal)?;
+        // Issue 1929: the person's own yes to a question about review rounds raises the allowance.
+        self.rounds_raised(w, actor).map_err(internal)?;
         // Issue 1754: the person's yes to the question of a hold for the person lifts that hold.
         if self.answer == "yes" {
             hold_question_ended(w, actor, self.id, "the person answered yes").map_err(internal)?;
@@ -2672,6 +2674,61 @@ impl Question {
             return Err(internal(e));
         }
         r
+    }
+
+    /// Issue 1929: when `actor` is the person and the answer is yes to an entry of a task whose
+    /// context names `review_rounds` (written by `pending add`), the task's allowance of the
+    /// entry's `review_kind` (none is diff) is raised to that number, in the caller's
+    /// transaction, as the person's own `review` call with `pending` would set it. Only a raise:
+    /// an allowance already unlimited, or at or above the number, stays as it is.
+    fn rounds_raised(&self, w: &StateWriter, actor: &str) -> crate::db::Result<()> {
+        if actor != crate::spec::AGENT_PERSON || self.answer != "yes" {
+            return Ok(());
+        }
+        let Some(task) = self.task.as_deref() else {
+            return Ok(());
+        };
+        let asked: Option<(Option<rusqlite::types::Value>, String)> = w
+            .conn()
+            .query_row(
+                "SELECT json_extract(context_json, '$.review_rounds'),
+                        COALESCE(json_extract(context_json, '$.review_kind'), 'diff')
+                 FROM pending WHERE id = ?1",
+                [self.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        use rusqlite::types::Value as Sql;
+        let (rounds, mode) = match asked {
+            Some((Some(Sql::Integer(n)), mode)) => (Some(n), mode),
+            Some((Some(Sql::Text(t)), mode)) if t == "unlimited" => (None, mode),
+            _ => return Ok(()),
+        };
+        if mode != "diff" && mode != "design" {
+            return Ok(());
+        }
+        let previous = rounds_allowed(w, task, &mode)?;
+        let raises = match (previous, rounds) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some(p), Some(n)) => n > p,
+        };
+        if !raises {
+            return Ok(());
+        }
+        w.append_event(&NewEvent {
+            kind: "codex_round_cap_changed",
+            actor: Some(actor),
+            payload: Some(&json!({
+                "task": task, "mode": mode, "allowed": allowed_json(rounds),
+                "previous": allowed_json(previous),
+                "reason": format!("the person answered pending entry {} yes", self.id),
+                "pending": self.id,
+            })),
+            run_task_id: Some(task),
+            ..Default::default()
+        })?;
+        Ok(())
     }
 
     /// Issue 1371 (stop-pass.md section 3): when `actor` is the person and the answer is yes to a
@@ -13095,7 +13152,7 @@ fn cap_passed(
             "a {mode} allowance past {} {mode} rounds needs the person's yes: {why}",
             super::review::cap_of(mode)
         ),
-        "add a pending entry of the task with review_rounds (the rounds in all, or unlimited) and, for design rounds, review_kind design; escalate it, and once the person has answered it yes themself call review with pending (its id)",
+        "add a pending entry of the task with review_rounds (the rounds in all, or unlimited) and, for design rounds, review_kind design; escalate it; the person's own yes to it raises the allowance to its number by itself",
     ))
 }
 
@@ -14148,7 +14205,7 @@ fn tool(v: Verb) -> Value {
             &["task_id"],
         ),
         Verb::Pending => (
-            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. The person is asked once: add is refused, with the entry's number, while an unanswered entry of the task asks about the same stop (a stop question makibad wrote, or your own escalated design or review-round question). stop_line (budget, tests, gate) names the stop your question is about, own says it is about none of them; a stop makibad writes later of that line takes your entry's place. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it lets review set such an allowance. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them. set_aside (id, reason) is the secretary's own: it sets aside the entry of a step auto mode refused for the secretary when nothing needs it, with a one-line reason; the entry leaves the person's list but stays listed with the reason, and the person can still answer or withdraw it. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold.",
+            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. The person is asked once: add is refused, with the entry's number, while an unanswered entry of the task asks about the same stop (a stop question makibad wrote, or your own escalated design or review-round question). stop_line (budget, tests, gate) names the stop your question is about, own says it is about none of them; a stop makibad writes later of that line takes your entry's place. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it sets such an allowance, and that yes raises the task's allowance to the entry's number by itself. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them. set_aside (id, reason) is the secretary's own: it sets aside the entry of a step auto mode refused for the secretary when nothing needs it, with a one-line reason; the entry leaves the person's list but stays listed with the reason, and the person can still answer or withdraw it. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold.",
             Map::from_iter(
                 [
                     (
@@ -14312,7 +14369,7 @@ fn tool(v: Verb) -> Value {
             &["action"],
         ),
         Verb::Review => (
-            "A worker: have a second reader review your task, with kind design (the design as note) before code, again with the whole fixed design after a Blocker or Major, and with kind diff after your last commit, before report done; a note with kind diff is put to the reader as your question (at most 32 KiB) and the answer addresses it. makibad runs the reader (another model's program when usable, else the same model in a fresh session) on your committed head and answers with verdict (passed or not-established), reader, round, allowed, findings (blocker, major, minor) and text. Rounds are capped: design 3, diff 3; over the cap it is refused with REVIEW_ROUND_DENIED, except that a diff round on a committed head no diff round has read is run once, while the task has had fewer than 5 diff rounds. No task has more than 3 design rounds or 5 diff rounds without the person's yes, except one extra design round makibad runs itself when round 3 left no Blocker, the note states a fix for each Major left under `Fixes:` (one `- ` line each), and its `Files:` touch no trust boundary and no existing test. A worker may name its task in task; when given, task must be the worker's own task, and another task is refused. The secretary: set a task's diff or design allowance with task, kind (diff when absent), allowed (a number or unlimited) and reason. A diff allowance above 5, a design allowance above 3, or unlimited, is refused unless pending names a pending entry of the task that the person themself answered yes, whose review_rounds covers it and whose review_kind is that kind (none is diff).",
+            "A worker: have a second reader review your task, with kind design (the design as note) before code, again with the whole fixed design after a Blocker or Major, and with kind diff after your last commit, before report done; a note with kind diff is put to the reader as your question (at most 32 KiB) and the answer addresses it. makibad runs the reader (another model's program when usable, else the same model in a fresh session) on your committed head and answers with verdict (passed or not-established), reader, round, allowed, findings (blocker, major, minor) and text. Rounds are capped: design 3, diff 3; over the cap it is refused with REVIEW_ROUND_DENIED, except that a diff round on a committed head no diff round has read is run once, while the task has had fewer than 5 diff rounds. No task has more than 3 design rounds or 5 diff rounds without the person's yes, except one extra design round makibad runs itself when round 3 left no Blocker, the note states a fix for each Major left under `Fixes:` (one `- ` line each), and its `Files:` touch no trust boundary and no existing test. A worker may name its task in task; when given, task must be the worker's own task, and another task is refused. The secretary: set a task's diff or design allowance with task, kind (diff when absent), allowed (a number or unlimited) and reason. A diff allowance above 5, a design allowance above 3, or unlimited, is refused unless pending names a pending entry of the task that the person themself answered yes, whose review_rounds covers it and whose review_kind is that kind (none is diff). The person's own yes to such an entry already raises the allowance to its review_rounds by itself.",
             Map::from_iter([
                 (
                     "kind".into(),
