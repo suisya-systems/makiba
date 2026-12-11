@@ -85,6 +85,10 @@ pub const ANSWER_MAX: usize = 64 * 1024;
 /// without that document.
 const CUT: &str = "Also check the design's cut against the signals of a split: (1) two behaviours a user would notice that could each land and be useful alone; (2) groups of assertions in the declared test that could fail for separate causes in other modules; (3) two existing owners of separate duties extended, not one owner and its callers; (4) a part that waits for another open task or carries a risk another task closes, while the rest does not; (5) a part that must change a test helper, `.github/`, the merge gate or the acceptance checker while the rest does not. These are judgments found in the code, not counts. A part that no declared test of its own can show, or that is useful only with the rest, stays with it. When the design carries more than one such concern without saying why they stay together, list it as a [Major] finding that names the concerns.";
 
+/// Issue 1889: the reader is told what `snapshot` leaves out of its tree, so that a file the head
+/// records there is not taken for a missing one.
+const LEFT_OUT: &str = "This folder leaves out the folders `.claude/` and `.codex/` that the head may record, so that no agent program reads them as its own settings: a path under them that is missing here is no finding. A change to a file there is in MAKIBA_REVIEW.diff, and a design says in its note what it relies on there.";
+
 const FORM: &str = "List each finding on its own line as `[Blocker] <file>:<line> - <finding> - <fix>` (or `[Major]`, `[Minor]`). Blocker: wrong or unsafe, must be fixed. Major: should be fixed before it lands. Minor: may be left. Do not change any file. End with exactly one line `FINDINGS: blocker=<n> major=<n> minor=<n>`.";
 
 /// A diff reader's word on the tests (Issue 1427), read by `tests_said`.
@@ -1128,7 +1132,7 @@ fn prompt(
             String::new()
         };
         format!(
-            "The file {NOTE_FILE} in this folder is a design for a change to the repository whose tree is this folder. Verify it against the repository: check that every file, function, flag, path and behaviour it relies on exists and works as the design assumes, and that the design reaches its stated goal without gaps.{rules}{same} {CUT} {FORM}"
+            "The file {NOTE_FILE} in this folder is a design for a change to the repository whose tree is this folder. Verify it against the repository: check that every file, function, flag, path and behaviour it relies on exists and works as the design assumes, and that the design reaches its stated goal without gaps. {LEFT_OUT}{rules}{same} {CUT} {FORM}"
         )
     } else {
         let asked = match question {
@@ -1159,7 +1163,7 @@ fn prompt(
             String::new()
         };
         format!(
-            "This folder is a repository's tree at the head of a change; the file {DIFF_FILE} here is the change (git diff from its base to its head). Read {DIFF_FILE} and the files it touches, and review the change for bugs, missing cases, broken contracts and missing tests.{rules}{refactor}{asked}{TESTS} {same}{FORM}"
+            "This folder is a repository's tree at the head of a change; the file {DIFF_FILE} here is the change (git diff from its base to its head). Read {DIFF_FILE} and the files it touches, and review the change for bugs, missing cases, broken contracts and missing tests. {LEFT_OUT}{rules}{refactor}{asked}{TESTS} {same}{FORM}"
         )
     }
 }
