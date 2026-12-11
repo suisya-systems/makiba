@@ -48,6 +48,7 @@ Before you change an existing test, a file under `.github/`, a script, a hook, t
 - Rust: `cargo nextest run --locked --no-fail-fast --test <t>` (`--lib` for the library's own tests) when `cargo nextest --version` works, else the same with `cargo test`; doctests run only with `cargo test --locked --doc`.
 - Give each test run a Bash call of its own: join no other check, count or search to it (only what sets up its shell, such as `cd` or `unset`, goes with it). Claude Code's auto mode has refused a call that joined them, and then nothing in the call ran.
 - A test that waits on makibad's work waits on a mark or a recorded event; a time cap is only a hang watchdog.
+- Do not start a base server, not even a throwaway one with a `HOME` and a session name of its own, to see where its socket goes: Claude Code's auto mode has refused that. Learn where it goes by reading the code, not by running the server.
 - A cause, a reading or a summary from outside makiba is a hypothesis, not a finding: check it against the primary record (the full log, the code, a local reproduction) before you use it as a finding, and report whether it held.
 
 ## Test first
