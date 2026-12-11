@@ -4257,6 +4257,52 @@ fn reported_head(text: &str) -> Option<&str> {
         .rfind(|t| t.len() == 40 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
+/// Issue 1908: the pull request (`repo`, `pr`) of the newest `ci_completed` at `head`, when it is
+/// failed and nothing makes that failure expected. Read across every run of the task's project: a
+/// task that continues another task's pull request reuses the watch and results recorded under the
+/// earlier run (Issue 1125). Not refused: a watch of `head` still running (a rerun; a watch that
+/// ended or was superseded by a newer head does not count), the failed result's own
+/// `acceptance_approvable` (written right after it in one transaction, Issue 1816), or a head
+/// pushed as the declared test commit (`branch_pushed` `test_commit`, Issue 1564).
+fn failed_ci_at(
+    w: &StateWriter,
+    task: &str,
+    head: &str,
+) -> Result<Option<(String, i64)>, DoorError> {
+    w.conn()
+        .query_row(
+            "WITH runs_of AS (
+               SELECT o.id FROM runs o
+               WHERE o.project_id = (SELECT r.project_id FROM runs r WHERE r.task_id = ?1)
+             ),
+             f AS (
+               SELECT e.id, e.payload_json FROM events e
+               WHERE e.kind = 'ci_completed' AND e.run_id IN (SELECT id FROM runs_of)
+                 AND lower(json_extract(e.payload_json, '$.head_oid')) = lower(?2)
+               ORDER BY e.id DESC LIMIT 1
+             )
+             SELECT json_extract(f.payload_json, '$.repo'), json_extract(f.payload_json, '$.pr')
+             FROM f
+             WHERE json_extract(f.payload_json, '$.status') = 'failed'
+               AND NOT EXISTS (SELECT 1 FROM pr_watches p
+                               WHERE lower(p.head_oid) = lower(?2) AND p.status = 'watching'
+                                 AND p.run_id IN (SELECT id FROM runs_of))
+               AND NOT EXISTS (SELECT 1 FROM events a
+                               WHERE a.kind = 'acceptance_approvable' AND a.id > f.id
+                                 AND a.run_id IN (SELECT id FROM runs_of)
+                                 AND lower(json_extract(a.payload_json, '$.head_oid')) = lower(?2))
+               AND NOT EXISTS (SELECT 1 FROM events b
+                               WHERE b.kind = 'branch_pushed'
+                                 AND b.run_id IN (SELECT id FROM runs_of)
+                                 AND json_extract(b.payload_json, '$.test_commit') = 1
+                                 AND lower(json_extract(b.payload_json, '$.head')) = lower(?2))",
+            params![task, head],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(internal)
+}
+
 /// Issue 1808: whether a done report's text is only the one-line report of a worker that took the
 /// branch's update in, `fast-forwarded to <head>, nothing committed` (the worker rules), which
 /// brings no new work.
@@ -4402,6 +4448,27 @@ fn report_saving(
         return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
     }
     let handed = handed(args, role, state, text)?;
+    // Issue 1908: a done report at a head whose latest CI failed is refused before it is stored.
+    if state == "done"
+        && role == Role::Worker
+        && let Some(head) = reported_head(text)
+        && let Some((repo, pr)) = failed_ci_at(w, task, head)?
+    {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "CI failed at {} ({repo}#{pr}), its latest result at that head, so this done \
+                 report is not taken and no landing is asked for it. If a path under .github/ \
+                 differs from the base because the base moved, bring the base in (a merge of the \
+                 base); if your own commits after the test commit changed .github/, a later \
+                 commit cannot undo that: report blocked. Otherwise fix the cause and commit, \
+                 then report done naming the new head.",
+                &head[..12]
+            ),
+            "if the failure is not of your change (a flaky job), report blocked naming it: a \
+             rerun is the secretary's choice",
+        ));
+    }
     // A code task's done report carries the state of its review, recorded by the door (Issue 135).
     let review = if state == "done" && role == Role::Worker {
         last_review_clear(w, actor)?;
