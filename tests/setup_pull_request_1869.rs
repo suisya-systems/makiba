@@ -470,7 +470,7 @@ fn a_failure_of_the_pull_request_leaves_the_rest_applied() {
         !shop
             .writes()
             .iter()
-            .any(|c| c.last().unwrap().ends_with(PULLS))
+            .any(|c| c.last().unwrap() == "repos/acme/shop/pulls")
     );
 }
 
