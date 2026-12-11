@@ -872,3 +872,101 @@ fn the_prompts_leave_a_reviewed_fix_head_to_makibad() {
         "{sync}"
     );
 }
+
+// Issue 1902: a done report that names other full ids after its head.
+
+/// The head the run's newest report event records, the one `unpushed_head` reads.
+fn recorded_report_head(o: &Org) -> String {
+    o.conn()
+        .unwrap()
+        .query_row(
+            "SELECT json_extract(payload_json, '$.head') FROM events
+             WHERE kind = 'worker_reported' AND run_id = ?1 ORDER BY id DESC LIMIT 1",
+            [o.run],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// A pushed first commit and a reviewed fix on it, reported done in the words of `report`, given
+/// the fix, the first commit and the base; the fix is pushed and recorded as the report's head.
+fn assert_names_the_fix(name: &str, report: impl Fn(&str, &str, &str) -> String) {
+    let mut o = org(name);
+    let base = git(&o.worktree, &["rev-parse", "HEAD"]);
+    let a = o.commit("file.txt", "one\n");
+    o.opened(&a);
+    let b = o.commit("file.txt", "two\n");
+    o.reviewed(&b, 0, 0);
+    o.pull_ref_moves_to(&b);
+    o.report_done(&report(&b, &a, &base));
+    assert_eq!(recorded_report_head(&o), b);
+    o.start();
+    assert_eq!(o.own_push_ended(), "done");
+    wait("the fix recorded", || o.recorded().len() == 2);
+    o.assert_pushed_by_makibad(&a, &b);
+}
+
+#[test]
+fn a_head_named_before_its_test_commit_and_base_is_the_head() {
+    assert_names_the_fix("headfirst", |head, test, base| {
+        format!("Head {head} (test commit {test}, base {base}).")
+    });
+}
+
+#[test]
+fn a_head_named_before_the_base_branch_is_the_head() {
+    assert_names_the_fix("donefirst", |head, test, base| {
+        format!(
+            "Done: {head} (test commit {test}, CI failed there as expected), on origin/main {base}."
+        )
+    });
+}
+
+#[test]
+fn a_tree_named_after_the_head_is_not_the_head() {
+    let tree = "d454b862d454b862d454b862d454b862d454b862";
+    assert_names_the_fix("treeafter", |head, _, _| {
+        format!("Head {head}. Its tree {tree} equals the one the review read.")
+    });
+}
+
+#[test]
+fn a_test_commit_named_before_the_base_with_the_change_not_committed_is_the_head() {
+    let o = org("onbase");
+    let base = git(&o.worktree, &["rev-parse", "HEAD"]);
+    let a = o.commit("file.txt", "one\n");
+    o.opened(&a);
+    let b = o.commit("file.txt", "two\n");
+    std::fs::write(o.worktree.join("file.txt"), "not committed\n").unwrap();
+    o.report_done(&format!(
+        "test commit {b} (on {base}; the change is not committed)."
+    ));
+    assert_eq!(recorded_report_head(&o), b);
+}
+
+/// The line that hands a push back, and the event `unpushed_head` reads, name the same head.
+#[test]
+fn a_report_handed_back_names_its_head_and_not_the_base() {
+    let o = org("handedbase");
+    let base = git(&o.worktree, &["rev-parse", "HEAD"]);
+    let a = o.commit("file.txt", "one\n");
+    o.opened(&a);
+    let before = o.origin_heads();
+    let b = o.commit("file.txt", "two\n");
+    o.report_done(&format!("Head {b}, on origin/main {base}."));
+    o.assert_not_pushed_and_told(&b, &before, &["no passed diff review"]);
+    assert_eq!(recorded_report_head(&o), b);
+}
+
+/// A commit that descends from the worktree's is named too: the last full id, as before.
+#[test]
+fn a_later_commit_named_after_the_worktrees_head_is_read_as_before() {
+    let o = org("later");
+    let a = o.commit("file.txt", "one\n");
+    o.opened(&a);
+    let b = o.commit("file.txt", "two\n");
+    let c = o.commit("file.txt", "three\n");
+    git(&o.worktree, &["reset", "-q", "--hard", &b]);
+    o.report_done(&format!("Head {b}, once at {c}."));
+    assert_eq!(recorded_report_head(&o), c);
+}
