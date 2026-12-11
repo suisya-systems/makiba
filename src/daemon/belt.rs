@@ -5779,12 +5779,17 @@ fn ending(
     if had_pr {
         return Ok(None);
     }
-    let (range, repo_url): (i64, Option<String>) = c.query_row(
-        "SELECT r.range_id, p.origin_url FROM runs r JOIN ranges g ON g.id = r.range_id
-         JOIN projects p ON p.id = g.project_id WHERE r.id = ?1",
-        [run],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let of_range: Option<(i64, Option<String>)> = c
+        .query_row(
+            "SELECT r.range_id, p.origin_url FROM runs r JOIN ranges g ON g.id = r.range_id
+             JOIN projects p ON p.id = g.project_id WHERE r.id = ?1",
+            [run],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((range, repo_url)) = of_range else {
+        return Ok(None);
+    };
     // A decide Issue says so in its title.
     let candidate: Option<String> = c
         .query_row(
@@ -5796,10 +5801,16 @@ fn ending(
     if completed && candidate.as_deref().unwrap_or(title).starts_with("Decide:") {
         return Ok(Some("decided"));
     }
-    // The newest answer of a question of the run that the person decided.
+    // The newest answer of a question of the run that the person decided, when it is a "no" to
+    // the design or to a question of no kind: a "no" about a name, the scope or the order does not
+    // end a run. `kind` is `pending add`'s `stop_kind`.
     let declined: Option<bool> = c
         .query_row(
-            "SELECT coalesce(answer = 'no', 0) FROM pending
+            "SELECT coalesce(answer = 'no'
+                    AND coalesce(json_extract(context_json, '$.kind'), 'design') = 'design'
+                    AND coalesce(json_extract(context_json, '$.stop_line'), 'decision')
+                        = 'decision', 0)
+             FROM pending
              WHERE run_id = ?1 AND kind = 'question' AND status = 'answered'
                AND coalesce(json_extract(context_json, '$.decided_by'), answered_by) = ?2
              ORDER BY answered_at DESC, id DESC LIMIT 1",
