@@ -4212,14 +4212,15 @@ impl Belt {
         })?;
         // Each range due and not read already is read in a job of its own, the fresh ones first;
         // while a fresh range is read, no other range's read starts (Issue 1139), but a fresh
-        // range's read starts whatever else is under way (Issue 1157).
+        // range's read starts whatever else is under way (Issue 1157). A fresh range whose older
+        // read is still under way holds the others too: its own read follows that one (Issue 1932).
         self.fresh.retain(|id| self.reads.contains_key(id));
         for (spec, through, activation, fresh) in due(w, self.interval_ms)? {
-            if self.reads.contains_key(&spec.id) || (!fresh && !self.fresh.is_empty()) {
-                continue;
-            }
             if fresh {
                 self.fresh.insert(spec.id);
+            }
+            if self.reads.contains_key(&spec.id) || (!fresh && !self.fresh.is_empty()) {
+                continue;
             }
             let waiting = design_waiting(w.conn(), spec.id)?;
             let (gh, repos_dir, id) = (self.gh.clone(), self.repos_dir.clone(), spec.id);

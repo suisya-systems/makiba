@@ -30,11 +30,15 @@ use std::time::{Duration, Instant};
 
 /// A hang watchdog only: every wait is for a recorded event.
 const WAIT: Duration = Duration::from_secs(150);
+/// How long a range's read is held while another range must not be read.
+const HELD: Duration = Duration::from_secs(3);
 const HEAD: &str = "Brief head of the range: design first, then code; stop and ask before anything outside the issue.";
 
 const STAND_IN: &str = r#"#!/bin/sh
 # gh issue|pr list --repo [github.com/]<o>/<n> --state <s> ...: the file <what>-<state>.json, else [].
 # gh issue|pr view <n> --repo [github.com/]<o>/<n> ...: the file <what>-<n>.json, else a failure.
+# A repository's folder with a file `hang`: its `issue list` writes `called` there and waits while
+# `hang` exists.
 what="$1 $2"; shift 2
 num=
 case "$what" in
@@ -55,6 +59,10 @@ case "$repo" in */*) ;; *) echo "unexpected repo: $repo" >&2; exit 2 ;; esac
 r=${repo#github.com/}
 dir="$FAKE_GH_DIR/${r%%/*}_${r#*/}"
 mkdir -p "$dir"
+if [ "$what" = "issue list" ] && [ -e "$dir/hang" ]; then
+  : > "$dir/called"
+  while [ -e "$dir/hang" ]; do sleep 0.05; done
+fi
 if [ -n "$num" ]; then
   f="$dir/${what%% *}-$num.json"
   if [ -e "$f" ]; then cat "$f"; else echo "not found" >&2; exit 1; fi
@@ -419,6 +427,43 @@ fn an_approved_or_resumed_range_is_read_before_a_busy_active_range() {
     org.call(&org.person, "range", json!({"action": "pause", "id": b}));
     org.call(&org.person, "range", json!({"action": "resume", "id": b}));
     org.read_first(b, a, org.newest("range_resumed", b));
+    org.stop_daemon();
+}
+
+/// A range resumed while a read of it from before the pause is still under way holds the busy
+/// range back all the same, until its own fresh read is recorded (Issue 1932).
+#[test]
+fn a_range_resumed_while_being_read_is_read_before_a_busy_active_range() {
+    repository("keen", &[issue(1, "One")]);
+    let answers = repository("slow", &[issue(2, "Two")]);
+    let mut org = Org::new(&["keen", "slow"]);
+    let a = org.busy_active("keen", 1);
+    let b = org.propose("slow", &[2]);
+    wait("the read of the second draft", || org.read_after(b, 0));
+    org.approve_now(b);
+    org.read_first(b, a, org.newest("range_approved", b));
+    // Active, and so read again at every turn: its next read hangs.
+    std::fs::write(answers.join("hang"), "").unwrap();
+    wait("a read of the range under way", || {
+        answers.join("called").exists()
+    });
+    org.call(&org.person, "range", json!({"action": "pause", "id": b}));
+    org.call(&org.person, "range", json!({"action": "resume", "id": b}));
+    let resumed = org.newest("range_resumed", b);
+    // Time for the busy range to be read again were it not held back: a second read of it ends
+    // the wait at once. Held back, nothing is recorded and the wait runs out.
+    let until = Instant::now() + HELD;
+    while Instant::now() < until && org.reads_after(resumed).iter().filter(|r| r.1 == a).count() < 2
+    {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::fs::remove_file(answers.join("hang")).unwrap();
+    wait("the fresh read of the resumed range", || {
+        org.reads_after(resumed)
+            .iter()
+            .any(|&(_, r, complete, through)| r == b && complete && through >= resumed)
+    });
+    org.read_first(b, a, resumed);
     org.stop_daemon();
 }
 
