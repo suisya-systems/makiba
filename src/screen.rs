@@ -51,6 +51,10 @@ pub const PLACE_ORDER: [&str; 7] = [
     "skipped",
 ];
 
+/// Issue 1831: the endings of a run with no pull request (`ranges[].items[].ended`), in the order
+/// their folded groups show them.
+const ENDINGS: [&str; 4] = ["decided", "declined", "backlog", "not_landed"];
+
 /// The anomaly rules the screen has words for, and so the kinds a fixed sentence may name.
 const RULES: [(&str, &str); 12] = [
     ("no_status", "fail.silent"),
@@ -2231,7 +2235,11 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
             {
                 flag = true;
             }
-            let words = if did_not_start {
+            // Issue 1831: an ending the records tell says it in place of the place and its `why`.
+            let ended = str_of(&i["ended"]).filter(|e| ENDINGS.contains(e));
+            let words = if let Some(e) = ended {
+                c.w.get(&format!("place.closed.{e}"))
+            } else if did_not_start {
                 c.w.get("fail.did_not_start")
             } else if let (Some(a), "in_work" | "review") = (anomaly, place) {
                 c.anomaly_words(str_of(&a["rule"]).unwrap_or(""))
@@ -2267,7 +2275,10 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
                 waiting += 1;
             }
             let reference = c.reference(&project, &i["issue"]);
-            let item_detail = detail(c, i, project.as_deref().and_then(|p| c.repo_of(p)));
+            let item_detail = match ended {
+                Some(_) => Value::Null,
+                None => detail(c, i, project.as_deref().and_then(|p| c.repo_of(p))),
+            };
             let number = i["issue"]
                 .as_i64()
                 .map_or(Value::Null, |nr| json!(format!("#{nr}")));
@@ -2291,7 +2302,7 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
                 "title": title, "place": place, "words": words,
                 "detail": item_detail, "age_s": c.age_s(at), "task_id": i["task_id"],
                 "did_not_start": did_not_start, "pr": i["pr"], "pr_title": i["pr_title"],
-                "row": three,
+                "ended": ended, "row": three,
             });
             add_words(&mut entry, own, &i["title"]);
             items.push((rank, c.ms(at).unwrap_or(0), entry));
@@ -2336,7 +2347,7 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
                 .collect();
             json!({"key": key, "words": c.w.get(key), "count": of.len(), "issues": of})
         };
-        let groups = json!({
+        let mut groups = json!({
             "open": [
                 group("place.needs_you", &|i| i["place"] == "waiting_person"),
                 group("fail.did_not_start", &|i| i["did_not_start"] == true),
@@ -2345,11 +2356,19 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
             ],
             "folded": [
                 group("place.merged", &|i| i["place"] == "landed"),
-                group("place.closed", &|i| i["place"] == "closed"),
+                group("place.closed", &|i| i["place"] == "closed" && i["ended"].is_null()),
                 group("place.not_started", &|i| i["place"] == "not_in"),
-                group("place.skipped", &|i| i["place"] == "skipped"),
+                group("place.skipped", &|i| i["place"] == "skipped" && i["ended"].is_null()),
             ],
         });
+        // Issue 1831: one group per ending that holds an item, after "closed".
+        if let Some(folded) = groups["folded"].as_array_mut() {
+            let endings = ENDINGS
+                .iter()
+                .map(|e| group(&format!("place.closed.{e}"), &|i| i["ended"] == *e))
+                .filter(|g| g["count"] != 0);
+            folded.splice(2..2, endings);
+        }
         let status = str_of(&r["status"]).unwrap_or("");
         let status_words = match status {
             "active" => c.w.get("range.in_progress"),

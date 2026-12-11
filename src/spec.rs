@@ -254,6 +254,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.approval",
     "$.approved_in",
     "$.attempt",
+    "$.backlog_refs",
     "$.base",
     "$.base_head",
     "$.base_merge",
@@ -981,6 +982,10 @@ pub const RANGE_FIELDS: &[(&str, &str)] = &[
     ),
     ("ranges[].items[].place", "where the Issue is in the range"),
     ("ranges[].items[].why", "why it is there"),
+    (
+        "ranges[].items[].ended",
+        "how a run with no pull request ended: decided, declined, backlog or not_landed; null when no record tells",
+    ),
     ("ranges[].items[].stage", "the stage of its work or review"),
     ("ranges[].items[].since", "since when it is there"),
     ("ranges[].items[].task_id", "its task"),

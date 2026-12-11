@@ -5553,7 +5553,7 @@ fn newest_event_at(c: &Connection, run: i64, kind: &str) -> rusqlite::Result<Opt
 fn item(issue: &Value, title: Value, place: &str) -> Value {
     json!({"issue": issue, "title": title, "place": place, "why": null, "stage": null,
            "since": null, "task_id": null, "pr": null, "pr_title": null, "current_repo": null,
-           "current_pr": null, "held": null})
+           "current_pr": null, "held": null, "ended": null})
 }
 
 /// The item of the run of `task`, dispatched for `issue` (belt.md 7.1): its place, stage, why and
@@ -5734,6 +5734,7 @@ fn run_item(c: &Connection, issue: i64, task: &str) -> rusqlite::Result<Option<V
                     None => {
                         it["place"] = json!("closed");
                         it["why"] = json!("no merge recorded");
+                        it["ended"] = json!(ending(c, run, issue, &title, true)?);
                     }
                 }
             }
@@ -5741,6 +5742,7 @@ fn run_item(c: &Connection, issue: i64, task: &str) -> rusqlite::Result<Option<V
                 it["place"] = json!("skipped");
                 it["why"] = json!("abandoned");
                 it["since"] = json!(completed);
+                it["ended"] = json!(ending(c, run, issue, &title, false)?);
             }
             _ => {
                 let stage: Option<String> = c
@@ -5763,6 +5765,108 @@ fn run_item(c: &Connection, issue: i64, task: &str) -> rusqlite::Result<Option<V
         }
     }
     Ok(Some(it))
+}
+
+/// Issue 1831: how many scans after a run's close are read for its Issue in the backlog.
+const SCANS_AFTER_CLOSE: i64 = 8;
+
+/// Issue 1831: how the closed run `run` of `issue` ended, from its records, when it never had a
+/// pull request; None when none of them tells, or it had one. `completed` is a plain close: a
+/// done report was made and nothing was left unsaved.
+fn ending(
+    c: &Connection,
+    run: i64,
+    issue: i64,
+    title: &str,
+    completed: bool,
+) -> rusqlite::Result<Option<&'static str>> {
+    let had_pr: bool = c.query_row(
+        &format!(
+            "SELECT {} IS NOT NULL FROM runs r WHERE r.id = ?1",
+            current_pr_sql("r", "pr")
+        ),
+        [run],
+        |r| r.get(0),
+    )?;
+    if had_pr {
+        return Ok(None);
+    }
+    let of_range: Option<(i64, Option<String>)> = c
+        .query_row(
+            "SELECT r.range_id, p.origin_url FROM runs r JOIN ranges g ON g.id = r.range_id
+             JOIN projects p ON p.id = g.project_id WHERE r.id = ?1",
+            [run],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((range, repo_url)) = of_range else {
+        return Ok(None);
+    };
+    // A decide Issue says so in its title, as the run recorded it at dispatch: a rename since
+    // does not change what the row says.
+    if completed && title.starts_with("Decide:") {
+        return Ok(Some("decided"));
+    }
+    // The newest answer of a question of the run that the person decided, when it is a "no" to
+    // the design or to a plain question: a "no" about a name, the scope, the order, a stop line,
+    // review rounds or a hold does not end a run. `kind` is `pending add`'s `stop_kind`,
+    // `asks_line` its `stop_line`.
+    let declined: Option<bool> = c
+        .query_row(
+            "SELECT coalesce(answer = 'no'
+                    AND coalesce(json_extract(context_json, '$.kind'), 'design') = 'design'
+                    AND coalesce(json_extract(context_json, '$.stop_line'), 'decision')
+                        = 'decision'
+                    AND coalesce(json_extract(context_json, '$.asks_line'), 'own') = 'own'
+                    AND json_extract(context_json, '$.review_rounds') IS NULL
+                    AND json_extract(context_json, '$.hold') IS NULL
+                    AND json_extract(context_json, '$.by') IS NULL, 0)
+             FROM pending
+             WHERE run_id = ?1 AND kind = 'question' AND status = 'answered'
+               AND coalesce(json_extract(context_json, '$.decided_by'), answered_by) = ?2
+             ORDER BY answered_at DESC, id DESC LIMIT 1",
+            params![run, crate::spec::AGENT_PERSON],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if declined == Some(true) {
+        return Ok(Some("declined"));
+    }
+    if !completed {
+        return Ok(Some("not_landed"));
+    }
+    let repo = match read_repo(c, range)? {
+        Some(r) => Some(r),
+        None => repo_url.and_then(|u| super::triage::owner_repo_from_url(&u)),
+    };
+    let Some(repo) = repo else {
+        return Ok(None);
+    };
+    // The first scans since the close, not the newest, so that the row keeps its words once the
+    // Issue is taken up; and only those, since the status read pays this for each such row. A
+    // failed scan listed nothing, and one under way at the close (`through_close_id` before it)
+    // read the labels of before: neither counts.
+    let backlog: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1
+           FROM (SELECT e.payload_json
+                   FROM events e,
+                        (SELECT max(id) AS id FROM events
+                          WHERE run_id = ?1 AND kind = 'run_closed') closed
+                  WHERE e.kind = 'work_discovery_scanned' AND e.id > closed.id
+                    AND json_extract(e.payload_json, '$.status') IS NOT 'error'
+                    AND (json_type(e.payload_json, '$.through_close_id') IS NULL
+                         OR json_extract(e.payload_json, '$.through_close_id') >= closed.id)
+                  ORDER BY e.id LIMIT ?3) s,
+                json_each(s.payload_json, '$.backlog_refs') j
+          WHERE lower(j.value) = ?2)",
+        params![
+            run,
+            format!("{repo}#{issue}").to_lowercase(),
+            SCANS_AFTER_CLOSE
+        ],
+        |r| r.get(0),
+    )?;
+    Ok(backlog.then_some("backlog"))
 }
 
 /// The whole range as a list (belt.md 7.1): items with a run by their `belt_dispatched`, skipped

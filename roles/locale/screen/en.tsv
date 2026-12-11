@@ -147,6 +147,10 @@ act.in_shell	In your shell:
 act.type_id	Type {id} to show its line.
 place.merged	merged
 place.closed	closed, not merged
+place.closed.decided	ended with a decision
+place.closed.declined	declined by you
+place.closed.backlog	set aside to the backlog
+place.closed.not_landed	ended without landing
 place.needs_you	needs you
 place.in_review	in review
 place.working.long	being worked on
