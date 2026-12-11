@@ -246,6 +246,7 @@ pub const LAUNCH_KINDS: &[&str] = &["code", "document"];
 /// as the query writes it (Issue 698). `tests/sql_names_spec.rs` fails on a path SQL names that
 /// this list does not hold.
 pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
+    "$.acceptance_check",
     "$.acceptance_failures",
     "$.activation",
     "$.allow",

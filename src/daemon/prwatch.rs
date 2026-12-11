@@ -385,6 +385,9 @@ struct Finished {
     /// Issue 1784: a failed result whose only failed check is `acceptance` and whose job logs
     /// hold only approvable `acceptance-check:` lines.
     acceptance_approvable: bool,
+    /// Issue 1948: the `acceptance` job's checker lines of a failed result whose log holds
+    /// `acceptance-check: not approvable` (`not_approvable_lines`).
+    acceptance_lines: Option<Vec<String>>,
 }
 
 /// Whether `head` is, in the project's clone `dir`, the only commit of its branch over
@@ -713,8 +716,21 @@ fn name_list(names: &[&str]) -> String {
 
 /// What a failed result's notice carries of its failed checks, starting with a blank line: for
 /// each failed GitHub Actions job (at most `MAX_JOBS`), its failed step's log as it was read; for
-/// any other failed check, one line naming it. `None`: cancelled.
+/// any other failed check, one line naming it. `None`: cancelled. The poller calls
+/// `failure_excerpt_within`; this is its budget of today, which the unit tests read.
+#[cfg(test)]
 fn failure_excerpt(gh: &str, repo: &str, entries: &[Value], cancel: &AtomicBool) -> Option<String> {
+    failure_excerpt_within(gh, repo, entries, cancel, EXCERPT_CHARS)
+}
+
+/// `failure_excerpt` within `budget` characters (Issue 1948: less the acceptance lines' sentence).
+fn failure_excerpt_within(
+    gh: &str,
+    repo: &str,
+    entries: &[Value],
+    cancel: &AtomicBool,
+    budget: usize,
+) -> Option<String> {
     let (mut parts, mut more) = (Vec::new(), Vec::new());
     let mut jobs = 0;
     for e in entries.iter().filter(|e| bucket(e) == "fail") {
@@ -754,7 +770,7 @@ fn failure_excerpt(gh: &str, repo: &str, entries: &[Value], cancel: &AtomicBool)
             0
         };
         let next = format!("\n\n{part}");
-        if out.chars().count() + next.chars().count() + room > EXCERPT_CHARS {
+        if out.chars().count() + next.chars().count() + room > budget {
             out.push_str(&format!("\n\nand {} more", left + 1));
             break;
         }
@@ -798,6 +814,136 @@ pub fn only_approvable_acceptance(
                 _ => false,
             }
         })
+}
+
+/// How many of the checker's lines `not_approvable_lines` keeps, and the characters of each.
+const CHECK_LINES: usize = 20;
+const CHECK_LINE_CHARS: usize = 300;
+/// The characters the acceptance lines take in a notice's sentence or a refusal's reason.
+const LINES_CHARS: usize = 900;
+/// The checker's line that makes a failure not approvable, as it is printed.
+const NOT_APPROVABLE: &str = "acceptance-check: not approvable";
+
+/// Whether checker line `text` (without its `acceptance-check: ` prefix) is one the checker
+/// prints on a success path (scripts/acceptance-check.sh): a record, a declaration, a build, a
+/// test that passed or failed as expected, a declared helper.
+fn progress_line(text: &str) -> bool {
+    text.starts_with("approvable ")
+        || text == "approvals not read: a failure is not approvable"
+        || (text.starts_with("test commit ")
+            && (text.contains(" declares: ") || text.contains(" declares as kept: ")))
+        || text.starts_with("building ")
+        || [
+            " passes at head",
+            " fails at the test commit (expected)",
+            " does not compile at the test commit (expected: counts as failing)",
+            " (kept) passes at the test commit (expected)",
+            " is a declared test helper (protected, not run)",
+        ]
+        .iter()
+        .any(|end| text.ends_with(end))
+}
+
+/// Issue 1948: the checker's lines of the failed GitHub Actions job `acceptance` among `entries`,
+/// when its log holds the line `acceptance-check: not approvable`: in log order, each written as
+/// `acceptance-check: <text>` and cut at `CHECK_LINE_CHARS`, without the success-path lines
+/// (`progress_line`). Past `CHECK_LINES`, the first ones, how many more, and the `not approvable`
+/// line last. A log read only in its last `LOG_KEEP` bytes says so first. `None`: no such job,
+/// a log that cannot be read, or no `not approvable` line.
+pub fn not_approvable_lines(
+    gh: &str,
+    repo: &str,
+    entries: &[Value],
+    cancel: &AtomicBool,
+) -> Option<Vec<String>> {
+    let id = entries
+        .iter()
+        .filter(|e| bucket(e) == "fail")
+        .find(|e| {
+            e.get("app").and_then(Value::as_str) == Some("github-actions")
+                && e.get("name")
+                    .or_else(|| e.get("context"))
+                    .and_then(Value::as_str)
+                    == Some(ACCEPTANCE_JOB)
+        })
+        .and_then(|e| e.get("id").and_then(Value::as_i64))?;
+    let (raw, cut) = super::gh::run_gh_tail(
+        gh,
+        &["api", &format!("repos/{repo}/actions/jobs/{id}/logs")],
+        cancel,
+        LOG_KEEP,
+    )
+    .ok()?;
+    let log = String::from_utf8_lossy(&raw);
+    let texts: Vec<&str> = super::gate::checker_lines(&log).collect();
+    if !texts.contains(&"not approvable") {
+        return None;
+    }
+    let mut kept: Vec<String> = texts
+        .into_iter()
+        .filter(|t| *t != "not approvable" && !progress_line(t))
+        .map(|t| clip(&format!("acceptance-check: {t}"), CHECK_LINE_CHARS))
+        .collect();
+    if kept.len() >= CHECK_LINES {
+        let more = kept.len() - (CHECK_LINES - 1);
+        kept.truncate(CHECK_LINES - 1);
+        kept.push(format!(
+            "({more} more acceptance-check lines are in the job's log)"
+        ));
+    }
+    kept.push(NOT_APPROVABLE.to_string());
+    if cut {
+        kept.insert(
+            0,
+            "(only the job log's last 4 MiB was read: earlier acceptance-check lines are not named)"
+                .into(),
+        );
+    }
+    Some(kept)
+}
+
+/// Issue 1948: the sentence of a failed CI notice that names the acceptance job's `lines`.
+fn acceptance_sentence(lines: &[String]) -> String {
+    format!(
+        " The acceptance check found this head not approvable, so the merge gate refuses it; its lines: {}.",
+        acceptance_lines_text(lines)
+    )
+}
+
+/// Issue 1948: `lines` joined by `; ` within `LINES_CHARS`: taken in order while they fit, then
+/// how many more there are; the `not approvable` line is always shown.
+pub(crate) fn acceptance_lines_text(lines: &[String]) -> String {
+    let (last, first) = match lines.split_last() {
+        Some((l, f)) if l == NOT_APPROVABLE => (Some(l.as_str()), f),
+        _ => (None, lines),
+    };
+    let more = |n: usize| format!(" ({n} more in the CI result's record and the job's log)");
+    let tail = last.map_or(0, |l| l.chars().count() + 2);
+    let mut shown: Vec<&str> = Vec::new();
+    let mut used = 0;
+    for (i, l) in first.iter().enumerate() {
+        let left = first.len() - i - 1;
+        let room = if left > 0 {
+            more(left).chars().count()
+        } else {
+            0
+        };
+        let len = l.chars().count() + 2;
+        if used + len + tail + room > LINES_CHARS {
+            break;
+        }
+        used += len;
+        shown.push(l);
+    }
+    let left = first.len() - shown.len();
+    if let Some(l) = last {
+        shown.push(l);
+    }
+    let mut text = shown.join("; ");
+    if left > 0 {
+        text.push_str(&more(left));
+    }
+    text
 }
 
 /// The part of the notice for the failed Actions job `id`. `None`: cancelled.
@@ -1382,7 +1528,7 @@ impl PrWatch {
                 && !follows
                     .iter()
                     .any(|o| o.pr == d.pr && o.repo.eq_ignore_ascii_case(&d.repo));
-            match record_result(
+            match record_result_lines(
                 w,
                 d,
                 Some(&sentence),
@@ -1391,6 +1537,7 @@ impl PrWatch {
                 unfollowed,
                 f.acceptance_approvable,
                 self.retries,
+                f.acceptance_lines.as_deref(),
             ) {
                 Ok(()) => {
                     if let Some(class) = class {
@@ -1533,12 +1680,28 @@ impl PrWatch {
                         Ok(None) => return,
                         Err(_) => (Outcome::Failed("poller_crashed".into()), None),
                     };
+                    // Issue 1948: the acceptance job's lines of a failure not approvable, read
+                    // first: the notice's sentence of them takes its room from the excerpt.
+                    let acceptance_lines = match &outcome {
+                        Outcome::Concluded(s, _) if s.status == "failed" => {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                not_approvable_lines(&gh, &repo, &seen, &cancel)
+                            }))
+                            .unwrap_or(None)
+                        }
+                        _ => None,
+                    };
+                    let budget = EXCERPT_CHARS.saturating_sub(
+                        acceptance_lines
+                            .as_deref()
+                            .map_or(0, |l| acceptance_sentence(l).chars().count()),
+                    );
                     // The failed jobs' logs, read here and never on the loop's thread (Issue 327).
                     let excerpt = match &outcome {
                         Outcome::Concluded(s, _) if s.status == "failed" => {
                             let read =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    failure_excerpt(&gh, &repo, &seen, &cancel)
+                                    failure_excerpt_within(&gh, &repo, &seen, &cancel, budget)
                                 }));
                             match read {
                                 Ok(Some(text)) => Some(text),
@@ -1577,6 +1740,7 @@ impl PrWatch {
                         run_attempts,
                         lone_test_commit,
                         acceptance_approvable,
+                        acceptance_lines,
                     });
                 })
             };
@@ -1975,6 +2139,34 @@ fn record_result(
     acceptance_approvable: bool,
     retries: i64,
 ) -> Result<()> {
+    record_result_lines(
+        w,
+        d,
+        merge,
+        run_attempts,
+        lone_test_commit,
+        unfollowed,
+        acceptance_approvable,
+        retries,
+        None,
+    )
+}
+
+/// `record_result` with the acceptance job's lines of a failure not approvable (Issue 1948): kept
+/// in a failed `ci_completed` as `acceptance_check`, and named in its notice before the log's
+/// excerpt.
+#[allow(clippy::too_many_arguments)]
+fn record_result_lines(
+    w: &StateWriter,
+    d: &Done,
+    merge: Option<&str>,
+    run_attempts: Option<&Value>,
+    lone_test_commit: bool,
+    unfollowed: bool,
+    acceptance_approvable: bool,
+    retries: i64,
+    acceptance_lines: Option<&[String]>,
+) -> Result<()> {
     w.transaction(|w| {
         let (status, conclusion) = match &d.outcome {
             Outcome::Concluded(s, _) => ("completed", Some(s.status)),
@@ -2005,12 +2197,16 @@ fn record_result(
                        "fail_count": s.fail_count, "pending_count": s.pending_count,
                        "total_checks": s.total, "probe_attempts": attempts}),
                 format!(
-                    "CI {} for {}#{} at {short}: {} of {} checks failed.{}{}",
+                    "CI {} for {}#{} at {short}: {} of {} checks failed.{}{}{}",
                     s.status,
                     d.repo,
                     d.pr,
                     s.fail_count,
                     s.total,
+                    acceptance_lines
+                        .filter(|_| s.status == "failed")
+                        .map(acceptance_sentence)
+                        .unwrap_or_default(),
                     merge.unwrap_or(""),
                     d.excerpt.as_deref().unwrap_or("")
                 ),
@@ -2061,6 +2257,12 @@ fn record_result(
             && s.status == "failed"
         {
             payload["run_attempts"] = runs.clone();
+        }
+        // Issue 1948: the acceptance job's lines of a failure not approvable.
+        if let (Outcome::Concluded(s, _), Some(lines)) = (&d.outcome, acceptance_lines)
+            && s.status == "failed"
+        {
+            payload["acceptance_check"] = json!(lines);
         }
         w.append_event(&NewEvent {
             kind,

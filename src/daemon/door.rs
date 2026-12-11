@@ -11416,6 +11416,37 @@ fn approved_landing(
     Ok(Some(pending))
 }
 
+/// Issue 1948: the acceptance job's lines (`acceptance_check`) of the newest `ci_completed` of
+/// `repo#pr`, when it is a failed result at `head` that recorded them.
+fn recorded_acceptance_lines(
+    c: &Connection,
+    repo: &str,
+    pr: i64,
+    head: &str,
+) -> rusqlite::Result<Option<Vec<String>>> {
+    let newest: Option<(Option<String>, Option<String>, Option<String>)> = c
+        .query_row(
+            "SELECT json_extract(payload_json, '$.head_oid'),
+                    json_extract(payload_json, '$.status'),
+                    json_extract(payload_json, '$.acceptance_check') FROM events
+             WHERE kind = 'ci_completed'
+               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_extract(payload_json, '$.pr') = ?2
+             ORDER BY id DESC LIMIT 1",
+            params![repo, pr],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((Some(at), Some(status), Some(lines))) = newest else {
+        return Ok(None);
+    };
+    if at != head || status != "failed" {
+        return Ok(None);
+    }
+    let lines: Vec<String> = serde_json::from_str(&lines).unwrap_or_default();
+    Ok((!lines.is_empty()).then_some(lines))
+}
+
 /// The answer's `status` and the command's status of a `merge` the gate did not allow: a read of
 /// GitHub that still failed is `unavailable`, recorded `failed` (Issue 512); any other verdict is
 /// `refused`, recorded `rejected`.
@@ -11672,6 +11703,24 @@ impl Door {
             }
             if let Some(rv) = &j.review {
                 answer["review"] = rv.clone();
+            }
+            // Issue 1948: the acceptance job's lines recorded with a failed CI result at this
+            // head whose acceptance check was not approvable.
+            match recorded_acceptance_lines(w.conn(), &repo, pr, &head) {
+                Ok(Some(lines)) => {
+                    answer["reason"] = json!(format!(
+                        "{} The acceptance check's lines recorded with the CI result at {}: {}.",
+                        j.reason,
+                        &head[..head.len().min(12)],
+                        super::prwatch::acceptance_lines_text(&lines)
+                    ));
+                    answer["acceptance_check"] = json!(lines);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = w.rollback();
+                    return Err(internal(e));
+                }
             }
             // The stop a read that failed made for the person (Issue 512).
             if j.verdict == "unavailable"

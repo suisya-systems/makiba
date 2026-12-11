@@ -3705,7 +3705,7 @@ fn workflows(repo: &Path, sha: &str) -> Result<Tree, Reject> {
 /// `Z`) and the one space after it, and a line without one is not read. Only a line that then
 /// starts with `acceptance-check: ` at column 0 is the checker's: an indented line is the output
 /// of a test.
-fn checker_lines(log: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn checker_lines(log: &str) -> impl Iterator<Item = &str> {
     let log = log.strip_prefix('\u{feff}').unwrap_or(log);
     log.split('\n').filter_map(|raw| {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
