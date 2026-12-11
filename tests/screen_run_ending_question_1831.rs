@@ -1,7 +1,7 @@
 //! Issue 1831: a "no" of the person tells a run's ending only when it answered the design or a
-//! question of no kind. A "no" about a name or another matter does not end a run, which then
-//! keeps the words it had. The entries are written as `pending add` records them: `stop_kind` as
-//! the context's `kind`.
+//! plain question. A "no" about a name, a stop line or another matter does not end a run, which
+//! then keeps the words it had. The entry is made by `pending add`; the keys that only makibad
+//! writes are set on its context.
 
 use makiba::base::stub::Stub;
 use makiba::daemon::belt::read_ranges;
@@ -12,8 +12,9 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-/// `ranges[].items[0].ended` of a completed run whose person-answered entry has `context`.
-fn ended_after_a_no(context: Value) -> Value {
+/// `ranges[].items[0].ended` of a completed run after the person's "no" to a question added with
+/// the arguments `asked`, then given the context keys `written`.
+fn ended_after_a_no(asked: Value, written: Value) -> Value {
     let tmp = tempfile::tempdir().unwrap();
     let db = tmp.path().join("state.db");
     let w = StateWriter::open(&db).unwrap();
@@ -53,38 +54,61 @@ fn ended_after_a_no(context: Value) -> Value {
         ..Default::default()
     })
     .unwrap();
-    w.conn()
+    let door = Door::new(w, Arc::new(Stub::new()), "fake".into());
+    let mut args = json!({"action": "add", "task": "r1-1", "question": "This one?"});
+    args.as_object_mut()
+        .unwrap()
+        .extend(asked.as_object().unwrap().clone());
+    door.handle(Some(&secretary), "pending", args, None, true)
+        .unwrap_or_else(|e| panic!("pending add refused: {e:?}"));
+    let w = StateWriter::open(&db).unwrap();
+    let n = w
+        .conn()
         .execute(
-            "INSERT INTO pending (run_id, kind, question, context_json, status, answer,
-                                  answered_by, answered_at)
-             SELECT id, 'question', 'This one?', ?1, 'answered', 'no', 'person',
-                    strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM runs",
-            params![context.to_string()],
+            "UPDATE pending SET status = 'answered', answer = 'no', answered_by = 'person',
+               answered_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+               context_json = json_patch(context_json, ?1)",
+            params![written.to_string()],
         )
         .unwrap();
+    assert_eq!(n, 1);
     let c = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     read_ranges(&c).unwrap()[0]["items"][0]["ended"].clone()
 }
 
 #[test]
 fn only_a_no_to_the_design_or_the_question_reads_as_declined() {
-    for context in [
-        json!({"kind": "design", "stop_line": "decision"}),
-        json!({}),
+    for (asked, written) in [
+        (
+            json!({"stop_kind": "design"}),
+            json!({"stop_line": "decision"}),
+        ),
+        (json!({}), json!({})),
+        (json!({"stop_line": "own"}), json!({})),
     ] {
         assert_eq!(
-            ended_after_a_no(context.clone()),
+            ended_after_a_no(asked.clone(), written.clone()),
             json!("declined"),
-            "{context}"
+            "{asked} {written}"
         );
     }
-    for context in [
-        json!({"kind": "naming", "stop_line": "decision"}),
-        json!({"kind": "scope"}),
-        json!({"kind": "order"}),
-        json!({"kind": "other"}),
-        json!({"stop_line": "auto_mode"}),
+    for (asked, written) in [
+        (json!({"stop_kind": "naming"}), json!({})),
+        (json!({"stop_kind": "scope"}), json!({})),
+        (json!({"stop_kind": "order"}), json!({})),
+        (json!({"stop_kind": "other"}), json!({})),
+        (json!({"stop_line": "budget"}), json!({})),
+        (json!({"stop_line": "tests"}), json!({})),
+        (json!({"stop_line": "gate"}), json!({})),
+        (json!({}), json!({"stop_line": "auto_mode"})),
+        (json!({}), json!({"review_rounds": 8})),
+        (json!({}), json!({"hold": 1})),
+        (json!({}), json!({"by": "makibad"})),
     ] {
-        assert_eq!(ended_after_a_no(context.clone()), Value::Null, "{context}");
+        assert_eq!(
+            ended_after_a_no(asked.clone(), written.clone()),
+            Value::Null,
+            "{asked} {written}"
+        );
     }
 }

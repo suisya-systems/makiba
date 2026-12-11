@@ -5790,26 +5790,25 @@ fn ending(
     let Some((range, repo_url)) = of_range else {
         return Ok(None);
     };
-    // A decide Issue says so in its title.
-    let candidate: Option<String> = c
-        .query_row(
-            "SELECT title FROM range_candidates WHERE range_id = ?1 AND issue = ?2",
-            params![range, issue],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if completed && candidate.as_deref().unwrap_or(title).starts_with("Decide:") {
+    // A decide Issue says so in its title, as the run recorded it at dispatch: a rename since
+    // does not change what the row says.
+    if completed && title.starts_with("Decide:") {
         return Ok(Some("decided"));
     }
     // The newest answer of a question of the run that the person decided, when it is a "no" to
-    // the design or to a question of no kind: a "no" about a name, the scope or the order does not
-    // end a run. `kind` is `pending add`'s `stop_kind`.
+    // the design or to a plain question: a "no" about a name, the scope, the order, a stop line,
+    // review rounds or a hold does not end a run. `kind` is `pending add`'s `stop_kind`,
+    // `asks_line` its `stop_line`.
     let declined: Option<bool> = c
         .query_row(
             "SELECT coalesce(answer = 'no'
                     AND coalesce(json_extract(context_json, '$.kind'), 'design') = 'design'
                     AND coalesce(json_extract(context_json, '$.stop_line'), 'decision')
-                        = 'decision', 0)
+                        = 'decision'
+                    AND coalesce(json_extract(context_json, '$.asks_line'), 'own') = 'own'
+                    AND json_extract(context_json, '$.review_rounds') IS NULL
+                    AND json_extract(context_json, '$.hold') IS NULL
+                    AND json_extract(context_json, '$.by') IS NULL, 0)
              FROM pending
              WHERE run_id = ?1 AND kind = 'question' AND status = 'answered'
                AND coalesce(json_extract(context_json, '$.decided_by'), answered_by) = ?2
