@@ -648,6 +648,7 @@ fn requested(release: Option<&str>, request: &Request) -> Result<(), Failure> {
         ));
     }
     let held = hold(true)?;
+    crate::daemon::crash::arm(&crate::daemon::state_dir());
     let results = crate::daemon::state_dir().join(RESULTS);
     forget_old(&results);
     write_result(&results, id, "running", None, "").map_err(|e| {
@@ -666,6 +667,8 @@ fn requested(release: Option<&str>, request: &Request) -> Result<(), Failure> {
     if let Err(e) = written {
         let _ = writeln!(std::io::stderr(), "cannot write the result: {e}");
     }
+    // The waiting command returns on the result, while this run still holds the lock.
+    crate::daemon::crash::hold("upgrade_result");
     ended.map(|said| say(&said))
 }
 

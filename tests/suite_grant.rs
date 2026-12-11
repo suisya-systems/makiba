@@ -367,17 +367,22 @@ fn hook_comes_to(dir: &Path, command: &str, want: i32) {
 }
 
 /// A stand-in for a running suite: an executable named `cargo-nextest` that sleeps, started with
-/// its working folder `dir`. Killed and reaped when dropped, with the `sleep` it started: a
-/// process of the shell's group that was forked and had not yet run `sleep` kept the name
-/// `cargo-nextest` and the folder for a moment after the shell died (a flake under load).
+/// its working folder `dir`. Killed and reaped when dropped, with its whole process group: a
+/// forked process of the shell that has not run another program keeps the name `cargo-nextest`
+/// and the folder after the shell dies. It was seen for a moment under load (a flake); the script
+/// keeps such a fork for as long as the suite runs, so that a drop that leaves it fails every time.
 struct Running(Child, PathBuf);
 
 impl Running {
     fn start(dir: &Path) -> Running {
         let bin = tempfile::tempdir().unwrap().keep();
         let program = bin.join("cargo-nextest");
-        // Not the last command, so that the shell does not exec it and keeps its name.
-        exe::write(&program, "#!/bin/sh\nsleep 120\ntrue\n");
+        // Neither `sleep` is the last command, so that no shell execs it and loses its name. The
+        // `forked` file is written once the fork is there.
+        exe::write(
+            &program,
+            "#!/bin/sh\n( sleep 120; true ) &\n: > \"$0.forked\"\nsleep 120\ntrue\n",
+        );
         let child = Command::new(&program)
             .args(["nextest", "run"])
             .current_dir(dir)
@@ -387,6 +392,12 @@ impl Running {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        let forked = bin.join("cargo-nextest.forked");
+        let until = Instant::now() + WAIT;
+        while !forked.exists() {
+            assert!(Instant::now() < until, "the stand-in did not fork");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         Running(child, dir.to_path_buf())
     }
 }
