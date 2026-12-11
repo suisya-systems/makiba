@@ -4485,7 +4485,7 @@ fn report_saving(
     // Issue 1908: a done report at a head whose latest CI failed is refused before it is stored.
     if state == "done"
         && role == Role::Worker
-        && let Some(head) = reported_head(text)
+        && let Some((head, _)) = reported_head(w, task, text)
         && let Some((repo, pr)) = failed_ci_at(w, task, head)?
     {
         return Err(refuse(
