@@ -26,6 +26,11 @@ const REF: &str = "repos_acme_shop_git_ref_heads_main";
 const REFS: &str = "repos_acme_shop_git_refs";
 const PULLS: &str = "repos_acme_shop_pulls";
 const URL: &str = "https://github.com/acme/shop/pull/7";
+// Issue 1912: when to land the pull request, and what landing it changes.
+const LAND: &str =
+    "You land it on GitHub, as soon as you have read it: makiba will not merge it or remind you.";
+const TRUST_CHANGE: &str = "Until main has the trust list, every design that waits for approval and every edit of an existing test comes to you. After that, makiba still asks about a design that changes a listed path, and can let some other changes go on without you.";
+const KEY_CHANGE: &str = "If this repository's CI checks the approvals you sign, they can pass it only once main has the key's line.";
 
 struct Shop {
     _tmp: tempfile::TempDir,
@@ -198,6 +203,15 @@ fn field<'a>(call: &'a [String], name: &str) -> Option<&'a str> {
         .map(|w| &w[1][name.len() + 1..])
 }
 
+/// The body the pull request was opened with.
+fn body_of(writes: &[Vec<String>]) -> &str {
+    let opened = writes
+        .iter()
+        .find(|c| c.last().unwrap() == "repos/acme/shop/pulls")
+        .expect("the pull request is opened");
+    field(opened, "body").expect("a body")
+}
+
 fn unbase64(s: &str) -> String {
     const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut bits = 0u32;
@@ -238,7 +252,7 @@ fn a_repository_without_either_gets_one_pull_request_for_both() {
     );
     assert!(
         out.contains(&format!(
-            "3. pull request to acme/shop from branch makiba-setup, opened after the items above: adds {TRUST} (.github/, .claude/, .mcp.json, tests/, web/spec/) and the approval key's line to {SIGNERS}. You land it; makiba never asks for it\n"
+            "3. pull request to acme/shop from branch makiba-setup, opened after the items above: adds {TRUST} (.github/, .claude/, .mcp.json, tests/, web/spec/) and the approval key's line to {SIGNERS}. {LAND} {TRUST_CHANGE} {KEY_CHANGE}\n"
         )),
         "{out}"
     );
@@ -277,6 +291,15 @@ fn a_repository_without_either_gets_one_pull_request_for_both() {
     assert_eq!(last(&writes[3]), "repos/acme/shop/pulls");
     assert_eq!(field(&writes[3], "head"), Some("makiba-setup"));
     assert_eq!(field(&writes[3], "base"), Some("main"));
+    assert_eq!(
+        field(&writes[3], "body"),
+        Some(
+            format!(
+                "makiba setup acme/shop opened this pull request: it adds {TRUST} (.github/, .claude/, .mcp.json, tests/, web/spec/) and the approval key's line to {SIGNERS}.\n\nLand it as soon as you have read it: makiba will not merge it or remind you.\n\n{TRUST_CHANGE} {KEY_CHANGE}"
+            )
+            .as_str()
+        )
+    );
     // No GitHub new-file link is printed any more.
     assert!(!out.contains("github.com/acme/shop/new/"), "{out}");
 }
@@ -320,7 +343,7 @@ fn a_signers_file_without_the_line_gets_it_added() {
     assert!(out.contains("Proposed on yes:\n"), "{out}");
     assert!(
         out.contains(&format!(
-            "1. pull request to acme/shop from branch makiba-setup: adds the approval key's line to {SIGNERS}. You land it; makiba never asks for it\n"
+            "1. pull request to acme/shop from branch makiba-setup: adds the approval key's line to {SIGNERS}. {LAND} {KEY_CHANGE}\n"
         )),
         "{out}"
     );
@@ -340,6 +363,11 @@ fn a_signers_file_without_the_line_gets_it_added() {
         format!("other line\n{LINE}\n")
     );
     assert!(!writes.iter().any(|c| c.last().unwrap().ends_with(TRUST)));
+    let body = body_of(&writes);
+    assert!(
+        body.ends_with(&format!("remind you.\n\n{KEY_CHANGE}")),
+        "{body}"
+    );
 
     // The item alone, failing: no words of other items applied.
     let shop = Shop::registered(&["README.md", TRUST]);
@@ -403,7 +431,7 @@ fn no_approval_key_offers_the_trust_list_and_says_why() {
     assert_eq!(r, Ok(()), "{out}");
     assert!(
         out.contains(&format!(
-            "1. pull request to acme/shop from branch makiba-setup: adds {TRUST} (.github/, .claude/, .mcp.json). You land it"
+            "1. pull request to acme/shop from branch makiba-setup: adds {TRUST} (.github/, .claude/, .mcp.json). {LAND} {TRUST_CHANGE}\n"
         )),
         "{out}"
     );
@@ -414,6 +442,11 @@ fn no_approval_key_offers_the_trust_list_and_says_why() {
     let writes = shop.writes();
     assert!(writes.iter().any(|c| c.last().unwrap().ends_with(TRUST)));
     assert!(!writes.iter().any(|c| c.last().unwrap().ends_with(SIGNERS)));
+    let body = body_of(&writes);
+    assert!(
+        body.ends_with(&format!("remind you.\n\n{TRUST_CHANGE}")),
+        "{body}"
+    );
 }
 
 /// A failure after the other items are applied leaves them applied and says so.
@@ -439,4 +472,43 @@ fn a_failure_of_the_pull_request_leaves_the_rest_applied() {
             .iter()
             .any(|c| c.last().unwrap().ends_with(PULLS))
     );
+}
+
+/// Issue 1912: the list of a kept read says when to land and what landing changes too.
+#[test]
+fn a_kept_read_says_when_to_land_and_what_changes() {
+    let shop = Shop::registered(&["README.md"]);
+    let proposal = json!({"action": "propose", "repo": "acme/shop", "slug": "shop",
+        "register": false, "ci_reported": false, "add_owner": false, "owners_read": "",
+        "hosts_read": "", "hosts": [], "notes": [], "branch": "main", "commit": "base-sha",
+        "pull": {"trust_list": [".github/"], "signers": null, "line": "unknown"}});
+    let mut door = |verb: &str, args: Value| {
+        shop.door
+            .handle(Some(&shop.person), verb, args, None, false)
+            .map_err(|e| (e.kind, e.message))
+    };
+    let read = door("setup", proposal).unwrap()["read"].as_i64().unwrap();
+    let mut out = Vec::new();
+    let r = setup::apply_read_offering(
+        "acme/shop",
+        "shop",
+        read,
+        false,
+        &shop.gh.display().to_string(),
+        &Offer {
+            signer: Ok(LINE.to_string()),
+        },
+        &mut door,
+        &mut "n\n".as_bytes(),
+        &mut out,
+    );
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(r, Ok(()), "{out}");
+    assert!(
+        out.contains(&format!(
+            "1. pull request to acme/shop from branch makiba-setup: adds {TRUST} (.github/) and the approval key's line to {SIGNERS} if it is not there yet. {LAND} {TRUST_CHANGE} {KEY_CHANGE}\n"
+        )),
+        "{out}"
+    );
+    assert!(shop.writes().is_empty(), "{out}");
 }
