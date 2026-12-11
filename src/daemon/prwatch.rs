@@ -716,9 +716,7 @@ fn name_list(names: &[&str]) -> String {
 
 /// What a failed result's notice carries of its failed checks, starting with a blank line: for
 /// each failed GitHub Actions job (at most `MAX_JOBS`), its failed step's log as it was read; for
-/// any other failed check, one line naming it. `None`: cancelled. The poller calls
-/// `failure_excerpt_within`; this is its budget of today, which the unit tests read.
-#[cfg(test)]
+/// any other failed check, one line naming it, within `EXCERPT_CHARS`. `None`: cancelled.
 fn failure_excerpt(gh: &str, repo: &str, entries: &[Value], cancel: &AtomicBool) -> Option<String> {
     failure_excerpt_within(gh, repo, entries, cancel, EXCERPT_CHARS)
 }
@@ -1698,17 +1696,23 @@ impl PrWatch {
                         }
                         _ => None,
                     };
-                    let budget = EXCERPT_CHARS.saturating_sub(
-                        acceptance_lines
-                            .as_deref()
-                            .map_or(0, |l| acceptance_sentence(l).chars().count()),
-                    );
                     // The failed jobs' logs, read here and never on the loop's thread (Issue 327).
                     let excerpt = match &outcome {
                         Outcome::Concluded(s, _) if s.status == "failed" => {
                             let read =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    failure_excerpt_within(&gh, &repo, &seen, &cancel, budget)
+                                    match acceptance_lines.as_deref() {
+                                        None => failure_excerpt(&gh, &repo, &seen, &cancel),
+                                        Some(l) => failure_excerpt_within(
+                                            &gh,
+                                            &repo,
+                                            &seen,
+                                            &cancel,
+                                            EXCERPT_CHARS.saturating_sub(
+                                                acceptance_sentence(l).chars().count(),
+                                            ),
+                                        ),
+                                    }
                                 }));
                             match read {
                                 Ok(Some(text)) => Some(text),
