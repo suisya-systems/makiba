@@ -753,6 +753,10 @@ pub enum Command {
         replaces: Option<i64>,
         #[arg(long)]
         reason: Option<String>,
+        /// end only: end the range only while it is still proposed; otherwise refuse and change
+        /// nothing.
+        #[arg(long)]
+        if_proposed: bool,
         /// approve or resume without asking (the draft and its read, or what a resume replaces,
         /// are still printed).
         #[arg(long)]
@@ -905,10 +909,17 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
             brief_head_file,
             replaces,
             reason,
+            if_proposed,
             yes: _,
             read: shown_read,
             mode: shown_mode,
         } => {
+            // Issue 1933: the condition travels as an action of its own (belt::range).
+            let action = if if_proposed && action == "end" {
+                "end_proposed".to_string()
+            } else {
+                action
+            };
             let mut args = json!({"action": action});
             if design_ahead {
                 args["design_ahead"] = true.into();

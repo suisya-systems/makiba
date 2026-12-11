@@ -1574,7 +1574,7 @@ pub const VERBS: &[VerbSpec] = &[
     VerbSpec {
         verb: Verb::Range,
         forms: &[
-            "propose|approve|pause|resume|end|skip [<range id>] [<issue>] [--project <slug>] [--issues <n,n>] [--takes <t>] [--at-once <n>] [--budget-tasks <n>] [--budget-hours <h>] [--budget-fixes <n>] [--follow-ups inside|ask] [--design-ahead] [--design-first] [--model <m>] [--lane <lane>] [--brief-head-file <f>] [--replaces <range id>] [--reason <r>] [--yes] [--read <read id>] [--mode human|acceptance]",
+            "propose|approve|pause|resume|end|skip [<range id>] [<issue>] [--project <slug>] [--issues <n,n>] [--takes <t>] [--at-once <n>] [--budget-tasks <n>] [--budget-hours <h>] [--budget-fixes <n>] [--follow-ups inside|ask] [--design-ahead] [--design-first] [--model <m>] [--lane <lane>] [--brief-head-file <f>] [--replaces <range id>] [--reason <r>] [--if-proposed] [--yes] [--read <read id>] [--mode human|acceptance]",
         ],
         roles: ONLY_SECRETARY,
         tool: true,
