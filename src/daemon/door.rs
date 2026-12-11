@@ -8793,7 +8793,8 @@ impl Door {
                 allow = false;
                 verdict = "review_missing".into();
                 reason = format!(
-                    "{line}; an unreviewed head is not merged under either merge_approval_mode: have the worker run a diff review round at this head (a head no diff round has read gets one round even past the allowance) ({reason})"
+                    "{line}; an unreviewed head is not merged under either merge_approval_mode: have the worker run a diff review round at this head ({}) ({reason})",
+                    unread_round_rule()
                 );
             } else if allow && bad && mode == "acceptance" {
                 allow = false;
@@ -9297,8 +9298,8 @@ impl Door {
                     &format!(
                         "The merge gate refused {repo}#{pr} at {head} only because no diff round \
                          has read that head. Run one diff round at this head with the review \
-                         tool (a head no diff round has read gets one round even past the \
-                         allowance), then report done."
+                         tool ({}), then report done.",
+                        unread_round_rule()
                     ),
                 ) {
                     Ok(told) => told,
@@ -13060,6 +13061,18 @@ fn rounds_used(w: &StateWriter, task: &str, mode: &str) -> rusqlite::Result<i64>
            AND COALESCE(json_extract(payload_json, '$.mode'), 'diff') = ?2",
         params![task, mode],
         |r| r.get(0),
+    )
+}
+
+/// Issue 1936: when a head no diff round has read gets its round past the allowance, as the
+/// review admission below decides it (Issue 1029, capped at `DIFF_CAP` by Issue 1394). The merge
+/// gate's `review_missing` refusal and makibad's notice to the worker both say it.
+fn unread_round_rule() -> String {
+    format!(
+        "a head no diff round has read gets one round even past the allowance, while the task has \
+         had fewer than {} diff rounds; past that only an allowance the person said yes to lets \
+         it run",
+        super::review::DIFF_CAP
     )
 }
 
