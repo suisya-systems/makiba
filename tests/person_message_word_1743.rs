@@ -131,6 +131,7 @@ impl Org {
         let clock = Arc::clone(&ahead);
         let delivery = Delivery::new(Box::new(Recording(Arc::clone(&pushes))))
             .with_window(Duration::from_secs(600))
+            .with_pass_budget(Duration::MAX)
             .with_clock(Box::new(move || SystemTime::now() + *clock.lock().unwrap()));
         Org {
             _tmp: tmp,

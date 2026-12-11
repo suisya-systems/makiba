@@ -102,6 +102,7 @@ struct InFlight {
 pub struct Delivery {
     channel: Box<dyn Channel>,
     window: Duration,
+    budget: Duration,
     waiting: HashMap<String, InFlight>,
     /// The other messages of a recipient's waiting push (Issue 1555): its turn start confirms
     /// them too. Lost on a restart, as `waiting` is.
@@ -148,6 +149,7 @@ impl Delivery {
         Delivery {
             channel,
             window: CONFIRM_WINDOW,
+            budget: PASS_BUDGET,
             waiting: HashMap::new(),
             carried: HashMap::new(),
             retry_at: HashMap::new(),
@@ -173,6 +175,12 @@ impl Delivery {
 
     pub fn with_window(mut self, window: Duration) -> Delivery {
         self.window = window;
+        self
+    }
+
+    /// How long one pass may spend pushing; a test that asserts a whole pass sets its own.
+    pub fn with_pass_budget(mut self, budget: Duration) -> Delivery {
+        self.budget = budget;
         self
     }
 
@@ -217,7 +225,7 @@ impl Delivery {
         // The messages that already went with an earlier push of this pass.
         let mut gone = HashSet::new();
         for m in &due {
-            if now.elapsed() > PASS_BUDGET {
+            if now.elapsed() > self.budget {
                 break;
             }
             if m.waits
