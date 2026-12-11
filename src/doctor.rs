@@ -121,10 +121,18 @@ pub(crate) fn problems() -> Vec<Problem> {
     if crate::daemon::run_repo::git_new_enough(&git) != Some(true) {
         found.push(Problem::Git(git));
     }
-    match run(
+    let auth = run(
         &gh::program(),
         &["auth", "status", "--hostname", "github.com"],
-    ) {
+    );
+    if !matches!(auth, Err(GhError::Missing))
+        && let Ok(said) = run(&gh::program(), &["--version"])
+        && crate::prereq::gh_new_enough(&said) == Some(false)
+    {
+        let first = said.lines().next().unwrap_or_default();
+        found.push(Problem::GhOld(first.to_string()));
+    }
+    match auth {
         Err(GhError::Missing) => found.push(Problem::GhMissing),
         Err(_) => found.push(Problem::GhLogin),
         Ok(_) => {}
@@ -170,7 +178,9 @@ pub(crate) fn problems() -> Vec<Problem> {
 fn requirements(r: &mut Report) {
     let want = ("want", crate::agents::version::SUPPORTED.to_string());
     let url = ("url", PAGE.to_string());
-    for p in problems() {
+    let found = problems();
+    let gh_old = found.iter().any(|p| matches!(p, Problem::GhOld(_)));
+    for p in found {
         match p {
             Problem::ClaudeMissing => r.wrong("claude_missing", "claude_missing", &[]),
             Problem::ClaudeVersion(found) => r.wrong(
@@ -184,6 +194,13 @@ fn requirements(r: &mut Report) {
                 r.wrong("git", "git", &vals);
             }
             Problem::GhMissing => r.wrong("gh_missing", "gh_missing", &[]),
+            Problem::GhOld(found) => {
+                let (a, b) = crate::prereq::GH_LOWEST;
+                let vals = [("want", format!("{a}.{b}")), ("found", found)];
+                r.wrong("gh_old", "gh_old", &vals);
+            }
+            // The old gh is the item to mend; its line is followed by the login.
+            Problem::GhLogin if gh_old => {}
             Problem::GhLogin => r.wrong("gh_login", "gh_login", &[]),
             Problem::Programs(names) => r.wrong("programs", "programs", &[("x", names.join(", "))]),
             Problem::Sandbox(names) => {

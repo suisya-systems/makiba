@@ -9,6 +9,8 @@ git	git {want} 以降が必要です。今の状態: {found}
 git.fix	新しい git をインストールしてください。
 gh_missing	GitHub CLI（gh コマンド）が見つかりません。
 gh_missing.fix	インストールしてから、次を実行してください: gh auth login
+gh_old	GitHub CLI（gh コマンド）が古いため、ログインに失敗することがあります。{want} 以降が必要です。今の状態: {found}
+gh_old.fix	makiba up が表示する行で更新してください。ログインしていなければ、続けて次を実行してください: gh auth login
 gh_login	GitHub CLI がログインしていないか、GitHub に接続できません。
 gh_login.fix	ネットワークに問題がなければ、次を実行してください: gh auth login
 programs	見つからないプログラム: {x}

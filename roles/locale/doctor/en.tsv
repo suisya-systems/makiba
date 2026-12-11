@@ -9,6 +9,8 @@ git	git {want} or newer is needed. Found: {found}
 git.fix	Install a newer git.
 gh_missing	The GitHub CLI (the command gh) was not found.
 gh_missing.fix	Install it, then run: gh auth login
+gh_old	The GitHub CLI (the command gh) is too old, so its login can fail: {want} or newer is needed. Found: {found}
+gh_old.fix	Update it with the line makiba up prints. If it is not logged in, then run: gh auth login
 gh_login	The GitHub CLI is not logged in, or GitHub cannot be reached.
 gh_login.fix	If your network works, run: gh auth login
 programs	Programs not found: {x}
