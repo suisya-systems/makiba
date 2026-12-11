@@ -2235,7 +2235,14 @@ fn record_result(
                 gate_event: None,
                 after_prs: &[],
             };
-            super::belt::hand_alone(w, &h, &[])?;
+            // Issue 1938: the notice names the person's merge orders not yet landed, as the
+            // gate's request does.
+            let ordered: Vec<String> = super::gate::person_orders(w.conn(), &d.repo, d.pr)?
+                .iter()
+                .filter(|o| !o.landed)
+                .map(super::gate::After::named)
+                .collect();
+            super::belt::hand_alone(w, &h, &ordered)?;
         }
         Ok(())
     })
