@@ -210,6 +210,28 @@ pub(crate) fn check_git() -> Result<(), Failure> {
     }
 }
 
+/// Issue 1919: `makibad` needs a place for its door (`$MAKIBA_DOOR`, else under
+/// `$XDG_RUNTIME_DIR`; an empty value counts as unset). Without one, `makiba <verb>` is refused
+/// here, before the base is started or stopped: a start that only `makibad` then refuses leaves
+/// the base running where a later shell with the variable set does not look.
+pub(crate) fn check_door_place(verb: &str) -> Result<(), Failure> {
+    let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    if set("XDG_RUNTIME_DIR") || set("MAKIBA_DOOR") {
+        return Ok(());
+    }
+    Err((
+        ErrorKind::Denied,
+        format!(
+            "neither XDG_RUNTIME_DIR nor MAKIBA_DOOR is set, so makibad would have no place for \
+             its door; the base and makibad were not started. Add these two lines to your \
+             shell's login profile, then open a new login shell and run makiba {verb} again \
+             from there: {} and {}",
+            crate::prereq::EXPORT_LINE,
+            crate::prereq::MKDIR_LINE
+        ),
+    ))
+}
+
 /// Whether a `makibad` holds the lock of the state folder `dir`.
 pub(crate) fn daemon_running(dir: &Path) -> Result<bool, Failure> {
     let path = dir.join("makibad.lock");
@@ -544,6 +566,7 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
     }
     check_claude()?;
     check_git()?;
+    check_door_place("up")?;
     // Issue 1459: said, not refused: Claude Code's settings may name the programs' paths.
     if let Some(line) = crate::agents::sandbox_missing() {
         println!("{line}");
