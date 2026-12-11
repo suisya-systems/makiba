@@ -92,6 +92,20 @@ fn install(programs: &[&str]) -> String {
     }
 }
 
+/// The line that installs gh on this host (Issue 1910): its own, not the distribution's package
+/// everywhere.
+fn gh_install() -> &'static str {
+    match family().1 {
+        "ubuntu" | "debian" => {
+            "sudo apt-get update && sudo apt-get install -y ca-certificates wget && sudo mkdir -p -m 755 /etc/apt/keyrings /etc/apt/sources.list.d && k=$(mktemp) && wget -nv -O \"$k\" https://cli.github.com/packages/githubcli-archive-keyring.gpg && sudo install -m 644 \"$k\" /etc/apt/keyrings/githubcli-archive-keyring.gpg && rm -f \"$k\" && echo \"deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main\" | sudo tee /etc/apt/sources.list.d/github-cli.list >/dev/null && sudo chmod 644 /etc/apt/sources.list.d/github-cli.list && sudo apt-get update && sudo apt-get install -y gh"
+        }
+        "fedora" => "sudo dnf install -y gh && sudo dnf upgrade -y --refresh gh",
+        "arch" => "sudo pacman -Syu --needed github-cli",
+        "mac" => "brew install gh",
+        _ => "install gh with your system's package manager",
+    }
+}
+
 /// A host of the test's own: `bin` (the whole `PATH`), `home`, and the config and state folders.
 struct Host {
     root: PathBuf,
@@ -198,7 +212,7 @@ fn every_missing_program_is_listed_once_with_its_install_line_and_nothing_is_wri
         "- Claude Code (the command claude) is not installed: curl -fsSL https://claude.ai/install.sh | bash".to_string(),
         format!(
             "- the GitHub CLI (the command gh) is not installed: {}, then gh auth login",
-            install(&["gh"])
+            gh_install()
         ),
         format!(
             "- programs not found: {}: {}",
