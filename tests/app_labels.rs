@@ -234,6 +234,8 @@ fn up(root: &Path, session: &str) -> Output {
         .env("MAKIBA_DOOR", "none")
         .env("MAKIBA_PORT", "0")
         .env("MAKIBA_BASE_SESSION", session)
+        // A WSL shell: only there `up` prints the app line (Issue 1913).
+        .env("WSL_DISTRO_NAME", "Ubuntu")
         .output()
         .unwrap()
 }

@@ -513,7 +513,7 @@ fn another_shell_gets_no_offer() {
         assert!(!out.asked(), "{shell}: {}", out.text());
         assert!(
             out.stdout
-                .contains("- XDG_RUNTIME_DIR is not set: add these two lines to your shell's login profile, then open a new shell:"),
+                .contains("- XDG_RUNTIME_DIR is not set: add these two lines to your shell's login profile, then open a new shell and run makiba up again from there:"),
             "{}",
             out.text()
         );
