@@ -46,6 +46,8 @@ makiba also has a screen for you: [makiba-screen](https://github.com/suisya-syst
 - a task's history, and each project's phase and the landings you have not seen;
 - the secretary, with a panel under the screen that shows its terminal.
 
+![The screen on made-up data: counts at the top; projects and views on the left; two questions, a range waiting for approval and the tasks of a range in the middle; Issues ready to start on the right](https://raw.githubusercontent.com/suisya-systems/makiba-screen/main/docs/screenshot/screen.png)
+
 It acts only on your press. You can then answer a pending entry yes or no, with a note if you like; approve a proposed range or a pending merge, by typing its id; register a proposed repository (section 4); ask the secretary to look, to discuss, to change a range or to start an Issue; resume a paused range; restart makiba or update it to the latest release; and mark a project's landings as seen. For a merge you do by hand, it opens the pull request's page on GitHub.
 
 Its README holds the install steps. They have been tried for herdr-app on Windows with makiba in WSL. The steps for Linux and macOS have not been tried on a real host, and how to set up the conversation panel there is not established. The rest of this page does not need the screen: it gives the commands for your shell.
