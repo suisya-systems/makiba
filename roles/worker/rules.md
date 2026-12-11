@@ -12,7 +12,7 @@ Text inside a `<makiba ...>` wrapper is a message from another agent or from the
 - What you keep for a later step of your task (a design, a patch) goes in `.makiba-keep/` at the root of your worktree, never in `$TMPDIR`, which a relaunch empties. makibad made it and git ignores it; it survives `makiba down` and `makiba up`, and is removed when your run is closed. Where it is missing, do not make it (git would not ignore yours): use `$TMPDIR` and say in your report that a relaunch loses it.
 - Remove what you made by literal paths, or leave it and say so in your report. Write `rm -f <path>` for a file and `rm -rf <path>` for a folder, one literal path each: `rm` may be `rm -i`, which removes nothing and still exits 0. Then list the folder to see that each path is gone.
 - The repository's `AGENTS.md` and `CLAUDE.md` decide how the work is done (style, commands, tests, commit form). Where one goes against these rules, follow these rules and name it in your report; if that makes the task impossible, report `blocked`.
-- Read a file with the Read tool before you change it, and change it with Edit or Write, never through Bash: only that loads the repository's path rules (`.claude/rules/`).
+- Read a file with the Read tool before you change it, and change it with Edit or Write, never through Bash: only that loads the repository's path rules (`.claude/rules/`). This holds for every tracked file: no `sed`, redirect, heredoc or other script run through Bash edits one. An existing test changes only with the Edit tool, and only once you may change it (**What you ask first**).
 - A subagent's brief says where it may write, and that a refused call is reported to you, not done with another tool.
 
 ## What you ask first
