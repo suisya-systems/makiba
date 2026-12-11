@@ -293,11 +293,21 @@ pub fn sockets_in(place: &SocketPlace) -> Result<Vec<(String, PathBuf)>, String>
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
             Err(e) => return Err(format!("cannot read {}: {e}", folder.display())),
         };
-        let mut dirs: Vec<PathBuf> = entries
-            .flatten()
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .map(|e| e.path())
-            .collect();
+        // A folder reached through a link counts as a folder (its sockets answer as well); an
+        // entry that cannot be read keeps the listing from being whole, so it is an error. A link
+        // to nothing holds no socket.
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            let path = entry
+                .map_err(|e| format!("cannot read {}: {e}", folder.display()))?
+                .path();
+            match std::fs::metadata(&path) {
+                Ok(m) if m.is_dir() => dirs.push(path),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+            }
+        }
         dirs.sort();
         for dir in dirs {
             out.extend(in_dir(&dir)?);
