@@ -1155,12 +1155,46 @@ pub(super) fn after_lines(record: &Value) -> Vec<Vec<String>> {
         items.push(vec![ruleset_line(branch)]);
     }
     if let Some(adds) = pull_adds(record) {
+        let pull = &record["pull"];
         items.push(vec![format!(
-            "pull request to {} from branch {SETUP_BRANCH}: adds {adds}. You land it; makiba never asks for it",
-            text(record, "repo")
+            "pull request to {} from branch {SETUP_BRANCH}: adds {adds}. {LAND_IT} {}",
+            text(record, "repo"),
+            landing_changes(
+                branch,
+                pull["trust_list"].is_array(),
+                matches!(text(pull, "line"), "missing" | "unknown")
+            )
         )]);
     }
     items
+}
+
+/// Issue 1912: who lands the pull request and when, as the lists say it.
+const LAND_IT: &str =
+    "You land it on GitHub, as soon as you have read it: makiba will not merge it or remind you.";
+
+/// Issue 1912: what landing the pull request into `branch` changes, for the trust list and the
+/// approval key's line, each only when the pull request adds it.
+fn landing_changes(branch: &str, trust_list: bool, line: bool) -> String {
+    let branch = shown(branch);
+    let mut said = Vec::new();
+    if trust_list {
+        said.push(format!(
+            "Until {branch} has the trust list, every design that waits for approval and every edit of an existing test comes to you. After that, makiba still asks about a design that changes a listed path, and can let some other changes go on without you."
+        ));
+    }
+    if line {
+        said.push(format!(
+            "If this repository's CI checks the approvals you sign, they can pass it only once {branch} has the key's line."
+        ));
+    }
+    said.join(" ")
+}
+
+/// [`landing_changes`] of the files a pull request writes.
+fn files_change(branch: &str, files: &[PullFile]) -> String {
+    let has = |path| files.iter().any(|f| f.path == path);
+    landing_changes(branch, has(TRUST_FILE), has(SIGNERS_FILE))
 }
 
 /// What the kept pull request adds, in words; None when the record holds none.
@@ -1804,7 +1838,8 @@ fn write_and_open(
         .collect::<Vec<_>>()
         .join(" and ");
     let body = format!(
-        "makiba setup {repo} opened this pull request: it adds {words}.\n\nmakiba never merges it and never asks for it: land it when you want it."
+        "makiba setup {repo} opened this pull request: it adds {words}.\n\nLand it as soon as you have read it: makiba will not merge it or remind you.\n\n{}",
+        files_change(branch, files)
     );
     api(&[
         "api",
@@ -1909,7 +1944,8 @@ pub fn run_offering(
             ""
         };
         all.push(vec![format!(
-            "pull request to {repo} from branch {SETUP_BRANCH}{after}: adds {adds}. You land it; makiba never asks for it"
+            "pull request to {repo} from branch {SETUP_BRANCH}{after}: adds {adds}. {LAND_IT} {}",
+            files_change(&branch, &pull)
         )]);
     }
     match (n, e, pull.is_empty()) {
