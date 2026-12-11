@@ -54,8 +54,7 @@ pub use app::app_register_command;
 /// the pinned release (Issue 382): the versions, the file and pid of the process serving the
 /// socket (Linux), and the way out, naming makiba by `exe`.
 pub fn started_other_version(session: &str, found: &str, exe: &str) -> String {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    let server = herdr::server_process(&herdr::socket_path(runtime.as_deref(), session));
+    let server = herdr::server_process(&session_socket(session));
     herdr::started_other_version(session, found, exe, server)
 }
 
@@ -177,27 +176,71 @@ pub fn program_found() -> bool {
 
 /// The real base of `session`, which `Base::start` can start (`makiba up`).
 pub fn connect_session_for_start(session: &str, timeout: Duration) -> Box<dyn Base> {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    let socket = herdr::socket_path(runtime.as_deref(), session);
+    let socket = session_socket(session);
     Box::new(herdr::Herdr::new(socket, timeout).for_session(session))
 }
 
 /// As `connect_as`, for the real base of `session`.
 pub fn connect_session_as(session: &str, timeout: Duration, org: &str) -> Box<dyn Base> {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    connect_as(
-        &herdr::socket_path(runtime.as_deref(), session),
-        timeout,
-        org,
-    )
+    connect_as(&session_socket(session), timeout, org)
 }
 
 /// What a role must not reach on the real base (spec section 6.2): its commands, its socket folder
 /// and its folders, with the configuration folder `makiba up` gives it (`cli::base_config_home`). The real base's `Base::worker_denies` returns the same; the hook
 /// `makiba hook deny-base` and the role settings are checked against it.
 pub fn worker_denies() -> BaseDenies {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    herdr::denies(runtime.as_deref(), &crate::cli::base_config_home())
+    denies_in(&socket_place(), &crate::cli::base_config_home())
+}
+
+pub use herdr::SocketPlace;
+
+/// The place of the base's sockets for these values of `XDG_RUNTIME_DIR`, `XDG_STATE_HOME` and
+/// `HOME` (Issue 1926): an empty value counts as not set, as the base reads it.
+pub fn socket_place_of(
+    runtime: Option<&std::ffi::OsStr>,
+    state_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> SocketPlace {
+    let runtime = runtime.filter(|v| !v.is_empty()).map(PathBuf::from);
+    SocketPlace::of(
+        runtime.as_deref(),
+        state_home_of(state_home, home).as_deref(),
+    )
+}
+
+/// The base's state home: `XDG_STATE_HOME`, else `$HOME/.local/state`; `None` when neither is set.
+fn state_home_of(
+    state_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    state_home
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            home.filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local/state"))
+        })
+}
+
+/// The place of the base's sockets for this process's environment.
+pub fn socket_place() -> SocketPlace {
+    let var = std::env::var_os;
+    socket_place_of(
+        var("XDG_RUNTIME_DIR").as_deref(),
+        var("XDG_STATE_HOME").as_deref(),
+        var("HOME").as_deref(),
+    )
+}
+
+/// The socket of `session` at `place`.
+pub fn session_socket_in(place: &SocketPlace, session: &str) -> PathBuf {
+    place.socket(session)
+}
+
+/// What a role must not reach on the real base whose sockets are at `place`, with the
+/// configuration folder `config_home` (`worker_denies`).
+pub fn denies_in(place: &SocketPlace, config_home: &Path) -> BaseDenies {
+    herdr::denies(place, config_home)
 }
 
 /// The folder the base keeps the files attached to the terminals of `session` in, one folder per
@@ -208,14 +251,10 @@ pub fn attachments_root(session: &str) -> Option<PathBuf> {
     if !is_plain_name(session) {
         return None;
     }
-    let home = std::env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".local/state"))
-        })?;
+    let home = state_home_of(
+        std::env::var_os("XDG_STATE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )?;
     Some(herdr::attachments_root(&home, session))
 }
 
@@ -225,21 +264,51 @@ pub fn is_plain_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('.') && !name.contains('/') && !name.contains('\0')
 }
 
-/// The names of the sockets in the base's socket folder (`$XDG_RUNTIME_DIR/herdr-core/`), as
-/// `<name>.sock`, sorted: every organization's base on this machine, a stopped one's left socket
-/// included, and the sockets the base keeps there for itself (its holders'). A name is no proof
-/// of a session: what answers at the socket is (Issue 672). No folder: none.
-pub fn sessions() -> Result<Vec<String>, String> {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    let socket = herdr::socket_path(runtime.as_deref(), "x");
-    let dir = socket.parent().unwrap_or(Path::new("/"));
-    sessions_in(dir)
+/// The sockets at the base's socket place (`socket_place`), each as its name (`<name>.sock`) and
+/// its path: every organization's base on this machine, a stopped one's left socket included,
+/// and the sockets the base keeps there for itself (its holders'). A name is no proof of a
+/// session: what answers at the socket is (Issue 672). No folder: none.
+pub fn sessions() -> Result<Vec<(String, PathBuf)>, String> {
+    sockets_in(&socket_place())
 }
 
-/// The socket of `session`: `$XDG_RUNTIME_DIR/herdr-core/<session>.sock`.
+/// The sockets at `place` (`sessions`), sorted by folder, then by name. In the runtime layout the
+/// sockets of the folder; in the state layout (Issue 1926) those of the folder and of each folder
+/// in it, where a session's socket and its holders' are.
+pub fn sockets_in(place: &SocketPlace) -> Result<Vec<(String, PathBuf)>, String> {
+    let folder = place.folder();
+    let in_dir = |dir: &Path| -> Result<Vec<(String, PathBuf)>, String> {
+        Ok(sessions_in(dir)?
+            .into_iter()
+            .map(|n| {
+                let path = dir.join(format!("{n}.sock"));
+                (n, path)
+            })
+            .collect())
+    };
+    let mut out = in_dir(folder)?;
+    if let SocketPlace::State(_) = place {
+        let entries = match std::fs::read_dir(folder) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(format!("cannot read {}: {e}", folder.display())),
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            out.extend(in_dir(&dir)?);
+        }
+    }
+    Ok(out)
+}
+
+/// The socket of `session` at the base's socket place (`socket_place`).
 pub fn session_socket(session: &str) -> PathBuf {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    herdr::socket_path(runtime.as_deref(), session)
+    session_socket_in(&socket_place(), session)
 }
 
 /// The process serving the Unix socket `socket`, by its pid (`SO_PEERCRED`, Linux only; nothing
@@ -290,10 +359,9 @@ fn sessions_in(dir: &Path) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// The real base of `session`, at `$XDG_RUNTIME_DIR/herdr-core/<session>.sock`.
+/// The real base of `session`, at its socket (`session_socket`).
 pub fn connect_session(session: &str, timeout: Duration) -> Box<dyn Base> {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    connect(&herdr::socket_path(runtime.as_deref(), session), timeout)
+    connect(&session_socket(session), timeout)
 }
 
 /// The base's own account of an error (spec section 6.1).
