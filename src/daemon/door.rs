@@ -316,7 +316,10 @@ fn operator_refusal(w: &StateWriter, v: Verb, args: &Value) -> rusqlite::Result<
         | Verb::Peek
         | Verb::Events
         | Verb::Gate => true,
-        Verb::Range => matches!(action, Some("propose" | "pause" | "end" | "skip")),
+        Verb::Range => matches!(
+            action,
+            Some("propose" | "pause" | "end" | "end_proposed" | "skip")
+        ),
         Verb::Merge => matches!(action, Some("hold" | "lift")),
         _ => false,
     };

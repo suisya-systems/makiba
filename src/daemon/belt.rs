@@ -373,10 +373,19 @@ pub(super) fn range(w: &StateWriter, actor: &str, role: Role, args: &Value) -> R
         "approve" => approve(w, actor, args),
         "resume" => move_status(w, actor, args, "paused", "active", "range_resumed"),
         "pause" => move_status(w, actor, args, "active", "paused", "range_paused"),
-        "end" => {
+        // Issue 1933: `end_proposed` is `range end --if-proposed`, an action of its own so that a
+        // makibad that does not know the condition refuses it instead of ending the range.
+        "end" | "end_proposed" => {
             let g = load(w, int_arg(args, "id")?)?;
             if g.status == "ended" {
                 return Err(conflict(format!("range {} has ended already", g.id)));
+            }
+            // Read in the verb's transaction, which the end commits with.
+            if action == "end_proposed" && g.status != "proposed" {
+                return Err(conflict(format!(
+                    "range {} is {}, not proposed; it was not ended",
+                    g.id, g.status
+                )));
             }
             // Issue 1209: the operator's end is recorded as the operator's, apart from the
             // person's own; both come with the person's role.
@@ -464,7 +473,7 @@ fn person_told(w: &StateWriter, actor: &str, action: &str, args: &Value, r: &Val
             "{who} paused range {id} of project {slug}{reason}. Nothing new goes in; work already running goes on."
         ),
         // The end's one notice is `end_told`'s, which names what still runs (Issue 665).
-        "end" => return Ok(()),
+        "end" | "end_proposed" => return Ok(()),
         "skip" => format!(
             "{who} skipped #{} in range {id} of project {slug}{reason}.",
             r["issue"]
