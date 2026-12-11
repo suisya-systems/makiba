@@ -18,6 +18,7 @@
 use crate::daemon::language;
 use crate::daemon::prwatch::parse_time;
 use crate::daemon::settings::{self, Kind, Loosens, Setting};
+use crate::shell::quote;
 pub use crate::words::Words;
 use serde_json::{Map, Value, json};
 use std::cmp::Reverse;
@@ -98,11 +99,6 @@ fn repo_ok(r: &str) -> bool {
         Some((o, name)) => word_ok(o, &['.', '_', '-']) && word_ok(name, &['.', '_', '-']),
         None => false,
     }
-}
-
-/// One shell word: single-quoted, `'` written as `'\''`.
-fn quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 fn send_line(sentence: &str) -> String {

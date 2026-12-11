@@ -401,8 +401,9 @@ fn other_version(session: &str, found: &str) -> Failure {
             let exe = std::env::current_exe()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|_| "makiba".into());
+            let run = crate::shell::word(&exe);
             format!(
-                "{head}, this makiba pins {pinned}. To take {pinned}: `{exe} base upgrade` (it asks \
+                "{head}, this makiba pins {pinned}. To take {pinned}: `{run} base upgrade` (it asks \
                  before ending the base's terminals)"
             )
         }
@@ -540,15 +541,18 @@ fn judged(
                 ),
             ))
         }
-        base::CoreEnvironment::Unreadable { pid, error } => Err((
-            ErrorKind::Unavailable,
-            format!(
-                "the environment of the core of session {session} (pid {pid}) cannot be read \
-                 ({error}), so `up` cannot tell whether it carries what `makiba up` gives the core \
-                 (Issue 1236). Stop it with `{exe} down --stop-base`, then run `{exe} up` again. \
-                 {stopped}"
-            ),
-        )),
+        base::CoreEnvironment::Unreadable { pid, error } => {
+            let run = crate::shell::word(&exe);
+            Err((
+                ErrorKind::Unavailable,
+                format!(
+                    "the environment of the core of session {session} (pid {pid}) cannot be read \
+                     ({error}), so `up` cannot tell whether it carries what `makiba up` gives the \
+                     core (Issue 1236). Stop it with `{run} down --stop-base`, then run `{run} up` \
+                     again. {stopped}"
+                ),
+            ))
+        }
     }
 }
 

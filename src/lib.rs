@@ -20,6 +20,7 @@ pub mod prereq;
 pub mod restart;
 pub mod screen;
 pub mod screen_verb;
+pub mod shell;
 pub mod spec;
 pub mod status_local;
 pub mod stop_pass;

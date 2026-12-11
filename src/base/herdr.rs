@@ -293,6 +293,7 @@ pub fn started_other_version(
     server: Option<(u32, Option<PathBuf>)>,
 ) -> String {
     let pinned = super::version::PINNED;
+    let run = crate::shell::word(exe);
     let hc = std::env::var("HC_BIN").unwrap_or_else(|_| "hc".into());
     let named = match &server {
         Some((pid, Some(f))) => format!("its server is {} (pid {pid})", f.display()),
@@ -313,10 +314,10 @@ pub fn started_other_version(
     match super::version::compare_with_pinned(found) {
         Some(std::cmp::Ordering::Less) => {
             let mut text = format!(
-                "{head}, this makiba pins {pinned}; {named}. Stop it with `{exe} down --stop-base`, \
+                "{head}, this makiba pins {pinned}; {named}. Stop it with `{run} down --stop-base`, \
                  then install {pinned} with `bash scripts/install-base.sh PREFIX` and fix what it \
                  names until it exits 0 (it names a herdr-core or hc that HC_BIN or PATH finds \
-                 before the installed one), then run `{exe} up` again"
+                 before the installed one), then run `{run} up` again"
             );
             if is_hc {
                 text.push_str(

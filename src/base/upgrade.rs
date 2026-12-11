@@ -900,8 +900,9 @@ fn run(secretary: bool) -> Result<(), Failure> {
         let exe = std::env::current_exe()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "makiba".into());
+        let run = crate::shell::word(&exe);
         println!(
-            "to go back: `{exe} down --secretary --stop-base`; put {} back over {}; then run the \
+            "to go back: `{run} down --secretary --stop-base`; put {} back over {}; then run the \
              old makiba's `up` by its path",
             kept_at.display(),
             t.file.display()
