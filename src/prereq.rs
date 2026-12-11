@@ -208,10 +208,7 @@ pub fn gh_line(family: Family) -> String {
     }
 }
 
-/// `s` as one word of a POSIX shell: in single quotes, a `'` written as `'\''`.
-pub fn quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
-}
+pub use crate::shell::quote;
 
 /// One line, whatever a value holds: control characters become spaces.
 fn one_line(s: &str) -> String {

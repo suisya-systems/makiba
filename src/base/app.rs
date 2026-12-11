@@ -4,6 +4,7 @@
 /// What the person runs on herdr-app's machine so that the app dials the base's place `session`
 /// (`makiba up`, Issue 196). Measured with herdr-app on Windows and the base in WSL.
 pub fn app_register_command(session: &str) -> String {
+    let session = crate::shell::word(session);
     format!("hc.exe machine add wsl --name {session} --session {session}")
 }
 

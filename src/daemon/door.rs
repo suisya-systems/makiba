@@ -6702,7 +6702,8 @@ fn setup_asked_read(w: &StateWriter, args: &Value) -> Result<Value, DoorError> {
     let read = args["read"]
         .as_i64()
         .ok_or_else(|| usage("the argument read (a number) is missing"))?;
-    let again = format!("run makiba setup {} again", super::setup::shown(repo));
+    let word = crate::shell::word(&super::setup::shown(repo));
+    let again = format!("run makiba setup {word} again");
     let record = setup_kept(w.conn())
         .map_err(internal)?
         .into_iter()

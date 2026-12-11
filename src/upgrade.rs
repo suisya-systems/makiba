@@ -290,9 +290,10 @@ fn hold(handed: bool) -> Result<Held, Failure> {
 /// The message of a failure before `down`.
 fn not_installed(file: &Path, cause: &str) -> String {
     let at = file.display();
+    let run = crate::shell::word(&at.to_string());
     format!(
         "upgrade stopped at the install step{cause}; makiba was not stopped and {at} is \
-         unchanged; run {at} upgrade again"
+         unchanged; run {run} upgrade again"
     )
 }
 
@@ -380,6 +381,8 @@ fn run(release: Option<&str>, request: Option<&Request>, held: &Held) -> Result<
     let requested = request.is_some();
     let file = held.file.clone();
     let at = file.display();
+    // The same file as one shell word, for the commands the person copies.
+    let run = crate::shell::word(&at.to_string());
     let bin = installed_bin(&file).ok_or_else(|| unavailable(format!("{at} is not in bin")))?;
     let not_installed = |cause: String| not_installed(&file, &cause);
 
@@ -455,7 +458,7 @@ fn run(release: Option<&str>, request: Option<&Request>, held: &Held) -> Result<
             return Err(back_up(&file, &staging.dir, why));
         }
         return Err(unavailable(format!(
-            "upgrade stopped at the down step; {at} is unchanged; run {at} up"
+            "upgrade stopped at the down step; {at} is unchanged; run {run} up"
         )));
     }
 
@@ -469,7 +472,7 @@ fn run(release: Option<&str>, request: Option<&Request>, held: &Held) -> Result<
         if requested {
             back_up(&file, staging, why)
         } else {
-            unavailable(format!("{why}; run {at} up"))
+            unavailable(format!("{why}; run {run} up"))
         }
     };
     if let Err(e) = fs::hard_link(&file, &old).and_then(|()| fs::rename(&staged, &file)) {
@@ -491,7 +494,7 @@ fn run(release: Option<&str>, request: Option<&Request>, held: &Held) -> Result<
         staging.keep = true;
         return Err(unavailable(format!(
             "upgrade stopped at the check step: {cause}; the old makiba could not be put back at \
-             {at} and is kept at {}; move it there, then run {at} up",
+             {at} and is kept at {}; move it there, then run {run} up",
             old.display()
         )));
     }
@@ -501,8 +504,8 @@ fn run(release: Option<&str>, request: Option<&Request>, held: &Held) -> Result<
     // healthy or stalled, so after it only the line that it started makibad itself is a success.
     let meanwhile = || {
         unavailable(format!(
-            "makiba {version} is installed at {at}, but a makibad was started meanwhile; run {at} \
-             down, then {at} up"
+            "makiba {version} is installed at {at}, but a makibad was started meanwhile; run {run} \
+             down, then {run} up"
         ))
     };
     if crate::up::daemon_running(&crate::daemon::state_dir()).unwrap_or(false) {
@@ -513,13 +516,13 @@ fn run(release: Option<&str>, request: Option<&Request>, held: &Held) -> Result<
         Err(cause) if requested => {
             return Err(unavailable(format!(
                 "makiba {version} is installed at {at}, but upgrade stopped at the up step: \
-                 {cause}; makiba is down; run {at} up from a login shell"
+                 {cause}; makiba is down; run {run} up from a login shell"
             )));
         }
         Err(_) => {
             return Err(unavailable(format!(
                 "makiba {version} is installed at {at}, but upgrade stopped at the up step; do \
-                 what the line above says, then run {at} up"
+                 what the line above says, then run {run} up"
             )));
         }
     };
@@ -532,7 +535,7 @@ fn run(release: Option<&str>, request: Option<&Request>, held: &Held) -> Result<
             Ok(format!("makiba: {version} installed at {at} and started"))
         }
         None => Err(unavailable(format!(
-            "makiba {version} is installed and started, but its build could not be read; run {at} \
+            "makiba {version} is installed and started, but its build could not be read; run {run} \
              status"
         ))),
     }
