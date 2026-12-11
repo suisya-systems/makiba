@@ -10,6 +10,9 @@
 //! Pass holds (Issue 624): `pass:<name>` in `makibad.hold-at` holds the loop's pass `<name>` the
 //! same way, inside the time the loop measures for that pass, so a test can make one tick slow.
 //!
+//! The run of an upgrade (Issue 1842) arms itself the same way and holds at `upgrade_result`: its
+//! result written, its lock still held.
+//!
 //! Only a debug build reads the files; in a release build `arm`, `point` and `hold` do nothing.
 
 use std::path::Path;
