@@ -48,6 +48,7 @@ Before you change an existing test, a file under `.github/`, a script, a hook, t
 - Rust: `cargo nextest run --locked --no-fail-fast --test <t>` (`--lib` for the library's own tests) when `cargo nextest --version` works, else the same with `cargo test`; doctests run only with `cargo test --locked --doc`.
 - A test that waits on makibad's work waits on a mark or a recorded event; a time cap is only a hang watchdog.
 - A cause, a reading or a summary from outside makiba is a hypothesis, not a finding: check it against the primary record (the full log, the code, a local reproduction) before you use it as a finding, and report whether it held.
+- Do not start a base server (`herdr-core`), not even a throwaway one with a `HOME` and a session name of its own, to see where its socket goes or for anything else: Claude Code's auto mode has refused that. Learn where it goes by reading the code, not by running the server.
 
 ## Test first
 
