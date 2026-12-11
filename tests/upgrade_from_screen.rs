@@ -555,6 +555,10 @@ fn a_restart_and_a_second_upgrade_wait_for_the_one_under_way() {
         ),
         "",
     );
+    // The run stops once its result is written, before it exits: it still holds the lock while
+    // the screen returns.
+    fs::write(c.p("state/makiba/makibad.hold-at"), "upgrade_result").unwrap();
+    let held = c.p("state/makiba/makibad.held");
     let mut first = c
         .screen(&["upgrade"])
         .stdout(Stdio::null())
@@ -575,11 +579,21 @@ fn a_restart_and_a_second_upgrade_wait_for_the_one_under_way() {
     // run writes its result, which is before the run's process exits and lets the lock go, so a
     // lock still held is waited on (it was a flake under load: `WouldBlock`); one held for good
     // fails by the wait.
+    wait_until("the run to be held after its result", || held.exists());
     let bin = fs::File::open(c.p("prefix/bin")).unwrap();
-    wait_until("the run to let go of the lock", || match bin.try_lock() {
-        Ok(()) => true,
-        Err(fs::TryLockError::WouldBlock) => false,
-        Err(e) => panic!("the lock: {e}"),
+    let under = bin.try_lock();
+    assert!(
+        matches!(under, Err(fs::TryLockError::WouldBlock)),
+        "{under:?}"
+    );
+    // The run goes on only from inside the wait: a lock taken without one meets it held.
+    wait_until("the run to let go of the lock", || {
+        let _ = fs::remove_file(&held);
+        match bin.try_lock() {
+            Ok(()) => true,
+            Err(fs::TryLockError::WouldBlock) => false,
+            Err(e) => panic!("the lock: {e}"),
+        }
     });
 }
 
