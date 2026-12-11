@@ -4250,11 +4250,41 @@ fn save_handed(
     (lines, all)
 }
 
-/// Issue 1768: the head a done report names, the last full commit id (40 lowercase hex digits
-/// standing alone) in its text.
-fn reported_head(text: &str) -> Option<&str> {
-    text.split(|c: char| !c.is_ascii_alphanumeric())
-        .rfind(|t| t.len() == 40 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+/// Issue 1768: the head a done report of `task` names, among its full ids (40 lowercase hex
+/// digits standing alone). Issue 1902: the commit the run's worktree is at, when the text names
+/// it and no commit that descends from it, so a base, a test commit or a tree written after the
+/// head is not taken for it; else the last one. With it, the last one.
+fn reported_head<'a>(w: &StateWriter, task: &str, text: &'a str) -> Option<(&'a str, &'a str)> {
+    let ids: Vec<&str> = text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() == 40 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .collect();
+    let last = ids.last().copied()?;
+    let head = named_tip(w, task, &ids).unwrap_or(last);
+    Some((head, last))
+}
+
+/// The commit the run's worktree is at, when it is one of `ids` and none of the others descends
+/// from it. `None` too for a run with no repository of its own and for a read that fails.
+fn named_tip<'a>(w: &StateWriter, task: &str, ids: &[&'a str]) -> Option<&'a str> {
+    let run = review_run(w, task).ok().filter(|r| r.kind == "code")?;
+    let state = w.conn().path().and_then(|p| Path::new(p).parent())?;
+    let gitdir = super::run_repo::dir(&super::prepare::Places::from_env(state).settings, task);
+    if !super::run_repo::is_run(&gitdir, &run.workplace) {
+        return None;
+    }
+    let head = super::run_repo::commit(&gitdir, &run.workplace, "HEAD")?;
+    let tip = ids.iter().copied().find(|id| *id == head)?;
+    let later = ids.iter().any(|id| {
+        *id != tip
+            && super::run_repo::read(
+                &gitdir,
+                &run.workplace,
+                &["merge-base", "--is-ancestor", tip, id],
+            )
+            .is_ok()
+    });
+    (!later).then_some(tip)
 }
 
 /// Issue 1808: whether a done report's text is only the one-line report of a worker that took the
@@ -4274,7 +4304,7 @@ fn fast_forward_only(text: &str) -> bool {
 /// the project's branch. Issue 1780: otherwise, for a code run whose current pull request is open
 /// and a head it has not recorded last, makibad's own push of that head as a fix, when
 /// `push::fix_refusal` finds no reason against it and no push or update of the task is under way.
-fn auto_push(w: &StateWriter, task: &str, head: &str) -> Result<Auto, DoorError> {
+fn auto_push(w: &StateWriter, task: &str, head: &str, last: &str) -> Result<Auto, DoorError> {
     let first: bool = w
         .conn()
         .query_row(
@@ -4305,7 +4335,11 @@ fn auto_push(w: &StateWriter, task: &str, head: &str) -> Result<Auto, DoorError>
         .unwrap_or(false);
     let r: Response = Ok(json!({"task": task, "status": "accepted"}));
     if first {
-        let args = json!({"task": task, "reported": head});
+        let mut args = json!({"task": task, "reported": head});
+        // Issue 1902: push.rs gives such a head no more than it gave when the last id was read.
+        if head != last {
+            args["last"] = json!(last);
+        }
         return insert_command(w, "makibad", "push", &args, None, "accepted", &r)
             .map(Auto::First)
             .ok_or_else(|| internal("cannot record makibad's own push"));
@@ -4439,8 +4473,14 @@ fn report_saving(
     let kind = format!("report_{state}");
     // Issue 1768: the command of makibad's own push, numbered before the report is stored so that
     // the report can name it; the report's message id goes in after.
-    let auto = match (state, role, reported_head(text)) {
-        ("done", Role::Worker, Some(head)) => auto_push(w, task, head)?,
+    // Issue 1768: the head a worker's done report names.
+    let reported = (state == "done" && role == Role::Worker)
+        .then(|| reported_head(w, task, text))
+        .flatten();
+    let last = reported.map_or("", |r| r.1);
+    let reported = reported.map(|r| r.0);
+    let auto = match (state, role, reported) {
+        ("done", Role::Worker, Some(head)) => auto_push(w, task, head, last)?,
         _ => Auto::Not,
     };
     let auto = match auto {
@@ -4466,7 +4506,7 @@ fn report_saving(
             Some(command)
         }
         Auto::Refused(why) => {
-            let head = reported_head(text).unwrap_or_default();
+            let head = reported.unwrap_or_default();
             body.push_str(&format!(
                 "\n\n[makiba] makibad does not push the head {head} this report names: {why}. \
                  Push it as before when it should go."
@@ -4495,10 +4535,6 @@ fn report_saving(
     if state == "start" && role == Role::Worker {
         super::delivery::hold(w, id).map_err(internal)?;
     }
-    // Issue 1768: the head a worker's done report names.
-    let reported = (state == "done" && role == Role::Worker)
-        .then(|| reported_head(text))
-        .flatten();
     // Every worker report is in the history (Issue 409), its review null when there is none.
     if role == Role::Worker {
         let mut payload = json!({"task": task, "state": state, "review": review});

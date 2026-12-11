@@ -405,6 +405,7 @@ pub const COMMAND_ARGS_PATHS: &[&str] = &[
     "$.head",
     "$.id",
     "$.kind",
+    "$.last",
     "$.method",
     "$.note",
     "$.pr",

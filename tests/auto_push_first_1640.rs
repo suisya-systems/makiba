@@ -765,6 +765,19 @@ fn a_lone_test_commit_is_pushed_as_issue_1768_pushes_it() {
     assert!(held, "{said}");
 }
 
+/// Issue 1902: a tree named after a test commit nobody reviewed gets it no push with no review.
+#[test]
+fn a_test_commit_named_before_a_tree_is_handed_back() {
+    let mut o = org("tree", "acceptance");
+    let head = o.test_commit();
+    let tree = git(&o.worktree, &["rev-parse", "HEAD^{tree}"]);
+    o.report_done(&format!(
+        "test commit {head}. Its tree {tree} is the one measured."
+    ));
+    o.start();
+    o.assert_handed_back(&head, &["no passed diff review"]);
+}
+
 /// The pull-request skill no longer asks the secretary to decide a hold from the report before
 /// the push, and names makibad's push of a reviewed first head.
 #[test]
@@ -789,4 +802,17 @@ fn the_pull_request_skill_leaves_a_reviewed_first_head_to_makibad() {
         pull_request.contains("a first head whose passed diff review carries to it"),
         "the pull-request skill does not name makibad's push of a reviewed first head"
     );
+}
+
+/// Issue 1902: the head is named first and the base after it.
+#[test]
+fn a_reviewed_first_head_named_before_its_base_is_pushed() {
+    let mut o = org("namesbase", "acceptance");
+    let base = git(&o.worktree, &["rev-parse", "HEAD"]);
+    let head = o.docs("Widgets are named by their owner.\n");
+    o.reviewed(&head, 0, 0);
+    o.opens_at(&head);
+    o.report_done(&format!("Head {head}, on origin/main {base}."));
+    o.start();
+    o.assert_pushed_by_makibad(&head);
 }
