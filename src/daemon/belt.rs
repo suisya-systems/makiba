@@ -5758,6 +5758,9 @@ fn run_item(c: &Connection, issue: i64, task: &str) -> rusqlite::Result<Option<V
     Ok(Some(it))
 }
 
+/// Issue 1831: how many scans after a run's close are read for its Issue in the backlog.
+const SCANS_AFTER_CLOSE: i64 = 8;
+
 /// Issue 1831: how the closed run `run` of `issue` ended, from its records, when it never had a
 /// pull request; None when none of them tells, or it had one. `completed` is a plain close: a
 /// done report was made and nothing was left unsaved.
@@ -5830,14 +5833,22 @@ fn ending(
     let Some(repo) = repo else {
         return Ok(None);
     };
-    // Any scan since the close, so that the row keeps its words once the Issue is taken up.
+    // The first scans since the close, not the newest, so that the row keeps its words once the
+    // Issue is taken up; and only those, since the status read pays this for each such row.
     let backlog: bool = c.query_row(
-        "SELECT EXISTS (SELECT 1 FROM events s,
-                          json_each(s.payload_json, '$.backlog_refs') j
-          WHERE s.kind = 'work_discovery_scanned' AND lower(j.value) = ?2
-            AND s.id > (SELECT max(id) FROM events
-                         WHERE run_id = ?1 AND kind = 'run_closed'))",
-        params![run, format!("{repo}#{issue}").to_lowercase()],
+        "SELECT EXISTS (SELECT 1
+           FROM (SELECT payload_json FROM events
+                  WHERE kind = 'work_discovery_scanned'
+                    AND id > (SELECT max(id) FROM events
+                               WHERE run_id = ?1 AND kind = 'run_closed')
+                  ORDER BY id LIMIT ?3) s,
+                json_each(s.payload_json, '$.backlog_refs') j
+          WHERE lower(j.value) = ?2)",
+        params![
+            run,
+            format!("{repo}#{issue}").to_lowercase(),
+            SCANS_AFTER_CLOSE
+        ],
         |r| r.get(0),
     )?;
     Ok(backlog.then_some("backlog"))
