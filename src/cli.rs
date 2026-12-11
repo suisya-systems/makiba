@@ -241,6 +241,8 @@ pub fn setup_main(repo: &str, slug: Option<&str>, read: Option<i64>, yes: bool) 
     let offer = crate::daemon::setup::Offer {
         signer: approval_signer_line(&approval_key_path()),
     };
+    // Issue 1913: the app line is for a WSL shell only.
+    let app = crate::base::app::on_wsl();
     let done = match (read, slug) {
         (Some(read), Some(slug)) => {
             // Issue 1865: a kept read applies what `setup` would apply after the door's items too,
@@ -249,7 +251,9 @@ pub fn setup_main(repo: &str, slug: Option<&str>, read: Option<i64>, yes: bool) 
                 repo, slug, read, yes, &gh, &offer, &mut door, &mut input, &mut out,
             )
             .inspect_err(|(kind, e)| eprintln!("makiba: {}: {e}", kind.as_str()));
-            crate::daemon::setup::write_app_line(&mut out);
+            if app {
+                crate::daemon::setup::write_app_line(&mut out);
+            }
             done
         }
         _ => {
@@ -259,6 +263,7 @@ pub fn setup_main(repo: &str, slug: Option<&str>, read: Option<i64>, yes: bool) 
                 slug,
                 &gh,
                 Some(offer),
+                app,
                 &mut door,
                 &mut input,
                 &mut out,

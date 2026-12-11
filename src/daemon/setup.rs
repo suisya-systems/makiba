@@ -2007,7 +2007,8 @@ pub fn run_offering(
 }
 
 /// `run`, then the line that adds this organization to the app (Issue 1868), once and last,
-/// whatever was answered; `run`'s error, if any, is written to `err` before it.
+/// whatever was answered; `run`'s error, if any, is written to `err` before it. Whether this host
+/// gets the line at all is the caller's to decide (Issue 1913): this one always writes it.
 pub fn run_then_app(
     repo: &str,
     slug: Option<&str>,
@@ -2017,16 +2018,18 @@ pub fn run_then_app(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), Failure> {
-    run_offering_then_app(repo, slug, gh, None, door, input, out, err)
+    run_offering_then_app(repo, slug, gh, None, true, door, input, out, err)
 }
 
-/// [`run_offering`], then the app line as [`run_then_app`] writes it: what `makiba setup` runs.
+/// [`run_offering`], then the app line as [`run_then_app`] writes it, when `app` says so: what
+/// `makiba setup` runs.
 #[allow(clippy::too_many_arguments)]
 pub fn run_offering_then_app(
     repo: &str,
     slug: Option<&str>,
     gh: &str,
     offer: Option<Offer>,
+    app: bool,
     door: &mut dyn FnMut(&str, Value) -> Result<Value, Failure>,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
@@ -2037,7 +2040,9 @@ pub fn run_offering_then_app(
         let _ = writeln!(err, "makiba: {}: {e}", kind.as_str());
         let _ = err.flush();
     }
-    write_app_line(out);
+    if app {
+        write_app_line(out);
+    }
     done
 }
 

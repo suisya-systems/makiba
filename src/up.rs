@@ -664,11 +664,14 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
     if probe.is_some() {
         core_environment(&session, &*the_base, &dir)?;
     }
-    // Printed only: the app's machine list is the person's (Issue 196).
-    println!(
-        "app: to see this organization in the app, run on the app's machine: {}",
-        base::app_register_command(&session)
-    );
+    // Printed only: the app's machine list is the person's (Issue 196). The line is for the app's
+    // Windows beside a WSL base, so only there (Issue 1913).
+    if base::app::on_wsl() {
+        println!(
+            "app: to see this organization in the app, run on the app's machine: {}",
+            base::app_register_command(&session)
+        );
+    }
     let resumed = with_ledger(&dir, |w| resume(w).map_err(internal))?;
     if !resumed.is_empty() {
         println!("resumed: {}", resumed.join(" "));
