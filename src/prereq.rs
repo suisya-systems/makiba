@@ -26,6 +26,9 @@ pub enum Problem {
     GhMissing,
     /// `gh auth status` failed.
     GhLogin,
+    /// gh is older than `GH_LOWEST` (Issue 1910): what `gh --version` said. `GhLogin` stands
+    /// beside it when it is not logged in.
+    GhOld(String),
     /// Programs not found on `PATH`, by the name checked (`sha256sum` stands for either it or
     /// `shasum`).
     Programs(Vec<String>),
@@ -174,6 +177,37 @@ pub fn git_line(family: Family) -> String {
     }
 }
 
+/// The lowest gh whose login by web browser works (Issue 1910): the first built on a login
+/// library that waits on when GitHub answers `slow_down`, also where the clock runs fast.
+pub const GH_LOWEST: (u64, u64) = (2, 87);
+
+/// Whether a `gh --version` text names a version of at least `GH_LOWEST`; `None` when it names
+/// none that can be read.
+pub fn gh_new_enough(text: &str) -> Option<bool> {
+    let v = text
+        .strip_prefix("gh version ")?
+        .split_whitespace()
+        .next()?;
+    let mut parts = v.split('.').map(|p| p.parse::<u64>().ok());
+    let (major, minor) = (parts.next()??, parts.next()??);
+    Some((major, minor) >= GH_LOWEST)
+}
+
+/// Debian's and Ubuntu's own gh is older than `GH_LOWEST`, so the line takes GitHub's apt
+/// repository: its key, and one source that only that key signs.
+const GH_APT_LINE: &str = "sudo apt-get update && sudo apt-get install -y ca-certificates wget && sudo mkdir -p -m 755 /etc/apt/keyrings /etc/apt/sources.list.d && k=$(mktemp) && wget -nv -O \"$k\" https://cli.github.com/packages/githubcli-archive-keyring.gpg && sudo install -m 644 \"$k\" /etc/apt/keyrings/githubcli-archive-keyring.gpg && rm -f \"$k\" && echo \"deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main\" | sudo tee /etc/apt/sources.list.d/github-cli.list >/dev/null && sudo chmod 644 /etc/apt/sources.list.d/github-cli.list && sudo apt-get update && sudo apt-get install -y gh";
+
+/// The line that installs gh when it is missing or too old. dnf's `install` leaves an installed
+/// gh as it is, and pacman supports no upgrade of one package alone.
+pub fn gh_line(family: Family) -> String {
+    match family {
+        Family::Debian { .. } => GH_APT_LINE.into(),
+        Family::Fedora => "sudo dnf install -y gh && sudo dnf upgrade -y --refresh gh".into(),
+        Family::Arch => "sudo pacman -Syu --needed github-cli".into(),
+        _ => install_line(family, &["gh"]),
+    }
+}
+
 /// `s` as one word of a POSIX shell: in single quotes, a `'` written as `'\''`.
 pub fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
@@ -194,6 +228,8 @@ pub fn lines(family: Family, problems: &[Problem]) -> Vec<String> {
     }
     let mut out = vec!["makiba up: missing on this machine:".to_string()];
     let gh_missing = problems.contains(&Problem::GhMissing);
+    let gh_old = problems.iter().any(|p| matches!(p, Problem::GhOld(_)));
+    let gh_login = problems.contains(&Problem::GhLogin);
     // Every program not found, on one line.
     let names: Vec<&str> = problems
         .iter()
@@ -224,9 +260,18 @@ pub fn lines(family: Family, problems: &[Problem]) -> Vec<String> {
             }
             Problem::GhMissing => out.push(format!(
                 "- the GitHub CLI (the command gh) is not installed: {}, then gh auth login",
-                install_line(family, &["gh"])
+                gh_line(family)
             )),
-            Problem::GhLogin if !gh_missing => {
+            Problem::GhOld(found) => {
+                let (a, b) = GH_LOWEST;
+                out.push(format!(
+                    "- the GitHub CLI {a}.{b} or newer is needed to log in (found: {}): {}{}",
+                    one_line(found),
+                    gh_line(family),
+                    if gh_login { ", then gh auth login" } else { "" }
+                ));
+            }
+            Problem::GhLogin if !gh_missing && !gh_old => {
                 out.push("- the GitHub CLI is not logged in: gh auth login".into())
             }
             Problem::GhLogin => {}

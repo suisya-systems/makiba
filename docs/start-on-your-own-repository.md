@@ -11,7 +11,7 @@ Type every command in your own login shell, not inside Claude Code: `makiba up`,
 - For the install line below: `curl`, `tar` and `sha256sum` (or `shasum`), and for its base `bash` and `python3`.
 - A GitHub repository with a default branch, which you can administer.
 
-`makiba up` checks the rest of what makiba needs on this machine and prints one list of what is missing, each with the line that installs or mends it here.
+`makiba up` checks the rest of what makiba needs on this machine and prints one list of what is missing, each with the line that installs or mends it here. For `gh` on Debian and Ubuntu, whose own packages are too old to log in, that line adds GitHub's apt repository and its signing key to this machine; `gh` older than 2.87 is listed with the same line.
 
 ## 2. Install makiba and its base
 
