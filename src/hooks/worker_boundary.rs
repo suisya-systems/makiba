@@ -173,9 +173,15 @@ fn check_read(tool: &str, payload: &Value) -> Result<(), Refusal> {
                 ));
             }
             let target = read_scope::expand(&path, home, root);
-            // A plan the file tools may write (`~/.claude/plans/`, as `check` allows) is read back.
+            // A plan the file tools may write (`~/.claude/plans/`, as `check` allows) is read back:
+            // only when that folder is no link (it resolves to its own spelling), and never under
+            // a specific deny.
             let plans = resolve(&home.join(".claude/plans"));
-            if target.starts_with(&plans) && target != plans {
+            if plans == resolve(home).join(".claude/plans")
+                && target.starts_with(&plans)
+                && target != plans
+                && !lists.denies_specifically(&target)
+            {
                 return Ok(());
             }
             match lists.may_read(&target) {

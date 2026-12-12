@@ -291,11 +291,16 @@ impl Lists {
     /// Whether the file `path` (expanded) may be read: under an `allowRead` entry and under no
     /// specific `denyRead` entry, or under no `denyRead` entry at all.
     pub fn may_read(&self, path: &Path) -> bool {
-        if self.specific.iter().any(|d| path.starts_with(d)) {
+        if self.denies_specifically(path) {
             return false;
         }
         self.allow.iter().any(|a| path.starts_with(a))
             || !self.deny.iter().any(|d| path.starts_with(d))
+    }
+
+    /// Whether `path` (expanded) lies under a `denyRead` entry other than the two broad ones.
+    pub fn denies_specifically(&self, path: &Path) -> bool {
+        self.specific.iter().any(|d| path.starts_with(d))
     }
 
     /// Whether a search of the tree at `root` (expanded) may run: `root` may be read and no
