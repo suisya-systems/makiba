@@ -1621,9 +1621,10 @@ pub struct MountPlan<'a> {
 /// program's folder or an extra mount (a link in one mount is covered where another shows its
 /// target), and every extra mount left out, where any bind shows them. An extra mount is left out
 /// when its source lies in a denied place, cannot be read whole, or is itself a link to a folder
-/// holding a credential-named entry. A file bound alone (resolv.conf, a program file) is left out
-/// when it, or the place it really lies, is under a credential-named entry found, the place such
-/// an entry leads to, or an extra mount left out: it is bound apart from the masks. It runs
+/// holding a credential-named entry. A file bound alone (resolv.conf, a program file), a program's
+/// folder or an extra mount is left out when it, or the place it really lies, is under a
+/// credential-named entry found, the place such an entry leads to, or an extra mount left out: a
+/// mask covers only places inside a bind's source, so such a bind would show what is covered. It runs
 /// nothing: it reads the files' metadata, the folders given, the programs' first bytes and
 /// makibad's `PATH` (for a script's interpreter).
 #[doc(hidden)]
@@ -1665,9 +1666,10 @@ pub fn plan_mounts(p: &MountPlan) -> Result<Vec<String>, String> {
             && !under_hidden(p)
     };
     let mut files: Vec<PathBuf> = vec![];
-    // The binds of the programs' folders, written after resolv.conf, which waits for what every
-    // folder holds.
-    let mut folders: Vec<String> = vec![];
+    // The programs' folders, each with the program file it was given for (none for a
+    // `node_modules` folder): bound after resolv.conf, and only when no cover holds them, which
+    // waits for what every folder holds.
+    let mut folders: Vec<(PathBuf, Option<PathBuf>)> = vec![];
     // The credential-named entries inside the programs' folders (Issue 2055), each masked where
     // it shows like a denied place. A folder that cannot be read whole is not given (a program's
     // folder leaves the file given alone, a `node_modules` folder is left out), and what was found
@@ -1692,7 +1694,7 @@ pub fn plan_mounts(p: &MountPlan) -> Result<Vec<String>, String> {
                 let (entries, failed) = credential_entries(&root);
                 found.extend(entries);
                 if failed.is_none() {
-                    ro(&mut folders, &root, &root);
+                    folders.push((root.clone(), Some(f.clone())));
                     given.push(root);
                 } else {
                     files.push(f);
@@ -1707,7 +1709,7 @@ pub fn plan_mounts(p: &MountPlan) -> Result<Vec<String>, String> {
             let (entries, failed) = credential_entries(&nm);
             found.extend(entries);
             if failed.is_none() {
-                ro(&mut folders, &nm, &nm);
+                folders.push((nm.clone(), None));
                 given.push(nm);
             }
         }
@@ -1742,8 +1744,10 @@ pub fn plan_mounts(p: &MountPlan) -> Result<Vec<String>, String> {
             before.push((from.clone(), to.clone()));
         }
     }
-    // What a file bound alone may not be, or lie under: a credential-named entry found, the
-    // place it really lies or leads to, and an extra mount left out.
+    // What a file bound alone or a mount's source may not be, or lie under: a credential-named
+    // entry found, the place it really lies or leads to, and an extra mount left out. A mask
+    // covers only places inside a bind's source, so a bind made inside one of these would show
+    // what its cover hides (the diff review of Issue 2066).
     let mut blocked: Vec<PathBuf> = left_out.clone();
     for e in &found {
         for q in [e.clone(), real(e)] {
@@ -1758,6 +1762,19 @@ pub fn plan_mounts(p: &MountPlan) -> Result<Vec<String>, String> {
             .iter()
             .any(|b| f.starts_with(b) || fr.starts_with(b))
     };
+    // A program's folder inside a cover is not given (its file then goes alone, if it may).
+    let mut dropped: Vec<PathBuf> = vec![];
+    for (d, f) in &folders {
+        if !alone_ok(d) {
+            dropped.push(d.clone());
+            if let Some(f) = f {
+                files.push(f.clone());
+            }
+        }
+    }
+    given.retain(|g| !dropped.contains(g));
+    before.retain(|(from, _)| alone_ok(from));
+    inside.retain(|(from, _)| alone_ok(from));
     if !p.programs.is_empty()
         && let Ok(r) = std::fs::canonicalize("/etc/resolv.conf")
         && !in_system(&r)
@@ -1765,7 +1782,9 @@ pub fn plan_mounts(p: &MountPlan) -> Result<Vec<String>, String> {
     {
         ro(&mut a, &r, &r);
     }
-    a.extend(folders);
+    for (d, _) in folders.iter().filter(|(d, _)| !dropped.contains(d)) {
+        ro(&mut a, d, d);
+    }
     for (from, to) in &before {
         ro(&mut a, from, to);
     }
