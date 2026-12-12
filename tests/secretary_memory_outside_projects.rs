@@ -297,13 +297,30 @@ fn no_deny_of_the_settings_is_at_or_above_the_memory_folder() {
     ] {
         for entry in org.list(list) {
             assert!(
-                !memory.starts_with(&entry),
+                !memory.starts_with(&entry) || reopened_home(&org.settings, list, &entry, &memory),
                 "{list:?} entry {} is at or above the memory folder: {}",
                 entry.display(),
                 org.text
             );
         }
     }
+}
+
+/// Whether `entry` of the list `list` is the home folder denied to reading as a whole while an
+/// `allowRead` entry of `settings` holds the memory folder `memory` (Issue 2032): the sandbox's
+/// `allowRead` takes precedence over that broad deny, and writes are not denied there.
+fn reopened_home(settings: &Value, list: &[&str], entry: &Path, memory: &Path) -> bool {
+    let home = makiba::agents::read_scope::home()
+        .map(|h| resolved(&h.to_string_lossy()))
+        .expect("a home folder");
+    list.last() == Some(&"denyRead")
+        && entry == home
+        && settings["sandbox"]["filesystem"]["allowRead"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|a| memory.starts_with(resolved(a)))
 }
 
 #[test]

@@ -18,8 +18,9 @@
 //! every read is refused; with state.db unreadable, no clone and no named path is let through.
 //! The hook only refuses or passes: every deny rule of the settings still applies.
 //!
-//! Known limit: the secretary's Bash reads are not judged here (Issue 2011 was cut; the Bash read
-//! forms are a follow-up).
+//! The secretary's Bash reads are not judged here: its sandbox holds them (Issue 2032,
+//! `Prepare::secretary_read_scope`), denying the home folder and `/mnt` and reopening its places.
+//! The home folder is therefore not among the scope's `deny`.
 
 use super::Refusal;
 use super::worker_boundary::{Target, payload_cwd, read_target, resolve};
@@ -109,7 +110,7 @@ pub fn paths_value(text: &str) -> Result<String, String> {
 }
 
 /// The paths a stored value of `PATHS_KEY` names.
-fn named(value: &str) -> Vec<PathBuf> {
+pub fn named(value: &str) -> Vec<PathBuf> {
     value
         .split(',')
         .map(str::trim)
