@@ -383,6 +383,7 @@ setup.note.secretary	makiba read this because the secretary asked
 setup.note.register	Registers {repo} as project {x} and copies it to this machine
 setup.note.registered	{repo} is already project {x}
 setup.note.kept	Addresses already allowed stay: {x}
+setup.note.reads	Its workers may read the {x} tool folders ({path} shows them): {list}
 setup.note.refused	{x} is never opened to workers and is not added
 setup.note.unread	makiba could not read which addresses {path} needs
 setup.note.cut	GitHub cut the file list short, so some files were not read

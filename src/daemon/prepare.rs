@@ -690,7 +690,7 @@ impl Prepare {
         }
         // Issue 1995: a worker or the curator reads only its own places and the build tools.
         if role != Role::Secretary {
-            self.read_scope(l, &workplace, &tmp, &settings_file)?;
+            self.read_scope(w, l, role, &workplace, &tmp, &settings_file)?;
         }
         // Issue 1440: where makibad puts the copies of the files the person attaches for the
         // secretary, which the secretary reads in place of the base's own.
@@ -775,9 +775,13 @@ impl Prepare {
     /// Issue 1995: deny the home folder and `/mnt` to the launch whose settings file is `file`,
     /// and reopen its own places and the build tools under home (`read_scope::allowed`). An
     /// entry that would reopen another deny is left out and printed. No home folder: refused.
+    /// Issue 1996: a worker's build tools are its project's (`project_tools`); the curator's are
+    /// every `TOOLS` entry present.
     fn read_scope(
         &self,
+        w: &StateWriter,
         l: &Launch,
+        role: Role,
         workplace: &Path,
         tmp: &Path,
         file: &Path,
@@ -872,7 +876,12 @@ impl Prepare {
             .filter_map(|v| v.as_str().map(String::from))
             .collect();
         let mount = Path::new(read_scope::MOUNT_ROOT);
-        let scope = read_scope::allowed(&own, &read_scope::tools(&home), &deny, &home, mount);
+        let tools = if role == Role::Curator {
+            read_scope::tools(&home)
+        } else {
+            self.project_tools(w, l, workplace, &home)?
+        };
+        let scope = read_scope::allowed(&own, &tools, &deny, &home, mount);
         for (entry, met) in &scope.left {
             eprintln!(
                 "makibad: read scope: {} left out: it would reopen {}",
@@ -882,6 +891,39 @@ impl Prepare {
         }
         let home = crate::hooks::worker_boundary::resolve(&home);
         agents::set_read_scope(file, &home, mount, &scope.kept).map_err(|e| e.to_string())
+    }
+
+    /// Issue 1996: a worker launch's tool places under `home` (`read_scope::reads`): `ALWAYS`, the
+    /// tool groups the tracked files of its worktree show (a code run; nothing is written, they
+    /// count for this launch only) and its project's `read_paths`. An entry that crosses a line
+    /// is left out and printed; a worktree that cannot be listed shows no group, and is printed.
+    fn project_tools(
+        &self,
+        w: &StateWriter,
+        l: &Launch,
+        workplace: &Path,
+        home: &Path,
+    ) -> std::result::Result<Vec<PathBuf>, String> {
+        use crate::agents::read_scope;
+        let mut groups: Vec<&'static str> = Vec::new();
+        if let Some(task) = l.task.as_deref().filter(|_| l.kind != "document") {
+            let gitdir = run_repo::dir(&self.places.settings, task);
+            match run_repo::read(&gitdir, workplace, &["ls-files", "-z"]) {
+                Ok(list) => {
+                    let files: Vec<&str> = list.split('\0').filter(|f| !f.is_empty()).collect();
+                    groups = read_scope::recognise(&files).into_keys().collect();
+                }
+                Err(e) => eprintln!(
+                    "makibad: read scope of {task}: its worktree's files cannot be listed, so no tool group is drafted from them: {e}"
+                ),
+            }
+        }
+        let listed = super::project::reads_of(w.conn(), &l.project).map_err(|e| e.to_string())?;
+        let (kept, left) = read_scope::reads(home, &groups, &listed);
+        for (spelling, why) in &left {
+            eprintln!("makibad: read scope: {spelling} left out: {why}");
+        }
+        Ok(kept)
     }
 
     /// Issue 2011: name in the secretary's settings at `file` what its reading tools may read

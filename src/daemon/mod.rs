@@ -62,7 +62,7 @@ mod tick;
 pub mod translate;
 mod triage;
 pub mod unasked;
-pub use project::hosts_of;
+pub use project::{hosts_of, reads_of};
 pub use push::sync_request;
 pub use triage::owner_repo_from_url;
 mod verify;

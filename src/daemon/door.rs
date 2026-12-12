@@ -502,6 +502,8 @@ fn more_args(v: Verb) -> &'static [&'static str] {
             "owners_read",
             "hosts_read",
             "hosts",
+            "reads_read",
+            "reads",
             "notes",
             "ci_words",
             "branch",
@@ -6416,6 +6418,9 @@ fn config(w: &StateWriter, actor: &str, args: &Value) -> Response {
 
 fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
     let key = str_arg(args, "key")?;
+    if key == super::project::READS_KEY {
+        return read_paths(w, args);
+    }
     if super::settings::find(key).is_none() {
         return Err(usage(format!(
             "no setting {key:?}; the settings are {}",
@@ -6674,6 +6679,28 @@ fn network_hosts(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Re
     Ok(v)
 }
 
+/// `config get read_paths --project <slug>` (Issue 1996): the project's kept list of folders under
+/// home its workers may read, read by slug whether or not the project is registered yet. No verb
+/// sets it: makibad writes it at `setup apply`, from the reviewed tool groups only.
+fn read_paths(w: &StateWriter, args: &Value) -> Response {
+    let key = super::project::READS_KEY;
+    if str_arg(args, "action")? != "get" {
+        return Err(refuse(
+            ErrorKind::Denied,
+            format!("{key} is written by makibad only: makiba setup drafts it"),
+            "",
+        ));
+    }
+    let project = args
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| usage(format!("{key} is a project's: name it with --project")))?;
+    plain_name("project", project)?;
+    let v = super::language::get(w.conn(), project, key).map_err(internal)?;
+    Ok(json!({"key": key, "project": project, "value": v}))
+}
+
 /// `config get|set secretary_read_paths` (Issue 2011): the folders of the person's the secretary
 /// may read, a comma list of absolute paths (`secretary_reads::paths_value`). Stored as
 /// `config_set`; the secretary's hook reads the newest at each read, so it applies at once.
@@ -6820,7 +6847,11 @@ fn setup_blocked(conn: &Connection, record: &Value) -> rusqlite::Result<Option<&
     let hosts_differ = !super::setup::new_hosts(record).is_empty()
         && setup_setting(conn, slug, super::project::HOSTS_KEY)?
             != super::setup::text(record, "hosts_read");
-    if owners_differ || hosts_differ {
+    // Issue 1996: as for hosts, the kept list must still be the one the proposal was read with.
+    let reads_differ = !super::setup::new_reads(record).is_empty()
+        && setup_setting(conn, slug, super::project::READS_KEY)?
+            != super::setup::text(record, "reads_read");
+    if owners_differ || hosts_differ || reads_differ {
         return Ok(Some("changed"));
     }
     if slug.is_empty() {
@@ -6909,6 +6940,27 @@ pub(super) fn setup_checked(args: &Value) -> Result<Value, DoorError> {
     if slug.is_none() && (register || !hosts.is_empty()) {
         return Err(bad("a project and its hosts need a slug"));
     }
+    // Issue 1996: the tool groups makibad drafted, by name only; the door maps each to its paths
+    // at the apply. A record without them (kept before, or by an older setup) drafts nothing.
+    let mut reads = Vec::new();
+    for r in args["reads"].as_array().into_iter().flatten() {
+        let group = super::setup::text(r, "group");
+        if crate::agents::read_scope::paths_of(group).is_none() {
+            return Err(bad("an unknown tool group"));
+        }
+        let sources: Vec<String> = r["sources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .take(16)
+            .map(super::setup::shown)
+            .collect();
+        reads.push(json!({"group": group, "sources": sources}));
+    }
+    if slug.is_none() && !reads.is_empty() {
+        return Err(bad("a project's tool groups need a slug"));
+    }
     let mut notes = Vec::new();
     for n in list("notes")? {
         let kind = super::setup::text(n, "kind");
@@ -6935,6 +6987,10 @@ pub(super) fn setup_checked(args: &Value) -> Result<Value, DoorError> {
         "hosts": hosts,
         "notes": notes,
     });
+    if !reads.is_empty() {
+        record["reads"] = reads.into();
+        record["reads_read"] = super::setup::shown(super::setup::text(args, "reads_read")).into();
+    }
     if let Some(w @ ("no_ci" | "publish_only")) = args["ci_words"].as_str() {
         record["ci_words"] = w.into();
     }
@@ -7222,6 +7278,52 @@ fn asking_changed(conn: &Connection, project: &str, read: &Value) -> rusqlite::R
     )
 }
 
+/// Issue 1996: the `read_paths` value a kept read sets, `None` when it drafts no new group: the
+/// spellings it was read with, then each entry of its groups (`read_scope::GROUPS`) not already
+/// there. A group no table names, or an entry `read_scope::crossing` refuses in makibad's home as
+/// it stands now, refuses the whole read.
+fn setup_reads(record: &Value) -> Result<Option<String>, DoorError> {
+    use crate::agents::read_scope;
+    let groups = super::setup::new_reads(record);
+    if groups.is_empty() {
+        return Ok(None);
+    }
+    let home = read_scope::home().ok_or_else(|| {
+        refuse(
+            ErrorKind::Unavailable,
+            "no home folder is known: the tool groups' folders are read in it; nothing set",
+            "",
+        )
+    })?;
+    let mut value: Vec<String> = super::setup::parts(super::setup::text(record, "reads_read"))
+        .into_iter()
+        .map(String::from)
+        .collect();
+    for g in groups {
+        let entries = read_scope::paths_of(g).ok_or_else(|| {
+            refuse(
+                ErrorKind::Conflict,
+                format!("{g:?} is no tool group; nothing set"),
+                "",
+            )
+        })?;
+        for e in entries {
+            let s = read_scope::spelled(e);
+            if let Some(why) = read_scope::crossing(&s, &home) {
+                return Err(refuse(
+                    ErrorKind::Conflict,
+                    format!("{why}; nothing set"),
+                    "",
+                ));
+            }
+            if !value.contains(&s) {
+                value.push(s);
+            }
+        }
+    }
+    Ok(Some(value.join(",")))
+}
+
 /// The door's `setup` (the person's alone: no other role lists the verb), in its transaction:
 /// `propose` keeps a record and answers its read number, `show` answers a current one, `apply`
 /// sets what it holds. An error rolls all of it back.
@@ -7269,6 +7371,9 @@ fn setup_verb(w: &StateWriter, actor: &str, args: &Value) -> Response {
             {
                 return Err(refuse(ErrorKind::Conflict, "nothing to apply", ""));
             }
+            // Issue 1996: the tool groups' paths, each asked against the lines in makibad's home
+            // as it stands now, before anything is set: one that crosses refuses the whole read.
+            let reads = setup_reads(&record)?;
             let set = |key: &str, project: Option<&str>, value: String, had: &str| {
                 let mut args = json!({"action": "set", "key": key, "value": value, "expect": had});
                 if let Some(p) = project {
@@ -7313,6 +7418,19 @@ fn setup_verb(w: &StateWriter, actor: &str, args: &Value) -> Response {
                     super::setup::with(had, &new),
                     had,
                 )?;
+            }
+            if let Some(value) = reads {
+                let had = super::setup::text(&record, "reads_read");
+                if setup_setting(w.conn(), slug, super::project::READS_KEY).map_err(internal)?
+                    != had
+                {
+                    let why = format!(
+                        "{} of {slug} changed since this setup read it; nothing set",
+                        super::project::READS_KEY
+                    );
+                    return Err(refuse(ErrorKind::Conflict, why, ""));
+                }
+                super::project::set_reads(w, actor, slug, &value).map_err(internal)?;
             }
             let read = &record["read"];
             event("setup_applied", &json!({"repo": repo, "read": read}))?;

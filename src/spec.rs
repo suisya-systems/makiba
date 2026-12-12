@@ -664,6 +664,10 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
         "projects[].network_hosts",
         "the hosts listed for the project, a comma list",
     ),
+    (
+        "projects[].read_paths",
+        "the folders under home the project's workers may read beside their own places and the tool folders their worktree's files show, a comma list written by makibad only",
+    ),
     ("projects[].phase", "the project's phase, early or stable"),
     ("projects[].repo", "the project's repository as OWNER/NAME"),
     (
