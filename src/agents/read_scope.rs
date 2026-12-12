@@ -152,18 +152,31 @@ pub fn expand(spelling: &str, home: &Path, base: &Path) -> PathBuf {
 
 /// The build-tool places of `TOOLS` present under `home`, resolved. A link in `~/bin` or
 /// `~/.local/bin` reopens nothing more (Issue 2025): a tool whose link points outside the `TOOLS`
-/// entries reads nothing there until it is granted explicitly (Issue 1996).
+/// entries reads nothing there until it is granted explicitly (Issue 1996). Each place is narrowed
+/// around the credential places inside it (`narrow`, Issue 2044); what is left out is printed.
 pub fn tools(home: &Path) -> Vec<PathBuf> {
     let home = resolve(home);
     let mut out: Vec<PathBuf> = Vec::new();
-    let mut add = |p: PathBuf| {
-        if !out.contains(&p) {
+    for t in TOOLS {
+        if let Some(p) = present(&home, &spelled(t))
+            && !out.contains(&p)
+        {
             out.push(p);
         }
-    };
-    for t in TOOLS {
-        if let Some(p) = present(&home, &spelled(t)) {
-            add(p);
+    }
+    let (kept, left) = narrow(&out, WALK_CAP);
+    for (p, why) in &left {
+        eprintln!("makibad: read scope: {} left out: {why}", p.display());
+    }
+    dedup(kept)
+}
+
+/// `paths` without repeats, in their order.
+fn dedup(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        if !out.contains(&p) {
+            out.push(p);
         }
     }
     out
@@ -184,6 +197,191 @@ const CREDENTIAL_NAMES: &[&str] = &[
     ".git-credentials",
     ".pgpass",
 ];
+
+/// Whether a file or folder named `name` can hold a credential (Issues 1996, 2044): a name of
+/// `CREDENTIAL_NAMES`, or one starting `.yarnrc` or `credentials`. The one matcher of these names:
+/// `crossing` refuses a spelling with such a part, and `narrow` closes such an entry inside a
+/// tool place.
+pub fn credential_named(name: &str) -> bool {
+    CREDENTIAL_NAMES.contains(&name)
+        || name.starts_with(".yarnrc")
+        || name.starts_with("credentials")
+}
+
+/// Extensions of source code: a file named `credentials` with one of them is a library's code (a
+/// crate's `credentials.rs`), not a store, and narrows no tool place (Issue 2044).
+const SOURCE_EXTENSIONS: &[&str] = &[
+    "rs", "py", "js", "mjs", "cjs", "ts", "mts", "cts", "go", "rb", "java", "kt", "c", "h", "cc",
+    "cpp", "hpp", "cs", "swift", "php",
+];
+
+/// Whether `name` starts `credentials` and ends in a source extension (Issue 2044).
+fn stray_source(name: &str) -> bool {
+    name.starts_with("credentials")
+        && Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| SOURCE_EXTENSIONS.contains(&e))
+}
+
+/// The most entries `narrow` reads in one tool place (Issue 2044): about six times the largest
+/// place measured (a `.rustup` of 107,118 entries). A place past it is left out.
+pub const WALK_CAP: usize = 1_000_000;
+
+/// The characters the sandbox reads as a pattern in a path of its lists, which `allowed` and the
+/// hook compare literally.
+const PATTERN: [char; 4] = ['*', '?', '[', ']'];
+
+fn patterned(p: &Path) -> bool {
+    p.to_string_lossy().contains(PATTERN)
+}
+
+/// The credential places inside the tool place `entry` (resolved), each by its real path, added
+/// to `hits` (Issue 2044): an entry named as a credential (`credential_named`; a file not a
+/// `stray_source`), and a link so named with the place it really leads to, wherever that lies.
+/// Links are not followed further. A credential-named folder is still read, for the
+/// credential-named links inside it. `Err` when a folder or an entry's type cannot be read, or
+/// more than `cap` entries are seen. A place that is no folder is not read.
+fn credential_hits(entry: &Path, cap: usize, hits: &mut Vec<PathBuf>) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(entry)
+        .map_err(|e| format!("{} cannot be read: {e}", entry.display()))?;
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    let mut seen = 0usize;
+    // Each folder to read, and whether it lies inside a credential-named folder.
+    let mut folders = vec![(entry.to_path_buf(), false)];
+    while let Some((dir, inside)) = folders.pop() {
+        let unreadable = |e: std::io::Error| format!("{} cannot be read: {e}", dir.display());
+        for item in std::fs::read_dir(&dir).map_err(unreadable)? {
+            let item = item.map_err(unreadable)?;
+            seen += 1;
+            if seen > cap {
+                return Err(format!(
+                    "it holds more than {cap} entries, the most read for credential-named files"
+                ));
+            }
+            let path = item.path();
+            let kind = item
+                .file_type()
+                .map_err(|e| format!("{} cannot be read: {e}", path.display()))?;
+            let name = item.file_name();
+            let name = name.to_string_lossy();
+            let named = credential_named(&name);
+            if kind.is_symlink() {
+                if named && !stray_source(&name) {
+                    if let Ok(real) = std::fs::canonicalize(&path) {
+                        hits.push(real);
+                    }
+                    hits.push(path);
+                }
+            } else if kind.is_dir() {
+                if named && !inside {
+                    hits.push(path.clone());
+                }
+                folders.push((path, inside || named));
+            } else if named && !inside && !stray_source(&name) {
+                hits.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The pieces of the folder `dir` that hold none of `hits` (each inside `dir`), added to
+/// `pieces`: a child that is a hit is skipped, one on the way to a hit is split in turn, any
+/// other is a piece; a link child, and a folder on the way whose path the sandbox would read as
+/// a pattern, are added to `left` with why. `Err` when a folder cannot be listed.
+fn split(
+    dir: &Path,
+    hits: &[&PathBuf],
+    pieces: &mut Vec<PathBuf>,
+    left: &mut Vec<(PathBuf, String)>,
+) -> Result<(), String> {
+    if patterned(dir) {
+        left.push((
+            dir.to_path_buf(),
+            "it holds a credential-named place and a character the sandbox reads as a pattern"
+                .into(),
+        ));
+        return Ok(());
+    }
+    let unreadable = |e: std::io::Error| format!("{} cannot be read: {e}", dir.display());
+    for item in std::fs::read_dir(dir).map_err(unreadable)? {
+        let item = item.map_err(unreadable)?;
+        let path = item.path();
+        if hits.iter().any(|h| **h == path) {
+            continue;
+        }
+        let kind = item
+            .file_type()
+            .map_err(|e| format!("{} cannot be read: {e}", path.display()))?;
+        if kind.is_dir() && hits.iter().any(|h| h.starts_with(&path)) {
+            split(&path, hits, pieces, left)?;
+        } else if kind.is_symlink() {
+            left.push((
+                path,
+                "it is a link in a folder that holds a credential-named place".into(),
+            ));
+        } else {
+            pieces.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// The tool places `entries` (resolved) of one launch, narrowed so that no credential place
+/// inside them is reopened (Issue 2044): the places and pieces to keep, and those left out with
+/// why. Every place is read first (`credential_hits`, at most `cap` entries each), so that a
+/// credential-named link in one place closes its target in another. A place that cannot be read
+/// whole, or that is or lies inside a credential place, is left out; one that holds none is kept
+/// whole; any other is split into the pieces beside its credential places (`split`), a piece the
+/// sandbox would read as a pattern left out.
+pub fn narrow(entries: &[PathBuf], cap: usize) -> (Vec<PathBuf>, Vec<(PathBuf, String)>) {
+    let mut hits: Vec<PathBuf> = Vec::new();
+    let mut walked: Vec<PathBuf> = Vec::new();
+    let mut left: Vec<(PathBuf, String)> = Vec::new();
+    for entry in entries {
+        match credential_hits(entry, cap, &mut hits) {
+            Ok(()) => walked.push(entry.clone()),
+            Err(why) => left.push((entry.clone(), why)),
+        }
+    }
+    let mut kept: Vec<PathBuf> = Vec::new();
+    for entry in walked {
+        if hits.iter().any(|h| entry.starts_with(h)) {
+            left.push((
+                entry,
+                "it is or lies inside a credential-named place".into(),
+            ));
+            continue;
+        }
+        let inside: Vec<&PathBuf> = hits.iter().filter(|h| h.starts_with(&entry)).collect();
+        if inside.is_empty() {
+            kept.push(entry);
+            continue;
+        }
+        let mut pieces = Vec::new();
+        let mut out = Vec::new();
+        match split(&entry, &inside, &mut pieces, &mut out) {
+            Ok(()) => {
+                for p in pieces {
+                    if patterned(&p) {
+                        left.push((
+                            p,
+                            "it lies beside a credential-named place and holds a character the sandbox reads as a pattern".into(),
+                        ));
+                    } else {
+                        kept.push(p);
+                    }
+                }
+                left.extend(out);
+            }
+            Err(why) => left.push((entry, why)),
+        }
+    }
+    (kept, left)
+}
 
 /// The places under home no read list reaches beside `PRIVATE_PLACES` and the git credential
 /// files (Issue 1996).
@@ -215,10 +413,7 @@ pub fn crossing(spelling: &str, home: &Path) -> Option<String> {
             .components()
             .find_map(|c| {
                 let n = c.as_os_str().to_string_lossy();
-                (CREDENTIAL_NAMES.contains(&n.as_ref())
-                    || n.starts_with(".yarnrc")
-                    || n.starts_with("credentials"))
-                .then(|| n.into_owned())
+                credential_named(&n).then(|| n.into_owned())
             })
     };
     if let Some(n) = named(&raw).or_else(|| named(&real)) {
@@ -256,7 +451,8 @@ pub fn present(home: &Path, spelling: &str) -> Option<PathBuf> {
 
 /// A worker launch's tool places (Issue 1996): `ALWAYS`, then the entries of each group of
 /// `groups`, then the spellings of `listed` (the project's `read_paths`), each kept when present
-/// under `home`. One that `crossing` refuses, or an unknown group, is left out with why.
+/// under `home`. One that `crossing` refuses, or an unknown group, is left out with why. The places
+/// kept are then narrowed around the credential places inside them (`narrow`, Issue 2044).
 pub fn reads(
     home: &Path,
     groups: &[&str],
@@ -284,7 +480,12 @@ pub fn reads(
             kept.push(p);
         }
     }
-    (kept, left)
+    let (kept, out) = narrow(&kept, WALK_CAP);
+    left.extend(
+        out.into_iter()
+            .map(|(p, why)| (p.display().to_string(), why)),
+    );
+    (dedup(kept), left)
 }
 
 /// What `allowed` keeps and what it leaves out, each with the deny it would reopen.
