@@ -265,6 +265,7 @@ term.blocked	入力待ちで停止
 term.done	完了
 term.idle	待機中
 term.suspended	makiba の再起動まで中断
+term.resuming	再開中
 term.working	作業中
 own.up.question	makiba の起動が途中で止まりました。表示された内容に対応して、もう一度起動しますか?
 own.up.if_yes	原因がなくなれば、次の起動は止まったところから進みます。

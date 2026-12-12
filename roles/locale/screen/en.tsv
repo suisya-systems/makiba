@@ -179,6 +179,7 @@ term.idle	idle
 term.blocked	stopped at a prompt
 term.done	done
 term.suspended	suspended until makiba starts again
+term.resuming	resuming
 gap.missing	missing: {x}
 active.title	Active now
 active.stuck_first	stuck ones first
