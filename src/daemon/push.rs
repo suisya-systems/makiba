@@ -422,11 +422,7 @@ pub fn design_wait(c: &rusqlite::Connection, task: &str) -> Result<Option<String
 fn judged_base(dir: &Path, j: &Job) -> std::result::Result<String, String> {
     let b = &j.before.default_branch;
     let r = format!("refs/remotes/origin/{b}");
-    git(
-        dir,
-        &["fetch", "-q", "origin", &format!("+refs/heads/{b}:{r}")],
-    )
-    .map_err(|e| {
+    destination::base(dir, b).map_err(|e| {
         format!(
             "the base {b} cannot be fetched from origin ({e}), so the branch cannot be checked \
              before CI (Issue 307); nothing was pushed, push again"
@@ -678,18 +674,7 @@ fn on_pull_request(text: &str) -> bool {
 
 /// Whether `branch` is already where `push_head` sends it.
 fn at_origin(dir: &Path, branch: &str) -> std::result::Result<bool, String> {
-    Ok(origin_head(dir, branch)?.is_some())
-}
-
-/// The head of `branch` where `push_head` sends it, if the branch is there.
-fn origin_head(dir: &Path, branch: &str) -> std::result::Result<Option<String>, String> {
-    let full = format!("refs/heads/{branch}");
-    let refs = remote(dir, &["ls-remote", "--heads", &push_url(dir)?, &full])?;
-    Ok(refs.lines().find_map(|l| {
-        let mut words = l.split_whitespace();
-        let sha = words.next()?;
-        (words.next() == Some(full.as_str())).then(|| sha.to_string())
-    }))
+    Ok(destination::head(dir, branch)?.is_some())
 }
 
 /// What a thread did.
@@ -758,23 +743,10 @@ enum BranchPr {
 /// another, no commit of the branch's own) or GitHub cannot be read, which leaves the push's
 /// notice as it is.
 fn branch_pr(dir: &Path, j: &Job, base: &str, sent: &str) -> Option<BranchPr> {
-    use super::owner_repo_from_url;
     if j.branch == j.before.default_branch {
         return None;
     }
-    let origin = git(dir, &["config", "--get-all", "remote.origin.url"]).ok()?;
-    let repo = owner_repo_from_url(&origin).filter(|_| origin.lines().count() == 1)?;
-    if owner_repo_from_url(j.before.origin_url.as_deref()?).as_ref() != Some(&repo) {
-        return None;
-    }
-    // The commits are published where the push went: the URL fetched from, or one that names the
-    // same repository. A push URL of origin's own that names another opens nothing.
-    let to = push_url(dir).ok()?;
-    if git(dir, &["remote", "get-url", "origin"]).ok()? != to
-        && owner_repo_from_url(&to).as_ref() != Some(&repo)
-    {
-        return None;
-    }
+    let repo = destination::repo_pushed_to(dir, j.before.origin_url.as_deref())?;
     let log = git(
         dir,
         &[
@@ -1341,7 +1313,7 @@ fn acceptance_boundary() -> PathBuf {
 }
 
 /// Issue 2001: whether the place `push_head` sends to already holds `sent` on `branch`: read from
-/// the push URL (`origin_head`), never the fetch URL. Its head is fetched from there when it is not
+/// the push URL (`destination`), never the fetch URL. Its head is fetched from there when it is not
 /// `sent`, so that `sent`'s ancestry can be read. A read that fails is an error, never "not held".
 fn held_at_push(
     dir: &Path,
@@ -1355,24 +1327,14 @@ fn held_at_push(
              told ({e}); nothing was pushed, push again"
         )
     };
-    let Some(there) = origin_head(dir, branch).map_err(cannot)? else {
+    let Some(there) = destination::head(dir, branch).map_err(cannot)? else {
         return Ok(false);
     };
     if there.eq_ignore_ascii_case(sent) {
         return Ok(true);
     }
-    let url = push_url(dir).map_err(cannot)?;
-    remote(
-        dir,
-        &[
-            "fetch",
-            "-q",
-            "--no-tags",
-            &url,
-            &format!("+refs/heads/{branch}:refs/makiba/held/{task}"),
-        ],
-    )
-    .map_err(cannot)?;
+    let spec = format!("+refs/heads/{branch}:refs/makiba/held/{task}");
+    destination::fetch(dir, &[spec]).map_err(cannot)?;
     is_ancestor(dir, sent, &there).map_err(cannot)
 }
 
@@ -1861,7 +1823,7 @@ fn lone_test_commit(dir: &Path, base: &str, head: &str, branch: &str, m: &str) -
     let (t, _) = gate::find_manifest(dir, base, head).ok()??;
     let outside = git(dir, &["rev-list", "--count", &format!("{base}..{t}")]).ok()?;
     let alone = outside == "1"
-        && (t == head || origin_head(dir, branch).ok()?.as_deref() == Some(t.as_str()));
+        && (t == head || destination::head(dir, branch).ok()?.as_deref() == Some(t.as_str()));
     alone.then_some(t)
 }
 
@@ -1956,52 +1918,116 @@ fn push_head(
     private: &[Known],
 ) -> std::result::Result<(), String> {
     scan(dir, head, private)?;
-    git(
-        dir,
-        &[
-            "push",
-            "--no-follow-tags",
-            "origin",
-            &format!("{head}:refs/heads/{branch}"),
-        ],
-    )
-    .map(drop)
+    destination::push(dir, head, branch)
 }
 
-/// `git` for a command whose arguments hold origin's URL: git's message without the arguments,
-/// which could carry a credential.
-fn remote(dir: &Path, args: &[&str]) -> std::result::Result<String, String> {
-    git(dir, args).map_err(|e| {
-        let why = e
-            .strip_prefix(&format!("git {}: ", args.join(" ")))
-            .unwrap_or("");
-        format!(
-            "origin cannot be read ({why}), so the outgoing commits cannot be scanned; nothing \
-             was pushed"
-        )
-    })
-}
+/// Issue 2028: where this file reads and writes a remote. `push origin` sends to origin's push
+/// URL, which may be another repository than the one origin is fetched from: what is about a
+/// pushed branch is asked there, and only a base is read from the fetch URL. Nothing outside this
+/// module names either (tests/push_destination_2028.rs).
+mod destination {
+    use super::git;
+    use std::path::Path;
 
-/// The one URL `push origin` sends to, as it is; what cannot be told refuses.
-fn push_url(dir: &Path) -> std::result::Result<String, String> {
-    let urls = remote(dir, &["remote", "get-url", "--push", "--all", "origin"])?;
-    let mut urls = urls.lines();
-    let (Some(url), None) = (urls.next(), urls.next()) else {
-        return Err(
-            "origin has more than one push URL, so the outgoing commits cannot be \
-                    scanned against one remote; nothing was pushed"
-                .into(),
-        );
-    };
-    // `push origin` connects to `url` as it is; `ls-remote <url>` would rewrite it once more.
-    if remote(dir, &["ls-remote", "--get-url", url])? != url {
-        return Err(
-            "origin's push URL is rewritten again by a url insteadOf rule, so the remote \
-                    the scan would read is not the one pushed to; nothing was pushed"
-                .into(),
-        );
+    /// The head of `branch` where `push` sends it, if the branch is there.
+    pub(super) fn head(dir: &Path, branch: &str) -> Result<Option<String>, String> {
+        let full = format!("refs/heads/{branch}");
+        let refs = remote(dir, &["ls-remote", "--heads", &push_url(dir)?, &full])?;
+        Ok(refs.lines().find_map(|l| {
+            let mut words = l.split_whitespace();
+            let sha = words.next()?;
+            (words.next() == Some(full.as_str())).then(|| sha.to_string())
+        }))
     }
-    Ok(url.to_string())
+
+    /// Every branch and tag of the place `push` sends to, as `ls-remote` prints them.
+    pub(super) fn heads_and_tags(dir: &Path) -> Result<String, String> {
+        let url = push_url(dir)?;
+        remote(dir, &["ls-remote", "--heads", "--tags", &url])
+    }
+
+    /// Fetch `specs` from the place `push` sends to; git's message alone when it fails.
+    pub(super) fn fetch(dir: &Path, specs: &[String]) -> Result<(), String> {
+        let url = push_url(dir)?;
+        let mut args = vec!["fetch", "-q", "--no-tags", &url];
+        args.extend(specs.iter().map(String::as_str));
+        without_args(dir, &args).map(drop)
+    }
+
+    /// Fetch the base `branch` into `refs/remotes/origin/<branch>` from origin's fetch URL. For a
+    /// base only, never a branch that was pushed.
+    pub(super) fn base(dir: &Path, branch: &str) -> Result<(), String> {
+        let spec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+        git(dir, &["fetch", "-q", "origin", &spec]).map(drop)
+    }
+
+    /// Send `head` to `branch`; no tag follows.
+    pub(super) fn push(dir: &Path, head: &str, branch: &str) -> Result<(), String> {
+        let spec = format!("{head}:refs/heads/{branch}");
+        git(dir, &["push", "--no-follow-tags", "origin", &spec]).map(drop)
+    }
+
+    /// The `owner/name` a pull request of what was pushed may be opened in: origin's one URL and
+    /// the project's `origin_url` name it, and the push went there (the URL fetched from, or one
+    /// that names the same repository). A push URL of origin's own that names another opens
+    /// nothing.
+    pub(super) fn repo_pushed_to(dir: &Path, project_url: Option<&str>) -> Option<String> {
+        use super::super::owner_repo_from_url;
+        let origin = git(dir, &["config", "--get-all", "remote.origin.url"]).ok()?;
+        let repo = owner_repo_from_url(&origin).filter(|_| origin.lines().count() == 1)?;
+        if owner_repo_from_url(project_url?).as_ref() != Some(&repo) {
+            return None;
+        }
+        let to = push_url(dir).ok()?;
+        if git(dir, &["remote", "get-url", "origin"]).ok()? != to
+            && owner_repo_from_url(&to).as_ref() != Some(&repo)
+        {
+            return None;
+        }
+        Some(repo)
+    }
+
+    /// `git` for a command whose arguments hold origin's URL: git's message without the
+    /// arguments, which could carry a credential.
+    fn without_args(dir: &Path, args: &[&str]) -> Result<String, String> {
+        git(dir, args).map_err(|e| {
+            e.strip_prefix(&format!("git {}: ", args.join(" ")))
+                .unwrap_or("")
+                .to_string()
+        })
+    }
+
+    /// `without_args`, saying what then cannot be done.
+    fn remote(dir: &Path, args: &[&str]) -> Result<String, String> {
+        without_args(dir, args).map_err(|why| {
+            format!(
+                "origin cannot be read ({why}), so the outgoing commits cannot be scanned; \
+                 nothing was pushed"
+            )
+        })
+    }
+
+    /// The one URL `push origin` sends to, as it is; what cannot be told refuses.
+    fn push_url(dir: &Path) -> Result<String, String> {
+        let urls = remote(dir, &["remote", "get-url", "--push", "--all", "origin"])?;
+        let mut urls = urls.lines();
+        let (Some(url), None) = (urls.next(), urls.next()) else {
+            return Err(
+                "origin has more than one push URL, so the outgoing commits cannot be \
+                        scanned against one remote; nothing was pushed"
+                    .into(),
+            );
+        };
+        // `push origin` connects to `url` as it is; `ls-remote <url>` would rewrite it once more.
+        if remote(dir, &["ls-remote", "--get-url", url])? != url {
+            return Err(
+                "origin's push URL is rewritten again by a url insteadOf rule, so the remote \
+                        the scan would read is not the one pushed to; nothing was pushed"
+                    .into(),
+            );
+        }
+        Ok(url.to_string())
+    }
 }
 
 /// Issue 231: what pushing `head` would send (every object it reaches that no branch or tag of
@@ -2010,8 +2036,7 @@ fn push_url(dir: &Path) -> std::result::Result<String, String> {
 /// line and the shape, never the text. Anything that cannot be read refuses too. Issue 2010: then
 /// the known private strings `private` (`private_scan`); every path a refusal shows is redacted.
 fn scan(dir: &Path, head: &str, private: &[Known]) -> std::result::Result<(), String> {
-    let url = push_url(dir)?;
-    let refs = remote(dir, &["ls-remote", "--heads", "--tags", &url])?;
+    let refs = destination::heads_and_tags(dir)?;
     // On standard input: a remote with many branches and tags would not fit in the arguments.
     let range: String = [head, "--not"]
         .into_iter()
@@ -2358,28 +2383,32 @@ fn first_match(dir: &Path, objects: &str) -> std::result::Result<Option<Match>, 
 }
 
 fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
-    let fetch = |b: &str| {
-        git(
-            dir,
-            &[
-                "fetch",
-                "-q",
-                "origin",
-                &format!("+refs/heads/{b}:refs/remotes/origin/{b}"),
-            ],
-        )
-    };
-    fetch(base).map_err(|e| format!("the base {base} cannot be fetched from origin: {e}"))?;
-    fetch(&j.branch).map_err(|e| {
+    let branch = &j.branch;
+    if base == branch {
+        // The base and the branch are read from two places (Issue 2028), and this would write one
+        // ref from both.
+        return Err(format!(
+            "an update's base cannot be the task's own branch {branch}; nothing was merged or \
+             pushed"
+        ));
+    }
+    destination::base(dir, base)
+        .map_err(|e| format!("the base {base} cannot be fetched from origin: {e}"))?;
+    // Issue 2028: the branch is read from where the push goes, into a ref of this job's own, which
+    // another fetch of the clone cannot move. `refs/remotes/origin/<branch>` is written too, for
+    // the worker's `git fetch origin`; nothing here reads it.
+    let own = format!("refs/makiba/update/{}", j.task);
+    let specs = [&own, &format!("refs/remotes/origin/{branch}")]
+        .map(|to| format!("+refs/heads/{branch}:{to}"));
+    destination::fetch(dir, &specs).map_err(|e| {
         format!(
-            "the branch {} cannot be fetched from origin (a branch not pushed yet is the \
-             worker's to rebase): {e}",
-            j.branch
+            "the branch {branch} cannot be fetched from where origin pushes (Issue 1487; a branch \
+             not pushed yet is the worker's to rebase): {e}"
         )
     })?;
     let id = |r: String| git(dir, &["rev-parse", "--verify", &format!("{r}^{{commit}}")]);
     let base_id = id(format!("refs/remotes/origin/{base}"))?;
-    let old = id(format!("refs/remotes/origin/{}", j.branch))?;
+    let old = id(own)?;
     let head = &judged_head(j, head, |judged| is_ancestor(dir, head, judged))?;
     if !is_ancestor(dir, &old, head)? {
         // A restart after the merge was pushed and before it was recorded: origin holds the
@@ -2429,7 +2458,6 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
     }
     let judged = judged_base(dir, j)?;
     before_ci(dir, j, &judged, &new)?;
-    // Issue 1487: origin's push URL may be another place than the one the branch was fetched from.
     first_push(dir, j, &judged, &new)?;
     // Issue 1422: the head that goes, the merge included (a base other than the default branch
     // can bring changes of its own).
