@@ -3842,11 +3842,23 @@ fn json_block_refusal(role: Role, to: &str, text: &str) -> Option<DoorError> {
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i].trim();
-        if let Some(info) = line.strip_prefix("```") {
+        // A fence is three or more backticks or tildes; it closes at a line of the same
+        // character, at least as long, with nothing after it.
+        let fence = ['`', '~']
+            .into_iter()
+            .find(|c| line.starts_with(*c))
+            .map(|c| (c, line.chars().take_while(|x| *x == c).count()))
+            .filter(|(_, n)| *n >= 3);
+        if let Some((c, n)) = fence {
+            let info = &line[n * c.len_utf8()..];
             let json = info.trim().eq_ignore_ascii_case("json");
             let close = lines[i + 1..]
                 .iter()
-                .position(|l| l.trim().starts_with("```"))
+                .position(|l| {
+                    let l = l.trim();
+                    let k = l.chars().take_while(|x| *x == c).count();
+                    k >= n && l.len() == k * c.len_utf8()
+                })
                 .map(|n| i + 1 + n);
             if let (true, Some(end)) = (json, close) {
                 let body = lines[i + 1..end].join("\n");
@@ -3863,7 +3875,7 @@ fn json_block_refusal(role: Role, to: &str, text: &str) -> Option<DoorError> {
         if line.starts_with('{')
             && line.ends_with('}')
             && line.contains('"')
-            && let Some(r) = json_refusal(line, i + 1)
+            && let Some(r) = json_refusal(lines[i], i + 1)
         {
             return Some(r);
         }
@@ -14689,6 +14701,20 @@ fn tool(v: Verb) -> Value {
 #[cfg(test)]
 mod tests {
     use super::{CONTEXT_PARTS, Verb, curator_at_work, dispatch_issue, json, save_note, tool};
+
+    /// Issue 1977: a longer fence is read as a fence, a tilde fence hides its lines, and the column
+    /// of an indented line counts its indentation.
+    #[test]
+    fn json_blocks_follow_markdown_fences() {
+        use super::json_block_refusal as refusal;
+        let role = crate::spec::Role::Secretary;
+        let bad = refusal(role, "w-t", "````json\n{\"a\": 1,}\n````").unwrap();
+        assert!(bad.message.contains("at line 2 column"), "{}", bad.message);
+        assert!(refusal(role, "w-t", "~~~sh\n{ echo \"a\"; }\n~~~").is_none());
+        assert!(refusal(role, "w-t", "````sh\n```json\n{\n````").is_none());
+        let e = refusal(role, "w-t", "x\n  {\"a\": 1,}").unwrap();
+        assert!(e.message.contains("at line 2 column 11"), "{}", e.message);
+    }
 
     /// Issue 527: a path wrapped in underscore emphasis or strike marks is still found; a
     /// committed file with underscores in its name, and a file still to be made, are not named.
