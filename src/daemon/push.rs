@@ -124,6 +124,9 @@ struct Before {
     /// design's files that tell a test commit of a shared task; read when the job starts.
     held_back: bool,
     design_files: Vec<String>,
+    /// Issue 2026: the other open, unlanded runs whose design files meet this task's
+    /// (`overlap::others`), read when the job starts.
+    overlap: Vec<super::overlap::Other>,
     /// Issue 2001: the folders the job's thread judges the declared tests with before a push
     /// (`local_acceptance`), set when the thread starts; without them nothing is judged.
     local: Option<Places>,
@@ -280,6 +283,7 @@ impl Before {
             fix_judged: None,
             held_back: serial::holder(c, task)?.is_some(),
             design_files: serial::design_files(c, task)?,
+            overlap: super::overlap::others(c, task)?,
             local: None,
             unjudged: Default::default(),
             // Set by the pass that starts the job (`Push::private_strings`).
@@ -1235,6 +1239,24 @@ fn work(places: &Places, j: &Job) -> Outcome {
                         lines,
                     });
                 }
+            }
+            // Issue 2026: makibad's own first push of the test commit alone does not go while
+            // another open, unlanded run's design lists some of the same files; the secretary's
+            // own push sends it. A commit already at origin (a push replayed after a restart)
+            // goes on.
+            if j.before.reported.is_some()
+                && !j.before.fix
+                && !j.before.overlap.is_empty()
+                && gate::find_manifest(&repo, &base, &sent)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(t, _)| t == sent)
+                && !held_at_push(&repo, &j.branch, &j.task, &sent)?
+            {
+                return Ok(Done::NotPushed {
+                    head: sent,
+                    why: super::overlap::why(&j.before.overlap),
+                });
             }
             // Issue 1845: last of the checks, so that a refusal is told at once.
             let shared = serial::shared(&repo, &base, &sent, &j.before.design_files)?;
