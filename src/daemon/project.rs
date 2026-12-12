@@ -142,6 +142,36 @@ pub fn hosts_of(c: &rusqlite::Connection, project: &str) -> rusqlite::Result<Vec
         .collect())
 }
 
+/// The project's list of the folders under home its workers may read (Issue 1996): see
+/// `tool_groups::READS_KEY`.
+pub const READS_KEY: &str = crate::agents::tool_groups::READS_KEY;
+
+/// The `read_paths` of `project`, each a `~/`-spelling (or an absolute path); none while unset.
+pub fn reads_of(c: &rusqlite::Connection, project: &str) -> rusqlite::Result<Vec<String>> {
+    let v = super::language::get(c, project, READS_KEY)?.unwrap_or_default();
+    Ok(super::setup::parts(&v)
+        .into_iter()
+        .map(String::from)
+        .collect())
+}
+
+/// Store `value` as the `read_paths` of `project`, in the caller's transaction (Issue 1996): only
+/// the door's `setup apply` calls it, with the paths of the reviewed tool groups.
+pub(super) fn set_reads(
+    w: &StateWriter,
+    actor: &str,
+    project: &str,
+    value: &str,
+) -> crate::db::Result<()> {
+    w.append_event(&crate::db::writer::NewEvent {
+        kind: "config_set",
+        actor: Some(actor),
+        payload: Some(&json!({"project": project, "key": READS_KEY, "value": value})),
+        ..Default::default()
+    })?;
+    Ok(())
+}
+
 /// The canonical origin of a repository, as the project row keeps it.
 fn origin_of(owner: &str, name: &str) -> String {
     format!("https://github.com/{owner}/{name}")
@@ -690,6 +720,8 @@ struct Known {
     hosts: std::collections::HashMap<String, String>,
     /// Issue 1865: `required_checks` of every slug the reading can choose.
     checks: std::collections::HashMap<String, String>,
+    /// Issue 1996: `read_paths` of every slug the reading can choose, `None` while unset.
+    reads: std::collections::HashMap<String, Option<String>>,
 }
 
 impl Known {
@@ -707,10 +739,12 @@ impl Known {
         let name = parse_repo(repo).map(|(_, n)| n.to_ascii_lowercase());
         let mut hosts = std::collections::HashMap::new();
         let mut checks = std::collections::HashMap::new();
+        let mut reads = std::collections::HashMap::new();
         let slugs = projects.iter().map(|(s, _)| s.as_str());
         for s in slugs.chain(slug).chain(name.as_deref()) {
             hosts.insert(s.to_string(), setting(s, HOSTS_KEY)?);
             checks.insert(s.to_string(), setting(s, super::required_checks::KEY)?);
+            reads.insert(s.to_string(), super::language::get(conn, s, READS_KEY)?);
         }
         let listed: Vec<Value> = projects
             .iter()
@@ -722,6 +756,7 @@ impl Known {
             status: json!({"projects": listed, "conversation_language": lang}),
             hosts,
             checks,
+            reads,
         })
     }
 }
@@ -744,6 +779,10 @@ fn read_for_secretary(
         ("config", Some(super::required_checks::KEY)) => {
             let project = args["project"].as_str().unwrap_or_default();
             Ok(json!({"value": known.checks.get(project)}))
+        }
+        ("config", Some(READS_KEY)) => {
+            let project = args["project"].as_str().unwrap_or_default();
+            Ok(json!({"value": known.reads.get(project).cloned().flatten()}))
         }
         ("status", _) => Ok(known.status.clone()),
         _ => Err((ErrorKind::Unavailable, format!("{verb} is not read here"))),

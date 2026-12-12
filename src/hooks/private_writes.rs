@@ -19,7 +19,7 @@
 //! makibad (`agents::deny_sandbox_write`); that half is not measured here.
 
 use super::Refusal;
-use super::private_strings::{self, Kind, Known};
+use super::private_strings::{self, Kind, Known, Tally};
 use super::worker_boundary::resolve;
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
@@ -95,7 +95,7 @@ pub fn check(payload: &Value, path: &str, root: &str) -> Result<(), Refusal> {
             crate::lines::L_K15,
             "the list of known private strings",
             format!(
-                "{why}; writes under {CURATED}/ and to {CANDIDATES} are refused until makibad's next start writes the list"
+                "{why}; writes under {CURATED}/ and to {CANDIDATES} are refused until makibad writes the list again"
             ),
         )
     })?;
@@ -129,12 +129,13 @@ pub fn check(payload: &Value, path: &str, root: &str) -> Result<(), Refusal> {
     };
     let old = String::from_utf8_lossy(before.as_deref().unwrap_or_default()).into_owned();
     let new = after(tool, payload, &old);
-    let mut rise: Vec<(Kind, i64)> = Vec::new();
-    let mut add = |pairs: Vec<(Kind, usize)>, sign: i64| {
-        for (k, n) in pairs {
-            match rise.iter_mut().find(|(kind, _)| *kind == k) {
+    // By tally (Issue 2051): one private repository's name taken out makes no room for another's.
+    let mut rise: Vec<(Tally, i64)> = Vec::new();
+    let mut add = |pairs: Vec<(Tally, usize)>, sign: i64| {
+        for (t, n) in pairs {
+            match rise.iter_mut().find(|(tally, _)| *tally == t) {
                 Some((_, total)) => *total += sign * n as i64,
-                None => rise.push((k, sign * n as i64)),
+                None => rise.push((t, sign * n as i64)),
             }
         }
     };
@@ -146,7 +147,7 @@ pub fn check(payload: &Value, path: &str, root: &str) -> Result<(), Refusal> {
     rise.sort();
     match rise.iter().find(|(_, d)| *d > 0) {
         None => Ok(()),
-        Some(&(kind, _)) => Err(refused(&shown, kind, new.as_bytes(), &list)),
+        Some(&((kind, _), _)) => Err(refused(&shown, kind, new.as_bytes(), &list)),
     }
 }
 

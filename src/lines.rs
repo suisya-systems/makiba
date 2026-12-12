@@ -140,6 +140,7 @@ ids! {
     S_23 = Step 23,
     S_24 = Step 24,
     S_25 = Step 25,
+    S_26 = Step 26,
 }
 
 /// What holds a line or a step.
@@ -1083,6 +1084,32 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/push_private_strings_2010.rs",
                 func: Some("a_failed_refresh_at_start_refuses_every_push_even_with_a_stale_list"),
             },
+            Holder::Test {
+                file: "tests/private_repo_names_2051.rs",
+                func: Some(
+                    "private_and_unreadable_repositories_are_listed_and_public_ones_are_not",
+                ),
+            },
+            Holder::Test {
+                file: "tests/private_repo_names_2051.rs",
+                func: Some("a_commit_adding_a_private_name_is_refused_and_the_name_not_shown"),
+            },
+            Holder::Test {
+                file: "tests/private_repo_names_2051.rs",
+                func: Some("swapping_one_private_name_for_another_is_refused"),
+            },
+            Holder::Test {
+                file: "tests/private_repo_names_2051.rs",
+                func: Some("a_list_that_cannot_be_written_refuses_the_push_until_it_is"),
+            },
+            Holder::Test {
+                file: "tests/private_repo_names_2051.rs",
+                func: Some("a_repository_turned_private_is_listed_and_refused"),
+            },
+            Holder::Test {
+                file: "tests/private_repo_names_2051.rs",
+                func: Some("a_restart_lists_by_the_recorded_readings"),
+            },
         ],
     },
     Entry {
@@ -1233,7 +1260,24 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/close_accepted_limit.rs",
                 func: Some("without_the_persons_acceptance_the_close_is_refused"),
             },
-            Holder::Open(Some(2045)),
+            Holder::Test {
+                file: "tests/close_abandon_yes_2045.rs",
+                func: Some(
+                    "the_secretarys_abandon_without_the_persons_yes_is_refused_and_nothing_is_ended",
+                ),
+            },
+            Holder::Test {
+                file: "tests/close_abandon_yes_2045.rs",
+                func: Some(
+                    "the_secretarys_abandon_with_the_persons_recorded_yes_closes_the_run_abandoned",
+                ),
+            },
+            Holder::Test {
+                file: "tests/close_abandon_yes_2045.rs",
+                func: Some(
+                    "the_abandon_question_is_answered_by_the_person_alone_and_wakes_no_worker",
+                ),
+            },
         ],
     },
     Entry {
@@ -1373,7 +1417,19 @@ pub const ENTRIES: &[Entry] = &[
     Entry {
         id: S_3,
         statement: "A task starts from the newest origin/main, and its first report says the sha.",
-        holders: &[Holder::Open(None)],
+        holders: &[
+            Holder::Test {
+                file: "tests/review_record.rs",
+                func: Some("a_code_runs_start_report_names_the_head_of_its_work_tree"),
+            },
+            Holder::Test {
+                file: "tests/review_record.rs",
+                func: Some(
+                    "a_start_report_is_refused_when_the_head_does_not_hold_the_dispatch_base",
+                ),
+            },
+            Holder::Open(None),
+        ],
     },
     Entry {
         id: S_4,
@@ -1504,6 +1560,17 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/language_check_gate.rs",
                 func: None,
             },
+            Holder::Hook("merge-gate"),
+            Holder::Settings {
+                file: "roles/secretary/settings.json",
+                entry: "hook merge-gate",
+            },
+            Holder::Test {
+                file: "tests/secretary_gh_bodies_2012.rs",
+                func: Some(
+                    "non_english_titles_and_bodies_are_refused_unless_the_project_says_otherwise",
+                ),
+            },
             Holder::Open(None),
         ],
     },
@@ -1514,8 +1581,14 @@ pub const ENTRIES: &[Entry] = &[
     },
     Entry {
         id: S_15,
-        statement: "The done report says which kinds of file the diff touches, how the change was run and its known limits.",
-        holders: &[Holder::Open(None)],
+        statement: "The done report says which kinds of file the diff touches, how the change was run and its known limits, and marks each follow-up now or backlog.",
+        holders: &[
+            Holder::Test {
+                file: "tests/review_record.rs",
+                func: Some("a_follow_up_without_now_or_backlog_is_refused"),
+            },
+            Holder::Open(None),
+        ],
     },
     Entry {
         id: S_16,
@@ -1704,6 +1777,29 @@ pub const ENTRIES: &[Entry] = &[
             Holder::Test {
                 file: "tests/secretary_ci_watch_2020.rs",
                 func: Some("a_call_run_in_background_passes"),
+            },
+        ],
+    },
+    Entry {
+        id: S_26,
+        statement: "The secretary's Issues and pull requests carry the sections and lines the issue and pull-request skills fix.",
+        holders: &[
+            Holder::Hook("merge-gate"),
+            Holder::Settings {
+                file: "roles/secretary/settings.json",
+                entry: "hook merge-gate",
+            },
+            Holder::Test {
+                file: "tests/secretary_gh_bodies_2012.rs",
+                func: Some(
+                    "issue_bodies_that_break_a_rule_are_refused_naming_it_and_valid_ones_pass",
+                ),
+            },
+            Holder::Test {
+                file: "tests/secretary_gh_bodies_2012.rs",
+                func: Some(
+                    "pull_request_bodies_without_their_close_line_are_refused_and_with_it_pass",
+                ),
             },
         ],
     },

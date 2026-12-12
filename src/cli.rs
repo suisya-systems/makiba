@@ -502,7 +502,8 @@ pub enum Command {
         design_first: bool,
     },
     /// Close a task's run; refused before its done report unless --abandon, or --limit for a
-    /// merged run with a known limit the person accepted.
+    /// merged run with a known limit the person accepted. The secretary's --abandon names the
+    /// person's yes with --pending and --reason.
     Close {
         task_id: String,
         #[arg(long)]
@@ -513,7 +514,7 @@ pub enum Command {
         /// The review finding the person accepted as a known limit (one line).
         #[arg(long)]
         limit: Option<String>,
-        /// The pending entry the person answered yes for the limit.
+        /// The pending entry the person answered yes for the limit, or for the abandon.
         #[arg(long)]
         pending: Option<i64>,
     },

@@ -75,6 +75,7 @@ static INIT: Once = Once::new();
 /// workplaces. Each test uses a project of its own in it.
 fn init() -> PathBuf {
     INIT.call_once(|| {
+        makibad::process_knowledge();
         let home = HOME.get_or_init(|| tempfile::tempdir().unwrap());
         let root = std::fs::canonicalize(home.path()).unwrap();
         let script = root.join("gh");
@@ -323,11 +324,11 @@ impl Org {
     /// The worker of `task` reports `state` with `text`.
     fn report(&self, task: &str, state: &str, text: &str) {
         let worker = self.worker(task);
-        self.call(
-            &worker,
-            "report",
-            json!({"state": state, "task": task, "text": text}),
-        );
+        let mut args = json!({"state": state, "task": task, "text": text});
+        if state == "done" {
+            args["lessons"] = json!("Lessons: none matched");
+        }
+        self.call(&worker, "report", args);
     }
 
     /// The secretary records the pull request `pr` of `task`.
@@ -570,12 +571,9 @@ fn waits_for_names_only_the_dependencies_not_yet_landed_or_let_go() {
     assert_eq!(r["waits_for"], json!([51, 52]), "{r}");
     assert_eq!(r["stop_line"], Value::Null, "{r}");
 
-    // One dependency is abandoned: a question to the person; the wait is not settled yet.
-    org.call(
-        &org.secretary,
-        "close",
-        json!({"task_id": a, "abandon": true}),
-    );
+    // One dependency is abandoned (by the person: Issue 2045): a question to the person; the wait
+    // is not settled yet.
+    org.call(&org.person, "close", json!({"task_id": a, "abandon": true}));
     let mut asked = None;
     wait("the question about the abandoned dependency", || {
         asked = org

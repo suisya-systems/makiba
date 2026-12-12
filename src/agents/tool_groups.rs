@@ -1,0 +1,123 @@
+//! The tool groups a project's files show (Issue 1996): the `read_scope::TOOLS` entries split
+//! into those every worker launch reopens and one group per ecosystem, and the recognition of the
+//! groups from a repository's file paths. It names nothing else of the crate: the person's
+//! `makiba setup` drafts with it and reaches neither the daemon nor the database.
+
+use std::collections::BTreeMap;
+
+/// The project setting that holds the folders under home its workers may read beside their own
+/// places and the tool groups their worktree's files show. Written by makibad only (the door's
+/// `setup apply`); `config get` reads it, no verb sets it.
+pub const READS_KEY: &str = "read_paths";
+
+/// The `TOOLS` entries every worker launch reopens, whatever its project: git's configuration and
+/// the folders of the person's own programs.
+pub const ALWAYS: &[&str] = &[
+    ".gitconfig",
+    ".config/git/config",
+    ".config/git/ignore",
+    ".config/git/attributes",
+    ".local/bin",
+    "bin",
+];
+
+/// The tool groups: each the `TOOLS` entries of one ecosystem, reopened for a project whose files
+/// show it (`recognise`). With `ALWAYS` they are exactly `TOOLS`.
+pub const GROUPS: &[(&str, &[&str])] = &[
+    (
+        "rust",
+        &[
+            ".rustup",
+            ".cargo/bin",
+            ".cargo/registry",
+            ".cargo/git",
+            ".cargo/config.toml",
+            ".cargo/config",
+            ".cache/sccache",
+        ],
+    ),
+    (
+        "node",
+        &[
+            ".nvm",
+            ".volta",
+            ".local/share/fnm",
+            ".npm",
+            ".cache/node",
+            ".cache/node-gyp",
+            ".cache/typescript",
+            ".cache/ms-playwright",
+            ".cache/puppeteer",
+        ],
+    ),
+    ("pnpm", &[".local/share/pnpm", ".cache/pnpm"]),
+    ("yarn", &[".yarn/berry", ".cache/yarn"]),
+    ("bun", &[".bun/bin", ".bun/install"]),
+    (
+        "python",
+        &[
+            ".pyenv",
+            ".cache/pip",
+            ".cache/uv",
+            ".local/share/uv",
+            ".local/lib",
+        ],
+    ),
+    ("go", &["go", "sdk", ".cache/go-build"]),
+    ("deno", &[".cache/deno"]),
+    ("pre-commit", &[".cache/pre-commit"]),
+];
+
+/// The entries of the group `name`, or `None` when no group has that name.
+pub fn paths_of(name: &str) -> Option<&'static [&'static str]> {
+    GROUPS.iter().find(|(g, _)| *g == name).map(|(_, p)| *p)
+}
+
+/// A home-relative entry as a list spells it: `~/<entry>`.
+pub fn spelled(entry: &str) -> String {
+    format!("~/{entry}")
+}
+
+/// The most paths kept as the sources of one group.
+const SOURCES: usize = 3;
+
+/// The groups the repository-relative file paths `files` show, each with the paths that show it
+/// (at most `SOURCES`). A path with a `node_modules` part is not read. A manifest is the sign:
+/// `package.json` (node; pnpm, yarn and bun by their own files, only in a repository that has a
+/// `package.json` somewhere, not necessarily in the same folder), `pyproject.toml`, `setup.py`,
+/// `setup.cfg`, `Pipfile`, `uv.lock`, `requirements*.txt` or a `.py` file (python), `Cargo.toml`
+/// (rust), `go.mod` (go), `deno.json(c)` (deno), `.pre-commit-config.yaml` (pre-commit). A
+/// lockfile alone shows nothing.
+pub fn recognise(files: &[&str]) -> BTreeMap<&'static str, Vec<String>> {
+    let mut found: BTreeMap<&'static str, Vec<String>> = Default::default();
+    for path in files {
+        if path.split('/').any(|c| c == "node_modules") {
+            continue;
+        }
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let group = match name {
+            "package.json" => "node",
+            "pnpm-lock.yaml" | "pnpm-workspace.yaml" => "pnpm",
+            "yarn.lock" | ".yarnrc.yml" => "yarn",
+            "bun.lock" | "bun.lockb" | "bunfig.toml" => "bun",
+            "pyproject.toml" | "setup.py" | "setup.cfg" | "Pipfile" | "uv.lock" => "python",
+            n if n.starts_with("requirements") && n.ends_with(".txt") => "python",
+            n if n.ends_with(".py") => "python",
+            "Cargo.toml" => "rust",
+            "go.mod" => "go",
+            "deno.json" | "deno.jsonc" => "deno",
+            ".pre-commit-config.yaml" => "pre-commit",
+            _ => continue,
+        };
+        let sources = found.entry(group).or_default();
+        if sources.len() < SOURCES && !sources.iter().any(|s| s == path) {
+            sources.push(path.to_string());
+        }
+    }
+    if !found.contains_key("node") {
+        for g in ["pnpm", "yarn", "bun"] {
+            found.remove(g);
+        }
+    }
+    found
+}

@@ -382,6 +382,7 @@ setup.note.secretary	窓口の依頼で makiba が読み取った内容です
 setup.note.register	{repo} をプロジェクト {x} として登録し、このマシンに複製します
 setup.note.registered	{repo} は登録済みのプロジェクト {x} です
 setup.note.kept	許可済みの接続先はそのまま残ります: {x}
+setup.note.reads	ワーカーは {x} のツールフォルダを読めます（{path} から判断）: {list}
 setup.note.refused	{x} はワーカーに開放できないため追加しません
 setup.note.unread	{path} に必要な接続先を makiba は読み取れませんでした
 setup.note.cut	GitHub のファイル一覧が途中で切れたため、読んでいないファイルがあります

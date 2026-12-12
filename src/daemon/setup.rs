@@ -323,6 +323,8 @@ struct Ready {
     test_folders: Vec<String>,
     /// [`SIGNERS_FILE`]'s object id, when it is listed (Issue 1869).
     signers: Option<String>,
+    /// Issue 1996: the tool groups the file list shows, each with the files that show it.
+    tools: BTreeMap<&'static str, Vec<String>>,
 }
 
 /// A required check was read. A read of the checks that failed is its own question and does not
@@ -598,6 +600,7 @@ fn read_github(
         unread: publishes.is_none(),
         trust_list: !whole || files.contains(&super::design_approval::TRUST_FILE),
         test_folders: test_folders(&files),
+        tools: crate::agents::tool_groups::recognise(&files),
         signers: tree["tree"]
             .as_array()
             .into_iter()
@@ -706,6 +709,35 @@ pub(super) fn new_hosts(record: &Value) -> Vec<&str> {
         .collect()
 }
 
+/// Issue 1996: the tool groups the record drafts, by name (none in a record kept before).
+pub(super) fn new_reads(record: &Value) -> Vec<&str> {
+    record["reads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["group"].as_str())
+        .collect()
+}
+
+/// Issue 1996: the `read_paths` value the record's groups make, with what it was read as: the
+/// spellings already kept, then each group's entries not among them. An unknown group adds none
+/// (the door refuses the record).
+fn reads_value(record: &Value) -> Vec<String> {
+    let mut value: Vec<String> = parts(text(record, "reads_read"))
+        .into_iter()
+        .map(String::from)
+        .collect();
+    for g in new_reads(record) {
+        for e in crate::agents::tool_groups::paths_of(g).unwrap_or_default() {
+            let s = crate::agents::tool_groups::spelled(e);
+            if !value.contains(&s) {
+                value.push(s);
+            }
+        }
+    }
+    value
+}
+
 /// The items of a kept proposal as the terminal lists them, in the order they are applied: each
 /// its line and the lines under it.
 pub(super) fn item_lines(record: &Value) -> Vec<Vec<String>> {
@@ -741,6 +773,28 @@ pub(super) fn item_lines(record: &Value) -> Vec<Vec<String>> {
                 .collect();
             sources.sort();
             lines.push(format!("   - {}: {}", text(h, "host"), sources.join("; ")));
+        }
+        items.push(lines);
+    }
+    // Issue 1996: the folders under home the project's workers may read, by tool group.
+    if !new_reads(record).is_empty() {
+        let had = text(record, "reads_read");
+        let mut lines = vec![format!(
+            "read_paths of {slug}: {} (tool folders under home its workers may read)",
+            reads_value(record).join(",")
+        )];
+        if !parts(had).is_empty() {
+            lines.push(format!("   - {}: already listed", parts(had).join(", ")));
+        }
+        for r in record["reads"].as_array().into_iter().flatten() {
+            let sources: Vec<String> = r["sources"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(shown)
+                .collect();
+            lines.push(format!("   - {}: {}", text(r, "group"), sources.join(", ")));
         }
         items.push(lines);
     }
@@ -990,6 +1044,17 @@ pub(super) fn read_proposal(
         )?)),
         None => None,
     };
+    // Issue 1996: the project's kept list, by slug (registered or not). A door that does not
+    // know the key (older than this) is proposed no tool groups.
+    let stored_reads = match &chosen {
+        Some((s, _)) => door(
+            "config",
+            json!({"action": "get", "key": crate::agents::tool_groups::READS_KEY, "project": s}),
+        )
+        .ok()
+        .map(|v| stored(&v)),
+        None => None,
+    };
 
     let goals = door("goal", json!({"action": "show", "repo": repo}));
 
@@ -1017,6 +1082,23 @@ pub(super) fn read_proposal(
     let signers = ready.signers.clone();
     let history = matches!(&ready.branch.rules, Ok((_, missing)) if !missing.is_empty());
     let required = required_read(&ready.branch);
+    // Issue 1996: each tool group the files show with an entry the kept list lacks.
+    let reads_read = stored_reads.clone().unwrap_or_default();
+    let reads: Vec<Value> = match &stored_reads {
+        Some(had) => ready
+            .tools
+            .iter()
+            .filter(|(g, _)| {
+                crate::agents::tool_groups::paths_of(g).is_some_and(|entries| {
+                    entries.iter().any(|e| {
+                        !parts(had).contains(&crate::agents::tool_groups::spelled(e).as_str())
+                    })
+                })
+            })
+            .map(|(g, sources)| json!({"group": g, "sources": sources}))
+            .collect(),
+        None => Vec::new(),
+    };
     let (ready, ready_questions) = ready_lines(&branch, &ready, say, goals);
     questions.extend(ready_questions);
 
@@ -1042,7 +1124,7 @@ pub(super) fn read_proposal(
         notes.push(json!({"kind": "cut"}));
     }
     notes.push(json!({"kind": "more"}));
-    let record = json!({
+    let mut record = json!({
         "repo": repo,
         "slug": chosen.as_ref().map(|(s, _)| s),
         "slug_why": chosen.as_ref().map(|(_, why)| why),
@@ -1054,6 +1136,10 @@ pub(super) fn read_proposal(
         "hosts": new,
         "notes": notes,
     });
+    if !reads.is_empty() {
+        record["reads"] = reads.into();
+        record["reads_read"] = reads_read.into();
+    }
     Ok(Reading {
         record,
         ci_words,

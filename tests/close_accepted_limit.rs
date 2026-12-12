@@ -428,9 +428,17 @@ fn an_unmerged_run_is_refused() {
 fn an_abandon_carries_its_reason() {
     let org = Org::new(&["a1", "a2", "u", "done", "retry"]);
 
+    // The secretary's abandon names the person's yes (Issue 2045).
+    let yes = org.ask_person(
+        "a1",
+        "Abandon a1 and close it as abandoned",
+        "superseded by 999",
+    );
+    org.answer(&org.person, yes, "yes");
     org.close(
         &org.secretary,
-        json!({"task_id": "a1", "abandon": true, "reason": "superseded by 999"}),
+        json!({"task_id": "a1", "abandon": true, "reason": "superseded by 999",
+               "pending": yes}),
     )
     .unwrap();
     assert_eq!(org.status("a1"), "abandoned");
@@ -484,6 +492,13 @@ fn an_abandon_carries_its_reason() {
         json!({"state": "done", "task": "retry", "text": "finished"}),
     )
     .unwrap();
+    // The person's yes to the abandon of the retry below (Issue 2045), asked while the run is open.
+    let retry_yes = org.ask_person(
+        "retry",
+        "Abandon retry and close it as abandoned",
+        "drop the unsaved work",
+    );
+    org.answer(&org.person, retry_yes, "yes");
     org.close(&org.secretary, json!({"task_id": "retry"}))
         .unwrap();
     org.writer()
@@ -497,7 +512,8 @@ fn an_abandon_carries_its_reason() {
         .unwrap();
     org.close(
         &org.secretary,
-        json!({"task_id": "retry", "abandon": true, "reason": "drop the unsaved work"}),
+        json!({"task_id": "retry", "abandon": true, "reason": "drop the unsaved work",
+               "pending": retry_yes}),
     )
     .unwrap();
     assert_eq!(org.status("retry"), "completed");

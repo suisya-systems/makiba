@@ -1719,6 +1719,23 @@ fn setups(c: &Ctx) -> Vec<Value> {
                 let list = had.split(',').collect::<Vec<_>>().join(", ");
                 notes.push(c.w.fill("setup.note.kept", &[("x", list)]));
             }
+            // Issue 1996: each tool group whose folders under home the approval lets the
+            // project's workers read, with the files that show it.
+            for r in arr(&s["reads"]) {
+                let group = text(&r["group"]);
+                let list: Vec<String> = crate::agents::read_scope::paths_of(&group)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|e| crate::agents::read_scope::spelled(e))
+                    .collect();
+                let from: Vec<String> = arr(&r["sources"]).iter().map(text).collect();
+                let vals = [
+                    ("x", group),
+                    ("path", from.join(", ")),
+                    ("list", list.join(", ")),
+                ];
+                notes.push(c.w.fill("setup.note.reads", &vals));
+            }
             for note in arr(&s["notes"]) {
                 let key = format!("setup.note.{}", text(&note["kind"]));
                 let vals = [

@@ -356,8 +356,9 @@ fn a_close_without_a_limit_writes_no_pass() {
     .unwrap();
     org.ask(&org.secretary, "close", json!({"task_id": "done"}))
         .unwrap();
+    // The person's own abandon (Issue 2045).
     org.ask(
-        &org.secretary,
+        &org.person,
         "close",
         json!({"task_id": "dropped", "abandon": true, "reason": "superseded"}),
     )

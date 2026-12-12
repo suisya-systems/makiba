@@ -98,6 +98,7 @@ const TEST_ALREADY: &str = "def test_already():\n    assert True\n";
 fn root() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {
+        common::makibad::process_knowledge();
         let root = std::fs::canonicalize(tempfile::tempdir().unwrap().keep()).unwrap();
         for d in ["repos", "workers", "docs", "answers"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
@@ -399,7 +400,8 @@ impl Org {
         let r = self.door.handle(
             Some(&self.worker),
             "report",
-            json!({"state": "done", "task": self.name, "text": text}),
+            json!({"state": "done", "task": self.name, "text": text,
+                   "lessons": "Lessons: none matched"}),
             None,
             true,
         );

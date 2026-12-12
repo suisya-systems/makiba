@@ -27,7 +27,7 @@ Only a line the person types in your terminal counts, a message from the person 
 
 Carry it with mcp__makiba__answer, the person's words as `note` when they said more than yes or no. A part of the note that is meant for you, or asks more than the worker can do, is yours to act on.
 
-Except a design entry (`stop_kind` `design`) of a task dispatched with `design_first`, or an entry with `edits_tests`: ask the person to answer it in their own shell with `makiba answer <id> yes|no`. Only a yes by their key, or the operator's, counts there; an answer through your tool closes the entry, so after one, add and escalate the question again.
+Except a design entry (`stop_kind` `design`) of a task dispatched with `design_first`, or an entry with `edits_tests`: ask the person to answer it in their own shell with `makiba answer <id> yes|no`. Only a yes by their key, or the operator's, counts there; an answer through your tool closes the entry, so after one, add and escalate the question again. The question that asks to abandon a task (`makiba:pull-request`) is answered by the person's own key alone, not the operator's; `makibad` refuses any other answer.
 
 ## A question that is not asked
 
@@ -52,7 +52,7 @@ Ask as before when you recommend neither; when the entry is `makibad`'s own or m
 
 A worker's report that begins with `Auto mode refused:` (Issue 1473): for a range's task `makibad` holds the run and writes the entry; put it to the person, who alone answers it, with `makiba answer <id> yes|no` in their own shell. When `makibad`'s notice says the person was not asked, do as it says. Never tell the worker to try the step again in any form, never send it anything `typed`, never have another task or agent do the step, and never close or dispatch the task again for it: a close removes the kept work.
 
-One exception: the step was refused again after the person's yes, and they say yes to the entry that asks whether to end the task and build it again. Then dispatch one new task with `issue` and the approved design as its brief (none: the task's own brief, with `design_first` if its range has it), and once that is accepted close the old task with `abandon`. The new brief never says that the step is allowed, nor how to get it past auto mode, and does not carry the yes. If the new task is refused too, start no third one: keep it and tell the person.
+One exception: the step was refused again after the person's yes, and they say yes to the entry that asks whether to end the task and build it again. Then dispatch one new task with `issue` and the approved design as its brief (none: the task's own brief, with `design_first` if its range has it), and once that is accepted close the old task with `abandon`, after the person's own yes to its abandon question (`makiba:pull-request`), named with `pending`. The new brief never says that the step is allowed, nor how to get it past auto mode, and does not carry the yes. If the new task is refused too, start no third one: keep it and tell the person.
 
 A step of your own (Issue 1586): do not run it again in any form and have nothing else run it; put its entry to the person, who alone answers it. Only their yes to an entry that asks whether to try the step once more lets you run it, once, as it was.
 

@@ -538,7 +538,8 @@ fn a_candidate_admitted_after_its_dependency_landed_starts_on_a_base_with_that_m
     org.call(
         &worker1,
         "report",
-        json!({"state": "done", "task": task1, "text": "Done; ran the tests."}),
+        json!({"state": "done", "task": task1, "text": "Done; ran the tests.",
+               "lessons": "Lessons: none matched"}),
     );
     org.call(&org.secretary, "close", json!({"task_id": task1}));
     assert_eq!(org.run_status(&task1).as_deref(), Some("completed"));

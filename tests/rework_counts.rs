@@ -13,6 +13,8 @@
 //! write them. The push is accepted by the door and finished as push.rs finishes one that
 //! succeeded (the command `done` and `branch_pushed`), with no git.
 
+mod common;
+
 use makiba::base::stub::Stub;
 use makiba::daemon::belt::fill;
 use makiba::daemon::dispatch::busy;
@@ -42,6 +44,7 @@ impl Org {
     /// a complete read started after its approval; its first task `r<range>-1` at work, with a
     /// code worktree.
     fn new() -> Org {
+        common::makibad::process_knowledge();
         let tmp = tempfile::tempdir().unwrap();
         let db = tmp.path().join("state.db");
         let w = StateWriter::open(&db).unwrap();
@@ -141,11 +144,12 @@ impl Org {
     }
 
     fn report(&self, state: &str) {
-        self.call(
-            &self.worker,
-            "report",
-            json!({"state": state, "task": self.first, "text": format!("{state} report")}),
-        );
+        let mut args =
+            json!({"state": state, "task": self.first, "text": format!("{state} report")});
+        if state == "done" {
+            args["lessons"] = json!("Lessons: none matched");
+        }
+        self.call(&self.worker, "report", args);
     }
 
     fn writer(&self) -> StateWriter {

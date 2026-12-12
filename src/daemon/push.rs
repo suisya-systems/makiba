@@ -41,7 +41,8 @@ use super::serial;
 use crate::db::Result;
 use crate::db::writer::{NewEvent, StateWriter};
 use crate::hooks::git_hook::find;
-use crate::hooks::private_strings::{self, Kind, Known};
+use crate::hooks::private_repos;
+use crate::hooks::private_strings::{self, Known, Tally};
 use crate::spec::AGENT_SECRETARY;
 use rusqlite::OptionalExtension;
 use serde_json::json;
@@ -124,6 +125,9 @@ struct Before {
     /// design's files that tell a test commit of a shared task; read when the job starts.
     held_back: bool,
     design_files: Vec<String>,
+    /// Issue 2026: the other open, unlanded runs whose design files meet this task's
+    /// (`overlap::others`), read when the job starts.
+    overlap: Vec<super::overlap::Other>,
     /// Issue 2001: the folders the job's thread judges the declared tests with before a push
     /// (`local_acceptance`), set when the thread starts; without them nothing is judged.
     local: Option<Places>,
@@ -280,6 +284,7 @@ impl Before {
             fix_judged: None,
             held_back: serial::holder(c, task)?.is_some(),
             design_files: serial::design_files(c, task)?,
+            overlap: super::overlap::others(c, task)?,
             local: None,
             unjudged: Default::default(),
             // Set by the pass that starts the job (`Push::private_strings`).
@@ -1056,8 +1061,8 @@ fn finish_open(w: &StateWriter, a: &Attempt, opened: &Opened) -> Result<()> {
 
 pub struct Push {
     places: Places,
-    /// Issue 2010: how deriving the known private strings went at makibad's start
-    /// (`private_strings::refresh`); while it failed, every job refuses before it reads a file.
+    /// Issue 2010: how the last write of the known private strings went
+    /// (`hooks::private_repos`); while it failed, every job refuses before it reads a file.
     refreshed: std::result::Result<(), String>,
     /// Commands whose thread runs or whose result is not written yet.
     running: HashSet<i64>,
@@ -1235,6 +1240,24 @@ fn work(places: &Places, j: &Job) -> Outcome {
                         lines,
                     });
                 }
+            }
+            // Issue 2026: makibad's own first push of the test commit alone does not go while
+            // another open, unlanded run's design lists some of the same files; the secretary's
+            // own push sends it. A commit already at origin (a push replayed after a restart)
+            // goes on.
+            if j.before.reported.is_some()
+                && !j.before.fix
+                && !j.before.overlap.is_empty()
+                && gate::find_manifest(&repo, &base, &sent)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(t, _)| t == sent)
+                && !held_at_push(&repo, &j.branch, &j.task, &sent)?
+            {
+                return Ok(Done::NotPushed {
+                    head: sent,
+                    why: super::overlap::why(&j.before.overlap),
+                });
             }
             // Issue 1845: last of the checks, so that a refusal is told at once.
             let shared = serial::shared(&repo, &base, &sent, &j.before.design_files)?;
@@ -1511,29 +1534,17 @@ fn in_scratch(
     ]
     .map(String::from)
     .to_vec();
-    // The system folders and bash's own, then the folders of git and python3 where they are
-    // installed elsewhere (a Python of its own with pytest in it).
+    // One mount plan (Issue 2066): the system folders once, bash's own folders, those of git and
+    // python3 where they are installed elsewhere (a Python of its own with pytest in it), the
+    // scratch folder read-write, and what is bound into it or beside it read-only (`extra`), with
+    // every denied place and credential-named entry masked where any of them shows it.
     let deny = super::review::denied(places, person.as_deref());
-    a.extend(super::review::program_mounts(
-        &super::review::SYSTEM.map(Path::new),
-        &bash,
-        person.as_deref(),
-        &deny,
-    )?);
+    let mut programs = vec![bash.clone()];
     for tool in ["git", "python3"] {
         if let Some(p) = super::review::resolve(Path::new(tool)) {
-            a.extend(super::review::program_mounts(
-                &super::review::SYSTEM.map(Path::new),
-                &p,
-                person.as_deref(),
-                &deny,
-            )?);
+            programs.push(p);
         }
     }
-    // The scratch folder read-write, then what is bound into it or beside it read-only. Each of
-    // those (`extra`) is masked as `program_mounts` masks its own: a denied place inside one is
-    // hidden at the place it shows, and one that lies inside a denied place is not given at all.
-    a.extend(["--bind".into(), s(scratch), s(scratch)]);
     let mut extra: Vec<(PathBuf, PathBuf)> = vec![];
     let ro = |extra: &mut Vec<(PathBuf, PathBuf)>, from: &Path, to: &Path| {
         if from.exists() {
@@ -1572,7 +1583,14 @@ fn in_scratch(
     if let Some(ub) = &user_base {
         ro(&mut extra, &ub.join("lib"), &ub.join("lib"));
     }
-    a.extend(masked_mounts(&extra, &deny));
+    a.extend(super::review::plan_mounts(&super::review::MountPlan {
+        system: &super::review::SYSTEM.map(Path::new),
+        programs: &programs,
+        home: person.as_deref(),
+        deny: &deny,
+        writable: Some(scratch),
+        extra: &extra,
+    })?);
     a.extend(["--chdir".into(), s(&repo), "--".into(), s(&bash)]);
     a.extend([
         s(&script),
@@ -1612,42 +1630,6 @@ fn in_scratch(
             boundary.display()
         )
     })
-}
-
-/// Issue 2001: bubblewrap's arguments for the read-only mounts `extra` (from, to) beside the
-/// system's: a mount whose source lies inside a denied place (its path or its real path) is left
-/// out; the others are bound, and after all of them every denied place inside one is hidden where
-/// it shows (`review::masks`, mapped from the source to the place it is bound at): a folder by an
-/// empty one, a file by /dev/null.
-fn masked_mounts(extra: &[(PathBuf, PathBuf)], deny: &[PathBuf]) -> Vec<String> {
-    let s = |p: &Path| p.to_string_lossy().into_owned();
-    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let kept: Vec<&(PathBuf, PathBuf)> = extra
-        .iter()
-        .filter(|(from, _)| {
-            !deny
-                .iter()
-                .any(|q| from.starts_with(q) || real(from).starts_with(real(q)))
-        })
-        .collect();
-    let mut a: Vec<String> = vec![];
-    for (from, to) in &kept {
-        a.extend(["--ro-bind".into(), s(from), s(to)]);
-    }
-    for (from, to) in &kept {
-        for q in super::review::masks(std::slice::from_ref(from), deny) {
-            let Ok(rel) = q.strip_prefix(from) else {
-                continue;
-            };
-            let at = to.join(rel);
-            match q.symlink_metadata() {
-                Ok(m) if m.is_dir() => a.extend(["--tmpfs".into(), s(&at)]),
-                Ok(_) => a.extend(["--ro-bind".into(), "/dev/null".into(), s(&at)]),
-                Err(_) => {}
-            }
-        }
-    }
-    a
 }
 
 /// The checker's path in a repository (`gate::CHECKER` is its built-in copy).
@@ -2191,12 +2173,14 @@ fn private_scan(dir: &Path, range: &str, private: &[Known]) -> std::result::Resu
         range.to_string(),
     )?;
     let empty = git(dir, &["hash-object", "-t", "tree", "/dev/null"])?;
-    // Each kind once, however many values the list holds of it.
-    let mut kinds: Vec<Kind> = private.iter().map(|k| k.kind).collect();
-    kinds.sort();
-    kinds.dedup();
+    // Each tally once: a kind of the machine's strings, or one repository's name.
+    let mut tallies: Vec<Tally> = private_strings::counts(b"", private)
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+    tallies.sort();
     let mut batch = Batch::open(dir)?;
-    let mut seen: HashMap<String, Vec<(Kind, usize)>> = HashMap::new();
+    let mut seen: HashMap<String, Vec<(Tally, usize)>> = HashMap::new();
     let zero = |oid: &str| oid.bytes().all(|b| b == b'0');
     for line in commits.lines() {
         let mut ids = line.split_whitespace();
@@ -2216,10 +2200,10 @@ fn private_scan(dir: &Path, range: &str, private: &[Known]) -> std::result::Resu
         } else {
             parents
         };
-        // Per parent: the rise of each kind; for the first parent, the first path whose own count
-        // of each kind rose, with its new object.
-        let mut rises: Vec<HashMap<Kind, i64>> = Vec::new();
-        let mut where_first: HashMap<Kind, (String, Option<String>)> = HashMap::new();
+        // Per parent: the rise of each tally; for the first parent, the first path whose own count
+        // of each tally rose, with its new object.
+        let mut rises: Vec<HashMap<Tally, i64>> = Vec::new();
+        let mut where_first: HashMap<Tally, (String, Option<String>)> = HashMap::new();
         for (i, parent) in parents.iter().enumerate() {
             let raw = git(
                 dir,
@@ -2234,32 +2218,34 @@ fn private_scan(dir: &Path, range: &str, private: &[Known]) -> std::result::Resu
                     commit,
                 ],
             )?;
-            let mut rise: HashMap<Kind, i64> = HashMap::new();
+            let mut rise: HashMap<Tally, i64> = HashMap::new();
             for e in entries(&raw)? {
-                let mut side = |mode: &str,
-                                oid: &str|
-                 -> std::result::Result<HashMap<Kind, i64>, String> {
-                    let mut n: HashMap<Kind, i64> = HashMap::new();
-                    if zero(oid) {
-                        return Ok(n);
-                    }
-                    for (k, c) in private_strings::counts(e.path.as_bytes(), private) {
-                        *n.entry(k).or_default() += c as i64;
-                    }
-                    if mode != "160000" {
-                        if !seen.contains_key(oid) {
-                            let (_, blob) = batch.read(oid)?;
-                            seen.insert(oid.to_string(), private_strings::counts(&blob, private));
+                let mut side =
+                    |mode: &str, oid: &str| -> std::result::Result<HashMap<Tally, i64>, String> {
+                        let mut n: HashMap<Tally, i64> = HashMap::new();
+                        if zero(oid) {
+                            return Ok(n);
                         }
-                        for (k, c) in &seen[oid] {
-                            *n.entry(*k).or_default() += *c as i64;
+                        for (k, c) in private_strings::counts(e.path.as_bytes(), private) {
+                            *n.entry(k).or_default() += c as i64;
                         }
-                    }
-                    Ok(n)
-                };
+                        if mode != "160000" {
+                            if !seen.contains_key(oid) {
+                                let (_, blob) = batch.read(oid)?;
+                                seen.insert(
+                                    oid.to_string(),
+                                    private_strings::counts(&blob, private),
+                                );
+                            }
+                            for (k, c) in &seen[oid] {
+                                *n.entry(*k).or_default() += *c as i64;
+                            }
+                        }
+                        Ok(n)
+                    };
                 let new = side(&e.new_mode, &e.new_oid)?;
                 let old = side(&e.old_mode, &e.old_oid)?;
-                for &k in &kinds {
+                for &k in &tallies {
                     let d = new.get(&k).copied().unwrap_or(0) - old.get(&k).copied().unwrap_or(0);
                     if d == 0 {
                         continue;
@@ -2274,17 +2260,23 @@ fn private_scan(dir: &Path, range: &str, private: &[Known]) -> std::result::Resu
             }
             rises.push(rise);
         }
-        for &kind in &kinds {
-            if !rises.iter().all(|r| r.get(&kind).copied().unwrap_or(0) > 0) {
+        for &tally in &tallies {
+            if !rises
+                .iter()
+                .all(|r| r.get(&tally).copied().unwrap_or(0) > 0)
+            {
                 continue;
             }
             let (path, blob) = where_first
-                .get(&kind)
+                .get(&tally)
                 .cloned()
                 .unwrap_or_else(|| ("a file".to_string(), None));
             let shown = private_strings::redact(&path, private);
+            let (kind, one) = tally;
+            // The line of the value that rose: the one name, else any value of the kind.
+            let of = one.map_or(private, |i| &private[i..=i]);
             let line = match blob {
-                Some(oid) => private_strings::line_of_kind(&batch.read(&oid)?.1, private, kind),
+                Some(oid) => private_strings::line_of_kind(&batch.read(&oid)?.1, of, kind),
                 None => None,
             };
             let place = match line {
@@ -2644,22 +2636,23 @@ impl Push {
         }
     }
 
-    /// Issue 2010: keep how deriving the known private strings went at makibad's start.
+    /// Issue 2010: keep how the last write of the known private strings went
+    /// (`hooks::private_repos`).
     pub fn private_strings_refreshed(&mut self, done: std::result::Result<(), String>) {
         self.refreshed = done;
     }
 
-    /// Issue 2010: the known private strings a job reads when it starts, from makibad's hooks
-    /// folder; why they cannot be read, when the start could not derive them or the file is not
-    /// the list.
-    fn private_strings(&self) -> std::result::Result<Vec<Known>, String> {
-        if let Err(why) = &self.refreshed {
-            return Err(format!(
-                "they could not be derived at makibad's start ({why}); restart makibad once they \
-                 can be"
-            ));
-        }
-        private_strings::read(&self.places.settings.with_file_name("git-hooks"))
+    /// Issue 2010: the known private strings a job of `project` reads when it starts, from
+    /// makibad's hooks folder, its own repository's name left out (Issue 2051); why they cannot
+    /// be read, when the file does not hold what it should or is not the list.
+    fn private_strings(
+        &self,
+        w: &StateWriter,
+        project: &str,
+    ) -> std::result::Result<Vec<Known>, String> {
+        self.refreshed.clone()?;
+        let list = private_strings::read(&self.places.settings.with_file_name("git-hooks"))?;
+        Ok(private_repos::without_own(list, w.conn(), project))
     }
 
     /// Issue 1575: write what the attempts' threads found, then start a thread for every attempt
@@ -2828,7 +2821,7 @@ impl Push {
                 // is, and a hold of the task stops it.
                 j.before.fix_judged = Some(first_refusal(w.conn(), &j.task)?);
             }
-            j.before.private = Some(self.private_strings());
+            j.before.private = Some(self.private_strings(w, &j.project));
             self.running.insert(j.command);
             if let Some(wt) = &j.worktree {
                 self.busy.insert(wt.clone());
@@ -3707,13 +3700,18 @@ mod tests {
         let state = root.join("state");
         std::fs::create_dir_all(state.join("inside")).unwrap();
         let to = root.join("scratch/cargo/registry");
-        let a = masked_mounts(
-            &[
+        let a = super::super::review::plan_mounts(&super::super::review::MountPlan {
+            system: &[],
+            programs: &[],
+            home: None,
+            deny: &[cache.join("keys"), cache.join("token"), state.clone()],
+            writable: None,
+            extra: &[
                 (cache.clone(), to.clone()),
                 (state.join("inside"), state.join("inside")),
             ],
-            &[cache.join("keys"), cache.join("token"), state.clone()],
-        );
+        })
+        .unwrap();
         let s = |p: &Path| p.to_string_lossy().into_owned();
         assert_eq!(
             a,

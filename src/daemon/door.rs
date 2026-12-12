@@ -168,6 +168,64 @@ fn hold_answer_refusal(
     }))
 }
 
+/// Issue 2045: the question whose yes by the person lets the secretary close `task` as abandoned.
+pub(super) fn abandon_question(task: &str) -> String {
+    format!("Abandon {task} and close it as abandoned")
+}
+
+/// `abandon_question` of the task of the run aliased `run`, as SQL.
+pub(super) fn abandon_question_sql(run: &str) -> String {
+    format!("('Abandon ' || {run}.task_id || ' and close it as abandoned')")
+}
+
+/// The id of the newest answered entry of the run `run_id` (an SQL expression) asking `question`
+/// (an SQL expression), as SQL. Newest by the door's record of the answer, as `language_approval`
+/// reads it (Issue 1521): never by the entry's id, since two entries of one question may be
+/// answered in either order, nor by `answered_at`. An answered entry with no such record counts
+/// as the newest.
+pub(super) fn newest_answered_sql(run_id: &str, question: &str) -> String {
+    format!(
+        "(SELECT p.id FROM pending p WHERE p.run_id = {run_id} AND p.kind = 'question'
+            AND p.status = 'answered' AND p.question = {question}
+          ORDER BY (SELECT max(c.id) FROM commands c
+                     WHERE c.status IN ('accepted', 'done') AND c.verb = 'answer'
+                       AND json_extract(c.args_json, '$.id') = p.id) DESC NULLS FIRST,
+                   p.id DESC LIMIT 1)"
+    )
+}
+
+/// Issue 2045: why `actor` may not answer the entry `args` names, the abandon question of its
+/// run's task, or `None`. Only the person's own answer counts for the close, so any other answer
+/// (the secretary's, the operator's) is refused and leaves the entry to the person.
+fn abandon_answer_refusal(
+    w: &StateWriter,
+    v: Verb,
+    actor: &str,
+    args: &Value,
+) -> rusqlite::Result<Option<String>> {
+    if v != Verb::Answer || actor == crate::spec::AGENT_PERSON {
+        return Ok(None);
+    }
+    let Some(id) = args["id"].as_i64() else {
+        return Ok(None);
+    };
+    let task: Option<String> = w
+        .conn()
+        .query_row(
+            &format!(
+                "SELECT r.task_id FROM pending p JOIN runs r ON r.id = p.run_id
+                 WHERE p.id = ?1 AND p.kind = 'question' AND p.question = {}",
+                abandon_question_sql("r")
+            ),
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(task.map(|task| {
+        format!("pending entry {id} asks to abandon {task}: only the person answers it")
+    }))
+}
+
 /// Issue 1754: the end of the hold for the person that entry `id` asks, in the caller's
 /// transaction: `merge_hold_lifted` with the entry's id, when the entry is such a question.
 fn hold_question_ended(
@@ -502,6 +560,8 @@ fn more_args(v: Verb) -> &'static [&'static str] {
             "owners_read",
             "hosts_read",
             "hosts",
+            "reads_read",
+            "reads",
             "notes",
             "ci_words",
             "branch",
@@ -663,6 +723,16 @@ impl Door {
         }
         // Issue 1754: the question of a hold for the person is answered by the person alone.
         if let Some(message) = hold_answer_refusal(&w, v, role, &args).map_err(internal)? {
+            let r = Err(refuse(
+                ErrorKind::Denied,
+                message,
+                "the person answers it with makiba answer in their own shell",
+            ));
+            let _ = record(&w, &actor, verb, &args, idem, &r);
+            return r;
+        }
+        // Issue 2045: the abandon question of a task is answered by the person alone.
+        if let Some(message) = abandon_answer_refusal(&w, v, &actor, &args).map_err(internal)? {
             let r = Err(refuse(
                 ErrorKind::Denied,
                 message,
@@ -3038,8 +3108,12 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
     // A stop makibad wrote itself (a gate refusal, a budget; belt.md section 5) is answered to
     // the secretary, who acts on it; it may be a stop of a whole range, with no task. So is an
     // entry `makiba up` wrote for the person (Issue 664, `up_needs_person`), which has no run.
+    // Issue 2045: so is the abandon question of a task, so that its answer wakes no worker.
     let to_worker = retry && !auto_mode_ends(w.conn(), id).map_err(internal)?;
-    if belt_stop && kind == "question" && !to_worker {
+    let abandon = task
+        .as_deref()
+        .is_some_and(|t| question == abandon_question(t));
+    if (belt_stop || abandon) && kind == "question" && !to_worker {
         // Issue 1743: the secretary takes the person's message as their word, so no line of the
         // question can pass for their answer or note.
         let mut body = format!("Answer to pending entry {id} (quoted below): {answer}");
@@ -3994,24 +4068,8 @@ fn json_block_refusal(role: Role, to: &str, text: &str) -> Option<DoorError> {
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i].trim();
-        // A fence is three or more backticks or tildes; it closes at a line of the same
-        // character, at least as long, with nothing after it.
-        let fence = ['`', '~']
-            .into_iter()
-            .find(|c| line.starts_with(*c))
-            .map(|c| (c, line.chars().take_while(|x| *x == c).count()))
-            .filter(|(_, n)| *n >= 3);
-        if let Some((c, n)) = fence {
-            let info = &line[n * c.len_utf8()..];
+        if let Some((info, close)) = fence_at(&lines, i) {
             let json = info.trim().eq_ignore_ascii_case("json");
-            let close = lines[i + 1..]
-                .iter()
-                .position(|l| {
-                    let l = l.trim();
-                    let k = l.chars().take_while(|x| *x == c).count();
-                    k >= n && l.len() == k * c.len_utf8()
-                })
-                .map(|n| i + 1 + n);
             if let (true, Some(end)) = (json, close) {
                 let body = lines[i + 1..end].join("\n");
                 if let Some(r) = json_refusal(&body, i + 2) {
@@ -4034,6 +4092,27 @@ fn json_block_refusal(role: Role, to: &str, text: &str) -> Option<DoorError> {
         i += 1;
     }
     None
+}
+
+/// The code fence `lines[at]` opens: its info string, and the line that closes it, `None` when
+/// none does. A fence is three or more backticks or tildes; it closes at a line of the same
+/// character, at least as long, with nothing after it.
+fn fence_at<'a>(lines: &[&'a str], at: usize) -> Option<(&'a str, Option<usize>)> {
+    let line = lines[at].trim();
+    let c = ['`', '~'].into_iter().find(|c| line.starts_with(*c))?;
+    let n = line.chars().take_while(|x| *x == c).count();
+    if n < 3 {
+        return None;
+    }
+    let close = lines[at + 1..]
+        .iter()
+        .position(|l| {
+            let l = l.trim();
+            let k = l.chars().take_while(|x| *x == c).count();
+            k >= n && l.len() == k * c.len_utf8()
+        })
+        .map(|p| at + 1 + p);
+    Some((&line[n * c.len_utf8()..], close))
 }
 
 /// The refusal for `block` (starting at line `first` of the message) when it does not parse.
@@ -4495,6 +4574,397 @@ fn handed<'a>(
     })
 }
 
+/// Issue 2007: refuse a worker's report that is not of the shape the worker rules ask, and say
+/// whether it proposes a follow-up.
+fn report_shape(
+    w: &StateWriter,
+    task: &str,
+    state: &str,
+    text: &str,
+    handed: &Handed,
+) -> Result<bool, DoorError> {
+    let code: bool = w
+        .conn()
+        .query_row(
+            "SELECT l.kind = 'code' FROM run_launch l JOIN runs r ON r.id = l.run_id
+             WHERE r.task_id = ?1 ORDER BY l.id DESC LIMIT 1",
+            [task],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .unwrap_or(false);
+    if code && state == "start" {
+        start_names_head(w, task, text)?;
+    }
+    if code && state == "done" {
+        if let Some(line) = text
+            .lines()
+            .find(|l| l.starts_with("Lessons:") && handed.lessons != Some(l.trim_end()))
+        {
+            return Err(usage(format!(
+                "the text has a Lessons: line that is not passed as lessons: take {line:?} out of \
+                 the text and pass it as the argument lessons"
+            )));
+        }
+        if handed.lessons.is_none() && !fast_forward_only(text) {
+            return Err(usage(
+                "a done report of a code task passes its Lessons: line as the argument lessons \
+                 (`Lessons: none matched` when none did)",
+            ));
+        }
+    }
+    if let Some(why) = handed.lessons.and_then(lessons_fault) {
+        return Err(usage(format!(
+            "lessons is malformed: {why}. The form is `Lessons: <note>#<entry id> (<source>): \
+             used; ...` with #<entry id> left out when no entry was used, <source> one of index, \
+             brief, rule, role, and in place of `used` also `not applicable (<why>)` or \
+             `wrong (<fact>)`; or `Lessons: none matched`, `(no index)` after it when there is none"
+        )));
+    }
+    let follow_ups = follow_ups(text);
+    if let Some(line) = follow_ups.unmarked {
+        return Err(usage(format!(
+            "the follow-up {line:?} says neither now nor backlog: write the mark first, as \
+             `Follow-up (now): <what and why>`, or under a `Follow-ups:` line as \
+             `- backlog: <what, why and the condition>`; when there is none, `Follow-ups: none`"
+        )));
+    }
+    if handed.nothing_open {
+        let earlier: bool = w
+            .conn()
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM events e JOIN runs r ON r.id = e.run_id
+                 WHERE r.task_id = ?1 AND e.kind = 'worker_reported'
+                   AND json_extract(e.payload_json, '$.follow_up') = 1)",
+                [task],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if earlier || follow_ups.any {
+            return Err(usage(
+                "a report of this task proposed a follow-up, so nothing_open is not true: leave it \
+                 out",
+            ));
+        }
+    }
+    Ok(follow_ups.any)
+}
+
+/// Issue 2007: a start report of a code task names the commit its work tree is at, which holds
+/// the commit the run was dispatched from. A run with no record of that commit (made before this
+/// Issue) whose work tree cannot be read is let through.
+fn start_names_head(w: &StateWriter, task: &str, text: &str) -> Result<(), DoorError> {
+    let base: Option<String> = w
+        .conn()
+        .query_row(
+            "SELECT json_extract(e.payload_json, '$.start') FROM events e
+             JOIN runs r ON r.id = e.run_id
+             WHERE r.task_id = ?1 AND e.kind = 'run_worktree_made' ORDER BY e.id DESC LIMIT 1",
+            [task],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    let run = review_run(w, task)?;
+    let read = w
+        .conn()
+        .path()
+        .and_then(|p| Path::new(p).parent())
+        .and_then(|state| {
+            let gitdir =
+                super::run_repo::dir(&super::prepare::Places::from_env(state).settings, task);
+            let head = super::run_repo::is_run(&gitdir, &run.workplace)
+                .then(|| super::run_repo::commit(&gitdir, &run.workplace, "HEAD"))
+                .flatten()?;
+            Some((gitdir, head))
+        });
+    let Some((gitdir, head)) = read else {
+        return match base {
+            None => Ok(()),
+            Some(_) => Err(refuse(
+                ErrorKind::Conflict,
+                format!(
+                    "the HEAD of the worktree {} cannot be read, so the commit a start report \
+                     names cannot be checked",
+                    run.workplace.display()
+                ),
+                "report blocked saying so",
+            )),
+        };
+    };
+    if let Some(base) = base
+        && super::run_repo::read(
+            &gitdir,
+            &run.workplace,
+            &["merge-base", "--is-ancestor", &base, &head],
+        )
+        .is_err()
+    {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "your worktree's HEAD {head} does not hold {base}, the commit this run was \
+                 dispatched from: merge {base}, then report start naming the new HEAD"
+            ),
+            "",
+        ));
+    }
+    if !text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|t| t == head)
+    {
+        return Err(usage(format!(
+            "a start report of a code task names the commit it starts from, your worktree's \
+             HEAD, in full: {head}"
+        )));
+    }
+    Ok(())
+}
+
+/// The part of `line` (a report's `lessons`) that is not of the grammar of the worker rules, or
+/// `None`.
+fn lessons_fault(line: &str) -> Option<String> {
+    let Some(rest) = line.strip_prefix("Lessons:") else {
+        return Some("it does not start Lessons:".to_string());
+    };
+    let rest = rest.trim();
+    if matches!(rest, "none matched" | "none matched (no index)") {
+        return None;
+    }
+    let (mut depth, mut from, mut parts) = (0usize, 0, Vec::new());
+    for (at, c) in rest.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ';' if depth == 0 => {
+                parts.push(&rest[from..at]);
+                from = at + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&rest[from..]);
+    // One `;` after the last entry is let through.
+    if parts.len() > 1 && parts.last().is_some_and(|p| p.trim().is_empty()) {
+        parts.pop();
+    }
+    parts
+        .into_iter()
+        .map(str::trim)
+        .find_map(|p| lesson_fault(p).map(|why| format!("in the entry {p:?}, {why}")))
+}
+
+/// What one entry of `lessons` is wrong in, or `None`.
+fn lesson_fault(entry: &str) -> Option<&'static str> {
+    let word = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    };
+    let Some((note, rest)) = entry.split_once(" (") else {
+        return Some("there is no `(<source>)` after the note");
+    };
+    let (name, id) = note
+        .split_once('#')
+        .map_or((note, None), |(n, i)| (n, Some(i)));
+    let kebab = name.split('-').all(|w| {
+        !w.is_empty()
+            && w.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    });
+    if !kebab {
+        return Some("the note is not a note's name (kebab-case, no folder, no .md)");
+    }
+    if id.is_some_and(|i| !word(i)) {
+        return Some("what follows # is not one entry id");
+    }
+    let Some((source, outcome)) = rest.split_once("): ") else {
+        return Some("there is no `: ` and outcome after `(<source>)`");
+    };
+    if !["index", "brief", "rule", "role"].contains(&source) {
+        return Some("the source is not index, brief, rule or role");
+    }
+    let reason = |lead: &str| {
+        outcome
+            .strip_prefix(lead)
+            .and_then(|r| r.strip_suffix(')'))
+            .is_some_and(|r| !r.trim().is_empty())
+    };
+    if outcome == "used" || reason("not applicable (") || reason("wrong (") {
+        return None;
+    }
+    Some("the outcome is not `used`, `not applicable (<why>)` or `wrong (<fact>)`")
+}
+
+/// What the follow-ups of a report text say.
+#[derive(Default)]
+struct FollowUps<'a> {
+    /// The text proposes at least one.
+    any: bool,
+    /// The first that says neither `now` nor `backlog`.
+    unmarked: Option<&'a str>,
+}
+
+impl<'a> FollowUps<'a> {
+    fn add(&mut self, line: &'a str, marked: bool) {
+        self.any = true;
+        if !marked && self.unmarked.is_none() {
+            self.unmarked = Some(line.trim());
+        }
+    }
+}
+
+/// Whether `s` says there is none: the word alone, with no more than punctuation after it.
+fn says_none(s: &str) -> bool {
+    s.to_ascii_lowercase()
+        .strip_prefix("none")
+        .is_some_and(|r| {
+            r.trim_matches([' ', '.', ',', ':', ';', ')', '*', '_'])
+                .is_empty()
+        })
+}
+
+/// The words of `line` after its list marker, heading marks and emphasis, and whether it is a
+/// list item.
+fn bare_line(line: &str) -> (&str, bool) {
+    let mut s = line.trim_start();
+    let mut item = false;
+    if let Some(r) = ["- ", "* ", "+ "].iter().find_map(|m| s.strip_prefix(m)) {
+        (s, item) = (r, true);
+    } else {
+        let r = s.trim_start_matches(|c: char| c.is_ascii_digit());
+        if r.len() < s.len()
+            && let Some(r) = r.strip_prefix(". ").or_else(|| r.strip_prefix(") "))
+        {
+            (s, item) = (r, true);
+        }
+    }
+    (
+        s.trim_start_matches(['#', '*', '_', '`', '[', '(', ' ']),
+        item,
+    )
+}
+
+/// Whether `s` starts with the mark `now` or `backlog`, as a word of its own.
+fn follow_up_mark(s: &str) -> bool {
+    let s = s.trim_start_matches([':', '*', '_', '`', '[', '(', ')', ']', '-', ' ', ',']);
+    ["now", "backlog"].iter().any(|m| {
+        s.get(..m.len()).is_some_and(|w| w.eq_ignore_ascii_case(m))
+            && !s[m.len()..].starts_with(|c: char| c.is_alphanumeric())
+    })
+}
+
+/// What follows the follow-up label `bare` starts with, or `None` when it starts with none.
+fn follow_up_label(bare: &str) -> Option<&str> {
+    let lower = bare.to_ascii_lowercase();
+    let at = if lower.starts_with("proposed ") { 9 } else { 0 };
+    let word = ["follow-up", "followup", "follow up"]
+        .iter()
+        .find(|w| lower[at..].starts_with(**w))?;
+    let mut end = at + word.len();
+    if lower[end..].starts_with('s') {
+        end += 1;
+    }
+    let rest = &bare[end..];
+    // `Follow-up of #N` is the line of an Issue's text that names its parent.
+    let next = rest.trim_start().to_ascii_lowercase();
+    (!rest.starts_with(|c: char| c.is_alphanumeric()) && !next.starts_with("of #")).then_some(rest)
+}
+
+/// Read `text` for follow-ups, outside fenced code. A follow-up is a line that starts with
+/// `Follow-up` (or `Follow-ups`, `Followup`, `Follow up`, also after `Proposed `); a label with
+/// nothing after it, or ending `:` with no mark, is a heading, and each list item under it is a
+/// follow-up, however the list is indented; an item indented further than the list's own is a
+/// detail of one. Its mark is the first word after the label (a number of the label aside, or
+/// after its colon), or of the item. A heading with no list under it is itself a follow-up with no
+/// mark when it says more than the label and a count, or has prose under it that does not say
+/// there is none.
+fn follow_ups(text: &str) -> FollowUps<'_> {
+    let mut found = FollowUps::default();
+    let mut under = false;
+    // The indentation of the items of the list under the last heading.
+    let mut margin = usize::MAX;
+    // The heading under which nothing is read yet, and whether it says more than the label.
+    let mut open: Option<(&str, bool)> = None;
+    let lines: Vec<&str> = text.lines().collect();
+    let mut at = 0;
+    while at < lines.len() {
+        let line = lines[at];
+        // A block of code is not read. A fence that never closes hides nothing, and a line of
+        // inline code is no backtick fence.
+        if let Some((info, Some(end))) = fence_at(&lines, at)
+            && !(line.trim_start().starts_with('`') && info.contains('`'))
+        {
+            at = end + 1;
+            continue;
+        }
+        at += 1;
+        let (words, item) = bare_line(line);
+        if let Some(rest) = follow_up_label(words) {
+            // A list item under a heading is what the heading introduces.
+            if let Some((head, true)) = open.take()
+                && !item
+            {
+                found.add(head, false);
+            }
+            // `Follow-up 2 (now): ...`, `Follow-ups (2):`.
+            let rest = rest
+                .trim_start()
+                .trim_start_matches(|c: char| c.is_ascii_digit() || c == '#' || c == '.');
+            let tail = rest
+                .trim_matches([':', '*', '_', '.', ' '])
+                .to_ascii_lowercase();
+            let count = tail
+                .trim_matches(['(', ')'])
+                .chars()
+                .all(|c| c.is_ascii_digit());
+            // In a list under a heading, such a line is an item of it, not a heading of its own,
+            // and it does not end the list.
+            let indent = line.len() - line.trim_start().len();
+            let listed = under && item && indent <= margin;
+            if listed {
+                (margin, open) = (indent, None);
+            }
+            if says_none(&tail) {
+            } else if !listed
+                && (count || (rest.trim_end().ends_with(':') && !follow_up_mark(rest)))
+            {
+                (under, margin) = (true, usize::MAX);
+                open = Some((line, !count));
+            } else {
+                let after = rest.split_once(':').map(|(_, a)| a);
+                found.add(
+                    line,
+                    follow_up_mark(rest) || after.is_some_and(follow_up_mark),
+                );
+            }
+        } else if under {
+            let indent = line.len() - line.trim_start().len();
+            if item && indent <= margin {
+                margin = indent;
+                open = None;
+                if !says_none(words) {
+                    found.add(line, follow_up_mark(words));
+                }
+            } else if !item && words.chars().any(char::is_alphanumeric) {
+                let heading = line.trim_start().starts_with('#');
+                if let Some((head, worded)) = open.take()
+                    && !says_none(words)
+                    && (worded || !heading)
+                {
+                    found.add(head, false);
+                }
+                under = indent > 0;
+            }
+        }
+    }
+    if let Some((head, true)) = open {
+        found.add(head, false);
+    }
+    found
+}
+
 /// Save what a done report handed over, through `note`: the lines to end its body with, and
 /// whether every save held. Each file saved is put in `undo`, for the door to remove when the
 /// report does not stand.
@@ -4825,6 +5295,7 @@ fn report_saving(
         return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
     }
     let handed = handed(args, role, state, text)?;
+    let follow_up = role == Role::Worker && report_shape(w, task, state, text, &handed)?;
     // Issue 1908: a done report at a head whose latest CI failed is refused before it is stored.
     if state == "done"
         && role == Role::Worker
@@ -4971,6 +5442,10 @@ fn report_saving(
                 .all(|k| args.get(*k).is_none_or(Value::is_null))
         {
             payload["fast_forward_only"] = json!(true);
+        }
+        // Issue 2007: a later `nothing_open` of the task is refused, and no landing closes it.
+        if follow_up {
+            payload["follow_up"] = json!(true);
         }
         // Absent is not declared (Issue 1557): a note that could not be saved withdraws it, so
         // the secretary closes the task and saves it.
@@ -5308,9 +5783,14 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
     if reason.is_some() && !abandon && limit.is_none() {
         return Err(usage("a reason is given with abandon or with a limit"));
     }
-    if pending.is_some() && limit.is_none() {
+    if pending.is_some() && limit.is_none() && !abandon {
         return Err(usage(
-            "pending names the person's yes to a limit: give the limit",
+            "pending names the person's yes to a limit or to an abandon: give the limit or abandon",
+        ));
+    }
+    if pending.is_some() && abandon && reason.is_none() {
+        return Err(usage(
+            "an abandon with pending takes the reason the person said yes to",
         ));
     }
     // The newest close of the run that was accepted (an `already` answer is not one).
@@ -5344,6 +5824,10 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
     let retry = closed && last.as_deref() == Some("failed");
     if closed && !retry {
         return Ok(json!({"task_id": task, "closed": "already"}));
+    }
+    // Issue 2045: an abandon is the person's word: their own close, or their recorded yes.
+    if abandon && (role != Role::Person || pending.is_some()) {
+        abandon_yes(w, task, run, reason.as_deref().unwrap_or(""), pending)?;
     }
     let record = match (&limit, retry) {
         (Some(_), true) => {
@@ -5505,6 +5989,52 @@ pub(super) fn close_by_makibad(w: &StateWriter, task: &str) -> Result<(), String
 /// the person's yes to it, with the reason as its `why`, is the person's word for that limit.
 fn limit_question(task: &str, finding: &str) -> String {
     format!("Accept as a known limit of {task} and close it as completed: {finding}")
+}
+
+/// Issue 2045: `Ok` when the pending entry `pending` of the run `run` of `task` is the person's
+/// own yes to `abandon_question` with `reason` as its `why` (the record an accepted limit is read
+/// from), else the refusal: an abandon that is not the person's own close needs it. It counts
+/// only as the newest answer to that question for the run (`newest_answered_sql`): the person's
+/// later no decides over it.
+fn abandon_yes(
+    w: &StateWriter,
+    task: &str,
+    run: i64,
+    reason: &str,
+    pending: Option<i64>,
+) -> Result<(), DoorError> {
+    let question = abandon_question(task);
+    let found = match pending {
+        None => false,
+        Some(id) => w
+            .conn()
+            .query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM pending
+                       WHERE id = ?1 AND run_id = ?2 AND kind = 'question' AND status = 'answered'
+                         AND answer = 'yes' AND answered_by = ?3 AND question = ?4
+                         AND json_extract(context_json, '$.why') = ?5 AND answered_at IS NOT NULL
+                         AND id = {})",
+                    newest_answered_sql("?2", "?4")
+                ),
+                params![id, run, crate::spec::AGENT_PERSON, question, reason],
+                |r| r.get(0),
+            )
+            .map_err(internal)?,
+    };
+    if found {
+        return Ok(());
+    }
+    Err(refuse(
+        ErrorKind::Conflict,
+        format!("no recorded yes: the person has not answered yes to abandoning {task}"),
+        format!(
+            "pending add, for the task, the question {question:?} with the reason as why, \
+             escalate it, have the person answer it in their own shell (makiba answer <id> yes), \
+             and close with --abandon, --reason and --pending; or the person closes it with \
+             makiba close {task} --abandon"
+        ),
+    ))
 }
 
 /// The record of a limit the person accepted for the run `run` of `task` (Issue 320), or the
@@ -6503,6 +7033,9 @@ fn config(w: &StateWriter, actor: &str, args: &Value) -> Response {
 
 fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
     let key = str_arg(args, "key")?;
+    if key == super::project::READS_KEY {
+        return read_paths(w, args);
+    }
     if super::settings::find(key).is_none() {
         return Err(usage(format!(
             "no setting {key:?}; the settings are {}",
@@ -6761,6 +7294,28 @@ fn network_hosts(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Re
     Ok(v)
 }
 
+/// `config get read_paths --project <slug>` (Issue 1996): the project's kept list of folders under
+/// home its workers may read, read by slug whether or not the project is registered yet. No verb
+/// sets it: makibad writes it at `setup apply`, from the reviewed tool groups only.
+fn read_paths(w: &StateWriter, args: &Value) -> Response {
+    let key = super::project::READS_KEY;
+    if str_arg(args, "action")? != "get" {
+        return Err(refuse(
+            ErrorKind::Denied,
+            format!("{key} is written by makibad only: makiba setup drafts it"),
+            "",
+        ));
+    }
+    let project = args
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| usage(format!("{key} is a project's: name it with --project")))?;
+    plain_name("project", project)?;
+    let v = super::language::get(w.conn(), project, key).map_err(internal)?;
+    Ok(json!({"key": key, "project": project, "value": v}))
+}
+
 /// `config get|set secretary_read_paths` (Issue 2011): the folders of the person's the secretary
 /// may read, a comma list of absolute paths (`secretary_reads::paths_value`). Stored as
 /// `config_set`; the secretary's hook reads the newest at each read, so it applies at once.
@@ -6907,7 +7462,11 @@ fn setup_blocked(conn: &Connection, record: &Value) -> rusqlite::Result<Option<&
     let hosts_differ = !super::setup::new_hosts(record).is_empty()
         && setup_setting(conn, slug, super::project::HOSTS_KEY)?
             != super::setup::text(record, "hosts_read");
-    if owners_differ || hosts_differ {
+    // Issue 1996: as for hosts, the kept list must still be the one the proposal was read with.
+    let reads_differ = !super::setup::new_reads(record).is_empty()
+        && setup_setting(conn, slug, super::project::READS_KEY)?
+            != super::setup::text(record, "reads_read");
+    if owners_differ || hosts_differ || reads_differ {
         return Ok(Some("changed"));
     }
     if slug.is_empty() {
@@ -6996,6 +7555,27 @@ pub(super) fn setup_checked(args: &Value) -> Result<Value, DoorError> {
     if slug.is_none() && (register || !hosts.is_empty()) {
         return Err(bad("a project and its hosts need a slug"));
     }
+    // Issue 1996: the tool groups makibad drafted, by name only; the door maps each to its paths
+    // at the apply. A record without them (kept before, or by an older setup) drafts nothing.
+    let mut reads = Vec::new();
+    for r in args["reads"].as_array().into_iter().flatten() {
+        let group = super::setup::text(r, "group");
+        if crate::agents::read_scope::paths_of(group).is_none() {
+            return Err(bad("an unknown tool group"));
+        }
+        let sources: Vec<String> = r["sources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .take(16)
+            .map(super::setup::shown)
+            .collect();
+        reads.push(json!({"group": group, "sources": sources}));
+    }
+    if slug.is_none() && !reads.is_empty() {
+        return Err(bad("a project's tool groups need a slug"));
+    }
     let mut notes = Vec::new();
     for n in list("notes")? {
         let kind = super::setup::text(n, "kind");
@@ -7022,6 +7602,10 @@ pub(super) fn setup_checked(args: &Value) -> Result<Value, DoorError> {
         "hosts": hosts,
         "notes": notes,
     });
+    if !reads.is_empty() {
+        record["reads"] = reads.into();
+        record["reads_read"] = super::setup::shown(super::setup::text(args, "reads_read")).into();
+    }
     if let Some(w @ ("no_ci" | "publish_only")) = args["ci_words"].as_str() {
         record["ci_words"] = w.into();
     }
@@ -7309,6 +7893,52 @@ fn asking_changed(conn: &Connection, project: &str, read: &Value) -> rusqlite::R
     )
 }
 
+/// Issue 1996: the `read_paths` value a kept read sets, `None` when it drafts no new group: the
+/// spellings it was read with, then each entry of its groups (`read_scope::GROUPS`) not already
+/// there. A group no table names, or an entry `read_scope::crossing` refuses in makibad's home as
+/// it stands now, refuses the whole read.
+fn setup_reads(record: &Value) -> Result<Option<String>, DoorError> {
+    use crate::agents::read_scope;
+    let groups = super::setup::new_reads(record);
+    if groups.is_empty() {
+        return Ok(None);
+    }
+    let home = read_scope::home().ok_or_else(|| {
+        refuse(
+            ErrorKind::Unavailable,
+            "no home folder is known: the tool groups' folders are read in it; nothing set",
+            "",
+        )
+    })?;
+    let mut value: Vec<String> = super::setup::parts(super::setup::text(record, "reads_read"))
+        .into_iter()
+        .map(String::from)
+        .collect();
+    for g in groups {
+        let entries = read_scope::paths_of(g).ok_or_else(|| {
+            refuse(
+                ErrorKind::Conflict,
+                format!("{g:?} is no tool group; nothing set"),
+                "",
+            )
+        })?;
+        for e in entries {
+            let s = read_scope::spelled(e);
+            if let Some(why) = read_scope::crossing(&s, &home) {
+                return Err(refuse(
+                    ErrorKind::Conflict,
+                    format!("{why}; nothing set"),
+                    "",
+                ));
+            }
+            if !value.contains(&s) {
+                value.push(s);
+            }
+        }
+    }
+    Ok(Some(value.join(",")))
+}
+
 /// The door's `setup` (the person's alone: no other role lists the verb), in its transaction:
 /// `propose` keeps a record and answers its read number, `show` answers a current one, `apply`
 /// sets what it holds. An error rolls all of it back.
@@ -7356,6 +7986,9 @@ fn setup_verb(w: &StateWriter, actor: &str, args: &Value) -> Response {
             {
                 return Err(refuse(ErrorKind::Conflict, "nothing to apply", ""));
             }
+            // Issue 1996: the tool groups' paths, each asked against the lines in makibad's home
+            // as it stands now, before anything is set: one that crosses refuses the whole read.
+            let reads = setup_reads(&record)?;
             let set = |key: &str, project: Option<&str>, value: String, had: &str| {
                 let mut args = json!({"action": "set", "key": key, "value": value, "expect": had});
                 if let Some(p) = project {
@@ -7400,6 +8033,19 @@ fn setup_verb(w: &StateWriter, actor: &str, args: &Value) -> Response {
                     super::setup::with(had, &new),
                     had,
                 )?;
+            }
+            if let Some(value) = reads {
+                let had = super::setup::text(&record, "reads_read");
+                if setup_setting(w.conn(), slug, super::project::READS_KEY).map_err(internal)?
+                    != had
+                {
+                    let why = format!(
+                        "{} of {slug} changed since this setup read it; nothing set",
+                        super::project::READS_KEY
+                    );
+                    return Err(refuse(ErrorKind::Conflict, why, ""));
+                }
+                super::project::set_reads(w, actor, slug, &value).map_err(internal)?;
             }
             let read = &record["read"];
             event("setup_applied", &json!({"repo": repo, "read": read}))?;
@@ -7682,6 +8328,15 @@ pub(crate) fn safety_list_warning() -> Warned {
     Warned {
         line: format!("the pull request changes the list of safety tests ({file})"),
         part: json!({"key": "safety_list", "file": file}),
+    }
+}
+
+/// The warning of Issue 2053: the pull request drops tests `src/lines.rs` named.
+pub(crate) fn safety_names_warning() -> Warned {
+    let file = super::design_approval::LINES_FILE;
+    Warned {
+        line: format!("the pull request drops tests from the list of safety tests ({file})"),
+        part: json!({"key": "safety_names", "file": file}),
     }
 }
 
@@ -8887,7 +9542,12 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
         v.merged_tests.is_empty() && gate::everyday_only(&clone, &base, head, &asked_files);
     v.everyday = everyday;
     match gate::own_paths(&clone, &base, head) {
-        Ok(own) => v.list_changed = own.iter().any(|p| p == super::design_approval::TRUST_FILE),
+        Ok(own) => {
+            use super::design_approval::{TRUST_FILE, drops_lines_name};
+            v.list_changed = own.iter().any(|p| p == TRUST_FILE);
+            // Not asked of `own`, which is read against one merge base alone.
+            v.names_dropped = drops_lines_name(&clone, &base, head);
+        }
         Err(e) if v.result != "rejected" => {
             v.result = "rejected".into();
             v.reason = format!(
@@ -9392,8 +10052,13 @@ impl Door {
         }
         // Issue 1535: the list of safety tests says what an early project is not asked about, so a
         // change to it is the person's to decide, in either phase and mode.
-        if event.as_ref().is_some_and(|v| v.list_changed) {
-            let Warned { line, part } = safety_list_warning();
+        // Issue 2053: so is a change that drops a test from it through `src/lines.rs`.
+        let list_warnings = event.as_ref().map_or_else(Vec::new, |v| {
+            let changed = v.list_changed.then(safety_list_warning);
+            let dropped = v.names_dropped.then(safety_names_warning);
+            changed.into_iter().chain(dropped).collect()
+        });
+        for Warned { line, part } in list_warnings {
             if allow {
                 warn = true;
                 parts.push(part);
@@ -9654,7 +10319,9 @@ impl Door {
             && language.is_empty()
             && !order.holds()
             && !order.person_holds()
-            && !event.as_ref().is_some_and(|v| v.list_changed);
+            && !event
+                .as_ref()
+                .is_some_and(|v| v.list_changed || v.names_dropped);
         let mut asked_back = false;
         if stale_only && let Some(t) = now.task.as_deref() {
             // The id of the newest command when the worker was asked at this head, if it was:
@@ -15009,7 +15676,7 @@ fn tool(v: Verb) -> Value {
             &["state", "task", "text"],
         ),
         Verb::Close => (
-            "Close a task's run. Refused (conflict) before its done report unless abandon is true, which marks the run abandoned (give its reason). A run whose current pull request merged, with a known limit the person accepted, closes as completed with limit (the review finding, one line), reason (one line) and pending: the entry the person answered yes whose question is \"Accept as a known limit of <task_id> and close it as completed: <limit>\" and whose why is the reason.",
+            "Close a task's run. Refused (conflict) before its done report unless abandon is true, which marks the run abandoned (give its reason). The secretary's abandon is refused (conflict) without pending: the entry the person answered yes themself whose question is \"Abandon <task_id> and close it as abandoned\" and whose why is the reason. A run whose current pull request merged, with a known limit the person accepted, closes as completed with limit (the review finding, one line), reason (one line) and pending: the entry the person answered yes whose question is \"Accept as a known limit of <task_id> and close it as completed: <limit>\" and whose why is the reason.",
             Map::from_iter([
                 ("task_id".into(), text.clone()),
                 ("abandon".into(), json!({"type": "boolean"})),
@@ -15337,7 +16004,116 @@ fn tool(v: Verb) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONTEXT_PARTS, Verb, curator_at_work, dispatch_issue, json, save_note, tool};
+    use super::{
+        CONTEXT_PARTS, Verb, curator_at_work, dispatch_issue, follow_ups, json, save_note, tool,
+    };
+
+    /// Issue 2007, diff review round 1: an item under a follow-ups heading is one also when the
+    /// list is indented or uses `+`; one indented further than the list's items is a detail.
+    #[test]
+    fn a_follow_up_list_is_read_however_it_is_indented() {
+        for text in [
+            "Follow-ups:\n  - widen the check",
+            "- Follow-ups:\n    - widen the check",
+            "Follow-ups:\n+ widen the check",
+            "Follow-ups:\n    - now: one thing\n  - widen the check",
+        ] {
+            let found = follow_ups(text);
+            assert!(found.any && found.unmarked.is_some(), "{text}");
+        }
+        for text in [
+            "Follow-ups:\n  - now: one thing\n    - seen in this run\n  - backlog: another",
+            "Follow-ups:\n+ now: one thing\n  continued here",
+        ] {
+            let found = follow_ups(text);
+            assert!(found.any && found.unmarked.is_none(), "{text}");
+        }
+    }
+
+    /// Issue 2007, diff review round 2: a follow-up quoted in a code block is none, whatever the
+    /// block's fence; a fence that never closes hides nothing.
+    #[test]
+    fn a_follow_up_in_a_code_block_is_not_read() {
+        for text in [
+            "```\nFollow-up: quoted\n```",
+            "~~~\nFollow-up: quoted\n~~~",
+            "````md\n```\nFollow-up: quoted\n```\n````",
+            "~~~\n```\nFollow-up: quoted\n~~~",
+        ] {
+            assert!(!follow_ups(text).any, "{text}");
+        }
+        for text in [
+            "```\nFollow-up: never closed",
+            "````\n```\nFollow-up: the fence is longer than the line after it",
+            "~~~\nquoted\n~~~\nFollow-up: after the block",
+            "```a``` is the fence\nFollow-up: not in a block\n```\n```",
+        ] {
+            assert!(follow_ups(text).unmarked.is_some(), "{text}");
+        }
+    }
+
+    /// Issue 2007, diff review round 3: a follow-ups heading with no list under it is not passed
+    /// over when it says more than its label, or has prose under it.
+    #[test]
+    fn a_follow_up_heading_without_a_list_is_not_passed_over() {
+        for text in [
+            "Follow-up: investigate the failing cases:",
+            "Follow-up: investigate the failing cases:\n\nThe two that time out.",
+            "Follow-up: check it:\n## Known limits",
+            "Follow-up: check it:\nFollow-ups: none",
+            "Follow-ups:\nwiden the check",
+            "Follow-ups:\n  widen the check",
+            "## Follow-ups\n\nThe door should also check it.",
+        ] {
+            assert!(follow_ups(text).unmarked.is_some(), "{text}");
+        }
+        for text in [
+            "Follow-ups:",
+            "## Follow-ups\n\n## Known limits\n\nThe check is of the text alone.",
+            "## Follow-ups\n\nNone.",
+            "Follow-ups:\n(none)",
+            "Follow-ups for later:\nnone",
+        ] {
+            assert!(!follow_ups(text).any, "{text}");
+        }
+    }
+
+    /// Issue 2007, diff review round 4: a line that repeats the label does not end the list it
+    /// stands in, and an item of a list is an item whatever it starts and ends with.
+    #[test]
+    fn a_labelled_item_does_not_end_the_list_it_stands_in() {
+        for text in [
+            "Follow-ups:\n- Follow-up (now): fix A\n- fix B",
+            "Follow-ups:\n- Follow-ups: none\n- fix B",
+            "Follow-ups:\nFollow-up (now): fix A\n- fix B",
+            "Follow-ups:\n- Follow-up: investigate the cases:\n- now: fix B",
+        ] {
+            assert!(follow_ups(text).unmarked.is_some(), "{text}");
+        }
+        let marked = follow_ups("Follow-ups:\n- Follow-up (now): fix A\n- backlog: fix B");
+        assert!(marked.any && marked.unmarked.is_none());
+    }
+
+    /// Issue 2007, diff review round 6: only the word `none` alone says there is none; a sentence
+    /// that starts with it proposes what it says.
+    #[test]
+    fn a_sentence_that_starts_with_none_is_a_follow_up() {
+        for text in [
+            "Follow-up: none of the timeout paths are covered; add regression tests.",
+            "Follow-ups: none, except the timeout path",
+            "Follow-ups:\nnone of the paths are covered",
+            "Follow-ups:\n- none of the paths are covered",
+        ] {
+            assert!(follow_ups(text).unmarked.is_some(), "{text}");
+        }
+        for text in [
+            "Follow-ups: none",
+            "**Follow-ups:** None.",
+            "Follow-ups:\n- none",
+        ] {
+            assert!(!follow_ups(text).any, "{text}");
+        }
+    }
 
     /// Issue 1977: a longer fence is read as a fence, a tilde fence hides its lines, and the column
     /// of an indented line counts its indentation.

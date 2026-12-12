@@ -91,6 +91,7 @@ impl Drop for Org {
 /// An active range of `p` with `at_once` 2 and three admitted candidates in a complete read; its
 /// first two tasks at work, each with a verified code launch whose worktree is on its branch.
 fn org() -> Org {
+    common::makibad::process_knowledge();
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     let repo = root.join("repos/p");
@@ -289,11 +290,11 @@ impl Org {
 
     fn report(&self, i: usize, state: &str) {
         let r = &self.runs[i];
-        let a = self.call(
-            &r.key,
-            "report",
-            json!({"state": state, "task": r.task, "text": format!("{state} report")}),
-        );
+        let mut args = json!({"state": state, "task": r.task, "text": format!("{state} report")});
+        if state == "done" {
+            args["lessons"] = json!("Lessons: none matched");
+        }
+        let a = self.call(&r.key, "report", args);
         assert!(a.is_ok(), "report {state} of {}: {a:?}", r.task);
     }
 

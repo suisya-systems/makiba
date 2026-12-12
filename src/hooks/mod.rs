@@ -29,9 +29,11 @@ pub mod deny_push;
 pub mod deny_rm_expansion;
 pub mod deny_workers_delete;
 pub mod full_suite;
+pub mod gh_body;
 pub mod git_hook;
 pub mod merge_gate;
 pub mod premise_check;
+pub mod private_repos;
 pub mod private_strings;
 pub mod private_writes;
 pub mod re;
@@ -184,7 +186,12 @@ const HOOKS: &[(&str, Hook, &[crate::lines::Id])] = &[
     (
         "merge-gate",
         merge_gate::check,
-        &[crate::lines::L_K9, crate::lines::S_25],
+        &[
+            crate::lines::L_K9,
+            crate::lines::S_25,
+            crate::lines::S_13,
+            crate::lines::S_26,
+        ],
     ),
 ];
 

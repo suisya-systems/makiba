@@ -48,6 +48,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 fn root() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {
+        common::makibad::process_knowledge();
         let root = std::fs::canonicalize(tempfile::tempdir().unwrap().keep()).unwrap();
         let repo = root.join("repos/p");
         std::fs::create_dir_all(&repo).unwrap();
@@ -290,7 +291,8 @@ printf '%s\n' '{message}'"#
     assert_eq!(v["tests"], want, "{v}");
     o.call(
         "report",
-        json!({"state": "done", "task": o.task, "text": "all done"}),
+        json!({"state": "done", "task": o.task, "text": "all done",
+               "lessons": "Lessons: none matched"}),
     )
     .unwrap();
     let told = o.told();

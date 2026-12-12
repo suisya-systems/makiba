@@ -187,7 +187,8 @@ impl Org {
 
     fn report(&self, t: &Task, head: &str) -> Response {
         let args = json!({"task": t.name, "state": "done",
-                          "text": format!("Done: the change is committed at {head}")});
+                          "text": format!("Done: the change is committed at {head}"),
+                          "lessons": "Lessons: none matched"});
         self.door.handle(Some(&t.key), "report", args, None, true)
     }
 

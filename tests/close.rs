@@ -51,6 +51,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 fn root() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {
+        common::makibad::process_knowledge();
         let root = std::fs::canonicalize(tempfile::tempdir().unwrap().keep()).unwrap();
         let repo = root.join("repos/p");
         std::fs::create_dir_all(&repo).unwrap();
@@ -154,14 +155,12 @@ fn org(task: &str, kind: &str, workplace: Option<PathBuf>) -> Org {
         daemon: None,
     };
     let worker = org.launch(&w, run, kind, &format!("{task}-s1"), "verified");
+    let mut done = json!({"state": "done", "task": task, "text": "finished"});
+    if kind != "document" {
+        done["lessons"] = json!("Lessons: none matched");
+    }
     org.door
-        .handle(
-            Some(&worker),
-            "report",
-            json!({"state": "done", "task": task, "text": "finished"}),
-            None,
-            false,
-        )
+        .handle(Some(&worker), "report", done, None, false)
         .unwrap();
     org
 }

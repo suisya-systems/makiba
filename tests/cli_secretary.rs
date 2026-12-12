@@ -143,6 +143,32 @@ fn each_verb_called_as_the_secretarys_tool_is_recorded_and_returns_a_result() {
     let sent = org
         .tool(s, "send", json!({"to": "w-t1", "text": "hello"}))
         .unwrap();
+    // The person's own yes to the abandon of t3, which the secretary's close names (Issue 2045).
+    let abandon = org
+        .tool(
+            s,
+            "pending",
+            json!({"action": "add", "task": "t3",
+                   "question": "Abandon t3 and close it as abandoned", "why": "not needed"}),
+        )
+        .unwrap();
+    let person = issue_key(
+        &StateWriter::open(&org.db).unwrap(),
+        Role::Person,
+        "person",
+        None,
+        None,
+    )
+    .unwrap();
+    org.door
+        .handle(
+            Some(&person),
+            "answer",
+            json!({"id": abandon["id"], "answer": "yes"}),
+            None,
+            false,
+        )
+        .unwrap();
     let calls: Vec<(&str, Value)> = vec![
         (
             "dispatch",
@@ -162,7 +188,11 @@ fn each_verb_called_as_the_secretarys_tool_is_recorded_and_returns_a_result() {
         ("show", json!({"id": sent["id"]})),
         ("renew", json!({"handover": "The state of things."})),
         ("inbox", json!({})),
-        ("close", json!({"task_id": "t3", "abandon": true})),
+        (
+            "close",
+            json!({"task_id": "t3", "abandon": true, "reason": "not needed",
+                   "pending": abandon["id"]}),
+        ),
     ];
     let mut results = BTreeMap::new();
     for (verb, args) in calls {

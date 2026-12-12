@@ -59,6 +59,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 fn root() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {
+        common::makibad::process_knowledge();
         let root = std::fs::canonicalize(tempfile::tempdir().unwrap().keep()).unwrap();
         let repo = root.join("repos/p");
         std::fs::create_dir_all(&repo).unwrap();
@@ -90,7 +91,7 @@ struct Run {
 struct Org {
     state: PathBuf,
     door: Door,
-    secretary: String,
+    person: String,
     a: Run,
     b: Run,
     c: Run,
@@ -113,6 +114,7 @@ fn org(name: &str) -> Org {
     let db = state.join("state.db");
     let w = StateWriter::open(&db).unwrap();
     let secretary = issue_key(&w, Role::Secretary, "secretary", None, None).unwrap();
+    let person = issue_key(&w, Role::Person, "person", None, None).unwrap();
     let door = Door::new(
         StateWriter::open(&db).unwrap(),
         Arc::new(Stub::new()),
@@ -177,7 +179,7 @@ fn org(name: &str) -> Org {
     let mut org = Org {
         state,
         door,
-        secretary,
+        person,
         a,
         b,
         c,
@@ -289,11 +291,11 @@ impl Org {
 
     /// The worker of `run` reports `state`.
     fn report(&self, run: &Run, state: &str) {
-        let r = self.worker(
-            run,
-            "report",
-            json!({"state": state, "task": run.task, "text": format!("{state} report")}),
-        );
+        let mut args = json!({"state": state, "task": run.task, "text": format!("{state} report")});
+        if state == "done" {
+            args["lessons"] = json!("Lessons: none matched");
+        }
+        let r = self.worker(run, "report", args);
         assert!(r.is_ok(), "report {state} of {}: {r:?}", run.task);
     }
 
@@ -426,14 +428,14 @@ impl Org {
             .collect()
     }
 
-    /// The secretary abandons `run`.
+    /// The person abandons `run` (Issue 2045), with their own command.
     fn abandon(&self, run: &Run) {
         let r = self.door.handle(
-            Some(&self.secretary),
+            Some(&self.person),
             "close",
             json!({"task_id": run.task, "abandon": true, "reason": "not needed"}),
             None,
-            true,
+            false,
         );
         assert!(r.is_ok(), "the close of {}: {r:?}", run.task);
     }
