@@ -14,6 +14,7 @@
 //! progress is in the row's `result_json` (`old`, then `new`), so every step is read back from
 //! state and a restart of `makibad` goes on where it stopped (spec section 5.3).
 
+use crate::agents::PersonInput;
 use crate::base::{Base, State, Terminal};
 use crate::db::Result;
 use crate::db::writer::{NewEvent, StateWriter};
@@ -67,6 +68,9 @@ pub struct Secretary {
     decided: bool,
     /// When the secretary's context was last read.
     context_read: Option<Instant>,
+    /// What the secretary's conversation last showed of the person's typing, and when it was read
+    /// (Issue 1978): read at most once per `CONTEXT_EVERY`.
+    person_read: Option<(Instant, PersonInput)>,
 }
 
 /// The renewal under way: its row, who asked, and its progress.
@@ -75,10 +79,14 @@ struct Renewal {
     actor: String,
     /// None for a relaunch of `makibad` that found no handover left.
     handover: Option<String>,
-    age_s: f64,
     old: Option<String>,
     /// `old` was recorded (it may be null: no secretary ran): the ending has begun.
     ending: bool,
+    /// When the person's current idle stretch began (Issue 1978), before the ending.
+    person_idle_at: Option<String>,
+    /// The first terminal's end was begun: the renewal goes on to its launch whatever the person
+    /// does.
+    ended: bool,
     new: Option<String>,
 }
 
@@ -98,6 +106,7 @@ impl Secretary {
             start: std::env::var(SECRETARY_ENV).as_deref() == Ok("1"),
             decided: false,
             context_read: None,
+            person_read: None,
         }
     }
 
@@ -303,7 +312,7 @@ impl Secretary {
     }
 
     /// One step of the renewal `r` (spec section 5.3).
-    fn renew(&self, w: &StateWriter, base: &dyn Base, r: Renewal) -> Result<()> {
+    fn renew(&mut self, w: &StateWriter, base: &dyn Base, r: Renewal) -> Result<()> {
         if let Some(new) = &r.new {
             let stage: Option<(String, Option<String>)> = w
                 .conn()
@@ -353,7 +362,17 @@ impl Secretary {
             // The secretary's own request waits for it to be idle or done; makibad's relaunch has
             // nothing to wait for.
             if r.actor != "makibad" {
-                if r.age_s > IDLE_WAIT_S {
+                // The person first (Issue 1978): while they type, nothing else counts.
+                if self.person_active(w)? {
+                    if r.person_idle_at.is_some() {
+                        progress(w, r.id, &json!({}))?;
+                    }
+                    return Ok(());
+                }
+                let Some(idle_at) = &r.person_idle_at else {
+                    return progress(w, r.id, &json!({"person_idle_at": now_iso(w)?}));
+                };
+                if idle_age_s(w, idle_at)? > IDLE_WAIT_S {
                     let why =
                         "the secretary was not idle or done within 10 minutes; nothing was ended";
                     eprintln!("makibad: renewal of the secretary failed: {why}");
@@ -386,6 +405,15 @@ impl Secretary {
             // Recorded before anything is ended: from here the renewal goes on across restarts.
             return progress(w, r.id, &json!({"old": old}));
         }
+        // Before the first terminal is ended the person is looked at again: they may have typed
+        // since `old` was recorded. From the first end on the renewal only goes on.
+        if r.actor != "makibad" && !r.ended {
+            self.person_read = None;
+            if self.person_active(w)? {
+                return Ok(());
+            }
+            progress(w, r.id, &json!({"old": r.old, "ended": true}))?;
+        }
         for t in &ours {
             if let Err(e) = base.end(&t.id) {
                 eprintln!(
@@ -411,6 +439,52 @@ impl Secretary {
                     Ok(())
                 }
             }
+        })
+    }
+
+    /// The person typed to the secretary less than `renew_idle_minutes` ago, or may have (Issue
+    /// 1978): read from the newest secretary launch's conversation, at most once per
+    /// `CONTEXT_EVERY`. A conversation that cannot be read, or holds no typed prompt, is idle.
+    fn person_active(&mut self, w: &StateWriter) -> Result<bool> {
+        if self
+            .person_read
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= CONTEXT_EVERY)
+        {
+            let spawn: Option<String> = w
+                .conn()
+                .query_row(
+                    "SELECT spawn_id FROM run_launch WHERE role = 'secretary'
+                     ORDER BY id DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let read = match (spawn, crate::agents::by_name(&self.agent)) {
+                (Some(spawn), Some(agent)) => {
+                    agent.person_input(&self.folder, &crate::agents::session_id(&spawn))
+                }
+                _ => PersonInput::Unreadable,
+            };
+            self.person_read = Some((Instant::now(), read));
+        }
+        let minutes = super::language::get(w.conn(), "", super::settings::RENEW_IDLE_KEY)?
+            .and_then(|v| super::dispatch::capacity_value(&v))
+            .map_or(super::settings::RENEW_IDLE_DEFAULT as usize, |n| n);
+        let Some((_, read)) = &self.person_read else {
+            return Ok(false);
+        };
+        Ok(match read {
+            PersonInput::Typed(at) => {
+                let cutoff: String = w.conn().query_row(
+                    "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1)",
+                    [format!("-{minutes} minutes")],
+                    |r| r.get(0),
+                )?;
+                *at > cutoff
+            }
+            PersonInput::Unknown => true,
+            PersonInput::Quiet | PersonInput::Unreadable => false,
         })
     }
 
@@ -450,19 +524,35 @@ impl Secretary {
     }
 }
 
+/// Now, as the ledger writes a time.
+fn now_iso(w: &StateWriter) -> Result<String> {
+    Ok(w.conn()
+        .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
+            r.get(0)
+        })?)
+}
+
+/// Seconds since `at`, a time of the ledger's form.
+fn idle_age_s(w: &StateWriter, at: &str) -> Result<f64> {
+    Ok(w.conn().query_row(
+        "SELECT (julianday('now') - julianday(?1)) * 86400.0",
+        [at],
+        |r| r.get(0),
+    )?)
+}
+
 /// The oldest `renew` row that is `accepted`.
 fn renewal(w: &StateWriter) -> Result<Option<Renewal>> {
-    let row: Option<(i64, String, String, Option<String>, f64)> = w
+    let row: Option<(i64, String, String, Option<String>)> = w
         .conn()
         .query_row(
-            "SELECT id, actor, args_json, result_json,
-                    (julianday('now') - julianday(received_at)) * 86400.0
+            "SELECT id, actor, args_json, result_json
              FROM commands WHERE verb = 'renew' AND status = 'accepted' ORDER BY id LIMIT 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    Ok(row.map(|(id, actor, args, result, age_s)| {
+    Ok(row.map(|(id, actor, args, result)| {
         let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
         let result: Value = result
             .and_then(|r| serde_json::from_str(&r).ok())
@@ -472,9 +562,10 @@ fn renewal(w: &StateWriter) -> Result<Option<Renewal>> {
             id,
             actor,
             handover: args["handover"].as_str().map(String::from),
-            age_s,
             old: text(&result["result"]["old"]),
             ending: result["result"].get("old").is_some(),
+            person_idle_at: text(&result["result"]["person_idle_at"]),
+            ended: result["result"]["ended"] == true,
             new: text(&result["result"]["new"]),
         }
     }))

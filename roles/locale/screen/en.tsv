@@ -473,6 +473,8 @@ setting.conversation_language	The language makiba talks to you in
 setting.conversation_language.does	The secretary writes to you in this language.
 setting.max_concurrent_workers	Workers at once
 setting.max_concurrent_workers.does	makiba runs up to this many workers at the same time, and one more for each triage lane.
+setting.renew_idle_minutes	Minutes idle before a renewal
+setting.renew_idle_minutes.does	The secretary is replaced only once you have not typed to it for this many minutes (5 when not set).
 setting.notify_command	Notification
 setting.notify_command.does	makiba runs this program when something waits for your answer.
 setting.asking	How much you are asked

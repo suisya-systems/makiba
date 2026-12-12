@@ -106,6 +106,14 @@ impl Agent for Fake {
             .parse()
             .ok()
     }
+
+    /// The time in `.fake-person-input` of the folder, if any: the person's last typed prompt.
+    fn person_input(&self, folder: &Path, _session: &str) -> super::PersonInput {
+        match std::fs::read_to_string(folder.join(".fake-person-input")) {
+            Ok(at) => super::PersonInput::Typed(at.trim().to_string()),
+            Err(_) => super::PersonInput::Unreadable,
+        }
+    }
 }
 
 #[cfg(test)]

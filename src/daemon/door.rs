@@ -6225,8 +6225,8 @@ fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
     if key == super::gate::MODE_KEY {
         return mode_setting(w, actor, action, args);
     }
-    if key == super::settings::CAPACITY_KEY {
-        return capacity_setting(w, actor, action, args);
+    if key == super::settings::CAPACITY_KEY || key == super::settings::RENEW_IDLE_KEY {
+        return number_setting(w, key, actor, action, args);
     }
     let Some((kind, per_project)) = super::language::kind_of(key) else {
         return match action {
@@ -6313,11 +6313,11 @@ fn expected(w: &StateWriter, project: &str, key: &str, args: &Value) -> Result<(
     ))
 }
 
-/// `config get|set max_concurrent_workers` (Issue 1740): the organization's, a number from 1.
-/// Stored as `config_set`; the dispatcher, the belt, the triage and the reads take it at each use
-/// (`dispatch::stored_capacity`).
-fn capacity_setting(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {
-    let key = super::settings::CAPACITY_KEY;
+/// `config get|set max_concurrent_workers` (Issue 1740) and `renew_idle_minutes` (Issue 1978): the
+/// organization's, a number from 1. Stored as `config_set`; the dispatcher, the belt, the triage
+/// and the reads take the first at each use (`dispatch::stored_capacity`), the secretary's renewal
+/// the second.
+fn number_setting(w: &StateWriter, key: &str, actor: &str, action: &str, args: &Value) -> Response {
     if args
         .get("project")
         .and_then(Value::as_str)
