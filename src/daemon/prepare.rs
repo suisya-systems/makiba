@@ -792,6 +792,14 @@ impl Prepare {
             super::curator::knowledge_dir(),
             home.join(read_scope::SHELL_SNAPSHOTS),
         ];
+        // A launch inherits the base's `CLAUDE_CONFIG_DIR` (not in `launch::UNSET`): the shell
+        // snapshots of the configuration folder makibad sees too, when that is not the default.
+        if let Some(snapshots) = crate::agents::claude_code::config_dir()
+            .map(|c| c.join("shell-snapshots"))
+            .filter(|s| !own.contains(s))
+        {
+            own.push(snapshots);
+        }
         // The program git's scanner scripts run, wherever the entry point's link leads.
         own.extend(super::exe::started_path().map(Path::to_path_buf));
         if let Ok(target) = std::fs::canonicalize(share.join("makiba")) {
