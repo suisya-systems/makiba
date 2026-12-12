@@ -12,6 +12,11 @@ use serde_json::{Value, json};
 pub const ASKING_KEY: &str = "asking";
 /// How many workers run at once.
 pub const CAPACITY_KEY: &str = "max_concurrent_workers";
+/// How many minutes the person must have been idle before a renewal of the secretary goes on
+/// (Issue 1978).
+pub const RENEW_IDLE_KEY: &str = "renew_idle_minutes";
+/// The minutes when the person set none.
+pub const RENEW_IDLE_DEFAULT: u32 = 5;
 
 pub enum Kind {
     /// One of these values; the words of a value are the row of this prefix and the value.
@@ -76,12 +81,18 @@ fn asking() -> Vec<&'static str> {
 const LANG: &str = "settings.lang.";
 
 /// Every setting `config` knows (spec section 12).
-pub static SETTINGS: [Setting; 11] = [
+pub static SETTINGS: [Setting; 12] = [
     setting(
         CAPACITY_KEY,
         false,
         Kind::Number("settings.hint.number"),
         true,
+    ),
+    setting(
+        RENEW_IDLE_KEY,
+        false,
+        Kind::Number("settings.hint.number"),
+        false,
     ),
     // The screen shows it and the phase as the one setting `asking`.
     setting(super::gate::MODE_KEY, true, Kind::Hidden, false),

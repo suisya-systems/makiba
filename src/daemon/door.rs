@@ -818,6 +818,9 @@ impl Door {
                     .and_then(|to| Ok((to, str_arg(&args, "text")?)))
                     .and_then(|(to, text)| {
                         recipient(&w, role, to)?;
+                        if let Some(e) = json_block_refusal(role, to, text) {
+                            return Err(e);
+                        }
                         // A parked worker has no terminal: the message is stored, which wakes it.
                         if parked(&w, to)? {
                             return Ok(None);
@@ -1238,6 +1241,9 @@ fn run(
             let to = str_arg(args, "to")?;
             let text = str_arg(args, "text")?;
             recipient(w, role, to)?;
+            if let Some(e) = json_block_refusal(role, to, text) {
+                return Err(e);
+            }
             match super::project::base_stale(w, role, actor, to, text).map_err(internal)? {
                 Some(answer) => Ok(answer),
                 None => {
@@ -3888,6 +3894,77 @@ fn dispatch(
 }
 
 /// May `role` send to `to`, and is there such a recipient?
+/// Issue 1977: the first JSON block of a secretary's message to a worker that does not parse, as
+/// a refusal naming its position in the message. A block is a line that starts with `{`, ends
+/// with `}` and holds a double quote (outside a fence), or the body of a fenced block marked
+/// `json`. A prose line that starts with a bracket and the other fenced blocks are not read; a
+/// json fence never closed is not read.
+fn json_block_refusal(role: Role, to: &str, text: &str) -> Option<DoorError> {
+    if role != Role::Secretary || !to.starts_with(crate::spec::WORKER_AGENT_PREFIX) {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        // A fence is three or more backticks or tildes; it closes at a line of the same
+        // character, at least as long, with nothing after it.
+        let fence = ['`', '~']
+            .into_iter()
+            .find(|c| line.starts_with(*c))
+            .map(|c| (c, line.chars().take_while(|x| *x == c).count()))
+            .filter(|(_, n)| *n >= 3);
+        if let Some((c, n)) = fence {
+            let info = &line[n * c.len_utf8()..];
+            let json = info.trim().eq_ignore_ascii_case("json");
+            let close = lines[i + 1..]
+                .iter()
+                .position(|l| {
+                    let l = l.trim();
+                    let k = l.chars().take_while(|x| *x == c).count();
+                    k >= n && l.len() == k * c.len_utf8()
+                })
+                .map(|n| i + 1 + n);
+            if let (true, Some(end)) = (json, close) {
+                let body = lines[i + 1..end].join("\n");
+                if let Some(r) = json_refusal(&body, i + 2) {
+                    return Some(r);
+                }
+            }
+            match close {
+                Some(end) => i = end + 1,
+                None => break,
+            }
+            continue;
+        }
+        if line.starts_with('{')
+            && line.ends_with('}')
+            && line.contains('"')
+            && let Some(r) = json_refusal(lines[i], i + 1)
+        {
+            return Some(r);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The refusal for `block` (starting at line `first` of the message) when it does not parse.
+fn json_refusal(block: &str, first: usize) -> Option<DoorError> {
+    let e = serde_json::from_str::<Value>(block).err()?;
+    let what = e.to_string();
+    let what = what.split(" at line ").next().unwrap_or(&what);
+    Some(refuse(
+        ErrorKind::Usage,
+        format!(
+            "not sent: the JSON at line {first} of your message does not parse: {what} at line {} column {}",
+            first + e.line() - 1,
+            e.column()
+        ),
+        "correct it and send again. Only a line that starts with { and ends with } and holds a double quote, and a fenced block marked json, are read as JSON; a prose line that starts with a bracket and other fenced blocks are not",
+    ))
+}
+
 fn recipient(w: &StateWriter, role: Role, to: &str) -> Result<(), DoorError> {
     if let Some(only) = role.send_only_to()
         && !only.contains(&to)
@@ -4562,6 +4639,60 @@ fn auto_push(w: &StateWriter, task: &str, head: &str, last: &str) -> Result<Auto
         .ok_or_else(|| internal("cannot record makibad's own push"))
 }
 
+/// Issue 1980: whether `head`, the head a done report names, needs no push: it is the run's base
+/// or an ancestor of it (the work tree's `origin/<base branch>`), or an ancestor of, or equal to, a
+/// head recorded at origin for the run (a push, a pull request's head, a watch) or of the head of
+/// its open pull request. A run with no repository of its own and a read that fails say no.
+fn head_covered(w: &StateWriter, task: &str, head: &str) -> bool {
+    let Some(run) = review_run(w, task).ok().filter(|r| r.kind == "code") else {
+        return false;
+    };
+    let Some(state) = w.conn().path().and_then(|p| Path::new(p).parent()) else {
+        return false;
+    };
+    let gitdir = super::run_repo::dir(&super::prepare::Places::from_env(state).settings, task);
+    if !super::run_repo::is_run(&gitdir, &run.workplace) {
+        return false;
+    }
+    let holds = |other: &str| {
+        super::run_repo::read(
+            &gitdir,
+            &run.workplace,
+            &["merge-base", "--is-ancestor", head, other],
+        )
+        .is_ok()
+    };
+    if holds(&format!("refs/remotes/origin/{}", run.branch)) {
+        return true;
+    }
+    let mut heads: Vec<String> = w
+        .conn()
+        .prepare(
+            "SELECT h FROM (
+               SELECT e.id AS id, COALESCE(json_extract(e.payload_json, '$.head'),
+                                           json_extract(e.payload_json, '$.new'),
+                                           json_extract(e.payload_json, '$.head_oid')) AS h
+                 FROM events e JOIN runs r ON r.id = e.run_id
+                WHERE r.task_id = ?1 AND json_valid(e.payload_json)
+                  AND e.kind IN ('branch_pushed', 'branch_updated', 'pr_opened', 'fix_pushed')
+               UNION ALL
+               SELECT 0, p.head_oid FROM pr_watches p JOIN runs r ON r.id = p.run_id
+                WHERE r.task_id = ?1)
+             WHERE h IS NOT NULL",
+        )
+        .and_then(|mut q| {
+            q.query_map([task], |r| r.get::<_, String>(0))?
+                .collect::<Result<_, _>>()
+        })
+        .unwrap_or_default();
+    if let Ok(Some((repo, pr))) = super::push::open_pr(w.conn(), task)
+        && let Ok(Some(newest)) = newest_head(w, &repo, pr)
+    {
+        heads.push(newest);
+    }
+    heads.iter().any(|h| holds(h))
+}
+
 /// What a worker's done report that names a head asks of makibad's own push.
 enum Auto {
     /// Nothing: the push stays the secretary's, as before.
@@ -4671,9 +4802,17 @@ fn report_saving(
         .flatten();
     let last = reported.map_or("", |r| r.1);
     let reported = reported.map(|r| r.0);
+    // Issue 1980: a head that is the base, or held by a head already at origin, is not unpushed.
+    // A push makibad makes of it (Issue 1873's lone test commit) is still made; only the refusal
+    // of one it would not make is dropped, and the head is not owed.
+    let covered = reported.is_some_and(|head| head_covered(w, task, head));
     let auto = match (state, role, reported) {
         ("done", Role::Worker, Some(head)) => auto_push(w, task, head, last)?,
         _ => Auto::Not,
+    };
+    let auto = match auto {
+        Auto::Refused(_) if covered => Auto::Not,
+        other => other,
     };
     let auto = match auto {
         Auto::First(command) => {
@@ -4732,6 +4871,10 @@ fn report_saving(
         let mut payload = json!({"task": task, "state": state, "review": review});
         if let Some(h) = reported {
             payload["head"] = json!(h);
+            // Read by `unpushed_head` and the `done_not_pushed` duty (Issue 1980).
+            if covered {
+                payload["head_covered"] = json!(true);
+            }
         }
         // Issue 1808: a fast-forward line is no new work: the landing's close reads past it.
         if state == "done"
@@ -5523,6 +5666,8 @@ pub(super) fn pr(w: &StateWriter, args: &Value, base_merge: bool) -> Response {
         )
         .optional()
         .map_err(internal)?;
+    let follows_it = matches!(&current, Some((Some(crepo), Some(cpr)))
+        if crepo.eq_ignore_ascii_case(repo) && *cpr == number);
     if let Some((Some(crepo), Some(cpr))) = current
         && !(crepo.eq_ignore_ascii_case(repo) && cpr == number)
         && let Some(a) = act_awaiting(w.conn(), &crepo, cpr).map_err(internal)?
@@ -5534,6 +5679,21 @@ pub(super) fn pr(w: &StateWriter, args: &Value, base_merge: bool) -> Response {
                 a.attempt
             ),
             "wait for its landing, or for the queue to drop it",
+        ));
+    }
+    // Issue 1976: a held task takes up no pull request whose merge act awaits its landing, so a
+    // hold and an act in flight never stand together (as `merge_hold` refuses a hold over one).
+    if !follows_it
+        && let Some(hold) = super::auto_merge::kept_hold(w.conn(), task).map_err(internal)?
+        && let Some(a) = act_awaiting(w.conn(), repo, number).map_err(internal)?
+    {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "{repo}#{number} has a merge act of makibad awaiting its landing (attempt {}) and task {task} is held (hold {hold}); {repo}#{number} was not recorded",
+                a.attempt
+            ),
+            "wait for the act's notice, or lift the hold first",
         ));
     }
     // Issue 431 [R4]: a queue entry makibad made is bound to its head; a new head recorded for the
@@ -6290,8 +6450,8 @@ fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
     if key == super::gate::MODE_KEY {
         return mode_setting(w, actor, action, args);
     }
-    if key == super::settings::CAPACITY_KEY {
-        return capacity_setting(w, actor, action, args);
+    if key == super::settings::CAPACITY_KEY || key == super::settings::RENEW_IDLE_KEY {
+        return number_setting(w, key, actor, action, args);
     }
     let Some((kind, per_project)) = super::language::kind_of(key) else {
         return match action {
@@ -6378,11 +6538,11 @@ fn expected(w: &StateWriter, project: &str, key: &str, args: &Value) -> Result<(
     ))
 }
 
-/// `config get|set max_concurrent_workers` (Issue 1740): the organization's, a number from 1.
-/// Stored as `config_set`; the dispatcher, the belt, the triage and the reads take it at each use
-/// (`dispatch::stored_capacity`).
-fn capacity_setting(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {
-    let key = super::settings::CAPACITY_KEY;
+/// `config get|set max_concurrent_workers` (Issue 1740) and `renew_idle_minutes` (Issue 1978): the
+/// organization's, a number from 1. Stored as `config_set`; the dispatcher, the belt, the triage
+/// and the reads take the first at each use (`dispatch::stored_capacity`), the secretary's renewal
+/// the second.
+fn number_setting(w: &StateWriter, key: &str, actor: &str, action: &str, args: &Value) -> Response {
     if args
         .get("project")
         .and_then(Value::as_str)
@@ -10457,7 +10617,7 @@ pub(super) fn merge_dequeued_unmergeable(
 
 /// The `merge` verb's check, before the gate and again in its final transaction: the pull request
 /// is the current one of a run the PR watch follows (`prwatch::followed`), and it has no act
-/// awaiting its landing. The run's task.
+/// awaiting its landing nor a hold that stands (Issue 1976). The run's task.
 fn merge_check(w: &StateWriter, repo: &str, pr: i64) -> Result<String, DoorError> {
     let followed = super::prwatch::followed(w.conn(), None).map_err(internal)?;
     let Some(task) = followed
@@ -10488,6 +10648,10 @@ fn merge_check(w: &StateWriter, repo: &str, pr: i64) -> Result<String, DoorError
             "wait for the act's notice, the landing, or the queue dropping it",
         ));
     }
+    // Issue 1976: no merge, whoever asks, while a hold stands on any run that follows it.
+    if let Some(h) = hold_stands(w.conn(), repo, pr).map_err(internal)? {
+        return Err(h.refusal);
+    }
     // Issue 475 (docs/design/queue-ready.md section 6): no act under an update, nor on a head the
     // PR watch judged not ready for the queue: to be updated, or held behind a pull request that
     // conflicts with it (Issue 573, docs/design/queue-overlap.md section 3.8).
@@ -10517,6 +10681,141 @@ fn merge_check(w: &StateWriter, repo: &str, pr: i64) -> Result<String, DoorError
         ));
     }
     Ok(task)
+}
+
+/// Issue 1976: a hold that stands on a pull request, and the refusal of a merge it makes.
+struct HoldStands {
+    hold: i64,
+    task: String,
+    head: String,
+    refusal: DoorError,
+}
+
+/// Issue 1976: the hold that stands on `repo#pr`, if any: on any run that follows it (several runs
+/// may follow one pull request; a hold belongs to its run), at that run's newest head, as
+/// `auto_merge::standing_hold` reads it for makibad's own request. The refusal names the hold and
+/// what ends it.
+fn hold_stands(c: &Connection, repo: &str, pr: i64) -> crate::db::Result<Option<HoldStands>> {
+    for f in super::prwatch::followed(c, None)? {
+        if f.pr != pr || !f.repo.eq_ignore_ascii_case(repo) {
+            continue;
+        }
+        let Some(head) = super::prwatch::newest_head(c, &f.task)? else {
+            continue;
+        };
+        let Some(hold) = super::auto_merge::standing_hold(c, &f.task, repo, pr, &head)? else {
+            continue;
+        };
+        let payload: Value = c
+            .query_row(
+                "SELECT payload_json FROM events WHERE id = ?1",
+                [hold],
+                |r| r.get::<_, Option<String>>(0),
+            )?
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        let by = payload["by"].as_str().unwrap_or("unknown");
+        let reason = payload["reason"].as_str().unwrap_or("no reason given");
+        let hint = if let Some(entry) = payload["pending_id"].as_i64() {
+            let no: bool = c
+                .query_row(
+                    "SELECT status = 'answered' FROM pending WHERE id = ?1",
+                    [entry],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if no {
+                format!(
+                    "the person answered no to pending entry {entry}; to ask again, hold it for the person with a new question (merge, action hold, for_person true), whose yes lifts it; a landing or the run's close also ends it"
+                )
+            } else {
+                format!(
+                    "the hold ends only at the person's yes to pending entry {entry}, or its withdrawal"
+                )
+            }
+        } else if let (Some(after), Some(number)) = (
+            payload["until"]["after"].as_str(),
+            payload["until"]["number"].as_i64(),
+        ) {
+            let what = if after == "pr" {
+                "pull request"
+            } else {
+                "Issue"
+            };
+            let of = payload["until"]["repo"].as_str().unwrap_or(repo);
+            format!("the hold ends when {what} {of}#{number} lands, or when it is lifted")
+        } else {
+            "the hold ends when it is lifted (merge, action lift) or the pull request lands"
+                .to_string()
+        };
+        return Ok(Some(HoldStands {
+            hold,
+            task: f.task,
+            head,
+            refusal: refuse(
+                ErrorKind::Conflict,
+                format!(
+                    "{repo}#{pr} is held (hold {hold}, by {by}: {reason}); nothing was judged or sent"
+                ),
+                hint,
+            ),
+        }));
+    }
+    Ok(None)
+}
+
+/// Issue 1976: record the refusal `e` of a merge request (not makibad's own) and, when it is a
+/// hold's, a `merge_request_held` that names its command, in one transaction: such a command is
+/// not the head's merge request for makibad (`auto_merge::requested`, `again_due`), so makibad
+/// asks for the head after the lift.
+fn refuse_request(
+    w: &StateWriter,
+    actor: &str,
+    args: &Value,
+    idem: Option<&str>,
+    repo: &str,
+    pr: i64,
+    e: DoorError,
+) -> Response {
+    let r: Response = Err(e.clone());
+    let held = match hold_stands(w.conn(), repo, pr) {
+        Ok(Some(h)) if h.refusal == e => h,
+        _ => {
+            let _ = record(w, actor, "merge", args, idem, &r);
+            return r;
+        }
+    };
+    if begin_as(w, "door merge held").is_err() {
+        let _ = record(w, actor, "merge", args, idem, &r);
+        return r;
+    }
+    let written = (|| -> crate::db::Result<()> {
+        let Some(command) = insert_command(w, actor, "merge", args, idem, "rejected", &r) else {
+            return Err(crate::db::Error::Sqlite(
+                rusqlite::Error::QueryReturnedNoRows,
+            ));
+        };
+        w.append_event(&NewEvent {
+            kind: "merge_request_held",
+            actor: Some(actor),
+            payload: Some(
+                &json!({"command_id": command, "task_id": held.task, "repo": repo,
+                                  "pr": pr, "head": held.head, "hold": held.hold, "by": actor}),
+            ),
+            run_task_id: Some(&held.task),
+            ..Default::default()
+        })?;
+        Ok(())
+    })();
+    match written.and_then(|()| w.commit()) {
+        Ok(()) => {}
+        Err(err) => {
+            let _ = w.rollback();
+            eprintln!("makibad: cannot record a held merge request of {actor}: {err}");
+        }
+    }
+    r
 }
 
 /// Each path with the object ids it was judged from (`none` for a missing entry).
@@ -11768,7 +12067,11 @@ impl Door {
         // nothing, so it does not count as the head's merge request; makibad asks again once the
         // head waits again.
         if let Err(e) = merge_check(&w, &repo, pr) {
-            return if auto { Err(e) } else { fail(&w, Err(e)) };
+            return if auto {
+                Err(e)
+            } else {
+                refuse_request(&w, actor, args, idem, &repo, pr, e)
+            };
         }
         let gated = self.gate_for_merge(w, "door merge", (actor, args, idem), (&repo, pr, &head));
         let (w, rows, found) = match gated {
@@ -11809,7 +12112,11 @@ impl Door {
             Ok(t) => t,
             Err(e) => {
                 let _ = w.rollback();
-                return if auto { Err(e) } else { fail(&w, Err(e)) };
+                return if auto {
+                    Err(e)
+                } else {
+                    refuse_request(&w, actor, args, idem, &repo, pr, e)
+                };
             }
         };
         // Issue 1663: makibad's request after a merge-order wait that GitHub could not be read
@@ -12778,17 +13085,21 @@ fn merge_hold(
             }
             v
         };
-        if action == "hand"
+        // Issue 1976: no hold (nor a hand-merge request, which holds) over an act of makibad that
+        // awaits its landing: the act may be sent already, and a hold could not stop it. With
+        // `merge_check` refusing an attempt while a hold stands, a hold and an act in flight never
+        // stand together.
+        if action != "lift"
             && let Some((repo, pr, _)) = &at
             && let Some(a) = act_awaiting(w.conn(), repo, *pr)?
         {
             return Ok(Err(refuse(
                 ErrorKind::Conflict,
                 format!(
-                    "{repo}#{pr} has a merge act of makibad awaiting its landing (attempt {}); nothing was recorded",
+                    "{repo}#{pr} has a merge act of makibad awaiting its landing (attempt {}); it may be sent already, and a hold cannot stop it; nothing was recorded",
                     a.attempt
                 ),
-                "wait for its landing, or for the queue to drop it",
+                "wait for its notice; if it is in the merge queue and must not land, tell the person",
             )));
         }
         if let Some(context) = &question {
@@ -14630,7 +14941,7 @@ fn tool(v: Verb) -> Value {
             &["state", "task"],
         ),
         Verb::Merge => (
-            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. The person's approval of a landing carries to a later head when every commit since is a merge of the base and the branch's own diff to the base is the same patch, by the same method, with no warning they were not shown and no hold for their answer: the answer is then accepted with approval_carried naming the approved head and entry, and no entry is made. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then posts the signed comment and reruns the failed jobs itself, and the next request at that head and method, once CI passed there, lands on that approval. makibad itself asks for such a head, at once, when its CI failed in acceptance alone and every acceptance-check line of that job's log is approvable (not when one says not approvable, another check failed or a hold stands): do not call merge for it, and its notice gives the answer. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it. A head makibad told you can be queued and that no merge request named is asked for by makibad itself, at once (after the set time MAKIBA_AUTO_MERGE_AFTER_MS when one is set), through the same gate, and you get a notice afterwards: do not call merge on that notice, and when a pull request must wait, hold it before the head you push can be ready. makibad asks for a head once; once a merge request that names the head is recorded, yours or its own, it asks again only after a request that could not be run. When its notice says the gate allowed its request, do not call merge for that head. When a merge request at a head (yours or makibad's) ends unavailable with no pending entry, or its merge act ends not known with the pull request open, makibad asks again for that head itself, by the same method, at most 3 times, while the head is the one it told you can be queued and no hold stands, and a notice tells you when it asks no more: do not call merge for that head meanwhile. Every other outcome is yours to act on, as the same answer to your own request would be: pending, unavailable naming a pending entry (the person's, as pending is), refused, refused by GitHub, not known for a pull request that could not be read, any outcome of the person's merge approve, or a head under a hold or never told ready: deal with the cause and call merge again. action hold with reason and either task (the task id, also before any pull request is recorded) or repo and pr keeps makibad from asking for the merge of that task's pull request itself (for example, to land another one first); the hold stays across new heads and ends only at action lift (task, or repo and pr; optional reason), a landing or the run's close. A hold until another change lands names it with at most one of after_pr or after_issue (of the same repository, as an order does; refused when it has landed already). A hold for the person's answer takes for_person true and its question: reason is the question, with background, if_yes, if_no, recommend and why (plain once a conversation language is set; stop_kind and recommend_answer for a range task; owner as pending takes it); makibad makes the task's escalated pending entry from them in the same call (pending_id in the answer), and refuses the hold without them. Only the person's yes to that entry, its withdrawal, a landing or the run's close ends such a hold; its no keeps it; lift ends only the ordinary hold beside it. A hold does not stop your own request. A refusal only the person's own merge on GitHub passes (no declared test, an edited existing test outside a range, a protected path changed) at a head whose CI and review passed makes a hand-merge request for the person, which the merge closes; tell the person its link. action hand with repo, pr and reason (one line) makes one in any other case the person must merge by hand, at the newest recorded head, with a hold; action withdraw with its id withdraws it.",
+            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. The person's approval of a landing carries to a later head when every commit since is a merge of the base and the branch's own diff to the base is the same patch, by the same method, with no warning they were not shown and no hold for their answer: the answer is then accepted with approval_carried naming the approved head and entry, and no entry is made. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then posts the signed comment and reruns the failed jobs itself, and the next request at that head and method, once CI passed there, lands on that approval. makibad itself asks for such a head, at once, when its CI failed in acceptance alone and every acceptance-check line of that job's log is approvable (not when one says not approvable, another check failed or a hold stands): do not call merge for it, and its notice gives the answer. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it. A head makibad told you can be queued and that no merge request named is asked for by makibad itself, at once (after the set time MAKIBA_AUTO_MERGE_AFTER_MS when one is set), through the same gate, and you get a notice afterwards: do not call merge on that notice, and when a pull request must wait, hold it before the head you push can be ready. makibad asks for a head once; once a merge request that names the head is recorded, yours or its own, it asks again only after a request that could not be run. When its notice says the gate allowed its request, do not call merge for that head. When a merge request at a head (yours or makibad's) ends unavailable with no pending entry, or its merge act ends not known with the pull request open, makibad asks again for that head itself, by the same method, at most 3 times, while the head is the one it told you can be queued and no hold stands, and a notice tells you when it asks no more: do not call merge for that head meanwhile. Every other outcome is yours to act on, as the same answer to your own request would be: pending, unavailable naming a pending entry (the person's, as pending is), refused, refused by GitHub, not known for a pull request that could not be read, any outcome of the person's merge approve, or a head never told ready: deal with the cause and call merge again; a head under a hold waits for the hold's end. action hold with reason and either task (the task id, also before any pull request is recorded) or repo and pr keeps that task's pull request from being merged (for example, to land another one first); the hold stays across new heads and ends only at action lift (task, or repo and pr; optional reason), a landing or the run's close. A hold until another change lands names it with at most one of after_pr or after_issue (of the same repository, as an order does; refused when it has landed already). A hold for the person's answer takes for_person true and its question: reason is the question, with background, if_yes, if_no, recommend and why (plain once a conversation language is set; stop_kind and recommend_answer for a range task; owner as pending takes it); makibad makes the task's escalated pending entry from them in the same call (pending_id in the answer), and refuses the hold without them. Only the person's yes to that entry, its withdrawal, a landing or the run's close ends such a hold; its no keeps it; lift ends only the ordinary hold beside it. A hold refuses every merge request while it stands (yours, the person's and makibad's own) and the person's merge approve, saying what ends it; a request refused for a hold does not count as the head's request, so makibad asks after the lift. A hold is refused while a merge act of makibad awaits its landing. A refusal only the person's own merge on GitHub passes (no declared test, an edited existing test outside a range, a protected path changed) at a head whose CI and review passed makes a hand-merge request for the person, which the merge closes; tell the person its link. action hand with repo, pr and reason (one line) makes one in any other case the person must merge by hand, at the newest recorded head, with a hold; action withdraw with its id withdraws it.",
             Map::from_iter([
                 (
                     "action".into(),
@@ -14689,6 +15000,20 @@ fn tool(v: Verb) -> Value {
 #[cfg(test)]
 mod tests {
     use super::{CONTEXT_PARTS, Verb, curator_at_work, dispatch_issue, json, save_note, tool};
+
+    /// Issue 1977: a longer fence is read as a fence, a tilde fence hides its lines, and the column
+    /// of an indented line counts its indentation.
+    #[test]
+    fn json_blocks_follow_markdown_fences() {
+        use super::json_block_refusal as refusal;
+        let role = crate::spec::Role::Secretary;
+        let bad = refusal(role, "w-t", "````json\n{\"a\": 1,}\n````").unwrap();
+        assert!(bad.message.contains("at line 2 column"), "{}", bad.message);
+        assert!(refusal(role, "w-t", "~~~sh\n{ echo \"a\"; }\n~~~").is_none());
+        assert!(refusal(role, "w-t", "````sh\n```json\n{\n````").is_none());
+        let e = refusal(role, "w-t", "x\n  {\"a\": 1,}").unwrap();
+        assert!(e.message.contains("at line 2 column 11"), "{}", e.message);
+    }
 
     /// Issue 527: a path wrapped in underscore emphasis or strike marks is still found; a
     /// committed file with underscores in its name, and a file still to be made, are not named.

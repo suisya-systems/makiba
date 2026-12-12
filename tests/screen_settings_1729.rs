@@ -272,7 +272,10 @@ fn the_groups_set_apart_what_a_person_changes_and_show_the_values() {
             "notify_command"
         ]
     );
-    assert_eq!(sorted(&groups[0]["rest"]), ["allowed_repo_owners"]);
+    assert_eq!(
+        sorted(&groups[0]["rest"]),
+        ["allowed_repo_owners", "renew_idle_minutes"]
+    );
     for g in &groups[1..] {
         assert_eq!(sorted(&g["main"]), ["artifact_language", "asking"]);
         assert_eq!(sorted(&g["rest"]), ["network_hosts", "required_checks"]);

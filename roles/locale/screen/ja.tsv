@@ -473,6 +473,8 @@ setting.conversation_language	makiba があなたと話す言語
 setting.conversation_language.does	窓口はこの言語であなたに返事をします。
 setting.max_concurrent_workers	同時に動くワーカーの数
 setting.max_concurrent_workers.does	makiba が同時に動かすワーカーの上限です（トリアージ枠のワーカーは別に数えます）。
+setting.renew_idle_minutes	入れ替えまでの待ち時間（分）
+setting.renew_idle_minutes.does	あなたが秘書に入力しない状態がこの分数続いてから、秘書を入れ替えます（未設定なら 5 分）。
 setting.notify_command	通知
 setting.notify_command.does	あなたの答えを待つものがあるとき、makiba がこのプログラムを実行します。
 setting.asking	確認を求める頻度

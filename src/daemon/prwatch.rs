@@ -1543,6 +1543,7 @@ impl PrWatch {
                 f.acceptance_approvable,
                 self.retries,
                 f.acceptance_lines.as_deref(),
+                class.as_deref(),
             ) {
                 Ok(()) => {
                     if let Some(class) = class {
@@ -1723,9 +1724,11 @@ impl PrWatch {
                         _ => None,
                     };
                     // Git is read here, never on the loop's thread (Issue 1564).
+                    // Of a failed result, for the go-on; of a passed one, so that its notice is not
+                    // held (Issue 1989): its test did not fail first.
                     let lone_test_commit = matches!(
                         &outcome,
-                        Outcome::Concluded(s, _) if s.status == "failed"
+                        Outcome::Concluded(s, _) if s.status == "failed" || s.status == "passed"
                     ) && clone.as_ref().is_some_and(|(dir, branch)| {
                         std::panic::catch_unwind(|| lone_test_commit(dir, branch, &head))
                             .unwrap_or(false)
@@ -2160,12 +2163,13 @@ fn record_result(
         acceptance_approvable,
         retries,
         None,
+        None,
     )
 }
 
 /// `record_result` with the acceptance job's lines of a failure not approvable (Issue 1948): kept
 /// in a failed `ci_completed` as `acceptance_check`, and named in its notice before the log's
-/// excerpt.
+/// excerpt. `class` is the merge class of a passed head, as `merge_of` read it (none: not followed).
 #[allow(clippy::too_many_arguments)]
 fn record_result_lines(
     w: &StateWriter,
@@ -2177,6 +2181,7 @@ fn record_result_lines(
     acceptance_approvable: bool,
     retries: i64,
     acceptance_lines: Option<&[String]>,
+    class: Option<&str>,
 ) -> Result<()> {
     w.transaction(|w| {
         let (status, conclusion) = match &d.outcome {
@@ -2362,6 +2367,16 @@ fn record_result_lines(
         )?;
         // It asks nothing of the secretary (Issue 1555).
         if told {
+            super::delivery::hold(w, message)?;
+        }
+        // Issue 1989: a passed head whose merge state is ready, behind or not computed leaves the
+        // secretary nothing to do: makibad judges it for the queue next and tells. A blocked,
+        // conflicting or draft head, or one not followed, needs its judgment and wakes it, and so
+        // does a passed test commit alone: its test did not fail first.
+        if matches!(&d.outcome, Outcome::Concluded(s, _) if s.status == "passed")
+            && !lone_test_commit
+            && matches!(class, Some("ready" | "behind" | "unknown"))
+        {
             super::delivery::hold(w, message)?;
         }
         // CI passed on a pull request no run follows: only the person can merge it, and makibad

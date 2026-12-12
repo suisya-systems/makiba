@@ -175,6 +175,62 @@ impl Agent for ClaudeCode {
     fn turn_lines(&self, folder: &Path, session: &str) -> Option<Vec<super::TurnLine>> {
         transcript_lines(&transcript_path(folder, session)?)
     }
+
+    fn person_input(&self, folder: &Path, session: &str) -> super::PersonInput {
+        match transcript_path(folder, session) {
+            Some(path) => person_input_at(&path),
+            None => super::PersonInput::Unreadable,
+        }
+    }
+}
+
+/// How much of the end of a transcript is read for the person's last typed prompt (Issue 1978).
+const PERSON_READ: u64 = 16 * 1024 * 1024;
+
+/// The words a message wrapped for the agent carries: not the person's own (the skip list of
+/// `hooks::premise_check`).
+const WRAPPED: [&str; 3] = ["<makiba ", "<channel source=", "<task-notification>"];
+
+/// The person's last typed prompt in the transcript at `path`: the newest main-chain `user` line,
+/// in file order, with no tool result and no wrapped message. The first line of a read that
+/// starts inside the file may be cut and is skipped.
+pub fn person_input_at(path: &Path) -> super::PersonInput {
+    use super::PersonInput;
+    let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else {
+        return PersonInput::Unreadable;
+    };
+    let Ok(text) = tail(path, PERSON_READ) else {
+        return PersonInput::Unreadable;
+    };
+    let typed = text.lines().rev().find_map(|line| {
+        let v: serde_json::Value = serde_json::from_str(line).ok()?;
+        if v["type"] != "user" || v["isSidechain"] == true || v["isMeta"] == true {
+            return None;
+        }
+        let at = v["timestamp"].as_str()?;
+        let content = &v["message"]["content"];
+        let words = match content {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Array(blocks) => {
+                if blocks.iter().any(|b| b["type"] == "tool_result") {
+                    return None;
+                }
+                blocks
+                    .iter()
+                    .filter(|b| b["type"] == "text")
+                    .filter_map(|b| b["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            _ => return None,
+        };
+        (!WRAPPED.iter().any(|w| words.contains(w))).then(|| at.to_string())
+    });
+    match typed {
+        Some(at) => PersonInput::Typed(at),
+        None if len > PERSON_READ => PersonInput::Unknown,
+        None => PersonInput::Quiet,
+    }
 }
 
 /// Where Claude Code keeps the transcript of the conversation `session` run in `folder`.

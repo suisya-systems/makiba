@@ -2287,9 +2287,41 @@ type Made = (i64, Option<(String, String)>);
 /// are returned to be sent.
 fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
     let mut made = None;
-    // Issue 1845: it stays `accepted` and nothing is told.
+    // Issue 1845: it stays `accepted`. Issue 1990: the secretary is told once, with the reason,
+    // because the call answered `accepted` and nothing else would say where the push is.
     if let Ok(Done::Waits { head }) = outcome {
-        append_wait(w, j, "push_waits", Some(head))?;
+        w.transaction(|w| {
+            let told: bool = w.conn().query_row(
+                "SELECT EXISTS (SELECT 1 FROM events e
+                   WHERE e.kind = 'push_waits'
+                     AND e.run_id = (SELECT id FROM runs WHERE task_id = ?1)
+                     AND CASE WHEN json_valid(e.payload_json)
+                              THEN json_extract(e.payload_json, '$.command') END = ?2)",
+                rusqlite::params![j.task, j.command],
+                |r| r.get(0),
+            )?;
+            append_wait(w, j, "push_waits", Some(head))?;
+            if told {
+                return Ok(());
+            }
+            let holder = serial::holder(w.conn(), &j.task)?;
+            let behind = match &holder {
+                Some(h) => match open_pr(w.conn(), h)? {
+                    Some((_, pr)) => format!("{h} (its pull request #{pr})"),
+                    None => format!("{h} (its pull request is not recorded yet)"),
+                },
+                None => "another task".to_string(),
+            };
+            let body = format!(
+                "The {} of {} was not done yet: its head {head} changes skills/ or roles/, and \
+                 {behind} has such a change at origin that has not landed, so makibad holds \
+                 this push. It stays accepted and goes by itself once that one lands or closes, \
+                 and you are told then. Do not call {} again.",
+                j.verb, j.task, j.verb
+            );
+            super::door::notice(w, AGENT_SECRETARY, &j.task, &body)?;
+            Ok(())
+        })?;
         return Ok(None);
     }
     w.transaction(|w| {

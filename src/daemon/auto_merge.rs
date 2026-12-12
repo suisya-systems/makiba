@@ -114,7 +114,8 @@ pub(super) struct Again {
     pub tries: i64,
 }
 
-/// Issue 1805: the newest merge request of `head` of `repo#pr`, anyone's, when it could not be
+/// Issue 1805: the newest merge request of `head` of `repo#pr`, anyone's (but one refused for a
+/// hold, Issue 1976), when it could not be
 /// run (the gate answered `unavailable` with no pending entry, or its act ended `merge_unknown`
 /// with the pull request open), no merge act of the head came after it and makibad has not asked
 /// again after it.
@@ -124,17 +125,20 @@ fn again_due(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<Option<A
     let newest: Option<Newest> = c
         .query_row(
             // Read as text only: a request refused for a malformed field is recorded too.
-            "SELECT id, CASE WHEN json_type(args_json, '$.method') = 'text'
+            &format!(
+                "SELECT id, CASE WHEN json_type(args_json, '$.method') = 'text'
                              THEN json_extract(args_json, '$.method') ELSE 'squash' END,
                     CASE WHEN json_type(result_json, '$.result.status') = 'text'
                          THEN json_extract(result_json, '$.result.status') END,
                     json_extract(result_json, '$.result.pending_id') IS NOT NULL, finished_at
-             FROM commands WHERE verb = 'merge'
+             FROM commands m WHERE verb = 'merge'
                AND coalesce(json_extract(args_json, '$.action'), 'request') = 'request'
                AND lower(json_extract(args_json, '$.repo')) = lower(?1)
                AND json_extract(args_json, '$.pr') = ?2
                AND lower(json_extract(args_json, '$.head')) = lower(?3)
-             ORDER BY id DESC LIMIT 1",
+               AND NOT {HELD}
+             ORDER BY id DESC LIMIT 1"
+            ),
             params![repo, pr, head],
             |q| Ok((q.get(0)?, q.get(1)?, q.get(2)?, q.get(3)?, q.get(4)?)),
         )
@@ -373,14 +377,23 @@ pub(super) fn old_hold(
     .optional()?)
 }
 
-/// Whether a merge request for `head` of `repo#pr` was made, by anyone (makibad included).
+/// Issue 1976: the merge request command `m` was refused for a hold (a `merge_request_held`
+/// names it): it is not the head's request, so makibad asks for the head after the lift.
+const HELD: &str = "EXISTS (SELECT 1 FROM events h WHERE h.kind = 'merge_request_held'
+                      AND json_extract(h.payload_json, '$.command_id') = m.id)";
+
+/// Whether a merge request for `head` of `repo#pr` was made, by anyone (makibad included), but a
+/// request refused for a hold (Issue 1976).
 fn requested(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<bool> {
     Ok(c.query_row(
-        "SELECT EXISTS (SELECT 1 FROM commands WHERE verb = 'merge'
-           AND coalesce(json_extract(args_json, '$.action'), 'request') = 'request'
-           AND lower(json_extract(args_json, '$.repo')) = lower(?1)
-           AND json_extract(args_json, '$.pr') = ?2
-           AND lower(json_extract(args_json, '$.head')) = lower(?3))",
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM commands m WHERE verb = 'merge'
+               AND coalesce(json_extract(args_json, '$.action'), 'request') = 'request'
+               AND lower(json_extract(args_json, '$.repo')) = lower(?1)
+               AND json_extract(args_json, '$.pr') = ?2
+               AND lower(json_extract(args_json, '$.head')) = lower(?3)
+               AND NOT {HELD})"
+        ),
         params![repo, pr, head],
         |q| q.get(0),
     )?)

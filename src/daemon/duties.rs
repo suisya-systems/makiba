@@ -96,7 +96,15 @@ pub fn read(conn: &Connection) -> rusqlite::Result<Vec<Duty>> {
             )
             .ok();
         if let Some((event, at, state)) = &report {
+            // Issue 1980: a done report whose head is the base or already at origin is no push owed.
+            let covered: bool = conn.query_row(
+                "SELECT COALESCE(json_extract(payload_json, '$.head_covered'), 0) FROM events
+                 WHERE id = ?1 AND json_valid(payload_json)",
+                [event],
+                |r| r.get(0),
+            )?;
             match state.as_deref() {
+                Some("done") if status == "review" && covered => {}
                 Some("done") if status == "review" => {
                     let followed: bool = conn.query_row(
                         "SELECT EXISTS (SELECT 1 FROM events WHERE run_id = ?1 AND id > ?2

@@ -558,7 +558,12 @@ fn another_method_a_new_warning_or_a_hold_for_the_person_is_asked_again() {
                        "background": "A release is due.", "if_yes": "It lands.",
                        "if_no": "It stays held.", "recommend": "Yes.", "why": "It is ready."}))
         .unwrap_or_else(|e| panic!("hold: {e:?}"));
-    c.asked(c.request(&h1), 1);
+    // Issue 1976: a hold refuses every merge request; the approval does not carry past it.
+    let e = c
+        .request(&h1)
+        .expect_err("a request under a hold for the person is refused");
+    assert!(e.message.contains("is held (hold"), "{e:?}");
+    assert_eq!(c.events("merge_attempted").len(), 1);
 }
 
 #[test]
