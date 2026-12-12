@@ -6680,7 +6680,14 @@ fn network_hosts(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Re
 /// `config` is the person's verb alone: the secretary never names a path itself.
 fn secretary_read_paths(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {
     let key = crate::hooks::secretary_reads::PATHS_KEY;
-    let shown = |v: Option<&str>| json!({"key": key, "project": null, "value": v});
+    if args
+        .get("project")
+        .and_then(Value::as_str)
+        .is_some_and(|p| !p.is_empty())
+    {
+        return Err(usage(format!("{key} is the organization's: no --project")));
+    }
+    let shown = |v: Option<&str>| json!({"key": key, "project": "", "value": v});
     if action == "get" {
         let v = super::language::get(w.conn(), "", key).map_err(internal)?;
         return Ok(shown(v.as_deref()));
