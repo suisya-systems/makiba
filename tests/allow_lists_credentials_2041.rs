@@ -1,9 +1,11 @@
 //! Issue 2041: no allow list makibad builds for a launched agent reaches a credential place. One
 //! model over every list: a credential place is a file named as a credential (`credentials*`,
 //! `.npmrc`, `.yarnrc*`, `.bunfig.toml`, `.pypirc`, `.netrc`, `.git-credentials`) or anything in a
-//! `.ssh`, `.aws` or `.docker` folder, found by walking the fixture home without following links.
-//! A list reaches one when an allowed path is it, holds it or resolves to a folder that holds it,
-//! and nothing the list masks covers it where it shows.
+//! `.ssh`, `.aws` or `.docker` folder, found by walking the fixture home without following links
+//! but those named as a credential, whose real place is one wherever it lies. A list reaches one
+//! when an allowed path is it, holds it or resolves to a folder that holds it, and nothing the list
+//! masks covers it where it shows. The review and acceptance fixtures put denied credential places
+//! inside the folders those lists give, so that their masks are needed.
 //!
 //! - The worker read scope, through its public entry points `read_scope::tools` and
 //!   `read_scope::allowed`, judged as the hook judges a read (`Lists::may_read`).
@@ -87,13 +89,20 @@ fn real(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
-/// Every credential place under `home`: walked without following links, so each is a real path.
+/// Every credential place of `home`, by its real path: walked without following links, except
+/// that a link named as a credential (`~/.aws` -> a folder elsewhere) makes the place it really
+/// leads to a credential place, wherever that lies.
 fn credential_places(home: &Path) -> BTreeSet<PathBuf> {
     fn walk(dir: &Path, inside: bool, out: &mut BTreeSet<PathBuf>) {
         for e in std::fs::read_dir(dir).unwrap().flatten() {
             let t = e.file_type().unwrap();
             let name = e.file_name().to_string_lossy().into_owned();
             if t.is_symlink() {
+                let named = CREDENTIAL_DIRS.contains(&name.as_str()) || credential_name(&name);
+                let target = real(&e.path());
+                if named && target.exists() && out.insert(target.clone()) && target.is_dir() {
+                    walk(&target, true, out);
+                }
                 continue;
             }
             if t.is_dir() {
@@ -136,7 +145,7 @@ fn assert_reaches(
     let mut holes = vec![];
     let mut dropped = vec![];
     for p in &places {
-        let rel = p.strip_prefix(home).unwrap();
+        let rel = p.strip_prefix(home).unwrap_or(p);
         let mark = known.iter().find(|(k, _)| Path::new(k) == rel);
         match (reached(p), mark) {
             (true, None) => holes.push(rel.to_path_buf()),
@@ -334,7 +343,8 @@ fn shows(a: &[String], p: &Path) -> bool {
 // The review reader's mounts.
 
 /// What makibad's `review::denied` holds under the person's home (it is private, so copied): the
-/// places every agent is denied, the git credentials, and both readers' configuration.
+/// places every agent is denied, the git credentials, and both readers' configuration, each also
+/// by its real path.
 fn review_deny(home: &Path) -> Vec<PathBuf> {
     let mut deny: Vec<PathBuf> = PRIVATE_PLACES
         .iter()
@@ -351,6 +361,12 @@ fn review_deny(home: &Path) -> Vec<PathBuf> {
         ".codex",
     ] {
         deny.push(home.join(p));
+    }
+    let reals: Vec<PathBuf> = deny.iter().map(|p| real(p)).collect();
+    for r in reals {
+        if !deny.contains(&r) {
+            deny.push(r);
+        }
     }
     deny
 }
@@ -374,15 +390,23 @@ fn review_mounts(system: &Path, home: &Path, program: &str) -> Vec<String> {
 }
 
 /// A home with credential places and reader programs reached in every shape, none of them
-/// installed beside a credential.
-fn review_home() -> PathBuf {
+/// installed beside a credential. `~/.aws` and `~/.git-credentials` really lie in the system
+/// folder `system`, which the reader is given whole: only its masks hide them.
+fn review_home(system: &Path) -> PathBuf {
     let home = new_dir();
+    touch(&system.join("share/aws/credentials"));
+    touch(&system.join("share/git-store"));
+    std::os::unix::fs::symlink(system.join("share/aws"), home.join(".aws")).unwrap();
+    std::os::unix::fs::symlink(
+        system.join("share/git-store"),
+        home.join(".git-credentials"),
+    )
+    .unwrap();
     for f in [
         ".cargo/credentials.toml",
         ".cargo/credentials",
         ".npmrc",
         ".ssh/id_ed25519",
-        ".git-credentials",
         "opt/c1/codex",
         "opt/c2/bin/codex",
         "opt/c3/codex",
@@ -410,12 +434,16 @@ fn review_home() -> PathBuf {
 #[test]
 fn the_review_readers_mounts_reach_no_credential_place() {
     let system = system();
-    let home = review_home();
+    let home = review_home(&system);
     for program in ["bin/c1", "bin/c2", "bin/c3", "bin/c4a", "bin/c4b"] {
         let a = review_mounts(&system, &home, program);
         assert!(
             shows(&a, &real(&home.join(program))),
             "{program} is not given: {a:?}"
+        );
+        assert!(
+            shows(&a, &system.join("bin/sh")),
+            "the system folder is not given: {a:?}"
         );
         assert_reaches(
             &format!("the review reader's mounts for {program}"),
@@ -495,25 +523,33 @@ echo "unexpected call: $*" >&2; exit 1
 /// The acceptance run's fixture home: the toolchain places it binds, credential places beside
 /// them, links to those from inside the folders it binds in every shape, and the #2055 cases: a
 /// credential-named file inside `~/.cargo/bin`, and `~/.local/lib` a link to a folder holding one.
+/// Denied places really lie inside the folders it binds, so only its masks hide them: `~/.aws` in
+/// `~/.rustup`, `~/.docker` in `~/.cargo/registry` (bound at another place), and
+/// `~/.git-credentials` a file in `~/.cargo/bin`.
 fn acceptance_home(home: &Path) {
     for f in [
         ".cargo/bin/cargo",
         ".cargo/bin/credentials.toml",
+        ".cargo/bin/git-store",
         ".cargo/registry/index/x",
+        ".cargo/registry/docker/config.json",
         ".cargo/git/db/x",
         ".cargo/credentials.toml",
         ".cargo/credentials",
         ".cargo/tool1",
         ".cargo/tool2",
         ".rustup/toolchains/stable/bin/rustc",
+        ".rustup/aws/config",
         ".npmrc",
         ".ssh/id_ed25519",
-        ".git-credentials",
         "pylib/python3/site-packages/x",
         "pylib/.pypirc",
     ] {
         touch(&home.join(f));
     }
+    link(home, ".rustup/aws", ".aws");
+    link(home, ".cargo/registry/docker", ".docker");
+    link(home, ".cargo/bin/git-store", ".git-credentials");
     // Directly.
     link(home, ".cargo/credentials.toml", ".cargo/bin/cred");
     // Through a chain of links.
