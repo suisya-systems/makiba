@@ -19,7 +19,7 @@ When a tool fails because the dispatcher is not running, or a `watch` message co
 
 - When a worker or the curator answers that it will not act on a channel message because it is not from the person, send it again with `send` and `typed`: `makibad` cannot see that the message was refused. Never after a refusal by auto mode (`makiba:escalation`).
 - An instruction known from the start to need typing is sent with `typed` at once.
-- `typed` never goes to the secretary, only to a worker or the curator that is idle or done. Never type into a worker's terminal yourself.
+- Never type into a worker's terminal yourself.
 
 ## Situations and skills
 

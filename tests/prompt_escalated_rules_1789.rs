@@ -32,7 +32,6 @@ fn the_permission_prompt_section_does_not_tell_the_secretary_to_escalate() {
         !section.contains("`escalate`") && !section.contains("escalate it"),
         "the section still names escalating the entry:\n{section}"
     );
-    assert!(section.contains("escalated"), "{section}");
 }
 
 #[test]

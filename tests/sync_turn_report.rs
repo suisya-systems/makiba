@@ -39,9 +39,9 @@ fn the_worker_rules_end_every_turn_in_a_report() {
         &[
             "Every turn ends in a report",
             "also when the message asked for no change",
+            // Issue 2036: the commands of the fast-forward come in makibad's update notice
+            // (the_update_notice_asks_for_a_one_line_report), not in the rules.
             "commits nothing ends with that one line alone",
-            "git merge --ff-only origin/<your branch>`, and `report` `done` in one line",
-            "fast-forwarded to <sha>, nothing committed",
         ],
     );
 }
