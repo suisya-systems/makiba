@@ -654,6 +654,27 @@ pub trait Agent: Send + Sync {
     fn turn_lines(&self, _folder: &Path, _session: &str) -> Option<Vec<TurnLine>> {
         None
     }
+    /// What the conversation `session` that runs in `folder` shows of the person's last typed
+    /// prompt (Issue 1978).
+    fn person_input(&self, _folder: &Path, _session: &str) -> PersonInput {
+        PersonInput::Unreadable
+    }
+}
+
+/// The person's last typed prompt in a conversation (Issue 1978): the newest line, in the order
+/// the program wrote them, that the person typed (not a tool's result, not a message makiba
+/// wrapped).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PersonInput {
+    /// The prompt was written at this time, as the program wrote it.
+    Typed(String),
+    /// The whole conversation holds none.
+    Quiet,
+    /// The part read holds none, and an earlier part was not read: the person may have typed
+    /// before it.
+    Unknown,
+    /// The conversation cannot be read.
+    Unreadable,
 }
 
 #[cfg(test)]
