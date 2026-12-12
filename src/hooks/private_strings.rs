@@ -9,8 +9,10 @@
 //! (`private_repos::without_own`) and refuses a commit that raises a known value's count, a commit
 //! message or a branch name holding one (`daemon::push`). The code run's git hooks read it too,
 //! from the folder a run's `core.hooksPath` names, and refuse the same at the commit (Issue 2052,
-//! `git_hook`). A refusal names the kind of string, never its value: every path or name a refusal
-//! shows goes through `redact` first.
+//! `git_hook`), each without its own repository's name: makibad writes, beside the strings, the
+//! name `without_own` leaves out for each project (`write_with_own`), and a run's hooks read the
+//! list for the project its git config names (`read_for`, Issue 2084). A refusal names the kind
+//! of string, never its value: every path or name a refusal shows goes through `redact` first.
 //!
 //! Strict forms only, nothing guessed. The machine's strings are exact byte matches of the values
 //! as derived. A repository's name matches in any letter case, as GitHub's names do, and only
@@ -23,6 +25,7 @@
 //! push's refusals.
 
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -237,8 +240,19 @@ pub fn derive_here() -> Result<Vec<Known>, String> {
 }
 
 /// Write `list` to `FILE` in `dir` (made if missing), readable by its owner only, through a
-/// temporary name renamed into place.
+/// temporary name renamed into place, with no run's own name left out (`write_with_own`).
 pub fn write(dir: &Path, list: &[Known]) -> Result<(), String> {
+    write_with_own(dir, list, &BTreeMap::new())
+}
+
+/// Write `list` to `FILE` in `dir`, with `own`: for each project's slug, the repository name a
+/// run of that project reads the list without (Issue 2084, `private_repos::own_left_out`). Made
+/// readable by its owner only, through a temporary name renamed into place.
+pub fn write_with_own(
+    dir: &Path,
+    list: &[Known],
+    own: &BTreeMap<String, String>,
+) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot make the hooks folder: {e}"))?;
@@ -246,7 +260,7 @@ pub fn write(dir: &Path, list: &[Known]) -> Result<(), String> {
         .iter()
         .map(|k| json!({"kind": k.kind.key(), "value": k.value}))
         .collect();
-    let text = json!({ "strings": strings }).to_string();
+    let text = json!({ "strings": strings, OWN_KEY: own }).to_string();
     let tmp = dir.join(format!("{FILE}.tmp-{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let written = std::fs::OpenOptions::new()
@@ -265,14 +279,27 @@ pub fn write(dir: &Path, list: &[Known]) -> Result<(), String> {
     })
 }
 
-/// The list in `dir`. An absent or unreadable file, or one that is not the list, is an error.
-pub fn read(dir: &Path) -> Result<Vec<Known>, String> {
-    let path = dir.join(FILE);
-    let text =
-        std::fs::read(&path).map_err(|e| format!("cannot read {FILE} in the hooks folder: {e}"))?;
-    let bad = || format!("{FILE} in the hooks folder is not a list of known private strings");
-    let v: Value = serde_json::from_slice(&text).map_err(|_| bad())?;
-    let items = v.get("strings").and_then(Value::as_array).ok_or_else(bad)?;
+/// The key of the file's map of each project's own repository name (Issue 2084).
+const OWN_KEY: &str = "own";
+
+/// What is not the list.
+fn not_the_list() -> String {
+    format!("{FILE} in the hooks folder is not a list of known private strings")
+}
+
+/// The file in `dir`, parsed. An absent or unreadable file, or one that is not JSON, is an error.
+fn read_value(dir: &Path) -> Result<Value, String> {
+    let text = std::fs::read(dir.join(FILE))
+        .map_err(|e| format!("cannot read {FILE} in the hooks folder: {e}"))?;
+    serde_json::from_slice(&text).map_err(|_| not_the_list())
+}
+
+/// The strings of the parsed file.
+fn strings_of(v: &Value) -> Result<Vec<Known>, String> {
+    let items = v
+        .get("strings")
+        .and_then(Value::as_array)
+        .ok_or_else(not_the_list)?;
     items
         .iter()
         .map(|item| {
@@ -286,10 +313,46 @@ pub fn read(dir: &Path) -> Result<Vec<Known>, String> {
                     kind,
                     value: value.to_string(),
                 }),
-                _ => Err(bad()),
+                _ => Err(not_the_list()),
             }
         })
         .collect()
+}
+
+/// The list in `dir`. An absent or unreadable file, or one that is not the list, is an error.
+pub fn read(dir: &Path) -> Result<Vec<Known>, String> {
+    strings_of(&read_value(dir)?)
+}
+
+/// The list in `dir` as a run of `project` reads it (Issue 2084): without the repository name the
+/// file's map gives for `project`, in any letter case. No project, no map (a file of an older
+/// makibad) or no entry for it: the whole list. A map that is not an object of non-empty strings
+/// is not the list.
+pub fn read_for(dir: &Path, project: Option<&str>) -> Result<Vec<Known>, String> {
+    let v = read_value(dir)?;
+    let list = strings_of(&v)?;
+    let own = match v.get(OWN_KEY) {
+        None => return Ok(list),
+        Some(Value::Object(map)) => map,
+        Some(_) => return Err(not_the_list()),
+    };
+    let mut left_out = None;
+    for (slug, name) in own {
+        let name = name
+            .as_str()
+            .filter(|n| !n.is_empty())
+            .ok_or_else(not_the_list)?;
+        if Some(slug.as_str()) == project {
+            left_out = Some(name);
+        }
+    }
+    let Some(name) = left_out else {
+        return Ok(list);
+    };
+    Ok(list
+        .into_iter()
+        .filter(|k| k.kind != Kind::PrivateRepo || !k.value.eq_ignore_ascii_case(name))
+        .collect())
 }
 
 /// `OWNER/NAME` of a repository's origin URL, in the URL's own letter case: its last two path
