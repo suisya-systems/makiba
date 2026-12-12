@@ -4645,6 +4645,22 @@ struct FollowUps<'a> {
     unmarked: Option<&'a str>,
 }
 
+impl<'a> FollowUps<'a> {
+    fn add(&mut self, line: &'a str, marked: bool) {
+        self.any = true;
+        if !marked && self.unmarked.is_none() {
+            self.unmarked = Some(line.trim());
+        }
+    }
+}
+
+/// Whether `s` says there is none.
+fn says_none(s: &str) -> bool {
+    s.to_ascii_lowercase()
+        .strip_prefix("none")
+        .is_some_and(|r| r.is_empty() || r.starts_with([' ', '.', ',', ')']))
+}
+
 /// The words of `line` after its list marker, heading marks and emphasis, and whether it is a
 /// list item.
 fn bare_line(line: &str) -> (&str, bool) {
@@ -4697,12 +4713,16 @@ fn follow_up_label(bare: &str) -> Option<&str> {
 /// nothing after it, or ending `:` with no mark, is a heading, and each list item under it is a
 /// follow-up, however the list is indented; an item indented further than the list's own is a
 /// detail of one. Its mark is the first word after the label (a number of the label aside, or
-/// after its colon), or of the item.
+/// after its colon), or of the item. A heading with no list under it is itself a follow-up with no
+/// mark when it says more than the label and a count, or has prose under it that does not say
+/// there is none.
 fn follow_ups(text: &str) -> FollowUps<'_> {
     let mut found = FollowUps::default();
     let mut under = false;
     // The indentation of the items of the list under the last heading.
     let mut margin = usize::MAX;
+    // The heading under which nothing is read yet, and whether it says more than the label.
+    let mut open: Option<(&str, bool)> = None;
     let lines: Vec<&str> = text.lines().collect();
     let mut at = 0;
     while at < lines.len() {
@@ -4717,13 +4737,13 @@ fn follow_ups(text: &str) -> FollowUps<'_> {
         }
         at += 1;
         let (words, item) = bare_line(line);
-        let mut note = |marked: bool| {
-            found.any = true;
-            if !marked && found.unmarked.is_none() {
-                found.unmarked = Some(line.trim());
-            }
-        };
         if let Some(rest) = follow_up_label(words) {
+            // A list item under a heading is what the heading introduces.
+            if let Some((head, true)) = open.take()
+                && !item
+            {
+                found.add(head, false);
+            }
             // `Follow-up 2 (now): ...`, `Follow-ups (2):`.
             let rest = rest
                 .trim_start()
@@ -4735,26 +4755,41 @@ fn follow_ups(text: &str) -> FollowUps<'_> {
                 .trim_matches(['(', ')'])
                 .chars()
                 .all(|c| c.is_ascii_digit());
-            if tail == "none" || tail.starts_with("none ") || tail.starts_with("none.") {
+            if says_none(&tail) {
                 under = false;
             } else if count || (rest.trim_end().ends_with(':') && !follow_up_mark(rest)) {
                 (under, margin) = (true, usize::MAX);
+                open = Some((line, !count));
             } else {
                 under = false;
                 let after = rest.split_once(':').map(|(_, a)| a);
-                note(follow_up_mark(rest) || after.is_some_and(follow_up_mark));
+                found.add(
+                    line,
+                    follow_up_mark(rest) || after.is_some_and(follow_up_mark),
+                );
             }
         } else if under {
             let indent = line.len() - line.trim_start().len();
             if item && indent <= margin {
                 margin = indent;
-                if !words.eq_ignore_ascii_case("none") {
-                    note(follow_up_mark(words));
+                open = None;
+                if !says_none(words) || words.contains(' ') {
+                    found.add(line, follow_up_mark(words));
                 }
-            } else if !item && indent == 0 && !line.is_empty() {
-                under = false;
+            } else if !item && words.chars().any(char::is_alphanumeric) {
+                let heading = line.trim_start().starts_with('#');
+                if let Some((head, worded)) = open.take()
+                    && !says_none(words)
+                    && (worded || !heading)
+                {
+                    found.add(head, false);
+                }
+                under = indent > 0;
             }
         }
+    }
+    if let Some((head, true)) = open {
+        found.add(head, false);
     }
     found
 }
@@ -15436,6 +15471,32 @@ mod tests {
             "```a``` is the fence\nFollow-up: not in a block\n```\n```",
         ] {
             assert!(follow_ups(text).unmarked.is_some(), "{text}");
+        }
+    }
+
+    /// Issue 2007, diff review round 3: a follow-ups heading with no list under it is not passed
+    /// over when it says more than its label, or has prose under it.
+    #[test]
+    fn a_follow_up_heading_without_a_list_is_not_passed_over() {
+        for text in [
+            "Follow-up: investigate the failing cases:",
+            "Follow-up: investigate the failing cases:\n\nThe two that time out.",
+            "Follow-up: check it:\n## Known limits",
+            "Follow-up: check it:\nFollow-ups: none",
+            "Follow-ups:\nwiden the check",
+            "Follow-ups:\n  widen the check",
+            "## Follow-ups\n\nThe door should also check it.",
+        ] {
+            assert!(follow_ups(text).unmarked.is_some(), "{text}");
+        }
+        for text in [
+            "Follow-ups:",
+            "## Follow-ups\n\n## Known limits\n\nThe check is of the text alone.",
+            "## Follow-ups\n\nNone.",
+            "Follow-ups:\n(none)",
+            "Follow-ups for later:\nnone",
+        ] {
+            assert!(!follow_ups(text).any, "{text}");
         }
     }
 
