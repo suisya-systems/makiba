@@ -127,7 +127,9 @@ fn opens(
     if let Some(why) = read_scope::crossing(path, home) {
         return Err(why);
     }
-    let Some(resolved) = read_scope::present(home, path) else {
+    // `present` finds a link itself; what it points at must be there too (a dangling link, or a
+    // target removed since the report, opens nothing).
+    let Some(resolved) = read_scope::present(home, path).filter(|p| p.exists()) else {
         return Err("nothing is there, so a launch would not reopen it".into());
     };
     if resolved.to_string_lossy().contains(WILD) {
@@ -412,6 +414,23 @@ mod tests {
             "denyRead": d,
             "allowRead": allow.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         }}})
+    }
+
+    #[test]
+    fn a_link_to_nothing_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(home.join("target")).unwrap();
+        std::os::unix::fs::symlink(home.join("target"), home.join("link")).unwrap();
+        std::os::unix::fs::symlink(home.join("never"), home.join("dangling")).unwrap();
+        let s = settings(&home, &[], &[]);
+        assert_eq!(opens("~/link", &home, Some(&s)), Ok(home.join("target")));
+        let why = opens("~/dangling", &home, Some(&s)).unwrap_err();
+        assert!(why.contains("nothing is there"), "{why}");
+        // A target removed after the report: the yes runs the same check.
+        std::fs::remove_dir(home.join("target")).unwrap();
+        let why = opens("~/link", &home, Some(&s)).unwrap_err();
+        assert!(why.contains("nothing is there"), "{why}");
     }
 
     #[test]
