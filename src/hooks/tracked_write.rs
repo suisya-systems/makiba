@@ -133,7 +133,8 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
         cdpath: std::env::var("CDPATH").is_ok_and(|v| !v.is_empty()),
         tracked: OnceLock::new(),
     };
-    ctx.line(&super::command(payload), 0)
+    let start = Some(vec![ctx.cwd.clone()]);
+    ctx.line(&super::command(payload), 0, start.as_ref())
 }
 
 /// The id of this process's user, read from `/proc/self`.
@@ -175,8 +176,10 @@ enum Pos {
 }
 
 impl Ctx {
-    /// The check of one command line, `depth` levels inside shell bodies.
-    fn line(&self, text: &str, depth: usize) -> Result<(), Refusal> {
+    /// The check of one command line, `depth` levels inside shell bodies, whose relative paths
+    /// start in the folders `start` (the enclosing line's, for a shell body), or cannot be read
+    /// when `None`.
+    fn line(&self, text: &str, depth: usize, start: Option<&Vec<PathBuf>>) -> Result<(), Refusal> {
         if depth > DEPTH {
             return Err(unreadable(text, "a shell body nested this deep"));
         }
@@ -189,10 +192,11 @@ impl Ctx {
             return self.lost(text);
         };
         cmds.extend(written);
-        let cwds = self.cwds(text, &simple, &cmds);
+        let cwds = start.and_then(|s| self.cwds(text, &simple, &cmds, s));
         let line = Line {
             text,
             cwds,
+            simple: &simple,
             redirs: &redirs,
             bodies: &bodies,
         };
@@ -209,7 +213,7 @@ impl Ctx {
         // 9 and 10 on the words as written (before wrappers are removed) and as resolved.
         let resolved: Vec<Vec<Word>> = cmds.iter().map(|c| c.words.clone()).collect();
         for ws in simple.iter().chain(resolved.iter()) {
-            self.runners(ws, depth)?;
+            self.runners(ws, depth, line.cwds.as_ref())?;
             self.xargs(ws, text)?;
         }
         // Heredocs and here-strings fed to a shell or an interpreter.
@@ -234,13 +238,14 @@ impl Ctx {
         Ok(())
     }
 
-    /// The folders a relative path of the line may be read in, or `None` when one cannot be
-    /// read (Cwd candidates).
+    /// The folders a relative path of the line may be read in, starting from `start`, or `None`
+    /// when one cannot be read (Cwd candidates).
     fn cwds(
         &self,
         text: &str,
         simple: &[Vec<Word>],
         cmds: &[words::Command],
+        start: &[PathBuf],
     ) -> Option<Vec<PathBuf>> {
         // A program that runs a command in another folder.
         for ws in simple.iter().chain(cmds.iter().map(|c| &c.words)) {
@@ -270,7 +275,7 @@ impl Ctx {
             }
         }
         let cdpath = self.cdpath || text.contains("CDPATH");
-        let mut out = vec![self.cwd.clone()];
+        let mut out = start.to_vec();
         for c in cmds {
             let p = c.program();
             if words::names(p, "popd") {
@@ -507,7 +512,7 @@ impl Ctx {
                 Source::Script(w) => self.existing_file(line, w),
                 Source::Stdin => false,
             };
-            if !named && !self.owns_input(line, p) && !asks_version(rest) {
+            if !named && !self.owns_input(line, p) && !asks_version(p, rest) {
                 return Err(unreadable(&shown, "code read from standard input"));
             }
         }
@@ -641,11 +646,27 @@ impl Ctx {
         Ok(())
     }
 
-    /// Whether a heredoc or here-string of the line feeds the program `p`.
+    /// Whether heredocs or here-strings of the line feed every command that may run the
+    /// program `p`. A feed is not tied to one command of the line, so the feeds owned by `p`
+    /// must be at least as many as the commands as written that name it in any word.
     fn owns_input(&self, line: &Line, p: &str) -> bool {
         let fed = |owner: &[String]| owner.iter().any(|o| o == p);
-        line.bodies.iter().any(|b| fed(&b.owner))
-            || line.redirs.iter().any(|r| r.op == "<<<" && fed(&r.owner))
+        let feeds = line.bodies.iter().filter(|b| fed(&b.owner)).count()
+            + line
+                .redirs
+                .iter()
+                .filter(|r| r.op == "<<<" && fed(&r.owner))
+                .count();
+        let base = words::base(p);
+        let runs = line
+            .simple
+            .iter()
+            .filter(|ws| {
+                ws.iter()
+                    .any(|w| w.value == p || words::names(&w.value, &base))
+            })
+            .count();
+        feeds > 0 && feeds >= runs
     }
 
     /// Rule 9b for a shell: code from standard input.
@@ -665,7 +686,7 @@ impl Ctx {
         {
             return Ok(());
         }
-        if asks_version(rest) || self.owns_input(line, p) {
+        if asks_version(p, rest) || self.owns_input(line, p) {
             return Ok(());
         }
         let reads_stdin = rest
@@ -688,8 +709,14 @@ impl Ctx {
             )
     }
 
-    /// Rule 9: after a runner, every later word is read again as a command line.
-    fn runners(&self, ws: &[Word], depth: usize) -> Result<(), Refusal> {
+    /// Rule 9: after a runner, every later word is read again as a command line, starting in
+    /// the folders of the line that runs it.
+    fn runners(
+        &self,
+        ws: &[Word],
+        depth: usize,
+        cwds: Option<&Vec<PathBuf>>,
+    ) -> Result<(), Refusal> {
         for (i, w) in ws.iter().enumerate() {
             if !RUNNERS.iter().any(|r| words::names(&w.value, r)) {
                 continue;
@@ -699,11 +726,11 @@ impl Ctx {
                 if x.value.trim().is_empty() || x.value == w.value {
                     continue;
                 }
-                self.line(&x.value, depth + 1)?;
+                self.line(&x.value, depth + 1, cwds)?;
             }
             if words::names(&w.value, "eval") && later.len() > 1 {
                 let joined: Vec<&str> = later.iter().map(|x| x.value.as_str()).collect();
-                self.line(&joined.join(" "), depth + 1)?;
+                self.line(&joined.join(" "), depth + 1, cwds)?;
             }
         }
         Ok(())
@@ -734,7 +761,7 @@ impl Ctx {
                 .any(|o| SHELLS.iter().chain(&["eval"]).any(|s| words::names(o, s)));
         let lang = owner.is_empty() || owner.iter().any(|o| interpreter(o).is_some());
         if shell {
-            self.line(body, depth + 1)?;
+            self.line(body, depth + 1, line.cwds.as_ref())?;
         }
         if lang {
             self.code(line, body, line.text)?;
@@ -747,6 +774,7 @@ impl Ctx {
 struct Line<'a> {
     text: &'a str,
     cwds: Option<Vec<PathBuf>>,
+    simple: &'a [Vec<Word>],
     redirs: &'a [words::Redirect],
     bodies: &'a [words::Heredoc],
 }
@@ -1125,12 +1153,19 @@ fn inline_code(lang: Lang, rest: &[Word]) -> (Vec<String>, Source<'_>) {
     (code, source)
 }
 
-/// True when the words only ask for a version or help, so nothing is read from standard input.
-fn asks_version(rest: &[Word]) -> bool {
+/// True when the words of program `p` ask for a version or help, so that it reads nothing
+/// from standard input. A short letter counts only for the program that stops on it: `-v` is
+/// verbose execution in a shell, Python and Ruby, and `-V` is also verbose in Ruby.
+fn asks_version(p: &str, rest: &[Word]) -> bool {
+    let short: &[&str] = match interpreter(p) {
+        Some(Lang::Python) => &["-V", "-h"],
+        Some(Lang::Node) => &["-v", "-h"],
+        Some(Lang::Perl) => &["-v", "-V", "-h"],
+        Some(Lang::Ruby) => &["-h"],
+        None => &[],
+    };
     rest.iter().any(|w| {
-        matches!(
-            w.value.as_str(),
-            "--version" | "-V" | "--help" | "-h" | "-v"
-        )
+        let v = w.value.as_str();
+        v == "--version" || v == "--help" || short.contains(&v)
     })
 }

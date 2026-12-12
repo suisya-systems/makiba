@@ -1,0 +1,138 @@
+//! Issue 2006, after the diff review: `makiba hook worker-boundary` reads a shell body in the
+//! folders of the line that runs it, ties standard input fed by a heredoc or here-string to as
+//! many commands as it feeds, and takes `-v` for a version only where the program stops on it.
+//!
+//! The hook runs as Claude Code would, with a Bash payload, in a git repository of its own
+//! whose one tracked file is `src/a.rs`. `HOME` and `TMPDIR` are folders outside it.
+
+use serde_json::json;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+struct World {
+    _dirs: Vec<tempfile::TempDir>,
+    root: PathBuf,
+    home: PathBuf,
+    tmp: PathBuf,
+}
+
+fn world() -> World {
+    let dirs: Vec<tempfile::TempDir> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let canon = |d: &tempfile::TempDir| d.path().canonicalize().unwrap();
+    let (root, home, tmp) = (canon(&dirs[0]), canon(&dirs[1]), canon(&dirs[2]));
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["init", "-q"]);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/a.rs"), "a\n").unwrap();
+    git(&["add", "--", "."]);
+    std::fs::create_dir(root.join(".makiba-keep")).unwrap();
+    World {
+        _dirs: dirs,
+        root,
+        home,
+        tmp,
+    }
+}
+
+impl World {
+    /// The exit code and standard error of the hook for the Bash `command`.
+    fn bash(&self, command: &str) -> (i32, String) {
+        let payload = json!({
+            "tool_name": "Bash",
+            "cwd": self.root.to_str().unwrap(),
+            "tool_input": {"command": command},
+        });
+        let mut child = Command::new(env!("CARGO_BIN_EXE_makiba"))
+            .args(["hook", "worker-boundary"])
+            .env("CLAUDE_PROJECT_DIR", &self.root)
+            .env("HOME", &self.home)
+            .env("TMPDIR", &self.tmp)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("CLAUDE_CODE_TMPDIR")
+            .env_remove("CDPATH")
+            .current_dir(&self.root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn makiba");
+        // The hook may refuse before it has read everything.
+        let _ = child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes());
+        let out = child.wait_with_output().expect("wait for makiba");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+}
+
+#[test]
+fn shell_bodies_stdin_feeds_and_verbose_flags_cannot_write_a_tracked_file() {
+    let w = world();
+    for command in [
+        // A shell body starts in the folder the line changed to.
+        "cd src && bash -c 'echo x > a.rs'",
+        "cd src && sh -c 'tee a.rs'",
+        "cd src && eval 'echo x > a.rs'",
+        "cd src && bash <<'EOF'\necho x > a.rs\nEOF",
+        // One shell's here-string does not feed another shell of the line.
+        "bash <<< true; printf 'echo x > src/a.rs\\n' | bash",
+        "bash <<'EOF'\ntrue\nEOF\nprintf 'echo x > src/a.rs\\n' | bash",
+        // -v is verbose execution in a shell, Python and Ruby, which then read standard input.
+        "printf 'echo x > src/a.rs\\n' | bash -v",
+        "printf 'echo x > src/a.rs\\n' | sh -v",
+        "printf 'open(\"src/a.rs\", \"w\")\\n' | python3 -v",
+        "printf 'File.write(\"src/a.rs\", \"x\")\\n' | ruby -v",
+    ] {
+        let (code, err) = w.bash(command);
+        assert_eq!(code, 2, "{command} must be refused; stderr: {err}");
+        assert!(
+            err.contains("refused by hook worker-boundary (line S-27"),
+            "{command}: the refusal names worker-boundary and S-27: {err}"
+        );
+        assert!(
+            err.contains("Edit or Write"),
+            "{command}: the refusal names the file tools: {err}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(w.root.join("src/a.rs")).unwrap(),
+        "a\n"
+    );
+}
+
+#[test]
+fn reads_in_a_body_and_version_questions_pass() {
+    let w = world();
+    for command in [
+        "cd src && sh -c 'cat a.rs'",
+        "cd src && bash -c 'echo x > $TMPDIR/y'",
+        "bash <<< 'echo x > $TMPDIR/y'",
+        "bash <<< true; bash <<< 'cat src/a.rs'",
+        "python3 - <<'EOF'\nprint(1)\nEOF",
+        "bash --version",
+        "printf x | node -v",
+        "printf x | python3 -V",
+        "perl -v",
+    ] {
+        let (code, err) = w.bash(command);
+        assert_eq!(code, 0, "{command} must pass; stderr: {err}");
+    }
+    assert!(Path::new(&w.root).join("src/a.rs").is_file());
+}
