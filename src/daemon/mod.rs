@@ -599,6 +599,9 @@ fn serve_until(
     let mut private_repos = crate::hooks::private_repos::PrivateRepos::from_env(
         Places::from_env(dir).settings.with_file_name("git-hooks"),
     );
+    if let Some(machine) = private_repos.machine() {
+        prepare.private_strings_machine(machine);
+    }
     let written = private_repos.publish(&w);
     prepare.private_strings_refreshed(written.clone());
     push.private_strings_refreshed(written);

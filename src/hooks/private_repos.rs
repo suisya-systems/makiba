@@ -126,6 +126,12 @@ impl PrivateRepos {
         }
     }
 
+    /// The machine's strings every write of this start puts in the file, as derived at the start;
+    /// `None` when they could not be (Issue 2050: the curator's launch compares them with now's).
+    pub fn machine(&self) -> Option<Vec<Known>> {
+        self.machine.as_ref().ok().cloned()
+    }
+
     /// Take in what was read, start the next read due and bring the file up to date. The error is
     /// why the file does not hold what it should: while there is one, nothing may trust it.
     pub fn pass(&mut self, w: &StateWriter) -> Result<(), String> {
