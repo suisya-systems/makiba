@@ -211,6 +211,9 @@ pub struct Prepare {
     places: Places,
     /// What the base says a role must not reach (spec section 6.2).
     denies: BaseDenies,
+    /// Issue 2050: how makibad's last write of the list of known private strings went (Issue
+    /// 2051's pass), as the push is told; a failed one may leave an older file readable.
+    list_written: std::sync::Mutex<std::result::Result<(), String>>,
 }
 
 struct Launch {
@@ -232,7 +235,20 @@ struct Launch {
 
 impl Prepare {
     pub fn new(places: Places, denies: BaseDenies) -> Prepare {
-        Prepare { places, denies }
+        Prepare {
+            places,
+            denies,
+            list_written: std::sync::Mutex::new(Ok(())),
+        }
+    }
+
+    /// Issue 2050: how makibad's last write of the list of known private strings went; while it
+    /// failed, no curator is launched.
+    pub fn private_strings_refreshed(&self, done: std::result::Result<(), String>) {
+        *self
+            .list_written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = done;
     }
 
     /// One pass: moves every taken launch still `planned` or `worktree_ready` as far as it goes.
@@ -1110,23 +1126,29 @@ impl Prepare {
     }
 
     /// Issue 2050: the list of known private strings its hook reads holds the machine's strings as
-    /// they are derived now. The file is written by makibad's own pass (Issue 2051), which adds the
-    /// private repositories' names, so it is read here, never written: a launch refused for a list
-    /// that cannot be derived, read or holds an older string waits for makibad's next start.
+    /// they are derived now, and makibad's last write of it did not fail. The file is written by
+    /// makibad's own pass (Issue 2051), which adds the private repositories' names, so it is read
+    /// here, never written: a failed write may leave an older file readable that lacks a name.
     fn list_is_current(&self) -> std::result::Result<(), String> {
         use crate::hooks::private_strings;
         let refused = |why: String| {
-            format!(
-                "the list of known private strings {why}, so the curator is not launched; restart makibad once it can be written"
-            )
+            format!("the list of known private strings {why}, so the curator is not launched")
         };
-        let now = private_strings::derive_here()
-            .map_err(|why| refused(format!("cannot be derived now ({why})")))?;
+        self.list_written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .map_err(|why| refused(format!("was not brought up to date ({why})")))?;
+        let now = private_strings::derive_here().map_err(|why| {
+            refused(format!(
+                "cannot be derived now ({why}); restart makibad once they can be"
+            ))
+        })?;
         let written = private_strings::read(&self.hooks_dir()?)
             .map_err(|why| refused(format!("cannot be read ({why})")))?;
         if now.iter().any(|k| !written.contains(k)) {
             return Err(refused(
-                "lacks a string makibad derives now (the machine's identity changed since its start)"
+                "lacks a string makibad derives now (the machine's identity changed since its start; restart makibad)"
                     .into(),
             ));
         }
@@ -1357,6 +1379,40 @@ mod tests {
     use super::*;
     use crate::daemon::dispatch::Dispatch;
     use crate::db::writer::RunUpsert;
+
+    /// Issue 2050: a readable list holding every machine string launches no curator while
+    /// makibad's last write of it failed (a failed write may leave an older file that lacks a
+    /// private repository's name); once a write succeeds it does.
+    #[test]
+    fn a_failed_write_of_the_list_holds_the_curator_back() {
+        use crate::hooks::private_strings::{self, Kind, Known};
+        let dir = tempfile::tempdir().unwrap();
+        let places = Places {
+            workers: dir.path().join("workers"),
+            docs: dir.path().join("docs"),
+            repos: dir.path().join("repos"),
+            settings: dir.path().join("settings"),
+            state_db: dir.path().join("state.db"),
+        };
+        let prepare = Prepare::new(places, BaseDenies::default());
+        let mut list = private_strings::derive_here().unwrap_or_default();
+        list.push(Known {
+            kind: Kind::PrivateRepo,
+            value: "standin-owner/older-name".into(),
+        });
+        private_strings::write(&prepare.hooks_dir().unwrap(), &list).unwrap();
+        prepare.private_strings_refreshed(Err("cannot write the list".into()));
+        let why = prepare.list_is_current().unwrap_err();
+        assert!(
+            why.contains("known private strings")
+                && why.contains("was not brought up to date (cannot write the list)"),
+            "{why}"
+        );
+        prepare.private_strings_refreshed(Ok(()));
+        if private_strings::derive_here().is_ok() {
+            prepare.list_is_current().unwrap();
+        }
+    }
 
     /// A code launch whose project has no git repository in the repositories folder fails with a
     /// reason, and nothing is cloned or created.
