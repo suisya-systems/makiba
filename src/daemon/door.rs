@@ -1933,6 +1933,20 @@ fn unasked_open(c: &Connection, key: &str) -> Result<bool, DoorError> {
     .map_err(internal)
 }
 
+/// The answer to an add that links the entry `id` to the turn `key` (Issue 2029). The add's
+/// owner mark, which is only ever set, goes on the linked entry.
+fn link(c: &Connection, id: i64, status: &str, key: &str, context: &Value) -> Response {
+    if context["owner"] == true {
+        c.execute(
+            "UPDATE pending SET context_json = json_set(context_json, '$.owner', json('true'))
+             WHERE id = ?1",
+            [id],
+        )
+        .map_err(internal)?;
+    }
+    Ok(json!({"id": id, "status": status, "covers": key}))
+}
+
 /// The turn key in the secretary's `covers` when its unasked question is raised (Issue 2029).
 fn covering<'a>(c: &Connection, role: Role, args: &'a Value) -> Result<Option<&'a str>, DoorError> {
     Ok(match args.get("covers").and_then(Value::as_str) {
@@ -2055,7 +2069,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                     .optional()
                     .map_err(internal)?;
                 if let Some(id) = escalated {
-                    return Ok(json!({"id": id, "status": "escalated", "covers": key}));
+                    return link(c, id, "escalated", key, &context);
                 }
             }
             answered_decides(c, task, q)?;
@@ -2095,7 +2109,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                         r.get(0)
                     })
                     .map_err(internal)?;
-                return Ok(json!({"id": id, "status": status, "covers": key}));
+                return link(c, id, &status, key, &context);
             }
             c.execute(
                 "INSERT INTO pending (run_id, kind, question, context_json)
