@@ -1128,7 +1128,9 @@ impl Prepare {
     /// Issue 2050: the list of known private strings its hook reads holds the machine's strings as
     /// they are derived now, and makibad's last write of it did not fail. The file is written by
     /// makibad's own pass (Issue 2051), which adds the private repositories' names, so it is read
-    /// here, never written: a failed write may leave an older file readable that lacks a name.
+    /// here, never written: a failed write may leave an older file readable that lacks a name. No
+    /// file at all is no older list: its hook then refuses every write in its scope (fail closed),
+    /// so the curator is launched.
     fn list_is_current(&self) -> std::result::Result<(), String> {
         use crate::hooks::private_strings;
         let refused = |why: String| {
@@ -1144,7 +1146,12 @@ impl Prepare {
                 "cannot be derived now ({why}); restart makibad once they can be"
             ))
         })?;
-        let written = private_strings::read(&self.hooks_dir()?)
+        let dir = self.hooks_dir()?;
+        match std::fs::symlink_metadata(dir.join(private_strings::FILE)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            _ => {}
+        }
+        let written = private_strings::read(&dir)
             .map_err(|why| refused(format!("cannot be read ({why})")))?;
         if now.iter().any(|k| !written.contains(k)) {
             return Err(refused(
@@ -1395,6 +1402,10 @@ mod tests {
             state_db: dir.path().join("state.db"),
         };
         let prepare = Prepare::new(places, BaseDenies::default());
+        // No file yet: no older list, the hook fails closed, the curator is launched.
+        if private_strings::derive_here().is_ok() {
+            prepare.list_is_current().unwrap();
+        }
         let mut list = private_strings::derive_here().unwrap_or_default();
         list.push(Known {
             kind: Kind::PrivateRepo,
