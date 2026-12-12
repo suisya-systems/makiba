@@ -453,6 +453,48 @@ pub fn mcp_config(door: &DoorAccess) -> String {
 /// worker writes to GitHub only through `makibad` (Issue 244, line L-K2).
 pub const GITHUB_HOSTS: [&str; 2] = ["github.com", "*.github.com"];
 
+/// The folders every agent is denied, read and write (Issue 1999): `/mnt` (on WSL, the Windows
+/// drives, a Windows home with its own keys among them) and the home's ssh keys, cloud and
+/// registry logins. A launch whose write surface lies under one of them is not supported.
+pub const PRIVATE_PLACES: [&str; 4] = ["/mnt", "~/.ssh", "~/.aws", "~/.docker"];
+
+/// Deny `PRIVATE_PLACES` in the settings file at `path` (Issue 1999): each in the sandbox's
+/// `denyRead` and `denyWrite`, and by `Read` and `Edit` rules for the tools that run outside it.
+/// An entry already there is not repeated; with no file at `path` there is nothing to do. Called
+/// at every launch, so a launch prepared before it was added gets them too.
+pub fn deny_private_places(path: &Path) -> io::Result<()> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut settings: serde_json::Value = serde_json::from_str(&text).map_err(io::Error::other)?;
+    let add = |list: &mut serde_json::Value, more: &[String]| {
+        if !list.is_array() {
+            *list = serde_json::json!([]);
+        }
+        let list = list.as_array_mut().expect("an array");
+        for m in more {
+            if !list.iter().any(|v| v.as_str() == Some(m)) {
+                list.push(m.as_str().into());
+            }
+        }
+    };
+    let places: Vec<String> = PRIVATE_PLACES.iter().map(|p| p.to_string()).collect();
+    let rules: Vec<String> = PRIVATE_PLACES
+        .iter()
+        .flat_map(|p| {
+            let t = format!("{}/**", rule_path(Path::new(p)));
+            [format!("Read({t})"), format!("Edit({t})")]
+        })
+        .collect();
+    add(&mut settings["permissions"]["deny"], &rules);
+    let fs = &mut settings["sandbox"]["filesystem"];
+    add(&mut fs["denyRead"], &places);
+    add(&mut fs["denyWrite"], &places);
+    write_settings(path, &settings, written_on(path, &text))
+}
+
 /// The per-task settings file both modules write: the role's settings when `task` names a role,
 /// with sandbox on and no way around it, the write surface of `task`, and its denies added, for
 /// Bash by the sandbox and for the Read and Edit tools (which run outside it) by permission
