@@ -33,6 +33,7 @@ pub mod gh_body;
 pub mod git_hook;
 pub mod merge_gate;
 pub mod premise_check;
+pub mod private_repos;
 pub mod private_strings;
 pub mod re;
 pub mod refusal_record;

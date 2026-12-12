@@ -38,7 +38,7 @@
 //! command text.
 
 use super::Refusal;
-use super::private_strings::{self, Kind, Known};
+use super::private_strings::{self, Kind, Known, Tally};
 use regex::bytes::Regex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -223,8 +223,9 @@ fn raw_entries(raw: &[u8]) -> Result<Vec<RawEntry>, String> {
 }
 
 /// What a change adds by the push's rule (Issue 2010): given its raw diff against each parent,
-/// the first kind whose count (in paths and blobs) rose against every parent, with the first path
-/// whose own count of it rose against the first parent and its line in that path's new blob (none
+/// the first tally (a kind, or one repository's name) whose count in paths and blobs rose against
+/// every parent, with the first path whose own count of it rose against the first parent and its
+/// line in that path's new blob (none
 /// when the path itself holds it). A side whose id is all zeros counts nothing; a gitlink counts
 /// its path only.
 fn added(
@@ -233,13 +234,13 @@ fn added(
 ) -> Result<Option<(Kind, String, Option<usize>)>, String> {
     let zero = |oid: &str| oid.bytes().all(|b| b == b'0');
     let mut blobs: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut rises: Vec<HashMap<Kind, i64>> = Vec::new();
-    let mut where_first: HashMap<Kind, (String, Option<String>)> = HashMap::new();
+    let mut rises: Vec<HashMap<Tally, i64>> = Vec::new();
+    let mut where_first: HashMap<Tally, (String, Option<String>)> = HashMap::new();
     for (i, raw) in raws.iter().enumerate() {
-        let mut rise: HashMap<Kind, i64> = HashMap::new();
+        let mut rise: HashMap<Tally, i64> = HashMap::new();
         for e in raw_entries(raw)? {
-            let mut side = |mode: &str, oid: &str| -> Result<HashMap<Kind, i64>, String> {
-                let mut n: HashMap<Kind, i64> = HashMap::new();
+            let mut side = |mode: &str, oid: &str| -> Result<HashMap<Tally, i64>, String> {
+                let mut n: HashMap<Tally, i64> = HashMap::new();
                 if zero(oid) {
                     return Ok(n);
                 }
@@ -258,8 +259,8 @@ fn added(
             };
             let new = side(&e.new_mode, &e.new_oid)?;
             let old = side(&e.old_mode, &e.old_oid)?;
-            // Each kind once, whichever side holds it.
-            let mut keys: Vec<Kind> = new.keys().chain(old.keys()).copied().collect();
+            // Each tally once, whichever side holds it.
+            let mut keys: Vec<Tally> = new.keys().chain(old.keys()).copied().collect();
             keys.sort();
             keys.dedup();
             for k in keys {
@@ -277,21 +278,31 @@ fn added(
         }
         rises.push(rise);
     }
-    let mut kinds: Vec<Kind> = list.iter().map(|k| k.kind).collect();
-    kinds.sort();
-    kinds.dedup();
-    for kind in kinds {
-        if rises.is_empty() || !rises.iter().all(|r| r.get(&kind).copied().unwrap_or(0) > 0) {
+    // Each kind of the machine's strings, and each repository's name, as the push counts them.
+    let mut tallies: Vec<Tally> = private_strings::counts(b"", list)
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+    tallies.sort();
+    for tally in tallies {
+        if rises.is_empty()
+            || !rises
+                .iter()
+                .all(|r| r.get(&tally).copied().unwrap_or(0) > 0)
+        {
             continue;
         }
         let (path, blob) = where_first
-            .get(&kind)
+            .get(&tally)
             .cloned()
             .unwrap_or_else(|| ("a file".to_string(), None));
+        let (kind, one) = tally;
+        // The line of the value that rose: the one name, else any value of the kind.
+        let of = one.map_or(list, |i| &list[i..=i]);
         let line = blob.and_then(|oid| {
             blobs
                 .get(&oid)
-                .and_then(|b| private_strings::line_of_kind(b, list, kind))
+                .and_then(|b| private_strings::line_of_kind(b, of, kind))
         });
         return Ok(Some((kind, path, line)));
     }

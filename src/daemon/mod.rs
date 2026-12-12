@@ -592,16 +592,13 @@ fn serve_until(
     let mut translate = translate::Translate::from_env(dir);
     let close = close::Close::new(Places::from_env(dir), org.to_string_lossy().into_owned());
     let mut push = push::Push::new(Places::from_env(dir));
-    // Issue 2010: the known private strings, derived once per start into the hooks folder; the
-    // push keeps how it went and refuses every job while it failed. No value is printed.
-    {
-        let hooks = Places::from_env(dir).settings.with_file_name("git-hooks");
-        let refreshed = crate::hooks::private_strings::refresh(&hooks);
-        if let Err(why) = &refreshed {
-            eprintln!("makibad: the list of known private strings: {why}");
-        }
-        push.private_strings_refreshed(refreshed);
-    }
+    // Issues 2010 and 2051: the known private strings, the machine's derived once per start and
+    // the private repositories' names kept up to date, in the hooks folder; the push keeps how the
+    // last write went and refuses every job while it failed. No value is printed.
+    let mut private_repos = crate::hooks::private_repos::PrivateRepos::from_env(
+        Places::from_env(dir).settings.with_file_name("git-hooks"),
+    );
+    push.private_strings_refreshed(private_repos.publish(&w));
     let mut merge = merge::Merge::new();
     // Issue 844: makibad's own merge request of a ready head nobody asked for, through a door of
     // its own on the same state.db (the merge verb serialises on the write transaction).
@@ -758,6 +755,11 @@ fn serve_until(
                 if let Err(e) = close.pass(&w, &*events_base) {
                     eprintln!("makibad: close: {e}");
                 }
+            });
+            // Issue 2051: before the push, so the list a job reads names every registered
+            // repository that is not known to be public.
+            clock.time("private_repos", || {
+                push.private_strings_refreshed(private_repos.pass(&w));
             });
             clock.time("push", || {
                 if let Err(e) = push.pass(&w) {
