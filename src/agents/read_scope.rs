@@ -106,23 +106,54 @@ fn credential_name(name: &std::ffi::OsStr) -> bool {
         || [".npmrc", ".bunfig.toml", ".pypirc", ".netrc"].contains(&name.as_ref())
 }
 
-/// Whether the link `link`, or a link it leads to, is credential-named, hop by hop (at most 40
-/// hops, as the kernel follows). A hop that cannot be read ends the chain.
-fn chain_names_credential(link: &Path) -> bool {
-    let mut at = link.to_path_buf();
-    for _ in 0..=40 {
-        if at.file_name().is_some_and(credential_name) {
-            return true;
+/// Whether resolving `path` passes through a credential-named entry: the path is resolved part by
+/// part as the kernel does, every part of it and of each link's target checked by name, at most
+/// 40 links followed. Past 40 links, or at a part that cannot be read, it may: true.
+fn resolves_through_credential(path: &Path) -> bool {
+    use std::path::Component;
+    let mut pending: Vec<PathBuf> = path
+        .components()
+        .rev()
+        .map(|c| PathBuf::from(c.as_os_str()))
+        .collect();
+    let mut at = PathBuf::from("/");
+    let mut links = 0usize;
+    while let Some(part) = pending.pop() {
+        match part.components().next() {
+            Some(Component::RootDir) => at = PathBuf::from("/"),
+            Some(Component::ParentDir) => {
+                at.pop();
+            }
+            Some(Component::Normal(name)) => {
+                if credential_name(name) {
+                    return true;
+                }
+                let next = at.join(name);
+                let Ok(meta) = std::fs::symlink_metadata(&next) else {
+                    return true;
+                };
+                if !meta.file_type().is_symlink() {
+                    at = next;
+                    continue;
+                }
+                links += 1;
+                let Ok(target) = std::fs::read_link(&next) else {
+                    return true;
+                };
+                if links > 40 {
+                    return true;
+                }
+                pending.extend(
+                    target
+                        .components()
+                        .rev()
+                        .map(|c| PathBuf::from(c.as_os_str())),
+                );
+            }
+            _ => {}
         }
-        let Ok(next) = std::fs::read_link(&at) else {
-            return false;
-        };
-        at = match at.parent() {
-            Some(dir) => dir.join(next),
-            None => next,
-        };
     }
-    true
+    false
 }
 
 /// Whether the tree at `dir` holds a credential-named entry, links judged by their own name and
@@ -252,9 +283,8 @@ pub fn tools(home: &Path) -> Vec<PathBuf> {
             if !target.starts_with(&home) || !target.exists() {
                 continue;
             }
-            // A link that is, or goes through, a credential-named file reopens nothing.
-            if chain_names_credential(&e.path()) || target.file_name().is_some_and(credential_name)
-            {
+            // A link whose resolution passes through a credential-named entry reopens nothing.
+            if resolves_through_credential(&e.path()) {
                 continue;
             }
             // A link to a folder reopens that folder, never its siblings, and nothing when the
