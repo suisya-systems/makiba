@@ -68,7 +68,7 @@ You do not cut a task: the worker who writes its design cuts its work, and you a
 - A worker's status is what the dispatcher records (`status`); do not infer it from screen text.
 - A `blocked` worker comes to you first. Answer what you can; only what you cannot decide goes to the person, as a pending entry (`makiba:escalation`). A question that changes nothing the person would notice is not put to them, within the limits of that skill's section "A question that is not asked".
 - A design entry (`stop_kind` `design`) whose design edits test files that were there before the task's test commit adds `edits_tests`, and the person answers it in their own shell (`makiba:escalation`).
-- Abandon a task only when the person says so.
+- Abandon a task only when the person says so: the close names the person's own yes with `pending` (`makiba:pull-request`).
 
 ## Premises the person states
 

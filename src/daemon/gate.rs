@@ -1858,6 +1858,8 @@ pub struct Verdict {
     pub everyday: bool,
     /// Issue 1535: the pull request's own change touches the list of safety tests.
     pub list_changed: bool,
+    /// Issue 2053: it drops a test `src/lines.rs` names, which takes it off that list.
+    pub names_dropped: bool,
 }
 
 /// A path the gate names for the person's key, with the object ids it was judged from, in the
@@ -3011,12 +3013,14 @@ fn everyday_definition() -> String {
     format!(
         "A test file (for unit tests inside a source file: that \
 source file) is everyday only when all of this holds: `{TRUST_FILE}` on your base is there, every \
-line of it can be read, and no line of it covers the path; the path is none of, and under none of, \
+line of it can be read, and no line of it covers the path, and `{lines}` on your base, where there \
+is one, names no test by that path; the path is none of, and under none of, \
 {built_in}; it is not test setup (named {setup}, or starting {setup_prefixes}); neither its name \
 nor that of the folder directly under `tests/` that holds it starts with {safety}, or holds \
 `hook`; your change keeps it a regular file (a removed, moved or renamed \
 test is not everyday); and your pull request changes nothing under `.github/`. If one test file \
 you would ask about is not everyday, the person is asked about all of them.",
+        lines = super::design_approval::LINES_FILE,
         built_in = names(BUILT_IN),
         setup = names(INFRA_NAMES),
         setup_prefixes = names(INFRA_PREFIXES),

@@ -91,7 +91,7 @@ struct Run {
 struct Org {
     state: PathBuf,
     door: Door,
-    secretary: String,
+    person: String,
     a: Run,
     b: Run,
     c: Run,
@@ -114,6 +114,7 @@ fn org(name: &str) -> Org {
     let db = state.join("state.db");
     let w = StateWriter::open(&db).unwrap();
     let secretary = issue_key(&w, Role::Secretary, "secretary", None, None).unwrap();
+    let person = issue_key(&w, Role::Person, "person", None, None).unwrap();
     let door = Door::new(
         StateWriter::open(&db).unwrap(),
         Arc::new(Stub::new()),
@@ -178,7 +179,7 @@ fn org(name: &str) -> Org {
     let mut org = Org {
         state,
         door,
-        secretary,
+        person,
         a,
         b,
         c,
@@ -427,14 +428,14 @@ impl Org {
             .collect()
     }
 
-    /// The secretary abandons `run`.
+    /// The person abandons `run` (Issue 2045), with their own command.
     fn abandon(&self, run: &Run) {
         let r = self.door.handle(
-            Some(&self.secretary),
+            Some(&self.person),
             "close",
             json!({"task_id": run.task, "abandon": true, "reason": "not needed"}),
             None,
-            true,
+            false,
         );
         assert!(r.is_ok(), "the close of {}: {r:?}", run.task);
     }

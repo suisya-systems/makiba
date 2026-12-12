@@ -4685,7 +4685,7 @@ struct Candidate {
 /// The Issues of the repository `repo` (`owner/name`) named on the body's lines that start with
 /// `prefix` (any case): each word `#<n>` or `<repo>#<n>` (any case), a trailing `.,;:)` aside.
 /// An Issue of another repository (`other/name#<n>`) is not one of them.
-fn local_refs_on_lines(body: &str, prefix: &str, repo: &str) -> Vec<i64> {
+pub(crate) fn local_refs_on_lines(body: &str, prefix: &str, repo: &str) -> Vec<i64> {
     let repo = repo.to_ascii_lowercase();
     body.lines()
         .map(str::trim)
@@ -4735,7 +4735,7 @@ fn values_on_lines(body: &str, prefix: &str) -> Vec<String> {
 /// The model an Issue's body chooses for its task (Issues 1513 and 1698): `opus` or `sonnet`,
 /// when that is the one value on its `Model:` lines. Anything else is no choice: the text comes
 /// from GitHub, so no other name reaches `--model`.
-pub(super) fn issue_model(body: &str) -> Option<&'static str> {
+pub(crate) fn issue_model(body: &str) -> Option<&'static str> {
     let values = values_on_lines(body, "model:");
     ["opus", "sonnet"].into_iter().find(|m| values == [*m])
 }

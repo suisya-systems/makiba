@@ -386,6 +386,13 @@ pub fn dependency_line_unreadable(body: &str) -> Option<String> {
     dependency_lines(body).unreadable
 }
 
+/// Whether `line`, its emphasis and code marks taken out, starts with a dependency keyword after
+/// an optional quote, heading, list marker and task box: the lines `dependency_lines` reads as
+/// dependency lines whatever follows (Issue 2012 allows one only as an Issue's last line).
+pub fn starts_dependency_line(line: &str) -> bool {
+    DEP_LINE_START.is_match(&without_marks(line))
+}
+
 /// A `blocked` / `on-hold` label makes the Issue blocked whatever its refs say.
 pub fn has_block_label(issue: &Value) -> bool {
     label_names(issue)

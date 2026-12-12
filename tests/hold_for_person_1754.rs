@@ -319,7 +319,8 @@ fn an_entry_withdrawn_by_any_writer_or_a_closed_run_leaves_no_hold() {
     assert_eq!(kind(&org.lift("t9")), Some(ErrorKind::NotFound));
     // The close of a run withdraws its entry with it.
     let id = pending_id(&org.hold_for_person("t9", Q3));
-    let r = org.secretary(
+    // The person's own abandon (Issue 2045).
+    let r = org.person(
         "close",
         json!({"task_id": "t9", "abandon": true, "reason": "given up"}),
     );

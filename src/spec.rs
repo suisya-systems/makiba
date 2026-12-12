@@ -112,6 +112,7 @@ pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
     "landing_scanned",
     "build_behind",
     "required_checks_read",
+    "repo_visibility_read",
     "range_hours_past",
     "pr_read",
     "queue_readiness",

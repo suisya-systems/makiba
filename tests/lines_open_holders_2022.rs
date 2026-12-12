@@ -6,7 +6,7 @@
 use makiba::lines::{self, Holder, Id};
 
 /// The Issues an `Open` holder may name.
-const STILL_OPEN: [u32; 3] = [243, 2045, 2046];
+const STILL_OPEN: [u32; 2] = [243, 2046];
 
 #[test]
 fn every_open_holder_names_an_issue_that_is_still_open() {
@@ -58,7 +58,9 @@ fn a_workers_end_line_names_the_close_gate_and_what_is_left() {
             "tests/close_gate.rs::close_abandon_before_a_report_is_accepted_and_the_run_becomes_abandoned",
             "tests/close_accepted_limit.rs::a_merged_run_with_an_accepted_blocker_closes_completed_and_shows_the_limit",
             "tests/close_accepted_limit.rs::without_the_persons_acceptance_the_close_is_refused",
-            "Open: #2045",
+            "tests/close_abandon_yes_2045.rs::the_secretarys_abandon_without_the_persons_yes_is_refused_and_nothing_is_ended",
+            "tests/close_abandon_yes_2045.rs::the_secretarys_abandon_with_the_persons_recorded_yes_closes_the_run_abandoned",
+            "tests/close_abandon_yes_2045.rs::the_abandon_question_is_answered_by_the_person_alone_and_wakes_no_worker",
         ],
     );
 }

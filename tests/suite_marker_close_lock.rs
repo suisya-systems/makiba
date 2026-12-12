@@ -111,14 +111,19 @@ fn an_abandon_removes_the_runs_marker_at_once() {
     let markers = suite::marker_dir(&dir);
     suite::write_marker(&markers, "gone", gone).unwrap();
     suite::write_marker(&markers, "other", 9).unwrap();
-    let key = issue_key(&w, Role::Secretary, "secretary", None, None).unwrap();
+    // The person's own abandon (Issue 2045).
+    let key = issue_key(&w, Role::Person, "person", None, None).unwrap();
     let door = Door::new(w, Arc::new(Stub::new()), "claude_code".into());
 
-    close(
-        &door,
-        &key,
+    // The person's command comes over the socket, not as a tool.
+    let r = door.handle(
+        Some(&key),
+        "close",
         json!({"task_id": "gone", "abandon": true, "reason": "not needed"}),
+        None,
+        false,
     );
+    assert!(r.is_ok(), "close: {r:?}");
     assert_eq!(
         marker(&dir, "gone"),
         None,
