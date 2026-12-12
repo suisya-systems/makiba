@@ -312,8 +312,8 @@ pub fn tools(home: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    // A place that is or holds where a credential file really lives.
-    let exposes = |p: &Path| secrets.iter().any(|s| s.starts_with(p));
+    // A place that is, holds or lies inside where a credential file really lives.
+    let exposes = |p: &Path| secrets.iter().any(|s| s.starts_with(p) || p.starts_with(s));
     for target in links {
         // A link to a folder reopens that folder, never its siblings, and nothing when the
         // folder is one `TOOLS` reopens only in part or may hold a credential file.
