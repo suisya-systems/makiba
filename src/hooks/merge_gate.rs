@@ -171,8 +171,9 @@ const RUNNERS: &[&str] = &[
     "php", "lua", "sed", "awk", "gawk", "less", "eval", "source", ".", "watch", "script", "make",
     "just", "npx", "uvx", "flock", "ionice", "chrt", "taskset", "strace", "unbuffer",
 ];
-/// Programs that only read or print text: `gh` among their words is a mention.
-const TEXT: &[&str] = &[
+/// Programs that only read or print text: `gh` among their words is a mention (`ci_watch` reads
+/// `sleep` among them the same way).
+pub(super) const TEXT: &[&str] = &[
     "echo", "printf", "grep", "egrep", "fgrep", "zgrep", "rg", "cat", "head", "tail", "wc", "ls",
     "diff", "tee", "sed", "git", "jq", "sort", "uniq", "cut", "tr", "less", "more", "true",
     "false", "test", "[", "cd", "pwd", "mkdir", "touch", "cp", "mv", "rm", "ln", "chmod", "date",

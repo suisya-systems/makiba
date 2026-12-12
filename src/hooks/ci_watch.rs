@@ -18,10 +18,13 @@
 //!   operand, or `-s`), or `source` of standard input, on a line that names sleep or watch;
 //! - a line the word reader cannot read (an unclosed quote) that names sleep or watch.
 //!
-//! The bodies it reads again, each as text of its own, to three levels: a program word holding a
-//! blank or an operator (how the reader leaves a quoted `eval` argument), the words after an
-//! `eval`, and the body of a shell's `-c`. A mention (`echo "gh run watch"`, a commit message, a
-//! heredoc fed to `cat`) passes.
+//! The bodies it reads again, each as text of its own, to three levels, a loop around them
+//! counting for them: a program word holding a blank or an operator (how the reader leaves a
+//! quoted `eval` argument), the words after an `eval`, and the body of a shell's `-c`. Under a
+//! program that may run its arguments and that the reader does not unwrap (`stdbuf`, `setsid`,
+//! `ssh`: anything but merge-gate's text programs), the command starts at the first later word,
+//! written without quotes, that names gh, sleep or a shell. A mention (`echo "gh run watch"`, a
+//! commit message, a heredoc fed to `cat`) passes.
 //!
 //! Out of reach: `for` and `select` loops with short sleeps, a wait written in another language
 //! (`python3 -c`, `perl -e`, `node -e`), a script on disk, `read -t`, `tail -f`, `watch` without
@@ -55,7 +58,7 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
         return Ok(());
     }
     let command = super::command(payload);
-    match refused(&command, 0) {
+    match refused(&command, 0, false) {
         Some((matched, why)) => {
             Err(Refusal::new(LINE, command.trim(), format!("{why}; {TAIL}")).at(matched))
         }
@@ -85,8 +88,9 @@ fn unknown(w: &Word) -> bool {
     w.value.contains(['$', '`'])
 }
 
-/// The matched text and the reason, for a refused `text`; `None` when it passes.
-fn refused(text: &str, depth: usize) -> Option<(String, String)> {
+/// The matched text and the reason, for a refused `text`; `None` when it passes. `in_loop`: an
+/// enclosing text, of which `text` is a body, holds while or until.
+fn refused(text: &str, depth: usize, in_loop: bool) -> Option<(String, String)> {
     if depth > DEPTH {
         return names_a_wait(text).then(|| {
             (
@@ -104,20 +108,20 @@ fn refused(text: &str, depth: usize) -> Option<(String, String)> {
             )
         });
     };
+    let looping = in_loop || holds(text, "while") || holds(text, "until");
     // The words after an `eval`, which the reader resolves away as a wrapper.
     if let Ok(simple) = words::simple_commands(text) {
         for ws in &simple {
             for (i, w) in ws.iter().enumerate() {
                 if w.value == "eval" {
                     let body = values(&ws[i + 1..]).join(" ");
-                    if let Some(r) = refused(&body, depth + 1) {
+                    if let Some(r) = refused(&body, depth + 1, looping) {
                         return Some(r);
                     }
                 }
             }
         }
     }
-    let looping = holds(text, "while") || holds(text, "until");
     commands
         .iter()
         .find_map(|c| refused_command(c, text, looping, depth))
@@ -142,7 +146,7 @@ fn refused_command(
         .value
         .contains([' ', '\t', '\n', ';', '&', '|', '<', '>', '(', ')'])
     {
-        return refused(&vals.join(" "), depth + 1);
+        return refused(&vals.join(" "), depth + 1, looping);
     }
     let program = first.value.as_str();
     if words::names(program, "gh") {
@@ -174,7 +178,7 @@ fn refused_command(
     };
     if SHELLS.iter().any(|s| words::names(program, s)) {
         return match shell_mode(&vals[1..]) {
-            Shell::Body(body) => refused(body, depth + 1),
+            Shell::Body(body) => refused(body, depth + 1, looping),
             Shell::Stdin => from_stdin(),
             Shell::Script => None,
         };
@@ -182,7 +186,23 @@ fn refused_command(
     if matches!(program, "source" | ".") && matches!(vals.get(1), Some(&"/dev/stdin" | &"-")) {
         return from_stdin();
     }
-    None
+    // A program that may run its arguments (a wrapper the reader does not know, such as
+    // `stdbuf`, `setsid` or `ssh`): the command from the first later word, written without
+    // quotes, that names gh, sleep or a shell. A text program's words are mentions.
+    if super::merge_gate::TEXT.contains(&words::base(program).as_str()) {
+        return None;
+    }
+    let at = ["gh", "sleep"]
+        .iter()
+        .chain(SHELLS)
+        .flat_map(|name| c.calls(name))
+        .filter(|&i| i > 0)
+        .min()?;
+    let inner = words::Command {
+        assigns: Vec::new(),
+        words: c.words[at..].to_vec(),
+    };
+    refused_command(&inner, text, looping, depth)
 }
 
 /// `sleep`'s arguments are one plain number of at most `LONGEST_SLEEP` seconds.
@@ -301,7 +321,33 @@ fn refused_gh(args: &[Word]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Shell, shell_mode, short_sleep};
+    use super::{Shell, refused, shell_mode, short_sleep};
+
+    /// The diff review of Issue 2020, round 1: a loop around a body counts for the body, and a
+    /// wrapper the word reader does not unwrap does not hide a wait.
+    #[test]
+    fn a_loop_around_a_body_and_an_unknown_wrapper_do_not_hide_a_wait() {
+        for cmd in [
+            "while true; do bash -c 'sleep 2'; done",
+            "until x; do eval 'sleep 1'; done",
+            "while :; do eval sleep 1; done",
+            "stdbuf -oL gh run watch 123",
+            "setsid sleep 60",
+            "stdbuf -oL gh pr checks 7 --watch",
+            "setsid bash -c 'sleep 60'",
+        ] {
+            assert!(refused(cmd, 0, false).is_some(), "not refused: {cmd:?}");
+        }
+        for cmd in [
+            "echo gh run watch 1",
+            "printf '%s' sleep 60",
+            "git log --grep sleep",
+            "stdbuf -oL sleep 2",
+            "bash -c 'sleep 2'",
+        ] {
+            assert_eq!(refused(cmd, 0, false), None, "{cmd:?}");
+        }
+    }
 
     #[test]
     fn a_short_sleep_is_one_plain_number_of_at_most_five_seconds() {
