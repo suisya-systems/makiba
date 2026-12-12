@@ -559,7 +559,8 @@ fn a_dependent_candidate_is_dispatched_design_only_parked_and_unparked_when_its_
         .handle(
             &worker,
             "report",
-            json!({"state": "done", "task": task2, "text": "Done."}),
+            json!({"state": "done", "task": task2, "text": "Done.",
+                   "lessons": "Lessons: none matched"}),
         )
         .expect_err("a design-only run reported done before its dependency landed");
     assert_eq!(refused.kind, ErrorKind::Conflict, "{refused:?}");
@@ -581,7 +582,8 @@ fn a_dependent_candidate_is_dispatched_design_only_parked_and_unparked_when_its_
     org.call(
         &worker1,
         "report",
-        json!({"state": "done", "task": task1, "text": "Done; ran the tests."}),
+        json!({"state": "done", "task": task1, "text": "Done; ran the tests.",
+               "lessons": "Lessons: none matched"}),
     );
     org.call(&org.secretary, "close", json!({"task_id": task1}));
     assert_eq!(org.run_status(&task1).as_deref(), Some("completed"));

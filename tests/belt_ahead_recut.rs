@@ -591,7 +591,8 @@ fn done_and_closed(org: &Org, id: i64, task: &str, pr: i64, opened: bool) -> i64
     org.call(
         &worker,
         "report",
-        json!({"state": "done", "task": task, "text": "Done; ran the tests."}),
+        json!({"state": "done", "task": task, "text": "Done; ran the tests.",
+               "lessons": "Lessons: none matched"}),
     );
     org.call(&org.secretary, "close", json!({"task_id": task}));
     assert_eq!(org.run_status(task).as_deref(), Some("completed"));

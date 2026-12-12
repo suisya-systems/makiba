@@ -207,8 +207,12 @@ impl Org {
 fn a_fast_forward_report_after_the_declared_done_closes_the_landed_task() {
     let mut org = Org::new();
     let t = org.task("ff-close", 1);
-    org.report(&t, "finished", json!({"nothing_open": true}))
-        .unwrap();
+    org.report(
+        &t,
+        "finished",
+        json!({"nothing_open": true, "lessons": "Lessons: none matched"}),
+    )
+    .unwrap();
     org.fast_forward(&t, MERGE);
     org.land(&t);
     assert_eq!(org.status(&t), "completed");
@@ -219,7 +223,8 @@ fn a_fast_forward_report_after_the_declared_done_closes_the_landed_task() {
 fn a_fast_forward_report_does_not_hide_what_the_report_before_it_left_open() {
     let mut org = Org::new();
     let t = org.task("ff-open", 2);
-    org.report(&t, "finished", json!({})).unwrap();
+    org.report(&t, "finished", json!({"lessons": "Lessons: none matched"}))
+        .unwrap();
     org.fast_forward(&t, MERGE);
     org.land(&t);
     assert_eq!(org.status(&t), "review");
@@ -230,14 +235,31 @@ fn a_fast_forward_report_does_not_hide_what_the_report_before_it_left_open() {
 fn a_report_that_says_more_than_the_fast_forward_is_new_work() {
     let mut org = Org::new();
     let t = org.task("ff-more", 3);
-    org.report(&t, "finished", json!({"nothing_open": true}))
-        .unwrap();
+    org.report(
+        &t,
+        "finished",
+        json!({"nothing_open": true, "lessons": "Lessons: none matched"}),
+    )
+    .unwrap();
+    // The door asks a code run's longer report for `lessons`; a document run's passes without,
+    // so the report that says more is sent as one, and the run is a code run again at its landing.
+    let kind = |kind: &str| {
+        org.w
+            .conn()
+            .execute(
+                "UPDATE run_launch SET kind = ?1 WHERE run_id = ?2",
+                rusqlite::params![kind, t.run],
+            )
+            .unwrap();
+    };
+    kind("document");
     org.report(
         &t,
         &format!("fast-forwarded to {MERGE}, nothing committed; one follow-up"),
         json!({}),
     )
     .unwrap();
+    kind("code");
     org.land(&t);
     assert_eq!(org.status(&t), "review");
 }
@@ -246,8 +268,12 @@ fn a_report_that_says_more_than_the_fast_forward_is_new_work() {
 fn unsaved_work_still_refuses_the_close_after_a_fast_forward_report() {
     let mut org = Org::new();
     let t = org.task("ff-unsaved", 4);
-    org.report(&t, "finished", json!({"nothing_open": true}))
-        .unwrap();
+    org.report(
+        &t,
+        "finished",
+        json!({"nothing_open": true, "lessons": "Lessons: none matched"}),
+    )
+    .unwrap();
     org.fast_forward(&t, MERGE);
     // A work tree makibad cannot read as saved.
     std::fs::create_dir_all(org.workplace("ff-unsaved")).unwrap();

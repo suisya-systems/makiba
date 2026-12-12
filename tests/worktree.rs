@@ -192,6 +192,32 @@ fn files(dir: &Path, base: &Path, out: &mut BTreeSet<String>) {
     }
 }
 
+/// Issue 2007: preparation records the commit the run's work tree starts at, which the run's start
+/// report is checked against.
+#[test]
+fn preparation_records_the_commit_the_runs_work_tree_starts_at() {
+    let org = Org::new();
+    org.queue("t1", "code");
+    let _d = org.start();
+    let worktree = org.prepared("t1");
+    let head = git(&worktree, &["rev-parse", "HEAD"]);
+
+    let mut q = org
+        .conn
+        .prepare(
+            "SELECT json_extract(e.payload_json, '$.start') FROM events e
+             JOIN runs r ON r.id = e.run_id
+             WHERE r.task_id = 't1' AND e.kind = 'run_worktree_made'",
+        )
+        .unwrap();
+    let recorded: Vec<String> = q
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(recorded, [head.trim()]);
+}
+
 /// Issue M3-2, first and second items: "After preparation `git status` in the worktree is clean
 /// and `git worktree list` in the project shows it", and "No file exists in the worktree that is
 /// not in the project's tree at that commit".

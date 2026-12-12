@@ -203,8 +203,13 @@ impl Org {
 
     /// A done report that declares nothing left open.
     fn declare(&self, t: &Task) {
-        self.report(t, "done", "finished", json!({"nothing_open": true}))
-            .unwrap();
+        self.report(
+            t,
+            "done",
+            "finished",
+            json!({"nothing_open": true, "lessons": LESSONS}),
+        )
+        .unwrap();
     }
 
     fn event(&self, t: &Task, kind: &str, payload: Value) -> i64 {
@@ -558,13 +563,15 @@ fn what_is_left_open_keeps_the_task_for_the_secretary() {
         let t = org.task(name, pr);
         org.register(&t);
         if name == "undeclared" {
-            org.report(&t, "done", "finished", json!({})).unwrap();
+            org.report(&t, "done", "finished", json!({"lessons": LESSONS}))
+                .unwrap();
         } else {
             org.declare(&t);
         }
         match name {
             "later-done" => {
-                org.report(&t, "done", "one follow-up", json!({})).unwrap();
+                org.report(&t, "done", "one follow-up", json!({"lessons": LESSONS}))
+                    .unwrap();
             }
             "later-blocked" => {
                 // A blocked report does not move the run out of review.

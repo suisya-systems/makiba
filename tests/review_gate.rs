@@ -43,6 +43,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 fn root() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {
+        common::makibad::process_knowledge();
         let root = std::fs::canonicalize(tempfile::tempdir().unwrap().keep()).unwrap();
         let repo = root.join("repos/p");
         std::fs::create_dir_all(&repo).unwrap();
@@ -585,7 +586,8 @@ fn report_done_is_refused_while_the_last_diff_review_found_a_blocker() {
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"[Blocker] a.txt:1 - broken - fix\nFINDINGS: blocker=1 major=0 minor=0"}}'"#,
     );
     assert_eq!(o.diff().unwrap()["findings"]["blocker"], 1);
-    let done = json!({"state": "done", "task": o.task, "text": "done"});
+    let done = json!({"state": "done", "task": o.task, "text": "done",
+                      "lessons": "Lessons: none matched"});
     let m = denied(
         &o.call(&o.worker, "report", done.clone()),
         ErrorKind::Conflict,

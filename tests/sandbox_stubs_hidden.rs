@@ -238,7 +238,8 @@ fn a_real_file_at_a_hidden_stub_path_still_refuses_the_close() {
     door.handle(
         Some(&worker),
         "report",
-        json!({"state": "done", "task": "s2", "text": "finished"}),
+        json!({"state": "done", "task": "s2", "text": "finished",
+               "lessons": "Lessons: none matched"}),
         None,
         false,
     )
