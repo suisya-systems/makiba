@@ -145,6 +145,8 @@ pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
     "auto_mode_refused",
     "auto_mode_stopped",
     "hook_refused",
+    "read_refused",
+    "read_path_added",
 ];
 
 /// The kinds of a message (`messages.kind`, spec section 5).
@@ -222,6 +224,7 @@ pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
     "plain",
     "pr",
     "range_id",
+    "read_path",
     "reason",
     "recommend",
     "recommend_answer",
@@ -325,6 +328,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.outcome",
     "$.owner_lift",
     "$.pass_event",
+    "$.path",
     "$.pattern",
     "$.peers",
     "$.pending",
@@ -339,6 +343,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.prompt",
     "$.range_id",
     "$.read",
+    "$.read_outcome",
     "$.reason",
     "$.record",
     "$.released",
