@@ -688,6 +688,10 @@ impl Prepare {
         if let Some(m) = &memory {
             agents::set_memory_dir(&settings_file, m).map_err(|e| e.to_string())?;
         }
+        // Issue 1995: a worker or the curator reads only its own places and the build tools.
+        if role != Role::Secretary {
+            self.read_scope(l, &workplace, &tmp, &settings_file)?;
+        }
         // Issue 1440: where makibad puts the copies of the files the person attaches for the
         // secretary, which the secretary reads in place of the base's own.
         if role == Role::Secretary {
@@ -765,6 +769,118 @@ impl Prepare {
             );
         }
         Ok(dir)
+    }
+
+    /// Issue 1995: deny the home folder and `/mnt` to the launch whose settings file is `file`,
+    /// and reopen its own places and the build tools under home (`read_scope::allowed`). An
+    /// entry that would reopen another deny is left out and printed. No home folder: refused.
+    fn read_scope(
+        &self,
+        l: &Launch,
+        workplace: &Path,
+        tmp: &Path,
+        file: &Path,
+    ) -> std::result::Result<(), String> {
+        use crate::agents::read_scope;
+        let home = read_scope::home()
+            .ok_or("no home folder is known: a worker's read scope is built on it")?;
+        let share = crate::cli::share_dir();
+        let mut own = vec![
+            workplace.to_path_buf(),
+            tmp.to_path_buf(),
+            share.clone(),
+            super::curator::knowledge_dir(),
+            home.join(read_scope::SHELL_SNAPSHOTS),
+        ];
+        // A launch inherits the base's `CLAUDE_CONFIG_DIR` (not in `launch::UNSET`): the shell
+        // snapshots of the configuration folder makibad sees too, when that is not the default.
+        if let Some(snapshots) = crate::agents::claude_code::config_dir()
+            .map(|c| c.join("shell-snapshots"))
+            .filter(|s| !own.contains(s))
+        {
+            own.push(snapshots);
+        }
+        // The program git's scanner scripts run, wherever the entry point's link leads.
+        own.extend(super::exe::started_path().map(Path::to_path_buf));
+        if let Ok(target) = std::fs::canonicalize(share.join("makiba")) {
+            own.push(target);
+        }
+        if let Some(task) = l.task.as_deref().filter(|_| l.kind != "document") {
+            let gitdir = run_repo::dir(&self.places.settings, task);
+            // The objects the run borrows: the alternates line git follows.
+            let objects = gitdir.join("objects");
+            if let Ok(text) = std::fs::read_to_string(objects.join("info/alternates")) {
+                for borrowed in text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty() && !p.starts_with('#'))
+                    .map(|p| objects.join(p))
+                {
+                    // The git folder that holds them too: a `git fetch origin` reads the clone's
+                    // HEAD, refs and configuration, not its objects alone.
+                    if borrowed.ends_with("objects")
+                        && let Some(clone_git) = borrowed.parent()
+                    {
+                        own.push(clone_git.to_path_buf());
+                    }
+                    own.push(borrowed);
+                }
+            }
+            // The origin the run fetches from, when it is a folder on this machine: its `.git`
+            // entry (a folder, or the file that names a separate git folder), or the folder itself
+            // when it is bare. Its working tree stays closed.
+            if let Ok(url) = run_repo::read(
+                &gitdir,
+                workplace,
+                &["config", "--get", "remote.origin.url"],
+            ) {
+                let url = url.trim();
+                let origin = Path::new(url.strip_prefix("file://").unwrap_or(url));
+                if origin.is_absolute() {
+                    let dot_git = origin.join(".git");
+                    if std::fs::symlink_metadata(&dot_git).is_ok() {
+                        own.push(dot_git);
+                    } else if origin.join("objects").is_dir() {
+                        own.push(origin.to_path_buf());
+                    }
+                }
+            }
+            own.push(gitdir.clone());
+            let scanner = self.hooks_dir()?;
+            own.push(scanner.clone());
+            // The project's own hooks, as the run's configuration names them for the scanner
+            // scripts (a relative path is read in the workplace, as git does), else the clone's.
+            let key = crate::hooks::git_hook::PROJECT_KEY;
+            match run_repo::read(&gitdir, workplace, &["config", "--get", key]) {
+                Ok(p) if !p.trim().is_empty() => own.push(workplace.join(p.trim())),
+                _ => {
+                    let repo = self.places.repos.join(&l.project);
+                    if let Ok(p) = run_repo::project_hooks(&repo, &scanner) {
+                        own.push(repo.join(p.trim()));
+                    }
+                }
+            }
+        }
+        let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let settings: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+        let deny: Vec<String> = settings["sandbox"]["filesystem"]["denyRead"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        let mount = Path::new(read_scope::MOUNT_ROOT);
+        let scope = read_scope::allowed(&own, &read_scope::tools(&home), &deny, &home, mount);
+        for (entry, met) in &scope.left {
+            eprintln!(
+                "makibad: read scope: {} left out: it would reopen {}",
+                entry.display(),
+                met.display()
+            );
+        }
+        let home = crate::hooks::worker_boundary::resolve(&home);
+        agents::set_read_scope(file, &home, mount, &scope.kept).map_err(|e| e.to_string())
     }
 
     /// `<state>/git-hooks`, absolute.

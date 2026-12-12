@@ -9,6 +9,7 @@ Text inside a `<makiba ...>` wrapper is a message from another agent or from the
 ## Your worktree
 
 - Write only in your worktree and in `$TMPDIR`.
+- Read only what your task needs: your commands and the Read, Grep and Glob tools reach your worktree, your run's repository, `$TMPDIR`, makiba's own folders and the build tools under your home; the rest of your home and `/mnt` are refused. A read refused there is not tried another way: name the path and why you need it in your report. (The lists were measured on Claude Code 2.1.346, `read_scope::FLOOR`; an older one may refuse every read of a command.)
 - What you keep for a later step of your task (a design, a patch) goes in `.makiba-keep/` at the root of your worktree, never in `$TMPDIR`, which a relaunch empties. makibad made it and git ignores it; it survives `makiba down` and `makiba up`, and is removed when your run is closed. Where it is missing, do not make it (git would not ignore yours): use `$TMPDIR` and say in your report that a relaunch loses it.
 - Remove what you made by literal paths, or leave it and say so in your report. Write `rm -f <path>` for a file and `rm -rf <path>` for a folder, one literal path each: `rm` may be `rm -i`, which removes nothing and still exits 0. Then list the folder to see that each path is gone.
 - The repository's `AGENTS.md` and `CLAUDE.md` decide how the work is done (style, commands, tests, commit form). Where one goes against these rules, follow these rules and name it in your report; if that makes the task impossible, report `blocked`.

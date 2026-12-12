@@ -1219,6 +1219,12 @@ fn same_settings(places: &Places, snap: &Snapshot) -> Result<PathBuf, String> {
         .map_err(|e| e.to_string())?;
     // The places every agent is denied (Issue 1999).
     agents::deny_private_places(&file).map_err(|e| e.to_string())?;
+    // The worker role's `worker-boundary` hook also holds Read, Grep and Glob to the lists of the
+    // settings file `read_scope::VAR` names (Issue 1995), and refuses every read without it: should
+    // the hook run in the reader, it reads these settings' own lists (no `allowRead`: the tree,
+    // under no deny, is read; the denied places stay refused).
+    agents::set_env(&file, agents::read_scope::VAR, &file.display().to_string())
+        .map_err(|e| e.to_string())?;
     Ok(file)
 }
 
