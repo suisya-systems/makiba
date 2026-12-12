@@ -659,16 +659,22 @@ fn body_file(value: &str, raw: &str, env: &Env) -> Field {
     }
 }
 
+/// makibad's hooks folder, where the list of known private strings is read: `git-hooks` in the
+/// state folder the secretary's launch named (`MAKIBA_STATE_DIR`, absolute), or `None`.
+pub fn hooks_dir() -> Option<PathBuf> {
+    std::env::var_os("MAKIBA_STATE_DIR")
+        .map(PathBuf::from)
+        .filter(|s| s.is_absolute())
+        .map(|s| s.join("git-hooks"))
+}
+
 /// The hook's check: every read gh call keeps its rules.
 pub fn check(payload: &Value) -> Result<(), Refusal> {
     let command = super::command(payload);
     let read = all_texts(&command, &Env::of(payload));
     // Step S-28 is checked when the secretary's launch named makibad's state folder; the list is
     // read only for a call that gives a title or body, or is a comment, or cannot be read.
-    let hooks = std::env::var_os("MAKIBA_STATE_DIR")
-        .map(PathBuf::from)
-        .filter(|s| s.is_absolute())
-        .map(|s| s.join("git-hooks"));
+    let hooks = hooks_dir();
     let needs = match &read {
         Err(_) => true,
         Ok(ts) => ts

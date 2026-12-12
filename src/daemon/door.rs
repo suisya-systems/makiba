@@ -16,6 +16,7 @@ use crate::base::Base;
 use crate::channel::Hub;
 use crate::cli::LINE_MAX;
 use crate::db::writer::{NewEvent, RunUpsert, StateWriter};
+use crate::hooks::{private_repos, private_strings};
 use crate::pending::PendingContext;
 use crate::spec::{
     AGENT_SECRETARY, DoorError, ErrorKind, KIND_REPORT_DONE, KIND_RUN_CLOSED, Role, Verb,
@@ -25,6 +26,7 @@ use crate::transport::{self, Published, Stream};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
@@ -710,7 +712,8 @@ impl Door {
                 "no valid key: the request carries no key, or one this door does not know",
                 "an agent's key is in its MCP configuration; the person's is the person key file",
             ));
-            let _ = record(&w, UNKNOWN_ACTOR, verb, &args, None, &r);
+            let kept = withheld(&w, &self.state, verb, &args);
+            let _ = record(&w, UNKNOWN_ACTOR, verb, &kept, None, &r);
             return r;
         };
         if let Some(idem) = idem
@@ -727,8 +730,16 @@ impl Door {
                 format!("{} may not use {verb}", role.as_str()),
                 "",
             ));
-            let _ = record(&w, &actor, verb, &args, idem, &r);
+            let kept = withheld(&w, &self.state, verb, &args);
+            let _ = record(&w, &actor, verb, &kept, idem, &r);
             return r;
+        }
+        // Issue 2049: a brief holding a known private string is refused before anything is
+        // recorded, since the command's record would hold the brief.
+        if v == Verb::Dispatch
+            && let Some(refusal) = private_brief(&w, &self.state, &args, true)
+        {
+            return Err(refusal);
         }
         // Issue 1201: the operator, with the person's role, may make only the acts the owner allowed.
         if actor == crate::spec::AGENT_OPERATOR
@@ -3933,6 +3944,80 @@ fn read_issue(args: &Value, origin: Option<&str>, n: i64) -> IssueRead {
         text: super::belt::issue_text(n, title, body, &comments),
         model: super::belt::issue_model(body),
     })
+}
+
+/// The arguments a refused caller's record keeps (Issue 2049): a `dispatch` brief that
+/// `private_brief` refuses is left out of them.
+fn withheld<'a>(w: &StateWriter, state: &Path, verb: &str, args: &'a Value) -> Cow<'a, Value> {
+    // No run comes of a refused caller's act, so no repository's name is left out of the list.
+    if verb != Verb::Dispatch.as_str() || private_brief(w, state, args, false).is_none() {
+        return Cow::Borrowed(args);
+    }
+    let mut kept = args.clone();
+    kept["brief"] = json!("<withheld>");
+    Cow::Owned(kept)
+}
+
+/// Why a dispatch's brief is refused, when it is (Issue 2049): it holds a string makibad knows to
+/// be private to the person's machine, or the list of those strings cannot be known. The list is
+/// the push's, from the hooks folder; without that file it is made here as makibad makes it
+/// (`private_repos::list_now`). With `run`, the brief is read for the dispatched project's run,
+/// which may write its own repository's name (`private_repos::without_own`). Only the brief as
+/// given is read: what makibad appends to it is not the caller's. No value is shown.
+fn private_brief(w: &StateWriter, state: &Path, args: &Value, run: bool) -> Option<DoorError> {
+    // A brief that is not a string is refused later, but recorded with that refusal.
+    let mut brief = String::new();
+    strings(args.get("brief").filter(|b| !b.is_null())?, &mut brief);
+    let hooks = super::prepare::Places::from_env(state)
+        .settings
+        .with_file_name("git-hooks");
+    let list = match private_strings::read(&hooks).or_else(|_| private_repos::list_now(w)) {
+        Ok(list) => list,
+        Err(why) => {
+            return Some(refuse(
+                ErrorKind::Internal,
+                format!(
+                    "the list of known private strings cannot be read or derived ({why}); nothing was recorded"
+                ),
+                "",
+            ));
+        }
+    };
+    let list = if run {
+        private_repos::without_own(list, w.conn(), dispatch_project(args))
+    } else {
+        list
+    };
+    let (kind, line) = private_strings::first(brief.as_bytes(), &list)?;
+    Some(refuse(
+        ErrorKind::Conflict,
+        format!(
+            "the brief holds {} (line {line}); nothing was recorded",
+            kind.words()
+        ),
+        "write <home> (or ~ for a path under it), example.com, another project and the like in its place",
+    ))
+}
+
+/// Every string in `v`, its objects' keys too, one after another on lines of their own.
+fn strings(v: &Value, out: &mut String) {
+    let mut add = |s: &str| {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(s);
+    };
+    match v {
+        Value::String(s) => add(s),
+        Value::Array(items) => items.iter().for_each(|i| strings(i, out)),
+        Value::Object(map) => {
+            for (key, value) in map {
+                strings(&Value::String(key.clone()), out);
+                strings(value, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The forms of a skill candidate (skills/curate).
@@ -16390,6 +16475,77 @@ mod tests {
                     .unwrap()
                     .contains(&json!(part)),
                 "{t}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod private_brief_tests {
+    use super::{json, private_brief};
+    use crate::db::writer::StateWriter;
+    use crate::hooks::private_strings::{self, Kind, Known};
+
+    /// Issue 2049: a dispatch may name its own project's repository, and no other listed one. A
+    /// refused caller's record (no run) leaves out either.
+    #[test]
+    fn a_brief_may_name_the_dispatched_projects_own_repository_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        w.ensure_project("p", None, Some("https://github.com/stand-in/repo-one"))
+            .unwrap();
+        let list = ["stand-in/repo-one", "stand-in/repo-two"].map(|name| Known {
+            kind: Kind::PrivateRepo,
+            value: name.into(),
+        });
+        private_strings::write(&dir.path().join("git-hooks"), &list).unwrap();
+        for (name, run, refused) in [
+            ("stand-in/repo-one", true, false),
+            ("stand-in/repo-two", true, true),
+            ("stand-in/repo-one", false, true),
+        ] {
+            let args = json!({"project": "p", "brief": format!("See {name}.")});
+            let refusal = private_brief(&w, dir.path(), &args, run);
+            assert_eq!(refusal.is_some(), refused, "{name}: {refusal:?}");
+        }
+    }
+
+    /// Diff review round 1: without the file the other projects' repositories are still known.
+    #[test]
+    fn without_the_file_another_projects_repository_is_still_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        w.ensure_project("q", None, Some("https://github.com/stand-in/repo-two"))
+            .unwrap();
+        let args = json!({"project": "p", "brief": "See stand-in/repo-two."});
+        for run in [true, false] {
+            let refusal = private_brief(&w, dir.path(), &args, run).expect("accepted");
+            assert!(
+                refusal.message.contains(Kind::PrivateRepo.words()),
+                "{refusal:?}"
+            );
+        }
+    }
+
+    /// Diff review round 2: a brief that is not a string is recorded too, so it is read too.
+    #[test]
+    fn a_brief_that_is_not_a_string_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        let list = [Known {
+            kind: Kind::PrivateRepo,
+            value: "stand-in/repo-two".into(),
+        }];
+        private_strings::write(&dir.path().join("git-hooks"), &list).unwrap();
+        for brief in [
+            json!(["See", "stand-in/repo-two."]),
+            json!({"text": ["stand-in/repo-two"]}),
+            json!({"stand-in/repo-two": 1}),
+        ] {
+            let args = json!({"brief": brief});
+            assert!(
+                private_brief(&w, dir.path(), &args, true).is_some(),
+                "{args}"
             );
         }
     }

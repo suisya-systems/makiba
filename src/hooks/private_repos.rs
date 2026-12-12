@@ -158,17 +158,46 @@ impl PrivateRepos {
 
     fn write_list(&mut self, w: &StateWriter) -> Result<(), String> {
         let file = self.dir.join(private_strings::FILE);
-        let mut wanted = match &self.machine {
-            Ok(list) => list.clone(),
-            // No list without the machine's strings: a reader of the file would trust it.
-            Err(why) => {
-                let _ = std::fs::remove_file(&file);
-                return Err(format!(
-                    "they could not be derived at makibad's start ({why}); restart makibad once \
-                     they can be"
-                ));
-            }
-        };
+        // No list without the machine's strings: a reader of the file would trust it.
+        if let Err(why) = &self.machine {
+            let _ = std::fs::remove_file(&file);
+            return Err(format!(
+                "they could not be derived at makibad's start ({why}); restart makibad once \
+                 they can be"
+            ));
+        }
+        let list = self.wanted(w)?;
+        // Issue 2084: each project's own name, for its runs' git hooks, which cannot read the
+        // projects themselves.
+        let origins = origins(w.conn()).map_err(|e| {
+            format!("the registered projects cannot be read ({e}); makibad retries")
+        })?;
+        let own: BTreeMap<String, String> = origins
+            .iter()
+            .filter_map(|(slug, _)| Some((slug.clone(), own_left_out(&origins, slug)?)))
+            .collect();
+        let wanted = (list, own);
+        if self.written.as_ref() == Some(&wanted) {
+            return Ok(());
+        }
+        if let Err(why) = private_strings::write_with_own(&self.dir, &wanted.0, &wanted.1) {
+            let _ = std::fs::remove_file(&file);
+            self.written = None;
+            let when = if self.wrote {
+                "the list could not be brought up to date"
+            } else {
+                "the list could not be written at makibad's start"
+            };
+            return Err(format!("{when} ({why}); makibad retries"));
+        }
+        self.written = Some(wanted);
+        self.wrote = true;
+        Ok(())
+    }
+
+    /// What the file should hold now: the machine's strings, then the repositories' names.
+    fn wanted(&mut self, w: &StateWriter) -> Result<Vec<Known>, String> {
+        let mut wanted = self.machine.clone()?;
         self.sync(w).map_err(|e| {
             format!("the registered projects cannot be read ({e}); makibad retries")
         })?;
@@ -189,32 +218,7 @@ impl PrivateRepos {
                 });
             }
         }
-        // Issue 2084: each project's own name, for its runs' git hooks, which cannot read the
-        // projects themselves.
-        let origins = origins(w.conn()).map_err(|e| {
-            format!("the registered projects cannot be read ({e}); makibad retries")
-        })?;
-        let own: BTreeMap<String, String> = origins
-            .iter()
-            .filter_map(|(slug, _)| Some((slug.clone(), own_left_out(&origins, slug)?)))
-            .collect();
-        let wanted = (wanted, own);
-        if self.written.as_ref() == Some(&wanted) {
-            return Ok(());
-        }
-        if let Err(why) = private_strings::write_with_own(&self.dir, &wanted.0, &wanted.1) {
-            let _ = std::fs::remove_file(&file);
-            self.written = None;
-            let when = if self.wrote {
-                "the list could not be brought up to date"
-            } else {
-                "the list could not be written at makibad's start"
-            };
-            return Err(format!("{when} ({why}); makibad retries"));
-        }
-        self.written = Some(wanted);
-        self.wrote = true;
-        Ok(())
+        Ok(wanted)
     }
 
     /// The targets as the `projects` table has them now; a new one takes its newest record.
@@ -364,6 +368,12 @@ fn place(url: &str) -> String {
         "github.com" => format!("{host}/{}", path.to_ascii_lowercase()),
         _ => format!("{host}/{path}"),
     }
+}
+
+/// The list as makibad would write it now (Issue 2049): for a reader that finds no file to read.
+/// The machine's strings are derived here and the repositories' names go by their records.
+pub fn list_now(w: &StateWriter) -> Result<Vec<Known>, String> {
+    PrivateRepos::from_env(PathBuf::new()).wanted(w)
 }
 
 /// `list` as a run of `project` reads it: without the name of its own repository, which it may

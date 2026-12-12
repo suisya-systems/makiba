@@ -106,6 +106,7 @@ ids! {
     L_K13 = Kept 13,
     L_K14 = Kept 14,
     L_K15 = Kept 15,
+    L_K16 = Kept 16,
     L_N1 = New 1,
     L_N2 = New 2,
     L_N3 = New 3,
@@ -1183,6 +1184,28 @@ pub const ENTRIES: &[Entry] = &[
         ],
     },
     Entry {
+        id: L_K16,
+        statement: "The door records no `dispatch` brief holding a known private string, the name of the dispatched project's own repository aside: a caller allowed to dispatch has nothing recorded, and a refused caller's record leaves the brief out.",
+        holders: &[
+            Holder::Test {
+                file: "tests/dispatch_private_strings_2049.rs",
+                func: Some("a_refused_callers_record_does_not_hold_the_brief"),
+            },
+            Holder::Test {
+                file: "tests/dispatch_private_strings_2049.rs",
+                func: Some("a_brief_holding_the_home_path_is_refused_and_nothing_is_recorded"),
+            },
+            Holder::Test {
+                file: "tests/dispatch_private_strings_2049.rs",
+                func: Some("a_brief_holding_the_email_is_refused_and_nothing_is_recorded"),
+            },
+            Holder::Test {
+                file: "tests/dispatch_private_strings_2049.rs",
+                func: Some("without_a_list_the_door_derives_it_and_refuses_when_it_cannot"),
+            },
+        ],
+    },
+    Entry {
         id: L_N1,
         statement: "No agent writes the base's trusted code.",
         holders: &[
@@ -1870,6 +1893,16 @@ pub const ENTRIES: &[Entry] = &[
             Holder::Test {
                 file: "tests/secretary_private_strings_2048.rs",
                 func: Some("texts_without_a_known_string_pass_and_a_missing_list_refuses"),
+            },
+            // Issue 2082: no refusal of the hook shows a known value, the CI watch's and the
+            // landing rules' included; an unreadable list withholds the command.
+            Holder::Test {
+                file: "tests/merge_gate_redact_2082.rs",
+                func: Some("ci_watch_and_landing_refusals_show_no_known_value"),
+            },
+            Holder::Test {
+                file: "tests/merge_gate_redact_2082.rs",
+                func: Some("an_unreadable_list_withholds_the_words_and_the_refusal_stands"),
             },
         ],
     },
