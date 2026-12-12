@@ -211,6 +211,12 @@ pub struct Prepare {
     places: Places,
     /// What the base says a role must not reach (spec section 6.2).
     denies: BaseDenies,
+    /// Issue 2050: how makibad's last write of the list of known private strings went (Issue
+    /// 2051's pass), as the push is told; a failed one may leave an older file readable.
+    list_written: std::sync::Mutex<std::result::Result<(), String>>,
+    /// Issue 2050: the machine's strings that pass puts in every write of the list, derived at
+    /// makibad's start; `None` until it is told.
+    list_machine: std::sync::Mutex<Option<Vec<crate::hooks::private_strings::Known>>>,
 }
 
 struct Launch {
@@ -232,7 +238,30 @@ struct Launch {
 
 impl Prepare {
     pub fn new(places: Places, denies: BaseDenies) -> Prepare {
-        Prepare { places, denies }
+        Prepare {
+            places,
+            denies,
+            list_written: std::sync::Mutex::new(Ok(())),
+            list_machine: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Issue 2050: the machine's strings makibad's pass writes into the list, as derived at its
+    /// start (`PrivateRepos::machine`).
+    pub fn private_strings_machine(&self, machine: Vec<crate::hooks::private_strings::Known>) {
+        *self
+            .list_machine
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(machine);
+    }
+
+    /// Issue 2050: how makibad's last write of the list of known private strings went; while it
+    /// failed, no curator is launched.
+    pub fn private_strings_refreshed(&self, done: std::result::Result<(), String>) {
+        *self
+            .list_written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = done;
     }
 
     /// One pass: moves every taken launch still `planned` or `worktree_ready` as far as it goes.
@@ -703,6 +732,13 @@ impl Prepare {
             deny_write_dirs,
             deny_write_files: absolute(deny_write_files)?,
         };
+        // Issue 2050: the curator's curated notes and skill candidates, kept free of an alias and
+        // of a stale list before its settings are written.
+        let protected = if role == Role::Curator {
+            Some(self.curator_places(&workplace)?)
+        } else {
+            None
+        };
         let settings_file = super::launch::settings_file(
             &self.places.settings,
             l.task.as_deref(),
@@ -712,6 +748,11 @@ impl Prepare {
         agent
             .write_task_settings(&settings_file, &settings)
             .map_err(|e| e.to_string())?;
+        if let Some(places) = &protected {
+            agents::deny_sandbox_write(&settings_file, places).map_err(|e| e.to_string())?;
+            agents::set_private_strings_dir(&settings_file, &self.hooks_dir()?)
+                .map_err(|e| e.to_string())?;
+        }
         agents::set_tmp_dir(&settings_file, &tmp).map_err(|e| e.to_string())?;
         // Issue 274: where this agent's hooks leave their refusals for makibad to count.
         let agent_id = match l.task.as_deref() {
@@ -1020,6 +1061,133 @@ impl Prepare {
         agents::set_env(file, SCOPE_VAR, &scope.to_json().to_string()).map_err(|e| e.to_string())
     }
 
+    /// Issue 2050: the curator's protected places in its knowledge folder `workplace`, made if
+    /// missing (so its sandbox binds an existing path), for its sandbox to deny to its commands.
+    /// Refused while `curated` or `skill-candidates.md` is a symbolic link, an entry under
+    /// `curated/` is one, or such a file has another hard link: through an alias a command could
+    /// change a curated note from a place it may write. Refused too when the list of known private
+    /// strings is not current (`list_is_current`), so a stale list is never what its hook reads at
+    /// the start. No error names an absolute path.
+    fn curator_places(&self, workplace: &Path) -> std::result::Result<Vec<PathBuf>, String> {
+        use crate::hooks::private_writes::{CANDIDATES, CURATED};
+        use std::os::unix::fs::MetadataExt;
+        let alias = |rel: &str, what: &str| {
+            format!(
+                "{rel} in the knowledge folder {what}: through an alias the curator's commands could change a curated note; remove it before the curator is launched again"
+            )
+        };
+        let curated = workplace.join(CURATED);
+        let candidates = workplace.join(CANDIDATES);
+        for (path, rel) in [(&curated, CURATED), (&candidates, CANDIDATES)] {
+            match std::fs::symlink_metadata(path) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(alias(rel, "is a symbolic link"));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("{rel} in the knowledge folder: {}", e.kind())),
+            }
+        }
+        std::fs::create_dir_all(&curated)
+            .map_err(|e| format!("{CURATED} in the knowledge folder: {}", e.kind()))?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&candidates)
+            .map_err(|e| format!("{CANDIDATES} in the knowledge folder: {}", e.kind()))?;
+        let links = |m: &std::fs::Metadata, rel: &str| {
+            if m.is_file() && m.nlink() > 1 {
+                Err(alias(rel, &format!("has {} hard links", m.nlink())))
+            } else {
+                Ok(())
+            }
+        };
+        let m = std::fs::symlink_metadata(&candidates)
+            .map_err(|e| format!("{CANDIDATES} in the knowledge folder: {}", e.kind()))?;
+        links(&m, CANDIDATES)?;
+        let mut folders = vec![(curated.clone(), PathBuf::from(CURATED))];
+        while let Some((dir, rel)) = folders.pop() {
+            let entries = std::fs::read_dir(&dir)
+                .map_err(|e| format!("{} in the knowledge folder: {}", rel.display(), e.kind()))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| {
+                    format!("{} in the knowledge folder: {}", rel.display(), e.kind())
+                })?;
+                let rel = rel.join(entry.file_name());
+                let shown = rel.display().to_string();
+                let m = std::fs::symlink_metadata(entry.path())
+                    .map_err(|e| format!("{shown} in the knowledge folder: {}", e.kind()))?;
+                if m.file_type().is_symlink() {
+                    return Err(alias(&shown, "is a symbolic link"));
+                }
+                links(&m, &shown)?;
+                if m.is_dir() {
+                    folders.push((entry.path(), rel));
+                }
+            }
+        }
+        self.list_is_current()?;
+        let mut places = vec![curated, candidates];
+        for p in places.clone() {
+            if let Ok(real) = std::fs::canonicalize(&p)
+                && !places.contains(&real)
+            {
+                places.push(real);
+            }
+        }
+        Ok(places)
+    }
+
+    /// Issue 2050: the list of known private strings its hook reads holds the machine's strings as
+    /// they are derived now, and makibad's last write of it did not fail. The file is written by
+    /// makibad's own pass (Issue 2051), which adds the private repositories' names, so it is read
+    /// here, never written: a failed write may leave an older file readable that lacks a name.
+    /// The pass writes the machine's strings of makibad's start, so now's must be among them,
+    /// whether or not the file is there: else its next write would put back an older list. No
+    /// file at all is otherwise no older list: its hook then refuses every write in its scope
+    /// (fail closed), so the curator is launched.
+    fn list_is_current(&self) -> std::result::Result<(), String> {
+        use crate::hooks::private_strings;
+        let refused = |why: String| {
+            format!("the list of known private strings {why}, so the curator is not launched")
+        };
+        self.list_written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .map_err(|why| refused(format!("was not brought up to date ({why})")))?;
+        let now = private_strings::derive_here().map_err(|why| {
+            refused(format!(
+                "cannot be derived now ({why}); restart makibad once they can be"
+            ))
+        })?;
+        let changed = "the machine's identity changed since makibad's start; restart makibad";
+        if let Some(machine) = self
+            .list_machine
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            && now.iter().any(|k| !machine.contains(k))
+        {
+            return Err(refused(format!(
+                "would not hold a string makibad derives now ({changed})"
+            )));
+        }
+        let dir = self.hooks_dir()?;
+        match std::fs::symlink_metadata(dir.join(private_strings::FILE)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            _ => {}
+        }
+        let written = private_strings::read(&dir)
+            .map_err(|why| refused(format!("cannot be read ({why})")))?;
+        if now.iter().any(|k| !written.contains(k)) {
+            return Err(refused(format!(
+                "lacks a string makibad derives now ({changed})"
+            )));
+        }
+        Ok(())
+    }
+
     /// Issue 2032: deny the home folder and `/mnt` to the secretary's Bash, as Issue 1995 does for
     /// a worker, and reopen only its places: its folder `workplace`, temporary folder `tmp`,
     /// memory folder and the attachments; makiba's share, workers, docs and knowledge folders; the
@@ -1244,6 +1412,78 @@ mod tests {
     use super::*;
     use crate::daemon::dispatch::Dispatch;
     use crate::db::writer::RunUpsert;
+
+    /// Issue 2050: a readable list holding every machine string launches no curator while
+    /// makibad's last write of it failed (a failed write may leave an older file that lacks a
+    /// private repository's name); once a write succeeds it does.
+    #[test]
+    fn a_failed_write_of_the_list_holds_the_curator_back() {
+        use crate::hooks::private_strings::{self, Kind, Known};
+        let dir = tempfile::tempdir().unwrap();
+        let places = Places {
+            workers: dir.path().join("workers"),
+            docs: dir.path().join("docs"),
+            repos: dir.path().join("repos"),
+            settings: dir.path().join("settings"),
+            state_db: dir.path().join("state.db"),
+        };
+        let prepare = Prepare::new(places, BaseDenies::default());
+        // No file yet: no older list, the hook fails closed, the curator is launched.
+        if private_strings::derive_here().is_ok() {
+            prepare.list_is_current().unwrap();
+        }
+        let mut list = private_strings::derive_here().unwrap_or_default();
+        list.push(Known {
+            kind: Kind::PrivateRepo,
+            value: "standin-owner/older-name".into(),
+        });
+        private_strings::write(&prepare.hooks_dir().unwrap(), &list).unwrap();
+        prepare.private_strings_refreshed(Err("cannot write the list".into()));
+        let why = prepare.list_is_current().unwrap_err();
+        assert!(
+            why.contains("known private strings")
+                && why.contains("was not brought up to date (cannot write the list)"),
+            "{why}"
+        );
+        prepare.private_strings_refreshed(Ok(()));
+        if private_strings::derive_here().is_ok() {
+            prepare.list_is_current().unwrap();
+        }
+    }
+
+    /// Issue 2050: once the machine's identity differs from the one makibad's pass writes into the
+    /// list, no curator is launched, with the file there or gone: the pass would put back the older
+    /// identity at its next write.
+    #[test]
+    fn an_identity_changed_since_the_start_holds_the_curator_back_without_the_file() {
+        use crate::hooks::private_strings::{self, Kind, Known};
+        let Ok(now) = private_strings::derive_here() else {
+            return;
+        };
+        if now.is_empty() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let places = Places {
+            workers: dir.path().join("workers"),
+            docs: dir.path().join("docs"),
+            repos: dir.path().join("repos"),
+            settings: dir.path().join("settings"),
+            state_db: dir.path().join("state.db"),
+        };
+        let prepare = Prepare::new(places, BaseDenies::default());
+        prepare.private_strings_machine(now.clone());
+        prepare.list_is_current().unwrap();
+        prepare.private_strings_machine(vec![Known {
+            kind: Kind::GitEmail,
+            value: "older@example.com".into(),
+        }]);
+        let why = prepare.list_is_current().unwrap_err();
+        assert!(
+            why.contains("known private strings") && why.contains("identity changed"),
+            "{why}"
+        );
+    }
 
     /// A code launch whose project has no git repository in the repositories folder fails with a
     /// reason, and nothing is cloned or created.

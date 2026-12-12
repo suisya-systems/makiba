@@ -253,7 +253,7 @@ fn every_line_in_lines_md_names_a_holder_that_exists() {
 
 /// paddock's lines, in order.
 fn paddock_lines() -> Vec<String> {
-    (1..=14)
+    (1..=15)
         .map(|n| format!("L-K{n}"))
         .chain((1..=9).map(|n| format!("L-N{n}")))
         .collect()
