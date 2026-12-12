@@ -437,12 +437,16 @@ fn read_gh(args: &[Word], env: &Env, not_alone: Option<String>) -> Option<GhText
         ),
         (None, None) => (Field::Absent, false),
     };
+    // gh reads each value as one CSV record (pflag's string slice): a value without `"` is split
+    // at commas, untrimmed. A value holding `"` is CSV-quoted text the reader does not parse, so
+    // none of its labels count.
     let labels = opts
         .get("label")
         .map(|ls| {
             ls.iter()
+                .filter(|l| !l.contains('"'))
                 .flat_map(|l| l.split(','))
-                .map(|l| l.trim().to_string())
+                .map(str::to_string)
                 .filter(|l| !l.is_empty())
                 .collect()
         })
@@ -1041,6 +1045,10 @@ mod tests {
         assert_eq!(t.body, Field::Text("missing".into()));
         assert_eq!(t.repo.as_deref(), Some("o/r"));
         assert_eq!(t.labels, ["x", "y", "z"]);
+        // Diff review round 5: gh reads a label value as CSV, so a quoted comma is one label
+        // and a padded name keeps its blank.
+        let t = read("gh issue create --label '\"foo,backlog,bar\"' --label 'x, backlog'");
+        assert_eq!(t.labels, ["x", " backlog"]);
         let t = read("gh pr new --title=T --editor");
         assert_eq!(t.verb, Verb::PrCreate);
         assert_eq!(t.title, Field::Text("T".into()));
