@@ -374,7 +374,8 @@ pub fn parked_worker(w: &StateWriter, agent: &str) -> Result<Option<String>> {
 /// Wake every parked run that no longer has an escalated question, in the caller's transaction:
 /// its last one was answered or withdrawn (by the secretary, the person or `makibad`), so nothing
 /// would bring it back otherwise. The reason is what became of its newest entry. A run waiting
-/// for a landing (Issue 284) is left parked: its landing wakes it (`ahead::settle`).
+/// for a landing (Issue 284) is left parked: its landing wakes it (`ahead::settle`). So is a run
+/// whose abandon question the person answered yes (Issue 2045): it is to be closed.
 pub fn settle(w: &StateWriter) -> Result<()> {
     type Row = (
         String,
@@ -392,9 +393,15 @@ pub fn settle(w: &StateWriter) -> Result<()> {
                AND NOT EXISTS (SELECT 1 FROM pending q WHERE q.run_id = r.id
                                AND q.status = 'escalated' AND q.kind = 'question')
                AND NOT {} AND NOT {}
+               AND NOT EXISTS (SELECT 1 FROM pending a WHERE a.run_id = r.id
+                               AND a.kind = 'question' AND a.status = 'answered'
+                               AND a.answer = 'yes' AND a.answered_by = '{}'
+                               AND a.question = {})
              ORDER BY r.id",
             super::belt::LANDING_WAIT,
-            super::auto_refused::HELD
+            super::auto_refused::HELD,
+            crate::spec::AGENT_PERSON,
+            super::door::abandon_question_sql("r")
         ))?
         .query_map([], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))

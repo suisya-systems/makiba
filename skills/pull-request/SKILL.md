@@ -131,4 +131,7 @@ A merged pull request whose worker could not report done, because its last diff 
 1. mcp__makiba__pending, `action` `add`, for the task, with the question `Accept as a known limit of <task_id> and close it as completed: <finding>` word for word (the finding in one line) and `why` the one-line reason, with the other parts of its context; then `escalate` it.
 2. Once the person answers yes, mcp__makiba__close with `task_id`, `limit` (the same finding), `reason` (the same reason) and `pending` (the entry's id).
 
-A task you abandon: mcp__makiba__close with `abandon` and a one-line `reason`.
+A task you abandon, only when the person says so:
+
+1. mcp__makiba__pending, `action` `add`, for the task, with the question `Abandon <task_id> and close it as abandoned` word for word and `why` the one-line reason, with the other parts of its context; then `escalate` it. The person answers it in their own shell with `makiba answer <id> yes|no`: only their own yes counts, and `makibad` refuses your answer and the operator's.
+2. Once the person answers yes, mcp__makiba__close with `task_id`, `abandon` true, `reason` (the same reason) and `pending` (the entry's id). The close is refused without it.

@@ -349,13 +349,13 @@ impl Org {
         self.call(&self.secretary, "close", json!({"task_id": task}));
     }
 
-    /// The secretary closes `task` abandoned: no done report, no pull request.
+    /// The person closes `task` abandoned (Issue 2045): no done report, no pull request.
     fn abandon(&self, task: &str) {
         wait(&format!("{task} prepared"), || {
             self.stage(task).as_deref() == Some("settings_ready")
         });
         self.call(
-            &self.secretary,
+            &self.person,
             "close",
             json!({"task_id": task, "abandon": true,
                    "reason": "the behaviour already held"}),

@@ -570,12 +570,9 @@ fn waits_for_names_only_the_dependencies_not_yet_landed_or_let_go() {
     assert_eq!(r["waits_for"], json!([51, 52]), "{r}");
     assert_eq!(r["stop_line"], Value::Null, "{r}");
 
-    // One dependency is abandoned: a question to the person; the wait is not settled yet.
-    org.call(
-        &org.secretary,
-        "close",
-        json!({"task_id": a, "abandon": true}),
-    );
+    // One dependency is abandoned (by the person: Issue 2045): a question to the person; the wait
+    // is not settled yet.
+    org.call(&org.person, "close", json!({"task_id": a, "abandon": true}));
     let mut asked = None;
     wait("the question about the abandoned dependency", || {
         asked = org

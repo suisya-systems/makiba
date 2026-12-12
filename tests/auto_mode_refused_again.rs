@@ -470,7 +470,15 @@ fn its_yes_goes_to_the_secretary_who_starts_one_new_task_and_ends_this_one() {
     let dispatch = json!({"kind": "code", "project": "p", "task_id": "again-5", "title": "T",
         "brief": "The approved design.", "issue": 5});
     org.ask(&org.secretary, "dispatch", dispatch).unwrap();
-    let close = json!({"task_id": TASK, "abandon": true, "reason": "refused again"});
+    // The person's own yes to the abandon, which the close names (Issue 2045).
+    let abandon = json!({"action": "add", "task": TASK,
+        "question": format!("Abandon {TASK} and close it as abandoned"), "why": "refused again"});
+    let abandon = org.ask(&org.secretary, "pending", abandon).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    org.answer(&org.person, abandon, "yes").unwrap();
+    let close = json!({"task_id": TASK, "abandon": true, "reason": "refused again",
+        "pending": abandon});
     org.ask(&org.secretary, "close", close).unwrap();
     assert_eq!(org.status(), "abandoned");
     assert_eq!(

@@ -1207,7 +1207,24 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/close_accepted_limit.rs",
                 func: Some("without_the_persons_acceptance_the_close_is_refused"),
             },
-            Holder::Open(Some(2045)),
+            Holder::Test {
+                file: "tests/close_abandon_yes_2045.rs",
+                func: Some(
+                    "the_secretarys_abandon_without_the_persons_yes_is_refused_and_nothing_is_ended",
+                ),
+            },
+            Holder::Test {
+                file: "tests/close_abandon_yes_2045.rs",
+                func: Some(
+                    "the_secretarys_abandon_with_the_persons_recorded_yes_closes_the_run_abandoned",
+                ),
+            },
+            Holder::Test {
+                file: "tests/close_abandon_yes_2045.rs",
+                func: Some(
+                    "the_abandon_question_is_answered_by_the_person_alone_and_wakes_no_worker",
+                ),
+            },
         ],
     },
     Entry {
