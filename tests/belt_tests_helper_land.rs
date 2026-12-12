@@ -630,8 +630,23 @@ fn approve(c: Case, head: String, mode: &str, who: Option<&str>) -> (Case, Strin
 // ---- the landing on the person's approval (Issue 686) -------------------------------------------
 
 impl Case {
+    /// Issue 2021: the PR watch's `queue_readiness` `ready` of `head` of PR `pr`, which a merge
+    /// request at that head needs.
+    fn told_ready(&self, pr: i64, head: &str) {
+        let w = StateWriter::open(&self.db).unwrap();
+        w.append_event(&NewEvent {
+            kind: "queue_readiness",
+            actor: Some("makibad"),
+            payload: Some(&json!({"repo": self.repo, "pr": pr, "head_oid": head,
+                                  "verdict": "ready"})),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+
     /// The secretary's `merge request` of PR 7 at `head`.
     fn request(&self, head: &str) -> Value {
+        self.told_ready(7, head);
         self.door
             .handle(
                 Some(&self.secretary),

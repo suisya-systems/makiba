@@ -76,7 +76,7 @@ The merge approval mode is the person's setting, per project. Read it with mcp__
 
 `makibad` asks for the merge of a ready head. Before its head can be ready, hold the task that hits stop line 3, 4 or 5, or line 6 where a test looks weakened to pass; no other line is a reason to hold in advance. You call merge yourself only for:
 
-- a head whose notice says makibad cannot judge it, which you found ready;
+- a head whose notice says makibad cannot judge it, which you found ready: pass what you found as `found_ready`, or the request is refused for its readiness;
 - a head a recorded merge request already named: after a refusal whose cause is dealt with, after it left the merge queue, or after an acceptance approval;
 - the request "The CI notice" names for no checks;
 - a `method` other than `squash`: hold the task when you learn it, before its head can be ready; when it may merge, lift the hold and at once request with that method.
