@@ -374,7 +374,7 @@ pub fn create(
     start: &str,
     hooks: &Path,
 ) -> Result<(), String> {
-    make(repo, gitdir, workplace, branch, start, hooks, false)
+    make(repo, gitdir, workplace, branch, start, hooks, false, None)
 }
 
 /// `create`, with the sandbox's masks hidden from the run's git (`mask_lines`, Issue 1428): what
@@ -387,10 +387,35 @@ pub fn create_for_worker(
     start: &str,
     hooks: &Path,
 ) -> Result<(), String> {
-    make(repo, gitdir, workplace, branch, start, hooks, true)
+    make(repo, gitdir, workplace, branch, start, hooks, true, None)
 }
 
-/// `create`, with the sandbox's masks hidden when `masks`.
+/// `create_for_worker`, with the run's `project` recorded as `git_hook::RUN_PROJECT_KEY` (Issue
+/// 2084): its git hooks read the list of known private strings without that project's own
+/// repository name. What prepare makes for a code run.
+pub fn create_for_project(
+    repo: &Path,
+    gitdir: &Path,
+    workplace: &Path,
+    branch: &str,
+    start: &str,
+    hooks: &Path,
+    project: &str,
+) -> Result<(), String> {
+    make(
+        repo,
+        gitdir,
+        workplace,
+        branch,
+        start,
+        hooks,
+        true,
+        Some(project),
+    )
+}
+
+/// `create`, with the sandbox's masks hidden when `masks`, and `project` recorded when given.
+#[allow(clippy::too_many_arguments)]
 fn make(
     repo: &Path,
     gitdir: &Path,
@@ -399,6 +424,7 @@ fn make(
     start: &str,
     hooks: &Path,
     masks: bool,
+    project: Option<&str>,
 ) -> Result<(), String> {
     let clone = |args: &[&str]| {
         let mut c = Command::new("git");
@@ -447,6 +473,9 @@ fn make(
             "+refs/remotes/origin/*:refs/remotes/origin/*".to_string(),
         ),
     ];
+    if let Some(project) = project {
+        config.push((crate::hooks::git_hook::RUN_PROJECT_KEY, project.to_string()));
+    }
     // The worker's own commits carry the clone's identity, as in a worktree of the clone.
     for key in ["user.name", "user.email"] {
         if let Ok(v) = clone(&["config", "--get", key]) {
