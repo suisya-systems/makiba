@@ -543,10 +543,21 @@ fn send_from_a_process_that_cannot_read_the_database_still_stores_the_message() 
 #[test]
 fn the_sender_is_the_id_bound_to_the_key() {
     let org = Org::start();
+    // Issue 1945: a sender claimed in an argument is refused, naming it, and nothing is stored.
     let (is_error, r) = org.call(
         Some(WORKER_KEY),
         "send",
         json!({"to": "secretary", "text": "who am I", "from": "secretary", "sender": "secretary"}),
+    );
+    assert!(is_error, "{r}");
+    assert_eq!(r["kind"], json!("usage"), "{r}");
+    assert!(r["message"].as_str().unwrap().contains("from"), "{r}");
+    let who = "SELECT COUNT(*) FROM messages WHERE body = 'who am I'";
+    assert_eq!(org.count(who, []), 0);
+    let (is_error, r) = org.call(
+        Some(WORKER_KEY),
+        "send",
+        json!({"to": "secretary", "text": "who am I"}),
     );
     assert!(!is_error, "{r}");
     let sender: String = org
@@ -561,6 +572,16 @@ fn the_sender_is_the_id_bound_to_the_key() {
 
     let a = org.sock(&json!({"v": 1, "key": org.person_key(), "verb": "send",
         "args": {"to": "secretary", "text": "the person claims a worker", "from": "w-t1", "sender": "w-t1"}}));
+    assert_eq!(a["ok"], json!(false), "{a}");
+    assert_eq!(a["error"]["kind"], json!("usage"), "{a}");
+    assert!(
+        a["error"]["message"].as_str().unwrap().contains("from"),
+        "{a}"
+    );
+    let claims = "SELECT COUNT(*) FROM messages WHERE body = 'the person claims a worker'";
+    assert_eq!(org.count(claims, []), 0);
+    let a = org.sock(&json!({"v": 1, "key": org.person_key(), "verb": "send",
+        "args": {"to": "secretary", "text": "the person claims a worker"}}));
     assert_eq!(a["ok"], json!(true), "{a}");
     let sender: String = org
         .db()
