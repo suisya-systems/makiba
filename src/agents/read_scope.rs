@@ -225,8 +225,20 @@ fn stray_source(name: &str) -> bool {
 }
 
 /// The most entries `narrow` reads in one tool place (Issue 2044): about six times the largest
-/// place measured (a `.rustup` of 107,118 entries). A place past it is left out.
+/// place measured (a `.rustup` of 107,118 entries). A place past it leaves every tool place of the
+/// launch out.
 pub const WALK_CAP: usize = 1_000_000;
+
+/// Why `credential_hits` could not read a tool place whole.
+enum Unfinished {
+    /// A folder or an entry's type cannot be read: neither can the agent, which runs as the same
+    /// user, so no link left unread inside it is reachable. The place alone is left out.
+    Unreadable(String),
+    /// More than the cap was seen: what was not read may be readable to the agent, with
+    /// credential links into other places. Every place of the launch is left out (diff review
+    /// round 4: a check that cannot finish fails to the stop side).
+    Capped(String),
+}
 
 /// The characters the sandbox reads as a pattern in a path of its lists, which `allowed` and the
 /// hook compare literally.
@@ -246,9 +258,9 @@ fn patterned(p: &Path) -> bool {
 /// already read as a credential is not read again, so links in a loop end. `Err` when a folder or
 /// an entry's type cannot be read, or more than `cap` entries are seen. A place that is no folder
 /// is not read.
-fn credential_hits(entry: &Path, cap: usize, hits: &mut Vec<PathBuf>) -> Result<(), String> {
+fn credential_hits(entry: &Path, cap: usize, hits: &mut Vec<PathBuf>) -> Result<(), Unfinished> {
     let meta = std::fs::symlink_metadata(entry)
-        .map_err(|e| format!("{} cannot be read: {e}", entry.display()))?;
+        .map_err(|e| Unfinished::Unreadable(format!("{} cannot be read: {e}", entry.display())))?;
     if !meta.is_dir() {
         return Ok(());
     }
@@ -258,19 +270,22 @@ fn credential_hits(entry: &Path, cap: usize, hits: &mut Vec<PathBuf>) -> Result<
     // Each folder to read, and whether it lies inside a credential-named folder.
     let mut folders = vec![(entry.to_path_buf(), false)];
     while let Some((dir, inside)) = folders.pop() {
-        let unreadable = |e: std::io::Error| format!("{} cannot be read: {e}", dir.display());
+        let unreadable = |e: std::io::Error| {
+            Unfinished::Unreadable(format!("{} cannot be read: {e}", dir.display()))
+        };
         for item in std::fs::read_dir(&dir).map_err(unreadable)? {
             let item = item.map_err(unreadable)?;
             seen += 1;
             if seen > cap {
-                return Err(format!(
-                    "it holds more than {cap} entries, the most read for credential-named files"
-                ));
+                return Err(Unfinished::Capped(format!(
+                    "{} holds more than {cap} entries, the most read for credential-named files",
+                    entry.display()
+                )));
             }
             let path = item.path();
-            let kind = item
-                .file_type()
-                .map_err(|e| format!("{} cannot be read: {e}", path.display()))?;
+            let kind = item.file_type().map_err(|e| {
+                Unfinished::Unreadable(format!("{} cannot be read: {e}", path.display()))
+            })?;
             let name = item.file_name();
             let name = name.to_string_lossy();
             let named = credential_named(&name);
@@ -351,10 +366,11 @@ fn split(
 /// The tool places `entries` (resolved) of one launch, narrowed so that no credential place
 /// inside them is reopened (Issue 2044): the places and pieces to keep, and those left out with
 /// why. Every place is read first (`credential_hits`, at most `cap` entries each), so that a
-/// credential-named link in one place closes its target in another. A place that cannot be read
-/// whole, or that is or lies inside a credential place, is left out; one that holds none is kept
-/// whole; any other is split into the pieces beside its credential places (`split`), a piece the
-/// sandbox would read as a pattern left out.
+/// credential-named link in one place closes its target in another. A place past `cap` leaves
+/// every place out, since a credential link in what was not read may lead into any of them; a
+/// place with a folder that cannot be read, or that is or lies inside a credential place, is left
+/// out alone; one that holds none is kept whole; any other is split into the pieces beside its
+/// credential places (`split`), a piece the sandbox would read as a pattern left out.
 pub fn narrow(entries: &[PathBuf], cap: usize) -> (Vec<PathBuf>, Vec<(PathBuf, String)>) {
     let mut hits: Vec<PathBuf> = Vec::new();
     let mut walked: Vec<PathBuf> = Vec::new();
@@ -362,7 +378,14 @@ pub fn narrow(entries: &[PathBuf], cap: usize) -> (Vec<PathBuf>, Vec<(PathBuf, S
     for entry in entries {
         match credential_hits(entry, cap, &mut hits) {
             Ok(()) => walked.push(entry.clone()),
-            Err(why) => left.push((entry.clone(), why)),
+            Err(Unfinished::Unreadable(why)) => left.push((entry.clone(), why)),
+            Err(Unfinished::Capped(why)) => {
+                let why = format!("{why}; every tool place of this launch is left out");
+                return (
+                    Vec::new(),
+                    entries.iter().map(|e| (e.clone(), why.clone())).collect(),
+                );
+            }
         }
     }
     let mut kept: Vec<PathBuf> = Vec::new();
