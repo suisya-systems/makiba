@@ -685,6 +685,41 @@ impl Door {
         self.w.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Issue 2078: the answer of a merge `request` gets the state of the check of the other open
+    /// tasks' declared tests on the tree the head would land (`crosscheck`), when the project has
+    /// another open task to check. It changes nothing the request decided or recorded.
+    fn with_crosscheck(&self, args: &Value, r: Response) -> Response {
+        let mut v = r?;
+        let request = matches!(
+            args.get("action"),
+            None | Some(Value::Null) | Some(Value::String(_))
+        ) && args["action"].as_str().is_none_or(|a| a == "request");
+        let (Some(repo), Some(pr), Some(head)) = (
+            args["repo"].as_str(),
+            args["pr"].as_i64(),
+            args["head"].as_str(),
+        ) else {
+            return Ok(v);
+        };
+        if !request || !v.is_object() {
+            return Ok(v);
+        }
+        let w = self.writer();
+        let task = super::prwatch::followed(w.conn(), None)
+            .ok()
+            .and_then(|fs| {
+                fs.into_iter()
+                    .find(|f| f.pr == pr && f.repo.eq_ignore_ascii_case(repo))
+            })
+            .map(|f| f.task);
+        if let Some(task) = task
+            && let Ok(Some(words)) = super::crosscheck::words(w.conn(), &task, repo, pr, head)
+        {
+            v["crosscheck"] = words;
+        }
+        Ok(v)
+    }
+
     /// Who holds `key`, if anyone.
     pub fn caller(&self, key: Option<&str>) -> Option<(String, Role)> {
         let w = self.writer();
@@ -810,7 +845,8 @@ impl Door {
             return upgrade(&w, &self.state, &actor, &args, idem);
         }
         if v == Verb::Merge {
-            return self.merge(w, &actor, role, &args, idem, false);
+            let r = self.merge(w, &actor, role, &args, idem, false);
+            return self.with_crosscheck(&args, r);
         }
         if v == Verb::Review && role == Role::Worker {
             return self.review(w, &actor, &args, idem);
@@ -13045,6 +13081,20 @@ fn auto_still_waits(
             ErrorKind::Conflict,
             format!(
                 "{repo}#{pr} at {head} no longer waits for a merge request; nothing was recorded"
+            ),
+            "",
+        ));
+    }
+    // Issue 2078: a landing or a candidate's push recorded while the gate ran made the check of
+    // the other open tasks' declared tests due again.
+    if let Some(task) = args["auto"]["task"].as_str()
+        && super::crosscheck::pending(w.conn(), task, repo, pr, head).map_err(internal)?
+    {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "{repo}#{pr} at {head} waits for the check of the other open tasks' declared \
+                 tests; nothing was recorded"
             ),
             "",
         ));

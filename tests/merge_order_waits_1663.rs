@@ -478,6 +478,51 @@ impl Case {
         );
     }
 
+    /// Issue 2078: the check of the other open tasks' declared tests on the tree `head` of `pr`
+    /// would land has ended (`crosscheck_ended`), current through the landings recorded so far
+    /// and every other open run's newest head, each passing; makibad asks only after it.
+    fn crosscheck_ended(&self, pr: i64, head: &str) {
+        let c = self.conn();
+        let waits_on: i64 = c
+            .query_row(
+                "SELECT max(id) FROM events WHERE kind = 'queue_readiness'
+                   AND json_extract(payload_json, '$.pr') = ?1",
+                [pr],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let landed = self.count("SELECT coalesce(max(id), 0) FROM events WHERE kind = 'pr_merged'");
+        let mut q = c
+            .prepare(
+                "SELECT r.task_id,
+                        (SELECT json_extract(e.payload_json, '$.head_oid') FROM events e
+                         WHERE e.run_id = r.id AND e.kind IN ('pr_opened', 'fix_pushed')
+                         ORDER BY e.id DESC LIMIT 1)
+                 FROM runs r WHERE r.task_id != ?1",
+            )
+            .unwrap();
+        let others: Vec<(String, Option<String>)> = q
+            .query_map([format!("t{pr}")], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let checked: Vec<Value> = others
+            .iter()
+            .filter_map(|(t, h)| Some(json!({"task_id": t, "head": h.as_deref()?})))
+            .collect();
+        let tasks: Vec<Value> = checked
+            .iter()
+            .map(|x| json!({"task_id": x["task_id"], "head": x["head"], "outcome": "passes"}))
+            .collect();
+        self.event(
+            "crosscheck_ended",
+            Some(&format!("t{pr}")),
+            json!({"repo": self.repo, "pr": pr, "head_oid": head, "waits_on": waits_on,
+                   "landed_through": landed, "base": "main", "base_tip": self.base,
+                   "merged": Value::Null, "checked": checked, "tasks": tasks, "took_ms": 0}),
+        );
+    }
+
     /// A pass of makibad's own merge request, then passes until its requests ended.
     fn pass(&self, m: &mut AutoMerge) {
         let w = StateWriter::open(&self.db).unwrap();
@@ -538,8 +583,9 @@ fn a_wait_that_passes_by_itself_asks_nobody_and_does_not_pause_the_range() {
 #[test]
 fn makibad_asks_again_once_the_awaited_pull_request_landed() {
     let c = Case::new("again");
-    c.waiting();
+    let head = c.waiting();
     c.landed(315);
+    c.crosscheck_ended(314, &head);
     let mut m = c.auto_merge();
     c.pass(&mut m);
     assert_eq!(c.events("merge_attempted"), 1);
@@ -562,8 +608,9 @@ fn a_head_a_landed_test_has_made_stale_is_not_asked_for_again() {
 #[test]
 fn a_failed_read_at_the_second_request_records_nothing_and_is_tried_again() {
     let c = Case::new("down");
-    c.waiting();
+    let head = c.waiting();
     c.landed(315);
+    c.crosscheck_ended(314, &head);
     let gates = c.events("acceptance_gate");
     std::fs::write(c.gh.join("down"), "").unwrap();
     c.pass(&mut c.auto_merge());

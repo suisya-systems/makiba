@@ -511,7 +511,7 @@ fn before_ci(dir: &Path, j: &Job, base: &str, sent: &str) -> std::result::Result
 
 /// Issue 1487: the build and dependency manifests and lock files (by file name, in any folder)
 /// that the first push's check takes for a change no test can be expected to cover.
-const MANIFESTS: &[&str] = &[
+pub(super) const MANIFESTS: &[&str] = &[
     "Cargo.toml",
     "Cargo.lock",
     "rust-toolchain",
@@ -1284,7 +1284,7 @@ fn approved_changes(
 
 /// Issue 2001: what the acceptance check's judgement, run locally before a push, lets happen.
 #[derive(Debug, PartialEq)]
-enum Local {
+pub(super) enum Local {
     /// Nothing to judge, or the judgement holds (approvable failures go to the person at the
     /// merge, as CI's do).
     Go,
@@ -1298,14 +1298,14 @@ enum Local {
 }
 
 /// Issue 2001: the time a local judgement may take, a hang watchdog only.
-const LOCAL_CAP: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+pub(super) const LOCAL_CAP: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 /// Issue 2001: the checker's lines a worker is shown, and how long each may be.
 const LOCAL_LINES: usize = 40;
 const LOCAL_LINE_CHARS: usize = 300;
 
 /// Issue 2001: the boundary program the local judgement runs in (`MAKIBA_ACCEPTANCE_BOUNDARY`,
 /// default `bwrap`), as `MAKIBA_REVIEW_BOUNDARY` names the review's.
-fn acceptance_boundary() -> PathBuf {
+pub(super) fn acceptance_boundary() -> PathBuf {
     std::env::var_os("MAKIBA_ACCEPTANCE_BOUNDARY")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -1384,12 +1384,11 @@ fn local_acceptance(
         match run_checker(
             places,
             dir,
-            j.command,
-            base,
-            sent,
-            side,
+            &format!("acceptance-{}", j.command),
+            (base, sent, side),
             &acceptance_boundary(),
             LOCAL_CAP,
+            &std::sync::atomic::AtomicBool::new(false),
         ) {
             Ok(local) => local,
             Err(why) => Local::Unjudged(why),
@@ -1397,33 +1396,53 @@ fn local_acceptance(
     )
 }
 
+/// Issue 2078: `run_checker`'s error when its `cancel` flag ended the run.
+pub(super) const CHECK_CANCELLED: &str = "the check was stopped";
+
+/// Issue 2078: `run_checker`'s error when its cap was spent before the checker could start.
+pub(super) const CHECK_TIME_RAN_OUT: &str = "the check's time ran out before the checker started";
+
 /// Issue 2001: the checker's `--side` mode run on `sent` in a scratch clone of `dir` inside the
-/// boundary, and its answer. The scratch folder `<state>/tmp/acceptance-<command>` is taken out
-/// after. An error is a run that could not be made or read.
-#[allow(clippy::too_many_arguments)]
-fn run_checker(
+/// boundary, and its answer. The scratch folder `<state>/tmp/<scratch>` (a push's is
+/// `acceptance-<command>`) is taken out after. An error is a run that could not be made or read,
+/// or `CHECK_CANCELLED` when `cancel` was set while it ran (Issue 2078; a push's never is). `cap`
+/// counts from the call, the scratch clone and the mount plan included: when it is spent before
+/// the checker would start, nothing is started and the error is `CHECK_TIME_RAN_OUT`.
+pub(super) fn run_checker(
     places: &Places,
     dir: &Path,
-    command: i64,
-    base: &str,
-    sent: &str,
-    side: &'static str,
+    scratch: &str,
+    (base, sent, side): (&str, &str, &'static str),
     boundary: &Path,
     cap: std::time::Duration,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> std::result::Result<Local, String> {
+    // Issue 2078: the cap counts from here, the scratch clone and the mount plan included.
+    let until = std::time::Instant::now() + cap;
     let tmp = places
         .state_db
         .parent()
         .ok_or("the state folder is not known")?
         .join("tmp");
     std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    let scratch = tmp.join(format!("acceptance-{command}"));
+    let scratch = tmp.join(scratch);
     // What a run stopped by a restart left.
     run_repo::take_out(&tmp, &scratch)?;
     std::fs::create_dir(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
-    let ran = in_scratch(places, dir, &scratch, base, sent, side, boundary, cap);
+    let ran = in_scratch(
+        places,
+        dir,
+        &scratch,
+        (base, sent, side),
+        boundary,
+        until,
+        cancel,
+    );
     let _ = run_repo::take_out(&tmp, &scratch);
     let ran = ran?;
+    if ran.cancelled {
+        return Err(CHECK_CANCELLED.to_string());
+    }
     Ok(read_checker(
         side,
         ran.code,
@@ -1434,16 +1453,14 @@ fn run_checker(
 }
 
 /// `run_checker`'s run in its scratch folder.
-#[allow(clippy::too_many_arguments)]
 fn in_scratch(
     places: &Places,
     dir: &Path,
     scratch: &Path,
-    base: &str,
-    sent: &str,
-    side: &'static str,
+    (base, sent, side): (&str, &str, &'static str),
     boundary: &Path,
-    cap: std::time::Duration,
+    until: std::time::Instant,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> std::result::Result<super::review::Ran, String> {
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let mkdir = |d: &Path| std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()));
@@ -1586,7 +1603,13 @@ fn in_scratch(
     if let Some(ub) = &user_base {
         c.env("PYTHONUSERBASE", ub);
     }
-    super::review::bounded(c, None, cap).map_err(|e| {
+    // What is left of the cap once the scratch clone and the mount plan are made; none left
+    // starts nothing.
+    let left = until.saturating_duration_since(std::time::Instant::now());
+    if left.is_zero() {
+        return Err(CHECK_TIME_RAN_OUT.to_string());
+    }
+    super::review::bounded_until(c, None, left, cancel).map_err(|e| {
         format!(
             "the boundary {} could not start the checker: {e}",
             boundary.display()
@@ -3754,5 +3777,68 @@ mod tests {
                 s(&to.join("token")),
             ]
         );
+    }
+
+    /// Issue 2078: the checker's cap counts from the start of `run_checker`, its scratch clone
+    /// and mount plan included; a cap spent before the checker would start starts nothing.
+    #[test]
+    fn a_cap_spent_before_the_checker_starts_starts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let g = |args: &[&str]| {
+            let ok = Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        g(&["init", "-q"]);
+        g(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        let started = dir.path().join("started");
+        let boundary = dir.path().join("boundary");
+        std::fs::write(
+            &boundary,
+            format!("#!/bin/sh\n: > '{}'\n", started.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &boundary,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let places = Places {
+            workers: dir.path().join("w"),
+            docs: dir.path().join("d"),
+            repos: dir.path().join("repos"),
+            settings: dir.path().join("s"),
+            state_db: dir.path().join("state").join("state.db"),
+        };
+        let r = run_checker(
+            &places,
+            &repo,
+            "cap",
+            ("HEAD", "HEAD", "head"),
+            &boundary,
+            std::time::Duration::ZERO,
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        assert!(
+            matches!(&r, Err(e) if e.contains("time ran out")),
+            "{:?}",
+            r.as_ref().map(|_| "a judgement")
+        );
+        assert!(!started.exists(), "the boundary was started");
     }
 }
