@@ -1185,8 +1185,16 @@ pub const ENTRIES: &[Entry] = &[
     },
     Entry {
         id: L_K16,
-        statement: "The door records no `dispatch` brief holding a known private string, the name of the dispatched project's own repository aside: a caller allowed to dispatch has nothing recorded, and a refused caller's record leaves the brief out.",
+        statement: "The door records no `dispatch` brief and no `range` brief head holding a known private string, the name of the named project's own repository aside: an allowed caller has nothing recorded, and a refused caller's record leaves the text out.",
         holders: &[
+            Holder::Test {
+                file: "tests/range_brief_head_private_strings_2085.rs",
+                func: Some("a_brief_head_holding_the_home_path_is_refused_and_nothing_is_recorded"),
+            },
+            Holder::Test {
+                file: "tests/range_brief_head_private_strings_2085.rs",
+                func: Some("a_refused_callers_record_does_not_hold_the_brief_head"),
+            },
             Holder::Test {
                 file: "tests/dispatch_private_strings_2049.rs",
                 func: Some("a_refused_callers_record_does_not_hold_the_brief"),
