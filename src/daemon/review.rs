@@ -605,6 +605,8 @@ pub(super) struct Ran {
     pub(super) out: String,
     pub(super) err: String,
     pub(super) timed_out: bool,
+    /// Issue 2001: the child's exit status, `None` when it was killed or ended by a signal.
+    pub(super) code: Option<i32>,
 }
 
 /// Run `c` with `input` on standard input, stopped after `bound`.
@@ -675,6 +677,7 @@ pub(super) fn bounded(mut c: Command, input: Option<&str>, bound: Duration) -> R
         out: rest(out),
         err: rest(err),
         timed_out,
+        code: status.and_then(|s| s.code()),
     })
 }
 
@@ -1232,11 +1235,12 @@ pub(super) enum Reader {
     Same,
 }
 
-/// The system folders every reader sees, read-only (when they exist).
-const SYSTEM: [&str; 7] = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc"];
+/// The system folders every reader sees, read-only (when they exist). Issue 2001: the local
+/// acceptance check's boundary (push.rs) sees the same.
+pub(super) const SYSTEM: [&str; 7] = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc"];
 
 /// The person's home as makibad has it.
-fn person_home() -> Option<PathBuf> {
+pub(super) fn person_home() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
@@ -1261,8 +1265,9 @@ fn config_dir(var: &str, home: Option<&Path>, default: &str) -> Option<PathBuf> 
 
 /// The places no reader may see, also where a folder it is given holds them: the keys, the
 /// state folder, the person's credentials, the places every agent is denied, the base's folders
-/// and both readers' configuration.
-fn denied(places: &Places, home: Option<&Path>) -> Vec<PathBuf> {
+/// and both readers' configuration. Issue 2001: the local acceptance check's boundary (push.rs)
+/// covers the same.
+pub(super) fn denied(places: &Places, home: Option<&Path>) -> Vec<PathBuf> {
     let (cred_dirs, cred_files) = super::prepare::credentials();
     let mut out: Vec<PathBuf> = vec![
         crate::cli::person_key_path(),
@@ -1329,8 +1334,8 @@ fn with_real(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 /// Where a denied place shows inside the folders given: its own path under a given folder, and,
 /// when a given folder or the place is reached through a link, the path under the given folder
 /// at which its real place shows. Links themselves are left out: what they lead to is covered at
-/// its real place.
-fn masks(given: &[PathBuf], deny: &[PathBuf]) -> Vec<PathBuf> {
+/// its real place. Issue 2001: makibad's local acceptance check masks its own mounts with it.
+pub(super) fn masks(given: &[PathBuf], deny: &[PathBuf]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = vec![];
     for g in given {
         let gr = real(g);
