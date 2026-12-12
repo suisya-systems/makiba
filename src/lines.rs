@@ -1099,7 +1099,24 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/startup_dialog.rs",
                 func: Some("no_key_is_ever_sent_to_a_terminal_that_has_a_status"),
             },
-            Holder::Open(Some(49)),
+            Holder::Test {
+                file: "tests/prompt_relay.rs",
+                func: Some(
+                    "a_prompt_answered_yes_receives_exactly_one_key_and_the_agent_continues",
+                ),
+            },
+            Holder::Test {
+                file: "tests/prompt_relay.rs",
+                func: Some(
+                    "a_prompt_whose_text_changed_since_it_was_recorded_is_stale_and_gets_no_key",
+                ),
+            },
+            Holder::Test {
+                file: "tests/prompt_relay.rs",
+                func: Some(
+                    "a_prompt_the_module_does_not_recognize_is_a_question_with_the_screen_and_gets_no_key",
+                ),
+            },
         ],
     },
     Entry {
@@ -1115,17 +1132,63 @@ pub const ENTRIES: &[Entry] = &[
     Entry {
         id: L_N5,
         statement: "A worker ends only when the secretary has its report, or a person says so.",
-        holders: &[Holder::Open(Some(36))],
+        holders: &[
+            Holder::Test {
+                file: "tests/close_gate.rs",
+                func: Some("close_before_any_report_is_a_conflict_and_nothing_is_ended"),
+            },
+            Holder::Test {
+                file: "tests/close_gate.rs",
+                func: Some(
+                    "close_abandon_before_a_report_is_accepted_and_the_run_becomes_abandoned",
+                ),
+            },
+            Holder::Test {
+                file: "tests/close_accepted_limit.rs",
+                func: Some(
+                    "a_merged_run_with_an_accepted_blocker_closes_completed_and_shows_the_limit",
+                ),
+            },
+            Holder::Test {
+                file: "tests/close_accepted_limit.rs",
+                func: Some("without_the_persons_acceptance_the_close_is_refused"),
+            },
+            Holder::Open(Some(2045)),
+        ],
     },
     Entry {
         id: L_N6,
         statement: "Workers survive a renewal or crash of the secretary.",
-        holders: &[Holder::Open(Some(46))],
+        holders: &[
+            Holder::Test {
+                file: "tests/renew.rs",
+                func: Some("a_renewal_replaces_the_secretary_and_nothing_else"),
+            },
+            Holder::Open(Some(2046)),
+        ],
     },
     Entry {
         id: L_N7,
         statement: "makiba never stops or restarts the base on its own.",
-        holders: &[Holder::Open(Some(41))],
+        holders: &[
+            Holder::Test {
+                file: "tests/down_cli.rs",
+                func: Some("down_refuses_inside_an_agent_and_bad_arguments"),
+            },
+            Holder::Test {
+                file: "tests/base_upgrade.rs",
+                func: Some("no_at_s2_stops_nothing"),
+            },
+            Holder::Test {
+                file: "tests/up_core_environment.rs",
+                func: Some("a_core_started_without_makibas_environment_is_refused"),
+            },
+            Holder::Test {
+                file: "tests/up_replace_empty_core.rs",
+                func: Some("a_core_listing_a_terminal_is_refused_and_kept"),
+            },
+            Holder::Open(Some(2046)),
+        ],
     },
     Entry {
         id: L_N8,
