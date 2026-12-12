@@ -157,14 +157,24 @@ pub fn expand(spelling: &str, home: &Path, base: &Path) -> PathBuf {
 pub fn tools(home: &Path) -> Vec<PathBuf> {
     let home = resolve(home);
     let mut out: Vec<PathBuf> = Vec::new();
+    let mut left: Vec<(PathBuf, String)> = Vec::new();
     for t in TOOLS {
-        if let Some(p) = present(&home, &spelled(t))
+        let s = spelled(t);
+        // Before the split, as `reads` does: a place that resolves to home, or that holds or lies
+        // in a place no read list reaches, is left out whole, or its pieces would reopen what
+        // `allowed` refuses as a whole (diff review round 10).
+        if let Some(why) = crossing(&s, &home) {
+            left.push((PathBuf::from(s), why));
+            continue;
+        }
+        if let Some(p) = present(&home, &s)
             && !out.contains(&p)
         {
             out.push(p);
         }
     }
-    let (kept, left) = narrow(&out, WALK_CAP);
+    let (kept, narrowed) = narrow(&out, WALK_CAP);
+    left.extend(narrowed);
     for (p, why) in &left {
         eprintln!("makibad: read scope: {} left out: {why}", p.display());
     }
