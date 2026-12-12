@@ -2107,6 +2107,26 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
         }
         action @ ("escalate" | "withdraw") => {
             let id = id_arg(args)?;
+            // Issue 2029: an entry already put to the person, named with covers, is linked to
+            // the turn whose question was raised as unasked, and left as it is. A merge asks
+            // the person while it is open.
+            if action == "escalate"
+                && let Some(key) = covering(c, role, args)?
+            {
+                let put: Option<String> = c
+                    .query_row(
+                        "SELECT status FROM pending WHERE id = ?1
+                           AND (status IN ('escalated', 'answered')
+                                OR (kind = 'merge' AND status = 'open'))",
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(internal)?;
+                if let Some(status) = put {
+                    return Ok(json!({"id": id, "status": status, "covers": key}));
+                }
+            }
             // Issue 432: a pending merge stays open for the person's key (an escalated one could
             // not be approved) and is withdrawn by merge withdraw, with its notice.
             let merge: bool = c
@@ -2122,24 +2142,6 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                     format!("pending entry {id} is a merge, which pending does not {action}"),
                     "withdraw it with merge, action withdraw and its id; the person approves or refuses it with makiba merge",
                 ));
-            }
-            // Issue 2029: an entry already put to the person, named with covers, is linked to
-            // the turn whose question was raised as unasked, and left as it is.
-            if action == "escalate"
-                && let Some(key) = covering(c, role, args)?
-            {
-                let put: Option<String> = c
-                    .query_row(
-                        "SELECT status FROM pending WHERE id = ?1
-                           AND status IN ('escalated', 'answered')",
-                        [id],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(internal)?;
-                if let Some(status) = put {
-                    return Ok(json!({"id": id, "status": status, "covers": key}));
-                }
             }
             if action == "escalate" {
                 missing_context(c, id)?;
