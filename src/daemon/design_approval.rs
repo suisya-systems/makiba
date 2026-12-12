@@ -22,7 +22,8 @@
 //!
 //! A trust boundary is a path under `.github/` or `.claude/`, `.mcp.json`, an existing test, or an
 //! entry of the project's trust list `.github/trust-paths` at the base. A base without a readable
-//! trust list gives no approval by makibad (fail closed).
+//! trust list gives no approval by makibad (fail closed). Issue 2053: the list also holds every
+//! test file the base's `src/lines.rs` names, where there is such a file (`lines_names`).
 
 use super::gate;
 use super::run_repo;
@@ -33,6 +34,8 @@ use std::process::{Command, Stdio};
 
 /// The project's trust list, read at a base.
 pub const TRUST_FILE: &str = ".github/trust-paths";
+/// Issue 2053: the registry whose named tests are on the trust list without being written there.
+pub(crate) const LINES_FILE: &str = "src/lines.rs";
 /// Trust boundaries of every project, whatever its list says.
 pub(crate) const BUILT_IN: &[&str] = &[".github/", ".claude/", ".mcp.json"];
 /// Who answers a design entry it approves itself.
@@ -88,8 +91,47 @@ pub fn files_of(note: &str) -> Option<Vec<String>> {
     (!files.is_empty()).then_some(files)
 }
 
-/// The trust list of the project at `base`: its entries, or `None` when the file is missing or
-/// holds a line that is neither a plain path, a `#` line nor blank.
+/// Issue 2053: every quoted `tests/` file path in `LINES_FILE` as the tree `rev` holds it, none
+/// when it holds no such file. A text scan, so it also takes a path a comment quotes (more is
+/// asked, never less); `tests/gate_lines_trust_names.rs` holds that it takes every name the
+/// registry has. `None` when git fails or the file held is not a regular one.
+fn lines_names(repo: &Path, rev: &str) -> Option<Vec<String>> {
+    let entry = git(repo, &["ls-tree", "-z", rev, "--", LINES_FILE])?;
+    if entry.is_empty() {
+        return Some(Vec::new());
+    }
+    if !entry.starts_with(b"100") {
+        return None;
+    }
+    let text = git(repo, &["cat-file", "blob", &format!("{rev}:{LINES_FILE}")])?;
+    let text = String::from_utf8_lossy(&text);
+    let names = text.match_indices("\"tests/").filter_map(|(at, _)| {
+        let (name, _) = text[at + 1..].split_once('"')?;
+        // A file only: a quoted folder would cover every test under it.
+        (plain(name) && !name.ends_with('/')).then(|| name.to_string())
+    });
+    Some(names.collect())
+}
+
+/// Issue 2053: whether `head` no longer names a test that `LINES_FILE` names at a merge base of
+/// `base` and `head`. A read that fails is "yes": the person is asked.
+pub(crate) fn drops_lines_name(repo: &Path, base: &str, head: &str) -> bool {
+    let read = || {
+        let bases = git(repo, &["merge-base", "--all", base, head])?;
+        let at_head = lines_names(repo, head)?;
+        for mb in String::from_utf8_lossy(&bases).split_whitespace() {
+            if lines_names(repo, mb)?.iter().any(|n| !at_head.contains(n)) {
+                return Some(true);
+            }
+        }
+        Some(false)
+    };
+    read().unwrap_or(true)
+}
+
+/// The trust list of the project at `base`: the entries of its file, and the tests its
+/// `LINES_FILE` names (`lines_names`); `None` when the file is missing or holds a line that is
+/// neither a plain path, a `#` line nor blank, or when `LINES_FILE` cannot be read.
 pub fn trust_list(repo: &Path, base: &str) -> Option<Vec<String>> {
     let text = git(repo, &["show", &format!("{base}:{TRUST_FILE}")])?;
     let text = String::from_utf8(text).ok()?;
@@ -103,6 +145,7 @@ pub fn trust_list(repo: &Path, base: &str) -> Option<Vec<String>> {
         }
         out.push(line.to_string());
     }
+    out.extend(lines_names(repo, base)?);
     Some(out)
 }
 
