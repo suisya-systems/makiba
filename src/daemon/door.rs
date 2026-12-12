@@ -3965,7 +3965,9 @@ fn withheld<'a>(w: &StateWriter, state: &Path, verb: &str, args: &'a Value) -> C
 /// which may write its own repository's name (`private_repos::without_own`). Only the brief as
 /// given is read: what makibad appends to it is not the caller's. No value is shown.
 fn private_brief(w: &StateWriter, state: &Path, args: &Value, run: bool) -> Option<DoorError> {
-    let brief = args.get("brief").and_then(Value::as_str)?;
+    // A brief that is not a string is refused later, but recorded with that refusal.
+    let mut brief = String::new();
+    strings(args.get("brief").filter(|b| !b.is_null())?, &mut brief);
     let hooks = super::prepare::Places::from_env(state)
         .settings
         .with_file_name("git-hooks");
@@ -3995,6 +3997,27 @@ fn private_brief(w: &StateWriter, state: &Path, args: &Value, run: bool) -> Opti
         ),
         "write <home> (or ~ for a path under it), example.com, another project and the like in its place",
     ))
+}
+
+/// Every string in `v`, its objects' keys too, one after another on lines of their own.
+fn strings(v: &Value, out: &mut String) {
+    let mut add = |s: &str| {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(s);
+    };
+    match v {
+        Value::String(s) => add(s),
+        Value::Array(items) => items.iter().for_each(|i| strings(i, out)),
+        Value::Object(map) => {
+            for (key, value) in map {
+                strings(&Value::String(key.clone()), out);
+                strings(value, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The forms of a skill candidate (skills/curate).
@@ -16496,7 +16519,34 @@ mod private_brief_tests {
             .unwrap();
         let args = json!({"project": "p", "brief": "See stand-in/repo-two."});
         for run in [true, false] {
-            assert!(private_brief(&w, dir.path(), &args, run).is_some());
+            let refusal = private_brief(&w, dir.path(), &args, run).expect("accepted");
+            assert!(
+                refusal.message.contains(Kind::PrivateRepo.words()),
+                "{refusal:?}"
+            );
+        }
+    }
+
+    /// Diff review round 2: a brief that is not a string is recorded too, so it is read too.
+    #[test]
+    fn a_brief_that_is_not_a_string_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        let list = [Known {
+            kind: Kind::PrivateRepo,
+            value: "stand-in/repo-two".into(),
+        }];
+        private_strings::write(&dir.path().join("git-hooks"), &list).unwrap();
+        for brief in [
+            json!(["See", "stand-in/repo-two."]),
+            json!({"text": ["stand-in/repo-two"]}),
+            json!({"stand-in/repo-two": 1}),
+        ] {
+            let args = json!({"brief": brief});
+            assert!(
+                private_brief(&w, dir.path(), &args, true).is_some(),
+                "{args}"
+            );
         }
     }
 }
