@@ -1,15 +1,20 @@
-//! The strings makibad knows to be private to the person's machine (Issue 2010, line L-K14): the
-//! home folder path, git's global `user.name` and `user.email`, and the host name.
+//! The strings makibad knows to be private (Issue 2010, line L-K14): of the person's machine the
+//! home folder path, git's global `user.name` and `user.email`, and the host name; and of the
+//! registered projects the `OWNER/NAME` of each repository not known to be public (Issue 2051,
+//! `hooks::private_repos`).
 //!
-//! makibad derives the list at its start (`refresh`) and writes it to `FILE` in its hooks folder
-//! (`<state>/git-hooks`), outside every agent's write surface; its push reads it there (`read`)
-//! and refuses a commit that raises a known value's count, a commit message or a branch name
-//! holding one (`daemon::push`). A refusal names the kind of string, never its value: every path
-//! or name a refusal shows goes through `redact` first.
+//! makibad derives the machine's strings at its start and writes them, with the repositories'
+//! names, to `FILE` in its hooks folder (`<state>/git-hooks`), outside every agent's write
+//! surface; its push reads it there (`read`), leaves out the run's own repository
+//! (`without_repo`) and refuses a commit that raises a known value's count, a commit message or a
+//! branch name holding one (`daemon::push`). A refusal names the kind of string, never its value:
+//! every path or name a refusal shows goes through `redact` first.
 //!
-//! Strict forms only: exact byte matches of the values as derived, nothing guessed. A value
-//! shorter than `MIN_LEN` bytes, and a host named `localhost` or `localhost.localdomain`, is left
-//! out, since it would match ordinary text.
+//! Strict forms only, nothing guessed. The machine's strings are exact byte matches of the values
+//! as derived. A repository's name matches in any letter case, as GitHub's names do, and only
+//! where no letter, digit, `_` or `-` stands before or after it. A value shorter than `MIN_LEN`
+//! bytes, and a host named `localhost` or `localhost.localdomain`, is left out, since it would
+//! match ordinary text.
 //!
 //! No error of this module names a path or quotes git's own words: the hooks folder may lie under
 //! the home folder, and git's errors name the config files it read, while these errors reach the
@@ -35,7 +40,13 @@ pub enum Kind {
     GitName,
     GitEmail,
     Host,
+    /// `OWNER/NAME` of a registered project's repository not known to be public (Issue 2051).
+    PrivateRepo,
 }
+
+/// What a count is kept for: a kind, and for a repository's name its place in the list, so that
+/// one private name taken out does not make room for another.
+pub type Tally = (Kind, Option<usize>);
 
 impl Kind {
     /// What a refusal says for this kind.
@@ -45,6 +56,7 @@ impl Kind {
             Kind::GitName => "git's user.name",
             Kind::GitEmail => "git's user.email",
             Kind::Host => "the host name",
+            Kind::PrivateRepo => "the name of another project's repository not known to be public",
         }
     }
 
@@ -54,13 +66,20 @@ impl Kind {
             Kind::GitName => "git_user_name",
             Kind::GitEmail => "git_user_email",
             Kind::Host => "host",
+            Kind::PrivateRepo => "private_repo",
         }
     }
 
     fn from_key(key: &str) -> Option<Kind> {
-        [Kind::Home, Kind::GitName, Kind::GitEmail, Kind::Host]
-            .into_iter()
-            .find(|k| k.key() == key)
+        [
+            Kind::Home,
+            Kind::GitName,
+            Kind::GitEmail,
+            Kind::Host,
+            Kind::PrivateRepo,
+        ]
+        .into_iter()
+        .find(|k| k.key() == key)
     }
 }
 
@@ -205,14 +224,25 @@ pub fn read(dir: &Path) -> Result<Vec<Known>, String> {
         .collect()
 }
 
-/// Derive the list and write it to `dir`. When either fails, the old file is removed if it can
-/// be, and the reason is returned: the caller keeps it and refuses what would read the list.
-pub fn refresh(dir: &Path) -> Result<(), String> {
-    let done = derive_here().and_then(|list| write(dir, &list));
-    if done.is_err() {
-        let _ = std::fs::remove_file(dir.join(FILE));
-    }
-    done
+/// `OWNER/NAME` of a repository's origin URL, in the URL's own letter case: its last two path
+/// parts, a trailing `.git` cut.
+pub fn owner_name(url: &str) -> Option<String> {
+    let path = url.trim().trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let mut parts = path.rsplit(['/', ':']);
+    let name = parts.next().filter(|p| !p.is_empty())?;
+    let owner = parts.next().filter(|p| !p.is_empty())?;
+    Some(format!("{owner}/{name}"))
+}
+
+/// `list` without the name of the repository at `origin_url`: a run may name its own.
+pub fn without_repo(list: Vec<Known>, origin_url: Option<&str>) -> Vec<Known> {
+    let Some(own) = origin_url.and_then(owner_name) else {
+        return list;
+    };
+    list.into_iter()
+        .filter(|k| k.kind != Kind::PrivateRepo || !k.value.eq_ignore_ascii_case(&own))
+        .collect()
 }
 
 /// The non-overlapping occurrences of `value` in `bytes`.
@@ -233,13 +263,34 @@ pub fn count(bytes: &[u8], value: &str) -> usize {
     n
 }
 
-/// The byte offset of the first occurrence of `value` in `bytes`.
-fn position(bytes: &[u8], value: &str) -> Option<usize> {
-    let v = value.as_bytes();
+/// The byte offset of the first occurrence of `k` in `bytes`, at or after `from`, as its kind
+/// matches: a repository's name in any letter case between bytes that are no part of a name,
+/// every other value byte for byte.
+fn find(bytes: &[u8], k: &Known, from: usize) -> Option<usize> {
+    let v = k.value.as_bytes();
     if v.is_empty() {
         return None;
     }
-    bytes.windows(v.len()).position(|w| w == v)
+    let part = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphanumeric() || b"_-".contains(b));
+    (from..(bytes.len() + 1).saturating_sub(v.len())).find(|&at| {
+        let found = &bytes[at..at + v.len()];
+        if k.kind != Kind::PrivateRepo {
+            return found == v;
+        }
+        found.eq_ignore_ascii_case(v)
+            && !part(at.checked_sub(1).and_then(|i| bytes.get(i)))
+            && !part(bytes.get(at + v.len()))
+    })
+}
+
+/// The non-overlapping occurrences of `k` in `bytes`.
+fn occurrences(bytes: &[u8], k: &Known) -> usize {
+    let (mut n, mut from) = (0, 0);
+    while let Some(at) = find(bytes, k, from) {
+        n += 1;
+        from = at + k.value.len();
+    }
+    n
 }
 
 /// The 1-based line of byte offset `at`.
@@ -251,7 +302,7 @@ fn line_of(bytes: &[u8], at: usize) -> usize {
 pub fn line_of_kind(bytes: &[u8], list: &[Known], kind: Kind) -> Option<usize> {
     list.iter()
         .filter(|k| k.kind == kind)
-        .filter_map(|k| position(bytes, &k.value))
+        .filter_map(|k| find(bytes, k, 0))
         .min()
         .map(|at| line_of(bytes, at))
 }
@@ -259,19 +310,21 @@ pub fn line_of_kind(bytes: &[u8], list: &[Known], kind: Kind) -> Option<usize> {
 /// The earliest known value in `bytes`: its kind and its 1-based line.
 pub fn first(bytes: &[u8], list: &[Known]) -> Option<(Kind, usize)> {
     list.iter()
-        .filter_map(|k| position(bytes, &k.value).map(|at| (at, k.kind)))
+        .filter_map(|k| find(bytes, k, 0).map(|at| (at, k.kind)))
         .min()
         .map(|(at, kind)| (kind, line_of(bytes, at)))
 }
 
-/// The occurrences of each kind's values in `bytes`, by kind.
-pub fn counts(bytes: &[u8], list: &[Known]) -> Vec<(Kind, usize)> {
-    let mut out: Vec<(Kind, usize)> = Vec::new();
-    for k in list {
-        let n = count(bytes, &k.value);
-        match out.iter_mut().find(|(kind, _)| *kind == k.kind) {
+/// The occurrences of the list's values in `bytes`, by tally: one for each kind of the machine's
+/// strings, one for each repository's name.
+pub fn counts(bytes: &[u8], list: &[Known]) -> Vec<(Tally, usize)> {
+    let mut out: Vec<(Tally, usize)> = Vec::new();
+    for (i, k) in list.iter().enumerate() {
+        let tally = (k.kind, (k.kind == Kind::PrivateRepo).then_some(i));
+        let n = occurrences(bytes, k);
+        match out.iter_mut().find(|(t, _)| *t == tally) {
             Some((_, total)) => *total += n,
-            None => out.push((k.kind, n)),
+            None => out.push((tally, n)),
         }
     }
     out
@@ -283,7 +336,22 @@ pub fn redact(text: &str, list: &[Known]) -> String {
     sorted.sort_by_key(|k| std::cmp::Reverse(k.value.len()));
     let mut out = text.to_string();
     for k in sorted {
-        out = out.replace(&k.value, &format!("<{}>", k.kind.words()));
+        let words = format!("<{}>", k.kind.words());
+        if k.kind != Kind::PrivateRepo {
+            out = out.replace(&k.value, &words);
+            continue;
+        }
+        // A repository's name in any letter case, part of a longer word or not: a name shown is
+        // worse than a word cut.
+        let value = k.value.to_ascii_lowercase();
+        let (mut cut, mut last) = (String::new(), 0);
+        for (at, _) in out.to_ascii_lowercase().match_indices(&value) {
+            cut.push_str(&out[last..at]);
+            cut.push_str(&words);
+            last = at + value.len();
+        }
+        cut.push_str(&out[last..]);
+        out = cut;
     }
     out
 }

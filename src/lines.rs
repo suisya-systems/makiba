@@ -1083,6 +1083,32 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/push_private_strings_2010.rs",
                 func: Some("a_failed_refresh_at_start_refuses_every_push_even_with_a_stale_list"),
             },
+            Holder::Test {
+                file: "tests/private_repo_names_2051.rs",
+                func: Some(
+                    "private_and_unreadable_repositories_are_listed_and_public_ones_are_not",
+                ),
+            },
+            Holder::Test {
+                file: "tests/private_repo_names_2051.rs",
+                func: Some("a_commit_adding_a_private_name_is_refused_and_the_name_not_shown"),
+            },
+            Holder::Test {
+                file: "tests/private_repo_names_2051.rs",
+                func: Some("swapping_one_private_name_for_another_is_refused"),
+            },
+            Holder::Test {
+                file: "tests/private_repo_names_2051.rs",
+                func: Some("a_list_that_cannot_be_written_refuses_the_push_until_it_is"),
+            },
+            Holder::Test {
+                file: "tests/private_repo_names_2051.rs",
+                func: Some("a_repository_turned_private_is_listed_and_refused"),
+            },
+            Holder::Test {
+                file: "tests/private_repo_names_2051.rs",
+                func: Some("a_restart_lists_by_the_recorded_readings"),
+            },
         ],
     },
     Entry {

@@ -41,7 +41,7 @@ use super::serial;
 use crate::db::Result;
 use crate::db::writer::{NewEvent, StateWriter};
 use crate::hooks::git_hook::find;
-use crate::hooks::private_strings::{self, Kind, Known};
+use crate::hooks::private_strings::{self, Known, Tally};
 use crate::spec::AGENT_SECRETARY;
 use rusqlite::OptionalExtension;
 use serde_json::json;
@@ -1056,8 +1056,8 @@ fn finish_open(w: &StateWriter, a: &Attempt, opened: &Opened) -> Result<()> {
 
 pub struct Push {
     places: Places,
-    /// Issue 2010: how deriving the known private strings went at makibad's start
-    /// (`private_strings::refresh`); while it failed, every job refuses before it reads a file.
+    /// Issue 2010: how the last write of the known private strings went
+    /// (`hooks::private_repos`); while it failed, every job refuses before it reads a file.
     refreshed: std::result::Result<(), String>,
     /// Commands whose thread runs or whose result is not written yet.
     running: HashSet<i64>,
@@ -2191,12 +2191,14 @@ fn private_scan(dir: &Path, range: &str, private: &[Known]) -> std::result::Resu
         range.to_string(),
     )?;
     let empty = git(dir, &["hash-object", "-t", "tree", "/dev/null"])?;
-    // Each kind once, however many values the list holds of it.
-    let mut kinds: Vec<Kind> = private.iter().map(|k| k.kind).collect();
-    kinds.sort();
-    kinds.dedup();
+    // Each tally once: a kind of the machine's strings, or one repository's name.
+    let mut tallies: Vec<Tally> = private_strings::counts(b"", private)
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+    tallies.sort();
     let mut batch = Batch::open(dir)?;
-    let mut seen: HashMap<String, Vec<(Kind, usize)>> = HashMap::new();
+    let mut seen: HashMap<String, Vec<(Tally, usize)>> = HashMap::new();
     let zero = |oid: &str| oid.bytes().all(|b| b == b'0');
     for line in commits.lines() {
         let mut ids = line.split_whitespace();
@@ -2216,10 +2218,10 @@ fn private_scan(dir: &Path, range: &str, private: &[Known]) -> std::result::Resu
         } else {
             parents
         };
-        // Per parent: the rise of each kind; for the first parent, the first path whose own count
-        // of each kind rose, with its new object.
-        let mut rises: Vec<HashMap<Kind, i64>> = Vec::new();
-        let mut where_first: HashMap<Kind, (String, Option<String>)> = HashMap::new();
+        // Per parent: the rise of each tally; for the first parent, the first path whose own count
+        // of each tally rose, with its new object.
+        let mut rises: Vec<HashMap<Tally, i64>> = Vec::new();
+        let mut where_first: HashMap<Tally, (String, Option<String>)> = HashMap::new();
         for (i, parent) in parents.iter().enumerate() {
             let raw = git(
                 dir,
@@ -2234,32 +2236,34 @@ fn private_scan(dir: &Path, range: &str, private: &[Known]) -> std::result::Resu
                     commit,
                 ],
             )?;
-            let mut rise: HashMap<Kind, i64> = HashMap::new();
+            let mut rise: HashMap<Tally, i64> = HashMap::new();
             for e in entries(&raw)? {
-                let mut side = |mode: &str,
-                                oid: &str|
-                 -> std::result::Result<HashMap<Kind, i64>, String> {
-                    let mut n: HashMap<Kind, i64> = HashMap::new();
-                    if zero(oid) {
-                        return Ok(n);
-                    }
-                    for (k, c) in private_strings::counts(e.path.as_bytes(), private) {
-                        *n.entry(k).or_default() += c as i64;
-                    }
-                    if mode != "160000" {
-                        if !seen.contains_key(oid) {
-                            let (_, blob) = batch.read(oid)?;
-                            seen.insert(oid.to_string(), private_strings::counts(&blob, private));
+                let mut side =
+                    |mode: &str, oid: &str| -> std::result::Result<HashMap<Tally, i64>, String> {
+                        let mut n: HashMap<Tally, i64> = HashMap::new();
+                        if zero(oid) {
+                            return Ok(n);
                         }
-                        for (k, c) in &seen[oid] {
-                            *n.entry(*k).or_default() += *c as i64;
+                        for (k, c) in private_strings::counts(e.path.as_bytes(), private) {
+                            *n.entry(k).or_default() += c as i64;
                         }
-                    }
-                    Ok(n)
-                };
+                        if mode != "160000" {
+                            if !seen.contains_key(oid) {
+                                let (_, blob) = batch.read(oid)?;
+                                seen.insert(
+                                    oid.to_string(),
+                                    private_strings::counts(&blob, private),
+                                );
+                            }
+                            for (k, c) in &seen[oid] {
+                                *n.entry(*k).or_default() += *c as i64;
+                            }
+                        }
+                        Ok(n)
+                    };
                 let new = side(&e.new_mode, &e.new_oid)?;
                 let old = side(&e.old_mode, &e.old_oid)?;
-                for &k in &kinds {
+                for &k in &tallies {
                     let d = new.get(&k).copied().unwrap_or(0) - old.get(&k).copied().unwrap_or(0);
                     if d == 0 {
                         continue;
@@ -2274,17 +2278,23 @@ fn private_scan(dir: &Path, range: &str, private: &[Known]) -> std::result::Resu
             }
             rises.push(rise);
         }
-        for &kind in &kinds {
-            if !rises.iter().all(|r| r.get(&kind).copied().unwrap_or(0) > 0) {
+        for &tally in &tallies {
+            if !rises
+                .iter()
+                .all(|r| r.get(&tally).copied().unwrap_or(0) > 0)
+            {
                 continue;
             }
             let (path, blob) = where_first
-                .get(&kind)
+                .get(&tally)
                 .cloned()
                 .unwrap_or_else(|| ("a file".to_string(), None));
             let shown = private_strings::redact(&path, private);
+            let (kind, one) = tally;
+            // The line of the value that rose: the one name, else any value of the kind.
+            let of = one.map_or(private, |i| &private[i..=i]);
             let line = match blob {
-                Some(oid) => private_strings::line_of_kind(&batch.read(&oid)?.1, private, kind),
+                Some(oid) => private_strings::line_of_kind(&batch.read(&oid)?.1, of, kind),
                 None => None,
             };
             let place = match line {
@@ -2644,22 +2654,33 @@ impl Push {
         }
     }
 
-    /// Issue 2010: keep how deriving the known private strings went at makibad's start.
+    /// Issue 2010: keep how the last write of the known private strings went
+    /// (`hooks::private_repos`).
     pub fn private_strings_refreshed(&mut self, done: std::result::Result<(), String>) {
         self.refreshed = done;
     }
 
-    /// Issue 2010: the known private strings a job reads when it starts, from makibad's hooks
-    /// folder; why they cannot be read, when the start could not derive them or the file is not
-    /// the list.
-    fn private_strings(&self) -> std::result::Result<Vec<Known>, String> {
-        if let Err(why) = &self.refreshed {
-            return Err(format!(
-                "they could not be derived at makibad's start ({why}); restart makibad once they \
-                 can be"
-            ));
-        }
-        private_strings::read(&self.places.settings.with_file_name("git-hooks"))
+    /// Issue 2010: the known private strings a job of `project` reads when it starts, from
+    /// makibad's hooks folder, its own repository's name left out (Issue 2051); why they cannot
+    /// be read, when the file does not hold what it should or is not the list.
+    fn private_strings(
+        &self,
+        w: &StateWriter,
+        project: &str,
+    ) -> std::result::Result<Vec<Known>, String> {
+        self.refreshed.clone()?;
+        let list = private_strings::read(&self.places.settings.with_file_name("git-hooks"))?;
+        // An origin that cannot be read leaves the run's own name in: the push is then stricter.
+        let origin: Option<String> = w
+            .conn()
+            .query_row(
+                "SELECT origin_url FROM projects WHERE slug = ?1",
+                [project],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        Ok(private_strings::without_repo(list, origin.as_deref()))
     }
 
     /// Issue 1575: write what the attempts' threads found, then start a thread for every attempt
@@ -2828,7 +2849,7 @@ impl Push {
                 // is, and a hold of the task stops it.
                 j.before.fix_judged = Some(first_refusal(w.conn(), &j.task)?);
             }
-            j.before.private = Some(self.private_strings());
+            j.before.private = Some(self.private_strings(w, &j.project));
             self.running.insert(j.command);
             if let Some(wt) = &j.worktree {
                 self.busy.insert(wt.clone());
