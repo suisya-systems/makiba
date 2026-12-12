@@ -59,6 +59,16 @@
 # them, one line per path, sorted: "not-approvable <path>" or "approvable <path>" (a test helper is
 # not a failure and is not printed). Exit 0 none (also when nothing is declared), 1 some, 2 on
 # usage or git error. It runs no test. makibad's push runs it before CI (Issues 1436, 1443).
+#   bash scripts/acceptance-check.sh --side test-commit|head BASE_SHA HEAD_SHA
+# judges as the main mode with only one side of rule 3 run (Issue 2001): "test-commit", every
+# Acceptance-Test target fails at the test commit and every Acceptance-Kept target passes there
+# (nothing is built at HEAD); "head", every declared and kept target passes at HEAD (nothing is
+# built at the test commit, which is only read for rule 3's classification). A failure that is the
+# environment's, not the test's (a Cargo run that exited non-zero with no "running N tests" line and
+# no "error: could not compile", a pytest run that exited 3 or 4, a work folder, worktree or pytest
+# question that fails) is printed as the main mode prints it and makes the last line
+# "ACCEPTANCE: unjudged", exit 3, unless another failure was found. makibad runs this mode before it
+# pushes a head of a branch with a test commit; the main mode is unchanged.
 set -u
 # The declared paths, each trimmed and with empty and "." segments dropped, as the merge gate reads
 # them (src/daemon/gate.rs, find_manifest): "./tests/a.rs" and "tests//a.rs" declare tests/a.rs.
@@ -337,12 +347,22 @@ if [ "${1:-}" = --after-test-commit ]; then
   LC_ALL=C sort -zu "$list" | tr '\0' '\n'; exit 1
 fi
 approvals=
-if [ "${1:-}" = --approvals ]; then
+# --side (Issue 2001): which side of rule 3 runs; empty in the main mode.
+side=
+if [ "${1:-}" = --side ]; then
+  case ${2:-} in
+    test-commit | head) side=$2 ;;
+    *) echo "usage: acceptance-check.sh --side test-commit|head BASE_SHA HEAD_SHA" >&2; exit 2 ;;
+  esac
+  shift 2
+  [ $# -eq 2 ] || { echo "usage: acceptance-check.sh --side test-commit|head BASE_SHA HEAD_SHA" >&2; exit 2; }
+fi
+if [ -z "$side" ] && [ "${1:-}" = --approvals ]; then
   [ $# -ge 2 ] && [ -d "$2" ] || { echo "usage: acceptance-check.sh --approvals DIR BASE_SHA HEAD_SHA (DIR a directory)" >&2; exit 2; }
   approvals=$(cd -P "$2" && pwd -P) || exit 2
   shift 2
 fi
-[ $# -eq 2 ] || { echo "usage: acceptance-check.sh [--approvals DIR] BASE_SHA HEAD_SHA | --test-commit SHA | --scope BASE_SHA HEAD_SHA | --after-test-commit BASE_SHA HEAD_SHA" >&2; exit 2; }
+[ $# -eq 2 ] || { echo "usage: acceptance-check.sh [--approvals DIR] BASE_SHA HEAD_SHA | --side test-commit|head BASE_SHA HEAD_SHA | --test-commit SHA | --scope BASE_SHA HEAD_SHA | --after-test-commit BASE_SHA HEAD_SHA" >&2; exit 2; }
 git rev-parse --git-dir >/dev/null 2>&1 || { echo "acceptance-check: not in a git repository" >&2; exit 2; }
 head=$(git rev-parse --verify "$2^{commit}" 2>/dev/null) || { echo "acceptance-check: unknown head $2" >&2; exit 2; }
 mb=$(git merge-base "$1" "$head" 2>/dev/null) || { echo "acceptance-check: no merge base of $1 and $2" >&2; exit 2; }
@@ -353,6 +373,19 @@ bad=0
 other=0
 records=()
 no() { echo "acceptance-check: $*"; bad=1; other=1; }
+# Issue 2001: under --side, a failure of the environment, not of a test, is unjudged: printed as
+# no() prints it, and the last line is "ACCEPTANCE: unjudged" unless another failure was found.
+# In the main mode it is no().
+unjudged=0
+envfail() { if [ -n "$side" ]; then echo "acceptance-check: $*"; unjudged=1; else no "$@"; fi; }
+# env_failed <kind> <rc>: under --side, whether the run whose output is in $work/out stopped for
+# the environment: Cargo exited non-zero with no "running N tests" line and no "error: could not
+# compile"; pytest exited 3 (internal error) or 4 (usage error). Never in the main mode.
+env_failed() {
+  [ -n "$side" ] || return 1
+  if [ "$1" = py ]; then [ "$2" -eq 3 ] || [ "$2" -eq 4 ]; return; fi
+  [ "$2" -ne 0 ] && [ -z "$(ran)" ] && ! grep -q '^error: could not compile' "$work/out"
+}
 approvable() { # approvable <record> <path> <text>: a failure the owner may approve for this head
   echo "acceptance-check: $3"; bad=1
   if plain "$2"; then records+=("$1"); else other=1; fi
@@ -435,6 +468,7 @@ approved() {
 }
 # finish: the canonical lines (4.1), the approval when asked (4.3), and the last line.
 finish() {
+  if [ "$bad" -eq 0 ] && [ "$unjudged" -ne 0 ]; then echo "ACCEPTANCE: unjudged"; exit 3; fi
   [ "$bad" -ne 0 ] || { echo "ACCEPTANCE: pass"; exit 0; }
   local r
   if [ "${#records[@]}" -gt 0 ]; then
@@ -521,11 +555,11 @@ tmp_root() { # tmp_root <resolved dir>: prints the temporary folder that holds i
 }
 gitdir=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && gitdir=$(cd -P "$gitdir" && pwd -P) &&
   mkdir -p "$gitdir/acceptance-check" && work=$(mktemp -d "$gitdir/acceptance-check/run.XXXXXX") ||
-  { no "cannot make a work folder under the repository's git folder"; finish; }
+  { envfail "cannot make a work folder under the repository's git folder"; finish; }
 trap 'git worktree remove --force "$work/t" >/dev/null 2>&1; git worktree remove --force "$work/h" >/dev/null 2>&1; rm -rf "$work"; rmdir "$gitdir/acceptance-check" 2>/dev/null' EXIT
 if root=$(tmp_root "$work"); then
   if top=$(git rev-parse --show-toplevel 2>/dev/null) && top=$(cd -P "$top" && pwd -P) && ! tmp_root "$top" >/dev/null; then
-    no "the git folder $gitdir is under a temporary folder ($root) while the checkout $top is not; declared tests would see a path the tests job does not"
+    envfail "the git folder $gitdir is under a temporary folder ($root) while the checkout $top is not; declared tests would see a path the tests job does not"
     finish
   fi
 fi
@@ -540,12 +574,12 @@ while [ "$d" != / ]; do
   [ -n "$cargo_home" ] && [ "$d/.cargo" = "$cargo_home" ] && continue
   for f in "$d/.cargo/config" "$d/.cargo/config.toml"; do
     [ -e "$f" ] || continue
-    no "$f lies above the work folder $work; Cargo would read it in the builds of both the test commit and head, so a config outside them could shape the test commit's build"
+    envfail "$f lies above the work folder $work; Cargo would read it in the builds of both the test commit and head, so a config outside them could shape the test commit's build"
     finish
   done
 done
 git worktree add -q --detach "$work/t" "$first" && git worktree add -q --detach "$work/h" "$head" \
-  || { no "git worktree add failed"; finish; }
+  || { envfail "git worktree add failed"; finish; }
 # Each test is "py <path>" or "rs <path> <target name>".
 tests=
 while IFS= read -r line; do
@@ -636,7 +670,7 @@ run_py() { # run_py <tree> <test path> <config file or empty>: output in $work/o
     (cd "$1" && python3 -m pytest -q -p no:cacheprovider --confcutdir="$1" -c "$work/empty-pytest.ini" --rootdir="$1" "$2") >"$work/out" 2>&1
   fi
 }
-cannot_ask() { no "cannot ask pytest which config file $1 uses at $2: $(tail -1 "$work/py-err")"; }
+cannot_ask() { envfail "cannot ask pytest which config file $1 uses at $2: $(tail -1 "$work/py-err")"; }
 # leaves <tree>: each declared test of $tests (classified at the test commit) that, in <tree>, is
 # handed to its runner from outside the tree, one line "<path> <reason>": a Python test that leads
 # outside it or is no longer a regular file (pytest would collect a folder through its links), a
@@ -657,20 +691,29 @@ leaves() {
     done
   done <<<"$tests"$'\n'"$kept_tests" # the kept tests too (Issue 1794)
 }
-left=$(leaves "$work/h")
-if [ -n "$left" ]; then
-  while IFS= read -r f; do no "declared path $f at head $head"; done <<<"$left"
-  finish
+# Under --side test-commit nothing is run at head, which is the test commit itself (Issue 2001).
+if [ "$side" != test-commit ]; then
+  left=$(leaves "$work/h")
+  if [ -n "$left" ]; then
+    while IFS= read -r f; do no "declared path $f at head $head"; done <<<"$left"
+    finish
+  fi
 fi
 ran() { sed -n 's/^running \([0-9][0-9]*\) tests\{0,1\}$/\1/p' "$work/out" | head -1; }
 # at_head <kind> <path> <target name>: a declared or kept test must pass at head.
 at_head() {
   local kind=$1 t=$2 n=$3 rc res
+  [ "$side" != test-commit ] || return 0
   if [ "$kind" = py ]; then
     if ! cfg_h=$(py_found "$work/h" "$t"); then
       cannot_ask "$t" "head $head"
-    elif run_py "$work/h" "$t" "$cfg_h"; then
+      return 0
+    fi
+    run_py "$work/h" "$t" "$cfg_h"; rc=$?
+    if [ "$rc" -eq 0 ]; then
       echo "acceptance-check: $t passes at head"
+    elif env_failed py "$rc"; then
+      envfail "could not run $t at head $head:"; sed 's/^/  /' "$work/out" | tail -20
     else
       no "$t fails at head $head:"; sed 's/^/  /' "$work/out" | tail -20
     fi
@@ -678,7 +721,9 @@ at_head() {
   fi
   run_rs "$work/h" "$n" head; rc=$?
   res=$(grep '^test result: ' "$work/out" | head -1)
-  if [ "$rc" -ne 0 ]; then
+  if [ "$rc" -ne 0 ] && env_failed rs "$rc"; then
+    envfail "could not run $t at head $head:"; sed 's/^/  /' "$work/out" | tail -20
+  elif [ "$rc" -ne 0 ]; then
     no "$t fails at head $head:"; sed 's/^/  /' "$work/out" | tail -20
   elif [ "$(ran)" = 0 ] || [ -z "$res" ]; then
     no "$t runs no test at head $head"
@@ -698,15 +743,26 @@ at_head() {
 }
 while read -r kind t n; do
   [ -n "$kind" ] || continue
+  # Under --side head nothing is run at the test commit (Issue 2001).
+  if [ "$side" = head ]; then
+    at_head "$kind" "$t" "$n"
+    continue
+  fi
   if [ "$kind" = py ]; then
     if ! cfg_t=$(py_found "$work/t" "$t"); then
       cannot_ask "$t" "the test commit $first"
     else
-      run_py "$work/t" "$t" "$cfg_t"
-      case $? in
+      run_py "$work/t" "$t" "$cfg_t"; rc=$?
+      case $rc in
         0) no "$t passes at the test commit $first; it must fail before the fix" ;;
         5) no "$t collects no test at the test commit $first; it must fail before the fix" ;;
-        *) echo "acceptance-check: $t fails at the test commit (expected)" ;;
+        *)
+          if env_failed py "$rc"; then
+            envfail "could not run $t at the test commit $first:"; sed 's/^/  /' "$work/out" | tail -20
+          else
+            echo "acceptance-check: $t fails at the test commit (expected)"
+          fi
+          ;;
       esac
     fi
     at_head "$kind" "$t" "$n"
@@ -721,6 +777,8 @@ while read -r kind t n; do
     no "$t passes at the test commit $first; it must fail before the fix"
   elif [ -n "$(ran)" ]; then
     echo "acceptance-check: $t fails at the test commit (expected)"
+  elif env_failed rs "$rc"; then
+    envfail "could not run $t at the test commit $first:"; sed 's/^/  /' "$work/out" | tail -20
   else
     no "could not run $t at the test commit $first:"; sed 's/^/  /' "$work/out" | tail -20
   fi
@@ -729,19 +787,26 @@ done <<<"$tests"
 # The kept tests (Issue 1794): each passes at the test commit and is judged at head as above.
 while read -r kind t n; do
   [ -n "$kind" ] || continue
+  if [ "$side" = head ]; then
+    at_head "$kind" "$t" "$n"
+    continue
+  fi
   passed=
   if [ "$kind" = py ]; then
     if ! cfg_t=$(py_found "$work/t" "$t"); then
       cannot_ask "$t" "the test commit $first"; at_head "$kind" "$t" "$n"; continue
     fi
-    run_py "$work/t" "$t" "$cfg_t" && passed=1
+    run_py "$work/t" "$t" "$cfg_t"; rc=$?
+    [ "$rc" -ne 0 ] || passed=1
   else
     # At least one test passed: `running N tests` counts ignored tests too.
-    run_rs "$work/t" "$n" "the test commit" &&
-      grep -qE '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$work/out" && passed=1
+    run_rs "$work/t" "$n" "the test commit"; rc=$?
+    [ "$rc" -eq 0 ] && grep -qE '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$work/out" && passed=1
   fi
   if [ -n "$passed" ]; then
     echo "acceptance-check: $t (kept) passes at the test commit (expected)"
+  elif env_failed "$kind" "$rc"; then
+    envfail "could not run $t (kept) at the test commit $first:"; sed 's/^/  /' "$work/out" | tail -20
   else
     no "$t is declared Acceptance-Kept but fails at the test commit $first; a kept test must pass there (one that proves the change is declared Acceptance-Test):"
     sed 's/^/  /' "$work/out" | tail -20

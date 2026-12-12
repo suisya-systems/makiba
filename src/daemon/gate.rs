@@ -475,7 +475,8 @@ pub fn before_ci(
 
 /// The acceptance checker of makiba's own CI, built in: the one place of the rule of what a test
 /// commit may change (Issue 361). The gate runs its `--test-commit` mode, never restates it.
-const CHECKER: &str = include_str!("../../scripts/acceptance-check.sh");
+/// Issue 2001: makibad's push runs its `--side` mode where the base holds no copy that knows it.
+pub(crate) const CHECKER: &str = include_str!("../../scripts/acceptance-check.sh");
 
 /// The paths the test commit `msha` may not change, by the rule of `scripts/acceptance-check.sh`
 /// (docs/acceptance-check.md, rule 2): every path it changes that is neither under a path it
@@ -820,8 +821,9 @@ pub fn check_first(repo: &Path, msha: &str, base: &str, head: &str) -> Result<()
     Ok(())
 }
 
-/// The check named in `.github/acceptance-check` at base, or `None` without the file.
-fn repo_check(repo: &Path, base: &str) -> Result<Option<String>, Reject> {
+/// The check named in `.github/acceptance-check` at base, or `None` without the file. Issue 2001:
+/// makibad's push judges declared tests locally only where the base names one.
+pub(crate) fn repo_check(repo: &Path, base: &str) -> Result<Option<String>, Reject> {
     let Ok(text) = git(repo, &["show", &format!("{base}:{REPO_CHECK}")]) else {
         return Ok(None);
     };

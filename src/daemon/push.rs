@@ -123,6 +123,12 @@ struct Before {
     /// design's files that tell a test commit of a shared task; read when the job starts.
     held_back: bool,
     design_files: Vec<String>,
+    /// Issue 2001: the folders the job's thread judges the declared tests with before a push
+    /// (`local_acceptance`), set when the thread starts; without them nothing is judged.
+    local: Option<Places>,
+    /// Issue 2001: set by the job's thread when the declared tests could not be judged before the
+    /// push (`local_acceptance`): why, for the secretary's notice.
+    unjudged: std::cell::RefCell<Option<String>>,
 }
 
 /// Issue 1558: the run's current pull request as read when the job starts, with what the `pr`
@@ -269,6 +275,8 @@ impl Before {
             fix_judged: None,
             held_back: serial::holder(c, task)?.is_some(),
             design_files: serial::design_files(c, task)?,
+            local: None,
+            unjudged: Default::default(),
         })
     }
 }
@@ -711,6 +719,14 @@ enum Done {
     /// (Issue 1780: or a fix its review does not let go): nothing was pushed, and the push is
     /// handed back to the secretary.
     NotPushed { head: String, why: String },
+    /// Issue 2001: the acceptance check's judgement of `head`, run locally on one `side`
+    /// (`test-commit` or `head`), failed for a reason that is not approvable: nothing was pushed.
+    /// `lines` are the checker's, as the worker is shown them.
+    AcceptanceRefused {
+        head: String,
+        side: &'static str,
+        lines: Vec<String>,
+    },
 }
 
 type Outcome = std::result::Result<Done, String>;
@@ -1176,6 +1192,18 @@ fn work(places: &Places, j: &Job) -> Outcome {
             before_ci(&repo, j, &base, &sent)?;
             first_push(&repo, j, &base, &sent)?;
             approved_changes(&repo, j, &base, &sent)?;
+            // Issue 2001: the declared tests, judged by the acceptance check's own rules.
+            match local_acceptance(places, &repo, j, &base, &sent, &sent)? {
+                Local::Go => {}
+                Local::Unjudged(why) => *j.before.unjudged.borrow_mut() = Some(why),
+                Local::Refused { side, lines } => {
+                    return Ok(Done::AcceptanceRefused {
+                        head: sent,
+                        side,
+                        lines,
+                    });
+                }
+            }
             // Issue 1845: last of the checks, so that a refusal is told at once.
             let shared = serial::shared(&repo, &base, &sent, &j.before.design_files)?;
             if shared && j.before.held_back {
@@ -1224,6 +1252,423 @@ fn approved_changes(
     match super::design_approval::push_refusal(dir, base, sent, &j.before.designed_tests) {
         Some(why) => Err(why),
         None => Ok(()),
+    }
+}
+
+/// Issue 2001: what the acceptance check's judgement, run locally before a push, lets happen.
+#[derive(Debug, PartialEq)]
+enum Local {
+    /// Nothing to judge, or the judgement holds (approvable failures go to the person at the
+    /// merge, as CI's do).
+    Go,
+    /// Pushed as before, but the declared tests could not be judged here: why.
+    Unjudged(String),
+    /// Not pushed: the side judged (`test-commit` or `head`) and the checker's lines.
+    Refused {
+        side: &'static str,
+        lines: Vec<String>,
+    },
+}
+
+/// Issue 2001: the time a local judgement may take, a hang watchdog only.
+const LOCAL_CAP: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// Issue 2001: the checker's lines a worker is shown, and how long each may be.
+const LOCAL_LINES: usize = 40;
+const LOCAL_LINE_CHARS: usize = 300;
+
+/// Issue 2001: the boundary program the local judgement runs in (`MAKIBA_ACCEPTANCE_BOUNDARY`,
+/// default `bwrap`), as `MAKIBA_REVIEW_BOUNDARY` names the review's.
+fn acceptance_boundary() -> PathBuf {
+    std::env::var_os("MAKIBA_ACCEPTANCE_BOUNDARY")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("bwrap"))
+}
+
+/// Issue 2001: whether the place `push_head` sends to already holds `sent` on `branch`: read from
+/// the push URL (`origin_head`), never the fetch URL. Its head is fetched from there when it is not
+/// `sent`, so that `sent`'s ancestry can be read. A read that fails is an error, never "not held".
+fn held_at_push(
+    dir: &Path,
+    branch: &str,
+    task: &str,
+    sent: &str,
+) -> std::result::Result<bool, String> {
+    let cannot = |e: String| {
+        format!(
+            "the push destination cannot be read, so whether {sent} is there already cannot be \
+             told ({e}); nothing was pushed, push again"
+        )
+    };
+    let Some(there) = origin_head(dir, branch).map_err(cannot)? else {
+        return Ok(false);
+    };
+    if there.eq_ignore_ascii_case(sent) {
+        return Ok(true);
+    }
+    let url = push_url(dir).map_err(cannot)?;
+    remote(
+        dir,
+        &[
+            "fetch",
+            "-q",
+            "--no-tags",
+            &url,
+            &format!("+refs/heads/{branch}:refs/makiba/held/{task}"),
+        ],
+    )
+    .map_err(cannot)?;
+    is_ancestor(dir, sent, &there).map_err(cannot)
+}
+
+/// Issue 2001: the acceptance check's own judgement of `sent`, before it goes: the test-commit side
+/// when `sent` is the branch's test commit alone, the head side for a later head. Only where the
+/// base names an acceptance check (`.github/acceptance-check`), `sent` has a test commit, and the
+/// push destination does not hold `tip` already (`held_at_push`; a failed read refuses): `sent`
+/// itself, or for `update` the worker's head that `sent` merges the base onto, whose commits are
+/// published when it is held. A head that changes a build or dependency manifest (`MANIFESTS`) is
+/// not judged: the boundary has no network to fetch what it adds.
+fn local_acceptance(
+    places: &Places,
+    dir: &Path,
+    j: &Job,
+    base: &str,
+    sent: &str,
+    tip: &str,
+) -> std::result::Result<Local, String> {
+    match gate::repo_check(dir, base) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Ok(Local::Go),
+        Err(e) => return Ok(Local::Unjudged(e.0)),
+    }
+    let m = match gate::find_manifest(dir, base, sent) {
+        Ok(Some((m, _))) => m,
+        Ok(None) => return Ok(Local::Go),
+        Err(e) => return Ok(Local::Unjudged(e.0)),
+    };
+    if held_at_push(dir, &j.branch, &j.task, tip)? {
+        return Ok(Local::Go);
+    }
+    let side = if m == sent { "test-commit" } else { "head" };
+    match gate::own_paths(dir, base, sent) {
+        Ok(paths) => {
+            if let Some(p) = paths
+                .iter()
+                .find(|p| MANIFESTS.contains(&p.rsplit('/').next().unwrap_or(p)))
+            {
+                return Ok(Local::Unjudged(format!(
+                    "the branch changes {p}, and the local check has no network to fetch what it \
+                     adds"
+                )));
+            }
+        }
+        Err(e) => return Ok(Local::Unjudged(e.0)),
+    }
+    Ok(
+        match run_checker(
+            places,
+            dir,
+            j.command,
+            base,
+            sent,
+            side,
+            &acceptance_boundary(),
+            LOCAL_CAP,
+        ) {
+            Ok(local) => local,
+            Err(why) => Local::Unjudged(why),
+        },
+    )
+}
+
+/// Issue 2001: the checker's `--side` mode run on `sent` in a scratch clone of `dir` inside the
+/// boundary, and its answer. The scratch folder `<state>/tmp/acceptance-<command>` is taken out
+/// after. An error is a run that could not be made or read.
+#[allow(clippy::too_many_arguments)]
+fn run_checker(
+    places: &Places,
+    dir: &Path,
+    command: i64,
+    base: &str,
+    sent: &str,
+    side: &'static str,
+    boundary: &Path,
+    cap: std::time::Duration,
+) -> std::result::Result<Local, String> {
+    let tmp = places
+        .state_db
+        .parent()
+        .ok_or("the state folder is not known")?
+        .join("tmp");
+    std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let scratch = tmp.join(format!("acceptance-{command}"));
+    // What a run stopped by a restart left.
+    run_repo::take_out(&tmp, &scratch)?;
+    std::fs::create_dir(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
+    let ran = in_scratch(places, dir, &scratch, base, sent, side, boundary, cap);
+    let _ = run_repo::take_out(&tmp, &scratch);
+    let ran = ran?;
+    Ok(read_checker(
+        side,
+        ran.code,
+        ran.timed_out,
+        &ran.out,
+        &ran.err,
+    ))
+}
+
+/// `run_checker`'s run in its scratch folder.
+#[allow(clippy::too_many_arguments)]
+fn in_scratch(
+    places: &Places,
+    dir: &Path,
+    scratch: &Path,
+    base: &str,
+    sent: &str,
+    side: &'static str,
+    boundary: &Path,
+    cap: std::time::Duration,
+) -> std::result::Result<super::review::Ran, String> {
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let mkdir = |d: &Path| std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()));
+    let (repo, home, tmp, cargo) = (
+        scratch.join("repo"),
+        scratch.join("home"),
+        scratch.join("tmp"),
+        scratch.join("cargo"),
+    );
+    for d in [&home, &tmp, &cargo] {
+        mkdir(d)?;
+    }
+    let source = std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    git(
+        scratch,
+        &[
+            "clone",
+            "-q",
+            "--shared",
+            "--no-checkout",
+            &s(&source),
+            &s(&repo),
+        ],
+    )?;
+    // The base's checker when it knows `--side` (as CI takes the base's copy), else the built-in
+    // copy of the same file.
+    let checker = match git(dir, &["show", &format!("{base}:{}", gate_checker_path())]) {
+        Ok(text) if text.contains("--side") => text + "\n",
+        _ => gate::CHECKER.to_string(),
+    };
+    let script = scratch.join("acceptance-check.sh");
+    std::fs::write(&script, checker).map_err(|e| format!("{}: {e}", script.display()))?;
+    let alternates = std::fs::read_to_string(repo.join(".git/objects/info/alternates"))
+        .map_err(|e| format!("the scratch clone has no alternates: {e}"))?;
+    let person = super::review::person_home();
+    let bash = super::review::resolve(Path::new("bash")).ok_or("bash is not on PATH")?;
+    let mut a: Vec<String> = [
+        "--unshare-net",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--die-with-parent",
+        "--new-session",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+    ]
+    .map(String::from)
+    .to_vec();
+    // The system folders and bash's own, then the folders of git and python3 where they are
+    // installed elsewhere (a Python of its own with pytest in it).
+    let deny = super::review::denied(places, person.as_deref());
+    a.extend(super::review::program_mounts(
+        &super::review::SYSTEM.map(Path::new),
+        &bash,
+        person.as_deref(),
+        &deny,
+    )?);
+    for tool in ["git", "python3"] {
+        if let Some(p) = super::review::resolve(Path::new(tool)) {
+            a.extend(super::review::program_mounts(
+                &super::review::SYSTEM.map(Path::new),
+                &p,
+                person.as_deref(),
+                &deny,
+            )?);
+        }
+    }
+    // The scratch folder read-write, then what is bound into it or beside it read-only.
+    a.extend(["--bind".into(), s(scratch), s(scratch)]);
+    let ro = |a: &mut Vec<String>, from: &Path, to: &Path| {
+        if from.exists() {
+            a.extend(["--ro-bind".into(), s(from), s(to)]);
+        }
+    };
+    for objects in alternates.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        ro(&mut a, Path::new(objects), Path::new(objects));
+    }
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| person.as_ref().map(|h| h.join(".cargo")));
+    if let Some(ch) = &cargo_home {
+        ro(&mut a, &ch.join("bin"), &ch.join("bin"));
+        for sub in ["registry", "git"] {
+            if ch.join(sub).exists() {
+                mkdir(&cargo.join(sub))?;
+                ro(&mut a, &ch.join(sub), &cargo.join(sub));
+            }
+        }
+    }
+    let rustup_home = std::env::var_os("RUSTUP_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| person.as_ref().map(|h| h.join(".rustup")));
+    if let Some(rh) = &rustup_home {
+        ro(&mut a, rh, rh);
+    }
+    // The person's Python user packages (pytest installed with `pip install --user`), found by
+    // their place since HOME is the scratch folder's.
+    let user_base = person
+        .as_ref()
+        .map(|h| h.join(".local"))
+        .filter(|b| b.join("lib").is_dir());
+    if let Some(ub) = &user_base {
+        ro(&mut a, &ub.join("lib"), &ub.join("lib"));
+    }
+    a.extend(["--chdir".into(), s(&repo), "--".into(), s(&bash)]);
+    a.extend([
+        s(&script),
+        "--side".into(),
+        side.into(),
+        base.into(),
+        sent.into(),
+    ]);
+    let (key, value) = run_repo::HOOKS_OFF
+        .split_once('=')
+        .unwrap_or((run_repo::HOOKS_OFF, ""));
+    let mut c = Command::new(boundary);
+    c.current_dir(&repo).args(a).env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        c.env("PATH", path);
+    }
+    c.env("HOME", &home)
+        .env("TMPDIR", &tmp)
+        .env("CARGO_HOME", &cargo)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("LANG", "C.UTF-8")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", key)
+        .env("GIT_CONFIG_VALUE_0", value);
+    if let Some(rh) = &rustup_home {
+        c.env("RUSTUP_HOME", rh);
+    }
+    if let Some(t) = std::env::var_os("RUSTUP_TOOLCHAIN") {
+        c.env("RUSTUP_TOOLCHAIN", t);
+    }
+    if let Some(ub) = &user_base {
+        c.env("PYTHONUSERBASE", ub);
+    }
+    super::review::bounded(c, None, cap).map_err(|e| {
+        format!(
+            "the boundary {} could not start the checker: {e}",
+            boundary.display()
+        )
+    })
+}
+
+/// The checker's path in a repository (`gate::CHECKER` is its built-in copy).
+fn gate_checker_path() -> &'static str {
+    super::landing::CHECKER
+}
+
+/// Issue 2001: what the checker's `--side` answer lets happen: exit 0 ending `ACCEPTANCE: pass`
+/// (or `none`), or 1 ending `ACCEPTANCE: fail` with only approvable records, goes; 1 ending
+/// `ACCEPTANCE: fail` with `acceptance-check: not approvable` is refused with its lines; anything
+/// else (3, `ACCEPTANCE: unjudged`; a boundary that exited without running the checker; a run past
+/// the cap or ended by a signal) is unjudged.
+fn read_checker(
+    side: &'static str,
+    code: Option<i32>,
+    timed_out: bool,
+    out: &str,
+    err: &str,
+) -> Local {
+    if timed_out {
+        return Local::Unjudged(format!(
+            "the check ran past its cap of {} minutes",
+            LOCAL_CAP.as_secs() / 60
+        ));
+    }
+    let checker_line = || {
+        out.lines()
+            .rev()
+            .find(|l| l.starts_with("acceptance-check: "))
+            .or_else(|| err.lines().map(str::trim).find(|l| !l.is_empty()))
+            .map(|l| clip_line(l, LOCAL_LINE_CHARS))
+            .unwrap_or_else(|| "it printed nothing".to_string())
+    };
+    let last = out
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    match code {
+        Some(0) if last == "ACCEPTANCE: pass" || last == "ACCEPTANCE: none" => Local::Go,
+        Some(1) if last != "ACCEPTANCE: fail" => Local::Unjudged(format!(
+            "the checker did not run to its end: {}",
+            checker_line()
+        )),
+        Some(1) if out.lines().any(|l| l == "acceptance-check: not approvable") => {
+            let all: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
+            let mut lines: Vec<String> = all
+                .iter()
+                .take(LOCAL_LINES)
+                .map(|l| clip_line(l, LOCAL_LINE_CHARS))
+                .collect();
+            if all.len() > LOCAL_LINES {
+                lines.push(format!("({} more lines)", all.len() - LOCAL_LINES));
+            }
+            Local::Refused { side, lines }
+        }
+        Some(1) => Local::Go,
+        Some(3) => Local::Unjudged(checker_line()),
+        Some(n) => Local::Unjudged(format!("the checker exited {n}: {}", checker_line())),
+        None => Local::Unjudged(format!(
+            "the checker was ended by a signal: {}",
+            checker_line()
+        )),
+    }
+}
+
+/// `line` cut to `max` characters, with an ellipsis when cut.
+fn clip_line(line: &str, max: usize) -> String {
+    if line.chars().count() <= max {
+        line.to_string()
+    } else {
+        let mut s: String = line.chars().take(max.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+/// Issue 2001: what the worker is told when the local judgement refused `head`.
+fn refused_for_worker(head: &str, side: &str, lines: &[String]) -> String {
+    let said = lines.join("\n");
+    if side == "test-commit" {
+        format!(
+            "makibad did not push your test commit {head}: the acceptance check's judgement of the \
+             test commit fails, and nothing is at origin, so the commit can still be made again. \
+             The checker said:\n{said}\nMake the test commit again so that the judgement holds, \
+             and report done with its id."
+        )
+    } else {
+        format!(
+            "makibad did not push {head}: the declared tests do not pass at it. The checker \
+             said:\n{said}\nFix it in a new commit and report done again."
+        )
     }
 }
 
@@ -1684,6 +2129,22 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
     // Issue 1422: the head that goes, the merge included (a base other than the default branch
     // can bring changes of its own).
     approved_changes(dir, j, &judged, &new)?;
+    // Issue 2001: worker commits the push destination does not hold go only once the declared
+    // tests are judged at the head that goes; a merge of the base onto a head it holds adds
+    // nothing of the worker's.
+    if let Some(places) = &j.before.local {
+        match local_acceptance(places, dir, j, &judged, &new, head)? {
+            Local::Go => {}
+            Local::Unjudged(why) => *j.before.unjudged.borrow_mut() = Some(why),
+            Local::Refused { side, lines } => {
+                return Ok(Done::AcceptanceRefused {
+                    head: new,
+                    side,
+                    lines,
+                });
+            }
+        }
+    }
     // Issue 1845.
     let shared = serial::shared(dir, &judged, &new, &j.before.design_files)?;
     if shared && j.before.held_back {
@@ -2045,6 +2506,8 @@ impl Push {
             // ponytail: no time limit on a push; a hung remote leaves the command `accepted`
             // until makibad restarts. Add a timeout if hosts show it.
             std::thread::spawn(move || {
+                let mut j = j;
+                j.before.local = Some(places.clone());
                 let outcome = work(&places, &j);
                 let _ = tx.send((j, outcome));
             });
@@ -2327,6 +2790,7 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
     w.transaction(|w| {
         let (status, kind) = match outcome {
             Err(_) | Ok(Done::Conflict { .. }) => ("failed", Some("conflict")),
+            Ok(Done::AcceptanceRefused { .. }) => ("failed", None),
             Ok(Done::NotPushed { .. }) => ("rejected", None),
             Ok(_) => ("done", None),
         };
@@ -2339,6 +2803,20 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
         )?;
         if n == 0 {
             return Ok(());
+        }
+        // Issue 2001: its own notice, before any branch below that returns early (makibad opening
+        // or recording the pull request), so a push whose declared tests could not be judged is
+        // always told. It asks nothing.
+        if let (Some(why), Ok(Done::Pushed { head, .. } | Done::Updated { new: head, .. })) =
+            (&*j.before.unjudged.borrow(), outcome)
+        {
+            let body = format!(
+                "makibad could not judge the declared tests of {} before it pushed {head}: {why}. \
+                 CI judges them; nothing is asked of you.",
+                j.task
+            );
+            let message = super::door::notice(w, AGENT_SECRETARY, &j.task, &body)?;
+            super::delivery::hold(w, message)?;
         }
         let base = j.base.as_deref().unwrap_or_default();
         // Issue 1845: what holds the others back is read from the record of what is at origin.
@@ -2584,6 +3062,39 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
                     j.task
                 )
             }
+            // Issue 2001: the worker is told the checker's lines; the secretary's notice asks
+            // nothing unless the worker cannot be told now.
+            Ok(Done::AcceptanceRefused { head, side, lines }) => {
+                let told = tell_worker(w, &j.task, &refused_for_worker(head, side, lines))?;
+                held = told;
+                let first = lines
+                    .iter()
+                    .find(|l| {
+                        l.starts_with("acceptance-check: ")
+                            && !l.ends_with(" passes at head")
+                            && !l.contains(" declares: ")
+                            && !l.ends_with("(expected)")
+                            && !l.starts_with("acceptance-check: approvable ")
+                            && *l != "acceptance-check: not approvable"
+                    })
+                    .or_else(|| lines.first())
+                    .cloned()
+                    .unwrap_or_default();
+                let next = if told {
+                    "The worker is told the checker's lines; nothing is asked of you.".to_string()
+                } else {
+                    format!(
+                        "The worker could not be told now (its run is parked, closed or held): \
+                         give it these lines of the checker when it can:\n{}",
+                        lines.join("\n")
+                    )
+                };
+                format!(
+                    "makibad did not push {head} of {}: the acceptance check's judgement of its \
+                     {side} side fails ({first}). Nothing was pushed. {next}",
+                    j.task
+                )
+            }
             // Returned above: a waiting command has not ended.
             Ok(Done::Waits { .. }) => return Ok(()),
             Err(why) => {
@@ -2771,5 +3282,77 @@ mod tests {
             super::super::prwatch::newest_head(w.conn(), "t").unwrap(),
             Some(c)
         );
+    }
+
+    /// Issue 2001: what each answer of the checker's `--side` mode lets happen.
+    #[test]
+    fn the_checker_answer_is_read_by_its_exit_and_last_line() {
+        let refused = "acceptance-check: test commit m declares: tests/test_a.py\n\
+                       acceptance-check: tests/test_a.py passes at the test commit m; it must \
+                       fail before the fix\nacceptance-check: not approvable\nACCEPTANCE: fail\n";
+        assert_eq!(
+            read_checker("test-commit", Some(1), false, refused, ""),
+            Local::Refused {
+                side: "test-commit",
+                lines: refused.lines().map(String::from).collect(),
+            }
+        );
+        let approvable = "acceptance-check: tests/test_a.py ignores a test at head h\n\
+                          acceptance-check: approvable ignored 1 tests/test_a.py\nACCEPTANCE: fail\n";
+        assert_eq!(
+            read_checker("head", Some(1), false, approvable, ""),
+            Local::Go
+        );
+        assert_eq!(
+            read_checker("head", Some(0), false, "ACCEPTANCE: pass\n", ""),
+            Local::Go
+        );
+        for (code, timed_out, out, err) in [
+            (
+                Some(3),
+                false,
+                "acceptance-check: could not run x\nACCEPTANCE: unjudged\n",
+                "",
+            ),
+            // A boundary that exits 1 without running the checker is not a judgement.
+            (
+                Some(1),
+                false,
+                "",
+                "bwrap: setting up uid map: Permission denied",
+            ),
+            (Some(0), false, "", ""),
+            (Some(2), false, "", "usage"),
+            (None, false, "", ""),
+            (Some(0), true, "ACCEPTANCE: pass\n", ""),
+        ] {
+            assert!(
+                matches!(
+                    read_checker("head", code, timed_out, out, err),
+                    Local::Unjudged(_)
+                ),
+                "{code:?} {timed_out} {out:?} {err:?}"
+            );
+        }
+    }
+
+    /// Issue 2001: a refusal shows the worker at most `LOCAL_LINES` lines of the checker, each cut
+    /// to `LOCAL_LINE_CHARS` characters, and says how many it left out.
+    #[test]
+    fn a_long_refusal_is_cut() {
+        let long = "x".repeat(LOCAL_LINE_CHARS + 50);
+        let mut out = String::new();
+        for _ in 0..LOCAL_LINES + 5 {
+            out.push_str(&long);
+            out.push('\n');
+        }
+        out.push_str("acceptance-check: not approvable\nACCEPTANCE: fail\n");
+        let Local::Refused { lines, .. } = read_checker("head", Some(1), false, &out, "") else {
+            panic!("not refused");
+        };
+        assert_eq!(lines.len(), LOCAL_LINES + 1);
+        assert_eq!(lines[0].chars().count(), LOCAL_LINE_CHARS);
+        assert!(lines[0].ends_with('…'));
+        assert_eq!(lines[LOCAL_LINES], "(7 more lines)");
     }
 }
