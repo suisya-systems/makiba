@@ -4668,7 +4668,6 @@ fn report_saving(
         ("done", Role::Worker, Some(head)) => auto_push(w, task, head, last)?,
         _ => Auto::Not,
     };
-    let covered = covered && matches!(auto, Auto::Not | Auto::Refused(_));
     let auto = match auto {
         Auto::Refused(_) if covered => Auto::Not,
         other => other,
