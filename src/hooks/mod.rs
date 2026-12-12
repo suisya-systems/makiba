@@ -19,6 +19,7 @@ use std::io::Read;
 use std::process::ExitCode;
 
 pub mod auto_refused;
+pub mod ci_watch;
 pub mod conversation_language;
 pub mod deny_base;
 pub mod deny_dangerous_git;
@@ -178,7 +179,11 @@ const HOOKS: &[(&str, Hook, &[crate::lines::Id])] = &[
         deny_foreground_subagent::check,
         &[crate::lines::L_K8],
     ),
-    ("merge-gate", merge_gate::check, &[crate::lines::L_K9]),
+    (
+        "merge-gate",
+        merge_gate::check,
+        &[crate::lines::L_K9, crate::lines::S_25],
+    ),
 ];
 
 /// The lines the recorded refusals can name (Issue 274): those of the hook `name`, or, with
