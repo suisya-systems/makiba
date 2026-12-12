@@ -47,6 +47,27 @@ const LONGEST_SLEEP: f64 = 5.0;
 /// What every refusal ends with.
 const TAIL: &str = "while a shell call runs the secretary takes no input; makibad watches CI and sends its notice; a wait that must run goes with run_in_background";
 
+/// The options of GNU parallel that take the next word as their value.
+const PARALLEL_VALUED: &[&str] = &[
+    "-j",
+    "-P",
+    "-n",
+    "-N",
+    "-S",
+    "-L",
+    "-l",
+    "-a",
+    "-d",
+    "-I",
+    "-E",
+    "--jobs",
+    "--max-args",
+    "--sshlogin",
+    "--arg-file",
+    "--delimiter",
+    "--timeout",
+];
+
 /// The shells whose `-c` body and standard input are read.
 const SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh"];
 
@@ -113,15 +134,9 @@ fn refused(text: &str, depth: usize, in_loop: bool) -> Option<(String, String)> 
     // `xargs` or `parallel` runs, whose operands come from their input, not from the line.
     if let Ok(simple) = words::simple_commands(text) {
         for ws in &simple {
-            let feeder = ws.iter().position(|w| {
-                words::names(&w.value, "xargs") || words::names(&w.value, "parallel")
-            });
-            if let Some(f) = feeder
-                && ws[f + 1..].iter().any(|w| words::names(&w.value, "sleep"))
-            {
-                let shown: Vec<&str> = ws.iter().map(|w| w.raw.as_str()).collect();
+            if let Some(shown) = fed_sleep(ws) {
                 return Some((
-                    shown.join(" "),
+                    shown,
                     "a sleep run by xargs or parallel takes its operands from their input".into(),
                 ));
             }
@@ -138,6 +153,43 @@ fn refused(text: &str, depth: usize, in_loop: bool) -> Option<(String, String)> 
     commands
         .iter()
         .find_map(|c| refused_command(c, text, looping, depth))
+}
+
+/// The simple command `ws` as written, when it runs sleep through `xargs` or `parallel`: the
+/// reader resolves it through an unquoted xargs to the program sleep (so `xargs echo sleep` and
+/// `echo xargs sleep` are not), or its program word is parallel and its first word that is not
+/// an option or an option's value names sleep.
+fn fed_sleep(ws: &[Word]) -> Option<String> {
+    let raw: Vec<&str> = ws.iter().map(|w| w.raw.as_str()).collect();
+    let text = raw.join(" ");
+    let by_xargs = ws
+        .iter()
+        .position(|w| !w.quoted() && words::names(&w.value, "xargs"))
+        .is_some_and(|x| {
+            let sleep_at = ws.iter().position(|w| words::names(&w.value, "sleep"));
+            sleep_at.is_some_and(|s| s > x)
+                && words::commands_as_written(&text)
+                    .is_ok_and(|cs| cs.iter().any(|c| words::names(c.program(), "sleep")))
+        });
+    let by_parallel = || {
+        let p = ws.iter().position(|w| !words::is_assignment(w))?;
+        if !words::names(&ws[p].value, "parallel") {
+            return None;
+        }
+        let mut i = p + 1;
+        while let Some(w) = ws.get(i) {
+            if !w.value.starts_with('-') {
+                return Some(words::names(&w.value, "sleep"));
+            }
+            i += if PARALLEL_VALUED.contains(&w.value.as_str()) {
+                2
+            } else {
+                1
+            };
+        }
+        None
+    };
+    (by_xargs || by_parallel() == Some(true)).then_some(text)
 }
 
 fn values(ws: &[Word]) -> Vec<&str> {
@@ -403,10 +455,20 @@ mod tests {
             "echo 600 | xargs -n1 sleep",
             "echo 600 | parallel sleep",
             "echo 600 | /usr/bin/xargs /bin/sleep",
+            "echo 600 | parallel -j 4 sleep",
+            "echo 600 | env xargs sleep",
         ] {
             assert!(refused(cmd, 0, false).is_some(), "not refused: {cmd:?}");
         }
-        for cmd in ["echo a b | xargs echo sleep-free", "printf 'xargs sleep'"] {
+        // The diff review, round 5: a mention of xargs or sleep among a text program's words.
+        for cmd in [
+            "echo a b | xargs echo sleep-free",
+            "printf 'xargs sleep'",
+            "echo xargs sleep 60",
+            "printf foo | xargs echo sleep",
+            "echo 600 | parallel echo sleep",
+            "echo 600 | parallel -j 4 echo sleep",
+        ] {
             assert_eq!(refused(cmd, 0, false), None, "{cmd:?}");
         }
     }
