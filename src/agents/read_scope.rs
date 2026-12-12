@@ -108,8 +108,9 @@ fn credential_name(name: &std::ffi::OsStr) -> bool {
 
 /// Whether resolving `path` passes through a credential-named entry: the path is resolved part by
 /// part as the kernel does, every part of it and of each link's target checked by name, at most
-/// 40 links followed. Past 40 links, or at a part that cannot be read, it may: true.
-fn resolves_through_credential(path: &Path) -> bool {
+/// 40 links followed. Past 40 links, or at a part that cannot be read, it may: true. Where a
+/// credential-named entry met really lives is pushed onto `found`.
+fn resolves_through_credential(path: &Path, found: &mut Vec<PathBuf>) -> bool {
     use std::path::Component;
     let mut pending: Vec<PathBuf> = path
         .components()
@@ -125,10 +126,11 @@ fn resolves_through_credential(path: &Path) -> bool {
                 at.pop();
             }
             Some(Component::Normal(name)) => {
+                let next = at.join(name);
                 if credential_name(name) {
+                    found.push(resolve(&next));
                     return true;
                 }
-                let next = at.join(name);
                 let Ok(meta) = std::fs::symlink_metadata(&next) else {
                     return true;
                 };
@@ -182,6 +184,19 @@ fn holds_credential(dir: &Path) -> bool {
         }
     }
     false
+}
+
+/// Where the credential places `TOOLS` leaves out really live, links resolved: each
+/// credential-named entry directly in `home` (`.npmrc`, `.yarnrc*`, `.bunfig.toml`, `.pypirc`,
+/// `.netrc`) or in `home/.cargo` (`credentials*`).
+fn credential_places(home: &Path) -> Vec<PathBuf> {
+    [home.to_path_buf(), home.join(".cargo")]
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flat_map(|entries| entries.flatten())
+        .filter(|e| credential_name(&e.file_name()))
+        .map(|e| resolve(&e.path()))
+        .collect()
 }
 
 /// Why a Claude Code that printed `text` for `claude --version` is older than `FLOOR`, or cannot
@@ -255,8 +270,10 @@ pub fn expand(spelling: &str, home: &Path, base: &Path) -> PathBuf {
 
 /// The build-tool places of `TOOLS` present under `home`, and the target of each link in
 /// `LINK_DIRS` that lies under `home`, resolved: a folder alone, or nothing of it when it is one
-/// `TOOLS` reopens only in part or may hold a credential-named file anywhere in its tree; a file's
-/// folder, or the file alone when that folder is too wide or is such a folder (Issue 2025).
+/// `TOOLS` reopens only in part, may hold a credential-named file anywhere in its tree, or holds
+/// where a credential file really lives; a file's folder, or the file alone when that folder is
+/// too wide or is such a folder. A link that goes through a credential-named entry, or ends where
+/// a credential file really lives, reopens nothing (Issue 2025).
 pub fn tools(home: &Path) -> Vec<PathBuf> {
     let home = resolve(home);
     let mut out: Vec<PathBuf> = Vec::new();
@@ -271,6 +288,10 @@ pub fn tools(home: &Path) -> Vec<PathBuf> {
             add(resolve(&p));
         }
     }
+    // First pass: the links, and where the credential files really live (the left-out places, the
+    // credential-named entries a link goes through, and the ends of the links refused for it).
+    let mut secrets = credential_places(&home);
+    let mut links: Vec<PathBuf> = Vec::new();
     for d in LINK_DIRS {
         let Ok(entries) = std::fs::read_dir(home.join(d)) else {
             continue;
@@ -284,30 +305,40 @@ pub fn tools(home: &Path) -> Vec<PathBuf> {
                 continue;
             }
             // A link whose resolution passes through a credential-named entry reopens nothing.
-            if resolves_through_credential(&e.path()) {
-                continue;
-            }
-            // A link to a folder reopens that folder, never its siblings, and nothing when the
-            // folder is one `TOOLS` reopens only in part or may hold a credential-named file.
-            if target.is_dir() {
-                let rel = target.strip_prefix(&home).unwrap_or(&target);
-                if !partial(rel) && !holds_credential(&target) {
-                    add(target);
-                }
-                continue;
-            }
-            let Some(parent) = target.parent() else {
-                continue;
-            };
-            let rel = parent.strip_prefix(&home).unwrap_or(parent);
-            if TOO_WIDE.iter().any(|w| rel == Path::new(w))
-                || partial(rel)
-                || holds_credential(parent)
-            {
-                add(target.clone());
+            if resolves_through_credential(&e.path(), &mut secrets) {
+                secrets.push(target);
             } else {
-                add(parent.to_path_buf());
+                links.push(target);
             }
+        }
+    }
+    // A place that is or holds where a credential file really lives.
+    let exposes = |p: &Path| secrets.iter().any(|s| s.starts_with(p));
+    for target in links {
+        // A link to a folder reopens that folder, never its siblings, and nothing when the
+        // folder is one `TOOLS` reopens only in part or may hold a credential file.
+        if target.is_dir() {
+            let rel = target.strip_prefix(&home).unwrap_or(&target);
+            if !partial(rel) && !holds_credential(&target) && !exposes(&target) {
+                add(target);
+            }
+            continue;
+        }
+        if exposes(&target) {
+            continue;
+        }
+        let Some(parent) = target.parent() else {
+            continue;
+        };
+        let rel = parent.strip_prefix(&home).unwrap_or(parent);
+        if TOO_WIDE.iter().any(|w| rel == Path::new(w))
+            || partial(rel)
+            || holds_credential(parent)
+            || exposes(parent)
+        {
+            add(target.clone());
+        } else {
+            add(parent.to_path_buf());
         }
     }
     out
