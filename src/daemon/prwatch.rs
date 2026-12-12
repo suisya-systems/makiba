@@ -1724,9 +1724,11 @@ impl PrWatch {
                         _ => None,
                     };
                     // Git is read here, never on the loop's thread (Issue 1564).
+                    // Of a failed result, for the go-on; of a passed one, so that its notice is not
+                    // held (Issue 1989): its test did not fail first.
                     let lone_test_commit = matches!(
                         &outcome,
-                        Outcome::Concluded(s, _) if s.status == "failed"
+                        Outcome::Concluded(s, _) if s.status == "failed" || s.status == "passed"
                     ) && clone.as_ref().is_some_and(|(dir, branch)| {
                         std::panic::catch_unwind(|| lone_test_commit(dir, branch, &head))
                             .unwrap_or(false)
@@ -2369,8 +2371,10 @@ fn record_result_lines(
         }
         // Issue 1989: a passed head whose merge state is ready, behind or not computed leaves the
         // secretary nothing to do: makibad judges it for the queue next and tells. A blocked,
-        // conflicting or draft head, or one not followed, needs its judgment and wakes it.
+        // conflicting or draft head, or one not followed, needs its judgment and wakes it, and so
+        // does a passed test commit alone: its test did not fail first.
         if matches!(&d.outcome, Outcome::Concluded(s, _) if s.status == "passed")
+            && !lone_test_commit
             && matches!(class, Some("ready" | "behind" | "unknown"))
         {
             super::delivery::hold(w, message)?;
