@@ -1398,6 +1398,57 @@ fn program_files(program: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Extensions of source and compiled-source files: a name starting `credentials` that ends in one
+/// is a library's code (botocore's `credentials.py`, a crate's `credentials.rs`), not a store, and
+/// is not masked (Issue 2055).
+const SOURCE_EXTENSIONS: [&str; 21] = [
+    ".rs", ".py", ".pyi", ".pyc", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".map", ".go",
+    ".rb", ".java", ".kt", ".c", ".h", ".cc", ".cpp", ".hpp", ".md",
+];
+
+/// Is `name` that of a credential store (Issue 2055): `.npmrc`, `.bunfig.toml`, `.pypirc`,
+/// `.netrc`, `.git-credentials`, `.yarnrc*`, or `credentials*` unless it ends in a source
+/// extension.
+pub(crate) fn credential_named(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    [
+        ".npmrc",
+        ".bunfig.toml",
+        ".pypirc",
+        ".netrc",
+        ".git-credentials",
+    ]
+    .contains(&name.as_ref())
+        || name.starts_with(".yarnrc")
+        || (name.starts_with("credentials") && !SOURCE_EXTENSIONS.iter().any(|e| name.ends_with(e)))
+}
+
+/// Every credential-named entry inside `dir` (Issue 2055), each as `dir` joined with its place:
+/// `dir` is followed when it is a link (as bubblewrap follows a bind's source), entries inside are
+/// read without following links, and a credential-named entry is not walked into. A folder that
+/// cannot be read, or an entry whose type cannot be read, is an error naming it: the caller then
+/// does not give `dir`.
+pub(crate) fn credential_entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut out = vec![];
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        let entries = std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+        for e in entries {
+            let e = e.map_err(|e| format!("{}: {e}", d.display()))?;
+            let path = e.path();
+            let t = e
+                .file_type()
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            if credential_named(&e.file_name()) {
+                out.push(path);
+            } else if t.is_dir() {
+                todo.push(path);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The folder given for a program file: its folder, or that folder's parent when it is a `bin`
 /// (the install prefix); `None` when that folder is `/`, holds the home, or holds or lies in a
 /// denied place: then only the file is given.
@@ -1536,27 +1587,39 @@ pub fn program_mounts(
         ro(&mut a, &r, &r);
     }
     let mut files: Vec<PathBuf> = vec![];
+    // The credential-named entries inside the program's folders (Issue 2055), each masked where
+    // it shows like a denied place. A folder that cannot be read for them is not given: a
+    // program's folder leaves the file given alone, a `node_modules` folder is left out.
+    // System folders are not read for them (they are root's, and large).
+    let mut found: Vec<PathBuf> = vec![];
     for f in program_files(program) {
         if in_system(&f) {
             continue;
         }
         let modules = node_root(&f, home, deny);
         match program_root(&f, home, deny) {
-            Some(root) if !shown_by(&root, &given, &hidden) => {
-                ro(&mut a, &root, &root);
-                given.push(root);
-            }
+            Some(root) if !shown_by(&root, &given, &hidden) => match credential_entries(&root) {
+                Ok(entries) => {
+                    ro(&mut a, &root, &root);
+                    given.push(root);
+                    found.extend(entries);
+                }
+                Err(_) => files.push(f),
+            },
             Some(_) => {}
             None => files.push(f),
         }
         if let Some(nm) = modules
             && !shown_by(&nm, &given, &hidden)
+            && let Ok(entries) = credential_entries(&nm)
         {
             ro(&mut a, &nm, &nm);
             given.push(nm);
+            found.extend(entries);
         }
     }
-    for q in masks(&given, deny) {
+    let covered: Vec<PathBuf> = deny.iter().cloned().chain(found).collect();
+    for q in masks(&given, &covered) {
         match q.symlink_metadata() {
             Ok(m) if m.is_dir() => a.extend(["--tmpfs".into(), s(&q)]),
             Ok(_) => ro(&mut a, Path::new("/dev/null"), &q),
