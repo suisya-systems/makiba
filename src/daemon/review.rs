@@ -1428,10 +1428,16 @@ pub(crate) fn credential_named(name: &std::ffi::OsStr) -> bool {
 /// read without following links. Everything inside a credential-named folder (or the folder a
 /// credential-named link leads to) is a credential too: its files are covered with the folder, and
 /// each link in it is kept, so that its target is covered where it shows (the diff review of Issue
-/// 2055). A folder that cannot be read, or an entry whose type cannot be read, is an error naming
-/// it: the caller then does not give `dir`.
-pub(crate) fn credential_entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
+/// 2055). The source extensions spare files only: a folder named `credentials.py`, or a link to
+/// one, is a credential. A folder that cannot be read, or an entry whose type cannot be read, is
+/// skipped and named in the error returned beside every entry found elsewhere: the caller then
+/// does not give `dir`, and still covers the targets of the links found where they show.
+pub(crate) fn credential_entries(dir: &Path) -> (Vec<PathBuf>, Option<String>) {
     let mut out = vec![];
+    let mut failed: Option<String> = None;
+    let mut fail = |what: &Path, e: std::io::Error| {
+        failed.get_or_insert_with(|| format!("{}: {e}", what.display()));
+    };
     // Each folder to read, and whether it lies inside a credential.
     let mut todo = vec![(dir.to_path_buf(), false)];
     // The folders inside a credential already read, by their real paths: links may lead in a
@@ -1445,19 +1451,38 @@ pub(crate) fn credential_entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
             }
             seen.push(r);
         }
-        let entries = std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+        let entries = match std::fs::read_dir(&d) {
+            Ok(entries) => entries,
+            Err(e) => {
+                fail(&d, e);
+                continue;
+            }
+        };
         for e in entries {
-            let e = e.map_err(|e| format!("{}: {e}", d.display()))?;
+            let e = match e {
+                Ok(e) => e,
+                Err(err) => {
+                    fail(&d, err);
+                    continue;
+                }
+            };
             let path = e.path();
-            let t = e
-                .file_type()
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            let named = credential_named(&e.file_name());
+            let t = match e.file_type() {
+                Ok(t) => t,
+                Err(err) => {
+                    fail(&path, err);
+                    continue;
+                }
+            };
+            let name = e.file_name();
+            let folder = t.is_dir() || (t.is_symlink() && path.is_dir());
+            let named = credential_named(&name)
+                || (folder && name.to_string_lossy().starts_with("credentials"));
             if (inside && t.is_symlink()) || named {
                 out.push(path.clone());
             }
             if inside || named {
-                if t.is_dir() || (t.is_symlink() && path.is_dir()) {
+                if folder {
                     todo.push((path, true));
                 }
             } else if t.is_dir() {
@@ -1465,7 +1490,7 @@ pub(crate) fn credential_entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
             }
         }
     }
-    Ok(out)
+    (out, failed)
 }
 
 /// The folder given for a program file: its folder, or that folder's parent when it is a `bin`
@@ -1607,8 +1632,9 @@ pub fn program_mounts(
     }
     let mut files: Vec<PathBuf> = vec![];
     // The credential-named entries inside the program's folders (Issue 2055), each masked where
-    // it shows like a denied place. A folder that cannot be read for them is not given: a
-    // program's folder leaves the file given alone, a `node_modules` folder is left out.
+    // it shows like a denied place. A folder that cannot be read whole is not given (a program's
+    // folder leaves the file given alone, a `node_modules` folder is left out), and what was found
+    // in it is still covered: a credential-named link's target may lie in a folder given.
     // System folders are not read for them (they are root's, and large).
     let mut found: Vec<PathBuf> = vec![];
     for f in program_files(program) {
@@ -1617,24 +1643,28 @@ pub fn program_mounts(
         }
         let modules = node_root(&f, home, deny);
         match program_root(&f, home, deny) {
-            Some(root) if !shown_by(&root, &given, &hidden) => match credential_entries(&root) {
-                Ok(entries) => {
+            Some(root) if !shown_by(&root, &given, &hidden) => {
+                let (entries, failed) = credential_entries(&root);
+                found.extend(entries);
+                if failed.is_none() {
                     ro(&mut a, &root, &root);
                     given.push(root);
-                    found.extend(entries);
+                } else {
+                    files.push(f);
                 }
-                Err(_) => files.push(f),
-            },
+            }
             Some(_) => {}
             None => files.push(f),
         }
         if let Some(nm) = modules
             && !shown_by(&nm, &given, &hidden)
-            && let Ok(entries) = credential_entries(&nm)
         {
-            ro(&mut a, &nm, &nm);
-            given.push(nm);
+            let (entries, failed) = credential_entries(&nm);
             found.extend(entries);
+            if failed.is_none() {
+                ro(&mut a, &nm, &nm);
+                given.push(nm);
+            }
         }
     }
     let covered: Vec<PathBuf> = deny.iter().cloned().chain(found).collect();
@@ -2068,6 +2098,75 @@ mod tests {
         assert!(
             at(&["--ro-bind".into(), "/dev/null".into(), s(&token)]),
             "the target of the link inside it shows: {args:?}"
+        );
+    }
+
+    /// Issue 2055, diff review round 2: a program folder that cannot be read whole is not given,
+    /// and the credential-named links found in the part that could be read still have their
+    /// targets covered where a system folder shows them.
+    #[test]
+    fn a_folder_read_in_part_is_not_given_and_its_links_targets_are_covered() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = std::fs::canonicalize(tempfile::tempdir().unwrap().keep()).unwrap();
+        let usr = t.join("usr");
+        let token = usr.join("share/tok");
+        std::fs::create_dir_all(token.parent().unwrap()).unwrap();
+        std::fs::write(&token, "x").unwrap();
+        let home = t.join("home");
+        let dir = home.join("opt/codex");
+        let locked = dir.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(dir.join("codex"), "").unwrap();
+        std::os::unix::fs::symlink(&token, dir.join("credentials.toml")).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_dir(&locked).is_ok();
+        let args = program_mounts(&[usr.as_path()], &dir.join("codex"), Some(&home), &[]);
+        // not an executable: a folder's mode given back so the folder can be removed
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!readable, "{} can be read at mode 000", locked.display());
+        let args = args.unwrap();
+        let s = |p: &Path| p.display().to_string();
+        let at = |w: &[String]| args.windows(w.len()).any(|x| x == w);
+        assert!(
+            !at(&["--ro-bind".into(), s(&dir), s(&dir)]),
+            "the folder read in part is given: {args:?}"
+        );
+        assert!(
+            at(&["--ro-bind".into(), "/dev/null".into(), s(&token)]),
+            "the target of the credential-named link shows: {args:?}"
+        );
+    }
+
+    /// Issue 2055, diff review round 2: the source extensions spare files only. A folder named
+    /// `credentials.py`, or a link to a folder named so, is covered.
+    #[test]
+    fn a_credential_folder_with_a_source_extension_is_covered() {
+        let t = std::fs::canonicalize(tempfile::tempdir().unwrap().keep()).unwrap();
+        let usr = t.join("usr");
+        std::fs::create_dir_all(&usr).unwrap();
+        let home = t.join("home");
+        let dir = home.join("opt/codex");
+        std::fs::create_dir_all(dir.join("credentials.py")).unwrap();
+        std::fs::write(dir.join("credentials.py/token"), "x").unwrap();
+        std::fs::create_dir_all(dir.join("store")).unwrap();
+        std::fs::write(dir.join("store/token"), "x").unwrap();
+        std::os::unix::fs::symlink(dir.join("store"), dir.join("credentials.rs")).unwrap();
+        std::fs::write(dir.join("credentials.js"), "").unwrap();
+        std::fs::write(dir.join("codex"), "").unwrap();
+        let args = program_mounts(&[usr.as_path()], &dir.join("codex"), Some(&home), &[]).unwrap();
+        let s = |p: &Path| p.display().to_string();
+        let at = |w: &[String]| args.windows(w.len()).any(|x| x == w);
+        assert!(
+            at(&["--tmpfs".into(), s(&dir.join("credentials.py"))]),
+            "the folder credentials.py is not covered: {args:?}"
+        );
+        assert!(
+            at(&["--tmpfs".into(), s(&dir.join("store"))]),
+            "the folder the link credentials.rs leads to is not covered: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| *a == s(&dir.join("credentials.js"))),
+            "the source file credentials.js is covered: {args:?}"
         );
     }
 
