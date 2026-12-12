@@ -19,8 +19,6 @@
 //! through a chain of links, through a linked folder, with two links into one folder, and into a
 //! credential folder's descendants. Known failures are marked with their Issue and must still
 //! fail; one that no longer fails says its mark is to be dropped:
-//! - #2034: a `TOOLS` entry that is itself a link reopens its target folder;
-//! - #2044 (#1996 slice C): a credential-named file inside a `TOOLS` entry;
 //! - #2055: a credential-named file inside a folder the review reader or the acceptance run is
 //!   given, or a toolchain folder that is a link to one.
 //!
@@ -244,26 +242,31 @@ fn the_worker_read_scope_reaches_no_credential_place() {
     );
 }
 
-/// #2034: `~/.local/bin` -> `~/.cargo` reopens `~/.cargo`.
+/// #2034: `~/.local/bin` -> `~/.cargo` reopens `~/.cargo`, but since #2044 not the
+/// credential-named files inside it.
 #[test]
-fn known_2034_a_tools_entry_that_is_a_link_reopens_its_target() {
+fn a_tools_entry_that_is_a_link_reopens_no_credential_named_file_of_its_target() {
     let home = new_dir();
     touch(&home.join(".cargo/credentials.toml"));
     touch(&home.join(".cargo/bin/cargo"));
     link(&home, ".cargo", ".local/bin");
     let (lists, settings) = read_scope_lists(&home);
+    assert!(
+        credential_places(&home).contains(&home.join(".cargo/credentials.toml")),
+        ".cargo/credentials.toml is no credential place of the fixture"
+    );
     assert_reaches(
         "the worker read scope",
         &home,
         |p| lists.may_read(p),
-        &[(".cargo/credentials.toml", "#2034")],
+        &[],
         &settings,
     );
 }
 
-/// #2044: a credential-named file inside a `TOOLS` entry is reopened with it.
+/// #2044: a credential-named file inside a `TOOLS` entry stays refused.
 #[test]
-fn known_2044_a_credential_inside_a_tools_entry_is_reopened() {
+fn a_credential_inside_a_tools_entry_stays_refused() {
     let home = new_dir();
     for f in [
         ".cargo/bin/cargo",
@@ -274,14 +277,18 @@ fn known_2044_a_credential_inside_a_tools_entry_is_reopened() {
         touch(&home.join(f));
     }
     let (lists, settings) = read_scope_lists(&home);
+    let places = credential_places(&home);
+    for rel in [".cargo/bin/credentials.toml", ".nvm/x/.npmrc"] {
+        assert!(
+            places.contains(&home.join(rel)),
+            "{rel} is no credential place of the fixture: {places:?}"
+        );
+    }
     assert_reaches(
         "the worker read scope",
         &home,
         |p| lists.may_read(p),
-        &[
-            (".cargo/bin/credentials.toml", "#2044"),
-            (".nvm/x/.npmrc", "#2044"),
-        ],
+        &[],
         &settings,
     );
 }
