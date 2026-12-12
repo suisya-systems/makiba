@@ -604,6 +604,16 @@ impl Launch {
             &settings_file(&self.settings, row.task.as_deref(), &row.role, &row.spawn),
             agent_role,
         );
+        // Every agent is denied the private places (Issue 1999): here, so that a launch prepared
+        // before they were added, by an older `makibad`, is denied them too.
+        if let Err(e) = agents::deny_private_places(&settings_file(
+            &self.settings,
+            row.task.as_deref(),
+            &row.role,
+            &row.spawn,
+        )) {
+            return Outcome::Down(format!("the settings' private places: {e}"));
+        }
         // What the person's own settings open for writing is denied to the secretary (Issue 1085):
         // here, not when the launch is prepared, so that the configuration folder read is the one
         // `spec` gives it, also by a `makibad` started in between.

@@ -16,7 +16,10 @@
 //! - A wide exclusion (`git *`) also asks about commands that would have stayed in the sandbox.
 //!   Not measured: an entry with parentheses, and `*`, whose rule is a bare `Bash` rule.
 //! - Managed settings and the settings that loosen the sandbox in other ways
-//!   (`enableWeakerNestedSandbox`, Unix sockets, `allowRead`) are not touched.
+//!   (`enableWeakerNestedSandbox`, Unix sockets, `allowRead`) are not touched, but for one case:
+//!   a read grant of the person's settings that names one of the places every agent is denied, or
+//!   a path inside one, refuses the launch (Issue 1999). A read grant in managed settings or in a
+//!   project's settings file is not read.
 
 use crate::hooks::worker_boundary::resolve;
 use serde_json::{Value, json};
@@ -43,6 +46,7 @@ pub fn deny(path: &Path, config: &Path, home: &Path, cwd: &Path) -> io::Result<(
             serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()
         })
         .unwrap_or_default();
+    reopened(&person, config, home)?;
     // Where the secretary writes (as prepared), and where every command does.
     let kept: Vec<PathBuf> = strings(&settings, "/sandbox/filesystem/allowWrite")
         .map(Path::new)
@@ -88,6 +92,52 @@ pub fn deny(path: &Path, config: &Path, home: &Path, cwd: &Path) -> io::Result<(
     let new = path.with_extension("json.new");
     std::fs::write(&new, format!("{settings}\n"))?;
     std::fs::rename(&new, path)
+}
+
+/// Refuse when a read grant of `person` names one of the places every agent is denied, or a path
+/// inside one (Issue 1999): Claude Code reads `allowRead` as re-allowing reading inside a
+/// `denyRead`, and lists merge across settings sources, so no entry of ours can take it back. A
+/// grant above a place (`/`, `~`) is left: a narrower `denyRead` stays inside a broader
+/// `allowRead` (Claude Code's settings reference). An entry is read as `allowWrite` entries are.
+fn reopened(person: &Value, config: &Path, home: &Path) -> io::Result<()> {
+    let top = Path::new("/");
+    for entry in strings(person, "/sandbox/filesystem/allowRead") {
+        let opened = places(entry.trim(), home, top, config);
+        for place in super::PRIVATE_PLACES {
+            let at = match place.strip_prefix("~/") {
+                Some(rest) => home.join(rest),
+                None => PathBuf::from(place),
+            };
+            let at = [resolve(&at), at];
+            if opened.iter().any(|g| at.iter().any(|p| may_lie_in(g, p))) {
+                return Err(io::Error::other(format!(
+                    "the person's settings at {} re-allow reading {entry}, which meets {place}, denied to every agent (Issue 1999); remove that entry from sandbox.filesystem.allowRead",
+                    config.join("settings.json").display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether the place `grant`, which may be a pattern, can be `place` or lie inside it: no when it
+/// is shallower, or when one of its names cannot be the same.
+fn may_lie_in(grant: &Path, place: &Path) -> bool {
+    let g: Vec<_> = grant.components().collect();
+    for (i, p) in place.components().enumerate() {
+        let Some(g) = g.get(i) else { return false };
+        let (g, p) = (
+            g.as_os_str().to_string_lossy(),
+            p.as_os_str().to_string_lossy(),
+        );
+        if g.contains("**") {
+            return true;
+        }
+        if g != p && !may_name(&g, &p) {
+            return false;
+        }
+    }
+    true
 }
 
 /// The strings of the list at `pointer`, without what is not a string.
