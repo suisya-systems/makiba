@@ -468,9 +468,27 @@ pub fn read_fields(c: &rusqlite::Connection, task: &str, status: &str) -> rusqli
             .optional()?;
         if let Some((payload, at)) = woken {
             let p: Value = serde_json::from_str(&payload).unwrap_or_default();
+            // Issue 1973: resuming is a run `suspended` whose newest launch is still under way,
+            // from the unpark's relaunch on (a retry after a failed resume counts), with no launch
+            // from then on failed by `makiba down` or a core restart: that run awaits a restart.
+            // A launch that finished stays as it is, so it is not under way.
+            let resuming: bool = status == "suspended"
+                && c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM run_launch l JOIN runs r ON r.id = l.run_id
+                       JOIN run_launch u ON u.run_id = r.id AND u.spawn_id = ?2
+                       WHERE r.task_id = ?1
+                         AND l.stage IN ('worktree_ready', 'settings_ready', 'launched', 'dialog_passed')
+                         AND l.id = (SELECT max(id) FROM run_launch WHERE run_id = r.id)
+                         AND NOT EXISTS (SELECT 1 FROM run_launch f
+                                         WHERE f.run_id = r.id AND f.id >= u.id AND f.stage = 'failed'
+                                           AND f.failed_reason IN ('makiba down', 'the core restarted')))",
+                    rusqlite::params![task, p["spawn_id"].as_str().unwrap_or_default()],
+                    |r| r.get(0),
+                )?;
             out.insert(
                 "unparked".into(),
-                json!({"reason": p["reason"], "detail": p["detail"], "at": at}),
+                json!({"reason": p["reason"], "detail": p["detail"], "at": at,
+                       "resuming": resuming}),
             );
         }
     }
