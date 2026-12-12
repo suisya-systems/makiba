@@ -10787,23 +10787,64 @@ fn merge_check(w: &StateWriter, repo: &str, pr: i64) -> Result<String, DoorError
             "wait for the update's notice and the new head's notices",
         ));
     }
-    if let Some(head) = super::prwatch::newest_head(w.conn(), &task).map_err(internal)?
-        && let Some(r) =
-            super::prwatch::newest_readiness(w.conn(), repo, pr, &head).map_err(internal)?
-        && matches!(r.verdict.as_str(), "update" | "hold")
-    {
-        return Err(refuse(
-            ErrorKind::Conflict,
-            format!(
-                "{repo}#{pr} at {} is not ready for the queue (makibad's queue_readiness {}: {}); nothing was judged or sent",
-                &head[..head.len().min(7)],
-                r.id,
-                r.reason.as_deref().unwrap_or("update")
-            ),
-            "wait for its update and the new head's notices; a conflict the update could not resolve goes to the worker",
-        ));
+    if let Some((_, u)) = readiness_refusal(w.conn(), repo, pr, &task).map_err(internal)? {
+        return Err(u.refusal);
     }
     Ok(task)
+}
+
+/// `merge_check`'s readiness rule for `repo#pr` followed by `task`: the run's newest head, when its
+/// newest `queue_readiness` is `update` or `hold`, with that record and the refusal it makes.
+/// Issue 2042: `refuse_request` reads it again to record such a refusal as `refuse_unready` does.
+fn readiness_refusal(
+    c: &Connection,
+    repo: &str,
+    pr: i64,
+    task: &str,
+) -> crate::db::Result<Option<(String, Unready)>> {
+    let Some(head) = super::prwatch::newest_head(c, task)? else {
+        return Ok(None);
+    };
+    let Some(r) = super::prwatch::newest_readiness(c, repo, pr, &head)? else {
+        return Ok(None);
+    };
+    if !matches!(r.verdict.as_str(), "update" | "hold") {
+        return Ok(None);
+    }
+    let refusal = refuse(
+        ErrorKind::Conflict,
+        format!(
+            "{repo}#{pr} at {} is not ready for the queue (makibad's queue_readiness {}: {}); nothing was judged or sent",
+            &head[..head.len().min(7)],
+            r.id,
+            r.reason.as_deref().unwrap_or("update")
+        ),
+        "wait for its update and the new head's notices; a conflict the update could not resolve goes to the worker",
+    );
+    let u = Unready {
+        readiness: Some(r.id),
+        verdict: Some(r.verdict),
+        refusal,
+    };
+    Ok(Some((head, u)))
+}
+
+/// Issue 2042: whether `e` is `merge_check`'s readiness refusal of `repo#pr`, read again as
+/// `merge_check` reads it (the run it finds, its newest head): that run's task, the head and the
+/// record. `None` when it is another refusal, or the record changed since.
+fn readiness_refused(
+    c: &Connection,
+    repo: &str,
+    pr: i64,
+    e: &DoorError,
+) -> Option<(String, String, Unready)> {
+    let task = super::prwatch::followed(c, None)
+        .ok()?
+        .into_iter()
+        .find(|f| f.pr == pr && f.repo.eq_ignore_ascii_case(repo))?
+        .task;
+    let (head, u) = readiness_refusal(c, repo, pr, &task).ok()??;
+    (u.refusal == *e).then_some((task, head, u))
 }
 
 /// Issue 1976: a hold that stands on a pull request, and the refusal of a merge it makes.
@@ -10891,7 +10932,9 @@ fn hold_stands(c: &Connection, repo: &str, pr: i64) -> crate::db::Result<Option<
 /// Issue 1976: record the refusal `e` of a merge request (not makibad's own) and, when it is a
 /// hold's, a `merge_request_held` that names its command, in one transaction: such a command is
 /// not the head's merge request for makibad (`auto_merge::requested`, `again_due`), so makibad
-/// asks for the head after the lift.
+/// asks for the head after the lift. Issue 2042: when it is `merge_check`'s readiness refusal (an
+/// `update` or `hold` verdict), it is recorded by `refuse_unready`, so makibad asks for the head
+/// once it is told ready.
 fn refuse_request(
     w: &StateWriter,
     actor: &str,
@@ -10905,6 +10948,9 @@ fn refuse_request(
     let held = match hold_stands(w.conn(), repo, pr) {
         Ok(Some(h)) if h.refusal == e => h,
         _ => {
+            if let Some((task, head, u)) = readiness_refused(w.conn(), repo, pr, &e) {
+                return refuse_unready(w, actor, args, idem, &task, (repo, pr, &head), u);
+            }
             let _ = record(w, actor, "merge", args, idem, &r);
             return r;
         }

@@ -115,7 +115,8 @@ pub(super) struct Again {
 }
 
 /// Issue 1805: the newest merge request of `head` of `repo#pr`, anyone's (but one refused for a
-/// hold, Issue 1976, or for a head never told ready, Issue 2021), when it could not be
+/// hold, Issue 1976, for a head never told ready, Issue 2021, or for an `update` or `hold`
+/// readiness, Issue 2042), when it could not be
 /// run (the gate answered `unavailable` with no pending entry, or its act ended `merge_unknown`
 /// with the pull request open), no merge act of the head came after it and makibad has not asked
 /// again after it.
@@ -378,14 +379,16 @@ pub(super) fn old_hold(
 }
 
 /// The merge request command `m` was refused for a hold (Issue 1976, a `merge_request_held` names
-/// it) or for a head never told ready (Issue 2021, a `merge_request_unready` names it): it is not
-/// the head's request, so makibad asks for the head after the lift, or once it is told ready.
+/// it), or for a head never told ready (Issue 2021) or whose readiness is `update` or `hold` (Issue
+/// 2042), a `merge_request_unready` naming it: it is not the head's request, so makibad asks for
+/// the head after the lift, or once it is told ready.
 const NOT_COUNTED: &str = "EXISTS (SELECT 1 FROM events h
                       WHERE h.kind IN ('merge_request_held', 'merge_request_unready')
                       AND json_extract(h.payload_json, '$.command_id') = m.id)";
 
 /// Whether a merge request for `head` of `repo#pr` was made, by anyone (makibad included), but a
-/// request refused for a hold (Issue 1976) or for a head never told ready (Issue 2021).
+/// request refused for a hold (Issue 1976), for a head never told ready (Issue 2021) or for an
+/// `update` or `hold` readiness (Issue 2042).
 fn requested(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<bool> {
     Ok(c.query_row(
         &format!(
