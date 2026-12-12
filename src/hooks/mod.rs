@@ -35,6 +35,7 @@ pub mod premise_check;
 pub mod re;
 pub mod refusal_record;
 pub mod secretary_boundary;
+pub mod secretary_reads;
 pub mod shell;
 pub mod test_commit;
 pub mod words;
@@ -171,7 +172,7 @@ const HOOKS: &[(&str, Hook, &[crate::lines::Id])] = &[
     (
         "secretary-boundary",
         secretary_boundary::check,
-        &[crate::lines::L_K5],
+        &[crate::lines::L_K5, crate::lines::S_24],
     ),
     (
         "deny-foreground-subagent",

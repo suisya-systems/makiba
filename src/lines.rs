@@ -136,6 +136,7 @@ ids! {
     S_21 = Step 21,
     S_22 = Step 22,
     S_23 = Step 23,
+    S_24 = Step 24,
     S_25 = Step 25,
 }
 
@@ -1511,6 +1512,29 @@ pub const ENTRIES: &[Entry] = &[
                 func: Some(
                     "an_older_design_allowance_past_three_counts_only_with_the_persons_word",
                 ),
+            },
+        ],
+    },
+    Entry {
+        id: S_24,
+        statement: "The secretary reads only the registered projects' clones, makiba's own places and the paths the person named; outside them its Read, Grep and Glob are refused.",
+        holders: &[
+            Holder::Hook("secretary-boundary"),
+            Holder::Settings {
+                file: "roles/secretary/settings.json",
+                entry: "hook secretary-boundary",
+            },
+            Holder::Test {
+                file: "tests/secretary_reads_2011.rs",
+                func: Some("a_read_outside_every_place_is_refused"),
+            },
+            Holder::Test {
+                file: "tests/secretary_reads_2011.rs",
+                func: Some("each_place_the_secretary_owns_is_read"),
+            },
+            Holder::Test {
+                file: "tests/secretary_reads_2011.rs",
+                func: Some("a_path_the_person_named_is_read_and_the_secretary_cannot_name_one"),
             },
         ],
     },

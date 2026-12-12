@@ -75,12 +75,6 @@ pub const TOOLS: &[&str] = &[
     "bin",
 ];
 
-/// Folders of tool links: the target of each link in them is reopened too.
-const LINK_DIRS: [&str; 2] = [".local/bin", "bin"];
-
-/// Folders too wide to reopen for one link's sake: the link's target file alone is.
-const TOO_WIDE: [&str; 5] = ["", ".local", ".local/share", ".local/state", ".config"];
-
 /// Why a Claude Code that printed `text` for `claude --version` is older than `FLOOR`, or cannot
 /// be read; `None` at or above it.
 pub fn floor_refusal(text: &str) -> Option<String> {
@@ -150,9 +144,9 @@ pub fn expand(spelling: &str, home: &Path, base: &Path) -> PathBuf {
     resolve(&path)
 }
 
-/// The build-tool places of `TOOLS` present under `home`, and the target of each link in
-/// `LINK_DIRS` that lies under `home` (a folder alone; a file's folder, or the file alone when that
-/// folder is too wide), resolved.
+/// The build-tool places of `TOOLS` present under `home`, resolved. A link in `~/bin` or
+/// `~/.local/bin` reopens nothing more (Issue 2025): a tool whose link points outside the `TOOLS`
+/// entries reads nothing there until it is granted explicitly (Issue 1996).
 pub fn tools(home: &Path) -> Vec<PathBuf> {
     let home = resolve(home);
     let mut out: Vec<PathBuf> = Vec::new();
@@ -165,34 +159,6 @@ pub fn tools(home: &Path) -> Vec<PathBuf> {
         let p = home.join(t);
         if std::fs::symlink_metadata(&p).is_ok() {
             add(resolve(&p));
-        }
-    }
-    for d in LINK_DIRS {
-        let Ok(entries) = std::fs::read_dir(home.join(d)) else {
-            continue;
-        };
-        for e in entries.flatten() {
-            if !e.file_type().is_ok_and(|t| t.is_symlink()) {
-                continue;
-            }
-            let target = resolve(&e.path());
-            if !target.starts_with(&home) || !target.exists() {
-                continue;
-            }
-            // A link to a folder reopens that folder, never its siblings.
-            if target.is_dir() {
-                add(target);
-                continue;
-            }
-            let Some(parent) = target.parent() else {
-                continue;
-            };
-            let rel = parent.strip_prefix(&home).unwrap_or(parent);
-            if TOO_WIDE.iter().any(|w| rel == Path::new(w)) {
-                add(target.clone());
-            } else {
-                add(parent.to_path_buf());
-            }
         }
     }
     out
@@ -283,6 +249,19 @@ impl Lists {
             .collect();
         Lists {
             allow: list("allowRead"),
+            specific,
+            deny,
+        }
+    }
+
+    /// Lists that close everything but `allow` (Issue 2011, the secretary's reads): `specific`
+    /// are the places never read even inside `allow`, and the root `/` is the broad deny, so a
+    /// path under no `allow` entry is never read.
+    pub fn new(allow: Vec<PathBuf>, specific: Vec<PathBuf>) -> Lists {
+        let mut deny = specific.clone();
+        deny.push(PathBuf::from("/"));
+        Lists {
+            allow,
             specific,
             deny,
         }
