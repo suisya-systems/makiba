@@ -97,6 +97,7 @@ pub const EVENT_KINDS_NEW: &[&str] = &[
     "setup_applied",
     "release_read",
     "secretary_turn_read",
+    "crosscheck_ended",
 ];
 
 /// Event kinds spec section 10 names in its prose and keeps out of the folder `spec/events/`
@@ -394,6 +395,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.via",
     "$.waiting",
     "$.waits_for",
+    "$.waits_on",
     "$.waits_tasks",
     "$.watch_id",
     "$.why",

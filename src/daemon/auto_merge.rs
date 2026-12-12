@@ -8,7 +8,8 @@
 //! (`merge` action `hold`), recorded before the head is ready, keeps it from being asked until it
 //! is lifted. Nor is one asked for while a push of its branch waits for the order of skills and
 //! roles (Issue 1867), or is accepted and may still come to (Issue 1876, `serial::push_held`): it
-//! is asked once that push has ended.
+//! is asked once that push has ended. Nor while the check of the other open tasks' declared tests
+//! on the tree the head would land has not ended (Issue 2078, `crosscheck::pending`).
 //!
 //! A head whose request was refused for a merge-order wait that passes by itself (Issue 1663: the
 //! `acceptance_gate` record's `merge_order.waits`) is asked for again once none of the pull
@@ -921,6 +922,11 @@ impl AutoMerge {
             // Issue 1867: here and not in `judge_in`, so the head still counts as one makibad
             // will ask for, and the "can be queued" notice stays one that wakes nobody.
             if super::serial::push_held(w.conn(), &wt.task)? {
+                continue;
+            }
+            // Issue 2078: nor while the check of the other open tasks' declared tests on the tree
+            // this head would land has not ended (`crosscheck::pending`).
+            if super::crosscheck::pending(w.conn(), &wt.task, &f.repo, f.pr, &head)? {
                 continue;
             }
             let mut auto = if approvable {

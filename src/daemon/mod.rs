@@ -16,6 +16,7 @@ pub mod belt;
 mod call;
 mod close;
 pub(crate) mod crash;
+pub mod crosscheck;
 pub mod curator;
 pub mod delivery;
 pub mod design_approval;
@@ -581,6 +582,8 @@ fn serve_until(
     let mut prwatch = prwatch::PrWatch::from_env();
     let mut belt = belt::Belt::from_env(Places::from_env(dir).repos);
     let mut landing = landing::Landing::from_env(Places::from_env(dir).repos);
+    // Issue 2078: the other open tasks' declared tests on the tree a waiting head would land.
+    let mut crosscheck = crosscheck::Crosscheck::new(Places::from_env(dir));
     let mut behind = behind::Behind::from_env(Places::from_env(dir).repos);
     // Issue 1588: the newest release, which the screen names before the person updates.
     let mut release = release::Release::from_env(can_upgrade());
@@ -802,6 +805,11 @@ fn serve_until(
             clock.time("landing", || {
                 if let Err(e) = landing.pass(&w) {
                     eprintln!("makibad: landing: {e}");
+                }
+            });
+            clock.time("crosscheck", || {
+                if let Err(e) = crosscheck.pass(&w) {
+                    eprintln!("makibad: crosscheck: {e}");
                 }
             });
             // Issue 1792: the landing record of an approved skill candidate's pull request.

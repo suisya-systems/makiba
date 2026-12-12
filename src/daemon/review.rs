@@ -38,6 +38,7 @@ use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// The design review's rounds per task without anyone asked (Issue 1651).
@@ -607,10 +608,24 @@ pub(super) struct Ran {
     pub(super) timed_out: bool,
     /// Issue 2001: the child's exit status, `None` when it was killed or ended by a signal.
     pub(super) code: Option<i32>,
+    /// Issue 2078: the run was ended because its caller's flag was set, not by its bound.
+    pub(super) cancelled: bool,
 }
 
 /// Run `c` with `input` on standard input, stopped after `bound`.
-pub(super) fn bounded(mut c: Command, input: Option<&str>, bound: Duration) -> Result<Ran, String> {
+pub(super) fn bounded(c: Command, input: Option<&str>, bound: Duration) -> Result<Ran, String> {
+    bounded_until(c, input, bound, &AtomicBool::new(false))
+}
+
+/// `bounded`, also stopped as soon as `cancel` is set (Issue 2078: a pass's thread at makibad's
+/// stop): the child's process group is killed as at the bound, and the wait for its output ends at
+/// once with what it has, so a descendant outside the group that keeps a pipe open holds nothing.
+pub(super) fn bounded_until(
+    mut c: Command,
+    input: Option<&str>,
+    bound: Duration,
+    cancel: &AtomicBool,
+) -> Result<Ran, String> {
     c.stdin(if input.is_some() {
         Stdio::piped()
     } else {
@@ -653,14 +668,16 @@ pub(super) fn bounded(mut c: Command, input: Option<&str>, bound: Duration) -> R
             .map(|o| Box::new(o) as Box<dyn Read + Send>),
     );
     let until = Instant::now() + bound;
+    let mut cancelled = false;
     let (status, timed_out) = loop {
         match child.try_wait().map_err(|e| e.to_string())? {
             Some(s) => break (Some(s), false),
-            None if Instant::now() >= until => {
+            None if Instant::now() >= until || cancel.load(Ordering::SeqCst) => {
+                cancelled = Instant::now() < until;
                 // SAFETY: a signal to the process group this function made for the child.
                 unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
                 let _ = child.wait();
-                break (None, true);
+                break (None, !cancelled);
             }
             None => std::thread::sleep(Duration::from_millis(50)),
         }
@@ -669,15 +686,31 @@ pub(super) fn bounded(mut c: Command, input: Option<&str>, bound: Duration) -> R
     // SAFETY: as above; the group is gone or holds only the reader's descendants.
     unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
     let rest = |rx: std::sync::mpsc::Receiver<String>| {
-        rx.recv_timeout(until.saturating_duration_since(Instant::now()) + Duration::from_secs(5))
-            .unwrap_or_default()
+        let end = until.max(Instant::now()) + Duration::from_secs(5);
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return rx.try_recv().unwrap_or_default();
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return String::new();
+            }
+            match rx.recv_timeout(left.min(Duration::from_millis(50))) {
+                Ok(s) => return s,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return String::new(),
+            }
+        }
     };
+    let out = rest(out);
+    let err = rest(err);
     Ok(Ran {
         ok: status.is_some_and(|s| s.success()),
-        out: rest(out),
-        err: rest(err),
+        out,
+        err,
         timed_out,
         code: status.and_then(|s| s.code()),
+        cancelled: cancelled || cancel.load(Ordering::SeqCst),
     })
 }
 

@@ -79,7 +79,7 @@ const MATCHED_TOLD: usize = 10;
 const OPEN: &str = "('queued', 'in_use', 'review', 'suspended', 'parked')";
 
 /// A candidate run: task, repository, pull request, newest recorded head.
-type Candidate = (String, String, i64, String);
+pub(super) type Candidate = (String, String, i64, String);
 
 /// A scan due: the project and its newest merge.
 #[derive(Clone)]
@@ -297,7 +297,16 @@ fn due(w: &StateWriter) -> Result<Vec<Due>> {
 /// The open runs of `project` other than `task`'s with a current pull request and a recorded
 /// head.
 fn candidates(w: &StateWriter, project: i64, task: &str) -> Result<Vec<Candidate>> {
-    let mut q = w.conn().prepare(&format!(
+    candidates_in(w.conn(), project, task)
+}
+
+/// `candidates` on a connection (Issue 2078: the crosscheck's readers, the door's among them).
+pub(super) fn candidates_in(
+    c: &rusqlite::Connection,
+    project: i64,
+    task: &str,
+) -> Result<Vec<Candidate>> {
+    let mut q = c.prepare(&format!(
         "SELECT r.task_id, {repo}, {pr},
                 (SELECT json_extract(h.payload_json, '$.head_oid') FROM events h
                  WHERE h.run_id = r.id AND h.kind IN ('pr_opened', 'fix_pushed')
@@ -465,7 +474,7 @@ fn short(s: &str) -> &str {
 }
 
 /// Whether the candidate's run is still open on the same pull request.
-fn still(w: &StateWriter, run: &Candidate) -> Result<bool> {
+pub(super) fn still(w: &StateWriter, run: &Candidate) -> Result<bool> {
     let n: i64 = w.conn().query_row(
         &format!(
             "SELECT count(*) FROM runs r WHERE r.task_id = ?1 AND r.status IN {OPEN}
