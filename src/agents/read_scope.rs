@@ -240,9 +240,10 @@ fn patterned(p: &Path) -> bool {
 /// to `hits` (Issue 2044): an entry named as a credential (`credential_named`; a regular file not
 /// a `stray_source`), and a link so named, whatever its extension, with the place it really leads
 /// to, wherever that lies.
-/// Links are not followed further. A credential-named folder is still read, for the
-/// credential-named links inside it. `Err` when a folder or an entry's type cannot be read, or
-/// more than `cap` entries are seen. A place that is no folder is not read.
+/// Links are not followed further. A credential-named folder is still read, for the links inside
+/// it: each of them, whatever its name, closes the place it leads to too. `Err` when a folder or
+/// an entry's type cannot be read, or more than `cap` entries are seen. A place that is no folder
+/// is not read.
 fn credential_hits(entry: &Path, cap: usize, hits: &mut Vec<PathBuf>) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(entry)
         .map_err(|e| format!("{} cannot be read: {e}", entry.display()))?;
@@ -271,8 +272,9 @@ fn credential_hits(entry: &Path, cap: usize, hits: &mut Vec<PathBuf>) -> Result<
             let named = credential_named(&name);
             if kind.is_symlink() {
                 // No source exception: a link's target may be a folder or a store, whatever the
-                // link's name says.
-                if named {
+                // link's name says. Inside a credential-named folder every link is a credential,
+                // as `review::credential_entries` reads it (Issue 2044, diff review round 2).
+                if named || inside {
                     if let Ok(real) = std::fs::canonicalize(&path) {
                         hits.push(real);
                     }
