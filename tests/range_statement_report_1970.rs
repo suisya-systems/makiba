@@ -23,6 +23,15 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
+/// The Japanese text this test feeds in and expects, from the fixture the language check allows.
+fn ja(key: &str) -> String {
+    include_str!("fixtures/i18n/range_report_1970.tsv")
+        .lines()
+        .find_map(|l| l.split_once('\t').filter(|(k, _)| *k == key))
+        .map(|(_, v)| v.replace("\\n", "\n"))
+        .unwrap_or_else(|| panic!("no fixture line {key}"))
+}
+
 struct Org {
     _tmp: tempfile::TempDir,
     root: PathBuf,
@@ -206,16 +215,16 @@ fn a_proposed_range_returns_its_statement() {
     org.candidate(id, read, 0, 1, "Title one", true);
     org.candidate(id, read, 1, 2, "Title two", true);
     org.candidate(id, read, 2, 3, "Title three", false);
-    org.words(1, "Title one", "一行目\n二行目\n  三行目");
+    org.words(1, "Title one", &ja("words.multi"));
     // Words written for another title are not used.
-    org.words(2, "An older title", "古い");
+    org.words(2, "An older title", &ja("words.old"));
 
     let r = org.status(id);
     assert_eq!(r["statement"]["language"], json!("ja"), "{r}");
     assert_eq!(
         r["statement"]["lines"],
         json!([
-            {"issue": 1, "text": "一行目 二行目 三行目", "from": "words"},
+            {"issue": 1, "text": ja("words.multi.one"), "from": "words"},
             {"issue": 2, "text": "Title two", "from": "title"},
         ]),
         "{r}"
@@ -247,7 +256,7 @@ fn busy(org: &Org) -> i64 {
     ] {
         org.candidate(id, read, pos, issue, title, admitted);
     }
-    org.words(1, "Landed", "できることが一つ増えました");
+    org.words(1, "Landed", &ja("words.landed"));
     org.run(id, 1, "t1", "completed");
     org.task_event(
         "t1",
@@ -306,7 +315,7 @@ fn an_ended_range_returns_its_report() {
     assert!(report["at"].is_string(), "{r}");
     assert_eq!(
         report["landed"],
-        json!([{"issue": 1, "pr": 11, "text": "できることが一つ増えました"}]),
+        json!([{"issue": 1, "pr": 11, "text": ja("words.landed")}]),
         "{r}"
     );
     let unlanded: Vec<(i64, String, String)> = report["unlanded"]
@@ -329,19 +338,13 @@ fn an_ended_range_returns_its_report() {
             .unwrap()
     };
     assert_eq!(unlanded.len(), 5, "{unlanded:?}");
-    assert_eq!(why(2), "変更がプロジェクトに届かないまま終わりました");
-    assert_eq!(why(3), "完了する前に見送られました");
-    assert_eq!(
-        why(4),
-        "範囲が止まった時点では変更がまだ入っていませんでした"
-    );
-    assert_eq!(why(6), "範囲が止まるまでに着手されませんでした");
-    assert_eq!(why(7), "この範囲からは外されていました");
+    assert_eq!(why(2), ja("why.closed"));
+    assert_eq!(why(3), ja("why.skipped"));
+    assert_eq!(why(4), ja("why.running"));
+    assert_eq!(why(6), ja("why.not_started"));
+    assert_eq!(why(7), ja("why.left_out"));
     assert_eq!(texts(&report["waiting"]), vec![(5, "Waiting".to_string())]);
-    assert_eq!(
-        report["waiting"][0]["ask"],
-        json!("あなたの答えを待っています")
-    );
+    assert_eq!(report["waiting"][0]["ask"], json!(ja("ask")));
     assert_eq!(
         org.count("SELECT count(*) FROM events WHERE kind = 'range_reported'"),
         1
@@ -354,8 +357,8 @@ fn an_ended_range_returns_its_report() {
         .filter(|b| b.contains(&format!("Range {id} of project p ended")))
         .collect();
     assert_eq!(told.len(), 1, "{told:?}");
-    assert!(told[0].contains("範囲の報告"), "{told:?}");
-    assert!(told[0].contains("できることが一つ増えました"), "{told:?}");
+    assert!(told[0].contains(&ja("report")), "{told:?}");
+    assert!(told[0].contains(&ja("words.landed")), "{told:?}");
     assert_eq!(
         org.count("SELECT count(*) FROM pending WHERE kind != 'question'"),
         0
@@ -433,7 +436,7 @@ fn the_approval_preview_prints_the_statement() {
     let id = org.range("proposed");
     let read = org.read(id);
     org.candidate(id, read, 0, 1, "Title one", true);
-    org.words(1, "Title one", "できることが増えます");
+    org.words(1, "Title one", &ja("words.preview"));
     let root = &org.root;
     let out = Command::new(env!("CARGO_BIN_EXE_makiba"))
         .env("HOME", root.join("home"))
@@ -453,6 +456,10 @@ fn the_approval_preview_prints_the_statement() {
         .iter()
         .position(|l| *l == "What running it changes:")
         .unwrap_or_else(|| panic!("no statement in:\n{stdout}"));
-    assert_eq!(lines[at + 1], "  - できることが増えます", "{stdout}");
+    assert_eq!(
+        lines[at + 1],
+        format!("  - {}", ja("words.preview")),
+        "{stdout}"
+    );
     assert!(lines.iter().any(|l| l.starts_with("Takes:")), "{stdout}");
 }
