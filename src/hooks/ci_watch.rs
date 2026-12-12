@@ -177,11 +177,14 @@ fn refused_command(
         })
     };
     if SHELLS.iter().any(|s| words::names(program, s)) {
-        return match shell_mode(&vals[1..]) {
-            Shell::Body(body) => refused(body, depth + 1, looping),
-            Shell::Stdin => from_stdin(),
-            Shell::Script => None,
-        };
+        // Both readings of an option cluster holding `o` or `O`: refused if either finds a wait.
+        return [false, true].into_iter().find_map(|attached| {
+            match shell_mode(&vals[1..], attached) {
+                Shell::Body(body) => refused(body, depth + 1, looping),
+                Shell::Stdin => from_stdin(),
+                Shell::Script => None,
+            }
+        });
     }
     if matches!(program, "source" | ".") && matches!(vals.get(1), Some(&"/dev/stdin" | &"-")) {
         return from_stdin();
@@ -205,10 +208,13 @@ fn refused_command(
     refused_command(&inner, text, looping, depth)
 }
 
-/// `sleep`'s arguments are one plain number of at most `LONGEST_SLEEP` seconds.
+/// `sleep`'s arguments are one plain number of at most `LONGEST_SLEEP` seconds, or none (sleep
+/// with no operand fails at once; `command -v sleep` reaches here as a bare `sleep` too).
 fn short_sleep(args: &[&str]) -> bool {
-    let [arg] = args else {
-        return false;
+    let arg = match args {
+        [] => return true,
+        [arg] => arg,
+        _ => return false,
     };
     let number = arg.strip_suffix('s').unwrap_or(arg);
     let plain = !number.is_empty()
@@ -230,8 +236,10 @@ enum Shell<'a> {
 }
 
 /// The shell's options walked: `--` or `-` ends them; in a cluster `c` marks `-c`, `s` marks
-/// `-s`, and each `o` or `O` takes the next word; `--rcfile` and `--init-file` take one.
-fn shell_mode<'a>(args: &[&'a str]) -> Shell<'a> {
+/// `-s`; `--rcfile` and `--init-file` take the next word. An `o` or `O` takes the next word
+/// (bash: `-oc errexit 'body'`); with `attached`, the rest of its cluster is its value when
+/// there is a rest (zsh: `-oerrexit -c 'body'`).
+fn shell_mode<'a>(args: &[&'a str], attached: bool) -> Shell<'a> {
     let (mut i, mut body, mut stdin) = (0, false, false);
     while let Some(&a) = args.get(i) {
         if a == "--" || a == "-" {
@@ -248,10 +256,12 @@ fn shell_mode<'a>(args: &[&'a str]) -> Shell<'a> {
         }
         if a.len() > 1 && (a.starts_with('-') || a.starts_with('+')) {
             let mut takes = 0;
-            for ch in a[1..].chars() {
+            let letters: Vec<char> = a[1..].chars().collect();
+            for (k, ch) in letters.iter().enumerate() {
                 match ch {
                     'c' => body = true,
                     's' => stdin = true,
+                    'o' | 'O' if attached && k + 1 < letters.len() => break,
                     'o' | 'O' => takes += 1,
                     _ => {}
                 }
@@ -349,10 +359,32 @@ mod tests {
         }
     }
 
+    /// The diff review of Issue 2020, round 2: an option value attached to its letter (zsh)
+    /// does not take the `-c` after it, and a name looked up is not a sleep.
+    #[test]
+    fn an_attached_option_value_does_not_hide_a_body_and_a_lookup_passes() {
+        for cmd in [
+            "zsh -oerrexit -c 'sleep 60'",
+            "bash -Oextglob -c 'gh run watch 1'",
+            "zsh -o errexit -c 'sleep 60'",
+            "bash -oc errexit 'sleep 600'",
+        ] {
+            assert!(refused(cmd, 0, false).is_some(), "not refused: {cmd:?}");
+        }
+        for cmd in [
+            "command -v sleep",
+            "command -V sleep",
+            "type sleep",
+            "zsh -oerrexit -c 'sleep 2'",
+        ] {
+            assert_eq!(refused(cmd, 0, false), None, "{cmd:?}");
+        }
+    }
+
     #[test]
     fn a_short_sleep_is_one_plain_number_of_at_most_five_seconds() {
-        for ok in [["2"], ["0.5"], ["5"], ["5s"], ["0"]] {
-            assert!(short_sleep(&ok), "{ok:?}");
+        for ok in [&["2"][..], &["0.5"], &["5"], &["5s"], &["0"], &[]] {
+            assert!(short_sleep(ok), "{ok:?}");
         }
         for no in [
             &["6"][..],
@@ -364,7 +396,6 @@ mod tests {
             &["1.2.3"],
             &["$N"],
             &["2", "2"],
-            &[],
             &["-1"],
             &["1e9"],
         ] {
@@ -374,20 +405,23 @@ mod tests {
 
     #[test]
     fn a_shells_options_are_walked_to_its_body_or_its_input() {
-        assert!(matches!(shell_mode(&["-c", "x"]), Shell::Body("x")));
-        assert!(matches!(shell_mode(&["-lc", "x"]), Shell::Body("x")));
+        let bash = |args: &[&'static str]| shell_mode(args, false);
+        assert!(matches!(bash(&["-c", "x"]), Shell::Body("x")));
+        assert!(matches!(bash(&["-lc", "x"]), Shell::Body("x")));
+        assert!(matches!(bash(&["-oc", "errexit", "x"]), Shell::Body("x")));
+        assert!(matches!(bash(&["-co", "errexit", "x"]), Shell::Body("x")));
+        assert!(matches!(bash(&[]), Shell::Stdin));
+        assert!(matches!(bash(&["-e"]), Shell::Stdin));
+        assert!(matches!(bash(&["-s", "--", "a"]), Shell::Stdin));
+        assert!(matches!(bash(&["wait.sh"]), Shell::Script));
+        assert!(matches!(bash(&["--", "wait.sh"]), Shell::Script));
+        // The attached reading: the rest of the cluster after `o` is its value.
+        let zsh = |args: &[&'static str]| shell_mode(args, true);
+        assert!(matches!(zsh(&["-oerrexit", "-c", "x"]), Shell::Body("x")));
         assert!(matches!(
-            shell_mode(&["-oc", "errexit", "x"]),
+            zsh(&["-o", "errexit", "-c", "x"]),
             Shell::Body("x")
         ));
-        assert!(matches!(
-            shell_mode(&["-co", "errexit", "x"]),
-            Shell::Body("x")
-        ));
-        assert!(matches!(shell_mode(&[]), Shell::Stdin));
-        assert!(matches!(shell_mode(&["-e"]), Shell::Stdin));
-        assert!(matches!(shell_mode(&["-s", "--", "a"]), Shell::Stdin));
-        assert!(matches!(shell_mode(&["wait.sh"]), Shell::Script));
-        assert!(matches!(shell_mode(&["--", "wait.sh"]), Shell::Script));
+        assert!(matches!(zsh(&["-co", "errexit", "x"]), Shell::Body("x")));
     }
 }
