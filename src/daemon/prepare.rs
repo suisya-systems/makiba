@@ -529,8 +529,9 @@ impl Prepare {
                 start = run_repo::commit(&gitdir, &workplace, "HEAD");
             }
             super::crash::hold("worktree_ready");
+            // One transaction: the stage never moves without the record of the start.
             let n = w
-                .write(|| {
+                .transaction(|w| {
                     let n = w.conn().execute(
                         "UPDATE run_launch SET stage = 'worktree_ready'
                          WHERE id = ?1 AND stage = 'planned'",
@@ -555,7 +556,7 @@ impl Prepare {
                             ..Default::default()
                         })?;
                     }
-                    Ok::<_, crate::db::Error>(n)
+                    Ok(n)
                 })
                 .map_err(db)?;
             if n == 0 {
@@ -1124,6 +1125,81 @@ mod tests {
         assert_eq!(stage, "failed");
         assert!(why.contains("no git repository"), "{why}");
         assert!(!wt.exists());
+    }
+
+    /// Issue 2007, diff review round 5: the launch never moves to `worktree_ready` without the
+    /// record of where its work tree stands, which a start report is checked against.
+    #[test]
+    fn the_stage_does_not_move_without_the_record_of_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repos/p");
+        std::fs::create_dir_all(&repo).unwrap();
+        for a in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "m",
+            ],
+        ] {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(a)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        w.upsert_run(&RunUpsert {
+            task_id: "t",
+            project_slug: "p",
+            status: Some("queued"),
+            ..Default::default()
+        })
+        .unwrap();
+        let wt = dir.path().join("workers/p/t");
+        w.conn()
+            .execute(
+                "INSERT INTO run_launch (run_id, spawn_id, kind, agent, brief, worktree)
+                 VALUES ((SELECT id FROM runs WHERE task_id = 't'), 's', 'code', 'fake', 'b', ?1)",
+                [wt.to_string_lossy()],
+            )
+            .unwrap();
+        Dispatch::new(4).pass(&w).unwrap();
+        w.conn()
+            .execute_batch(
+                "CREATE TRIGGER no_record BEFORE INSERT ON events
+                 WHEN NEW.kind = 'run_worktree_made'
+                 BEGIN SELECT RAISE(ABORT, 'the test fails this insert'); END",
+            )
+            .unwrap();
+        let places = Places {
+            workers: dir.path().join("workers"),
+            docs: dir.path().join("docs"),
+            repos: dir.path().join("repos"),
+            settings: dir.path().join("settings"),
+            state_db: dir.path().join("state.db"),
+        };
+        Prepare::new(places, BaseDenies::default())
+            .pass(&w)
+            .unwrap();
+        let failed_at: String = w
+            .conn()
+            .query_row(
+                "SELECT json_extract(payload_json, '$.stage') FROM events
+                 WHERE kind = 'worker_spawn_failed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(failed_at, "planned");
     }
 
     /// A destination that is not a worktree of the project is never taken for a prepared one.
