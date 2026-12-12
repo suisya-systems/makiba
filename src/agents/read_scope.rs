@@ -240,8 +240,10 @@ fn patterned(p: &Path) -> bool {
 /// to `hits` (Issue 2044): an entry named as a credential (`credential_named`; a regular file not
 /// a `stray_source`), and a link so named, whatever its extension, with the place it really leads
 /// to, wherever that lies.
-/// Links are not followed further. A credential-named folder is still read, for the links inside
-/// it: each of them, whatever its name, closes the place it leads to too. `Err` when a folder or
+/// A credential-named folder is still read, and so is a folder a credential link leads to, for
+/// the links inside them: each of them, whatever its name, is a credential link too (as
+/// `review::credential_entries` reads such a folder). Other links are not followed; a folder
+/// already read as a credential is not read again, so links in a loop end. `Err` when a folder or
 /// an entry's type cannot be read, or more than `cap` entries are seen. A place that is no folder
 /// is not read.
 fn credential_hits(entry: &Path, cap: usize, hits: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -251,6 +253,8 @@ fn credential_hits(entry: &Path, cap: usize, hits: &mut Vec<PathBuf>) -> Result<
         return Ok(());
     }
     let mut seen = 0usize;
+    // The folders read as a credential, by their real paths.
+    let mut read_as_credential: std::collections::HashSet<PathBuf> = Default::default();
     // Each folder to read, and whether it lies inside a credential-named folder.
     let mut folders = vec![(entry.to_path_buf(), false)];
     while let Some((dir, inside)) = folders.pop() {
@@ -276,6 +280,11 @@ fn credential_hits(entry: &Path, cap: usize, hits: &mut Vec<PathBuf>) -> Result<
                 // as `review::credential_entries` reads it (Issue 2044, diff review round 2).
                 if named || inside {
                     if let Ok(real) = std::fs::canonicalize(&path) {
+                        // A folder it leads to is read as a credential folder (diff review
+                        // round 3), once.
+                        if real.is_dir() && read_as_credential.insert(real.clone()) {
+                            folders.push((real.clone(), true));
+                        }
                         hits.push(real);
                     }
                     hits.push(path);
@@ -284,7 +293,11 @@ fn credential_hits(entry: &Path, cap: usize, hits: &mut Vec<PathBuf>) -> Result<
                 if named && !inside {
                     hits.push(path.clone());
                 }
-                folders.push((path, inside || named));
+                let credential = inside || named;
+                // A folder read as a credential already (through a link) is not read again.
+                if !credential || read_as_credential.insert(path.clone()) {
+                    folders.push((path, credential));
+                }
             } else if named && !inside && !(kind.is_file() && stray_source(&name)) {
                 hits.push(path);
             }
