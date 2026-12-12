@@ -1511,29 +1511,17 @@ fn in_scratch(
     ]
     .map(String::from)
     .to_vec();
-    // The system folders and bash's own, then the folders of git and python3 where they are
-    // installed elsewhere (a Python of its own with pytest in it).
+    // One mount plan (Issue 2066): the system folders once, bash's own folders, those of git and
+    // python3 where they are installed elsewhere (a Python of its own with pytest in it), the
+    // scratch folder read-write, and what is bound into it or beside it read-only (`extra`), with
+    // every denied place and credential-named entry masked where any of them shows it.
     let deny = super::review::denied(places, person.as_deref());
-    a.extend(super::review::program_mounts(
-        &super::review::SYSTEM.map(Path::new),
-        &bash,
-        person.as_deref(),
-        &deny,
-    )?);
+    let mut programs = vec![bash.clone()];
     for tool in ["git", "python3"] {
         if let Some(p) = super::review::resolve(Path::new(tool)) {
-            a.extend(super::review::program_mounts(
-                &super::review::SYSTEM.map(Path::new),
-                &p,
-                person.as_deref(),
-                &deny,
-            )?);
+            programs.push(p);
         }
     }
-    // The scratch folder read-write, then what is bound into it or beside it read-only. Each of
-    // those (`extra`) is masked as `program_mounts` masks its own: a denied place inside one is
-    // hidden at the place it shows, and one that lies inside a denied place is not given at all.
-    a.extend(["--bind".into(), s(scratch), s(scratch)]);
     let mut extra: Vec<(PathBuf, PathBuf)> = vec![];
     let ro = |extra: &mut Vec<(PathBuf, PathBuf)>, from: &Path, to: &Path| {
         if from.exists() {
@@ -1572,7 +1560,14 @@ fn in_scratch(
     if let Some(ub) = &user_base {
         ro(&mut extra, &ub.join("lib"), &ub.join("lib"));
     }
-    a.extend(masked_mounts(&extra, &deny));
+    a.extend(super::review::plan_mounts(&super::review::MountPlan {
+        system: &super::review::SYSTEM.map(Path::new),
+        programs: &programs,
+        home: person.as_deref(),
+        deny: &deny,
+        writable: Some(scratch),
+        extra: &extra,
+    })?);
     a.extend(["--chdir".into(), s(&repo), "--".into(), s(&bash)]);
     a.extend([
         s(&script),
@@ -1612,42 +1607,6 @@ fn in_scratch(
             boundary.display()
         )
     })
-}
-
-/// Issue 2001: bubblewrap's arguments for the read-only mounts `extra` (from, to) beside the
-/// system's: a mount whose source lies inside a denied place (its path or its real path) is left
-/// out; the others are bound, and after all of them every denied place inside one is hidden where
-/// it shows (`review::masks`, mapped from the source to the place it is bound at): a folder by an
-/// empty one, a file by /dev/null.
-fn masked_mounts(extra: &[(PathBuf, PathBuf)], deny: &[PathBuf]) -> Vec<String> {
-    let s = |p: &Path| p.to_string_lossy().into_owned();
-    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let kept: Vec<&(PathBuf, PathBuf)> = extra
-        .iter()
-        .filter(|(from, _)| {
-            !deny
-                .iter()
-                .any(|q| from.starts_with(q) || real(from).starts_with(real(q)))
-        })
-        .collect();
-    let mut a: Vec<String> = vec![];
-    for (from, to) in &kept {
-        a.extend(["--ro-bind".into(), s(from), s(to)]);
-    }
-    for (from, to) in &kept {
-        for q in super::review::masks(std::slice::from_ref(from), deny) {
-            let Ok(rel) = q.strip_prefix(from) else {
-                continue;
-            };
-            let at = to.join(rel);
-            match q.symlink_metadata() {
-                Ok(m) if m.is_dir() => a.extend(["--tmpfs".into(), s(&at)]),
-                Ok(_) => a.extend(["--ro-bind".into(), "/dev/null".into(), s(&at)]),
-                Err(_) => {}
-            }
-        }
-    }
-    a
 }
 
 /// The checker's path in a repository (`gate::CHECKER` is its built-in copy).
@@ -3707,13 +3666,18 @@ mod tests {
         let state = root.join("state");
         std::fs::create_dir_all(state.join("inside")).unwrap();
         let to = root.join("scratch/cargo/registry");
-        let a = masked_mounts(
-            &[
+        let a = super::super::review::plan_mounts(&super::super::review::MountPlan {
+            system: &[],
+            programs: &[],
+            home: None,
+            deny: &[cache.join("keys"), cache.join("token"), state.clone()],
+            writable: None,
+            extra: &[
                 (cache.clone(), to.clone()),
                 (state.join("inside"), state.join("inside")),
             ],
-            &[cache.join("keys"), cache.join("token"), state.clone()],
-        );
+        })
+        .unwrap();
         let s = |p: &Path| p.to_string_lossy().into_owned();
         assert_eq!(
             a,
