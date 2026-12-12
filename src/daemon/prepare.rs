@@ -660,6 +660,13 @@ impl Prepare {
             deny_write_dirs,
             deny_write_files: absolute(deny_write_files)?,
         };
+        // Issue 2050: the curator's curated notes and skill candidates, kept free of an alias and
+        // of a stale list before its settings are written.
+        let protected = if role == Role::Curator {
+            Some(self.curator_places(&workplace)?)
+        } else {
+            None
+        };
         let settings_file = super::launch::settings_file(
             &self.places.settings,
             l.task.as_deref(),
@@ -669,6 +676,11 @@ impl Prepare {
         agent
             .write_task_settings(&settings_file, &settings)
             .map_err(|e| e.to_string())?;
+        if let Some(places) = &protected {
+            agents::deny_sandbox_write(&settings_file, places).map_err(|e| e.to_string())?;
+            agents::set_private_strings_dir(&settings_file, &self.hooks_dir()?)
+                .map_err(|e| e.to_string())?;
+        }
         agents::set_tmp_dir(&settings_file, &tmp).map_err(|e| e.to_string())?;
         // Issue 274: where this agent's hooks leave their refusals for makibad to count.
         let agent_id = match l.task.as_deref() {
@@ -916,6 +928,87 @@ impl Prepare {
             deny,
         };
         agents::set_env(file, SCOPE_VAR, &scope.to_json().to_string()).map_err(|e| e.to_string())
+    }
+
+    /// Issue 2050: the curator's protected places in its knowledge folder `workplace`, made if
+    /// missing (so its sandbox binds an existing path), for its sandbox to deny to its commands.
+    /// Refused while `curated` or `skill-candidates.md` is a symbolic link, an entry under
+    /// `curated/` is one, or such a file has another hard link: through an alias a command could
+    /// change a curated note from a place it may write. Refused too when the list of known private
+    /// strings cannot be derived and written again now, so a stale list is never what its hook
+    /// reads at the start. No error names an absolute path.
+    fn curator_places(&self, workplace: &Path) -> std::result::Result<Vec<PathBuf>, String> {
+        use crate::hooks::private_writes::{CANDIDATES, CURATED};
+        use std::os::unix::fs::MetadataExt;
+        let alias = |rel: &str, what: &str| {
+            format!(
+                "{rel} in the knowledge folder {what}: through an alias the curator's commands could change a curated note; remove it before the curator is launched again"
+            )
+        };
+        let curated = workplace.join(CURATED);
+        let candidates = workplace.join(CANDIDATES);
+        for (path, rel) in [(&curated, CURATED), (&candidates, CANDIDATES)] {
+            match std::fs::symlink_metadata(path) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(alias(rel, "is a symbolic link"));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("{rel} in the knowledge folder: {}", e.kind())),
+            }
+        }
+        std::fs::create_dir_all(&curated)
+            .map_err(|e| format!("{CURATED} in the knowledge folder: {}", e.kind()))?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&candidates)
+            .map_err(|e| format!("{CANDIDATES} in the knowledge folder: {}", e.kind()))?;
+        let links = |m: &std::fs::Metadata, rel: &str| {
+            if m.is_file() && m.nlink() > 1 {
+                Err(alias(rel, &format!("has {} hard links", m.nlink())))
+            } else {
+                Ok(())
+            }
+        };
+        let m = std::fs::symlink_metadata(&candidates)
+            .map_err(|e| format!("{CANDIDATES} in the knowledge folder: {}", e.kind()))?;
+        links(&m, CANDIDATES)?;
+        let mut folders = vec![(curated.clone(), PathBuf::from(CURATED))];
+        while let Some((dir, rel)) = folders.pop() {
+            let entries = std::fs::read_dir(&dir)
+                .map_err(|e| format!("{} in the knowledge folder: {}", rel.display(), e.kind()))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| {
+                    format!("{} in the knowledge folder: {}", rel.display(), e.kind())
+                })?;
+                let rel = rel.join(entry.file_name());
+                let shown = rel.display().to_string();
+                let m = std::fs::symlink_metadata(entry.path())
+                    .map_err(|e| format!("{shown} in the knowledge folder: {}", e.kind()))?;
+                if m.file_type().is_symlink() {
+                    return Err(alias(&shown, "is a symbolic link"));
+                }
+                links(&m, &shown)?;
+                if m.is_dir() {
+                    folders.push((entry.path(), rel));
+                }
+            }
+        }
+        crate::hooks::private_strings::refresh(&self.hooks_dir()?).map_err(|why| {
+            format!(
+                "the list of known private strings cannot be derived and written again ({why}), so the curator is not launched"
+            )
+        })?;
+        let mut places = vec![curated, candidates];
+        for p in places.clone() {
+            if let Ok(real) = std::fs::canonicalize(&p)
+                && !places.contains(&real)
+            {
+                places.push(real);
+            }
+        }
+        Ok(places)
     }
 
     /// `<state>/git-hooks`, absolute.

@@ -692,6 +692,51 @@ pub fn set_memory_dir(path: &Path, dir: &Path) -> io::Result<()> {
     write_settings(path, &settings, written_on(path, &text))
 }
 
+/// Issue 2050: name the folder of the list of known private strings to the `worker-boundary`
+/// hook of the settings file at `path`, in the command's own text (as `set_memory_dir` does), so
+/// the hook holds the curator's writes under `curated/` and of `skill-candidates.md` to it.
+pub fn set_private_strings_dir(path: &Path, dir: &Path) -> io::Result<()> {
+    let text = std::fs::read_to_string(path)?;
+    let mut settings: serde_json::Value = serde_json::from_str(&text).map_err(io::Error::other)?;
+    let quoted = format!("'{}'", dir.display().to_string().replace('\'', r"'\''"));
+    let var = crate::hooks::private_writes::VAR;
+    for group in settings["hooks"]["PreToolUse"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+    {
+        for hook in group["hooks"].as_array_mut().into_iter().flatten() {
+            let Some(command) = hook["command"].as_str() else {
+                continue;
+            };
+            if command.ends_with(" hook worker-boundary") && !command.starts_with(var) {
+                hook["command"] = format!("{var}={quoted} {command}").into();
+            }
+        }
+    }
+    write_settings(path, &settings, written_on(path, &text))
+}
+
+/// Issue 2050: add `places` to the sandbox's `denyWrite` of the settings file at `path`, and
+/// nothing else: unlike `TaskSettings::deny_write_dirs`, no `Edit(...)` rule is added, so the
+/// file tools (outside the sandbox) still write there, under their hooks.
+pub fn deny_sandbox_write(path: &Path, places: &[PathBuf]) -> io::Result<()> {
+    let text = std::fs::read_to_string(path)?;
+    let mut settings: serde_json::Value = serde_json::from_str(&text).map_err(io::Error::other)?;
+    let list = &mut settings["sandbox"]["filesystem"]["denyWrite"];
+    if !list.is_array() {
+        *list = serde_json::json!([]);
+    }
+    let list = list.as_array_mut().expect("an array");
+    for p in places {
+        let p = p.display().to_string();
+        if !list.iter().any(|v| v.as_str() == Some(&p)) {
+            list.push(p.into());
+        }
+    }
+    write_settings(path, &settings, written_on(path, &text))
+}
+
 pub trait Agent: Send + Sync {
     /// `"claude_code"` or `"fake"`.
     fn name(&self) -> &'static str;

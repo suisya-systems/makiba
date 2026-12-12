@@ -33,6 +33,7 @@ pub mod git_hook;
 pub mod merge_gate;
 pub mod premise_check;
 pub mod private_strings;
+pub mod private_writes;
 pub mod re;
 pub mod refusal_record;
 pub mod secretary_boundary;
@@ -168,7 +169,7 @@ const HOOKS: &[(&str, Hook, &[crate::lines::Id])] = &[
     (
         "worker-boundary",
         worker_boundary::check,
-        &[crate::lines::L_K4, crate::lines::L_K5],
+        &[crate::lines::L_K4, crate::lines::L_K5, crate::lines::L_K15],
     ),
     (
         "secretary-boundary",

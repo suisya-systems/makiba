@@ -105,6 +105,7 @@ ids! {
     L_K12 = Kept 12,
     L_K13 = Kept 13,
     L_K14 = Kept 14,
+    L_K15 = Kept 15,
     L_N1 = New 1,
     L_N2 = New 2,
     L_N3 = New 3,
@@ -1081,6 +1082,31 @@ pub const ENTRIES: &[Entry] = &[
             Holder::Test {
                 file: "tests/push_private_strings_2010.rs",
                 func: Some("a_failed_refresh_at_start_refuses_every_push_even_with_a_stale_list"),
+            },
+        ],
+    },
+    Entry {
+        id: L_K15,
+        statement: "No string makibad knows to be private to the person's machine is added to the curator's curated notes or skill-candidates.md by its file tools.",
+        holders: &[
+            Holder::Hook("worker-boundary"),
+            Holder::Test {
+                file: "tests/curator_private_strings_2050.rs",
+                func: Some(
+                    "a_write_adding_the_home_path_to_a_curated_note_is_refused_naming_the_kind",
+                ),
+            },
+            Holder::Test {
+                file: "tests/curator_private_strings_2050.rs",
+                func: Some("every_file_tool_is_checked_on_skill_candidates_and_curated"),
+            },
+            Holder::Test {
+                file: "tests/curator_private_strings_2050.rs",
+                func: Some("a_missing_list_refuses_a_curated_write_only"),
+            },
+            Holder::Test {
+                file: "tests/curator_private_strings_2050.rs",
+                func: Some("a_write_through_a_link_is_refused"),
             },
         ],
     },
