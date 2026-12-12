@@ -168,6 +168,64 @@ fn hold_answer_refusal(
     }))
 }
 
+/// Issue 2045: the question whose yes by the person lets the secretary close `task` as abandoned.
+pub(super) fn abandon_question(task: &str) -> String {
+    format!("Abandon {task} and close it as abandoned")
+}
+
+/// `abandon_question` of the task of the run aliased `run`, as SQL.
+pub(super) fn abandon_question_sql(run: &str) -> String {
+    format!("('Abandon ' || {run}.task_id || ' and close it as abandoned')")
+}
+
+/// The id of the newest answered entry of the run `run_id` (an SQL expression) asking `question`
+/// (an SQL expression), as SQL. Newest by the door's record of the answer, as `language_approval`
+/// reads it (Issue 1521): never by the entry's id, since two entries of one question may be
+/// answered in either order, nor by `answered_at`. An answered entry with no such record counts
+/// as the newest.
+pub(super) fn newest_answered_sql(run_id: &str, question: &str) -> String {
+    format!(
+        "(SELECT p.id FROM pending p WHERE p.run_id = {run_id} AND p.kind = 'question'
+            AND p.status = 'answered' AND p.question = {question}
+          ORDER BY (SELECT max(c.id) FROM commands c
+                     WHERE c.status IN ('accepted', 'done') AND c.verb = 'answer'
+                       AND json_extract(c.args_json, '$.id') = p.id) DESC NULLS FIRST,
+                   p.id DESC LIMIT 1)"
+    )
+}
+
+/// Issue 2045: why `actor` may not answer the entry `args` names, the abandon question of its
+/// run's task, or `None`. Only the person's own answer counts for the close, so any other answer
+/// (the secretary's, the operator's) is refused and leaves the entry to the person.
+fn abandon_answer_refusal(
+    w: &StateWriter,
+    v: Verb,
+    actor: &str,
+    args: &Value,
+) -> rusqlite::Result<Option<String>> {
+    if v != Verb::Answer || actor == crate::spec::AGENT_PERSON {
+        return Ok(None);
+    }
+    let Some(id) = args["id"].as_i64() else {
+        return Ok(None);
+    };
+    let task: Option<String> = w
+        .conn()
+        .query_row(
+            &format!(
+                "SELECT r.task_id FROM pending p JOIN runs r ON r.id = p.run_id
+                 WHERE p.id = ?1 AND p.kind = 'question' AND p.question = {}",
+                abandon_question_sql("r")
+            ),
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(task.map(|task| {
+        format!("pending entry {id} asks to abandon {task}: only the person answers it")
+    }))
+}
+
 /// Issue 1754: the end of the hold for the person that entry `id` asks, in the caller's
 /// transaction: `merge_hold_lifted` with the entry's id, when the entry is such a question.
 fn hold_question_ended(
@@ -665,6 +723,16 @@ impl Door {
         }
         // Issue 1754: the question of a hold for the person is answered by the person alone.
         if let Some(message) = hold_answer_refusal(&w, v, role, &args).map_err(internal)? {
+            let r = Err(refuse(
+                ErrorKind::Denied,
+                message,
+                "the person answers it with makiba answer in their own shell",
+            ));
+            let _ = record(&w, &actor, verb, &args, idem, &r);
+            return r;
+        }
+        // Issue 2045: the abandon question of a task is answered by the person alone.
+        if let Some(message) = abandon_answer_refusal(&w, v, &actor, &args).map_err(internal)? {
             let r = Err(refuse(
                 ErrorKind::Denied,
                 message,
@@ -3040,8 +3108,12 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
     // A stop makibad wrote itself (a gate refusal, a budget; belt.md section 5) is answered to
     // the secretary, who acts on it; it may be a stop of a whole range, with no task. So is an
     // entry `makiba up` wrote for the person (Issue 664, `up_needs_person`), which has no run.
+    // Issue 2045: so is the abandon question of a task, so that its answer wakes no worker.
     let to_worker = retry && !auto_mode_ends(w.conn(), id).map_err(internal)?;
-    if belt_stop && kind == "question" && !to_worker {
+    let abandon = task
+        .as_deref()
+        .is_some_and(|t| question == abandon_question(t));
+    if (belt_stop || abandon) && kind == "question" && !to_worker {
         // Issue 1743: the secretary takes the person's message as their word, so no line of the
         // question can pass for their answer or note.
         let mut body = format!("Answer to pending entry {id} (quoted below): {answer}");
@@ -5711,9 +5783,14 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
     if reason.is_some() && !abandon && limit.is_none() {
         return Err(usage("a reason is given with abandon or with a limit"));
     }
-    if pending.is_some() && limit.is_none() {
+    if pending.is_some() && limit.is_none() && !abandon {
         return Err(usage(
-            "pending names the person's yes to a limit: give the limit",
+            "pending names the person's yes to a limit or to an abandon: give the limit or abandon",
+        ));
+    }
+    if pending.is_some() && abandon && reason.is_none() {
+        return Err(usage(
+            "an abandon with pending takes the reason the person said yes to",
         ));
     }
     // The newest close of the run that was accepted (an `already` answer is not one).
@@ -5747,6 +5824,10 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
     let retry = closed && last.as_deref() == Some("failed");
     if closed && !retry {
         return Ok(json!({"task_id": task, "closed": "already"}));
+    }
+    // Issue 2045: an abandon is the person's word: their own close, or their recorded yes.
+    if abandon && (role != Role::Person || pending.is_some()) {
+        abandon_yes(w, task, run, reason.as_deref().unwrap_or(""), pending)?;
     }
     let record = match (&limit, retry) {
         (Some(_), true) => {
@@ -5908,6 +5989,52 @@ pub(super) fn close_by_makibad(w: &StateWriter, task: &str) -> Result<(), String
 /// the person's yes to it, with the reason as its `why`, is the person's word for that limit.
 fn limit_question(task: &str, finding: &str) -> String {
     format!("Accept as a known limit of {task} and close it as completed: {finding}")
+}
+
+/// Issue 2045: `Ok` when the pending entry `pending` of the run `run` of `task` is the person's
+/// own yes to `abandon_question` with `reason` as its `why` (the record an accepted limit is read
+/// from), else the refusal: an abandon that is not the person's own close needs it. It counts
+/// only as the newest answer to that question for the run (`newest_answered_sql`): the person's
+/// later no decides over it.
+fn abandon_yes(
+    w: &StateWriter,
+    task: &str,
+    run: i64,
+    reason: &str,
+    pending: Option<i64>,
+) -> Result<(), DoorError> {
+    let question = abandon_question(task);
+    let found = match pending {
+        None => false,
+        Some(id) => w
+            .conn()
+            .query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM pending
+                       WHERE id = ?1 AND run_id = ?2 AND kind = 'question' AND status = 'answered'
+                         AND answer = 'yes' AND answered_by = ?3 AND question = ?4
+                         AND json_extract(context_json, '$.why') = ?5 AND answered_at IS NOT NULL
+                         AND id = {})",
+                    newest_answered_sql("?2", "?4")
+                ),
+                params![id, run, crate::spec::AGENT_PERSON, question, reason],
+                |r| r.get(0),
+            )
+            .map_err(internal)?,
+    };
+    if found {
+        return Ok(());
+    }
+    Err(refuse(
+        ErrorKind::Conflict,
+        format!("no recorded yes: the person has not answered yes to abandoning {task}"),
+        format!(
+            "pending add, for the task, the question {question:?} with the reason as why, \
+             escalate it, have the person answer it in their own shell (makiba answer <id> yes), \
+             and close with --abandon, --reason and --pending; or the person closes it with \
+             makiba close {task} --abandon"
+        ),
+    ))
 }
 
 /// The record of a limit the person accepted for the run `run` of `task` (Issue 320), or the
@@ -15528,7 +15655,7 @@ fn tool(v: Verb) -> Value {
             &["state", "task", "text"],
         ),
         Verb::Close => (
-            "Close a task's run. Refused (conflict) before its done report unless abandon is true, which marks the run abandoned (give its reason). A run whose current pull request merged, with a known limit the person accepted, closes as completed with limit (the review finding, one line), reason (one line) and pending: the entry the person answered yes whose question is \"Accept as a known limit of <task_id> and close it as completed: <limit>\" and whose why is the reason.",
+            "Close a task's run. Refused (conflict) before its done report unless abandon is true, which marks the run abandoned (give its reason). The secretary's abandon is refused (conflict) without pending: the entry the person answered yes themself whose question is \"Abandon <task_id> and close it as abandoned\" and whose why is the reason. A run whose current pull request merged, with a known limit the person accepted, closes as completed with limit (the review finding, one line), reason (one line) and pending: the entry the person answered yes whose question is \"Accept as a known limit of <task_id> and close it as completed: <limit>\" and whose why is the reason.",
             Map::from_iter([
                 ("task_id".into(), text.clone()),
                 ("abandon".into(), json!({"type": "boolean"})),

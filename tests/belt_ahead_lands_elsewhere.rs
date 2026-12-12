@@ -535,9 +535,9 @@ fn a_design_only_run_is_woken_when_its_issue_lands_through_a_one_off_and_the_bel
     assert_eq!(row["waiting"]["for"], json!("landing"), "{row}");
     assert_eq!(row["waiting"]["issues"], json!([1]), "{row}");
 
-    // 3. The range's task for #1 is abandoned.
+    // 3. The range's task for #1 is abandoned (by the person: Issue 2045).
     org.call(
-        &org.secretary,
+        &org.person,
         "close",
         json!({"task_id": task1, "abandon": true}),
     );

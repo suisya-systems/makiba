@@ -115,7 +115,8 @@ fn a_run_failed_by_gone_loses_its_marker_at_once() {
 fn a_rolled_back_close_keeps_the_runs_marker() {
     let (_tmp, dir, w) = state(&["held"]);
     let event = grant(&w, &dir, "held");
-    let key = issue_key(&w, Role::Secretary, "secretary", None, None).unwrap();
+    // The person's own abandon (Issue 2045), so that the close is refused by the trigger alone.
+    let key = issue_key(&w, Role::Person, "person", None, None).unwrap();
     // The close's record cannot be written: the door rolls the whole close back.
     w.conn()
         .execute_batch(
@@ -132,7 +133,7 @@ fn a_rolled_back_close_keeps_the_runs_marker() {
         "close",
         json!({"task_id": "held", "abandon": true, "reason": "not needed"}),
         None,
-        true,
+        false,
     );
     assert!(r.is_err(), "the close was not rolled back: {r:?}");
     assert_eq!(
