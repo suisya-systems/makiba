@@ -281,11 +281,14 @@ fn unquoted(raw: &str, set: &str) -> Option<char> {
 /// True when the word written `raw` is passed by the shell as the hook reads it: a literal
 /// word, or a body-file path of the accepted `$TMPDIR` / `$HOME` / `~` forms.
 fn plain_word(raw: &str) -> bool {
-    // Brace expansion, globs and a `~` change the words the shell passes, though
-    // `tokens` reads them as certain text.
-    // A `~` outside quotes is refused anywhere: Bash also expands it after `=` or `:`.
-    let expands = unquoted(raw, "{}*?[~").is_some();
-    expansion_path(raw).is_some() || (literal(raw) && !expands)
+    expansion_path(raw).is_some() || literal_word(raw)
+}
+
+/// True when the shell passes the word written `raw` as its text: `literal`, and no brace
+/// expansion, glob or `~` outside quotes, which `tokens` reads as certain text though the shell
+/// changes them (a `~` also after `=` or `:`).
+fn literal_word(raw: &str) -> bool {
+    literal(raw) && unquoted(raw, "{}*?[~").is_none()
 }
 
 /// A path written `$TMPDIR/<rest>`, `${TMPDIR}/<rest>`, their double-quoted forms, the same with
@@ -314,6 +317,8 @@ fn read_gh(args: &[Word], env: &Env, not_alone: Option<String>) -> Option<GhText
     let mut positional: Vec<String> = Vec::new();
     let mut i = 0;
     let mut ended = false;
+    // The words given as a body-file value: the only words where an expansion is read.
+    let mut body_file_words: Vec<usize> = Vec::new();
     while i < args.len() {
         let w = &args[i];
         let v = w.value.as_str();
@@ -364,6 +369,9 @@ fn read_gh(args: &[Word], env: &Env, not_alone: Option<String>) -> Option<GhText
                 Some(a) => (a, w.raw.clone()),
                 None => match args.get(i) {
                     Some(n) => {
+                        if name == "body-file" {
+                            body_file_words.push(i);
+                        }
                         i += 1;
                         (n.value.clone(), n.raw.clone())
                     }
@@ -454,10 +462,16 @@ fn read_gh(args: &[Word], env: &Env, not_alone: Option<String>) -> Option<GhText
         both_bodies,
         other_sources,
         not_alone,
+        // A `$TMPDIR`, `$HOME` or `~` path is read only as a body-file value, where `body_file`
+        // checks what it expands to; in any other word it is an expansion the hook does not read.
         hidden: args
             .iter()
-            .find(|w| !plain_word(&w.raw))
-            .map(|w| w.raw.clone()),
+            .enumerate()
+            .find(|(k, w)| {
+                !(literal_word(&w.raw)
+                    || body_file_words.contains(k) && expansion_path(&w.raw).is_some())
+            })
+            .map(|(_, w)| w.raw.clone()),
     })
 }
 
@@ -1163,6 +1177,24 @@ mod tests {
             body("gh pr edit 7 --body-file \"$TMPDIR/pr.md\""),
             Field::Text(_)
         ));
+
+        // Diff review round 4: an expansion is read only as a body-file value.
+        let verdict = |c: &str| {
+            texts(c, &env)
+                .unwrap()
+                .iter()
+                .map(check_text)
+                .collect::<Result<Vec<()>, Broken>>()
+        };
+        for refused in [
+            "gh pr edit 7 --base $TMPDIR/x",
+            "gh pr edit 7 --base \"$TMPDIR/x\"",
+            "gh pr edit 7 --title ~/x",
+            "gh pr edit $HOME/7 --add-label ready",
+        ] {
+            assert!(verdict(refused).is_err(), "{refused}");
+        }
+        assert!(verdict("gh pr edit 7 --body-file \"$TMPDIR/pr.md\"").is_ok());
     }
 
     #[test]
