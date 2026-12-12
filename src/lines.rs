@@ -136,6 +136,7 @@ ids! {
     S_21 = Step 21,
     S_22 = Step 22,
     S_23 = Step 23,
+    S_25 = Step 25,
 }
 
 /// What holds a line or a step.
@@ -1510,6 +1511,33 @@ pub const ENTRIES: &[Entry] = &[
                 func: Some(
                     "an_older_design_allowance_past_three_counts_only_with_the_persons_word",
                 ),
+            },
+        ],
+    },
+    Entry {
+        id: S_25,
+        statement: "The secretary waits on CI in no foreground shell call.",
+        holders: &[
+            Holder::Hook("merge-gate"),
+            Holder::Settings {
+                file: "roles/secretary/settings.json",
+                entry: "hook merge-gate",
+            },
+            Holder::Test {
+                file: "tests/secretary_ci_watch_2020.rs",
+                func: Some("ci_watches_and_long_sleeps_are_refused_naming_the_step"),
+            },
+            Holder::Test {
+                file: "tests/secretary_ci_watch_2020.rs",
+                func: Some("sleep_loops_are_refused"),
+            },
+            Holder::Test {
+                file: "tests/secretary_ci_watch_2020.rs",
+                func: Some("short_sleeps_reads_and_mentions_pass"),
+            },
+            Holder::Test {
+                file: "tests/secretary_ci_watch_2020.rs",
+                func: Some("a_call_run_in_background_passes"),
             },
         ],
     },

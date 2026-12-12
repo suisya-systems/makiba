@@ -1,0 +1,347 @@
+//! The secretary's Bash calls that wait on CI or loop on sleep (Issue 2020), checked first by
+//! `makiba hook merge-gate`, the secretary's own `PreToolUse` hook on Bash. While a shell call
+//! runs the secretary takes no input; makibad watches CI and sends its notice
+//! (skills/pull-request/SKILL.md).
+//!
+//! A call whose `tool_input.run_in_background` is JSON `true` is not checked. Otherwise the
+//! command is read with the shared word reader (`words::commands_as_written`: wrappers resolved,
+//! no variable expanded), and it refuses, in strict accepted forms rather than a parse of every
+//! spelling:
+//!
+//! - `gh run watch`, and `gh pr checks` with `--watch` (or `--watch=<v>`, v not `false`) or with
+//!   a later word it cannot read; a gh group, or the subcommand of `gh run` and `gh pr`, it
+//!   cannot read;
+//! - `sleep` other than one plain number of at most five seconds (`2`, `0.5`, `5s`);
+//! - any `sleep` on a line that holds `while` or `until` as a word: the word reader drops shell
+//!   keywords, so which commands sit inside a loop is not known, and this text rule stands in;
+//! - a shell reading its commands from standard input (a heredoc, a pipe: no `-c` and no script
+//!   operand, or `-s`), or `source` of standard input, on a line that names sleep or watch;
+//! - a line the word reader cannot read (an unclosed quote) that names sleep or watch.
+//!
+//! The bodies it reads again, each as text of its own, to three levels: a program word holding a
+//! blank or an operator (how the reader leaves a quoted `eval` argument), the words after an
+//! `eval`, and the body of a shell's `-c`. A mention (`echo "gh run watch"`, a commit message, a
+//! heredoc fed to `cat`) passes.
+//!
+//! Out of reach: `for` and `select` loops with short sleeps, a wait written in another language
+//! (`python3 -c`, `perl -e`, `node -e`), a script on disk, `read -t`, `tail -f`, `watch` without
+//! gh (merge-gate refuses it with gh), and a loop with no sleep. It may refuse `until` or `eval`
+//! written as text beside a sleep command.
+
+use super::Refusal;
+use super::words::{self, Word};
+use serde_json::Value;
+
+/// The step this check holds.
+const LINE: crate::lines::Id = crate::lines::S_25;
+
+/// How deep bodies inside bodies are read.
+const DEPTH: usize = 3;
+
+/// The longest sleep that passes, in seconds.
+const LONGEST_SLEEP: f64 = 5.0;
+
+/// What every refusal ends with.
+const TAIL: &str = "while a shell call runs the secretary takes no input; makibad watches CI and sends its notice; a wait that must run goes with run_in_background";
+
+/// The shells whose `-c` body and standard input are read.
+const SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh"];
+
+pub fn check(payload: &Value) -> Result<(), Refusal> {
+    if super::field(payload, "/tool_name") != "Bash" {
+        return Ok(());
+    }
+    if payload.pointer("/tool_input/run_in_background") == Some(&Value::Bool(true)) {
+        return Ok(());
+    }
+    let command = super::command(payload);
+    match refused(&command, 0) {
+        Some((matched, why)) => {
+            Err(Refusal::new(LINE, command.trim(), format!("{why}; {TAIL}")).at(matched))
+        }
+        None => Ok(()),
+    }
+}
+
+/// True when `text` holds `word` as a whole word.
+fn holds(text: &str, word: &str) -> bool {
+    let b = text.as_bytes();
+    let part = |i: usize| {
+        b.get(i)
+            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+    };
+    let before = |i: usize| i > 0 && part(i - 1);
+    text.match_indices(word)
+        .any(|(i, _)| !before(i) && !part(i + word.len()))
+}
+
+/// True when `text` names sleep or watch as a word.
+fn names_a_wait(text: &str) -> bool {
+    holds(text, "sleep") || holds(text, "watch")
+}
+
+/// True when the word's value holds what the reader could not know (a parameter, a substitution).
+fn unknown(w: &Word) -> bool {
+    w.value.contains(['$', '`'])
+}
+
+/// The matched text and the reason, for a refused `text`; `None` when it passes.
+fn refused(text: &str, depth: usize) -> Option<(String, String)> {
+    if depth > DEPTH {
+        return names_a_wait(text).then(|| {
+            (
+                text.to_string(),
+                format!("a body nested deeper than {DEPTH} levels names sleep or watch"),
+            )
+        });
+    }
+    let Ok(commands) = words::commands_as_written(text) else {
+        return names_a_wait(text).then(|| {
+            (
+                text.to_string(),
+                "the command cannot be read as the shell runs it, and names sleep or watch"
+                    .to_string(),
+            )
+        });
+    };
+    // The words after an `eval`, which the reader resolves away as a wrapper.
+    if let Ok(simple) = words::simple_commands(text) {
+        for ws in &simple {
+            for (i, w) in ws.iter().enumerate() {
+                if w.value == "eval" {
+                    let body = values(&ws[i + 1..]).join(" ");
+                    if let Some(r) = refused(&body, depth + 1) {
+                        return Some(r);
+                    }
+                }
+            }
+        }
+    }
+    let looping = holds(text, "while") || holds(text, "until");
+    commands
+        .iter()
+        .find_map(|c| refused_command(c, text, looping, depth))
+}
+
+fn values(ws: &[Word]) -> Vec<&str> {
+    ws.iter().map(|w| w.value.as_str()).collect()
+}
+
+/// One command of `text`: why it is refused, if it is.
+fn refused_command(
+    c: &words::Command,
+    text: &str,
+    looping: bool,
+    depth: usize,
+) -> Option<(String, String)> {
+    let first = c.words.first()?;
+    let vals = values(&c.words);
+    let shown = c.shown();
+    // A quoted `eval` argument, left as one program word.
+    if first
+        .value
+        .contains([' ', '\t', '\n', ';', '&', '|', '<', '>', '(', ')'])
+    {
+        return refused(&vals.join(" "), depth + 1);
+    }
+    let program = first.value.as_str();
+    if words::names(program, "gh") {
+        return refused_gh(&c.words[1..]).map(|why| (shown, why));
+    }
+    if words::names(program, "sleep") {
+        if looping {
+            return Some((
+                shown,
+                "a sleep on a line with a while or until loop polls in the foreground".into(),
+            ));
+        }
+        return (!short_sleep(&vals[1..])).then(|| {
+            (
+                shown.clone(),
+                format!(
+                    "{shown} is not one plain number of at most {LONGEST_SLEEP} seconds (such as sleep 2)"
+                ),
+            )
+        });
+    }
+    let from_stdin = || {
+        names_a_wait(text).then(|| {
+            (
+                shown.clone(),
+                "a shell reading its commands from standard input, on a line that names sleep or watch, cannot be read".to_string(),
+            )
+        })
+    };
+    if SHELLS.iter().any(|s| words::names(program, s)) {
+        return match shell_mode(&vals[1..]) {
+            Shell::Body(body) => refused(body, depth + 1),
+            Shell::Stdin => from_stdin(),
+            Shell::Script => None,
+        };
+    }
+    if matches!(program, "source" | ".") && matches!(vals.get(1), Some(&"/dev/stdin" | &"-")) {
+        return from_stdin();
+    }
+    None
+}
+
+/// `sleep`'s arguments are one plain number of at most `LONGEST_SLEEP` seconds.
+fn short_sleep(args: &[&str]) -> bool {
+    let [arg] = args else {
+        return false;
+    };
+    let number = arg.strip_suffix('s').unwrap_or(arg);
+    let plain = !number.is_empty()
+        && !number.starts_with('.')
+        && !number.ends_with('.')
+        && number.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && number.matches('.').count() <= 1;
+    plain && number.parse::<f64>().is_ok_and(|n| n <= LONGEST_SLEEP)
+}
+
+/// How a shell reads its commands.
+enum Shell<'a> {
+    /// `-c`: the body given.
+    Body(&'a str),
+    /// From standard input: `-s`, or no operand.
+    Stdin,
+    /// A script on disk.
+    Script,
+}
+
+/// The shell's options walked: `--` or `-` ends them; in a cluster `c` marks `-c`, `s` marks
+/// `-s`, and each `o` or `O` takes the next word; `--rcfile` and `--init-file` take one.
+fn shell_mode<'a>(args: &[&'a str]) -> Shell<'a> {
+    let (mut i, mut body, mut stdin) = (0, false, false);
+    while let Some(&a) = args.get(i) {
+        if a == "--" || a == "-" {
+            i += 1;
+            break;
+        }
+        if a.starts_with("--") {
+            i += if a == "--rcfile" || a == "--init-file" {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        if a.len() > 1 && (a.starts_with('-') || a.starts_with('+')) {
+            let mut takes = 0;
+            for ch in a[1..].chars() {
+                match ch {
+                    'c' => body = true,
+                    's' => stdin = true,
+                    'o' | 'O' => takes += 1,
+                    _ => {}
+                }
+            }
+            i += 1 + takes;
+            continue;
+        }
+        break;
+    }
+    match args.get(i) {
+        Some(b) if body => Shell::Body(b),
+        // `-c` with no body runs nothing.
+        None if body => Shell::Script,
+        _ if stdin => Shell::Stdin,
+        None => Shell::Stdin,
+        Some(_) => Shell::Script,
+    }
+}
+
+/// A `gh` call (its words after `gh`): why it is refused, if it is.
+fn refused_gh(args: &[Word]) -> Option<String> {
+    let unreadable = |w: &Word| {
+        format!(
+            "gh's word {:?} cannot be read here (it could ask to watch CI)",
+            w.raw
+        )
+    };
+    let mut i = 0;
+    while i < args.len() && args[i].value.starts_with('-') {
+        let takes = matches!(args[i].value.as_str(), "-R" | "--repo" | "--hostname");
+        i += if takes { 2 } else { 1 };
+    }
+    let group = args.get(i)?;
+    if unknown(group) {
+        return Some(unreadable(group));
+    }
+    let g = group.value.to_lowercase();
+    if g != "run" && g != "pr" {
+        return None;
+    }
+    let rest = &args[i + 1..];
+    let mut j = 0;
+    while j < rest.len() && rest[j].value.starts_with('-') {
+        j += if super::deny_push::takes_value(&rest[j].value) {
+            2
+        } else {
+            1
+        };
+    }
+    let sub = rest.get(j)?;
+    if unknown(sub) {
+        return Some(unreadable(sub));
+    }
+    match (g.as_str(), sub.value.to_lowercase().as_str()) {
+        ("run", "watch") => Some("gh run watch waits on CI in the foreground".into()),
+        ("pr", "checks") => rest[j + 1..].iter().find_map(|w| {
+            if unknown(w) {
+                return Some(unreadable(w));
+            }
+            let v = w.value.as_str();
+            (v == "--watch" || (v.starts_with("--watch=") && v != "--watch=false"))
+                .then(|| "gh pr checks --watch waits on CI in the foreground".into())
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Shell, shell_mode, short_sleep};
+
+    #[test]
+    fn a_short_sleep_is_one_plain_number_of_at_most_five_seconds() {
+        for ok in [["2"], ["0.5"], ["5"], ["5s"], ["0"]] {
+            assert!(short_sleep(&ok), "{ok:?}");
+        }
+        for no in [
+            &["6"][..],
+            &["5.1"],
+            &["1m"],
+            &["infinity"],
+            &[".5"],
+            &["1."],
+            &["1.2.3"],
+            &["$N"],
+            &["2", "2"],
+            &[],
+            &["-1"],
+            &["1e9"],
+        ] {
+            assert!(!short_sleep(no), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn a_shells_options_are_walked_to_its_body_or_its_input() {
+        assert!(matches!(shell_mode(&["-c", "x"]), Shell::Body("x")));
+        assert!(matches!(shell_mode(&["-lc", "x"]), Shell::Body("x")));
+        assert!(matches!(
+            shell_mode(&["-oc", "errexit", "x"]),
+            Shell::Body("x")
+        ));
+        assert!(matches!(
+            shell_mode(&["-co", "errexit", "x"]),
+            Shell::Body("x")
+        ));
+        assert!(matches!(shell_mode(&[]), Shell::Stdin));
+        assert!(matches!(shell_mode(&["-e"]), Shell::Stdin));
+        assert!(matches!(shell_mode(&["-s", "--", "a"]), Shell::Stdin));
+        assert!(matches!(shell_mode(&["wait.sh"]), Shell::Script));
+        assert!(matches!(shell_mode(&["--", "wait.sh"]), Shell::Script));
+    }
+}
