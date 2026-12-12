@@ -889,11 +889,14 @@ impl Parser {
             return Err(Lost);
         }
         let saved = self.mute;
+        // The operator of a redirection whose target holds this nested part (Issue 2006).
+        let op = std::mem::take(&mut self.op);
         self.mute = mute;
         self.depth += 1;
         let r = f(self);
         self.depth -= 1;
         self.mute = saved;
+        self.op = op;
         r
     }
 

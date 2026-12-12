@@ -341,7 +341,11 @@ impl Ctx {
             }
             return Reading::Paths(self.tmps.iter().map(|t| t.join(&rest)).collect());
         }
+        // A tilde is read as HOME only when the text binds no HOME of its own.
         let home_rest = if raw == "~" || raw.starts_with("~/") {
+            if !bound_only(text, "HOME") {
+                return Reading::Unreadable;
+            }
             Some(
                 value
                     .trim_start_matches('~')
@@ -1140,6 +1144,11 @@ fn inline_code(lang: Lang, rest: &[Word]) -> (Vec<String>, Source<'_>) {
             break;
         }
     }
+    // node and ruby have options with values (`-r`, `--require`, `-I`, `-C` and more) that the
+    // loop above may take for a script, so every word spelled as their code option is read too.
+    if matches!(lang, Lang::Node | Lang::Ruby) {
+        code.extend(code_anywhere(lang, rest));
+    }
     let source = if operand || !code.is_empty() {
         Source::Named
     } else {
@@ -1149,6 +1158,45 @@ fn inline_code(lang: Lang, rest: &[Word]) -> (Vec<String>, Source<'_>) {
         }
     };
     (code, source)
+}
+
+/// The code of every word of `rest` spelled as a node or ruby code option (`-e`, a cluster
+/// ending in `e` with the code after it, node's `-p`, `--eval`, `--print`), wherever it stands.
+fn code_anywhere(lang: Lang, rest: &[Word]) -> Vec<String> {
+    let letters: &[char] = match lang {
+        Lang::Node => &['e', 'p'],
+        _ => &['e'],
+    };
+    let mut code = Vec::new();
+    for (i, w) in rest.iter().enumerate() {
+        let v = w.value.as_str();
+        let next = || rest.get(i + 1).map(|n| n.value.clone());
+        if let Some(long) = v.strip_prefix("--") {
+            if lang != Lang::Node {
+                continue;
+            }
+            for name in ["eval", "print"] {
+                if let Some(c) = long.strip_prefix(&format!("{name}=")) {
+                    code.push(c.to_string());
+                } else if long == name {
+                    code.extend(next());
+                }
+            }
+            continue;
+        }
+        let Some(short) = v.strip_prefix('-') else {
+            continue;
+        };
+        if let Some(k) = short.find(|c: char| letters.contains(&c)) {
+            let tail = &short[k + 1..];
+            if tail.is_empty() {
+                code.extend(next());
+            } else {
+                code.push(tail.to_string());
+            }
+        }
+    }
+    code
 }
 
 /// True when the words of program `p` ask for a version or help, so that it reads nothing

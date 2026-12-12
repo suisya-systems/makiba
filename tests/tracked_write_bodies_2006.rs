@@ -1,7 +1,9 @@
 //! Issue 2006, after the diff review: `makiba hook worker-boundary` reads a shell body in the
 //! folders of the line that runs it, counts standard input fed by a heredoc or here-string only
 //! where one command of the line runs that program, takes `-v` for a version only where the
-//! program stops on it and only among the options, and reads every `-e` of node and ruby.
+//! program stops on it and only among the options, reads every `-e` of node and ruby wherever
+//! it stands, keeps a redirection's operator past a substitution in its target, and reads no
+//! tilde as its own `HOME` once the line binds `HOME`.
 //!
 //! The hook runs as Claude Code would, with a Bash payload, in a git repository of its own
 //! whose one tracked file is `src/a.rs`. `HOME` and `TMPDIR` are folders outside it.
@@ -103,6 +105,15 @@ fn shell_bodies_stdin_feeds_and_verbose_flags_cannot_write_a_tracked_file() {
         // Every -e of node and ruby runs.
         "ruby -e 0 -e 'File.write(\"src/a.rs\", \"x\")'",
         "node -e 0 -e 'require(\"fs\").writeFileSync(\"src/a.rs\", \"x\")'",
+        // An option value is not a script: the code after it is read.
+        "node -r ./src/a.rs -e 'require(\"fs\").writeFileSync(\"src/a.rs\", \"x\")'",
+        "node --require ./src/a.rs --eval 'require(\"fs\").writeFileSync(\"src/a.rs\", \"x\")'",
+        "ruby -r json -e 'File.write(\"src/a.rs\", \"x\")'",
+        // A redirection keeps its operator past a substitution in its target.
+        "echo x > \"$(printf src/a.rs </dev/null)\"",
+        // A tilde is not read as the hook's HOME once the line binds HOME.
+        "HOME=\"$PWD/src\"; echo x > ~/a.rs",
+        "export HOME=src; echo x > ~/a.rs",
         // -v is verbose execution in a shell, Python and Ruby, which then read standard input.
         "printf 'echo x > src/a.rs\\n' | bash -v",
         "printf 'echo x > src/a.rs\\n' | sh -v",
@@ -134,6 +145,9 @@ fn reads_in_a_body_and_version_questions_pass() {
         "cd src && bash -c 'echo x > $TMPDIR/y'",
         "bash <<< 'echo x > $TMPDIR/y'",
         "ruby -e 0 -e 'puts 1'",
+        "node -r ./helper.js -e 'console.log(1)'",
+        "echo x > ~/a",
+        "cat < \"$(printf src/a.rs)\" > $TMPDIR/b",
         "python3 - <<'EOF'\nprint(1)\nEOF",
         "bash --version",
         "printf x | node -v",
