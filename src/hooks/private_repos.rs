@@ -19,7 +19,7 @@ use crate::daemon::gh;
 use crate::db::writer::{NewEvent, StateWriter};
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,8 +64,18 @@ struct Target {
     name: Option<String>,
     /// The newest recorded reading: `(ok, private)`.
     recorded: Option<(bool, bool)>,
+    /// This start's newest reading; it differs from `recorded` until it is written.
+    seen: Option<(bool, bool)>,
     /// When this start's last read of it ended.
     read_at: Option<Instant>,
+}
+
+impl Target {
+    /// Public only by a record saying so that no newer reading contradicts.
+    fn public(&self) -> bool {
+        let says_public = |r: (bool, bool)| !r.1;
+        self.recorded.is_some_and(says_public) && self.seen.is_none_or(says_public)
+    }
 }
 
 struct Job {
@@ -150,8 +160,10 @@ impl PrivateRepos {
             format!("the registered projects cannot be read ({e}); makibad retries")
         })?;
         for t in self.targets.values() {
-            let public = t.recorded.is_some_and(|(_, private)| !private);
-            if let Some(name) = t.name.as_ref().filter(|n| !public && n.len() >= MIN_LEN)
+            if let Some(name) = t
+                .name
+                .as_ref()
+                .filter(|n| !t.public() && n.len() >= MIN_LEN)
                 && !wanted.iter().any(|k| &k.value == name)
             {
                 wanted.push(Known {
@@ -185,35 +197,41 @@ impl PrivateRepos {
             .prepare("SELECT origin_url FROM projects WHERE origin_url IS NOT NULL ORDER BY id")?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        let mut old = std::mem::take(&mut self.targets);
+        // A failure part way leaves every target, and what this start read of it, as it was.
+        let mut registered = BTreeSet::new();
         for url in urls {
             let github = github_repo(&url);
             let identity = match &github {
                 Some(repo) => repo.to_ascii_lowercase(),
                 None => url.clone(),
             };
-            if self.targets.contains_key(&identity) {
-                continue;
-            }
-            let target = match old.remove(&identity) {
-                Some(t) => t,
-                None => Target {
+            if !self.targets.contains_key(&identity) {
+                let target = Target {
                     recorded: match &github {
                         Some(_) => newest(w, &identity)?,
                         None => None,
                     },
                     name: github.clone().or_else(|| private_strings::owner_name(&url)),
                     github,
+                    seen: None,
                     read_at: None,
-                },
-            };
-            self.targets.insert(identity, target);
+                };
+                self.targets.insert(identity.clone(), target);
+            }
+            registered.insert(identity);
         }
+        self.targets
+            .retain(|identity, _| registered.contains(identity));
         Ok(())
     }
 
-    /// Record what the thread read, when it differs from the newest record.
+    /// Take in what the thread read, and record every reading not yet recorded.
     fn harvest(&mut self, w: &StateWriter) {
+        self.take_read();
+        self.record(w);
+    }
+
+    fn take_read(&mut self) {
         let Some(job) = &mut self.job else { return };
         let reading = match job.rx.try_recv() {
             Ok(r) => r,
@@ -229,25 +247,26 @@ impl PrivateRepos {
             return;
         };
         t.read_at = Some(Instant::now());
-        if t.recorded == Some(reading) {
-            return;
-        }
-        let (ok, private) = reading;
-        let payload = json!({"repo": identity, "ok": ok, "private": private});
-        let appended = w.append_event(&NewEvent {
-            kind: EVENT,
-            actor: Some("makibad"),
-            payload: Some(&payload),
-            ..Default::default()
-        });
-        match appended {
-            Ok(_) => t.recorded = Some(reading),
-            Err(e) => {
-                eprintln!("makibad: cannot record a repository's visibility: {e}");
-                // A private reading holds even unrecorded.
-                if private {
-                    t.recorded = Some(reading);
-                }
+        t.seen = Some(reading);
+    }
+
+    /// Write each reading that differs from its repository's newest record; one that cannot be
+    /// written is tried again at the next pass.
+    fn record(&mut self, w: &StateWriter) {
+        for (identity, t) in &mut self.targets {
+            let Some((ok, private)) = t.seen.filter(|r| t.recorded != Some(*r)) else {
+                continue;
+            };
+            let payload = json!({"repo": identity, "ok": ok, "private": private});
+            let appended = w.append_event(&NewEvent {
+                kind: EVENT,
+                actor: Some("makibad"),
+                payload: Some(&payload),
+                ..Default::default()
+            });
+            match appended {
+                Ok(_) => t.recorded = Some((ok, private)),
+                Err(e) => eprintln!("makibad: cannot record a repository's visibility: {e}"),
             }
         }
     }
@@ -347,5 +366,56 @@ mod tests {
         ] {
             assert_eq!(github_repo(url), None, "{url}");
         }
+    }
+
+    /// A pass over `dir` with no machine string and nothing read yet.
+    fn pass_over(dir: &std::path::Path) -> PrivateRepos {
+        let mut p = PrivateRepos::from_env(dir.to_path_buf());
+        p.machine = Ok(Vec::new());
+        p
+    }
+
+    /// Hand `p` the reading `(ok, private)` of `identity` as its thread would.
+    fn read(p: &mut PrivateRepos, w: &StateWriter, identity: &str, reading: (bool, bool)) {
+        let (tx, rx) = channel();
+        tx.send(reading).unwrap();
+        p.job = Some(Job {
+            identity: identity.into(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            handle: None,
+            rx,
+        });
+        p.harvest(w);
+    }
+
+    /// Diff review round 1: a private reading whose record could not be written is written by a
+    /// later pass, so a restart does not go by the older public record.
+    #[test]
+    fn a_reading_that_could_not_be_recorded_is_recorded_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        w.ensure_project("q", None, Some("https://github.com/stand-in/repo-one"))
+            .unwrap();
+        let hooks = dir.path().join("hooks");
+        let mut p = pass_over(&hooks);
+        p.publish(&w).unwrap();
+        read(&mut p, &w, "stand-in/repo-one", (true, false));
+        w.conn()
+            .execute_batch(
+                "CREATE TRIGGER no_events BEFORE INSERT ON events
+                 BEGIN SELECT RAISE(ABORT, 'no room'); END",
+            )
+            .unwrap();
+        read(&mut p, &w, "stand-in/repo-one", (true, true));
+        w.conn().execute_batch("DROP TRIGGER no_events").unwrap();
+        // The next pass, with no read of its own.
+        p.harvest(&w);
+        let mut restarted = pass_over(&hooks);
+        restarted.publish(&w).unwrap();
+        let list = private_strings::read(&hooks).unwrap();
+        assert!(
+            list.iter().any(|k| k.value == "stand-in/repo-one"),
+            "{list:?}"
+        );
     }
 }
