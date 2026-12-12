@@ -17,6 +17,7 @@ warning.order.unread_lead	not read, so held as if waiting
 warning.order.mutual	{list} may add a check too: the two hold each other, and the person decides their order
 warning.range_mode	range {id} was approved under merge_approval_mode {approved} and the mode now is {mode}
 warning.safety_list	the pull request changes the list of safety tests ({file})
+warning.safety_names	the pull request drops tests from the list of safety tests ({file})
 warning.more	and {n} more
 warning.at.test_commit	test commit
 warning.at.base	base
