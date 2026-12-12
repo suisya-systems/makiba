@@ -213,7 +213,7 @@ impl Ctx {
         // 9 and 10 on the words as written (before wrappers are removed) and as resolved.
         let resolved: Vec<Vec<Word>> = cmds.iter().map(|c| c.words.clone()).collect();
         for ws in simple.iter().chain(resolved.iter()) {
-            self.runners(ws, depth, line.cwds.as_ref())?;
+            self.runners(ws, depth, text, line.cwds.as_ref())?;
             self.xargs(ws, text)?;
         }
         // Heredocs and here-strings fed to a shell or an interpreter.
@@ -505,6 +505,18 @@ impl Ctx {
         }
         if let Some(lang) = interpreter(p) {
             let (code, source) = inline_code(lang, rest);
+            // An interpreter that changes folder before its inline code (ruby's -C, any
+            // --chdir) is refused whole: its relative paths cannot be read. perl's -C is its
+            // character-set switch, not a folder.
+            let chdir = rest.iter().any(|w| {
+                let v = w.value.as_str();
+                v == "--chdir"
+                    || v.starts_with("--chdir=")
+                    || (lang != Lang::Perl && v.starts_with("-C"))
+            });
+            if chdir && !code.is_empty() {
+                return Err(unreadable(&shown, "inline code run in another folder"));
+            }
             // perl's code was read above.
             if lang != Lang::Perl {
                 for text in &code {
@@ -622,13 +634,21 @@ impl Ctx {
             .split(|c: char| !(c.is_ascii_alphanumeric() || "._/+@~-".contains(c)))
             .filter(|t| !t.is_empty() && t.chars().any(|c| c.is_ascii_alphanumeric()))
             .collect();
-        if tokens.is_empty() {
+        if code.trim().is_empty() {
             return Ok(());
         }
-        if self.keep_missing && tokens.iter().any(|t| t.split('/').any(|p| p == KEEP)) {
+        if self.keep_missing && code.contains(KEEP) {
             return Err(keep_refusal(shown));
         }
+        // Code on a line that binds HOME, and that may expand a home path, cannot be read.
+        if !bound_only(line.text, "HOME") && (code.contains('~') || code.contains("HOME")) {
+            return Err(unreadable(shown, "inline code on a line that binds HOME"));
+        }
         let t = self.tracked()?;
+        // A tracked path anywhere in the code (with spaces or any other character in it).
+        if let Some(rel) = t.files.iter().find(|f| code.contains(f.as_str())) {
+            return Err(code_refusal(shown, rel));
+        }
         for tok in &tokens {
             let w = text_word(tok);
             if let Reading::Paths(ps) = self.read_word(&w, line.text, line.cwds.as_ref()) {
@@ -710,12 +730,22 @@ impl Ctx {
             )
     }
 
+    /// A shell body on a line `outer` that binds HOME is refused whole: the body's tilde and
+    /// `$HOME` would be read against the hook's own HOME.
+    fn home_kept(&self, outer: &str) -> Result<(), Refusal> {
+        if bound_only(outer, "HOME") {
+            return Ok(());
+        }
+        Err(unreadable(outer, "a shell body on a line that binds HOME"))
+    }
+
     /// Rule 9: after a runner, every later word is read again as a command line, starting in
-    /// the folders of the line that runs it.
+    /// the folders of the line `text` that runs it.
     fn runners(
         &self,
         ws: &[Word],
         depth: usize,
+        text: &str,
         cwds: Option<&Vec<PathBuf>>,
     ) -> Result<(), Refusal> {
         for (i, w) in ws.iter().enumerate() {
@@ -727,6 +757,7 @@ impl Ctx {
                 if x.value.trim().is_empty() || x.value == w.value {
                     continue;
                 }
+                self.home_kept(text)?;
                 self.line(&x.value, depth + 1, cwds)?;
             }
             if words::names(&w.value, "eval") && later.len() > 1 {
@@ -762,6 +793,7 @@ impl Ctx {
                 .any(|o| SHELLS.iter().chain(&["eval"]).any(|s| words::names(o, s)));
         let lang = owner.is_empty() || owner.iter().any(|o| interpreter(o).is_some());
         if shell {
+            self.home_kept(line.text)?;
             self.line(body, depth + 1, line.cwds.as_ref())?;
         }
         if lang {

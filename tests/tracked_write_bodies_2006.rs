@@ -3,10 +3,13 @@
 //! where one command of the line runs that program, takes `-v` for a version only where the
 //! program stops on it and only among the options, reads every `-e` of node and ruby wherever
 //! it stands, keeps a redirection's operator past a substitution in its target, and reads no
-//! tilde as its own `HOME` once the line binds `HOME`.
+//! tilde as its own `HOME` once the line binds `HOME`. Three classes are refused whole: a shell
+//! body or inline code on a line that binds `HOME`, inline code run in another folder (`-C`,
+//! `--chdir`), and inline code that names a tracked path anywhere, spaces included.
 //!
 //! The hook runs as Claude Code would, with a Bash payload, in a git repository of its own
-//! whose one tracked file is `src/a.rs`. `HOME` and `TMPDIR` are folders outside it.
+//! whose tracked files are `src/a.rs` and `src/a b.rs`. `HOME` and `TMPDIR` are folders
+//! outside it.
 
 use serde_json::json;
 use std::io::Write;
@@ -38,6 +41,7 @@ fn world() -> World {
     git(&["init", "-q"]);
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("src/a.rs"), "a\n").unwrap();
+    std::fs::write(root.join("src/a b.rs"), "a\n").unwrap();
     git(&["add", "--", "."]);
     std::fs::create_dir(root.join(".makiba-keep")).unwrap();
     World {
@@ -114,6 +118,16 @@ fn shell_bodies_stdin_feeds_and_verbose_flags_cannot_write_a_tracked_file() {
         // A tilde is not read as the hook's HOME once the line binds HOME.
         "HOME=\"$PWD/src\"; echo x > ~/a.rs",
         "export HOME=src; echo x > ~/a.rs",
+        // Refused whole: a shell body on a line that binds HOME.
+        "HOME=src bash -c 'echo x > ~/a.rs'",
+        "HOME=src; bash <<'EOF'\necho x > ~/a.rs\nEOF",
+        "HOME=src python3 -c 'open(__import__(\"os\").path.expanduser(\"~/a.rs\"), \"w\")'",
+        // Refused whole: inline code run in another folder.
+        "ruby -C src -e 'File.write(\"a.rs\", \"x\")'",
+        "ruby --chdir=src -e 'puts 1'",
+        // Refused whole: inline code naming a tracked path anywhere, spaces included.
+        "python3 -c 'open(\"src/a b.rs\", \"w\")'",
+        "node -e 'require(\"fs\").writeFileSync(\"./src/a b.rs\", \"x\")'",
         // -v is verbose execution in a shell, Python and Ruby, which then read standard input.
         "printf 'echo x > src/a.rs\\n' | bash -v",
         "printf 'echo x > src/a.rs\\n' | sh -v",
@@ -145,6 +159,8 @@ fn reads_in_a_body_and_version_questions_pass() {
         "cd src && bash -c 'echo x > $TMPDIR/y'",
         "bash <<< 'echo x > $TMPDIR/y'",
         "ruby -e 0 -e 'puts 1'",
+        "perl -CSD -e 'print 1'",
+        "HOME=/x git status",
         "node -r ./helper.js -e 'console.log(1)'",
         "echo x > ~/a",
         "cat < \"$(printf src/a.rs)\" > $TMPDIR/b",
