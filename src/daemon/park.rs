@@ -375,8 +375,8 @@ pub fn parked_worker(w: &StateWriter, agent: &str) -> Result<Option<String>> {
 /// its last one was answered or withdrawn (by the secretary, the person or `makibad`), so nothing
 /// would bring it back otherwise. The reason is what became of its newest entry. A run waiting
 /// for a landing (Issue 284) is left parked: its landing wakes it (`ahead::settle`). So is a run
-/// whose abandon question the person answered yes (Issue 2045), unless a later answer other than
-/// yes to the same question decides over it: it is to be closed.
+/// whose newest answer to its abandon question is the person's yes (Issue 2045): it is to be
+/// closed.
 pub fn settle(w: &StateWriter) -> Result<()> {
     type Row = (
         String,
@@ -397,16 +397,14 @@ pub fn settle(w: &StateWriter) -> Result<()> {
                AND NOT EXISTS (SELECT 1 FROM pending a WHERE a.run_id = r.id
                                AND a.kind = 'question' AND a.status = 'answered'
                                AND a.answer = 'yes' AND a.answered_by = '{}'
-                               AND a.question = {q}
-                               AND NOT EXISTS (SELECT 1 FROM pending n WHERE n.run_id = r.id
-                                               AND n.kind = 'question' AND n.question = {q}
-                                               AND n.status = 'answered' AND n.id > a.id
-                                               AND n.answer <> 'yes'))
+                               AND a.question = {q} AND a.id = {newest})
              ORDER BY r.id",
             super::belt::LANDING_WAIT,
             super::auto_refused::HELD,
             crate::spec::AGENT_PERSON,
-            q = super::door::abandon_question_sql("r")
+            q = super::door::abandon_question_sql("r"),
+            newest =
+                super::door::newest_answered_sql("r.id", &super::door::abandon_question_sql("r"))
         ))?
         .query_map([], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))

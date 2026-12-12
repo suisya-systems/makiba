@@ -178,6 +178,22 @@ pub(super) fn abandon_question_sql(run: &str) -> String {
     format!("('Abandon ' || {run}.task_id || ' and close it as abandoned')")
 }
 
+/// The id of the newest answered entry of the run `run_id` (an SQL expression) asking `question`
+/// (an SQL expression), as SQL. Newest by the door's record of the answer, as `language_approval`
+/// reads it (Issue 1521): never by the entry's id, since two entries of one question may be
+/// answered in either order, nor by `answered_at`. An answered entry with no such record counts
+/// as the newest.
+pub(super) fn newest_answered_sql(run_id: &str, question: &str) -> String {
+    format!(
+        "(SELECT p.id FROM pending p WHERE p.run_id = {run_id} AND p.kind = 'question'
+            AND p.status = 'answered' AND p.question = {question}
+          ORDER BY (SELECT max(c.id) FROM commands c
+                     WHERE c.status IN ('accepted', 'done') AND c.verb = 'answer'
+                       AND json_extract(c.args_json, '$.id') = p.id) DESC NULLS FIRST,
+                   p.id DESC LIMIT 1)"
+    )
+}
+
 /// Issue 2045: why `actor` may not answer the entry `args` names, the abandon question of its
 /// run's task, or `None`. Only the person's own answer counts for the close, so any other answer
 /// (the secretary's, the operator's) is refused and leaves the entry to the person.
@@ -5576,8 +5592,9 @@ fn limit_question(task: &str, finding: &str) -> String {
 
 /// Issue 2045: `Ok` when the pending entry `pending` of the run `run` of `task` is the person's
 /// own yes to `abandon_question` with `reason` as its `why` (the record an accepted limit is read
-/// from), else the refusal: an abandon that is not the person's own close needs it. A later
-/// answer other than yes to the same question for the run decides over it.
+/// from), else the refusal: an abandon that is not the person's own close needs it. It counts
+/// only as the newest answer to that question for the run (`newest_answered_sql`): the person's
+/// later no decides over it.
 fn abandon_yes(
     w: &StateWriter,
     task: &str,
@@ -5591,14 +5608,14 @@ fn abandon_yes(
         Some(id) => w
             .conn()
             .query_row(
-                "SELECT EXISTS (SELECT 1 FROM pending
-                   WHERE id = ?1 AND run_id = ?2 AND kind = 'question' AND status = 'answered'
-                     AND answer = 'yes' AND answered_by = ?3 AND question = ?4
-                     AND json_extract(context_json, '$.why') = ?5 AND answered_at IS NOT NULL
-                     AND NOT EXISTS (SELECT 1 FROM pending n WHERE n.run_id = ?2
-                                     AND n.kind = 'question' AND n.question = ?4
-                                     AND n.status = 'answered' AND n.id > pending.id
-                                     AND n.answer <> 'yes'))",
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM pending
+                       WHERE id = ?1 AND run_id = ?2 AND kind = 'question' AND status = 'answered'
+                         AND answer = 'yes' AND answered_by = ?3 AND question = ?4
+                         AND json_extract(context_json, '$.why') = ?5 AND answered_at IS NOT NULL
+                         AND id = {})",
+                    newest_answered_sql("?2", "?4")
+                ),
                 params![id, run, crate::spec::AGENT_PERSON, question, reason],
                 |r| r.get(0),
             )
