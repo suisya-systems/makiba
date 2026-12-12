@@ -62,7 +62,11 @@ fn text_of(
         .filter(|s| !s.is_empty());
     match summary {
         Some(s) => (s, "words"),
-        None => (one_line(title), "title"),
+        // A candidate an unreadable read left with no title: the Issue's number, never a blank.
+        None => match one_line(title) {
+            t if t.is_empty() => (format!("#{issue}"), "title"),
+            t => (t, "title"),
+        },
     }
 }
 
@@ -165,10 +169,13 @@ pub fn write_report(
     let (mut landed, mut unlanded, mut waiting) = (vec![], vec![], vec![]);
     for it in range["items"].as_array().into_iter().flatten() {
         let issue = it["issue"].as_i64().unwrap_or_default();
-        let (title, admitted) = candidates
-            .get(&issue)
-            .cloned()
-            .unwrap_or_else(|| (it["title"].as_str().unwrap_or_default().to_string(), true));
+        let own = it["title"].as_str().unwrap_or_default().to_string();
+        // The candidate's title; where a refresh left none (or dropped the candidate), the run's.
+        let (title, admitted) = match candidates.get(&issue) {
+            Some((t, a)) if !t.trim().is_empty() => (t.clone(), *a),
+            Some((_, a)) => (own, *a),
+            None => (own, true),
+        };
         let (text, _) = text_of(&words, &lang, repo.as_deref(), issue, &title);
         match it["place"].as_str().unwrap_or_default() {
             "landed" => landed.push(json!({"issue": issue, "pr": it["pr"], "text": text})),
@@ -234,4 +241,83 @@ fn lines_of(
     .flatten()
     .collect();
     format!("{} {id}: {}.", word(lang, "line.report"), parts.join(" / "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::belt::tests::{active_range, org, run_of};
+
+    #[test]
+    fn a_blank_title_is_the_issue_number_and_text_is_one_line() {
+        assert_eq!(text_of(&[], "en", None, 7, " \n ").0, "#7");
+        assert_eq!(text_of(&[], "en", None, 7, "a\n b").0, "a b");
+    }
+
+    /// A refresh left a candidate with no title, and dropped another: the report still has text.
+    #[test]
+    fn a_report_after_a_candidate_refresh_has_no_blank_text() {
+        let (_dir, w) = org();
+        let id = active_range(&w, None);
+        run_of(&w, id, "t1");
+        w.conn()
+            .execute(
+                "UPDATE runs SET status = 'completed' WHERE task_id = 't1'",
+                [],
+            )
+            .unwrap();
+        w.append_event(&NewEvent {
+            kind: "belt_dispatched",
+            actor: Some("makibad"),
+            payload: Some(&json!({"range_id": id, "issue": 1, "task_id": "t1"})),
+            ..Default::default()
+        })
+        .unwrap();
+        w.append_event(&NewEvent {
+            kind: "belt_skipped",
+            actor: Some("secretary"),
+            payload: Some(&json!({"range_id": id, "issue": 8, "reason": "r"})),
+            ..Default::default()
+        })
+        .unwrap();
+        let read = w
+            .append_event(&NewEvent {
+                kind: "range_read",
+                actor: Some("makibad"),
+                payload: Some(&json!({"range_id": id, "complete": true})),
+                ..Default::default()
+            })
+            .unwrap();
+        w.conn()
+            .execute(
+                "INSERT INTO range_candidates (range_id, read_id, position, issue, title, body,
+                                               admitted) VALUES (?1, ?2, 0, 1, '', 'b', 1)",
+                rusqlite::params![id, read],
+            )
+            .unwrap();
+        write_report(&w, id, "ended", Some("person"))
+            .unwrap()
+            .unwrap();
+        let r = report_of_last(w.conn(), id);
+        for list in ["landed", "unlanded"] {
+            for i in r[list].as_array().unwrap() {
+                assert!(!i["text"].as_str().unwrap().trim().is_empty(), "{r}");
+            }
+        }
+        // Issue 1's candidate has no title: the run's; Issue 8 has no candidate and no title.
+        assert_eq!(r["unlanded"][0]["text"], json!("T"), "{r}");
+        assert_eq!(r["unlanded"][1]["text"], json!("#8"), "{r}");
+    }
+
+    fn report_of_last(c: &Connection, id: i64) -> Value {
+        let p: String = c
+            .query_row(
+                "SELECT payload_json FROM events WHERE kind = 'range_reported'
+                   AND json_extract(payload_json, '$.range_id') = ?1 ORDER BY id DESC LIMIT 1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&p).unwrap()
+    }
 }
