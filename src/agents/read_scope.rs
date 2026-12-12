@@ -457,6 +457,14 @@ pub fn narrow(entries: &[PathBuf], cap: usize) -> (Vec<PathBuf>, Vec<(PathBuf, S
                             p,
                             "it lies beside a credential-named place and holds a character the sandbox reads as a pattern".into(),
                         ));
+                    } else if p.to_str().is_none() {
+                        // The settings hold paths as text: a name that is not UTF-8 would be
+                        // written with U+FFFD and could name a credential place (diff review
+                        // round 7).
+                        left.push((
+                            p,
+                            "it lies beside a credential-named place and its name is not UTF-8, which the settings cannot hold as it is".into(),
+                        ));
                     } else {
                         kept.push(p);
                     }
