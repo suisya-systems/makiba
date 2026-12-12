@@ -172,7 +172,13 @@ fn check_read(tool: &str, payload: &Value) -> Result<(), Refusal> {
                     "the Read tool's payload has no file_path",
                 ));
             }
-            match lists.may_read(&read_scope::expand(&path, home, root)) {
+            let target = read_scope::expand(&path, home, root);
+            // A plan the file tools may write (`~/.claude/plans/`, as `check` allows) is read back.
+            let plans = resolve(&home.join(".claude/plans"));
+            if target.starts_with(&plans) && target != plans {
+                return Ok(());
+            }
+            match lists.may_read(&target) {
                 true => Ok(()),
                 false => Err(outside(&path)),
             }
