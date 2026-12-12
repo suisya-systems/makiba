@@ -1,6 +1,7 @@
 //! Issue 2006, after the diff review: `makiba hook worker-boundary` reads a shell body in the
-//! folders of the line that runs it, ties standard input fed by a heredoc or here-string to as
-//! many commands as it feeds, and takes `-v` for a version only where the program stops on it.
+//! folders of the line that runs it, counts standard input fed by a heredoc or here-string only
+//! where one command of the line runs that program, takes `-v` for a version only where the
+//! program stops on it and only among the options, and reads every `-e` of node and ruby.
 //!
 //! The hook runs as Claude Code would, with a Bash payload, in a git repository of its own
 //! whose one tracked file is `src/a.rs`. `HOME` and `TMPDIR` are folders outside it.
@@ -94,6 +95,14 @@ fn shell_bodies_stdin_feeds_and_verbose_flags_cannot_write_a_tracked_file() {
         // One shell's here-string does not feed another shell of the line.
         "bash <<< true; printf 'echo x > src/a.rs\\n' | bash",
         "bash <<'EOF'\ntrue\nEOF\nprintf 'echo x > src/a.rs\\n' | bash",
+        "bash <<< true <<< true; printf 'echo x > src/a.rs\\n' | bash",
+        "bash <<< true; bash <<< 'echo x > src/a.rs'",
+        // A help word after `--` or `-` is the code's own argument.
+        "printf 'echo x > src/a.rs\\n' | bash -s -- --help",
+        "printf 'open(\"src/a.rs\", \"w\")\\n' | python3 - --version",
+        // Every -e of node and ruby runs.
+        "ruby -e 0 -e 'File.write(\"src/a.rs\", \"x\")'",
+        "node -e 0 -e 'require(\"fs\").writeFileSync(\"src/a.rs\", \"x\")'",
         // -v is verbose execution in a shell, Python and Ruby, which then read standard input.
         "printf 'echo x > src/a.rs\\n' | bash -v",
         "printf 'echo x > src/a.rs\\n' | sh -v",
@@ -124,7 +133,7 @@ fn reads_in_a_body_and_version_questions_pass() {
         "cd src && sh -c 'cat a.rs'",
         "cd src && bash -c 'echo x > $TMPDIR/y'",
         "bash <<< 'echo x > $TMPDIR/y'",
-        "bash <<< true; bash <<< 'cat src/a.rs'",
+        "ruby -e 0 -e 'puts 1'",
         "python3 - <<'EOF'\nprint(1)\nEOF",
         "bash --version",
         "printf x | node -v",

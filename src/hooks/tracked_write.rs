@@ -646,17 +646,14 @@ impl Ctx {
         Ok(())
     }
 
-    /// Whether heredocs or here-strings of the line feed every command that may run the
-    /// program `p`. A feed is not tied to one command of the line, so the feeds owned by `p`
-    /// must be at least as many as the commands as written that name it in any word.
+    /// Whether a heredoc or here-string of the line feeds the one command that may run the
+    /// program `p`. A feed is not tied to one command of the line (one command may take several,
+    /// of which only the last is read), so it counts only where exactly one command as written
+    /// names `p` in any word.
     fn owns_input(&self, line: &Line, p: &str) -> bool {
         let fed = |owner: &[String]| owner.iter().any(|o| o == p);
-        let feeds = line.bodies.iter().filter(|b| fed(&b.owner)).count()
-            + line
-                .redirs
-                .iter()
-                .filter(|r| r.op == "<<<" && fed(&r.owner))
-                .count();
+        let feeds = line.bodies.iter().any(|b| fed(&b.owner))
+            || line.redirs.iter().any(|r| r.op == "<<<" && fed(&r.owner));
         let base = words::base(p);
         let runs = line
             .simple
@@ -666,7 +663,7 @@ impl Ctx {
                     .any(|w| w.value == p || words::names(&w.value, &base))
             })
             .count();
-        feeds > 0 && feeds >= runs
+        feeds && runs == 1
     }
 
     /// Rule 9b for a shell: code from standard input.
@@ -1138,7 +1135,8 @@ fn inline_code(lang: Lang, rest: &[Word]) -> (Vec<String>, Source<'_>) {
                 break;
             }
         }
-        if operand || !code.is_empty() {
+        // Python stops reading options at its code; node, perl and ruby read every -e.
+        if operand || (lang == Lang::Python && !code.is_empty()) {
             break;
         }
     }
@@ -1155,7 +1153,9 @@ fn inline_code(lang: Lang, rest: &[Word]) -> (Vec<String>, Source<'_>) {
 
 /// True when the words of program `p` ask for a version or help, so that it reads nothing
 /// from standard input. A short letter counts only for the program that stops on it: `-v` is
-/// verbose execution in a shell, Python and Ruby, and `-V` is also verbose in Ruby.
+/// verbose execution in a shell, Python and Ruby, and `-V` is also verbose in Ruby. Only the
+/// options before `--`, `-` or the first other word count: those after are the code's own
+/// arguments.
 fn asks_version(p: &str, rest: &[Word]) -> bool {
     let short: &[&str] = match interpreter(p) {
         Some(Lang::Python) => &["-V", "-h"],
@@ -1164,8 +1164,8 @@ fn asks_version(p: &str, rest: &[Word]) -> bool {
         Some(Lang::Ruby) => &["-h"],
         None => &[],
     };
-    rest.iter().any(|w| {
-        let v = w.value.as_str();
-        v == "--version" || v == "--help" || short.contains(&v)
-    })
+    rest.iter()
+        .map(|w| w.value.as_str())
+        .take_while(|v| v.starts_with('-') && *v != "-" && *v != "--")
+        .any(|v| v == "--version" || v == "--help" || short.contains(&v))
 }
