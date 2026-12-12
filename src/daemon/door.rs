@@ -4645,7 +4645,7 @@ struct FollowUps<'a> {
 fn bare_line(line: &str) -> (&str, bool) {
     let mut s = line.trim_start();
     let mut item = false;
-    if let Some(r) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")) {
+    if let Some(r) = ["- ", "* ", "+ "].iter().find_map(|m| s.strip_prefix(m)) {
         (s, item) = (r, true);
     } else {
         let r = s.trim_start_matches(|c: char| c.is_ascii_digit());
@@ -4690,11 +4690,14 @@ fn follow_up_label(bare: &str) -> Option<&str> {
 /// Read `text` for follow-ups, outside fenced code. A follow-up is a line that starts with
 /// `Follow-up` (or `Follow-ups`, `Followup`, `Follow up`, also after `Proposed `); a label with
 /// nothing after it, or ending `:` with no mark, is a heading, and each list item under it is a
-/// follow-up. Its mark is the first word after the label (a number of the label aside, or after
-/// its colon), or of the item.
+/// follow-up, however the list is indented; an item indented further than the list's own is a
+/// detail of one. Its mark is the first word after the label (a number of the label aside, or
+/// after its colon), or of the item.
 fn follow_ups(text: &str) -> FollowUps<'_> {
     let mut found = FollowUps::default();
     let (mut fence, mut under) = (false, false);
+    // The indentation of the items of the list under the last heading.
+    let mut margin = usize::MAX;
     for line in text.lines() {
         if line.trim_start().starts_with("```") {
             fence = !fence;
@@ -4725,18 +4728,20 @@ fn follow_ups(text: &str) -> FollowUps<'_> {
             if tail == "none" || tail.starts_with("none ") || tail.starts_with("none.") {
                 under = false;
             } else if count || (rest.trim_end().ends_with(':') && !follow_up_mark(rest)) {
-                under = true;
+                (under, margin) = (true, usize::MAX);
             } else {
                 under = false;
                 let after = rest.split_once(':').map(|(_, a)| a);
                 note(follow_up_mark(rest) || after.is_some_and(follow_up_mark));
             }
-        } else if under && !line.starts_with([' ', '\t']) {
-            if item {
+        } else if under {
+            let indent = line.len() - line.trim_start().len();
+            if item && indent <= margin {
+                margin = indent;
                 if !words.eq_ignore_ascii_case("none") {
                     note(follow_up_mark(words));
                 }
-            } else if !line.trim().is_empty() {
+            } else if !item && indent == 0 && !line.is_empty() {
                 under = false;
             }
         }
@@ -15376,7 +15381,31 @@ fn tool(v: Verb) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONTEXT_PARTS, Verb, curator_at_work, dispatch_issue, json, save_note, tool};
+    use super::{
+        CONTEXT_PARTS, Verb, curator_at_work, dispatch_issue, follow_ups, json, save_note, tool,
+    };
+
+    /// Issue 2007, diff review round 1: an item under a follow-ups heading is one also when the
+    /// list is indented or uses `+`; one indented further than the list's items is a detail.
+    #[test]
+    fn a_follow_up_list_is_read_however_it_is_indented() {
+        for text in [
+            "Follow-ups:\n  - widen the check",
+            "- Follow-ups:\n    - widen the check",
+            "Follow-ups:\n+ widen the check",
+            "Follow-ups:\n    - now: one thing\n  - widen the check",
+        ] {
+            let found = follow_ups(text);
+            assert!(found.any && found.unmarked.is_some(), "{text}");
+        }
+        for text in [
+            "Follow-ups:\n  - now: one thing\n    - seen in this run\n  - backlog: another",
+            "Follow-ups:\n+ now: one thing\n  continued here",
+        ] {
+            let found = follow_ups(text);
+            assert!(found.any && found.unmarked.is_none(), "{text}");
+        }
+    }
 
     /// Issue 1977: a longer fence is read as a fence, a tilde fence hides its lines, and the column
     /// of an indented line counts its indentation.
