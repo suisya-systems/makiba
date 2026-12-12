@@ -7,8 +7,10 @@
 //! names, to `FILE` in its hooks folder (`<state>/git-hooks`), outside every agent's write
 //! surface; its push reads it there (`read`), leaves out the run's own repository
 //! (`private_repos::without_own`) and refuses a commit that raises a known value's count, a commit
-//! message or a branch name holding one (`daemon::push`). A refusal names the kind of string,
-//! never its value: every path or name a refusal shows goes through `redact` first.
+//! message or a branch name holding one (`daemon::push`). The code run's git hooks read it too,
+//! from the folder a run's `core.hooksPath` names, and refuse the same at the commit (Issue 2052,
+//! `git_hook`). A refusal names the kind of string, never its value: every path or name a refusal
+//! shows goes through `redact` first.
 //!
 //! Strict forms only, nothing guessed. The machine's strings are exact byte matches of the values
 //! as derived. A repository's name matches in any letter case, as GitHub's names do, and only
