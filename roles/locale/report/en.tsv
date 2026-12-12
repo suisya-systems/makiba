@@ -1,0 +1,11 @@
+# The words of a range report (Issue 1970): key, tab, sentence.
+why.closed	it finished without its change reaching the project
+why.skipped	it was set aside before it was done
+why.running	its change had not landed when the range stopped
+why.left_out	it was left out of this range
+why.not_started	it was not started before the range stopped
+ask.answer	it waits for your answer
+line.landed	landed
+line.unlanded	not landed
+line.waiting	waiting on you
+line.report	Report of range

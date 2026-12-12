@@ -1,0 +1,11 @@
+# 範囲の報告の言葉 (Issue 1970): キー, タブ, 文。
+why.closed	変更がプロジェクトに届かないまま終わりました
+why.skipped	完了する前に見送られました
+why.running	範囲が止まった時点では変更がまだ入っていませんでした
+why.left_out	この範囲からは外されていました
+why.not_started	範囲が止まるまでに着手されませんでした
+ask.answer	あなたの答えを待っています
+line.landed	反映済み
+line.unlanded	未反映
+line.waiting	あなたの対応待ち
+line.report	範囲の報告

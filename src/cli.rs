@@ -1332,6 +1332,13 @@ fn approve_preview(id: i64, yes: bool) -> Result<(i64, Result<String, &'static s
     let text = |k: &str| range[k].as_str().unwrap_or("-").to_string();
     println!("Range {id} of {} ({})", text("project"), text("status"));
     println!("Issues: {}", range["issues"]);
+    // Issue 1970: what running the range will change for the person.
+    if let Some(lines) = range["statement"]["lines"].as_array() {
+        println!("What running it changes:");
+        for l in lines {
+            println!("  - {}", l["text"].as_str().unwrap_or("-"));
+        }
+    }
     println!("Takes: {}", text("takes"));
     println!(
         "At once: {}; tasks in all: {}",
