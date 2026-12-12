@@ -3907,24 +3907,8 @@ fn json_block_refusal(role: Role, to: &str, text: &str) -> Option<DoorError> {
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i].trim();
-        // A fence is three or more backticks or tildes; it closes at a line of the same
-        // character, at least as long, with nothing after it.
-        let fence = ['`', '~']
-            .into_iter()
-            .find(|c| line.starts_with(*c))
-            .map(|c| (c, line.chars().take_while(|x| *x == c).count()))
-            .filter(|(_, n)| *n >= 3);
-        if let Some((c, n)) = fence {
-            let info = &line[n * c.len_utf8()..];
+        if let Some((info, close)) = fence_at(&lines, i) {
             let json = info.trim().eq_ignore_ascii_case("json");
-            let close = lines[i + 1..]
-                .iter()
-                .position(|l| {
-                    let l = l.trim();
-                    let k = l.chars().take_while(|x| *x == c).count();
-                    k >= n && l.len() == k * c.len_utf8()
-                })
-                .map(|n| i + 1 + n);
             if let (true, Some(end)) = (json, close) {
                 let body = lines[i + 1..end].join("\n");
                 if let Some(r) = json_refusal(&body, i + 2) {
@@ -3947,6 +3931,27 @@ fn json_block_refusal(role: Role, to: &str, text: &str) -> Option<DoorError> {
         i += 1;
     }
     None
+}
+
+/// The code fence `lines[at]` opens: its info string, and the line that closes it, `None` when
+/// none does. A fence is three or more backticks or tildes; it closes at a line of the same
+/// character, at least as long, with nothing after it.
+fn fence_at<'a>(lines: &[&'a str], at: usize) -> Option<(&'a str, Option<usize>)> {
+    let line = lines[at].trim();
+    let c = ['`', '~'].into_iter().find(|c| line.starts_with(*c))?;
+    let n = line.chars().take_while(|x| *x == c).count();
+    if n < 3 {
+        return None;
+    }
+    let close = lines[at + 1..]
+        .iter()
+        .position(|l| {
+            let l = l.trim();
+            let k = l.chars().take_while(|x| *x == c).count();
+            k >= n && l.len() == k * c.len_utf8()
+        })
+        .map(|p| at + 1 + p);
+    Some((&line[n * c.len_utf8()..], close))
 }
 
 /// The refusal for `block` (starting at line `first` of the message) when it does not parse.
@@ -4695,17 +4700,22 @@ fn follow_up_label(bare: &str) -> Option<&str> {
 /// after its colon), or of the item.
 fn follow_ups(text: &str) -> FollowUps<'_> {
     let mut found = FollowUps::default();
-    let (mut fence, mut under) = (false, false);
+    let mut under = false;
     // The indentation of the items of the list under the last heading.
     let mut margin = usize::MAX;
-    for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            fence = !fence;
+    let lines: Vec<&str> = text.lines().collect();
+    let mut at = 0;
+    while at < lines.len() {
+        let line = lines[at];
+        // A block of code is not read. A fence that never closes hides nothing, and a line of
+        // inline code is no backtick fence.
+        if let Some((info, Some(end))) = fence_at(&lines, at)
+            && !(line.trim_start().starts_with('`') && info.contains('`'))
+        {
+            at = end + 1;
             continue;
         }
-        if fence {
-            continue;
-        }
+        at += 1;
         let (words, item) = bare_line(line);
         let mut note = |marked: bool| {
             found.any = true;
@@ -15404,6 +15414,28 @@ mod tests {
         ] {
             let found = follow_ups(text);
             assert!(found.any && found.unmarked.is_none(), "{text}");
+        }
+    }
+
+    /// Issue 2007, diff review round 2: a follow-up quoted in a code block is none, whatever the
+    /// block's fence; a fence that never closes hides nothing.
+    #[test]
+    fn a_follow_up_in_a_code_block_is_not_read() {
+        for text in [
+            "```\nFollow-up: quoted\n```",
+            "~~~\nFollow-up: quoted\n~~~",
+            "````md\n```\nFollow-up: quoted\n```\n````",
+            "~~~\n```\nFollow-up: quoted\n~~~",
+        ] {
+            assert!(!follow_ups(text).any, "{text}");
+        }
+        for text in [
+            "```\nFollow-up: never closed",
+            "````\n```\nFollow-up: the fence is longer than the line after it",
+            "~~~\nquoted\n~~~\nFollow-up: after the block",
+            "```a``` is the fence\nFollow-up: not in a block\n```\n```",
+        ] {
+            assert!(follow_ups(text).unmarked.is_some(), "{text}");
         }
     }
 
