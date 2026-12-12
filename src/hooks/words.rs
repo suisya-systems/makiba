@@ -84,6 +84,33 @@ pub fn simple_commands(text: &str) -> Result<Vec<Vec<Word>>, Lost> {
     Ok(p.out)
 }
 
+/// A redirection the shell makes (Issue 2006): its operator as written (`>`, `>>`, `>&`, `&>`,
+/// `<`, `<<<`, `<>`, `>|` and the like, without a descriptor number), its target word, and the
+/// values of the words its command had before it (its program first, when written first).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Redirect {
+    pub op: String,
+    pub target: Word,
+    pub owner: Vec<String>,
+}
+
+/// A heredoc's body as written (Issue 2006), quoted or not, with the values of the words its
+/// command had before the `<<`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Heredoc {
+    pub body: String,
+    pub owner: Vec<String>,
+}
+
+/// The redirections and heredoc bodies of `text` (Issue 2006), read by the same cut as
+/// [`simple_commands`], or `Lost`. A redirection inside an arithmetic or a `[[ ... ]]` (where
+/// `>` compares) is not one.
+pub fn redirections(text: &str) -> Result<(Vec<Redirect>, Vec<Heredoc>), Lost> {
+    let mut p = Parser::new(text, 0);
+    p.list(None)?;
+    Ok((p.redirs, p.bodies))
+}
+
 /// The commands of `text` as [`commands`] gives them, but with no variable expanded: each word's
 /// `value` keeps `$X` as written. For a reader that must not trust a guessed expansion (a name
 /// set inside a substitution's subshell, or by `unset`, `read` or `for`, which [`commands`] does
@@ -585,6 +612,13 @@ struct Parser {
     pair: Option<usize>,
     /// How deep inside `${...}` the parser is: there a backslash-newline stays in the value.
     in_param: usize,
+    /// Side outputs (Issue 2006), which change nothing of the cut: the redirections read, the
+    /// operator of the one being read, the heredoc bodies read, and the owners of the heredocs
+    /// waiting (beside `pending`).
+    redirs: Vec<Redirect>,
+    op: String,
+    bodies: Vec<Heredoc>,
+    pending_owner: Vec<Vec<String>>,
 }
 
 /// What the next word is for.
@@ -606,6 +640,10 @@ impl Parser {
             depth,
             pair: None,
             in_param: 0,
+            redirs: vec![],
+            op: String::new(),
+            bodies: vec![],
+            pending_owner: vec![],
         }
     }
 
@@ -692,7 +730,9 @@ impl Parser {
                         &mut pattern,
                     );
                     if ch == '&' && nc == '>' {
+                        let from = self.i;
                         self.i += if self.at(self.i + 2) == '>' { 3 } else { 2 };
+                        self.op = self.c[from..self.i].iter().collect();
                         next = Next::Redirect;
                         continue;
                     }
@@ -771,8 +811,10 @@ impl Parser {
                         word = None;
                     }
                     self.finish_word(&mut word, &mut cur, &mut next, &mut pattern, &mut cases)?;
+                    let from = self.i;
                     if ch == '<' && nc == '<' && self.at(self.i + 2) == '<' {
                         self.i += 3;
+                        self.op = "<<<".into();
                         next = Next::Redirect;
                     } else if ch == '<' && nc == '<' {
                         self.i += 2;
@@ -788,6 +830,7 @@ impl Parser {
                         {
                             self.i += 1;
                         }
+                        self.op = self.c[from..self.i].iter().collect();
                         next = Next::Redirect;
                     }
                 }
@@ -868,12 +911,24 @@ impl Parser {
             return Ok(());
         };
         match *next {
-            Next::Redirect => {}
+            Next::Redirect => {
+                let op = std::mem::take(&mut self.op);
+                if !self.mute && cur.first().is_none_or(|c| c.raw != "[[") {
+                    let owner = cur.iter().map(|c| c.value.clone()).collect();
+                    self.redirs.push(Redirect {
+                        op,
+                        target: w,
+                        owner,
+                    });
+                }
+            }
             Next::Heredoc(strip) => {
                 if w.raw.contains(['$', '`']) && !w.quoted() {
                     return Err(Lost);
                 }
                 let expand = !w.quoted();
+                self.pending_owner
+                    .push(cur.iter().map(|c| c.value.clone()).collect());
                 self.pending.push((w.value, strip, expand));
             }
             Next::Word => {
@@ -949,7 +1004,9 @@ impl Parser {
     /// substitutions are read; the rest of the body is not.
     fn heredoc_bodies(&mut self) -> Result<(), Lost> {
         let pending = std::mem::take(&mut self.pending);
+        let mut owners = std::mem::take(&mut self.pending_owner).into_iter();
         for (delim, strip, expand) in pending {
+            let owner = owners.next().unwrap_or_default();
             let mut body = String::new();
             loop {
                 if self.i >= self.c.len() {
@@ -993,7 +1050,10 @@ impl Parser {
                 let mut w = empty();
                 p.text(None, &mut w)?;
                 self.out.append(&mut p.out);
+                self.redirs.append(&mut p.redirs);
+                self.bodies.append(&mut p.bodies);
             }
+            self.bodies.push(Heredoc { body, owner });
         }
         Ok(())
     }
@@ -1063,6 +1123,8 @@ impl Parser {
         let mut p = Parser::new(&inner, self.depth + 1);
         p.list(None)?;
         self.out.append(&mut p.out);
+        self.redirs.append(&mut p.redirs);
+        self.bodies.append(&mut p.bodies);
         Ok(())
     }
 
@@ -1300,7 +1362,7 @@ fn empty() -> Word {
 }
 
 /// A word whose raw text and value are `v`, with no parameter in it.
-fn text_word(v: String) -> Word {
+pub(crate) fn text_word(v: String) -> Word {
     Word {
         raw: v.clone(),
         value: v,

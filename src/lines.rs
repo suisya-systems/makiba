@@ -138,6 +138,7 @@ ids! {
     S_23 = Step 23,
     S_24 = Step 24,
     S_25 = Step 25,
+    S_27 = Step 27,
 }
 
 /// What holds a line or a step.
@@ -1380,6 +1381,9 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/phase_setting_1535.rs",
                 func: None,
             },
+            // Its existing-test part (Issue 2006): an existing test is a tracked file, which a
+            // worker changes only with the Edit or Write tool.
+            Holder::Hook("worker-boundary"),
         ],
     },
     Entry {
@@ -1625,6 +1629,21 @@ pub const ENTRIES: &[Entry] = &[
             Holder::Test {
                 file: "tests/secretary_ci_watch_2020.rs",
                 func: Some("a_call_run_in_background_passes"),
+            },
+        ],
+    },
+    Entry {
+        id: S_27,
+        statement: "A worker changes a tracked file only with the Edit or Write tool, and never makes its keep folder where it is missing.",
+        holders: &[
+            Holder::Hook("worker-boundary"),
+            Holder::Settings {
+                file: "roles/worker/settings.json",
+                entry: "hook worker-boundary",
+            },
+            Holder::Test {
+                file: "tests/tracked_write_2006.rs",
+                func: None,
             },
         ],
     },

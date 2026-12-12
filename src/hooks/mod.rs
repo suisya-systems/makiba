@@ -38,6 +38,7 @@ pub mod secretary_boundary;
 pub mod secretary_reads;
 pub mod shell;
 pub mod test_commit;
+pub mod tracked_write;
 pub mod words;
 pub mod worker_boundary;
 
@@ -167,7 +168,7 @@ const HOOKS: &[(&str, Hook, &[crate::lines::Id])] = &[
     (
         "worker-boundary",
         worker_boundary::check,
-        &[crate::lines::L_K4, crate::lines::L_K5],
+        &[crate::lines::L_K4, crate::lines::L_K5, crate::lines::S_27],
     ),
     (
         "secretary-boundary",
