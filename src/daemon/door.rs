@@ -1862,6 +1862,23 @@ fn asked_already(
     context: &Value,
     own: Option<i64>,
 ) -> Result<(), DoorError> {
+    match same_stop_entry(c, task, context, own)? {
+        None => Ok(()),
+        Some((id, asked)) => Err(refuse(
+            ErrorKind::Conflict,
+            format!("pending entry {id} of task {task} is already open for this stop: {asked:?}"),
+            "the person is asked once: act on that entry (a merge entry is closed by the merge); a question of another stop says so with the pending tool's stop_line (budget, tests, gate or own), and your own design or review-round question is withdrawn before it is asked otherwise",
+        )),
+    }
+}
+
+/// The entry `asked_already` refuses for: its number and question.
+fn same_stop_entry(
+    c: &Connection,
+    task: &str,
+    context: &Value,
+    own: Option<i64>,
+) -> Result<Option<(i64, String)>, DoorError> {
     let design = context["kind"] == "design";
     let rounds = context.get("review_rounds").is_some();
     let open: Option<(i64, String)> = c
@@ -1899,14 +1916,29 @@ fn asked_already(
         )
         .optional()
         .map_err(internal)?;
-    match open {
-        None => Ok(()),
-        Some((id, asked)) => Err(refuse(
-            ErrorKind::Conflict,
-            format!("pending entry {id} of task {task} is already open for this stop: {asked:?}"),
-            "the person is asked once: act on that entry (a merge entry is closed by the merge); a question of another stop says so with the pending tool's stop_line (budget, tests, gate or own), and your own design or review-round question is withdrawn before it is asked otherwise",
-        )),
-    }
+    Ok(open)
+}
+
+/// Whether the turn `key` has an `unasked_question` raised and not cleared (Issue 1774).
+fn unasked_open(c: &Connection, key: &str) -> Result<bool, DoorError> {
+    c.query_row(
+        "SELECT COALESCE((SELECT kind FROM events
+           WHERE kind IN ('anomaly_raised', 'anomaly_cleared')
+             AND json_extract(payload_json, '$.rule') = 'unasked_question'
+             AND json_extract(payload_json, '$.turn_key') = ?1
+           ORDER BY id DESC LIMIT 1) = 'anomaly_raised', 0)",
+        [key],
+        |r| r.get(0),
+    )
+    .map_err(internal)
+}
+
+/// The turn key in the secretary's `covers` when its unasked question is raised (Issue 2029).
+fn covering<'a>(c: &Connection, role: Role, args: &'a Value) -> Result<Option<&'a str>, DoorError> {
+    Ok(match args.get("covers").and_then(Value::as_str) {
+        Some(key) if role == Role::Secretary && unasked_open(c, key)? => Some(key),
+        _ => None,
+    })
 }
 
 fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
@@ -1937,18 +1969,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                 return Err(usage(format!("why is no_question or no_task, not {why:?}")));
             }
             // Only a raised one: a clear of a turn not raised (yet) would hide its question.
-            let open: bool = c
-                .query_row(
-                    "SELECT COALESCE((SELECT kind FROM events
-                       WHERE kind IN ('anomaly_raised', 'anomaly_cleared')
-                         AND json_extract(payload_json, '$.rule') = 'unasked_question'
-                         AND json_extract(payload_json, '$.turn_key') = ?1
-                       ORDER BY id DESC LIMIT 1) = 'anomaly_raised', 0)",
-                    [key],
-                    |r| r.get(0),
-                )
-                .map_err(internal)?;
-            if !open {
+            if !unasked_open(c, key)? {
                 return Err(refuse(
                     ErrorKind::NotFound,
                     format!("no open unasked_question for the turn {key:?}"),
@@ -2018,6 +2039,25 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
             if !run_exists(w, task)? {
                 return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
             }
+            // Issue 2029: with covers of a raised unasked question, an entry that already holds
+            // the question is linked to the turn, neither refused nor made a second time.
+            let linking = covering(c, role, args)?;
+            if let Some(key) = linking {
+                let escalated: Option<i64> = c
+                    .query_row(
+                        "SELECT p.id FROM pending p JOIN runs r ON r.id = p.run_id
+                         WHERE r.task_id = ?1 AND p.kind = 'question' AND p.question = ?2
+                           AND p.status = 'escalated' AND p.prompt_text IS NULL
+                         ORDER BY p.id LIMIT 1",
+                        params![task, q],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(internal)?;
+                if let Some(id) = escalated {
+                    return Ok(json!({"id": id, "status": "escalated", "covers": key}));
+                }
+            }
             answered_decides(c, task, q)?;
             // The same question of the same task, still open, is that entry (pending_decisions.py
             // `append`); once escalated, withdrawn or answered, it opens a new one. An entry made
@@ -2041,8 +2081,21 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                 .map_err(internal)?;
                 return Ok(json!({"id": id, "status": "open"}));
             }
-            if role == Role::Secretary {
-                asked_already(c, task, &context, None)?;
+            if role == Role::Secretary
+                && let Err(refused) = asked_already(c, task, &context, None)
+            {
+                let Some(key) = linking else {
+                    return Err(refused);
+                };
+                let Some((id, _)) = same_stop_entry(c, task, &context, None)? else {
+                    return Err(refused);
+                };
+                let status: String = c
+                    .query_row("SELECT status FROM pending WHERE id = ?1", [id], |r| {
+                        r.get(0)
+                    })
+                    .map_err(internal)?;
+                return Ok(json!({"id": id, "status": status, "covers": key}));
             }
             c.execute(
                 "INSERT INTO pending (run_id, kind, question, context_json)
@@ -2069,6 +2122,24 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                     format!("pending entry {id} is a merge, which pending does not {action}"),
                     "withdraw it with merge, action withdraw and its id; the person approves or refuses it with makiba merge",
                 ));
+            }
+            // Issue 2029: an entry already put to the person, named with covers, is linked to
+            // the turn whose question was raised as unasked, and left as it is.
+            if action == "escalate"
+                && let Some(key) = covering(c, role, args)?
+            {
+                let put: Option<String> = c
+                    .query_row(
+                        "SELECT status FROM pending WHERE id = ?1
+                           AND status IN ('escalated', 'answered')",
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(internal)?;
+                if let Some(status) = put {
+                    return Ok(json!({"id": id, "status": status, "covers": key}));
+                }
             }
             if action == "escalate" {
                 missing_context(c, id)?;
@@ -14750,7 +14821,7 @@ fn tool(v: Verb) -> Value {
             &["task_id"],
         ),
         Verb::Pending => (
-            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. The person is asked once: add is refused, with the entry's number, while an unanswered entry of the task asks about the same stop (a stop question makibad wrote, or your own escalated design or review-round question). stop_line (budget, tests, gate) names the stop your question is about, own says it is about none of them; a stop makibad writes later of that line takes your entry's place. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it sets such an allowance, and that yes raises the task's allowance to the entry's number by itself. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them. set_aside (id, reason) is the secretary's own: it sets aside the entry of a step auto mode refused for the secretary when nothing needs it, with a one-line reason; the entry leaves the person's list but stays listed with the reason, and the person can still answer or withdraw it. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold.",
+            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. The person is asked once: add is refused, with the entry's number, while an unanswered entry of the task asks about the same stop (a stop question makibad wrote, or your own escalated design or review-round question). stop_line (budget, tests, gate) names the stop your question is about, own says it is about none of them; a stop makibad writes later of that line takes your entry's place. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it sets such an allowance, and that yes raises the task's allowance to the entry's number by itself. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them. set_aside (id, reason) is the secretary's own: it sets aside the entry of a step auto mode refused for the secretary when nothing needs it, with a one-line reason; the entry leaves the person's list but stays listed with the reason, and the person can still answer or withdraw it. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; when an entry already holds that question, escalate with its id and covers links it (also an escalated or answered one) instead of making another; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold.",
             Map::from_iter(
                 [
                     (

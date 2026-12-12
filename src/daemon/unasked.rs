@@ -167,7 +167,11 @@ impl SecretaryTurns {
                     if let (Some(q), Some(start), Some(end)) =
                         (question(&r.text), start, parse_time(&r.final_at))
                     {
-                        let covered = pending_in_turn(w, start, end)?;
+                        // Issue 2029: the turn's calls run from the previous turn's end: a
+                        // message that reaches the secretary during its turn is a prompt line
+                        // too, and the calls before it are still the turn's.
+                        let from = after.map_or(start, |a| a.min(start));
+                        let covered = pending_in_turn(w, from, end)?;
                         asking.push((q, start, end, covered));
                     }
                 }

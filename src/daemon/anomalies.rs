@@ -907,7 +907,8 @@ pub fn unasked_notice(key: &str, about: &Value) -> String {
     format!(
         "Anomaly unasked_question: your turn {} ended at {} with a question to the person and no \
          pending entry was added or escalated in it: \"{}\". A question reaches the person only as \
-         a pending entry: add it with pending add and escalate it, with covers \"{key}\". If no \
+         a pending entry: add it with pending add and escalate it, with covers \"{key}\"; if an \
+         entry already holds it, call pending escalate with that id and covers \"{key}\". If no \
          question to the person was meant, call pending with action not_pending, covers \
          \"{key}\" and why no_question; if it has no task, why no_task.",
         about["turn"],
