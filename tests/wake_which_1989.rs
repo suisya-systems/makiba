@@ -49,7 +49,7 @@ mkdir -p "$dir"
 case "$all" in
   "pr view"*)
     f="$dir/pr-$num.json"
-    if [ -e "$f" ]; then cat "$f"; else echo "not found" >&2; exit 1; fi ;;
+    if [ -e "$f" ]; then sleep 0.3; cat "$f"; else echo "not found" >&2; exit 1; fi ;;
   *check-runs*) echo '{"name":"ci","status":"completed","conclusion":"success"}' ;;
   */status*) ;;
   *actions/runs*) echo completed ;;
@@ -71,7 +71,9 @@ fn answers() -> PathBuf {
         unsafe {
             std::env::set_var("MAKIBA_GH", &script);
             std::env::set_var("FAKE_GH_DIR", &answers);
-            std::env::set_var("MAKIBA_PRWATCH_INTERVAL_MS", "50");
+            // A passed result waits three intervals for a read of its head. The stand-in answers
+            // the state read 0.3 s late (a loaded runner does as much), so the wait outlasts it.
+            std::env::set_var("MAKIBA_PRWATCH_INTERVAL_MS", "1000");
             std::env::set_var("MAKIBA_PRWATCH_BUDGET_MS", "3000");
             std::env::set_var("MAKIBA_LAUNCH_AGENT", "fake");
         }
@@ -163,6 +165,11 @@ fn case(name: &str, status: Option<(&str, bool)>) -> Seen {
         assert!(Instant::now() < until, "{name}: no CI-passed notice");
         std::thread::sleep(Duration::from_millis(10));
     };
+    assert!(
+        status.is_none() || !row.0.contains("(not read)"),
+        "{name}: written before the merge state was read: {}",
+        row.0
+    );
     let pushes: Arc<Mutex<Vec<String>>> = Arc::default();
     let delivery = |ahead: Duration| {
         Delivery::new(Box::new(Recording(Arc::clone(&pushes))))
