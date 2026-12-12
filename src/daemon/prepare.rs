@@ -126,6 +126,20 @@ fn make_tmp_dir(settings: &Path, id: i64) -> std::result::Result<PathBuf, String
     Ok(dir)
 }
 
+/// The characters Claude Code's sandbox reads as a pattern in a path entry (Issue 2032).
+const WILD: [char; 4] = ['*', '?', '[', ']'];
+
+/// The GitHub CLI's configuration folder, as gh finds it: `GH_CONFIG_DIR` when non-empty, else
+/// `$XDG_CONFIG_HOME/gh` when that is non-empty, else `<home>/.config/gh` (Issue 2032).
+fn gh_config_dir(home: &Path) -> PathBuf {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    match (var("GH_CONFIG_DIR"), var("XDG_CONFIG_HOME")) {
+        (Some(dir), _) => PathBuf::from(dir),
+        (None, Some(config)) => PathBuf::from(config).join("gh"),
+        (None, None) => home.join(".config/gh"),
+    }
+}
+
 /// The secretary's memory folder for the working folder `workplace`, under the state folder
 /// above `settings`, made (Issues 930, 1056); `None`, said on standard error, when it cannot be
 /// made.
@@ -702,7 +716,20 @@ impl Prepare {
                 &super::attachments::dir(state).display().to_string(),
             )
             .map_err(|e| e.to_string())?;
+            // Issue 2032: the private places are in `denyRead` before either read scope is built
+            // (the launch adds them again, for a launch an older makibad prepared).
+            agents::deny_private_places(&settings_file).map_err(|e| e.to_string())?;
             self.secretary_reads(&settings_file)?;
+            // Issue 2032: then the secretary's Bash reads only its places (its sandbox).
+            let named = crate::daemon::language::get(
+                w.conn(),
+                "",
+                crate::hooks::secretary_reads::PATHS_KEY,
+            )
+            .map_err(|e| e.to_string())?
+            .map(|v| crate::hooks::secretary_reads::named(&v))
+            .unwrap_or_default();
+            self.secretary_read_scope(&workplace, &tmp, memory.as_deref(), &named, &settings_file)?;
         }
         super::crash::hold("settings_ready");
         let n = w
@@ -887,12 +914,15 @@ impl Prepare {
     /// Issue 2011: name in the secretary's settings at `file` what its reading tools may read
     /// beside its own folders (`secretary_reads::Scope`): the state.db and the repositories
     /// folder it finds the active projects' clones and the person's named paths by, makiba's
-    /// workers, docs and knowledge folders, and the settings' `denyRead` entries, expanded.
+    /// workers, docs and knowledge folders, and the settings' `denyRead` entries, expanded. The
+    /// home folder itself is not one of them (Issue 2032): it is the sandbox's broad deny, which
+    /// the file tools' own places reopen.
     fn secretary_reads(&self, file: &Path) -> std::result::Result<(), String> {
         use crate::agents::read_scope;
         use crate::hooks::secretary_reads::{SCOPE_VAR, Scope};
         let home = read_scope::home()
             .ok_or("no home folder is known: the secretary's read scope is built on it")?;
+        let resolved_home = crate::hooks::worker_boundary::resolve(&home);
         let absolute =
             |p: &Path| std::path::absolute(p).map_err(|e| format!("{}: {e}", p.display()));
         let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -904,6 +934,7 @@ impl Prepare {
             .flatten()
             .filter_map(|v| v.as_str())
             .map(|d| read_scope::expand(d, &home, Path::new("/")))
+            .filter(|d| *d != resolved_home)
             .collect();
         let scope = Scope {
             state_db: absolute(&self.places.state_db)?,
@@ -916,6 +947,94 @@ impl Prepare {
             deny,
         };
         agents::set_env(file, SCOPE_VAR, &scope.to_json().to_string()).map_err(|e| e.to_string())
+    }
+
+    /// Issue 2032: deny the home folder and `/mnt` to the secretary's Bash, as Issue 1995 does for
+    /// a worker, and reopen only its places: its folder `workplace`, temporary folder `tmp`,
+    /// memory folder and the attachments; makiba's share, workers, docs and knowledge folders; the
+    /// repositories folder as a whole (a project registered during the session is read at once);
+    /// the GitHub CLI's configuration; Claude Code's shell snapshots and this conversation's
+    /// folder; the build tools; and the paths the person named (`named`). A named path is a grant,
+    /// not one of makiba's places: it is left out under `/mnt` as a tool is. Every entry that holds
+    /// a character the sandbox reads as a pattern is left out, since `read_scope::allowed`
+    /// compares paths literally. Each entry left out is printed.
+    fn secretary_read_scope(
+        &self,
+        workplace: &Path,
+        tmp: &Path,
+        memory: Option<&Path>,
+        named: &[PathBuf],
+        file: &Path,
+    ) -> std::result::Result<(), String> {
+        use crate::agents::read_scope;
+        use crate::hooks::worker_boundary::resolve;
+        let home = read_scope::home()
+            .ok_or("no home folder is known: the secretary's read scope is built on it")?;
+        let state = self.places.state_db.parent().unwrap_or(Path::new("."));
+        let share = crate::cli::share_dir();
+        let mut own: Vec<PathBuf> = vec![workplace.to_path_buf(), tmp.to_path_buf()];
+        own.extend(memory.map(Path::to_path_buf));
+        own.push(super::attachments::dir(state));
+        own.push(share.clone());
+        own.extend(super::exe::started_path().map(Path::to_path_buf));
+        if let Ok(target) = std::fs::canonicalize(share.join("makiba")) {
+            own.push(target);
+        }
+        own.extend([
+            self.places.workers.clone(),
+            self.places.docs.clone(),
+            super::curator::knowledge_dir(),
+            self.places.repos.clone(),
+            gh_config_dir(&home),
+            home.join(read_scope::SHELL_SNAPSHOTS),
+        ]);
+        if let Some(config) = crate::agents::claude_code::config_dir() {
+            own.push(config.join("shell-snapshots"));
+            own.push(
+                config
+                    .join("projects")
+                    .join(crate::agents::claude_code::project_slug(workplace)),
+            );
+        }
+        let own: Vec<PathBuf> = own
+            .iter()
+            .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()))
+            .collect();
+        // Build tools and named paths: neither may lie under `/mnt`.
+        let mut others = read_scope::tools(&home);
+        others.extend(named.iter().cloned());
+        let wild = |p: &Path| {
+            p.to_string_lossy().contains(WILD) || resolve(p).to_string_lossy().contains(WILD)
+        };
+        let (own, own_wild): (Vec<PathBuf>, Vec<PathBuf>) = own.into_iter().partition(|p| !wild(p));
+        let (others, others_wild): (Vec<PathBuf>, Vec<PathBuf>) =
+            others.into_iter().partition(|p| !wild(p));
+        for p in own_wild.iter().chain(&others_wild) {
+            eprintln!(
+                "makibad: read scope: {} left out: the sandbox reads it as a pattern",
+                p.display()
+            );
+        }
+        let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let settings: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+        let deny: Vec<String> = settings["sandbox"]["filesystem"]["denyRead"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        let mount = Path::new(read_scope::MOUNT_ROOT);
+        let scope = read_scope::allowed(&own, &others, &deny, &home, mount);
+        for (entry, met) in &scope.left {
+            eprintln!(
+                "makibad: read scope: {} left out: it would reopen {}",
+                entry.display(),
+                met.display()
+            );
+        }
+        let kept: Vec<PathBuf> = scope.kept.into_iter().filter(|p| !wild(p)).collect();
+        agents::set_read_scope(file, &resolve(&home), mount, &kept).map_err(|e| e.to_string())
     }
 
     /// `<state>/git-hooks`, absolute.

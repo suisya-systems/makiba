@@ -1,7 +1,9 @@
 //! What a worker or the curator may read (Issue 1995). Their sandbox denies the home folder and
 //! `/mnt` as a whole (`denyRead`) and reopens (`allowRead`) only the task's own places and the
 //! build tools found under home; the hook `worker-boundary` holds the Read, Grep and Glob tools,
-//! which run outside the sandbox, to the same lists.
+//! which run outside the sandbox, to the same lists. The secretary's sandbox is narrowed the same
+//! way (Issue 2032, `Prepare::secretary_read_scope`), its file tools held by
+//! `secretary-boundary` instead.
 //!
 //! Claude Code 2.1.346 says `allowRead` "takes precedence over denyRead for matching paths"; its
 //! reference says a specific `denyRead` entry stays blocked inside a broader `allowRead` folder.
