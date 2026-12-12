@@ -41,6 +41,7 @@ use super::serial;
 use crate::db::Result;
 use crate::db::writer::{NewEvent, StateWriter};
 use crate::hooks::git_hook::find;
+use crate::hooks::private_strings::{self, Kind, Known};
 use crate::spec::AGENT_SECRETARY;
 use rusqlite::OptionalExtension;
 use serde_json::json;
@@ -129,6 +130,10 @@ struct Before {
     /// Issue 2001: set by the job's thread when the declared tests could not be judged before the
     /// push (`local_acceptance`): why, for the secretary's notice.
     unjudged: std::cell::RefCell<Option<String>>,
+    /// Issue 2010: the known private strings (`private_strings::read`), read when the job starts,
+    /// or why they cannot be, which refuses the job. `None` only where no pass started the job
+    /// (this module's own tests): nothing is known then.
+    private: Option<std::result::Result<Vec<Known>, String>>,
 }
 
 /// Issue 1558: the run's current pull request as read when the job starts, with what the `pr`
@@ -277,6 +282,8 @@ impl Before {
             design_files: serial::design_files(c, task)?,
             local: None,
             unjudged: Default::default(),
+            // Set by the pass that starts the job (`Push::private_strings`).
+            private: None,
         })
     }
 }
@@ -1049,6 +1056,9 @@ fn finish_open(w: &StateWriter, a: &Attempt, opened: &Opened) -> Result<()> {
 
 pub struct Push {
     places: Places,
+    /// Issue 2010: how deriving the known private strings went at makibad's start
+    /// (`private_strings::refresh`); while it failed, every job refuses before it reads a file.
+    refreshed: std::result::Result<(), String>,
     /// Commands whose thread runs or whose result is not written yet.
     running: HashSet<i64>,
     /// Their worktrees: one job per worktree at a time.
@@ -1132,7 +1142,29 @@ fn is_ancestor(dir: &Path, a: &str, b: &str) -> std::result::Result<bool, String
     }
 }
 
+/// Issue 2010: the known private strings the job read when it started; an error when they could
+/// not be read, so nothing is pushed.
+fn known(j: &Job) -> std::result::Result<Vec<Known>, String> {
+    match &j.before.private {
+        None => Ok(Vec::new()),
+        Some(Ok(list)) => Ok(list.clone()),
+        Some(Err(why)) => Err(format!(
+            "the list of known private strings cannot be read ({why}), so what would be pushed \
+             cannot be checked for them; nothing was pushed"
+        )),
+    }
+}
+
 fn work(places: &Places, j: &Job) -> Outcome {
+    // Issue 2010: before any step that could name the branch in its error.
+    let private = known(j)?;
+    if let Some((kind, _)) = private_strings::first(j.branch.as_bytes(), &private) {
+        return Err(format!(
+            "the run's branch name holds {}; text private to the person's machine must not \
+             reach the remote, so nothing was pushed",
+            kind.words()
+        ));
+    }
     let (gitdir, real) = checked(places, j)?;
     let repo = places.repos.join(&j.project);
     let head = run_repo::read(&gitdir, &real, &["rev-parse", "--verify", "HEAD^{commit}"])?;
@@ -1216,7 +1248,7 @@ fn work(places: &Places, j: &Job) -> Outcome {
                 .ok()
                 .flatten()
                 .is_some_and(|(t, _)| t == sent);
-            push_head(&repo, &sent, &j.branch)?;
+            push_head(&repo, &sent, &j.branch, &private)?;
             let check = j
                 .before
                 .open
@@ -1933,10 +1965,15 @@ fn not_ready(
         }))
 }
 
-/// The commit first, so no branch name can read as a force (`+`). Scanned first (Issue 231); no
-/// tag follows.
-fn push_head(dir: &Path, head: &str, branch: &str) -> std::result::Result<(), String> {
-    scan(dir, head)?;
+/// The commit first, so no branch name can read as a force (`+`). Scanned first (Issue 231; the
+/// known private strings `private`, Issue 2010); no tag follows.
+fn push_head(
+    dir: &Path,
+    head: &str,
+    branch: &str,
+    private: &[Known],
+) -> std::result::Result<(), String> {
+    scan(dir, head, private)?;
     git(
         dir,
         &[
@@ -1988,8 +2025,9 @@ fn push_url(dir: &Path) -> std::result::Result<String, String> {
 /// Issue 231: what pushing `head` would send (every object it reaches that no branch or tag of
 /// the remote reaches, as the remote itself says), read with the pre-commit hook's scanner: each
 /// new blob raw and each new commit's message. A match refuses naming the commit, the file, the
-/// line and the shape, never the text. Anything that cannot be read refuses too.
-fn scan(dir: &Path, head: &str) -> std::result::Result<(), String> {
+/// line and the shape, never the text. Anything that cannot be read refuses too. Issue 2010: then
+/// the known private strings `private` (`private_scan`); every path a refusal shows is redacted.
+fn scan(dir: &Path, head: &str, private: &[Known]) -> std::result::Result<(), String> {
     let url = push_url(dir)?;
     let refs = remote(dir, &["ls-remote", "--heads", "--tags", &url])?;
     // On standard input: a remote with many branches and tags would not fit in the arguments.
@@ -2004,8 +2042,9 @@ fn scan(dir: &Path, head: &str) -> std::result::Result<(), String> {
         range.clone(),
     )?;
     let Some((oid, path, shape, line)) = first_match(dir, &objects)? else {
-        return Ok(());
+        return private_scan(dir, &range, private);
     };
+    let path = path.map(|p| private_strings::redact(&p, private));
     let refuse = "a secret must not reach the remote, so nothing was pushed. A person who finds it \
                   a false positive pushes the branch with their own git; once the remote has it, \
                   push goes on";
@@ -2034,6 +2073,231 @@ fn scan(dir: &Path, head: &str) -> std::result::Result<(), String> {
             ))
         }
     }
+}
+
+/// Issue 2010: what a refusal for a known private string asks.
+const PRIVATE_REFUSE: &str = "text private to the person's machine must not reach the remote, so \
+                              nothing was pushed. A person who wants it published pushes the \
+                              branch with their own git";
+
+/// One `git cat-file --batch` read one object at a time, as asked.
+struct Batch {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    out: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl Batch {
+    fn open(dir: &Path) -> std::result::Result<Batch, String> {
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["cat-file", "--batch"])
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("cannot run git: {e}"))?;
+        let stdin = child.stdin.take().ok_or("git cat-file has no input")?;
+        let out = std::io::BufReader::new(child.stdout.take().ok_or("git cat-file has no output")?);
+        Ok(Batch { child, stdin, out })
+    }
+
+    /// The object `oid`: its type and its content.
+    fn read(&mut self, oid: &str) -> std::result::Result<(String, Vec<u8>), String> {
+        use std::io::{BufRead, Read, Write};
+        writeln!(self.stdin, "{oid}")
+            .and_then(|()| self.stdin.flush())
+            .map_err(|e| format!("cannot ask git cat-file for {oid}: {e}"))?;
+        let mut header = String::new();
+        self.out
+            .read_line(&mut header)
+            .map_err(|e| format!("cannot read git cat-file: {e}"))?;
+        let parts: Vec<&str> = header.split_whitespace().collect();
+        let [_, kind, size] = parts[..] else {
+            return Err(format!("cannot read object {oid}: {}", header.trim()));
+        };
+        let size: usize = size
+            .parse()
+            .map_err(|_| format!("cannot read object {oid}: {}", header.trim()))?;
+        let mut body = vec![0; size + 1];
+        self.out
+            .read_exact(&mut body)
+            .map_err(|e| format!("cannot read object {oid}: {e}"))?;
+        body.pop();
+        Ok((kind.to_string(), body))
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// One entry of `git diff-tree -r -z --raw`: the old and new mode and object, and the path.
+struct Entry {
+    old_mode: String,
+    new_mode: String,
+    old_oid: String,
+    new_oid: String,
+    path: String,
+}
+
+/// The entries of `diff-tree -r -z --raw --no-renames` output, read by its exact form.
+fn entries(raw: &str) -> std::result::Result<Vec<Entry>, String> {
+    let mut fields = raw.split('\0').filter(|f| !f.is_empty());
+    let mut out = Vec::new();
+    while let Some(meta) = fields.next() {
+        let meta = meta.trim_start_matches('\n');
+        let path = fields.next().ok_or("git diff-tree ended early")?;
+        let parts: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+        let [old_mode, new_mode, old_oid, new_oid, _status] = parts[..] else {
+            return Err(format!("cannot read git diff-tree: {meta}"));
+        };
+        out.push(Entry {
+            old_mode: old_mode.to_string(),
+            new_mode: new_mode.to_string(),
+            old_oid: old_oid.to_string(),
+            new_oid: new_oid.to_string(),
+            path: path.to_string(),
+        });
+    }
+    Ok(out)
+}
+
+/// Issue 2010: whether pushing `range` (`head --not <remote refs>`, one per line) would raise the
+/// count of a known private string. Each new commit is judged against each of its parents (the
+/// empty tree for a root commit): per kind, the occurrences in the paths and contents of the
+/// entries that differ, new side minus old side, a gitlink's path counted and its content not
+/// read. A kind that rises against every parent refuses, naming the commit, the first path whose
+/// own count rose (redacted) and its line; any occurrence in a commit's message refuses too.
+/// Commit headers (author, committer) are not read: git publishes authorship there by design.
+fn private_scan(dir: &Path, range: &str, private: &[Known]) -> std::result::Result<(), String> {
+    if private.is_empty() {
+        return Ok(());
+    }
+    let commits = git_in(
+        dir,
+        &[
+            "rev-list",
+            "--reverse",
+            "--parents",
+            "--ignore-missing",
+            "--stdin",
+        ],
+        range.to_string(),
+    )?;
+    let empty = git(dir, &["hash-object", "-t", "tree", "/dev/null"])?;
+    // Each kind once, however many values the list holds of it.
+    let mut kinds: Vec<Kind> = private.iter().map(|k| k.kind).collect();
+    kinds.sort();
+    kinds.dedup();
+    let mut batch = Batch::open(dir)?;
+    let mut seen: HashMap<String, Vec<(Kind, usize)>> = HashMap::new();
+    let zero = |oid: &str| oid.bytes().all(|b| b == b'0');
+    for line in commits.lines() {
+        let mut ids = line.split_whitespace();
+        let Some(commit) = ids.next() else { continue };
+        let parents: Vec<&str> = ids.collect();
+        let (_, body) = batch.read(commit)?;
+        if let Some(at) = body.windows(2).position(|w| w == b"\n\n")
+            && let Some((kind, n)) = private_strings::first(&body[at + 2..], private)
+        {
+            return Err(format!(
+                "the message of commit {commit} holds {} (line {n}); {PRIVATE_REFUSE}",
+                kind.words()
+            ));
+        }
+        let parents = if parents.is_empty() {
+            vec![empty.as_str()]
+        } else {
+            parents
+        };
+        // Per parent: the rise of each kind; for the first parent, the first path whose own count
+        // of each kind rose, with its new object.
+        let mut rises: Vec<HashMap<Kind, i64>> = Vec::new();
+        let mut where_first: HashMap<Kind, (String, Option<String>)> = HashMap::new();
+        for (i, parent) in parents.iter().enumerate() {
+            let raw = git(
+                dir,
+                &[
+                    "diff-tree",
+                    "-r",
+                    "-z",
+                    "--raw",
+                    "--no-renames",
+                    "--no-abbrev",
+                    parent,
+                    commit,
+                ],
+            )?;
+            let mut rise: HashMap<Kind, i64> = HashMap::new();
+            for e in entries(&raw)? {
+                let mut side = |mode: &str,
+                                oid: &str|
+                 -> std::result::Result<HashMap<Kind, i64>, String> {
+                    let mut n: HashMap<Kind, i64> = HashMap::new();
+                    if zero(oid) {
+                        return Ok(n);
+                    }
+                    for (k, c) in private_strings::counts(e.path.as_bytes(), private) {
+                        *n.entry(k).or_default() += c as i64;
+                    }
+                    if mode != "160000" {
+                        if !seen.contains_key(oid) {
+                            let (_, blob) = batch.read(oid)?;
+                            seen.insert(oid.to_string(), private_strings::counts(&blob, private));
+                        }
+                        for (k, c) in &seen[oid] {
+                            *n.entry(*k).or_default() += *c as i64;
+                        }
+                    }
+                    Ok(n)
+                };
+                let new = side(&e.new_mode, &e.new_oid)?;
+                let old = side(&e.old_mode, &e.old_oid)?;
+                for &k in &kinds {
+                    let d = new.get(&k).copied().unwrap_or(0) - old.get(&k).copied().unwrap_or(0);
+                    if d == 0 {
+                        continue;
+                    }
+                    if d > 0 && i == 0 && !where_first.contains_key(&k) {
+                        let blob = (!zero(&e.new_oid) && e.new_mode != "160000")
+                            .then(|| e.new_oid.clone());
+                        where_first.insert(k, (e.path.clone(), blob));
+                    }
+                    *rise.entry(k).or_default() += d;
+                }
+            }
+            rises.push(rise);
+        }
+        for &kind in &kinds {
+            if !rises.iter().all(|r| r.get(&kind).copied().unwrap_or(0) > 0) {
+                continue;
+            }
+            let (path, blob) = where_first
+                .get(&kind)
+                .cloned()
+                .unwrap_or_else(|| ("a file".to_string(), None));
+            let shown = private_strings::redact(&path, private);
+            let line = match blob {
+                Some(oid) => private_strings::line_of_kind(&batch.read(&oid)?.1, private, kind),
+                None => None,
+            };
+            let place = match line {
+                Some(n) => format!("to {shown} (line {n})"),
+                None => format!("in the path {shown}"),
+            };
+            return Err(format!(
+                "commit {commit} adds {} {place}; {PRIVATE_REFUSE}",
+                kind.words()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// An object's id, its path (none for a commit), the shape and the line.
@@ -2201,7 +2465,7 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
             head: head.to_string(),
         });
     }
-    push_head(dir, &new, &j.branch).map_err(|e| {
+    push_head(dir, &new, &j.branch, &known(j)?).map_err(|e| {
         format!("the merged head {new} was not pushed: {e}; nothing changed at origin, update or push again")
     })?;
     Ok(Done::Updated {
@@ -2367,6 +2631,7 @@ impl Push {
         let (opened_tx, opened_rx) = channel();
         Push {
             places,
+            refreshed: Ok(()),
             running: HashSet::new(),
             busy: HashSet::new(),
             projects: HashSet::new(),
@@ -2377,6 +2642,24 @@ impl Push {
             opened_tx,
             opened_rx,
         }
+    }
+
+    /// Issue 2010: keep how deriving the known private strings went at makibad's start.
+    pub fn private_strings_refreshed(&mut self, done: std::result::Result<(), String>) {
+        self.refreshed = done;
+    }
+
+    /// Issue 2010: the known private strings a job reads when it starts, from makibad's hooks
+    /// folder; why they cannot be read, when the start could not derive them or the file is not
+    /// the list.
+    fn private_strings(&self) -> std::result::Result<Vec<Known>, String> {
+        if let Err(why) = &self.refreshed {
+            return Err(format!(
+                "they could not be derived at makibad's start ({why}); restart makibad once they \
+                 can be"
+            ));
+        }
+        private_strings::read(&self.places.settings.with_file_name("git-hooks"))
     }
 
     /// Issue 1575: write what the attempts' threads found, then start a thread for every attempt
@@ -2545,6 +2828,7 @@ impl Push {
                 // is, and a hold of the task stops it.
                 j.before.fix_judged = Some(first_refusal(w.conn(), &j.task)?);
             }
+            j.before.private = Some(self.private_strings());
             self.running.insert(j.command);
             if let Some(wt) = &j.worktree {
                 self.busy.insert(wt.clone());

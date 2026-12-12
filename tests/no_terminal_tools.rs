@@ -8,8 +8,9 @@
 //!   `mcp__<server>__<tool>` (the server must be `makiba`), `` `makiba <verb>` `` (the person's
 //!   command) and `` `<tool>` tool``. The mailbox tools of the systems makiba replaces
 //!   (`send_message`, `check_messages`) are refused in any form.
-//! - The secretary's rules say when to send `typed` and that it never goes to the secretary
-//!   (spec section 7), and keep the two wrapper sentences of spec section 8.
+//! - The secretary's rules say when to send `typed` (spec section 7), and keep the two wrapper
+//!   sentences of spec section 8. That `typed` never goes to the secretary is held by delivery
+//!   itself and is no longer in the rules (Issue 2036).
 
 use makiba::spec::{VERBS, VerbSpec};
 use regex::Regex;
@@ -269,12 +270,6 @@ fn the_secretary_rules_say_when_to_send_typed() {
     assert!(
         typed.iter().any(|l| l.contains("from the start")),
         "the rules do not say to send typed at once an instruction known from the start to need it"
-    );
-    assert!(
-        typed
-            .iter()
-            .any(|l| l.contains("never") && l.contains("secretary")),
-        "the rules do not say that `typed` never goes to the secretary"
     );
 }
 

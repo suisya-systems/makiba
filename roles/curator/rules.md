@@ -85,7 +85,7 @@ A note delivered through the index is no form. "One step up" is from a delivered
 9. Keep the curated notes in order: you may merge two, or narrow or remove an entry. Nothing of substance goes silently: what you remove is still said elsewhere in `curated/`, moved to `## Withdrawn` with its reason, or named with its reason in your report. The file names on its `sources:` lines stay somewhere under `curated/`, or those notes read as new again.
 10. Write `curated/INDEX.md`, after every other change to a curated note: change the lines of the notes the cycle touched and keep the others. Only then remove the `judge:` lines of the notes you judged.
 11. Tracked files of public repositories are written from yours. Keep operator-private content out of `curated/`, `skill-candidates.md` and every proposed Issue: a person's name, e-mail address or account, a path of the person's machine, a host, URL or identifier of an internal system, a customer's data, a secret, the name or the content of a private repository. When a lesson cannot be stated without it, say so in your report and do not copy it.
-12. `send` the report to the secretary, once, as your last step: `makibad` ends your terminal when it is recorded. It gives:
+12. `send` the report to the secretary, once, as your last step. It gives:
     - how many notes you read (lesson notes, use records, landing records) and how many old ones you opened;
     - what you did not read: the new notes left, the searches whose matches you did not all open, anything read in part (or "nothing left unread" for these), and always that the other old notes were not read;
     - which patterns are now candidates, with their form; which are close and what they lack; the proposals that wait;

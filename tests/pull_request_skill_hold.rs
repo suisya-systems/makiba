@@ -1,6 +1,6 @@
 //! Issue 870: the pull-request skill says how the secretary uses `hold` and `lift` (Issue 844,
-//! src/daemon/auto_merge.rs) and that makibad's "asked for ... itself" notice asks nothing of
-//! the secretary.
+//! src/daemon/auto_merge.rs) and names makibad's "asked for ... itself" notice; what that notice
+//! leaves to makibad is no longer described (Issue 2036).
 //!
 //! The skill text is read from `skills/pull-request/SKILL.md`; the section is the one whose
 //! heading names makibad's own merge request.
@@ -52,18 +52,12 @@ fn the_section_names_the_set_time_and_the_code() {
 }
 
 #[test]
-fn the_asked_itself_notice_asks_nothing_of_the_secretary() {
+fn the_asked_itself_notice_is_named() {
     let s = the_section();
     assert_has(
         &s,
         "\"makibad asked for the merge of <repo>#<pr> at <head> itself",
         "the notice as makibad writes it",
-    );
-    assert_has(&s, "asks nothing of you", "the notice asks nothing");
-    assert_has(
-        &s,
-        "not call merge for that head",
-        "no second request of that head",
     );
 }
 

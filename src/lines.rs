@@ -104,6 +104,7 @@ ids! {
     L_K11 = Kept 11,
     L_K12 = Kept 12,
     L_K13 = Kept 13,
+    L_K14 = Kept 14,
     L_N1 = New 1,
     L_N2 = New 2,
     L_N3 = New 3,
@@ -1028,6 +1029,58 @@ pub const ENTRIES: &[Entry] = &[
             Holder::Test {
                 file: "tests/design_first_push.rs",
                 func: Some("the_commit_hook_refuses_a_test_commit_until_the_persons_yes"),
+            },
+        ],
+    },
+    Entry {
+        id: L_K14,
+        statement: "No string makibad knows to be private to the person's machine reaches the remote by its push, in a file, a path, a commit message or the branch name.",
+        holders: &[
+            Holder::Test {
+                file: "tests/private_strings_2010.rs",
+                func: Some(
+                    "the_list_is_derived_at_launch_outside_the_worktree_and_denied_for_write",
+                ),
+            },
+            Holder::Test {
+                file: "tests/push_private_strings_2010.rs",
+                func: Some(
+                    "a_commit_adding_the_home_path_is_refused_and_nothing_reaches_the_remote",
+                ),
+            },
+            Holder::Test {
+                file: "tests/push_private_strings_2010.rs",
+                func: Some("a_commit_message_holding_the_email_is_refused"),
+            },
+            Holder::Test {
+                file: "tests/push_private_strings_2010.rs",
+                func: Some("a_branch_name_holding_the_user_name_is_refused_before_any_fetch"),
+            },
+            Holder::Test {
+                file: "tests/push_private_strings_2010.rs",
+                func: Some(
+                    "an_occurrence_the_remote_already_tracks_is_not_refused_on_an_unrelated_commit_or_a_rename",
+                ),
+            },
+            Holder::Test {
+                file: "tests/push_private_strings_2010.rs",
+                func: Some("a_merge_bringing_an_occurrence_one_side_holds_is_not_refused"),
+            },
+            Holder::Test {
+                file: "tests/push_private_strings_2010.rs",
+                func: Some("a_file_named_after_a_known_value_is_refused_and_shown_redacted"),
+            },
+            Holder::Test {
+                file: "tests/push_private_strings_2010.rs",
+                func: Some("a_missing_list_refuses_the_push"),
+            },
+            Holder::Test {
+                file: "tests/push_private_strings_2010.rs",
+                func: Some("a_gitlink_named_after_a_known_value_is_refused"),
+            },
+            Holder::Test {
+                file: "tests/push_private_strings_2010.rs",
+                func: Some("a_failed_refresh_at_start_refuses_every_push_even_with_a_stale_list"),
             },
         ],
     },

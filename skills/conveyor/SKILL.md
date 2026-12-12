@@ -26,19 +26,15 @@ The person approves a range once, and `makibad` dispatches its next task wheneve
 - You do not dispatch a range's Issue; a one-off dispatch of another Issue names it with `issue`.
 - A worker's question you cannot answer goes to the person through `makiba:escalation`, with `stop_kind` and `recommend_answer`.
 - A stop `makibad` wrote itself reaches you as a notice naming its pending entry, escalated already: put its question to the person with the pull request's link, and carry their answer with mcp__makiba__answer. Two are the person's own to answer in their shell: one that begins "Approve the change to the language check" (`makiba answer <id> yes`), and a paused range, which only they resume or end. What follows an answer is yours (send the worker back, or leave the landing to the person).
-- A follow-up you file (`makiba:issue`) goes into a range of `follow_ups` `inside` by itself, unless `candidates[]` lists it as left out (a `Needs host:` or `Stop line:` line, `Triage: backlog`); then only a new range takes it, a backlog one once its `Taken up when:` condition holds.
 - A design's approved split is filed at once (`makiba:issue`, "Slices of a cut"), with the dependents of the cut Issue rewritten before the first slice's test commit is pushed. Each slice is a followup of the cut Issue, so the belt takes each slice with `follow_ups` `inside` under the same lines, with no new approval.
-- With `design_ahead`, a task's `report blocked` that is its design needs no answer: `makibad` parks it and wakes it. A dependency that will not land reaches you as a stop for the person.
 - Push, pull request, CI and close are `makiba:pull-request`; the range is the person's approval to push and open pull requests for its tasks.
 - Each end of a range reaches you as a notice: tell the person. One that is a stop (`scan_error`, or a budget spent with Issues left) names its pending entry.
 - The person says pause or end: mcp__makiba__range with `action` `pause` or `end` and the `id`.
 
 ## 3. The merge
 
-Read the approval mode with mcp__makiba__status before every merge call, as `makiba:pull-request` says, and the range's `approval_mode` beside it; when you cannot read them, do not call merge and tell the person.
-
-- A range task's pull request lands without the person only when both are `acceptance`; with `human` in either, merge answers `pending` and only the person's `makiba merge approve <id>` lands it.
-- The stop lines, the holds and who calls merge are those of `makiba:pull-request`. A stop on one pull request leaves the rest of the belt going. A refusal of the merge gate is written by `makibad` as a stop already: never another way, never `--admin`.
+- A range task's pull request lands without the person only when both the project's `merge_approval_mode` and the range's `approval_mode` are `acceptance`; with `human` in either, merge answers `pending` and only the person's `makiba merge approve <id>` lands it.
+- The stop lines, the holds and who calls merge are those of `makiba:pull-request`. A stop on one pull request leaves the rest of the belt going. Never merge another way, never `--admin`.
 
 ## 4. Renewal
 

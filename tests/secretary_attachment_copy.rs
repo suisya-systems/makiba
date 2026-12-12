@@ -4,7 +4,8 @@
 //! sandbox, copies each regular file found directly in the folder of a live secretary terminal to
 //! `<state>/attachments/<T>/<name>`, which the secretary can read, and names that folder to the
 //! secretary as `MAKIBA_ATTACHMENTS` in its launch settings. The secretary's settings keep their
-//! denies on the base's state folder and gain no allowRead and no exception rule.
+//! denies on the base's state folder and gain no allowRead of the base's folder and no exception
+//! rule.
 //!
 //! What is checked: a regular file is copied byte for byte, a name ending in `.part` included; a
 //! link, a subfolder, another terminal's folder and a file beside `files/` are not; nothing under
@@ -317,11 +318,17 @@ fn the_secretarys_settings_name_the_folder_and_keep_the_denies() {
         "{}",
         org.text
     );
-    assert!(
-        s.pointer("/sandbox/filesystem/allowRead").is_none(),
-        "the sandbox re-allows reading: {}",
-        org.text
-    );
+    // The secretary's sandbox reopens its own places (Issue 2032), never the base's folder.
+    let base_state = org.root.join("xdg-state").join("herdr-core");
+    for entry in strings(&s["sandbox"]["filesystem"]["allowRead"]) {
+        let entry = Path::new(&entry);
+        assert!(
+            !entry.starts_with(&base_state) && !base_state.starts_with(entry),
+            "the sandbox re-allows reading the base's folder with {}: {}",
+            entry.display(),
+            org.text
+        );
+    }
     let deny = strings(&s["permissions"]["deny"]);
     for rule in [
         "Read(~/.local/state/herdr-core/**)",

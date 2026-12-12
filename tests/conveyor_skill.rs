@@ -97,7 +97,7 @@ fn the_skill_names_only_verbs_of_section_12() {
 }
 
 #[test]
-fn the_skill_names_the_stop_lines_and_reads_the_mode_before_every_merge() {
+fn the_skill_names_the_stop_lines() {
     // The lines it points at exist.
     assert!(
         read("skills/pull-request/SKILL.md").contains("Stop lines:"),
@@ -111,12 +111,14 @@ fn the_skill_names_the_stop_lines_and_reads_the_mode_before_every_merge() {
             .any(|l| l.contains("stop line") && l.contains("makiba:pull-request")),
         "the skill does not name the stop lines of makiba:pull-request"
     );
+    // Issue 2036: the gate reads the modes itself, so the skill no longer has the secretary read
+    // them before every merge.
     assert!(
-        lines.iter().any(|l| l.contains("approval mode")
+        !lines.iter().any(|l| l.contains("approval mode")
             && l.contains("before every")
             && l.contains("merge")
             && l.contains("status")),
-        "the skill does not say the approval mode is read with status before every merge"
+        "the skill still has the approval mode read with status before every merge"
     );
     assert!(
         lines
