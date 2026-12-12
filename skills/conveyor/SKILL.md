@@ -33,7 +33,7 @@ The person approves a range once, and `makibad` dispatches its next task wheneve
 
 ## 3. The merge
 
-- A range task's pull request lands without the person only when both are `acceptance`; with `human` in either, merge answers `pending` and only the person's `makiba merge approve <id>` lands it.
+- A range task's pull request lands without the person only when both the project's `merge_approval_mode` and the range's `approval_mode` are `acceptance`; with `human` in either, merge answers `pending` and only the person's `makiba merge approve <id>` lands it.
 - The stop lines, the holds and who calls merge are those of `makiba:pull-request`. A stop on one pull request leaves the rest of the belt going. Never merge another way, never `--admin`.
 
 ## 4. Renewal
