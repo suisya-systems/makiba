@@ -1217,6 +1217,8 @@ fn same_settings(places: &Places, snap: &Snapshot) -> Result<PathBuf, String> {
         .ok_or("no claude_code agent module")?
         .write_task_settings(&file, &task)
         .map_err(|e| e.to_string())?;
+    // The places every agent is denied (Issue 1999).
+    agents::deny_private_places(&file).map_err(|e| e.to_string())?;
     Ok(file)
 }
 
@@ -1256,8 +1258,9 @@ fn config_dir(var: &str, home: Option<&Path>, default: &str) -> Option<PathBuf> 
 }
 
 /// The places no reader may see, also where a folder it is given holds them: the keys, the
-/// state folder, the person's credentials, the base's folders and both readers' configuration.
-/// Issue 2001: the local acceptance check's boundary (push.rs) covers the same.
+/// state folder, the person's credentials, the places every agent is denied, the base's folders
+/// and both readers' configuration. Issue 2001: the local acceptance check's boundary (push.rs)
+/// covers the same.
 pub(super) fn denied(places: &Places, home: Option<&Path>) -> Vec<PathBuf> {
     let (cred_dirs, cred_files) = super::prepare::credentials();
     let mut out: Vec<PathBuf> = vec![
@@ -1271,6 +1274,9 @@ pub(super) fn denied(places: &Places, home: Option<&Path>) -> Vec<PathBuf> {
         out.push(state.to_path_buf());
     }
     out.extend(cred_dirs.into_iter().chain(cred_files));
+    // The places every agent is denied (Issue 1999): a program installed inside one is given as
+    // its own file, never by the folder around it.
+    out.extend(agents::PRIVATE_PLACES.iter().map(PathBuf::from));
     let base = crate::base::worker_denies();
     out.extend(base.resolved.into_iter().chain(base.folders));
     out.push(PathBuf::from("~/.claude.json"));

@@ -210,15 +210,14 @@ fn a_workers_settings_deny_reading_the_persons_git_credentials() {
             assert!(deny.contains(&r), "{who}: no {r}: {v}");
         }
     }
-    // The secretary's own `gh` keeps its stored login.
+    // The secretary's own `gh` keeps its stored login; its ssh keys are denied since Issue 1999.
     let named = strings(&w.secretary, "/sandbox/filesystem/denyRead");
-    for p in [&folders[0], &files[3]] {
-        assert!(
-            !named.contains(p),
-            "secretary: {p} is denied: {}",
-            w.secretary
-        );
-    }
+    let p = &files[3];
+    assert!(
+        !named.contains(p),
+        "secretary: {p} is denied: {}",
+        w.secretary
+    );
 
     // src/lines.rs: L-K2 names this holder; the network, held since Issue 244, names its test
     // and no longer the Issue, as does L-K7, which says the same of every host.
