@@ -651,7 +651,8 @@ fn unpushed_heads(w: &StateWriter, now: i64) -> Result<Vec<Subject>> {
     let mut q = w.conn().prepare(&format!(
         "WITH rep AS (
            SELECT r.id AS run, r.task_id AS task,
-                  json_extract(e.payload_json, '$.head') AS head, {at} AS at
+                  json_extract(e.payload_json, '$.head') AS head,
+                  COALESCE(json_extract(e.payload_json, '$.head_covered'), 0) AS covered, {at} AS at
              FROM runs r JOIN events e ON e.id =
                   (SELECT x.id FROM events x
                     WHERE x.run_id = r.id AND x.kind = 'worker_reported'
@@ -662,7 +663,7 @@ fn unpushed_heads(w: &StateWriter, now: i64) -> Result<Vec<Subject>> {
               AND (SELECT l.kind FROM run_launch l WHERE l.run_id = r.id
                     ORDER BY l.id DESC LIMIT 1) = 'code')
          SELECT task, head FROM rep
-          WHERE head IS NOT NULL AND ?1 - at >= ?2
+          WHERE head IS NOT NULL AND covered = 0 AND ?1 - at >= ?2
             AND NOT EXISTS (SELECT 1 FROM events o WHERE o.run_id = rep.run AND json_valid(o.payload_json)
                   AND ((o.kind = 'branch_pushed' AND json_extract(o.payload_json, '$.head') = rep.head)
                     OR (o.kind = 'branch_updated' AND json_extract(o.payload_json, '$.new') = rep.head)

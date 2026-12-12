@@ -4497,6 +4497,60 @@ fn auto_push(w: &StateWriter, task: &str, head: &str, last: &str) -> Result<Auto
         .ok_or_else(|| internal("cannot record makibad's own push"))
 }
 
+/// Issue 1980: whether `head`, the head a done report names, needs no push: it is the run's base
+/// or an ancestor of it (the work tree's `origin/<base branch>`), or an ancestor of, or equal to, a
+/// head recorded at origin for the run (a push, a pull request's head, a watch) or of the head of
+/// its open pull request. A run with no repository of its own and a read that fails say no.
+fn head_covered(w: &StateWriter, task: &str, head: &str) -> bool {
+    let Some(run) = review_run(w, task).ok().filter(|r| r.kind == "code") else {
+        return false;
+    };
+    let Some(state) = w.conn().path().and_then(|p| Path::new(p).parent()) else {
+        return false;
+    };
+    let gitdir = super::run_repo::dir(&super::prepare::Places::from_env(state).settings, task);
+    if !super::run_repo::is_run(&gitdir, &run.workplace) {
+        return false;
+    }
+    let holds = |other: &str| {
+        super::run_repo::read(
+            &gitdir,
+            &run.workplace,
+            &["merge-base", "--is-ancestor", head, other],
+        )
+        .is_ok()
+    };
+    if holds(&format!("refs/remotes/origin/{}", run.branch)) {
+        return true;
+    }
+    let mut heads: Vec<String> = w
+        .conn()
+        .prepare(
+            "SELECT h FROM (
+               SELECT e.id AS id, COALESCE(json_extract(e.payload_json, '$.head'),
+                                           json_extract(e.payload_json, '$.new'),
+                                           json_extract(e.payload_json, '$.head_oid')) AS h
+                 FROM events e JOIN runs r ON r.id = e.run_id
+                WHERE r.task_id = ?1 AND json_valid(e.payload_json)
+                  AND e.kind IN ('branch_pushed', 'branch_updated', 'pr_opened', 'fix_pushed')
+               UNION ALL
+               SELECT 0, p.head_oid FROM pr_watches p JOIN runs r ON r.id = p.run_id
+                WHERE r.task_id = ?1)
+             WHERE h IS NOT NULL",
+        )
+        .and_then(|mut q| {
+            q.query_map([task], |r| r.get::<_, String>(0))?
+                .collect::<Result<_, _>>()
+        })
+        .unwrap_or_default();
+    if let Ok(Some((repo, pr))) = super::push::open_pr(w.conn(), task)
+        && let Ok(Some(newest)) = newest_head(w, &repo, pr)
+    {
+        heads.push(newest);
+    }
+    heads.iter().any(|h| holds(h))
+}
+
 /// What a worker's done report that names a head asks of makibad's own push.
 enum Auto {
     /// Nothing: the push stays the secretary's, as before.
@@ -4606,9 +4660,18 @@ fn report_saving(
         .flatten();
     let last = reported.map_or("", |r| r.1);
     let reported = reported.map(|r| r.0);
+    // Issue 1980: a head that is the base, or held by a head already at origin, is not unpushed.
+    // A push makibad makes of it (Issue 1873's lone test commit) is still made; only the refusal
+    // of one it would not make is dropped, and the head is not owed.
+    let covered = reported.is_some_and(|head| head_covered(w, task, head));
     let auto = match (state, role, reported) {
         ("done", Role::Worker, Some(head)) => auto_push(w, task, head, last)?,
         _ => Auto::Not,
+    };
+    let covered = covered && matches!(auto, Auto::Not | Auto::Refused(_));
+    let auto = match auto {
+        Auto::Refused(_) if covered => Auto::Not,
+        other => other,
     };
     let auto = match auto {
         Auto::First(command) => {
@@ -4667,6 +4730,10 @@ fn report_saving(
         let mut payload = json!({"task": task, "state": state, "review": review});
         if let Some(h) = reported {
             payload["head"] = json!(h);
+            // Read by `unpushed_head` and the `done_not_pushed` duty (Issue 1980).
+            if covered {
+                payload["head_covered"] = json!(true);
+            }
         }
         // Issue 1808: a fast-forward line is no new work: the landing's close reads past it.
         if state == "done"
