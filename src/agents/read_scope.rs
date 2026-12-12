@@ -237,8 +237,9 @@ fn patterned(p: &Path) -> bool {
 }
 
 /// The credential places inside the tool place `entry` (resolved), each by its real path, added
-/// to `hits` (Issue 2044): an entry named as a credential (`credential_named`; a file not a
-/// `stray_source`), and a link so named with the place it really leads to, wherever that lies.
+/// to `hits` (Issue 2044): an entry named as a credential (`credential_named`; a regular file not
+/// a `stray_source`), and a link so named, whatever its extension, with the place it really leads
+/// to, wherever that lies.
 /// Links are not followed further. A credential-named folder is still read, for the
 /// credential-named links inside it. `Err` when a folder or an entry's type cannot be read, or
 /// more than `cap` entries are seen. A place that is no folder is not read.
@@ -269,7 +270,9 @@ fn credential_hits(entry: &Path, cap: usize, hits: &mut Vec<PathBuf>) -> Result<
             let name = name.to_string_lossy();
             let named = credential_named(&name);
             if kind.is_symlink() {
-                if named && !stray_source(&name) {
+                // No source exception: a link's target may be a folder or a store, whatever the
+                // link's name says.
+                if named {
                     if let Ok(real) = std::fs::canonicalize(&path) {
                         hits.push(real);
                     }
@@ -280,7 +283,7 @@ fn credential_hits(entry: &Path, cap: usize, hits: &mut Vec<PathBuf>) -> Result<
                     hits.push(path.clone());
                 }
                 folders.push((path, inside || named));
-            } else if named && !inside && !stray_source(&name) {
+            } else if named && !inside && !(kind.is_file() && stray_source(&name)) {
                 hits.push(path);
             }
         }
