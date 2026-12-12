@@ -140,6 +140,7 @@ ids! {
     S_24 = Step 24,
     S_25 = Step 25,
     S_26 = Step 26,
+    S_28 = Step 28,
 }
 
 /// What holds a line or a step.
@@ -1748,6 +1749,31 @@ pub const ENTRIES: &[Entry] = &[
                 func: Some(
                     "pull_request_bodies_without_their_close_line_are_refused_and_with_it_pass",
                 ),
+            },
+        ],
+    },
+    Entry {
+        id: S_28,
+        statement: "No string makibad knows to be private to the person's machine reaches GitHub in the secretary's Issue or pull request titles, bodies or comments.",
+        holders: &[
+            Holder::Hook("merge-gate"),
+            Holder::Settings {
+                file: "roles/secretary/settings.json",
+                entry: "hook merge-gate",
+            },
+            Holder::Test {
+                file: "tests/secretary_private_strings_2048.rs",
+                func: Some(
+                    "known_strings_in_titles_bodies_and_comments_are_refused_by_kind_never_by_value",
+                ),
+            },
+            Holder::Test {
+                file: "tests/secretary_private_strings_2048.rs",
+                func: Some("bodies_the_hook_cannot_read_are_refused_as_not_plain"),
+            },
+            Holder::Test {
+                file: "tests/secretary_private_strings_2048.rs",
+                func: Some("texts_without_a_known_string_pass_and_a_missing_list_refuses"),
             },
         ],
     },

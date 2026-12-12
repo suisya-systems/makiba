@@ -27,12 +27,25 @@
 //!   tools/check_language.py), unless the project of `--repo` has an artifact language other than
 //!   `en` in the state.db of the secretary's read scope (`secretary_reads::SCOPE_VAR`).
 //!
+//! - every title, body and comment (step S-28, Issue 2048): no string makibad knows to be private
+//!   to the person's machine (`private_strings`, the list read from `<MAKIBA_STATE_DIR>/git-hooks`),
+//!   checked first, for `gh issue create`, `gh pr create`, `gh pr edit`, `gh issue comment` and
+//!   `gh pr comment`; the refusal names the kind, never the value. A comment must be plain: it
+//!   stands alone, takes only the options the hook reads (`COMMENT_OPTIONS`, a bare
+//!   `--delete-last`), and has a body the hook reads, unless it deletes. A missing list refuses
+//!   every call that gives a title or body, and every comment. With `MAKIBA_STATE_DIR` unset (a
+//!   secretary not started by makibad) step S-28 is not checked. When the list was read, no
+//!   refusal of this hook shows a known value (`redact_shown`).
+//!
+//! `texts` gives the three calls of the form rules; `all_texts` gives the comments too.
+//!
 //! Out of reach: a gh call inside a quoted body (`bash -c "..."`, a quoted `eval`, `python3 -c`),
 //! a script on disk, an alias of gh, another client, a process outside the call that rewrites the
-//! body file between the hook and gh, and `gh issue comment`, `gh pr comment` and `gh issue edit`,
-//! which are not read. A mention (`echo "gh issue create"`) is no gh call and passes.
+//! body file between the hook and gh, and `gh issue edit`, which is not read. Only the exact bytes
+//! of a known value are found. A mention (`echo "gh issue create"`) is no gh call and passes.
 
 use super::Refusal;
+use super::private_strings::{self, Known};
 use super::words::{self, Word};
 use crate::work_discovery::{goals, refs};
 use serde_json::Value;
@@ -44,6 +57,20 @@ use std::time::{Duration, Instant};
 const FORM: crate::lines::Id = crate::lines::S_26;
 /// The step of the language rule.
 const LANGUAGE: crate::lines::Id = crate::lines::S_13;
+/// The step of the known private strings (Issue 2048).
+const PRIVATE: crate::lines::Id = crate::lines::S_28;
+
+/// The options of `gh issue comment` and `gh pr comment` the hook reads, as their long names:
+/// any other option may give the comment text the hook does not see (`--attach`, `--editor`).
+const COMMENT_OPTIONS: &[&str] = &[
+    "body",
+    "body-file",
+    "repo",
+    "edit-last",
+    "create-if-none",
+    "delete-last",
+    "yes",
+];
 
 /// The largest body file read.
 const BODY_LIMIT: u64 = 1024 * 1024;
@@ -132,6 +159,15 @@ pub enum Verb {
     IssueCreate,
     PrCreate,
     PrEdit,
+    IssueComment,
+    PrComment,
+}
+
+impl Verb {
+    /// `gh issue comment` or `gh pr comment`.
+    pub fn is_comment(self) -> bool {
+        matches!(self, Verb::IssueComment | Verb::PrComment)
+    }
 }
 
 /// A title or a body as gh will get it.
@@ -170,6 +206,9 @@ pub struct GhText {
     /// The first word of the gh call the shell may pass otherwise than as written (an expansion,
     /// a glob, braces): it may become an option the reader does not see, `--body` included.
     pub hidden: Option<String>,
+    /// Every option given, in order: its long name (a short letter the reader does not know as
+    /// `-<letter>`), and whether a value was attached to a flag (`--delete-last=false`).
+    pub options: Vec<(String, bool)>,
 }
 
 /// Where the reader reads a relative path, and what `$TMPDIR`, `$HOME` and the secretary's
@@ -206,13 +245,27 @@ impl Env {
 
 const ALONE: &str = "run the gh call alone in its Bash call and write it plainly (plain words or single quotes, no redirection), with its body file written before, in an earlier call or with the Write tool";
 
-/// The read gh calls of `command`; `Err` with why when the command cannot be read and seems to
-/// hold one.
+/// The pattern of a command that seems to hold a gh call of the form rules.
+const SEEMS: &str = r"(?s)\bgh\b.*\b(issue|pr)\b.*\b(create|new|edit)\b";
+/// The pattern of a command that seems to hold any read gh call, comments included.
+const SEEMS_ANY: &str = r"(?s)\bgh\b.*\b(issue|pr)\b.*\b(create|new|edit|comment)\b";
+
+/// The read gh calls of `command` that the form rules read (`gh issue create`, `gh pr create`,
+/// `gh pr edit`); `Err` with why when the command cannot be read and seems to hold one.
 pub fn texts(command: &str, env: &Env) -> Result<Vec<GhText>, String> {
+    read_all(command, env, SEEMS)
+        .map(|ts| ts.into_iter().filter(|t| !t.verb.is_comment()).collect())
+}
+
+/// Every read gh call of `command`, `gh issue comment` and `gh pr comment` included; `Err` with
+/// why when the command cannot be read and seems to hold one.
+pub fn all_texts(command: &str, env: &Env) -> Result<Vec<GhText>, String> {
+    read_all(command, env, SEEMS_ANY)
+}
+
+fn read_all(command: &str, env: &Env, seems: &str) -> Result<Vec<GhText>, String> {
     let Ok(commands) = words::commands_as_written(command) else {
-        let seems = regex::Regex::new(r"(?s)\bgh\b.*\b(issue|pr)\b.*\b(create|new|edit)\b")
-            .expect("pattern")
-            .is_match(command);
+        let seems = regex::Regex::new(seems).expect("pattern").is_match(command);
         return match seems {
             true => Err(format!(
                 "the command cannot be read as the shell runs it; {ALONE}"
@@ -319,6 +372,7 @@ fn read_gh(args: &[Word], env: &Env, not_alone: Option<String>) -> Option<GhText
     let mut ended = false;
     // The words given as a body-file value: the only words where an expansion is read.
     let mut body_file_words: Vec<usize> = Vec::new();
+    let mut options: Vec<(String, bool)> = Vec::new();
     while i < args.len() {
         let w = &args[i];
         let v = w.value.as_str();
@@ -344,6 +398,7 @@ fn read_gh(args: &[Word], env: &Env, not_alone: Option<String>) -> Option<GhText
             let mut valued = None;
             for (k, f) in chars.iter().enumerate() {
                 let Some((_, long)) = SHORT.iter().find(|(s, _)| s == f) else {
+                    options.push((format!("-{f}"), false));
                     break;
                 };
                 if VALUED.contains(long) {
@@ -357,6 +412,7 @@ fn read_gh(args: &[Word], env: &Env, not_alone: Option<String>) -> Option<GhText
                     valued = Some((long.to_string(), (!rest.is_empty()).then_some(rest)));
                     break;
                 }
+                options.push((long.to_string(), false));
                 opts.entry(long.to_string()).or_default();
             }
             match valued {
@@ -364,7 +420,9 @@ fn read_gh(args: &[Word], env: &Env, not_alone: Option<String>) -> Option<GhText
                 None => continue,
             }
         };
-        if VALUED.contains(&name.as_str()) {
+        let valued = VALUED.contains(&name.as_str());
+        options.push((name.clone(), !valued && attached.is_some()));
+        if valued {
             let (value, raw) = match attached {
                 Some(a) => (a, w.raw.clone()),
                 None => match args.get(i) {
@@ -390,6 +448,8 @@ fn read_gh(args: &[Word], env: &Env, not_alone: Option<String>) -> Option<GhText
         ("issue", "create" | "new") => Verb::IssueCreate,
         ("pr", "create" | "new") => Verb::PrCreate,
         ("pr", "edit") => Verb::PrEdit,
+        ("issue", "comment") => Verb::IssueComment,
+        ("pr", "comment") => Verb::PrComment,
         _ => return None,
     };
     let one = |name: &str| -> Option<Result<String, String>> {
@@ -476,6 +536,7 @@ fn read_gh(args: &[Word], env: &Env, not_alone: Option<String>) -> Option<GhText
                     || body_file_words.contains(k) && expansion_path(&w.raw).is_some())
             })
             .map(|(_, w)| w.raw.clone()),
+        options,
     })
 }
 
@@ -601,19 +662,190 @@ fn body_file(value: &str, raw: &str, env: &Env) -> Field {
 /// The hook's check: every read gh call keeps its rules.
 pub fn check(payload: &Value) -> Result<(), Refusal> {
     let command = super::command(payload);
+    let read = all_texts(&command, &Env::of(payload));
+    // Step S-28 is checked when the secretary's launch named makibad's state folder; the list is
+    // read only for a call that gives a title or body, or is a comment, or cannot be read.
+    let hooks = std::env::var_os("MAKIBA_STATE_DIR")
+        .map(PathBuf::from)
+        .filter(|s| s.is_absolute())
+        .map(|s| s.join("git-hooks"));
+    let needs = match &read {
+        Err(_) => true,
+        Ok(ts) => ts
+            .iter()
+            .any(|t| t.verb.is_comment() || t.title.given() || t.body.given()),
+    };
+    let list: Option<Result<Vec<Known>, String>> = match (&hooks, needs) {
+        (Some(dir), true) => Some(private_strings::read(dir)),
+        _ => None,
+    };
+    let known: &[Known] = match &list {
+        Some(Ok(l)) => l,
+        _ => &[],
+    };
     let refuse = |line, key: &str, why: String| {
-        Err(Refusal::new(line, command.trim(), why).at(key.to_string()))
+        Err(Refusal {
+            line,
+            matched: redact_shown(command.trim(), known),
+            reason: redact_shown(&why, known),
+            key: Some(redact_shown(key, known)),
+        })
     };
-    let texts = match texts(&command, &Env::of(payload)) {
+    let texts = match read {
         Ok(t) => t,
-        Err(why) => return refuse(FORM, "gh", why),
+        Err(why) => {
+            let form = regex::Regex::new(SEEMS)
+                .expect("pattern")
+                .is_match(&command);
+            return match (form, &list) {
+                (true, _) => refuse(FORM, "gh", why),
+                (false, Some(_)) => refuse(PRIVATE, "gh", why),
+                (false, None) => Ok(()),
+            };
+        }
     };
+    if let Some(Err(e)) = &list {
+        return refuse(
+            PRIVATE,
+            "gh",
+            format!(
+                "the list of strings known to be private to the person's machine cannot be read ({e}); makibad writes it at its start, so an Issue, a pull request or a comment waits until makibad has started again"
+            ),
+        );
+    }
     for t in &texts {
-        if let Err((line, key, why)) = check_text(t) {
+        if list.is_some()
+            && let Err((line, key, why)) = no_known_string(t, known)
+        {
+            return refuse(line, &key, why);
+        }
+        if !t.verb.is_comment()
+            && let Err((line, key, why)) = check_text(t)
+        {
+            return refuse(line, &key, why);
+        }
+        if list.is_some()
+            && t.verb.is_comment()
+            && let Err((line, key, why)) = plain_comment(t)
+        {
             return refuse(line, &key, why);
         }
     }
     Ok(())
+}
+
+/// `text` with each form a refusal may show a known value in replaced by `<` and its kind's
+/// words and `>`, longest first: the value as written, as Rust's `{:?}` escapes it once and
+/// twice, as a double-quoted shell word writes it, and that form escaped by `{:?}`.
+pub fn redact_shown(text: &str, list: &[Known]) -> String {
+    let esc = |s: &str| s.escape_debug().to_string();
+    let shell = |s: &str| {
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('$', "\\$")
+            .replace('`', "\\`")
+    };
+    let mut forms: Vec<(String, String)> = Vec::new();
+    for k in list {
+        let marker = format!("<{}>", k.kind.words());
+        for f in [
+            k.value.clone(),
+            esc(&k.value),
+            esc(&esc(&k.value)),
+            shell(&k.value),
+            esc(&shell(&k.value)),
+        ] {
+            if !f.is_empty() && !forms.iter().any(|(g, _)| *g == f) {
+                forms.push((f, marker.clone()));
+            }
+        }
+    }
+    forms.sort_by_key(|(f, _)| std::cmp::Reverse(f.len()));
+    let mut out = text.to_string();
+    for (f, marker) in forms {
+        out = out.replace(&f, &marker);
+    }
+    out
+}
+
+/// Step S-28: no title or body of `t` the hook reads holds a known value.
+fn no_known_string(t: &GhText, list: &[Known]) -> Result<(), Broken> {
+    for (what, key, field) in [("title", "--title", &t.title), ("body", "--body", &t.body)] {
+        let Field::Text(text) = field else { continue };
+        if let Some((kind, n)) = private_strings::first(text.as_bytes(), list) {
+            return Err((
+                PRIVATE,
+                key.to_string(),
+                format!(
+                    "the {what} holds {} on line {n}, a string makibad knows to be private to the person's machine; take it out (write <home>, example.com or a stand-in) and run the call again",
+                    kind.words()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Step S-28 for `gh issue comment` and `gh pr comment`: the comment gh posts is the one the hook
+/// read.
+fn plain_comment(t: &GhText) -> Result<(), Broken> {
+    let not_plain = |key: &str, why: String| {
+        Err((
+            PRIVATE,
+            key.to_string(),
+            format!("the comment is not plain: {why}"),
+        ))
+    };
+    if let Some(w) = &t.hidden {
+        return not_plain(
+            "gh",
+            format!("the word {w:?} may expand to options the hook does not see; {ALONE}"),
+        );
+    }
+    if let Some(why) = &t.not_alone {
+        return not_plain("gh", why.clone());
+    }
+    let shown = |o: &str| match o.starts_with('-') {
+        true => o.to_string(),
+        false => format!("--{o}"),
+    };
+    if let Some((o, _)) = t
+        .options
+        .iter()
+        .find(|(o, _)| !COMMENT_OPTIONS.contains(&o.as_str()))
+    {
+        let o = shown(o);
+        return not_plain(
+            &o,
+            format!(
+                "{o} is not an option the hook reads for a comment, so the comment may get text the hook does not see; give the body with --body or --body-file alone"
+            ),
+        );
+    }
+    if let Some((o, _)) = t.options.iter().find(|(_, valued)| *valued) {
+        let o = shown(o);
+        return not_plain(
+            &o,
+            format!(
+                "{o} is given a value ({o}=...), which the hook does not read; write {o} alone"
+            ),
+        );
+    }
+    if t.both_bodies {
+        return not_plain(
+            "--body",
+            "--body and --body-file are both given; give the body once".into(),
+        );
+    }
+    match &t.body {
+        Field::Text(_) => Ok(()),
+        Field::Unreadable(why) => not_plain("--body-file", why.clone()),
+        Field::Absent if t.options.iter().any(|(o, _)| o == "delete-last") => Ok(()),
+        Field::Absent => not_plain(
+            "gh",
+            "it has no body, so gh would ask for its text, which the hook cannot read; give it with --body or --body-file".into(),
+        ),
+    }
 }
 
 type Broken = (crate::lines::Id, String, String);
@@ -653,6 +885,7 @@ fn check_text(t: &GhText) -> Result<(), Broken> {
     match t.verb {
         Verb::IssueCreate => issue_rules(t)?,
         Verb::PrCreate | Verb::PrEdit => pr_rules(t)?,
+        Verb::IssueComment | Verb::PrComment => {}
     }
     language(t)?;
     if let (Verb::IssueCreate, Field::Text(body)) = (t.verb, &t.body) {
