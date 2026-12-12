@@ -242,6 +242,10 @@ pub fn tools(home: &Path) -> Vec<PathBuf> {
                 }
                 continue;
             }
+            // A link to a credential-named file reopens nothing.
+            if target.file_name().is_some_and(credential_name) {
+                continue;
+            }
             let Some(parent) = target.parent() else {
                 continue;
             };
