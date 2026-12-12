@@ -281,9 +281,10 @@ fn unquoted(raw: &str, set: &str) -> Option<char> {
 /// True when the word written `raw` is passed by the shell as the hook reads it: a literal
 /// word, or a body-file path of the accepted `$TMPDIR` / `$HOME` / `~` forms.
 fn plain_word(raw: &str) -> bool {
-    // Brace expansion, globs and a leading `~` change the words the shell passes, though
+    // Brace expansion, globs and a `~` change the words the shell passes, though
     // `tokens` reads them as certain text.
-    let expands = unquoted(raw, "{}*?[").is_some() || raw.starts_with('~');
+    // A `~` outside quotes is refused anywhere: Bash also expands it after `=` or `:`.
+    let expands = unquoted(raw, "{}*?[~").is_some();
     expansion_path(raw).is_some() || (literal(raw) && !expands)
 }
 
@@ -342,7 +343,12 @@ fn read_gh(args: &[Word], env: &Env, not_alone: Option<String>) -> Option<GhText
                 };
                 if VALUED.contains(long) {
                     let rest: String = chars[k + 1..].iter().collect();
-                    let rest = rest.strip_prefix('=').map(str::to_string).unwrap_or(rest);
+                    // As pflag: `=` is a separator only when a value follows it (`-B=` is the
+                    // value `=`).
+                    let rest = match rest.strip_prefix('=') {
+                        Some(r) if !r.is_empty() => r.to_string(),
+                        _ => rest,
+                    };
                     valued = Some((long.to_string(), (!rest.is_empty()).then_some(rest)));
                     break;
                 }
@@ -386,11 +392,18 @@ fn read_gh(args: &[Word], env: &Env, not_alone: Option<String>) -> Option<GhText
         })
     };
     let raw_of = |name: &str| raws.get(name).and_then(|r| r.first()).cloned();
-    let repo = one("repo").and_then(Result::ok).map(|r| {
-        let parts: Vec<&str> = r.trim_end_matches('/').split('/').collect();
-        parts[parts.len().saturating_sub(2)..]
-            .join("/")
-            .to_lowercase()
+    // A pull request named by its URL is edited in the URL's repository, whatever --repo says.
+    let url_repo = positional.get(2).and_then(|p| {
+        let re = regex::Regex::new(r"^https?://[^/]+/([^/]+/[^/]+)/pull/").expect("pattern");
+        re.captures(p).map(|c| c[1].to_string())
+    });
+    let repo = url_repo.or_else(|| {
+        one("repo").and_then(Result::ok).map(|r| {
+            let parts: Vec<&str> = r.trim_end_matches('/').split('/').collect();
+            parts[parts.len().saturating_sub(2)..]
+                .join("/")
+                .to_lowercase()
+        })
     });
     let title = match one("title") {
         None => Field::Absent,
@@ -510,6 +523,17 @@ fn body_file(value: &str, raw: &str, env: &Env) -> Field {
             _ => env.home.clone(),
         };
         match base {
+            // Unquoted, the variable's value is split at blanks and globbed by the shell (a
+            // `~` expansion is not).
+            Some(b)
+                if raw.starts_with('$')
+                    && b.to_string_lossy()
+                        .contains([' ', '\t', '\n', '*', '?', '[']) =>
+            {
+                return bad(format!(
+                    "names ${name} unquoted, whose value the shell would split or glob; write it as \"${name}/<name>\""
+                ));
+            }
             Some(b) => PathBuf::from(format!("{}/{rest}", b.display())),
             None => {
                 return bad(format!(
@@ -1108,6 +1132,37 @@ mod tests {
             assert!(verdict(refused).is_err(), "{refused}");
         }
         assert_eq!(body("gh pr edit 7 -dbBAD"), Field::Text("BAD".into()));
+
+        // Diff review round 3. `-B=` is the base `=` to pflag, so `--body` after it is a body.
+        assert!(verdict("gh pr edit 7 -B= --body BAD").is_err());
+        // Bash expands a `~` after `=` too.
+        assert!(verdict("gh pr edit 7 --body-file x=~/pr.md").is_err());
+        // A pull request named by URL is edited in the URL's repository.
+        let edit = texts(
+            "gh pr edit https://github.com/o/en/pull/7 --repo o/jp --title T",
+            &env,
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        assert_eq!(edit.repo.as_deref(), Some("o/en"));
+        // An unquoted `$TMPDIR` whose value holds a blank is split by the shell.
+        let spaced = dir.join("sp ace");
+        std::fs::create_dir(&spaced).unwrap();
+        std::fs::write(spaced.join("pr.md"), "What changed.\n\nCloses #1\n").unwrap();
+        let env = Env {
+            tmpdir: Some(spaced),
+            ..env
+        };
+        let body = |c: &str| texts(c, &env).unwrap().pop().unwrap().body;
+        assert!(matches!(
+            body("gh pr edit 7 --body-file $TMPDIR/pr.md"),
+            Field::Unreadable(_)
+        ));
+        assert!(matches!(
+            body("gh pr edit 7 --body-file \"$TMPDIR/pr.md\""),
+            Field::Text(_)
+        ));
     }
 
     #[test]
