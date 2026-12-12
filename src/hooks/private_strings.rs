@@ -165,11 +165,20 @@ fn bounded(program: &str, args: &[&str]) -> Result<(ExitStatus, Vec<u8>), String
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
             waited => {
                 end_group();
-                let _ = child.wait();
-                return Err(match waited {
+                let why = match waited {
                     Err(e) => format!("cannot wait for {program}: {e}"),
                     Ok(_) => format!("{program} timed out"),
-                });
+                };
+                // A killed process may not end at once (uninterruptible I/O): past the grace it
+                // is reaped on a thread of its own.
+                let until = Instant::now() + OUTPUT_GRACE;
+                while matches!(child.try_wait(), Ok(None)) && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if matches!(child.try_wait(), Ok(None)) {
+                    std::thread::spawn(move || child.wait());
+                }
+                return Err(why);
             }
         }
     };
@@ -509,6 +518,13 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    /// Issue 2049: a program that does not end is ended and is an error.
+    #[test]
+    fn a_program_that_does_not_end_is_an_error() {
+        let why = bounded("sleep", &["60"]).unwrap_err();
+        assert!(why.contains("timed out"), "{why}");
     }
 
     /// Diff review round 1: the host name is found where there is no `/proc` too (macOS), by

@@ -712,7 +712,7 @@ impl Door {
                 "no valid key: the request carries no key, or one this door does not know",
                 "an agent's key is in its MCP configuration; the person's is the person key file",
             ));
-            let kept = withheld(&self.state, verb, &args);
+            let kept = withheld(&w, &self.state, verb, &args);
             let _ = record(&w, UNKNOWN_ACTOR, verb, &kept, None, &r);
             return r;
         };
@@ -730,14 +730,14 @@ impl Door {
                 format!("{} may not use {verb}", role.as_str()),
                 "",
             ));
-            let kept = withheld(&self.state, verb, &args);
+            let kept = withheld(&w, &self.state, verb, &args);
             let _ = record(&w, &actor, verb, &kept, idem, &r);
             return r;
         }
         // Issue 2049: a brief holding a known private string is refused before anything is
         // recorded, since the command's record would hold the brief.
         if v == Verb::Dispatch
-            && let Some(refusal) = private_brief(&self.state, &args, Some(&w))
+            && let Some(refusal) = private_brief(&w, &self.state, &args, true)
         {
             return Err(refusal);
         }
@@ -3948,9 +3948,9 @@ fn read_issue(args: &Value, origin: Option<&str>, n: i64) -> IssueRead {
 
 /// The arguments a refused caller's record keeps (Issue 2049): a `dispatch` brief that
 /// `private_brief` refuses is left out of them.
-fn withheld<'a>(state: &Path, verb: &str, args: &'a Value) -> Cow<'a, Value> {
+fn withheld<'a>(w: &StateWriter, state: &Path, verb: &str, args: &'a Value) -> Cow<'a, Value> {
     // No run comes of a refused caller's act, so no repository's name is left out of the list.
-    if verb != Verb::Dispatch.as_str() || private_brief(state, args, None).is_none() {
+    if verb != Verb::Dispatch.as_str() || private_brief(w, state, args, false).is_none() {
         return Cow::Borrowed(args);
     }
     let mut kept = args.clone();
@@ -3960,16 +3960,16 @@ fn withheld<'a>(state: &Path, verb: &str, args: &'a Value) -> Cow<'a, Value> {
 
 /// Why a dispatch's brief is refused, when it is (Issue 2049): it holds a string makibad knows to
 /// be private to the person's machine, or the list of those strings cannot be known. The list is
-/// the push's, from the hooks folder; without that file the machine's strings are derived here the
-/// same way. With `run`, the brief is read for the dispatched project's run, which may write its
-/// own repository's name (`private_repos::without_own`). Only the brief as given is read: what
-/// makibad appends to it is not the caller's. No value is shown.
-fn private_brief(state: &Path, args: &Value, run: Option<&StateWriter>) -> Option<DoorError> {
+/// the push's, from the hooks folder; without that file it is made here as makibad makes it
+/// (`private_repos::list_now`). With `run`, the brief is read for the dispatched project's run,
+/// which may write its own repository's name (`private_repos::without_own`). Only the brief as
+/// given is read: what makibad appends to it is not the caller's. No value is shown.
+fn private_brief(w: &StateWriter, state: &Path, args: &Value, run: bool) -> Option<DoorError> {
     let brief = args.get("brief").and_then(Value::as_str)?;
     let hooks = super::prepare::Places::from_env(state)
         .settings
         .with_file_name("git-hooks");
-    let list = match private_strings::read(&hooks).or_else(|_| private_strings::derive_here()) {
+    let list = match private_strings::read(&hooks).or_else(|_| private_repos::list_now(w)) {
         Ok(list) => list,
         Err(why) => {
             return Some(refuse(
@@ -3981,9 +3981,10 @@ fn private_brief(state: &Path, args: &Value, run: Option<&StateWriter>) -> Optio
             ));
         }
     };
-    let list = match run {
-        Some(w) => private_repos::without_own(list, w.conn(), dispatch_project(args)),
-        None => list,
+    let list = if run {
+        private_repos::without_own(list, w.conn(), dispatch_project(args))
+    } else {
+        list
     };
     let (kind, line) = private_strings::first(brief.as_bytes(), &list)?;
     Some(refuse(
@@ -16476,13 +16477,26 @@ mod private_brief_tests {
         });
         private_strings::write(&dir.path().join("git-hooks"), &list).unwrap();
         for (name, run, refused) in [
-            ("stand-in/repo-one", Some(&w), false),
-            ("stand-in/repo-two", Some(&w), true),
-            ("stand-in/repo-one", None, true),
+            ("stand-in/repo-one", true, false),
+            ("stand-in/repo-two", true, true),
+            ("stand-in/repo-one", false, true),
         ] {
             let args = json!({"project": "p", "brief": format!("See {name}.")});
-            let refusal = private_brief(dir.path(), &args, run);
+            let refusal = private_brief(&w, dir.path(), &args, run);
             assert_eq!(refusal.is_some(), refused, "{name}: {refusal:?}");
+        }
+    }
+
+    /// Diff review round 1: without the file the other projects' repositories are still known.
+    #[test]
+    fn without_the_file_another_projects_repository_is_still_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        w.ensure_project("q", None, Some("https://github.com/stand-in/repo-two"))
+            .unwrap();
+        let args = json!({"project": "p", "brief": "See stand-in/repo-two."});
+        for run in [true, false] {
+            assert!(private_brief(&w, dir.path(), &args, run).is_some());
         }
     }
 }
