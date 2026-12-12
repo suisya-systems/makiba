@@ -56,6 +56,10 @@ fn github_repo(url: &str) -> Option<String> {
     private_strings::owner_name(path).filter(|r| r.split('/').all(part))
 }
 
+/// Which repository a target is: on github.com (`true`) its lowercased `OWNER/NAME`, else
+/// (`false`) its whole origin, which therefore never shares a github.com repository's reading.
+type Identity = (bool, String);
+
 /// One repository of the registered projects.
 struct Target {
     /// `OWNER/NAME` to read on github.com; `None` for any other origin.
@@ -79,7 +83,7 @@ impl Target {
 }
 
 struct Job {
-    identity: String,
+    identity: Identity,
     cancel: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     rx: Receiver<(bool, bool)>,
@@ -92,7 +96,7 @@ pub struct PrivateRepos {
     machine: Result<Vec<Known>, String>,
     gh: String,
     interval: Duration,
-    targets: BTreeMap<String, Target>,
+    targets: BTreeMap<Identity, Target>,
     job: Option<Job>,
     /// The list in the file, as this start last wrote it.
     written: Option<Vec<Known>>,
@@ -160,11 +164,15 @@ impl PrivateRepos {
             format!("the registered projects cannot be read ({e}); makibad retries")
         })?;
         for t in self.targets.values() {
+            // Listed once as a repository's name, whatever a machine string is spelled like:
+            // only a repository's entry matches in any letter case.
             if let Some(name) = t
                 .name
                 .as_ref()
                 .filter(|n| !t.public() && n.len() >= MIN_LEN)
-                && !wanted.iter().any(|k| &k.value == name)
+                && !wanted
+                    .iter()
+                    .any(|k| k.kind == Kind::PrivateRepo && k.value.eq_ignore_ascii_case(name))
             {
                 wanted.push(Known {
                     kind: Kind::PrivateRepo,
@@ -202,13 +210,13 @@ impl PrivateRepos {
         for url in urls {
             let github = github_repo(&url);
             let identity = match &github {
-                Some(repo) => repo.to_ascii_lowercase(),
-                None => url.clone(),
+                Some(repo) => (true, repo.to_ascii_lowercase()),
+                None => (false, url.clone()),
             };
             if !self.targets.contains_key(&identity) {
                 let target = Target {
                     recorded: match &github {
-                        Some(_) => newest(w, &identity)?,
+                        Some(_) => newest(w, &identity.1)?,
                         None => None,
                     },
                     name: github.clone().or_else(|| private_strings::owner_name(&url)),
@@ -257,7 +265,8 @@ impl PrivateRepos {
             let Some((ok, private)) = t.seen.filter(|r| t.recorded != Some(*r)) else {
                 continue;
             };
-            let payload = json!({"repo": identity, "ok": ok, "private": private});
+            // Only a github.com repository is read, so only one has a reading.
+            let payload = json!({"repo": identity.1, "ok": ok, "private": private});
             let appended = w.append_event(&NewEvent {
                 kind: EVENT,
                 actor: Some("makibad"),
@@ -380,12 +389,63 @@ mod tests {
         let (tx, rx) = channel();
         tx.send(reading).unwrap();
         p.job = Some(Job {
-            identity: identity.into(),
+            identity: (true, identity.into()),
             cancel: Arc::new(AtomicBool::new(false)),
             handle: None,
             rx,
         });
         p.harvest(w);
+    }
+
+    /// The repositories' names in the list in `dir`.
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        private_strings::read(dir)
+            .unwrap()
+            .into_iter()
+            .filter(|k| k.kind == Kind::PrivateRepo)
+            .map(|k| k.value)
+            .collect()
+    }
+
+    /// Diff review round 2: an origin that is only a path, spelled as a github.com repository's
+    /// name, is a target of its own in either order of registration.
+    #[test]
+    fn another_origin_never_shares_a_github_repositorys_reading() {
+        let urls = ["https://github.com/stand-in/repo-one", "stand-in/repo-one"];
+        for order in [urls, [urls[1], urls[0]]] {
+            let dir = tempfile::tempdir().unwrap();
+            let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+            w.append_event(&NewEvent {
+                kind: EVENT,
+                payload: Some(&json!({"repo": "stand-in/repo-one", "ok": true, "private": false})),
+                ..Default::default()
+            })
+            .unwrap();
+            for (slug, url) in ["a", "b"].into_iter().zip(order) {
+                w.ensure_project(slug, None, Some(url)).unwrap();
+            }
+            let hooks = dir.path().join("hooks");
+            pass_over(&hooks).publish(&w).unwrap();
+            assert_eq!(names(&hooks), ["stand-in/repo-one"], "{order:?}");
+        }
+    }
+
+    /// Diff review round 2: a repository's name is listed as one though a string of the machine
+    /// is spelled the same, so it still matches in any letter case.
+    #[test]
+    fn a_name_spelled_as_a_machine_string_is_still_listed_as_a_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        w.ensure_project("q", None, Some("https://github.com/stand-in/repo-one"))
+            .unwrap();
+        let hooks = dir.path().join("hooks");
+        let mut p = pass_over(&hooks);
+        p.machine = Ok(vec![Known {
+            kind: Kind::GitName,
+            value: "stand-in/repo-one".into(),
+        }]);
+        p.publish(&w).unwrap();
+        assert_eq!(names(&hooks), ["stand-in/repo-one"]);
     }
 
     /// Diff review round 1: a private reading whose record could not be written is written by a
