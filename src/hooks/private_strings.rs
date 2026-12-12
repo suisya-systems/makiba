@@ -4,8 +4,10 @@
 //! makibad derives the list at its start (`refresh`) and writes it to `FILE` in its hooks folder
 //! (`<state>/git-hooks`), outside every agent's write surface; its push reads it there (`read`)
 //! and refuses a commit that raises a known value's count, a commit message or a branch name
-//! holding one (`daemon::push`). A refusal names the kind of string, never its value: every path
-//! or name a refusal shows goes through `redact` first.
+//! holding one (`daemon::push`). The code run's git hooks read it too, from the folder a run's
+//! `core.hooksPath` names, and refuse the same at the commit (Issue 2052, `git_hook`). A refusal
+//! names the kind of string, never its value: every path or name a refusal shows goes through
+//! `redact` first.
 //!
 //! Strict forms only: exact byte matches of the values as derived, nothing guessed. A value
 //! shorter than `MIN_LEN` bytes, and a host named `localhost` or `localhost.localdomain`, is left
