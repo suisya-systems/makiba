@@ -2544,6 +2544,9 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
             "places": r["places"], "place_order": PLACE_ORDER, "did_not_start": dns,
             "band": band, "items": items, "groups": groups, "active": active,
             "terms": terms, "proposal": proposal,
+            // Issue 1970: what a proposed range will change and what a stopped one changed, as
+            // the status read has them.
+            "statement": r["statement"], "report": r["report"],
             "lines": {
                 "hold": line(status == "active", "pause"),
                 "resume": line(status == "paused", "resume"),
@@ -3378,6 +3381,27 @@ mod round3 {
                "projects": [{"slug": "loom", "repo": "example-org/loom"}],
                "runs": [], "terminals": [], "anomalies": [], "pending": [],
                "pull_requests": [], "next_work": null, "ranges": []})
+    }
+
+    #[test]
+    fn a_range_carries_its_statement_and_report_as_status_has_them() {
+        let mut s = base();
+        let statement =
+            json!({"language": "ja", "lines": [{"issue": 1, "text": "t", "from": "title"}]});
+        let report = json!({"trigger": "ended", "landed": [], "unlanded": [], "waiting": []});
+        s["ranges"] = json!([
+            {"id": 4, "project": "loom", "status": "proposed", "items": [], "places": {},
+             "statement": statement, "report": null},
+            {"id": 5, "project": "loom", "status": "ended", "items": [], "places": {},
+             "statement": null, "report": report},
+            {"id": 6, "project": "loom", "status": "active", "items": [], "places": {}}
+        ]);
+        let m = model(&s, 1_795_514_400_000, &Words::new("en"));
+        assert_eq!(m["ranges"][0]["statement"], statement);
+        assert_eq!(m["ranges"][0]["report"], Value::Null);
+        assert_eq!(m["ranges"][1]["report"], report);
+        assert_eq!(m["ranges"][2]["statement"], Value::Null);
+        assert_eq!(m["ranges"][2]["report"], Value::Null);
     }
 
     #[test]

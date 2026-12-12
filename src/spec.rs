@@ -84,6 +84,7 @@ pub const EVENT_KINDS_NEW: &[&str] = &[
     "range_paused",
     "range_resumed",
     "range_ended",
+    "range_reported",
     "range_read",
     "belt_dispatched",
     "belt_skipped",
@@ -877,6 +878,14 @@ pub const RANGE_FIELDS: &[(&str, &str)] = &[
     ("ranges[].ended_reason", "why it ended"),
     ("ranges[].issues[]", "the Issues it lists"),
     ("ranges[].takes", "the condition it takes Issues by"),
+    (
+        "ranges[].statement",
+        "a proposed range with an admitted candidate, else null: {language, lines: [{issue, text: what the Issue changes for the person in one line, from: words or title}]} (Issue 1970)",
+    ),
+    (
+        "ranges[].report",
+        "a paused or ended range: {trigger: paused or ended, reason, at, language, landed: [{issue, pr, text}], unlanded: [{issue, text, why}], waiting: [{issue, text, ask}]} in the person's language, else null (Issue 1970)",
+    ),
     (
         "ranges[].brief_head",
         "the text every brief of the range starts with",

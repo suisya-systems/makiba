@@ -316,10 +316,32 @@ fn the_secretary_writes_the_words_and_every_other_title_of_the_read_stays() {
         assert!(repo.as_str().unwrap().eq_ignore_ascii_case("acme/widget"));
         assert_eq!(got, expected);
     }
-    // Nothing else of the read moved, but the hours a range has run.
+    // Issue 1970: a proposed range's statement says the Issues' titles before the words and the
+    // words' summaries after.
+    let froms = |read: &Value| -> Vec<Value> {
+        read["ranges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["status"] == json!("proposed"))
+            .flat_map(|r| {
+                r["statement"]["lines"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .map(|l| l["from"].clone())
+            .collect()
+    };
+    let (was, is) = (froms(&before), froms(&after));
+    assert!(!was.is_empty(), "{before}");
+    assert!(was.iter().all(|f| *f == json!("title")), "{was:?}");
+    assert!(is.iter().any(|f| *f == json!("words")), "{is:?}");
+    // Nothing else of the read moved, but the hours a range has run and the statement.
     for read in [&mut after, &mut before] {
         for range in read["ranges"].as_array_mut().unwrap() {
             range["used"]["hours"] = Value::Null;
+            range["statement"] = Value::Null;
         }
     }
     assert_eq!(after, before);

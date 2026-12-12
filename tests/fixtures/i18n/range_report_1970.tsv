@@ -1,0 +1,12 @@
+words.multi	一行目\n二行目\n  三行目
+words.multi.one	一行目 二行目 三行目
+words.old	古い
+words.landed	できることが一つ増えました
+words.preview	できることが増えます
+why.closed	変更がプロジェクトに届かないまま終わりました
+why.skipped	完了する前に見送られました
+why.running	範囲が止まった時点では変更がまだ入っていませんでした
+why.not_started	範囲が止まるまでに着手されませんでした
+why.left_out	この範囲からは外されていました
+ask	あなたの答えを待っています
+report	範囲の報告

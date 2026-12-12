@@ -470,7 +470,11 @@ fn person_told(w: &StateWriter, actor: &str, action: &str, args: &Value, r: &Val
                 .collect::<String>()
         ),
         "pause" => format!(
-            "{who} paused range {id} of project {slug}{reason}. Nothing new goes in; work already running goes on."
+            "{who} paused range {id} of project {slug}{reason}. Nothing new goes in; work already running goes on.{}",
+            r["report_text"]
+                .as_str()
+                .map(|t| format!(" {t}"))
+                .unwrap_or_default()
         ),
         // The end's one notice is `end_told`'s, which names what still runs (Issue 665).
         "end" | "end_proposed" => return Ok(()),
@@ -1291,7 +1295,8 @@ fn move_status(
         Vec::new()
     };
     let reason = args.get("reason").and_then(Value::as_str);
-    let store = || -> Result<()> {
+    let mut report_text: Option<String> = None;
+    let mut store = || -> Result<()> {
         for old in &replaced {
             end_range(w, *old, "replaced", actor)?;
         }
@@ -1304,6 +1309,10 @@ fn move_status(
             payload["replaced"] = json!(replaced);
         }
         event(w, kind, actor, None, payload)?;
+        if to == "paused" {
+            // Issue 1970: told in the one notice of the pause (`person_told`).
+            report_text = super::range_words::write_report(w, g.id, "paused", reason)?;
+        }
         if to == "active" {
             withdraw_pause(w, g.id)?;
         }
@@ -1313,6 +1322,9 @@ fn move_status(
     let mut answer = json!({"id": g.id, "status": to});
     if to == "active" {
         answer["replaced"] = json!(replaced);
+    }
+    if let Some(text) = report_text {
+        answer["report_text"] = json!(text);
     }
     Ok(answer)
 }
@@ -1391,6 +1403,8 @@ fn end_told(
         json!({"range_id": id, "reason": reason}),
     )?;
     withdraw_pause(w, id)?;
+    // Issue 1970: the report is made for every end; it is told only where an end is told.
+    let report = super::range_words::write_report(w, id, "ended", Some(reason))?;
     if ["secretary", "replaced"].contains(&reason) {
         return Ok(());
     }
@@ -1401,7 +1415,10 @@ fn end_told(
         .filter(|t| !t.is_empty())
         .map(|t| format!(": {t}"))
         .unwrap_or_default();
-    let ended = format!("Range {id} of project {slug} ended ({reason}){words}.");
+    let mut ended = format!("Range {id} of project {slug} ended ({reason}){words}.");
+    if let Some(report) = report {
+        ended = format!("{ended} {report}");
+    }
     if reason == "scan_error" {
         stop(
             w,
@@ -2040,6 +2057,9 @@ fn pause(w: &StateWriter, id: i64, reason: &str) -> Result<()> {
         // stop's notice is the pause's one notice.
         let slug = slug_of(w, id)?;
         let running = still_running(w, id)?;
+        let report = super::range_words::write_report(w, id, "paused", Some(reason))?
+            .map(|r| format!(" {r}"))
+            .unwrap_or_default();
         stop(
             w,
             &Stop {
@@ -2048,7 +2068,7 @@ fn pause(w: &StateWriter, id: i64, reason: &str) -> Result<()> {
                 line: "pause",
                 key: format!("pause:{id}:{paused}"),
                 question: format!(
-                    "Range {id} of project {slug} is paused by makibad: {reason}. {running} Nothing new goes in. Should it be resumed? Only you resume it: makiba range resume {id}."
+                    "Range {id} of project {slug} is paused by makibad: {reason}.{report} {running} Nothing new goes in. Should it be resumed? Only you resume it: makiba range resume {id}."
                 ),
                 background: "makibad paused the range itself; work already running goes on.".into(),
                 if_yes: format!(
@@ -5393,6 +5413,12 @@ const PLACES: [&str; 7] = [
 /// `ranges[]` of `status --json` (spec section 12, table "Range field"): every range not ended,
 /// every ended one with a run not closed, and the newest ended range of each project.
 pub fn read_ranges(c: &Connection) -> rusqlite::Result<Vec<Value>> {
+    let words = crate::daemon::language::all_issue_words(c)?;
+    read_ranges_with(c, &words)
+}
+
+/// `read_ranges` with the words snapshot the caller already read (Issue 1970).
+pub fn read_ranges_with(c: &Connection, words: &[Value]) -> rusqlite::Result<Vec<Value>> {
     let exists: bool = c.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ranges')",
         [],
@@ -5413,10 +5439,19 @@ pub fn read_ranges(c: &Connection) -> rusqlite::Result<Vec<Value>> {
         q.query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?
     };
-    ids.into_iter().map(|id| one_range(c, id)).collect()
+    ids.into_iter()
+        .map(|id| {
+            let mut v = one_range(c, id)?;
+            let status = v["status"].as_str().unwrap_or_default().to_string();
+            // Issue 1970: what a proposed range will change; what a stopped one changed.
+            v["statement"] = super::range_words::statement(c, id, &status, words)?;
+            v["report"] = super::range_words::report(c, id, &status)?;
+            Ok(v)
+        })
+        .collect()
 }
 
-fn one_range(c: &Connection, id: i64) -> rusqlite::Result<Value> {
+pub(super) fn one_range(c: &Connection, id: i64) -> rusqlite::Result<Value> {
     let mut v = c.query_row(
         &format!(
             "SELECT g.id, p.slug, g.status, g.ended_reason, g.issues_json, g.takes, g.brief_head,
@@ -7056,6 +7091,50 @@ pub(in crate::daemon) mod tests {
             .unwrap()
             .collect::<std::result::Result<_, _>>()
             .unwrap()
+    }
+
+    /// Issue 1970: a pause by makibad itself reports once, and the report is in the stop's one
+    /// question; no message or entry is added.
+    #[test]
+    fn an_automatic_pause_reports_in_its_one_stop_question() {
+        let (_dir, w) = org();
+        let id = active_range(&w, None);
+        run_of(&w, id, "t1");
+        w.conn()
+            .execute(
+                "UPDATE runs SET status = 'completed' WHERE task_id = 't1'",
+                [],
+            )
+            .unwrap();
+        event(
+            &w,
+            "belt_dispatched",
+            "makibad",
+            None,
+            json!({"range_id": id, "issue": 1, "task_id": "t1"}),
+        )
+        .unwrap();
+        pause(&w, id, "two launches failed").unwrap();
+        pause(&w, id, "two launches failed").unwrap();
+        assert_eq!(status_of(&w, id), "paused");
+        let reports = count(
+            &w,
+            "SELECT count(*) FROM events WHERE kind = 'range_reported'
+               AND json_extract(payload_json, '$.trigger') = 'paused'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(reports, 1);
+        let questions: Vec<String> = w
+            .conn()
+            .prepare("SELECT question FROM pending")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(questions.len(), 1, "{questions:?}");
+        assert!(questions[0].contains("Report of range"), "{questions:?}");
     }
 
     /// Issue 665 (diff review): a budget spent with a candidate left, in the same fill that ends

@@ -393,7 +393,9 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
         "pr_watches": pr_watches(&conn).map_err(sql)?,
         "pull_requests": prs,
         "pull_request_history": pr_history});
-    let mut ranges = crate::daemon::belt::read_ranges(&conn).map_err(sql)?;
+    // Issue 1970: the words are read once, for the statements and for `issue_words`.
+    let all_words = crate::daemon::language::all_issue_words(&conn).map_err(sql)?;
+    let mut ranges = crate::daemon::belt::read_ranges_with(&conn, &all_words).map_err(sql)?;
     // Issue 326: a draft shows the mode approving it now would fix, its project's (Issue 1547);
     // every other range shows none.
     for r in &mut ranges {
@@ -417,7 +419,7 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
     }
     let (build, behind) = build_behind(&conn);
     v["makibad"]["build_commit"] = json!(build);
-    let words = shown_issue_words(&conn, &v).map_err(sql)?;
+    let words = shown_issue_words(all_words, &v);
     if !words.is_empty() {
         v["issue_words"] = json!(words);
     }
@@ -439,7 +441,7 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
 pub use crate::daemon::language::issue_words;
 
 /// Issue 1532: the words of the Issues this read names, in every language written.
-fn shown_issue_words(conn: &Connection, read: &Value) -> rusqlite::Result<Vec<Value>> {
+fn shown_issue_words(mut words: Vec<Value>, read: &Value) -> Vec<Value> {
     let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
     let projects = list(&read["projects"]);
     let repo_of = |slug: &Value| {
@@ -473,12 +475,11 @@ fn shown_issue_words(conn: &Connection, read: &Value) -> rusqlite::Result<Vec<Va
     for p in list(&read["pending"]) {
         name(&p["issue"]["repo"], &p["issue"]["number"]);
     }
-    let mut words = crate::daemon::language::all_issue_words(conn)?;
     words.retain(|w| {
         let repo = w["repo"].as_str().unwrap_or_default().to_lowercase();
         named.contains(&(repo, w["issue"].as_i64().unwrap_or_default()))
     });
-    Ok(words)
+    words
 }
 
 /// The mode of this process's environment, as the gate reads it.
