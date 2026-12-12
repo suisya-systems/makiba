@@ -470,6 +470,64 @@ pub fn tools_of(role: Role) -> Vec<Verb> {
         .collect()
 }
 
+/// The arguments a verb takes besides its tool's (Issue 1945): those only the person's commands
+/// send over the socket, those makibad's passes read back from a recorded `project` command, and
+/// every argument of a verb that has no tool.
+fn more_args(v: Verb) -> &'static [&'static str] {
+    match v {
+        Verb::Project => &[
+            "hosts",
+            "ci_reported",
+            "asking",
+            "read",
+            "stale_for",
+            "branch",
+            "need",
+        ],
+        Verb::Update => &["head"],
+        Verb::Merge => &["shown", "signature"],
+        Verb::Config => &["action", "key", "value", "project", "expect"],
+        Verb::Gate => &["repo", "pr", "head"],
+        Verb::Events => &["after", "limit"],
+        Verb::Pass => &["id", "shown"],
+        Verb::Upgrade => &["version"],
+        Verb::Setup => &[
+            "action",
+            "repo",
+            "slug",
+            "slug_why",
+            "register",
+            "ci_reported",
+            "add_owner",
+            "owners_read",
+            "hosts_read",
+            "hosts",
+            "notes",
+            "ci_words",
+            "branch",
+            "pull_unread",
+            "checks",
+            "ruleset",
+            "pull",
+            "commit",
+            "read",
+            "asking",
+        ],
+        _ => &[],
+    }
+}
+
+/// The first argument of `args` that `v` does not take (Issue 1945): neither a property of its
+/// tool's definition nor one of [`more_args`].
+fn unknown_arg(v: Verb, args: &Value) -> Option<String> {
+    let definition = tool(v);
+    let props = &definition["inputSchema"]["properties"];
+    args.as_object()?
+        .keys()
+        .find(|k| props.get(k.as_str()).is_none() && !more_args(v).contains(&k.as_str()))
+        .cloned()
+}
+
 pub(super) fn str_arg<'a>(args: &'a Value, name: &str) -> Result<&'a str, DoorError> {
     args.get(name)
         .and_then(Value::as_str)
@@ -612,6 +670,13 @@ impl Door {
             ));
             let _ = record(&w, &actor, verb, &args, idem, &r);
             return r;
+        }
+        // Issue 1945: an argument this door does not take is refused, not ignored, so a newer
+        // command never runs here without it. A usage refusal is not recorded: nothing changes.
+        if let Some(name) = unknown_arg(v, &args) {
+            return Err(usage(format!(
+                "{verb} takes no argument {name:?} at this makibad; nothing was done"
+            )));
         }
         if v == Verb::Gate {
             return self.gate(w, &actor, &args, idem);
