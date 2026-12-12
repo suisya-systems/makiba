@@ -32,6 +32,7 @@ pub mod full_suite;
 pub mod git_hook;
 pub mod merge_gate;
 pub mod premise_check;
+pub mod private_strings;
 pub mod re;
 pub mod refusal_record;
 pub mod secretary_boundary;
