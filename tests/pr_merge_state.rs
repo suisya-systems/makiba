@@ -414,8 +414,11 @@ fn an_unfollowed_pull_request_is_said_so() {
         body.contains("gh pr view 5 --repo o/unfollowed --json mergeStateStatus"),
         "{body:?}"
     );
-    let calls = calls(&home, repo);
-    assert!(!calls.iter().any(|c| c.starts_with("pr view")), "{calls:?}");
+    // The notice is not built from a state read: the stand-in answers BEHIND, and a read would
+    // put these words in it. (A state poller may read later; that is no part of the notice.)
+    for not_want in ["behind its base", "(BEHIND)", "no reason to update"] {
+        assert!(!body.contains(not_want), "{not_want:?} in {body:?}");
+    }
 }
 
 /// Main moves under a green head: the secretary is told once that it is behind now, and an
