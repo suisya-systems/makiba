@@ -80,8 +80,8 @@ fn the_section_says_when_to_hold() {
     );
     assert_has(
         &s,
-        "stops only makibad's own request",
-        "a hold does not stop the secretary's request",
+        "refuses every merge request while it stands",
+        "a hold stops the secretary's request too (Issue 1976)",
     );
     assert_has(
         &s,

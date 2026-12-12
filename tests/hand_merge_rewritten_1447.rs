@@ -448,7 +448,9 @@ fn a_request_the_secretary_rewrote_no_longer_passes_the_gates_case() {
     assert_eq!(e.kind, ErrorKind::Denied, "{e:?}");
     assert_eq!(c.entry(own.id), told, "nothing was answered");
 
-    // The gate still refuses, and gives the entry its own text and case again.
+    // The gate still refuses, and gives the entry its own text and case again. Issue 1976: the
+    // hand's hold refuses every merge request, so it is lifted first.
+    c.secretary("merge", json!({"action": "lift", "repo": c.repo, "pr": 7}));
     c.refused(7, &head, "no_manifest");
     let again = c.entry(own.id);
     assert_eq!(again.question, own.question);
