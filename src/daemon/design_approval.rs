@@ -107,7 +107,7 @@ pub fn trust_list(repo: &Path, base: &str) -> Option<Vec<String>> {
 }
 
 /// Whether two entries (a path, or a folder ending in `/`) name a common path.
-fn overlaps(a: &str, b: &str) -> bool {
+pub(crate) fn overlaps(a: &str, b: &str) -> bool {
     a == b || (a.ends_with('/') && b.starts_with(a)) || (b.ends_with('/') && a.starts_with(b))
 }
 

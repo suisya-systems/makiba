@@ -35,6 +35,7 @@ pub mod launch;
 pub mod merge;
 mod monitor;
 pub mod notify_gate;
+mod overlap;
 pub mod park;
 pub mod person_key;
 mod pr_open;
