@@ -17,7 +17,7 @@ A done report that ends with a line `[makiba] saved raw/<file>` has that note sa
 
 ## The curator's report
 
-`makibad` launches the curator when 5 or more raw notes are new; you do not start it. A cycle does not read every kept note: its report says how many it read and what it did not read, the candidates with their form, what is close, and what the measures show.
+A cycle does not read every kept note: its report says how many it read and what it did not read, the candidates with their form, what is close, and what the measures show.
 
 File each proposed Issue in it with the issue skill, in the repository it names, as a followup. Before you file one for a safety line or lost work, look at the open and the closed Issues: do not file one that an Issue closed after that task's close already answered. A ticket carries nothing of another project's questions or findings, since some repositories are public: check that its text names only that repository's own tasks, and take out what does not.
 

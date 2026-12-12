@@ -779,7 +779,8 @@ fn a_test_commit_named_before_a_tree_is_handed_back() {
 }
 
 /// The pull-request skill no longer asks the secretary to decide a hold from the report before
-/// the push, and names makibad's push of a reviewed first head.
+/// the push, and no longer describes makibad's push of a reviewed first head (Issue 2036: a step
+/// makibad does is not written as "makibad does it").
 #[test]
 fn the_pull_request_skill_leaves_a_reviewed_first_head_to_makibad() {
     root();
@@ -799,8 +800,8 @@ fn the_pull_request_skill_leaves_a_reviewed_first_head_to_makibad() {
         );
     }
     assert!(
-        pull_request.contains("a first head whose passed diff review carries to it"),
-        "the pull-request skill does not name makibad's push of a reviewed first head"
+        !pull_request.contains("a first head whose passed diff review carries to it"),
+        "the pull-request skill still describes makibad's push of a reviewed first head"
     );
 }
 

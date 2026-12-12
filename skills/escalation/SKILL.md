@@ -14,7 +14,7 @@ Answer a blocked worker yourself where you can, with mcp__makiba__send. Only wha
    - For a task of a range (`r<range>-<issue>`), and for any design, add also `stop_kind` (`design`, `scope`, `order`, `naming` or `other`) and `recommend_answer` (`yes`, `no`, or `none`).
    - For a design entry whose design edits test files that were there before the task's test commit, add also `edits_tests`: the existing test files the design edits, each named word for word in the question's first line.
    - Add `owner` `true` only where the person has said that the decision is theirs, or a rule requires it (Issue 1631): the operator then cannot answer it, nor `makibad` approve such a design itself.
-   - The person is asked once: `add` is refused, with the entry's number, while an entry of the task already asks about the same stop (Issue 1859). Act on that entry. Name the stop your question is about as `stop_line` (`budget`, `tests` or `gate`), so that a stop `makibad` writes later takes your entry's place; `own` says your question is about none of them.
+   - An `add` refused with an entry's number: act on that entry. Name the stop your question is about as `stop_line` (`budget`, `tests` or `gate`), so that a stop `makibad` writes later takes your entry's place; `own` says your question is about none of them.
    - Add `plain`, the question once more in the conversation language, for someone who does not know makiba: everyday words, with no file name, no number and no term of makiba's own. The person sees it first, so it must ask the same thing: a yes to it is a yes to the English question.
 2. `escalate` the `id`. Nothing reaches the person by it. When it comes back `answered`, nothing is left for you to do.
 3. Put it to the person yourself, in the `plain` words, so they can decide from them alone: the question, why it is asked, what yes and no lead to, your recommendation with its reason; for an entry with `edits_tests` each of its files, exactly; the entry id last. The answer is yes or no (with a note), never named options. End your turn.
@@ -35,7 +35,7 @@ Before you add an entry, say what the person would notice after a yes and after 
 
 Ask as today, whatever yes and no lead to, when the choice edits an existing test; is a merge despite a warning or a step auto mode refused; touches a key, a hook, the merge gate, the acceptance checker, the sandbox, a deny rule or a network host, or loosens any rule; removes or abandons work or history; is a design the task waits for a yes to; is a yes that a rule or `makibad` requires (closing a run with an accepted limit, for one); or changes what was approved, except as below and in the next section. An entry `makibad` wrote itself goes to the person as today.
 
-Under `acceptance`, one edit of an existing test is not asked (Issue 1694): of an everyday test file (the base's `.github/trust-paths` is readable and does not cover it; no safety test, test setup or `.github/` change; none removed or renamed), leaving every case, assertion and expected value that ran before still running and at least as strict, fixtures included. Add no entry and tell the worker to go on, except where `makibad` itself approved the task's design: its push refuses the edit. The merge gate asks the person at the landing where it must.
+Under `acceptance`, one edit of an existing test is not asked (Issue 1694): of an everyday test file (the base's `.github/trust-paths` is readable and does not cover it; no safety test, test setup or `.github/` change; none removed or renamed), leaving every case, assertion and expected value that ran before still running and at least as strict, fixtures included. Add no entry and tell the worker to go on, except where `makibad` itself approved the task's design: its push refuses the edit.
 
 A changed word the person reads is a difference they notice, and is asked, unless all of these hold: the word was approved for this task and is not on the base branch yet; an existing check refuses it; the new word states the same facts, with nothing added, dropped, made stronger or weaker, and no number, name, command, button or answer changed; and the languages still say the same as each other. Then you decide it, also where a brief calls such words the owner's, and you tell the person the old and the new word.
 
@@ -54,7 +54,7 @@ A worker's report that begins with `Auto mode refused:` (Issue 1473): for a rang
 
 One exception: the step was refused again after the person's yes, and they say yes to the entry that asks whether to end the task and build it again. Then dispatch one new task with `issue` and the approved design as its brief (none: the task's own brief, with `design_first` if its range has it), and once that is accepted close the old task with `abandon`. The new brief never says that the step is allowed, nor how to get it past auto mode, and does not carry the yes. If the new task is refused too, start no third one: keep it and tell the person.
 
-A step of your own (Issue 1586): do not run it again in any form, have nothing else run it, and add no entry: `makibad` writes the person's entry and tells you its id; put it to the person, who alone answers it. Only their yes to an entry that asks whether to try the step once more lets you run it, once, as it was.
+A step of your own (Issue 1586): do not run it again in any form and have nothing else run it; put its entry to the person, who alone answers it. Only their yes to an entry that asks whether to try the step once more lets you run it, once, as it was.
 
 When nothing needed that step of your own (the task went on without it, or its result is no longer wanted), you may instead set its entry aside: `pending` with action `set_aside`, the entry's id and a one-line `reason`. It then leaves the person's list and stays listed with your reason, and they can still answer or withdraw it. It is never run, never answered by you and never withdrawn by you. Without a reason from you the entry stays on the person's list. A worker's entry cannot be set aside.
 
@@ -68,7 +68,7 @@ A reading that comes from outside makiba, in your answer or in the person's note
 
 ## A worker's permission prompt
 
-Its entry is escalated already: do not `add` one. Read the screen with mcp__makiba__peek, and tell the person what it asks, with the entry id.
+Read the screen with mcp__makiba__peek, and tell the person what it asks, with its pending entry's id.
 
 - A recognized prompt (kind `prompt`): carry the person's answer. On `stale` nothing was typed: withdraw the entry if it is still pending. On `unavailable` no key was pressed: answer again. On `internal`, do not answer again: look with mcp__makiba__peek and the pending list, and tell the person what you see.
-- One it does not recognize (kind `question`, its text says so) takes no yes or no: tell the person to answer it in the worker's terminal themselves. `makibad` withdraws the entry once the worker is past it.
+- One it does not recognize (kind `question`, its text says so) takes no yes or no: tell the person to answer it in the worker's terminal themselves.

@@ -821,9 +821,9 @@ fn the_pull_request_skill_says_makibad_asks_again() {
     for gone in ["Call merge again later", "Nothing is retried"] {
         assert!(!flat.contains(gone), "the skill still says {gone:?}");
     }
+    // Issue 2036: makibad's own asking again is no longer described to the secretary; the
+    // outcomes left to it stay.
     for part in [
-        "`makibad` asks again for that head itself, by the same method, at most 3 times",
-        "Do not call merge for that head meanwhile",
         "an `unavailable` that names a pending entry, goes to the person",
         "any outcome of the person's `merge approve`",
         "not known for a pull request that could not be read",
