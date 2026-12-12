@@ -810,12 +810,40 @@ impl Prepare {
             // The objects the run borrows: the alternates line git follows.
             let objects = gitdir.join("objects");
             if let Ok(text) = std::fs::read_to_string(objects.join("info/alternates")) {
-                own.extend(
-                    text.lines()
-                        .map(str::trim)
-                        .filter(|p| !p.is_empty() && !p.starts_with('#'))
-                        .map(|p| objects.join(p)),
-                );
+                for borrowed in text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty() && !p.starts_with('#'))
+                    .map(|p| objects.join(p))
+                {
+                    // The git folder that holds them too: a `git fetch origin` reads the clone's
+                    // HEAD, refs and configuration, not its objects alone.
+                    if borrowed.ends_with("objects")
+                        && let Some(clone_git) = borrowed.parent()
+                    {
+                        own.push(clone_git.to_path_buf());
+                    }
+                    own.push(borrowed);
+                }
+            }
+            // The origin the run fetches from, when it is a folder on this machine: its `.git`
+            // entry (a folder, or the file that names a separate git folder), or the folder itself
+            // when it is bare. Its working tree stays closed.
+            if let Ok(url) = run_repo::read(
+                &gitdir,
+                workplace,
+                &["config", "--get", "remote.origin.url"],
+            ) {
+                let url = url.trim();
+                let origin = Path::new(url.strip_prefix("file://").unwrap_or(url));
+                if origin.is_absolute() {
+                    let dot_git = origin.join(".git");
+                    if std::fs::symlink_metadata(&dot_git).is_ok() {
+                        own.push(dot_git);
+                    } else if origin.join("objects").is_dir() {
+                        own.push(origin.to_path_buf());
+                    }
+                }
             }
             own.push(gitdir.clone());
             let scanner = self.hooks_dir()?;

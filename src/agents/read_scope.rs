@@ -151,8 +151,8 @@ pub fn expand(spelling: &str, home: &Path, base: &Path) -> PathBuf {
 }
 
 /// The build-tool places of `TOOLS` present under `home`, and the target of each link in
-/// `LINK_DIRS` that lies under `home` (its folder, or the file alone when that folder is too
-/// wide), resolved.
+/// `LINK_DIRS` that lies under `home` (a folder alone; a file's folder, or the file alone when that
+/// folder is too wide), resolved.
 pub fn tools(home: &Path) -> Vec<PathBuf> {
     let home = resolve(home);
     let mut out: Vec<PathBuf> = Vec::new();
@@ -177,6 +177,11 @@ pub fn tools(home: &Path) -> Vec<PathBuf> {
             }
             let target = resolve(&e.path());
             if !target.starts_with(&home) || !target.exists() {
+                continue;
+            }
+            // A link to a folder reopens that folder, never its siblings.
+            if target.is_dir() {
+                add(target);
                 continue;
             }
             let Some(parent) = target.parent() else {
