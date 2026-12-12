@@ -167,7 +167,15 @@ impl SecretaryTurns {
                     if let (Some(q), Some(start), Some(end)) =
                         (question(&r.text), start, parse_time(&r.final_at))
                     {
-                        let covered = pending_in_turn(w, start, end)?;
+                        // Issue 2029: the turn's calls run from the previous turn's end: a
+                        // message that reaches the secretary during its turn is a prompt line
+                        // too, and the calls before it are still the turn's. Not so when an
+                        // earlier turn's words are in that span (its end recorded late).
+                        let from = match after {
+                            Some(a) if !words_closed_between(&lines, a, end) => a.min(start),
+                            _ => start,
+                        };
+                        let covered = pending_in_turn(w, from, end)?;
                         asking.push((q, start, end, covered));
                     }
                 }
@@ -245,6 +253,19 @@ fn pending_in_turn(w: &StateWriter, start: i64, end: i64) -> Result<bool> {
         params![from, to, AGENT_SECRETARY],
         |r| r.get(0),
     )?)
+}
+
+/// Whether a prompt written after `after` and at or before `end` (milliseconds) follows words
+/// written after `after`: an earlier turn's final words, then the next turn's prompt. A message
+/// that reaches the agent during a turn follows a tool's line instead.
+fn words_closed_between(lines: &[TurnLine], after: i64, end: i64) -> bool {
+    let later = |l: &TurnLine| parse_time(&l.at).is_some_and(|t| t > after && t <= end);
+    lines.windows(2).any(|w| {
+        matches!(w[0].what, Said::Text(_))
+            && w[1].what == Said::Prompt
+            && later(&w[0])
+            && later(&w[1])
+    })
 }
 
 /// What may be the final words of the turn that ended at `until` (milliseconds), among the lines
