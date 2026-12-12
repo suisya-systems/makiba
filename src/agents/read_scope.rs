@@ -240,7 +240,8 @@ const SOURCES: usize = 3;
 
 /// The groups the repository-relative file paths `files` show (Issue 1996), each with the paths
 /// that show it (at most `SOURCES`). A path with a `node_modules` part is not read. A manifest is
-/// the sign: `package.json` (node; pnpm, yarn and bun only beside one, by their own files),
+/// the sign: `package.json` (node; pnpm, yarn and bun by their own files, only in a repository
+/// that has a `package.json` somewhere, not necessarily in the same folder),
 /// `pyproject.toml`, `setup.py`, `setup.cfg`, `Pipfile`, `uv.lock`, `requirements*.txt` or a
 /// `.py` file (python), `Cargo.toml` (rust), `go.mod` (go), `deno.json(c)` (deno),
 /// `.pre-commit-config.yaml` (pre-commit). A lockfile alone shows nothing.
