@@ -256,8 +256,8 @@ fn patterned(p: &Path) -> bool {
 /// the links inside them: each of them, whatever its name, is a credential link too (as
 /// `review::credential_entries` reads such a folder). Other links are not followed; a folder
 /// already read as a credential is not read again, so links in a loop end. `Err` when a folder or
-/// an entry's type cannot be read, or more than `cap` entries are seen. A place that is no folder
-/// is not read.
+/// an entry's type cannot be read (after the rest has been read), or at once when more than `cap`
+/// entries are seen. A place that is no folder is not read.
 fn credential_hits(entry: &Path, cap: usize, hits: &mut Vec<PathBuf>) -> Result<(), Unfinished> {
     let meta = std::fs::symlink_metadata(entry)
         .map_err(|e| Unfinished::Unreadable(format!("{} cannot be read: {e}", entry.display())))?;
@@ -267,14 +267,27 @@ fn credential_hits(entry: &Path, cap: usize, hits: &mut Vec<PathBuf>) -> Result<
     let mut seen = 0usize;
     // The folders read as a credential, by their real paths.
     let mut read_as_credential: std::collections::HashSet<PathBuf> = Default::default();
+    // The first folder or entry that could not be read. The walk goes on past it (diff review
+    // round 5), so the credential links in the readable folders beside it are still found.
+    let mut unreadable: Option<String> = None;
     // Each folder to read, and whether it lies inside a credential-named folder.
     let mut folders = vec![(entry.to_path_buf(), false)];
     while let Some((dir, inside)) = folders.pop() {
-        let unreadable = |e: std::io::Error| {
-            Unfinished::Unreadable(format!("{} cannot be read: {e}", dir.display()))
+        let items = match std::fs::read_dir(&dir) {
+            Ok(items) => items,
+            Err(e) => {
+                unreadable.get_or_insert(format!("{} cannot be read: {e}", dir.display()));
+                continue;
+            }
         };
-        for item in std::fs::read_dir(&dir).map_err(unreadable)? {
-            let item = item.map_err(unreadable)?;
+        for item in items {
+            let item = match item {
+                Ok(item) => item,
+                Err(e) => {
+                    unreadable.get_or_insert(format!("{} cannot be read: {e}", dir.display()));
+                    continue;
+                }
+            };
             seen += 1;
             if seen > cap {
                 return Err(Unfinished::Capped(format!(
@@ -283,9 +296,13 @@ fn credential_hits(entry: &Path, cap: usize, hits: &mut Vec<PathBuf>) -> Result<
                 )));
             }
             let path = item.path();
-            let kind = item.file_type().map_err(|e| {
-                Unfinished::Unreadable(format!("{} cannot be read: {e}", path.display()))
-            })?;
+            let kind = match item.file_type() {
+                Ok(kind) => kind,
+                Err(e) => {
+                    unreadable.get_or_insert(format!("{} cannot be read: {e}", path.display()));
+                    continue;
+                }
+            };
             let name = item.file_name();
             let name = name.to_string_lossy();
             let named = credential_named(&name);
@@ -318,7 +335,10 @@ fn credential_hits(entry: &Path, cap: usize, hits: &mut Vec<PathBuf>) -> Result<
             }
         }
     }
-    Ok(())
+    match unreadable {
+        Some(why) => Err(Unfinished::Unreadable(why)),
+        None => Ok(()),
+    }
 }
 
 /// The pieces of the folder `dir` that hold none of `hits` (each inside `dir`), added to
