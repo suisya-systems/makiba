@@ -837,11 +837,12 @@ fn plain_comment(t: &GhText) -> Result<(), Broken> {
             "--body and --body-file are both given; give the body once".into(),
         );
     }
+    // An empty or blank body is no body: gh may ask for the text (diff review round 1).
     match &t.body {
-        Field::Text(_) => Ok(()),
+        Field::Text(b) if !b.trim().is_empty() => Ok(()),
         Field::Unreadable(why) => not_plain("--body-file", why.clone()),
-        Field::Absent if t.options.iter().any(|(o, _)| o == "delete-last") => Ok(()),
-        Field::Absent => not_plain(
+        _ if t.options.iter().any(|(o, _)| o == "delete-last") => Ok(()),
+        _ => not_plain(
             "gh",
             "it has no body, so gh would ask for its text, which the hook cannot read; give it with --body or --body-file".into(),
         ),
@@ -1436,6 +1437,39 @@ mod tests {
             assert!(verdict(refused).is_err(), "{refused}");
         }
         assert!(verdict("gh pr edit 7 --body-file \"$TMPDIR/pr.md\"").is_ok());
+    }
+
+    /// Diff review round 1 of Issue 2048: an empty or blank comment body, inline or from a file,
+    /// is no body, unless the comment is deleted.
+    #[test]
+    fn an_empty_comment_body_is_no_body() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().canonicalize().unwrap();
+        std::fs::write(dir.join("empty.md"), "").unwrap();
+        std::fs::write(dir.join("blank.md"), " \n\t\n").unwrap();
+        std::fs::write(dir.join("c.md"), "A comment.\n").unwrap();
+        let env = Env {
+            cwd: Some(dir.clone()),
+            tmpdir: Some(dir.clone()),
+            home: None,
+            secretary: Some(dir.clone()),
+        };
+        let verdict = |c: &str| plain_comment(&all_texts(c, &env).unwrap().pop().unwrap());
+        for refused in [
+            "gh issue comment 5 --body ''",
+            "gh pr comment 7 --body '  '",
+            "gh pr comment 7 --body-file empty.md",
+            "gh issue comment 5 -F blank.md",
+        ] {
+            let why = verdict(refused).unwrap_err().2;
+            assert!(why.contains("no body"), "{refused}: {why}");
+        }
+        for ok in [
+            "gh issue comment 5 --body-file c.md",
+            "gh pr comment 7 --delete-last --body ''",
+        ] {
+            assert!(verdict(ok).is_ok(), "{ok}: {:?}", verdict(ok));
+        }
     }
 
     #[test]
