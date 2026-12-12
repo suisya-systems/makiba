@@ -25,6 +25,9 @@
 //! belt.md 3.2), and writes `run_unparked` with the reason. `settle` wakes every parked run left
 //! with no escalated question, whatever took the last one away, save one held after auto mode
 //! refused its step (Issue 1473, `auto_refused::HELD`), which is also parked again when idle.
+//! Issue 2043: a run whose project's read list gained a path it reported refused
+//! (`read_extend::RELAUNCH`) is parked when idle too, so that `settle` relaunches it at once and
+//! its rebuilt settings hold the path.
 
 use crate::base::{Base, State};
 use crate::db::Result;
@@ -77,7 +80,7 @@ fn parkable() -> String {
         "r.status = 'in_use'
          AND (EXISTS (SELECT 1 FROM pending p WHERE p.run_id = r.id
                       AND p.status = 'escalated' AND p.kind = 'question')
-              OR {landing} OR {held})
+              OR {landing} OR {held} OR {relaunch})
          AND NOT EXISTS (SELECT 1 FROM pending p WHERE p.run_id = r.id
                          AND (p.status = 'open' OR (p.status = 'escalated' AND p.kind = 'prompt')))
          AND l.stage = 'verified' AND l.conversation_id IS NOT NULL
@@ -109,7 +112,8 @@ fn parkable() -> String {
              * 86400000.0 >= ?1",
         prefix = crate::spec::WORKER_AGENT_PREFIX,
         landing = super::belt::LANDING_WAIT,
-        held = super::auto_refused::HELD
+        held = super::auto_refused::HELD,
+        relaunch = super::read_extend::RELAUNCH
     )
 }
 
@@ -426,9 +430,15 @@ pub fn settle(w: &StateWriter) -> Result<()> {
             ),
             _ => "Nothing is escalated to the person for you any more".to_string(),
         };
-        let body = format!(
-            "{what}. You no longer wait for the person; ask the secretary if you still need an answer, else go on with the task."
-        );
+        // Issue 2043: a run parked to be relaunched with a path its project's read list gained.
+        let body = match super::read_extend::relaunch_cause(w.conn(), &task)? {
+            Some(path) => format!(
+                "{path} is now in your project's read_paths and this launch's settings were rebuilt with it: retry the read. {what}."
+            ),
+            None => format!(
+                "{what}. You no longer wait for the person; ask the secretary if you still need an answer, else go on with the task."
+            ),
+        };
         wake_with_notice(w, &task, reason, json!(id), &body)?;
     }
     Ok(())

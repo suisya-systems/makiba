@@ -23,7 +23,9 @@
 //!   act (`ACTS`) of the run after it. A held notice asks nothing and carries no kind.
 //! - `stop_unanswered`: the run's newest `worker_reported` says `blocked`, with no pending entry
 //!   of the run numbered after its `pending_max` (a report written before that field: created
-//!   since, by the clock) and no message to its worker since, by event order.
+//!   since, by the clock) and no message to its worker since, by event order. A report whose
+//!   refused read makibad put to the person or relaunches the worker for (Issue 2043,
+//!   `worker_reported.read_outcome` `asked` or `stale`) owes nothing.
 
 use rusqlite::{Connection, params};
 
@@ -136,7 +138,10 @@ pub fn read(conn: &Connection) -> rusqlite::Result<Vec<Duty>> {
                                              THEN p.id > json_extract(r.payload_json, '$.pending_max')
                                              ELSE julianday(p.created_at) >= julianday(?2) END)
                              OR EXISTS (SELECT 1 FROM messages WHERE recipient = ?3
-                                          AND event_id > ?4)",
+                                          AND event_id > ?4)
+                             OR EXISTS (SELECT 1 FROM events r WHERE r.id = ?4
+                                          AND json_extract(r.payload_json, '$.read_outcome')
+                                              IN ('asked', 'stale'))",
                         params![run, at, worker, event],
                         |r| r.get(0),
                     )?;

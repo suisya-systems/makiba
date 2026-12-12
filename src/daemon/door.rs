@@ -139,6 +139,37 @@ fn auto_mode_refusal(
     })
 }
 
+/// Issue 2043: why `role` may not answer the entry `args` names, a read a worker's sandbox
+/// refused (`read_extend`), or `None`: only the person does, and never typed. Its withdrawal is
+/// not refused: it opens nothing.
+fn read_path_refusal(
+    w: &StateWriter,
+    v: Verb,
+    role: Role,
+    args: &Value,
+) -> rusqlite::Result<Option<String>> {
+    if v != Verb::Answer {
+        return Ok(None);
+    }
+    let Some(id) = args["id"].as_i64() else {
+        return Ok(None);
+    };
+    if super::read_extend::entry_path(w.conn(), id)?.is_none() {
+        return Ok(None);
+    }
+    Ok(if role != Role::Person {
+        Some(format!(
+            "pending entry {id} asks whether a refused read opens: only the person answers it"
+        ))
+    } else if args["typed"] == json!(true) {
+        Some(format!(
+            "pending entry {id} asks whether a refused read opens: its answer is never typed"
+        ))
+    } else {
+        None
+    })
+}
+
 /// Issue 1754: why `role` may not answer the entry `args` names, the question of a hold for the
 /// person, or `None`: only the person's own answer (the person or the operator) lifts that hold,
 /// so an answer the secretary relays is refused. Its withdrawal is not refused: it lifts the hold
@@ -713,6 +744,16 @@ impl Door {
         }
         // Issue 1473: whether a step auto mode refused is tried again is the person's alone.
         if let Some(message) = auto_mode_refusal(&w, v, role, &args).map_err(internal)? {
+            let r = Err(refuse(
+                ErrorKind::Denied,
+                message,
+                "the person answers it with makiba answer in their own shell",
+            ));
+            let _ = record(&w, &actor, verb, &args, idem, &r);
+            return r;
+        }
+        // Issue 2043: whether a refused read opens is the person's alone, never typed.
+        if let Some(message) = read_path_refusal(&w, v, role, &args).map_err(internal)? {
             let r = Err(refuse(
                 ErrorKind::Denied,
                 message,
@@ -3174,6 +3215,19 @@ fn answer(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
             "the answer of a prompt is handled by the door's handle",
         ));
     };
+    // Issue 2043: the person's yes to a refused read adds it, after its checks are run again.
+    if q.answer == "yes"
+        && let Some(task) = &q.task
+        && let Some(path) = super::read_extend::entry_path(w.conn(), q.id).map_err(internal)?
+        && let Err(why) =
+            super::read_extend::granted(w, actor, task, q.id, &path).map_err(internal)?
+    {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!("{path} is not opened: {why}; nothing was recorded"),
+            "withdraw the entry (pending, action withdraw)",
+        ));
+    }
     // A parked worker is woken by its answer, named as such (Issue 283).
     if q.to != crate::spec::AGENT_SECRETARY
         && let Some(task) = &q.task
@@ -5295,6 +5349,29 @@ fn report_saving(
         return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
     }
     let handed = handed(args, role, state, text)?;
+    // Issue 2043: the read a worker's sandbox refused, named in its blocked report.
+    let refused_read = match args.get(super::read_extend::ARG) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(p)) if role == Role::Worker && state == "blocked" => {
+            if p.trim().is_empty() || p.contains(['\n', '\r']) {
+                return Err(usage(
+                    "refused_read is the one path the sandbox refused, on one line",
+                ));
+            }
+            Some(p.as_str())
+        }
+        Some(Value::String(_)) => {
+            return Err(usage("refused_read is of a worker's blocked report only"));
+        }
+        Some(_) => return Err(usage("the argument refused_read is text")),
+    };
+    let refused_read = match refused_read {
+        Some(p) => Some((
+            p,
+            super::read_extend::decide(w.conn(), task, p).map_err(internal)?,
+        )),
+        None => None,
+    };
     let follow_up = role == Role::Worker && report_shape(w, task, state, text, &handed)?;
     // Issue 1908: a done report at a head whose latest CI failed is refused before it is stored.
     if state == "done"
@@ -5346,6 +5423,9 @@ fn report_saving(
     }
     if let super::ahead::Report::Design(line, _) = &ahead {
         body.push_str(&format!("\n\n{line}"));
+    }
+    if let Some((path, outcome)) = &refused_read {
+        body.push_str(&format!("\n\n{}", outcome.line(path)));
     }
     let (saved, all_saved) = save_handed(w, actor, task, &handed, undo);
     if !saved.is_empty() {
@@ -5460,6 +5540,10 @@ fn report_saving(
                 .map_err(internal)?;
             payload["pending_max"] = json!(max);
         }
+        // Issue 2043: what makibad did with the refused read; `duties` reads it.
+        if let Some((_, outcome)) = &refused_read {
+            payload["read_outcome"] = json!(outcome.word());
+        }
         w.append_event(&NewEvent {
             kind: "worker_reported",
             actor: Some(actor),
@@ -5468,6 +5552,10 @@ fn report_saving(
             ..Default::default()
         })
         .map_err(internal)?;
+        // After `worker_reported`, so an entry it asks is numbered above its `pending_max`.
+        if let Some((path, outcome)) = &refused_read {
+            super::read_extend::record(w, task, id, path, outcome).map_err(internal)?;
+        }
     }
     if let super::ahead::Report::Design(_, wait) = &ahead {
         super::ahead::design_reported(w, task, wait).map_err(internal)?;
@@ -15660,7 +15748,7 @@ fn tool(v: Verb) -> Value {
             &["to", "text"],
         ),
         Verb::Report => (
-            "Report on a task to the secretary: start, done or blocked, with text. A worker's done may pass note with note_topic (its lesson note) and lessons (its Lessons: line), which makibad saves, and nothing_open true (no follow-up proposed on this task and nothing left to decide or do): makibad then closes the task once it lands.",
+            "Report on a task to the secretary: start, done or blocked, with text. A worker's done may pass note with note_topic (its lesson note) and lessons (its Lessons: line), which makibad saves, and nothing_open true (no follow-up proposed on this task and nothing left to decide or do): makibad then closes the task once it lands. A worker's blocked report may pass refused_read: the one path its sandbox or the hook worker-boundary refused to read that the task needs; makibad records it, refuses a path no read list reaches, and otherwise puts it to the person, whose yes alone adds it to the project's read list and relaunches the worker with it.",
             Map::from_iter([
                 (
                     "state".into(),
@@ -15672,6 +15760,7 @@ fn tool(v: Verb) -> Value {
                 ("note_topic".into(), text.clone()),
                 ("lessons".into(), text.clone()),
                 ("nothing_open".into(), json!({"type": "boolean"})),
+                ("refused_read".into(), text.clone()),
             ]),
             &["state", "task", "text"],
         ),

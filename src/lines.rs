@@ -105,6 +105,7 @@ ids! {
     L_K12 = Kept 12,
     L_K13 = Kept 13,
     L_K14 = Kept 14,
+    L_K15 = Kept 15,
     L_N1 = New 1,
     L_N2 = New 2,
     L_N3 = New 3,
@@ -140,6 +141,7 @@ ids! {
     S_24 = Step 24,
     S_25 = Step 25,
     S_26 = Step 26,
+    S_28 = Step 28,
 }
 
 /// What holds a line or a step.
@@ -1109,6 +1111,75 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/private_repo_names_2051.rs",
                 func: Some("a_restart_lists_by_the_recorded_readings"),
             },
+            // Issue 2052: the code run's git hooks refuse the same at the commit.
+            Holder::Hook("pre-commit"),
+            Holder::Hook("pre-merge-commit"),
+            Holder::Hook("pre-applypatch"),
+            Holder::Hook("commit-msg"),
+            Holder::Hook("applypatch-msg"),
+            Holder::Test {
+                file: "tests/commit_private_strings_2052.rs",
+                func: Some("pre_commit_refuses_a_staged_file_or_path_adding_a_known_value"),
+            },
+            Holder::Test {
+                file: "tests/commit_private_strings_2052.rs",
+                func: Some("a_change_that_raises_no_count_commits"),
+            },
+            Holder::Test {
+                file: "tests/commit_private_strings_2052.rs",
+                func: Some("commit_msg_refuses_a_message_holding_a_known_value"),
+            },
+            Holder::Test {
+                file: "tests/commit_private_strings_2052.rs",
+                func: Some(
+                    "an_automatic_merge_of_divergent_branches_is_checked_against_both_parents",
+                ),
+            },
+            Holder::Test {
+                file: "tests/commit_private_strings_2052.rs",
+                func: Some("a_project_hook_staging_during_a_merge_does_not_change_what_is_checked"),
+            },
+            Holder::Test {
+                file: "tests/commit_private_strings_2052.rs",
+                func: Some("a_merge_concluded_by_git_commit_is_checked_against_both_parents"),
+            },
+            Holder::Test {
+                file: "tests/commit_private_strings_2052.rs",
+                func: Some("git_am_refuses_a_patch_adding_a_value_and_a_message_holding_one"),
+            },
+            Holder::Test {
+                file: "tests/commit_private_strings_2052.rs",
+                func: Some("a_token_refusal_shows_no_known_value"),
+            },
+            Holder::Test {
+                file: "tests/commit_private_strings_2052.rs",
+                func: Some("a_list_that_is_not_the_list_refuses_and_an_absent_one_refuses_nothing"),
+            },
+        ],
+    },
+    Entry {
+        id: L_K15,
+        statement: "No string makibad knows to be private to the person's machine is added to the curator's curated notes or skill-candidates.md by its file tools.",
+        holders: &[
+            Holder::Hook("worker-boundary"),
+            Holder::Test {
+                file: "tests/curator_private_strings_2050.rs",
+                func: Some(
+                    "a_write_adding_the_home_path_to_a_curated_note_is_refused_naming_the_kind",
+                ),
+            },
+            Holder::Test {
+                file: "tests/curator_private_strings_2050.rs",
+                func: Some("every_file_tool_is_checked_on_skill_candidates_and_curated"),
+            },
+            Holder::Test {
+                file: "tests/curator_private_strings_2050.rs",
+                func: Some("a_missing_list_refuses_a_curated_write_only"),
+            },
+            Holder::Test {
+                file: "tests/curator_private_strings_2050.rs",
+                func: Some("a_write_through_a_link_is_refused"),
+            },
         ],
     },
     Entry {
@@ -1774,6 +1845,31 @@ pub const ENTRIES: &[Entry] = &[
                 func: Some(
                     "pull_request_bodies_without_their_close_line_are_refused_and_with_it_pass",
                 ),
+            },
+        ],
+    },
+    Entry {
+        id: S_28,
+        statement: "No string makibad knows to be private to the person's machine reaches GitHub in the secretary's Issue or pull request titles, bodies or comments.",
+        holders: &[
+            Holder::Hook("merge-gate"),
+            Holder::Settings {
+                file: "roles/secretary/settings.json",
+                entry: "hook merge-gate",
+            },
+            Holder::Test {
+                file: "tests/secretary_private_strings_2048.rs",
+                func: Some(
+                    "known_strings_in_titles_bodies_and_comments_are_refused_by_kind_never_by_value",
+                ),
+            },
+            Holder::Test {
+                file: "tests/secretary_private_strings_2048.rs",
+                func: Some("bodies_the_hook_cannot_read_are_refused_as_not_plain"),
+            },
+            Holder::Test {
+                file: "tests/secretary_private_strings_2048.rs",
+                func: Some("texts_without_a_known_string_pass_and_a_missing_list_refuses"),
             },
         ],
     },

@@ -12,6 +12,17 @@
 //! (exit 1) naming the file, the line and the shape, never the matched text. Anything that cannot
 //! be read refuses too.
 //!
+//! The same hooks refuse what raises the count of a string makibad knows to be private (Issue
+//! 2052, line L-K14; see `private_strings`), by the push's rule: `pre-commit` and
+//! `pre-applypatch` compare the index with `HEAD` and with each `MERGE_HEAD`, and refuse a kind
+//! whose count rose against every one. git 2.43 writes an automatic merge's tree before
+//! `pre-merge-commit` and `MERGE_HEAD` only before `commit-msg`, so the scanner script's first
+//! `pre-merge-commit` call records the index's tree (`MERGE_RECORD`) and `commit-msg` checks that
+//! tree against both parents. `commit-msg` and `applypatch-msg` refuse a message holding a known
+//! value. The list is read from the folder `core.hooksPath` names; an absent list refuses nothing
+//! here (the push refuses every job then). Every refusal makiba prints for these hooks passes
+//! through `private_strings::redact`.
+//!
 //! When the message is clean, `commit-msg` also checks a test commit before it is made (Issue
 //! 322, line L-K9; see `test_commit`): an `Acceptance-Test` line git does not read as a trailer, a
 //! declared path the commit does not change, or a declared test that starts makibad directly.
@@ -27,8 +38,10 @@
 //! command text.
 
 use super::Refusal;
+use super::private_strings::{self, Kind, Known, Tally};
 use regex::bytes::Regex;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 /// The git hooks of the scanner, by the names git runs them.
@@ -125,7 +138,331 @@ pub(super) fn staged() -> Result<Vec<(String, String)>, String> {
 /// The line the scanner holds.
 const LINE: crate::lines::Id = crate::lines::L_K12;
 
-fn check(name: &str, args: &[String]) -> Result<(), Refusal> {
+/// The line the private-string checks hold (Issue 2052).
+const PRIVATE_LINE: crate::lines::Id = crate::lines::L_K14;
+
+/// The environment variable the scanner script sets on its first makiba call of a hook, before
+/// the project's hook runs (Issue 2052): `first`.
+pub const PASS_ENV: &str = "MAKIBA_HOOK_PASS";
+
+/// The file, in the run's git folder (`git rev-parse --git-path`), where the first
+/// `pre-merge-commit` call of an automatic merge records `<HEAD> <tree>` for `commit-msg`.
+pub const MERGE_RECORD: &str = "makiba-merge-tree";
+
+/// What a refusal of a known private string asks.
+const PRIVATE_ASK: &str = "text private to the person's machine must not enter the git history: \
+     take it out, or write a stand-in (<home>, example.com)";
+
+/// The known private strings, from the folder `core.hooksPath` names. No key, or no list file
+/// there: none. Anything else that fails is a refusal naming no path.
+fn known_list() -> Result<Vec<Known>, Refusal> {
+    let cannot = |why: String| {
+        Refusal::new(
+            PRIVATE_LINE,
+            "the list of known private strings",
+            format!(
+                "the list of known private strings cannot be read ({why}), so this commit \
+                 cannot be checked for them"
+            ),
+        )
+    };
+    let out = Command::new("git")
+        .args(["config", "--path", "--get", "core.hooksPath"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| cannot(format!("cannot run git config: {e}")))?;
+    match out.status.code() {
+        Some(0) => {}
+        Some(1) => return Ok(Vec::new()),
+        code => {
+            return Err(cannot(format!(
+                "git config --get core.hooksPath failed (exit {})",
+                code.map_or("by a signal".to_string(), |c| c.to_string())
+            )));
+        }
+    }
+    let dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']));
+    if let Err(e) = std::fs::symlink_metadata(dir.join(private_strings::FILE))
+        && e.kind() == std::io::ErrorKind::NotFound
+    {
+        return Ok(Vec::new());
+    }
+    private_strings::read(&dir).map_err(cannot)
+}
+
+/// One entry of `git diff-index --raw -z` or `git diff-tree --raw -z` output.
+struct RawEntry {
+    old_mode: String,
+    new_mode: String,
+    old_oid: String,
+    new_oid: String,
+    path: String,
+}
+
+/// The entries of `--raw -z --no-renames` output: `:<old mode> <new mode> <old oid> <new oid>
+/// <status>` NUL `<path>` NUL, repeated.
+fn raw_entries(raw: &[u8]) -> Result<Vec<RawEntry>, String> {
+    let mut fields = raw.split(|&b| b == 0).filter(|f| !f.is_empty());
+    let mut out = Vec::new();
+    while let Some(meta) = fields.next() {
+        let path = fields.next().ok_or("git's raw diff ended early")?;
+        let meta = String::from_utf8_lossy(meta);
+        let parts: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+        let [old_mode, new_mode, old_oid, new_oid, _] = parts[..] else {
+            return Err(format!("cannot read git's raw diff: {meta}"));
+        };
+        out.push(RawEntry {
+            old_mode: old_mode.to_string(),
+            new_mode: new_mode.to_string(),
+            old_oid: old_oid.to_string(),
+            new_oid: new_oid.to_string(),
+            path: String::from_utf8_lossy(path).into_owned(),
+        });
+    }
+    Ok(out)
+}
+
+/// What a change adds by the push's rule (Issue 2010): given its raw diff against each parent,
+/// the first tally (a kind, or one repository's name) whose count in paths and blobs rose against
+/// every parent, with the first path whose own count of it rose against the first parent and its
+/// line in that path's new blob (none
+/// when the path itself holds it). A side whose id is all zeros counts nothing; a gitlink counts
+/// its path only.
+fn added(
+    raws: &[Vec<u8>],
+    list: &[Known],
+) -> Result<Option<(Kind, String, Option<usize>)>, String> {
+    let zero = |oid: &str| oid.bytes().all(|b| b == b'0');
+    let mut blobs: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut rises: Vec<HashMap<Tally, i64>> = Vec::new();
+    let mut where_first: HashMap<Tally, (String, Option<String>)> = HashMap::new();
+    for (i, raw) in raws.iter().enumerate() {
+        let mut rise: HashMap<Tally, i64> = HashMap::new();
+        for e in raw_entries(raw)? {
+            let mut side = |mode: &str, oid: &str| -> Result<HashMap<Tally, i64>, String> {
+                let mut n: HashMap<Tally, i64> = HashMap::new();
+                if zero(oid) {
+                    return Ok(n);
+                }
+                for (k, c) in private_strings::counts(e.path.as_bytes(), list) {
+                    *n.entry(k).or_default() += c as i64;
+                }
+                if mode != "160000" {
+                    if !blobs.contains_key(oid) {
+                        blobs.insert(oid.to_string(), git(&["cat-file", "blob", oid])?);
+                    }
+                    for (k, c) in private_strings::counts(&blobs[oid], list) {
+                        *n.entry(k).or_default() += c as i64;
+                    }
+                }
+                Ok(n)
+            };
+            let new = side(&e.new_mode, &e.new_oid)?;
+            let old = side(&e.old_mode, &e.old_oid)?;
+            // Each tally once, whichever side holds it.
+            let mut keys: Vec<Tally> = new.keys().chain(old.keys()).copied().collect();
+            keys.sort();
+            keys.dedup();
+            for k in keys {
+                let d = new.get(&k).copied().unwrap_or(0) - old.get(&k).copied().unwrap_or(0);
+                if d == 0 {
+                    continue;
+                }
+                if d > 0 && i == 0 && !where_first.contains_key(&k) {
+                    let blob =
+                        (!zero(&e.new_oid) && e.new_mode != "160000").then(|| e.new_oid.clone());
+                    where_first.insert(k, (e.path.clone(), blob));
+                }
+                *rise.entry(k).or_default() += d;
+            }
+        }
+        rises.push(rise);
+    }
+    // Each kind of the machine's strings, and each repository's name, as the push counts them.
+    let mut tallies: Vec<Tally> = private_strings::counts(b"", list)
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+    tallies.sort();
+    for tally in tallies {
+        if rises.is_empty()
+            || !rises
+                .iter()
+                .all(|r| r.get(&tally).copied().unwrap_or(0) > 0)
+        {
+            continue;
+        }
+        let (path, blob) = where_first
+            .get(&tally)
+            .cloned()
+            .unwrap_or_else(|| ("a file".to_string(), None));
+        let (kind, one) = tally;
+        // The line of the value that rose: the one name, else any value of the kind.
+        let of = one.map_or(list, |i| &list[i..=i]);
+        let line = blob.and_then(|oid| {
+            blobs
+                .get(&oid)
+                .and_then(|b| private_strings::line_of_kind(b, of, kind))
+        });
+        return Ok(Some((kind, path, line)));
+    }
+    Ok(None)
+}
+
+/// The ids `MERGE_HEAD` lists; none when there is no merge in progress.
+fn merge_heads() -> Result<Vec<String>, String> {
+    let path = git(&["rev-parse", "--git-path", "MERGE_HEAD"])?;
+    let path = String::from_utf8_lossy(&path).trim_end().to_string();
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(text.split_whitespace().map(str::to_string).collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("cannot read MERGE_HEAD: {e}")),
+    }
+}
+
+/// `HEAD`'s commit, if there is one.
+fn head_commit() -> Option<String> {
+    git(&["rev-parse", "--verify", "-q", "HEAD^{commit}"])
+        .ok()
+        .map(|h| String::from_utf8_lossy(&h).trim().to_string())
+}
+
+/// The path of `MERGE_RECORD`.
+fn record_path() -> Result<PathBuf, String> {
+    let path = git(&["rev-parse", "--git-path", MERGE_RECORD])?;
+    Ok(PathBuf::from(String::from_utf8_lossy(&path).trim_end()))
+}
+
+/// Remove `MERGE_RECORD`; an absent one is no error.
+fn remove_record(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot remove the merge's record: {e}")),
+    }
+}
+
+/// The refusal of what a change adds.
+fn adds_refusal(kind: Kind, path: &str, line: Option<usize>, merge: bool) -> Refusal {
+    let words = kind.words();
+    let against = if merge { " against both parents" } else { "" };
+    let (matched, what) = match line {
+        Some(n) => (
+            format!("{path}, line {n}, {words}"),
+            format!("{path} adds {words} (line {n})"),
+        ),
+        None => (
+            format!("{path}, {words}"),
+            format!("the path {path} adds {words}"),
+        ),
+    };
+    let what = if merge {
+        format!("the merge: {what}{against}")
+    } else {
+        what
+    };
+    Refusal::new(PRIVATE_LINE, matched, format!("{what}; {PRIVATE_ASK}"))
+}
+
+/// The private-string check of the staged change: the index against `HEAD` (the empty tree
+/// before a first commit) and each `MERGE_HEAD`.
+fn private_staged(list: &[Known]) -> Result<(), Refusal> {
+    let cannot = |why: String| Refusal::new(PRIVATE_LINE, "the staged files", why);
+    let base = match head_commit() {
+        Some(h) => h,
+        None => {
+            let t = git(&["hash-object", "-t", "tree", "/dev/null"]).map_err(cannot)?;
+            String::from_utf8_lossy(&t).trim().to_string()
+        }
+    };
+    let heads = merge_heads().map_err(cannot)?;
+    let mut raws = Vec::new();
+    for p in std::iter::once(&base).chain(heads.iter()) {
+        raws.push(
+            git(&[
+                "diff-index",
+                "--cached",
+                "--raw",
+                "-z",
+                "--no-renames",
+                "--no-abbrev",
+                p,
+            ])
+            .map_err(cannot)?,
+        );
+    }
+    match added(&raws, list).map_err(cannot)? {
+        None => Ok(()),
+        Some((kind, path, line)) => Err(adds_refusal(kind, &path, line, !heads.is_empty())),
+    }
+}
+
+/// `pre-merge-commit`'s first call: record `HEAD` and the index's tree, which is the automatic
+/// merge's tree (git wrote it before this hook), for `commit-msg`.
+fn record_merge() -> Result<(), Refusal> {
+    let cannot = |why: String| Refusal::new(PRIVATE_LINE, "the merge's record", why);
+    let head = head_commit().ok_or_else(|| cannot("the merge has no HEAD".into()))?;
+    let tree = git(&["write-tree"]).map_err(cannot)?;
+    let tree = String::from_utf8_lossy(&tree).trim().to_string();
+    let path = record_path().map_err(cannot)?;
+    let tmp = path.with_file_name(format!("{MERGE_RECORD}.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, format!("{head} {tree}\n"))
+        .and_then(|()| std::fs::rename(&tmp, &path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            cannot(format!("cannot write the merge's record: {e}"))
+        })
+}
+
+/// `commit-msg` in an automatic merge: the recorded tree against `HEAD` and each `MERGE_HEAD`.
+/// With no merge in progress, or no record (a merge concluded by `git commit`, which
+/// `pre-commit` checked), nothing.
+fn private_merge(list: &[Known]) -> Result<(), Refusal> {
+    let cannot = |why: String| Refusal::new(PRIVATE_LINE, "the merge's record", why);
+    let heads = merge_heads().map_err(cannot)?;
+    if heads.is_empty() {
+        return Ok(());
+    }
+    let path = record_path().map_err(cannot)?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(cannot(format!("cannot read the merge's record: {e}"))),
+    };
+    remove_record(&path).map_err(cannot)?;
+    let head = head_commit().unwrap_or_default();
+    let tree = match text.split_whitespace().collect::<Vec<_>>()[..] {
+        [h, t] if h == head => t.to_string(),
+        _ => {
+            return Err(cannot(
+                "the merge's tree cannot be told: its record names another HEAD or is not a record"
+                    .into(),
+            ));
+        }
+    };
+    let mut raws = Vec::new();
+    for p in std::iter::once(&head).chain(heads.iter()) {
+        raws.push(
+            git(&[
+                "diff-tree",
+                "-r",
+                "--raw",
+                "-z",
+                "--no-renames",
+                "--no-abbrev",
+                p,
+                &tree,
+            ])
+            .map_err(cannot)?,
+        );
+    }
+    match added(&raws, list).map_err(cannot)? {
+        None => Ok(()),
+        Some((kind, path, line)) => Err(adds_refusal(kind, &path, line, true)),
+    }
+}
+
+fn check(name: &str, args: &[String], list: &[Known]) -> Result<(), Refusal> {
     let found = if name == "commit-msg" || name == "applypatch-msg" {
         let cannot = |why: String| Refusal::new(LINE, "the commit message file", why);
         let file = args
@@ -134,22 +471,49 @@ fn check(name: &str, args: &[String]) -> Result<(), Refusal> {
         let text = std::fs::read(file).map_err(|e| cannot(format!("cannot read {file}: {e}")))?;
         match find(&text) {
             Some((shape, line)) => Some(("the commit message".to_string(), shape, line)),
-            // A clean message of a commit: the test commit's check (Issue 322).
-            None if name == "commit-msg" => {
-                super::test_commit::design_wait(file, &text)?;
-                super::test_commit::check(file, &text)?;
+            None => {
+                // Issue 2052: a known private string in the message, then an automatic merge's
+                // tree.
+                if let Some((kind, n)) = private_strings::first(&text, list) {
+                    let words = kind.words();
+                    return Err(Refusal::new(
+                        PRIVATE_LINE,
+                        format!("the commit message, line {n}, {words}"),
+                        format!("the commit message holds {words} (line {n}); {PRIVATE_ASK}"),
+                    ));
+                }
+                if name == "commit-msg" {
+                    if !list.is_empty() {
+                        private_merge(list)?;
+                    }
+                    // A clean message of a commit: the test commit's check (Issue 322).
+                    super::test_commit::design_wait(file, &text)?;
+                    super::test_commit::check(file, &text)?;
+                }
                 None
             }
-            None => None,
         }
     } else {
         let cannot = |why: String| Refusal::new(LINE, "the staged files", why);
+        if name == "pre-commit" {
+            // A record left by an unfinished merge is never read for a later commit.
+            remove_record(&record_path().map_err(cannot)?).map_err(cannot)?;
+        }
         let mut found = None;
         for (path, oid) in staged().map_err(cannot)? {
             let bytes = git(&["cat-file", "blob", &oid]).map_err(cannot)?;
             if let Some((shape, line)) = find(&bytes) {
                 found = Some((path, shape, line));
                 break;
+            }
+        }
+        if found.is_none() {
+            if name == "pre-merge-commit" {
+                if std::env::var(PASS_ENV).as_deref() == Ok("first") {
+                    record_merge()?;
+                }
+            } else if !list.is_empty() {
+                private_staged(list)?;
             }
         }
         found
@@ -170,7 +534,17 @@ fn check(name: &str, args: &[String]) -> Result<(), Refusal> {
 
 /// Run the git hook `name` with git's arguments.
 pub fn main(name: &str, args: &[String]) -> ExitCode {
-    match check(name, args) {
+    // Issue 2052: the list first; its errors name no path.
+    let done = known_list().and_then(|list| {
+        check(name, args, &list).map_err(|mut r| {
+            // No refusal shows a known value: paths, git's words and file names are redacted.
+            r.matched = private_strings::redact(&r.matched, &list);
+            r.reason = private_strings::redact(&r.reason, &list);
+            r.key = r.key.map(|k| private_strings::redact(&k, &list));
+            r
+        })
+    });
+    match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(refusal) => {
             eprintln!("{}", refusal.message(name));
@@ -374,8 +748,9 @@ pub fn install(dir: &Path, makiba: &Path) -> std::io::Result<()> {
     let scripts = NAMES
         .iter()
         .map(|name| {
+            // Issue 2052: the first call, before the project's hook, says so (`PASS_ENV`).
             let script = format!(
-                "{}\"$m\" hook {name} \"$@\" || exit $?\n{}exec \"$m\" hook {name} \"$@\"\n",
+                "{}{PASS_ENV}=first \"$m\" hook {name} \"$@\" || exit $?\n{}exec \"$m\" hook {name} \"$@\"\n",
                 head(name),
                 forward(name, false)
             );

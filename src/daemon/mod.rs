@@ -45,6 +45,7 @@ mod prompts;
 pub mod prwatch;
 mod push;
 pub mod range_words;
+pub mod read_extend;
 pub mod ready;
 mod recover;
 mod release;
@@ -594,11 +595,17 @@ fn serve_until(
     let mut push = push::Push::new(Places::from_env(dir));
     // Issues 2010 and 2051: the known private strings, the machine's derived once per start and
     // the private repositories' names kept up to date, in the hooks folder; the push keeps how the
-    // last write went and refuses every job while it failed. No value is printed.
+    // last write went and refuses every job while it failed; so does the curator's launch (Issue
+    // 2050). No value is printed.
     let mut private_repos = crate::hooks::private_repos::PrivateRepos::from_env(
         Places::from_env(dir).settings.with_file_name("git-hooks"),
     );
-    push.private_strings_refreshed(private_repos.publish(&w));
+    if let Some(machine) = private_repos.machine() {
+        prepare.private_strings_machine(machine);
+    }
+    let written = private_repos.publish(&w);
+    prepare.private_strings_refreshed(written.clone());
+    push.private_strings_refreshed(written);
     let mut merge = merge::Merge::new();
     // Issue 844: makibad's own merge request of a ready head nobody asked for, through a door of
     // its own on the same state.db (the merge verb serialises on the write transaction).
@@ -759,7 +766,9 @@ fn serve_until(
             // Issue 2051: before the push, so the list a job reads names every registered
             // repository that is not known to be public.
             clock.time("private_repos", || {
-                push.private_strings_refreshed(private_repos.pass(&w));
+                let written = private_repos.pass(&w);
+                prepare.private_strings_refreshed(written.clone());
+                push.private_strings_refreshed(written);
             });
             clock.time("push", || {
                 if let Err(e) = push.pass(&w) {

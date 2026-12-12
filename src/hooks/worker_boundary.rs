@@ -12,6 +12,9 @@
 //!
 //! The file tools only: a Bash command that writes is bounded by the sandbox's write surface.
 //!
+//! Issue 2050 (line L-K15): for the curator, whose hook command names `private_writes::VAR`, a
+//! write under its `curated/` or of its `skill-candidates.md` is also held to `private_writes`.
+//!
 //! Issue 1995: for the tools that read (Read, Grep, Glob), the hook applies the `allowRead` and
 //! `denyRead` lists of the settings file `read_scope::VAR` names, as the sandbox applies them to
 //! Bash: a file is read only where those lists let it, and a search only from a folder that holds
@@ -74,6 +77,8 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
             "the file tool's payload has no file_path",
         ));
     }
+    // Issue 2050: the curator's curated notes and skill candidates gain no known private string.
+    super::private_writes::check(payload, &path, &root)?;
     let file = resolve(Path::new(&path));
     let root = resolve(Path::new(&root));
     // A locked file may be a link to another file in the folder: that file is locked too.
