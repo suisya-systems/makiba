@@ -106,6 +106,25 @@ fn credential_name(name: &std::ffi::OsStr) -> bool {
         || [".npmrc", ".bunfig.toml", ".pypirc", ".netrc"].contains(&name.as_ref())
 }
 
+/// Whether the link `link`, or a link it leads to, is credential-named, hop by hop (at most 40
+/// hops, as the kernel follows). A hop that cannot be read ends the chain.
+fn chain_names_credential(link: &Path) -> bool {
+    let mut at = link.to_path_buf();
+    for _ in 0..=40 {
+        if at.file_name().is_some_and(credential_name) {
+            return true;
+        }
+        let Ok(next) = std::fs::read_link(&at) else {
+            return false;
+        };
+        at = match at.parent() {
+            Some(dir) => dir.join(next),
+            None => next,
+        };
+    }
+    true
+}
+
 /// Whether the tree at `dir` holds a credential-named entry, links judged by their own name and
 /// not followed. A folder that cannot be read, or a tree of more than `WALK_BOUND` entries, may
 /// hold one: true.
@@ -233,6 +252,11 @@ pub fn tools(home: &Path) -> Vec<PathBuf> {
             if !target.starts_with(&home) || !target.exists() {
                 continue;
             }
+            // A link that is, or goes through, a credential-named file reopens nothing.
+            if chain_names_credential(&e.path()) || target.file_name().is_some_and(credential_name)
+            {
+                continue;
+            }
             // A link to a folder reopens that folder, never its siblings, and nothing when the
             // folder is one `TOOLS` reopens only in part or may hold a credential-named file.
             if target.is_dir() {
@@ -240,10 +264,6 @@ pub fn tools(home: &Path) -> Vec<PathBuf> {
                 if !partial(rel) && !holds_credential(&target) {
                     add(target);
                 }
-                continue;
-            }
-            // A link to a credential-named file reopens nothing.
-            if target.file_name().is_some_and(credential_name) {
                 continue;
             }
             let Some(parent) = target.parent() else {
