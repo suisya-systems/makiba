@@ -254,6 +254,19 @@ impl Lists {
         }
     }
 
+    /// Lists that close everything but `allow` (Issue 2011, the secretary's reads): `specific`
+    /// are the places never read even inside `allow`, and the root `/` is the broad deny, so a
+    /// path under no `allow` entry is never read.
+    pub fn new(allow: Vec<PathBuf>, specific: Vec<PathBuf>) -> Lists {
+        let mut deny = specific.clone();
+        deny.push(PathBuf::from("/"));
+        Lists {
+            allow,
+            specific,
+            deny,
+        }
+    }
+
     /// Whether the file `path` (expanded) may be read: under an `allowRead` entry and under no
     /// specific `denyRead` entry, or under no `denyRead` entry at all.
     pub fn may_read(&self, path: &Path) -> bool {

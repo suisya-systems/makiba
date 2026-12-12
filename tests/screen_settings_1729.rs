@@ -206,8 +206,14 @@ fn every_setting_the_door_knows_is_sent_with_its_words() {
         .split_once("the settings are ")
         .expect("the door's list");
     let mut known: BTreeSet<String> = known.split(", ").map(String::from).collect();
-    // Shown as the one setting `asking`, and a mark that is no setting.
-    for hidden in ["merge_approval_mode", "phase", "phase_seen"] {
+    // Shown as the one setting `asking`, a mark that is no setting, and the paths the person
+    // named for the secretary (Issue 2011), which have no screen row yet.
+    for hidden in [
+        "merge_approval_mode",
+        "phase",
+        "phase_seen",
+        "secretary_read_paths",
+    ] {
         assert!(known.remove(hidden), "{said}");
     }
     let settings = org.settings("en");

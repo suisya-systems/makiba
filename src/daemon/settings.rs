@@ -81,7 +81,7 @@ fn asking() -> Vec<&'static str> {
 const LANG: &str = "settings.lang.";
 
 /// Every setting `config` knows (spec section 12).
-pub static SETTINGS: [Setting; 12] = [
+pub static SETTINGS: [Setting; 13] = [
     setting(
         CAPACITY_KEY,
         false,
@@ -147,6 +147,13 @@ pub static SETTINGS: [Setting; 12] = [
     loosening(
         setting(ASKING_KEY, true, Kind::Choice(asking, "asking."), true),
         Loosens::Values(&["flagged", "fewest"]),
+    ),
+    // The paths the person named for the secretary to read (Issue 2011); no screen row yet.
+    setting(
+        crate::hooks::secretary_reads::PATHS_KEY,
+        false,
+        Kind::Hidden,
+        false,
     ),
 ];
 

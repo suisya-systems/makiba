@@ -130,21 +130,73 @@ fn check_read(tool: &str, payload: &Value) -> Result<(), Refusal> {
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .ok_or_else(|| unknown(format!("the read scope {file} cannot be read")))?;
-    // A relative input and a search without a folder are read where the tool runs: the payload's
-    // `cwd`, which follows the session's changes of folder; the agent's folder when it is absent.
-    let cwd = match payload.get("cwd") {
-        None | Some(Value::Null) => root.clone(),
-        Some(Value::String(c)) if Path::new(c).is_absolute() => c.clone(),
-        Some(_) => {
-            return Err(Refusal::new(
-                super::FAIL_CLOSED,
-                "the hook payload",
-                format!("the {tool} tool's cwd is not an absolute path"),
-            ));
-        }
-    };
+    let cwd = payload_cwd(tool, payload, &root)?;
     let (home, root) = (Path::new(&home), Path::new(&cwd));
     let lists = Lists::of(&settings, home);
+    let outside = |shown: &str| {
+        Refusal::new(
+            crate::lines::L_K4,
+            shown.to_string(),
+            format!("{shown} is outside this task's read scope; ask the secretary"),
+        )
+    };
+    match read_target(tool, payload, home, root, &outside)? {
+        Target::File { path, shown } => {
+            // A plan the file tools may write (`~/.claude/plans/`, as `check` allows) is read back:
+            // only when that folder is no link (it resolves to its own spelling), and never under
+            // a specific deny.
+            let plans = resolve(&home.join(".claude/plans"));
+            if plans == resolve(home).join(".claude/plans")
+                && path.starts_with(&plans)
+                && path != plans
+                && !lists.denies_specifically(&path)
+            {
+                return Ok(());
+            }
+            match lists.may_read(&path) {
+                true => Ok(()),
+                false => Err(outside(&shown)),
+            }
+        }
+        Target::Search { root, shown } => match lists.may_search(&root) {
+            true => Ok(()),
+            false => Err(outside(&shown)),
+        },
+    }
+}
+
+/// The folder a reading tool runs in: the payload's `cwd`, which follows the session's changes of
+/// folder; `default` (the agent's folder) when it is absent. A `cwd` that is not an absolute path
+/// is refused. `worker-boundary` and `secretary-boundary` both read it here (Issue 2011).
+pub(crate) fn payload_cwd(tool: &str, payload: &Value, default: &str) -> Result<String, Refusal> {
+    match payload.get("cwd") {
+        None | Some(Value::Null) => Ok(default.to_string()),
+        Some(Value::String(c)) if Path::new(c).is_absolute() => Ok(c.clone()),
+        Some(_) => Err(Refusal::new(
+            super::FAIL_CLOSED,
+            "the hook payload",
+            format!("the {tool} tool's cwd is not an absolute path"),
+        )),
+    }
+}
+
+/// What a reading tool reads: a file (expanded and resolved), or the tree under a folder; with
+/// the spelling to show in a refusal.
+pub(crate) enum Target {
+    File { path: PathBuf, shown: String },
+    Search { root: PathBuf, shown: String },
+}
+
+/// What the reading tool `tool` (Read, Grep or Glob) of `payload` reads, a relative input read in
+/// `cwd` and `~` in `home` (Issue 1995; shared with `secretary-boundary`, Issue 2011). A search
+/// filter that climbs (`..`) is refused by `outside`.
+pub(crate) fn read_target(
+    tool: &str,
+    payload: &Value,
+    home: &Path,
+    cwd: &Path,
+    outside: &dyn Fn(&str) -> Refusal,
+) -> Result<Target, Refusal> {
     let text = |key: &str| match payload.pointer(&format!("/tool_input/{key}")) {
         None | Some(Value::Null) => Ok(String::new()),
         Some(Value::String(s)) => Ok(s.clone()),
@@ -154,66 +206,43 @@ fn check_read(tool: &str, payload: &Value) -> Result<(), Refusal> {
             format!("the {tool} tool's {key} is not a string"),
         )),
     };
-    let outside = |shown: &str| {
-        Refusal::new(
-            crate::lines::L_K4,
-            shown.to_string(),
-            format!("{shown} is outside this task's read scope; ask the secretary"),
-        )
-    };
     let climbs = |p: &str| p.split('/').any(|c| c == "..");
-    match tool {
-        "Read" => {
-            let path = tool_path(payload)?;
-            if path.is_empty() {
-                return Err(Refusal::new(
-                    super::FAIL_CLOSED,
-                    "the hook payload",
-                    "the Read tool's payload has no file_path",
-                ));
-            }
-            let target = read_scope::expand(&path, home, root);
-            // A plan the file tools may write (`~/.claude/plans/`, as `check` allows) is read back:
-            // only when that folder is no link (it resolves to its own spelling), and never under
-            // a specific deny.
-            let plans = resolve(&home.join(".claude/plans"));
-            if plans == resolve(home).join(".claude/plans")
-                && target.starts_with(&plans)
-                && target != plans
-                && !lists.denies_specifically(&target)
-            {
-                return Ok(());
-            }
-            match lists.may_read(&target) {
-                true => Ok(()),
-                false => Err(outside(&path)),
-            }
+    if tool == "Read" {
+        let path = tool_path(payload)?;
+        if path.is_empty() {
+            return Err(Refusal::new(
+                super::FAIL_CLOSED,
+                "the hook payload",
+                "the Read tool's payload has no file_path",
+            ));
         }
-        _ => {
-            let path = text("path")?;
-            let filter = text(if tool == "Grep" { "glob" } else { "pattern" })?;
-            if climbs(&filter) {
-                return Err(outside(&filter));
-            }
-            // An absolute Glob pattern searches from its part before the first wildcard.
-            let wild = |c: &str| c.contains(['*', '?', '[', '{']);
-            let from = if tool == "Glob" && (filter.starts_with('/') || filter.starts_with("~/")) {
-                let fixed: Vec<&str> = filter.split('/').take_while(|c| !wild(c)).collect();
-                match fixed.join("/") {
-                    s if s.is_empty() => "/".to_string(),
-                    s => s,
-                }
-            } else if path.is_empty() {
-                root.display().to_string()
-            } else {
-                path
-            };
-            match lists.may_search(&read_scope::expand(&from, home, root)) {
-                true => Ok(()),
-                false => Err(outside(&from)),
-            }
-        }
+        return Ok(Target::File {
+            path: read_scope::expand(&path, home, cwd),
+            shown: path,
+        });
     }
+    let path = text("path")?;
+    let filter = text(if tool == "Grep" { "glob" } else { "pattern" })?;
+    if climbs(&filter) {
+        return Err(outside(&filter));
+    }
+    // An absolute Glob pattern searches from its part before the first wildcard.
+    let wild = |c: &str| c.contains(['*', '?', '[', '{']);
+    let from = if tool == "Glob" && (filter.starts_with('/') || filter.starts_with("~/")) {
+        let fixed: Vec<&str> = filter.split('/').take_while(|c| !wild(c)).collect();
+        match fixed.join("/") {
+            s if s.is_empty() => "/".to_string(),
+            s => s,
+        }
+    } else if path.is_empty() {
+        cwd.display().to_string()
+    } else {
+        path
+    };
+    Ok(Target::Search {
+        root: read_scope::expand(&from, home, cwd),
+        shown: from,
+    })
 }
 
 /// `path` made absolute, with symbolic links of its existing part resolved and `.` and `..`
