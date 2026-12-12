@@ -248,6 +248,9 @@ fn launched() -> (Org, makibad::Knowledge) {
     let q = root.join("repos/q");
     std::fs::create_dir_all(&p).unwrap();
     git(&p, &["init", "-q", "-b", "main"]);
+    // Issue 1996: p's files show the rust tool group, whose folders its worker reads.
+    std::fs::write(p.join("Cargo.toml"), "[package]\nname = \"p\"\n").unwrap();
+    git(&p, &["add", "Cargo.toml"]);
     std::fs::create_dir_all(&q).unwrap();
     git(
         &q,

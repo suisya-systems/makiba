@@ -363,13 +363,16 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
         .into_iter()
         .map(|(slug, repo, branch)| {
             let hosts = crate::daemon::hosts_of(&conn, &slug).unwrap_or_default();
+            // Issue 1996: the folders under home its workers may read, as makibad kept them.
+            let reads = crate::daemon::reads_of(&conn, &slug).unwrap_or_default();
             let goal = ledger(&conn, repo.as_deref());
             let checks = crate::daemon::required_checks::surface(&conn, &slug);
             let set = crate::daemon::gate::set_mode(&conn, &slug).unwrap_or_default();
             // Issue 1547: null while makibad's mode is not known, as the drafts below.
             let effective = mode.as_deref().map(|m| set.unwrap_or(m));
             let mut project = json!({"slug": slug, "repo": repo, "default_branch": branch,
-                "network_hosts": hosts.join(","), "goal_ledger": goal, "required_checks": checks,
+                "network_hosts": hosts.join(","), "read_paths": reads.join(","),
+                "goal_ledger": goal, "required_checks": checks,
                 "merge_approval_mode": effective, "merge_approval_mode_set": set,
                 "phase": crate::daemon::door::project_phase(&conn, &slug).unwrap_or_default()});
             // Issue 1545: absent when there is nothing the person has not looked at.

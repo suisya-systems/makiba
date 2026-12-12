@@ -10,6 +10,10 @@
 //! No entry this module keeps is, holds or lies inside a `denyRead` entry other than the two broad
 //! ones, so no other deny is reopened under either reading.
 //!
+//! Issue 1996: a worker's launch reopens not every `TOOLS` entry but `ALWAYS`, the `GROUPS` its
+//! worktree's files show (`recognise`) and the project's kept list (`read_paths`, drafted at
+//! `makiba setup`), each refused when it crosses a line (`crossing`). The curator keeps `tools`.
+//!
 //! Known limits:
 //! - Other users' homes and a WSL automount root other than `/mnt` are not denied.
 //! - A Claude Code without `allowRead` keeps the broad denies alone: its commands cannot read the
@@ -158,12 +162,129 @@ pub fn tools(home: &Path) -> Vec<PathBuf> {
         }
     };
     for t in TOOLS {
-        let p = home.join(t);
-        if std::fs::symlink_metadata(&p).is_ok() {
-            add(resolve(&p));
+        if let Some(p) = present(&home, &spelled(t)) {
+            add(p);
         }
     }
     out
+}
+
+// Issue 1996: the tool groups and their recognition, in a module of their own that the person's
+// `makiba setup` reaches without the daemon.
+pub use super::tool_groups::{ALWAYS, GROUPS, READS_KEY, paths_of, recognise, spelled};
+
+/// File names that can hold a credential (Issue 1996): no path that is or holds a part of this
+/// name enters a read list.
+const CREDENTIAL_NAMES: &[&str] = &[
+    ".netrc",
+    "_netrc",
+    ".npmrc",
+    ".pypirc",
+    ".bunfig.toml",
+    ".git-credentials",
+    ".pgpass",
+];
+
+/// The places under home no read list reaches beside `PRIVATE_PLACES` and the git credential
+/// files (Issue 1996).
+const MORE_PRIVATE: &[&str] = &["~/.gnupg", "~/.config/gh"];
+
+/// Why `spelling` crosses a line no read list crosses (Issue 1996), or `None`: the path, with `~`
+/// in `home` and its links resolved, is, lies inside or holds `/mnt`, a home place of
+/// `PRIVATE_PLACES`, `~/.gnupg`, `~/.config/gh` or a git credential file; or a part of it (as
+/// spelled or resolved) is a credential name (`CREDENTIAL_NAMES`, or one starting `.yarnrc` or
+/// `credentials`). Home and `/` hold `~/.ssh`. A spelling that is not absolute nor `~/` crosses.
+/// Every route that writes or applies a read list asks this.
+pub fn crossing(spelling: &str, home: &Path) -> Option<String> {
+    if spelling != "~" && !spelling.starts_with("~/") && !Path::new(spelling).is_absolute() {
+        return Some(format!("{spelling} is neither absolute nor under ~/"));
+    }
+    let home = resolve(home);
+    let raw = if spelling == "~" {
+        home.clone()
+    } else if let Some(rest) = spelling.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(spelling)
+    };
+    let real = resolve(&raw);
+    // Below home, only the parts after it: the home folder's own name is the account's.
+    let named = |p: &Path| {
+        p.strip_prefix(&home)
+            .unwrap_or(p)
+            .components()
+            .find_map(|c| {
+                let n = c.as_os_str().to_string_lossy();
+                (CREDENTIAL_NAMES.contains(&n.as_ref())
+                    || n.starts_with(".yarnrc")
+                    || n.starts_with("credentials"))
+                .then(|| n.into_owned())
+            })
+    };
+    if let Some(n) = named(&raw).or_else(|| named(&real)) {
+        return Some(format!("{spelling}: {n} can hold a credential"));
+    }
+    let (_, files) = crate::daemon::prepare::credentials();
+    let lines = crate::agents::PRIVATE_PLACES
+        .iter()
+        .copied()
+        .chain(MORE_PRIVATE.iter().copied())
+        .map(String::from)
+        .chain(files.iter().map(|f| f.to_string_lossy().into_owned()));
+    for line in lines {
+        let place = expand(&line, &home, Path::new("/"));
+        if real.starts_with(&place) || place.starts_with(&real) {
+            return Some(format!(
+                "{spelling} is, holds or lies inside {line}, which no read list reaches"
+            ));
+        }
+    }
+    None
+}
+
+/// `spelling` (`~/x` in `home`, or absolute), resolved, when something is there; `None` when
+/// nothing is, or for any other spelling. Every reader of a tool place goes through it.
+pub fn present(home: &Path, spelling: &str) -> Option<PathBuf> {
+    let path = match spelling.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None if Path::new(spelling).is_absolute() => PathBuf::from(spelling),
+        None => return None,
+    };
+    std::fs::symlink_metadata(&path).ok()?;
+    Some(resolve(&path))
+}
+
+/// A worker launch's tool places (Issue 1996): `ALWAYS`, then the entries of each group of
+/// `groups`, then the spellings of `listed` (the project's `read_paths`), each kept when present
+/// under `home`. One that `crossing` refuses, or an unknown group, is left out with why.
+pub fn reads(
+    home: &Path,
+    groups: &[&str],
+    listed: &[String],
+) -> (Vec<PathBuf>, Vec<(String, String)>) {
+    let home = resolve(home);
+    let mut spellings: Vec<String> = ALWAYS.iter().map(|e| spelled(e)).collect();
+    let mut left = Vec::new();
+    for g in groups {
+        match paths_of(g) {
+            Some(entries) => spellings.extend(entries.iter().map(|e| spelled(e))),
+            None => left.push((g.to_string(), "no tool group has this name".to_string())),
+        }
+    }
+    spellings.extend(listed.iter().cloned());
+    let mut kept: Vec<PathBuf> = Vec::new();
+    for s in spellings {
+        if let Some(why) = crossing(&s, &home) {
+            left.push((s, why));
+            continue;
+        }
+        if let Some(p) = present(&home, &s)
+            && !kept.contains(&p)
+        {
+            kept.push(p);
+        }
+    }
+    (kept, left)
 }
 
 /// What `allowed` keeps and what it leaves out, each with the deny it would reopen.
