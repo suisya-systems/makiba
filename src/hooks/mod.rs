@@ -190,6 +190,7 @@ const HOOKS: &[(&str, Hook, &[crate::lines::Id])] = &[
             crate::lines::S_25,
             crate::lines::S_13,
             crate::lines::S_26,
+            crate::lines::S_28,
         ],
     ),
 ];

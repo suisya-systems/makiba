@@ -112,6 +112,7 @@ impl World {
             .args(["hook", "merge-gate"])
             .current_dir(&self.secretary)
             .env_remove("MAKIBA_REFUSAL_RECORD")
+            .env_remove("MAKIBA_STATE_DIR")
             .env("TMPDIR", &self.tmp)
             .env("CLAUDE_PROJECT_DIR", &self.secretary)
             .env("MAKIBA_GH", &self.gh)
