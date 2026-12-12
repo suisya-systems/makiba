@@ -2841,7 +2841,13 @@ fn one_off(c: &Ctx) -> Value {
             } else if !r["waiting"].is_null() {
                 (2, c.w.get("place.needs_you"), Value::Null)
             } else if r["status"] == "suspended" {
-                (3, c.w.get("term.suspended"), Value::Null)
+                // Issue 1973: woken by the person's answer, it waits only for its relaunch.
+                let key = if r["unparked"]["resuming"] == true {
+                    "term.resuming"
+                } else {
+                    "term.suspended"
+                };
+                (3, c.w.get(key), Value::Null)
             } else if let Some(s @ ("blocked" | "idle")) = term_state {
                 (
                     3,

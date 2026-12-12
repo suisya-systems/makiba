@@ -3,3 +3,5 @@
 tests/fixtures/i18n/
 # The sentence that sets the conversation language:
 roles/locale/
+# The Japanese expected screen word for Issue 1973:
+tests/screen_resuming_1973.rs
