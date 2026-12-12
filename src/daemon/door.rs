@@ -4466,7 +4466,7 @@ fn report_shape(
         return Err(usage(format!(
             "the follow-up {line:?} says neither now nor backlog: write the mark first, as \
              `Follow-up (now): <what and why>`, or under a `Follow-ups:` line as \
-             `- backlog: <what, why and the condition>`"
+             `- backlog: <what, why and the condition>`; when there is none, `Follow-ups: none`"
         )));
     }
     if handed.nothing_open {
@@ -4654,11 +4654,14 @@ impl<'a> FollowUps<'a> {
     }
 }
 
-/// Whether `s` says there is none.
+/// Whether `s` says there is none: the word alone, with no more than punctuation after it.
 fn says_none(s: &str) -> bool {
     s.to_ascii_lowercase()
         .strip_prefix("none")
-        .is_some_and(|r| r.is_empty() || r.starts_with([' ', '.', ',', ')']))
+        .is_some_and(|r| {
+            r.trim_matches([' ', '.', ',', ':', ';', ')', '*', '_'])
+                .is_empty()
+        })
 }
 
 /// The words of `line` after its list marker, heading marks and emphasis, and whether it is a
@@ -4780,7 +4783,7 @@ fn follow_ups(text: &str) -> FollowUps<'_> {
             if item && indent <= margin {
                 margin = indent;
                 open = None;
-                if !says_none(words) || words.contains(' ') {
+                if !says_none(words) {
                     found.add(line, follow_up_mark(words));
                 }
             } else if !item && words.chars().any(char::is_alphanumeric) {
@@ -15521,6 +15524,27 @@ mod tests {
         }
         let marked = follow_ups("Follow-ups:\n- Follow-up (now): fix A\n- backlog: fix B");
         assert!(marked.any && marked.unmarked.is_none());
+    }
+
+    /// Issue 2007, diff review round 6: only the word `none` alone says there is none; a sentence
+    /// that starts with it proposes what it says.
+    #[test]
+    fn a_sentence_that_starts_with_none_is_a_follow_up() {
+        for text in [
+            "Follow-up: none of the timeout paths are covered; add regression tests.",
+            "Follow-ups: none, except the timeout path",
+            "Follow-ups:\nnone of the paths are covered",
+            "Follow-ups:\n- none of the paths are covered",
+        ] {
+            assert!(follow_ups(text).unmarked.is_some(), "{text}");
+        }
+        for text in [
+            "Follow-ups: none",
+            "**Follow-ups:** None.",
+            "Follow-ups:\n- none",
+        ] {
+            assert!(!follow_ups(text).any, "{text}");
+        }
     }
 
     /// Issue 1977: a longer fence is read as a fence, a tilde fence hides its lines, and the column
