@@ -100,6 +100,41 @@ pub fn floor_refusal(text: &str) -> Option<String> {
     }
 }
 
+/// The home folder the lists are built on, absolute: `HOME`, or the account's own when that is
+/// unset or empty (the password database's entry). The hook reads it the same way.
+pub fn home() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .or_else(account_home)?;
+    std::path::absolute(home).ok()
+}
+
+/// The home folder of this process's account in the password database.
+fn account_home() -> Option<PathBuf> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: zeroed is a valid `passwd`; `getpwuid_r` writes only into `pwd` and `buf`, whose
+    // length is passed, and `found` points at `pwd` or is null.
+    unsafe {
+        let mut pwd: libc::passwd = std::mem::zeroed();
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        let rc = libc::getpwuid_r(
+            libc::getuid(),
+            &mut pwd,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut found,
+        );
+        if rc != 0 || found.is_null() || pwd.pw_dir.is_null() {
+            return None;
+        }
+        let dir = CStr::from_ptr(pwd.pw_dir).to_bytes();
+        (!dir.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(dir)))
+    }
+}
+
 /// `spelling` as an absolute, resolved path: `~` and `~/x` in `home`, a relative spelling in
 /// `base`, then links and `..` resolved.
 pub fn expand(spelling: &str, home: &Path, base: &Path) -> PathBuf {

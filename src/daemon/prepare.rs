@@ -782,10 +782,8 @@ impl Prepare {
         file: &Path,
     ) -> std::result::Result<(), String> {
         use crate::agents::read_scope;
-        let home = std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(PathBuf::from)
-            .ok_or("HOME is not set: a worker's read scope is built on the home folder")?;
+        let home = read_scope::home()
+            .ok_or("no home folder is known: a worker's read scope is built on it")?;
         let share = crate::cli::share_dir();
         let mut own = vec![
             workplace.to_path_buf(),

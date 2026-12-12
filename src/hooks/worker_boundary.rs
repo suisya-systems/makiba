@@ -125,12 +125,25 @@ fn check_read(tool: &str, payload: &Value) -> Result<(), Refusal> {
             read_scope::VAR
         ))
     })?;
-    let home = var("HOME").ok_or_else(|| unknown("HOME is not set".into()))?;
+    let home = read_scope::home().ok_or_else(|| unknown("no home folder is known".into()))?;
     let settings: Value = std::fs::read_to_string(&file)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .ok_or_else(|| unknown(format!("the read scope {file} cannot be read")))?;
-    let (home, root) = (Path::new(&home), Path::new(&root));
+    // A relative input and a search without a folder are read where the tool runs: the payload's
+    // `cwd`, which follows the session's changes of folder; the agent's folder when it is absent.
+    let cwd = match payload.get("cwd") {
+        None | Some(Value::Null) => root.clone(),
+        Some(Value::String(c)) if Path::new(c).is_absolute() => c.clone(),
+        Some(_) => {
+            return Err(Refusal::new(
+                super::FAIL_CLOSED,
+                "the hook payload",
+                format!("the {tool} tool's cwd is not an absolute path"),
+            ));
+        }
+    };
+    let (home, root) = (Path::new(&home), Path::new(&cwd));
     let lists = Lists::of(&settings, home);
     let text = |key: &str| match payload.pointer(&format!("/tool_input/{key}")) {
         None | Some(Value::Null) => Ok(String::new()),
