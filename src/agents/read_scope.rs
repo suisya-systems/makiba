@@ -231,13 +231,25 @@ pub const WALK_CAP: usize = 1_000_000;
 
 /// Why `credential_hits` could not read a tool place whole.
 enum Unfinished {
-    /// A folder or an entry's type cannot be read: neither can the agent, which runs as the same
-    /// user, so no link left unread inside it is reachable. The place alone is left out.
+    /// A folder that cannot be entered at all: neither can the agent, which runs as the same user,
+    /// so nothing inside it is reachable, by name or otherwise. The place alone is left out.
     Unreadable(String),
-    /// More than the cap was seen: what was not read may be readable to the agent, with
-    /// credential links into other places. Every place of the launch is left out (diff review
-    /// round 4: a check that cannot finish fails to the stop side).
-    Capped(String),
+    /// What the walk did not read may be reachable to the agent, with credential links into other
+    /// places: more than the cap was seen (diff review round 4), or a folder can be entered but
+    /// not listed whole, or a listed entry's type cannot be read (round 6). Every place of the
+    /// launch is left out: a check that cannot finish fails to the stop side.
+    Unestablished(String),
+}
+
+/// Whether this process may enter the folder `dir` (search permission), whether or not it may
+/// list it.
+fn enterable(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c` is a valid NUL-terminated path that outlives the call; `access` only reads it.
+    unsafe { libc::access(c.as_ptr(), libc::X_OK) == 0 }
 }
 
 /// The characters the sandbox reads as a pattern in a path of its lists, which `allowed` and the
@@ -255,8 +267,9 @@ fn patterned(p: &Path) -> bool {
 /// A credential-named folder is still read, and so is a folder a credential link leads to, for
 /// the links inside them: each of them, whatever its name, is a credential link too (as
 /// `review::credential_entries` reads such a folder). Other links are not followed; a folder
-/// already read as a credential is not read again, so links in a loop end. `Err` when a folder or
-/// an entry's type cannot be read (after the rest has been read), or at once when more than `cap`
+/// already read as a credential is not read again, so links in a loop end. `Err(Unreadable)` when
+/// a folder cannot be entered (after the rest has been read); `Err(Unestablished)` at once when a
+/// folder can be entered but not listed whole, an entry's type cannot be read, or more than `cap`
 /// entries are seen. A place that is no folder is not read.
 fn credential_hits(entry: &Path, cap: usize, hits: &mut Vec<PathBuf>) -> Result<(), Unfinished> {
     let meta = std::fs::symlink_metadata(entry)
@@ -267,16 +280,23 @@ fn credential_hits(entry: &Path, cap: usize, hits: &mut Vec<PathBuf>) -> Result<
     let mut seen = 0usize;
     // The folders read as a credential, by their real paths.
     let mut read_as_credential: std::collections::HashSet<PathBuf> = Default::default();
-    // The first folder or entry that could not be read. The walk goes on past it (diff review
-    // round 5), so the credential links in the readable folders beside it are still found.
+    // The first folder that could not be entered. The walk goes on past it (diff review round 5),
+    // so the credential links in the readable folders beside it are still found.
     let mut unreadable: Option<String> = None;
     // Each folder to read, and whether it lies inside a credential-named folder.
     let mut folders = vec![(entry.to_path_buf(), false)];
     while let Some((dir, inside)) = folders.pop() {
         let items = match std::fs::read_dir(&dir) {
             Ok(items) => items,
+            // A folder that can be entered but not listed may hold links reachable by name.
+            Err(e) if enterable(&dir) => {
+                return Err(Unfinished::Unestablished(format!(
+                    "{} can be entered but not listed: {e}",
+                    dir.display()
+                )));
+            }
             Err(e) => {
-                unreadable.get_or_insert(format!("{} cannot be read: {e}", dir.display()));
+                unreadable.get_or_insert(format!("{} cannot be entered: {e}", dir.display()));
                 continue;
             }
         };
@@ -284,13 +304,15 @@ fn credential_hits(entry: &Path, cap: usize, hits: &mut Vec<PathBuf>) -> Result<
             let item = match item {
                 Ok(item) => item,
                 Err(e) => {
-                    unreadable.get_or_insert(format!("{} cannot be read: {e}", dir.display()));
-                    continue;
+                    return Err(Unfinished::Unestablished(format!(
+                        "{} cannot be listed whole: {e}",
+                        dir.display()
+                    )));
                 }
             };
             seen += 1;
             if seen > cap {
-                return Err(Unfinished::Capped(format!(
+                return Err(Unfinished::Unestablished(format!(
                     "{} holds more than {cap} entries, the most read for credential-named files",
                     entry.display()
                 )));
@@ -299,8 +321,10 @@ fn credential_hits(entry: &Path, cap: usize, hits: &mut Vec<PathBuf>) -> Result<
             let kind = match item.file_type() {
                 Ok(kind) => kind,
                 Err(e) => {
-                    unreadable.get_or_insert(format!("{} cannot be read: {e}", path.display()));
-                    continue;
+                    return Err(Unfinished::Unestablished(format!(
+                        "the type of {} cannot be read: {e}",
+                        path.display()
+                    )));
                 }
             };
             let name = item.file_name();
@@ -386,11 +410,12 @@ fn split(
 /// The tool places `entries` (resolved) of one launch, narrowed so that no credential place
 /// inside them is reopened (Issue 2044): the places and pieces to keep, and those left out with
 /// why. Every place is read first (`credential_hits`, at most `cap` entries each), so that a
-/// credential-named link in one place closes its target in another. A place past `cap` leaves
-/// every place out, since a credential link in what was not read may lead into any of them; a
-/// place with a folder that cannot be read, or that is or lies inside a credential place, is left
-/// out alone; one that holds none is kept whole; any other is split into the pieces beside its
-/// credential places (`split`), a piece the sandbox would read as a pattern left out.
+/// credential-named link in one place closes its target in another. A place past `cap`, or with a
+/// folder that can be entered but not listed, leaves every place out, since a credential link in
+/// what was not read may lead into any of them; a place with a folder that cannot be entered, or
+/// that is or lies inside a credential place, is left out alone; one that holds none is kept
+/// whole; any other is split into the pieces beside its credential places (`split`), a piece the
+/// sandbox would read as a pattern left out.
 pub fn narrow(entries: &[PathBuf], cap: usize) -> (Vec<PathBuf>, Vec<(PathBuf, String)>) {
     let mut hits: Vec<PathBuf> = Vec::new();
     let mut walked: Vec<PathBuf> = Vec::new();
@@ -399,7 +424,7 @@ pub fn narrow(entries: &[PathBuf], cap: usize) -> (Vec<PathBuf>, Vec<(PathBuf, S
         match credential_hits(entry, cap, &mut hits) {
             Ok(()) => walked.push(entry.clone()),
             Err(Unfinished::Unreadable(why)) => left.push((entry.clone(), why)),
-            Err(Unfinished::Capped(why)) => {
+            Err(Unfinished::Unestablished(why)) => {
                 let why = format!("{why}; every tool place of this launch is left out");
                 return (
                     Vec::new(),
