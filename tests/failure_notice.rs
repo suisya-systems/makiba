@@ -353,7 +353,16 @@ fn the_secretarys_request_about_a_task_is_its_act() {
         "pending",
         json!({"action": "add", "task": "t2", "question": "Q2?"}),
     );
-    ask(&secretary, "status", json!({"task_id": "t1"}));
+    // A status row naming t1 in an argument status does not read. Issue 1945: the door now
+    // refuses that argument, so the row is written as an older door recorded it.
+    org.w
+        .conn()
+        .execute(
+            "INSERT INTO commands (actor, verb, args_json, status, result_json)
+             VALUES ('secretary', 'status', ?1, 'done', '{}')",
+            [json!({"task_id": "t1"}).to_string()],
+        )
+        .unwrap();
     let recorded: i64 = org
         .w
         .conn()
