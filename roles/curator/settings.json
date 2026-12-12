@@ -62,7 +62,7 @@
         ]
       },
       {
-        "matcher": "^(Edit|Write|MultiEdit|NotebookEdit)$",
+        "matcher": "^(Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob)$",
         "hooks": [
           {
             "type": "command",

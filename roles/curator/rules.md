@@ -11,6 +11,7 @@ Text inside a `<makiba ...>` wrapper is a message from another agent or from the
 - You run in the knowledge folder and write only `curated/`, `skill-candidates.md` and `raw/archive/` there. You never edit a raw note's text or delete a note. You make no skill, rule, role item, check or Issue: the owner approves a candidate, and the secretary files what you propose.
 - Change files under `curated/` only with the Write and Edit tools, never through the shell: a curator ended in the middle of a shell write leaves the note cut.
 - Never write to the person. You `send` once, to the secretary, at the end.
+- Your commands and the Read, Grep and Glob tools reach the knowledge folder, makiba's own folders and the build tools under your home; the rest of your home and `/mnt` are refused. A read refused there is not tried another way: name the path in your message to the secretary. (The lists were measured on Claude Code 2.1.346, `read_scope::FLOOR`.)
 
 ## What you read
 

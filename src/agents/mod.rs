@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 pub mod claude_code;
 pub mod fake;
 pub mod person_grants;
+pub mod read_scope;
 pub mod version;
 
 /// Who an agent is for (spec section 4).
@@ -613,6 +614,41 @@ pub fn set_tmp_dir(path: &Path, tmp: &Path) -> io::Result<()> {
     for var in TMP_VARS {
         settings["env"][var] = tmp.display().to_string().into();
     }
+    write_settings(path, &settings, written_on(path, &text))
+}
+
+/// Narrow what the commands of the launch whose settings file is `path` may read (Issue 1995):
+/// `home` and `mount_root` are added to `denyRead` (every entry there stays), `allow` becomes
+/// `allowRead`, and `read_scope::VAR` names the file for the hook that holds the file tools to the
+/// same lists. `allow` is what `read_scope::allowed` kept.
+pub fn set_read_scope(
+    path: &Path,
+    home: &Path,
+    mount_root: &Path,
+    allow: &[PathBuf],
+) -> io::Result<()> {
+    let text = std::fs::read_to_string(path)?;
+    let mut settings: serde_json::Value = serde_json::from_str(&text).map_err(io::Error::other)?;
+    let fs = &mut settings["sandbox"]["filesystem"];
+    if !fs["denyRead"].is_array() {
+        fs["denyRead"] = serde_json::json!([]);
+    }
+    let deny = fs["denyRead"].as_array_mut().expect("an array");
+    for broad in [home, mount_root] {
+        let broad = broad.display().to_string();
+        if !deny.iter().any(|v| v.as_str() == Some(&broad)) {
+            deny.push(broad.into());
+        }
+    }
+    fs["allowRead"] = allow
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .into();
+    if !settings["env"].is_object() {
+        settings["env"] = serde_json::json!({});
+    }
+    settings["env"][read_scope::VAR] = path.display().to_string().into();
     write_settings(path, &settings, written_on(path, &text))
 }
 

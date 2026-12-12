@@ -11,8 +11,16 @@
 //! done report.
 //!
 //! The file tools only: a Bash command that writes is bounded by the sandbox's write surface.
+//!
+//! Issue 1995: for the tools that read (Read, Grep, Glob), the hook applies the `allowRead` and
+//! `denyRead` lists of the settings file `read_scope::VAR` names, as the sandbox applies them to
+//! Bash: a file is read only where those lists let it, and a search only from a folder that holds
+//! no denied place. A search pattern that climbs (`..`) is refused. Without the variable or the
+//! file, a read is refused. Not measured: whether Claude Code's Glob follows links when it lists
+//! (a Read of what it found is checked again).
 
 use super::Refusal;
+use crate::agents::read_scope::{self, Lists};
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
 
@@ -45,6 +53,11 @@ pub fn tool_path(payload: &Value) -> Result<String, Refusal> {
 }
 
 pub fn check(payload: &Value) -> Result<(), Refusal> {
+    if let Some(tool @ ("Read" | "Grep" | "Glob")) =
+        payload.get("tool_name").and_then(Value::as_str)
+    {
+        return check_read(tool, payload);
+    }
     let path = tool_path(payload)?;
     let root = std::env::var("CLAUDE_PROJECT_DIR").unwrap_or_default();
     if root.is_empty() {
@@ -93,6 +106,102 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
             root.display()
         ),
     ))
+}
+
+/// Issue 1995: whether the reading tool `tool` may read what `payload` names.
+fn check_read(tool: &str, payload: &Value) -> Result<(), Refusal> {
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let Some(root) = var("CLAUDE_PROJECT_DIR") else {
+        return Err(Refusal::new(
+            crate::lines::L_K4,
+            "CLAUDE_PROJECT_DIR unset",
+            "CLAUDE_PROJECT_DIR is not set, so the agent's folder is not known",
+        ));
+    };
+    let unknown = |why: String| Refusal::new(crate::lines::L_K4, read_scope::VAR, why);
+    let file = var(read_scope::VAR).ok_or_else(|| {
+        unknown(format!(
+            "{} is not set, so this task's read scope is not known",
+            read_scope::VAR
+        ))
+    })?;
+    let home = read_scope::home().ok_or_else(|| unknown("no home folder is known".into()))?;
+    let settings: Value = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .ok_or_else(|| unknown(format!("the read scope {file} cannot be read")))?;
+    // A relative input and a search without a folder are read where the tool runs: the payload's
+    // `cwd`, which follows the session's changes of folder; the agent's folder when it is absent.
+    let cwd = match payload.get("cwd") {
+        None | Some(Value::Null) => root.clone(),
+        Some(Value::String(c)) if Path::new(c).is_absolute() => c.clone(),
+        Some(_) => {
+            return Err(Refusal::new(
+                super::FAIL_CLOSED,
+                "the hook payload",
+                format!("the {tool} tool's cwd is not an absolute path"),
+            ));
+        }
+    };
+    let (home, root) = (Path::new(&home), Path::new(&cwd));
+    let lists = Lists::of(&settings, home);
+    let text = |key: &str| match payload.pointer(&format!("/tool_input/{key}")) {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(_) => Err(Refusal::new(
+            super::FAIL_CLOSED,
+            "the hook payload",
+            format!("the {tool} tool's {key} is not a string"),
+        )),
+    };
+    let outside = |shown: &str| {
+        Refusal::new(
+            crate::lines::L_K4,
+            shown.to_string(),
+            format!("{shown} is outside this task's read scope; ask the secretary"),
+        )
+    };
+    let climbs = |p: &str| p.split('/').any(|c| c == "..");
+    match tool {
+        "Read" => {
+            let path = tool_path(payload)?;
+            if path.is_empty() {
+                return Err(Refusal::new(
+                    super::FAIL_CLOSED,
+                    "the hook payload",
+                    "the Read tool's payload has no file_path",
+                ));
+            }
+            match lists.may_read(&read_scope::expand(&path, home, root)) {
+                true => Ok(()),
+                false => Err(outside(&path)),
+            }
+        }
+        _ => {
+            let path = text("path")?;
+            let filter = text(if tool == "Grep" { "glob" } else { "pattern" })?;
+            if climbs(&filter) {
+                return Err(outside(&filter));
+            }
+            // An absolute Glob pattern searches from its part before the first wildcard.
+            let wild = |c: &str| c.contains(['*', '?', '[', '{']);
+            let from = if tool == "Glob" && (filter.starts_with('/') || filter.starts_with("~/")) {
+                let fixed: Vec<&str> = filter.split('/').take_while(|c| !wild(c)).collect();
+                match fixed.join("/") {
+                    s if s.is_empty() => "/".to_string(),
+                    s => s,
+                }
+            } else if path.is_empty() {
+                root.display().to_string()
+            } else {
+                path
+            };
+            match lists.may_search(&read_scope::expand(&from, home, root)) {
+                true => Ok(()),
+                false => Err(outside(&from)),
+            }
+        }
+    }
 }
 
 /// `path` made absolute, with symbolic links of its existing part resolved and `.` and `..`
