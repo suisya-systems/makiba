@@ -1425,13 +1425,26 @@ pub(crate) fn credential_named(name: &std::ffi::OsStr) -> bool {
 
 /// Every credential-named entry inside `dir` (Issue 2055), each as `dir` joined with its place:
 /// `dir` is followed when it is a link (as bubblewrap follows a bind's source), entries inside are
-/// read without following links, and a credential-named entry is not walked into. A folder that
-/// cannot be read, or an entry whose type cannot be read, is an error naming it: the caller then
-/// does not give `dir`.
+/// read without following links. Everything inside a credential-named folder (or the folder a
+/// credential-named link leads to) is a credential too: its files are covered with the folder, and
+/// each link in it is kept, so that its target is covered where it shows (the diff review of Issue
+/// 2055). A folder that cannot be read, or an entry whose type cannot be read, is an error naming
+/// it: the caller then does not give `dir`.
 pub(crate) fn credential_entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut out = vec![];
-    let mut todo = vec![dir.to_path_buf()];
-    while let Some(d) = todo.pop() {
+    // Each folder to read, and whether it lies inside a credential.
+    let mut todo = vec![(dir.to_path_buf(), false)];
+    // The folders inside a credential already read, by their real paths: links may lead in a
+    // circle.
+    let mut seen: Vec<PathBuf> = vec![];
+    while let Some((d, inside)) = todo.pop() {
+        if inside {
+            let r = real(&d);
+            if seen.contains(&r) {
+                continue;
+            }
+            seen.push(r);
+        }
         let entries = std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
         for e in entries {
             let e = e.map_err(|e| format!("{}: {e}", d.display()))?;
@@ -1439,10 +1452,16 @@ pub(crate) fn credential_entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
             let t = e
                 .file_type()
                 .map_err(|e| format!("{}: {e}", path.display()))?;
-            if credential_named(&e.file_name()) {
-                out.push(path);
+            let named = credential_named(&e.file_name());
+            if (inside && t.is_symlink()) || named {
+                out.push(path.clone());
+            }
+            if inside || named {
+                if t.is_dir() || (t.is_symlink() && path.is_dir()) {
+                    todo.push((path, true));
+                }
             } else if t.is_dir() {
-                todo.push(path);
+                todo.push((path, false));
             }
         }
     }
@@ -2023,6 +2042,34 @@ fn bounded_text(text: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue 2055, diff review round 1: a link inside a credential-named folder of a program
+    /// folder is a credential too; its target is covered where a system folder shows it, as a
+    /// credential-named link's is, while the folder itself is covered by a tmpfs.
+    #[test]
+    fn a_link_inside_a_credential_named_folder_is_covered_at_its_target() {
+        let t = std::fs::canonicalize(tempfile::tempdir().unwrap().keep()).unwrap();
+        let usr = t.join("usr");
+        let token = usr.join("share/tok");
+        std::fs::create_dir_all(token.parent().unwrap()).unwrap();
+        std::fs::write(&token, "x").unwrap();
+        let home = t.join("home");
+        let dir = home.join("opt/codex");
+        std::fs::create_dir_all(dir.join("credentials/deep")).unwrap();
+        std::fs::write(dir.join("codex"), "").unwrap();
+        std::os::unix::fs::symlink(&token, dir.join("credentials/deep/key")).unwrap();
+        let args = program_mounts(&[usr.as_path()], &dir.join("codex"), Some(&home), &[]).unwrap();
+        let s = |p: &Path| p.display().to_string();
+        let at = |w: &[String]| args.windows(w.len()).any(|x| x == w);
+        assert!(
+            at(&["--tmpfs".into(), s(&dir.join("credentials"))]),
+            "the credential-named folder is not covered: {args:?}"
+        );
+        assert!(
+            at(&["--ro-bind".into(), "/dev/null".into(), s(&token)]),
+            "the target of the link inside it shows: {args:?}"
+        );
+    }
 
     /// A launcher in the system folder that is a link into a hidden home (the review of Issue
     /// 568): the link is shown by the system bind as it is (made again, bubblewrap would refuse
