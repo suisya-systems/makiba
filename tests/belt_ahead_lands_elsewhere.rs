@@ -593,7 +593,8 @@ fn a_design_only_run_is_woken_when_its_issue_lands_through_a_one_off_and_the_bel
     org.call(
         &worker1,
         "report",
-        json!({"state": "done", "task": one_off, "text": "Done; ran the tests."}),
+        json!({"state": "done", "task": one_off, "text": "Done; ran the tests.",
+               "lessons": "Lessons: none matched"}),
     );
     org.call(&org.secretary, "close", json!({"task_id": one_off}));
     assert_eq!(org.run_status(one_off).as_deref(), Some("completed"));

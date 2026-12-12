@@ -209,8 +209,12 @@ impl Org {
 fn a_fast_forward_line_with_an_explicit_nothing_open_false_is_not_skipped() {
     let mut org = Org::new();
     let t = org.task("ff-false", 5);
-    org.report(&t, "finished", json!({"nothing_open": true}))
-        .unwrap();
+    org.report(
+        &t,
+        "finished",
+        json!({"nothing_open": true, "lessons": "Lessons: none matched"}),
+    )
+    .unwrap();
     org.report(
         &t,
         &format!("fast-forwarded to {MERGE}, nothing committed"),

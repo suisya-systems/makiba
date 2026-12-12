@@ -24,13 +24,16 @@ mod common;
 
 use makiba::base::stub::Stub;
 use makiba::daemon::door::{Door, Response, issue_key};
-use makiba::db::writer::{RunUpsert, StateWriter};
+use makiba::daemon::merge;
+use makiba::daemon::prwatch::{self, PrWatch};
+use makiba::db::writer::{NewEvent, RunUpsert, StateWriter};
 use makiba::spec::Role;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 /// The person key's content, which no answer may carry back.
 const PERSON_KEY: &str = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
@@ -80,9 +83,36 @@ fn root() -> &'static Path {
             std::env::set_var("MAKIBA_REPOS_DIR", root.join("repos"));
             std::env::set_var("MAKIBA_PERSON_KEY", &key);
         }
+        // Issue 2007: a done report's `lessons` is saved as a note, and one test lands a task.
+        common::makibad::process_knowledge();
+        let gh = root.join("gh");
+        common::exe::write(&gh, LANDED_GH);
+        // SAFETY: as above.
+        unsafe {
+            std::env::set_var("MAKIBA_GH", &gh);
+            std::env::set_var("MAKIBA_PRWATCH_INTERVAL_MS", "20");
+            std::env::set_var("MAKIBA_LANDING_RETRY_MS", "0");
+            std::env::set_var("MAKIBA_LAUNCH_AGENT", "fake");
+        }
         root
     })
 }
+
+/// A stand-in `gh` that answers that any pull request is merged, at `LANDED_HEAD`.
+const LANDED_GH: &str = r#"#!/bin/sh
+case "$*" in
+  *timelineItems*)
+    echo '{"data":{"repository":{"pullRequest":{"state":"MERGED","mergedAt":"2026-12-08T00:00:00Z","mergedBy":{"login":"owner"},"headRefOid":"1111111111111111111111111111111111111111","mergeCommit":{"oid":"2222222222222222222222222222222222222222"},"title":"T"}}}}' ;;
+  "pr view"*)
+    echo '{"state":"MERGED","mergedAt":"2026-12-08T00:00:00Z","mergedBy":{"login":"owner"},"headRefOid":"1111111111111111111111111111111111111111","mergeCommit":{"oid":"2222222222222222222222222222222222222222"},"title":"T"}' ;;
+  *check-runs*) echo '{"name":"ci","status":"in_progress","conclusion":null}' ;;
+  */status*) ;;
+  *actions/runs*) echo in_progress ;;
+  *) echo "unexpected call: $*" >&2; exit 2 ;;
+esac
+"#;
+const LANDED_HEAD: &str = "1111111111111111111111111111111111111111";
+const LANDED_MERGE: &str = "2222222222222222222222222222222222222222";
 
 /// Issue 909: the rest of a design note, so that a short one clears the floor of 200 bytes; it
 /// names no file (no slash, no dot), so the door's path check finds nothing in it.
@@ -292,11 +322,16 @@ impl Org {
 
 impl Org {
     fn done(&self) -> Response {
-        self.call(
-            &self.worker,
-            "report",
-            json!({"state": "done", "task": self.task, "text": "all done"}),
-        )
+        let mut args = json!({"state": "done", "task": self.task, "text": "all done"});
+        if self.is_code() {
+            args["lessons"] = json!("Lessons: none matched");
+        }
+        self.call(&self.worker, "report", args)
+    }
+
+    /// Whether this is a code run: its work tree is a worker's.
+    fn is_code(&self) -> bool {
+        self.worktree.starts_with(root().join("workers"))
     }
 
     /// The `review` of this task's last `worker_reported` event.
@@ -382,11 +417,19 @@ fn a_document_tasks_done_report_records_a_null_review() {
 
 impl Org {
     fn report(&self, key: &str, state: &str) -> Response {
-        self.call(
-            key,
-            "report",
-            json!({"state": state, "task": self.task, "text": format!("a {state} report")}),
-        )
+        let mut args =
+            json!({"state": state, "task": self.task, "text": format!("a {state} report")});
+        if self.is_code() && state == "start" {
+            args["text"] = json!(format!("a {state} report at {}", self.head()));
+        }
+        if self.is_code() && state == "done" {
+            args["lessons"] = json!("Lessons: none matched");
+        }
+        self.call(key, "report", args)
+    }
+
+    fn head(&self) -> String {
+        git(&self.worktree, &["rev-parse", "HEAD"])
     }
 }
 
@@ -525,4 +568,307 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"F
     let seen = |ext: &str| std::fs::read_to_string(o.other.with_extension(ext)).unwrap();
     assert_eq!(seen("hidden"), "hidden\n");
     assert_eq!(seen("subst"), "$Format:%H$\n");
+}
+
+impl Org {
+    /// A report of the worker's, `more` added to its arguments.
+    fn say(&self, state: &str, text: &str, more: Value) -> Response {
+        let mut args = json!({"state": state, "task": self.task, "text": text});
+        for (k, v) in more.as_object().into_iter().flatten() {
+            args[k] = v.clone();
+        }
+        self.call(&self.worker, "report", args)
+    }
+
+    /// What preparation records of the commit the run was dispatched from.
+    fn record_start(&self, start: &str) {
+        StateWriter::open(&self.state.join("state.db"))
+            .unwrap()
+            .append_event(&NewEvent {
+                kind: "run_worktree_made",
+                actor: Some("makibad"),
+                payload: Some(&json!({"start": start})),
+                run_task_id: Some(&self.task),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    /// The report messages stored so far.
+    fn reports(&self) -> i64 {
+        self.conn()
+            .query_row(
+                "SELECT count(*) FROM messages WHERE kind LIKE 'report_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+}
+
+/// The words of a refusal.
+fn refused(r: Response) -> String {
+    r.expect_err("the report was taken").message
+}
+
+/// What `lessons` is when no lesson matched.
+fn none_matched() -> Value {
+    json!({"lessons": "Lessons: none matched"})
+}
+
+/// Issue 2007: a code run's start report names, in full, the commit its work tree is at.
+#[test]
+fn a_code_runs_start_report_names_the_head_of_its_work_tree() {
+    let o = org("rr20", "code");
+    let base = o.head();
+    o.record_start(&base);
+    let head = o.commit("a.txt");
+    for text in ["I start.".to_string(), format!("I start at {base}.")] {
+        let m = refused(o.say("start", &text, json!({})));
+        assert!(m.contains(&head), "{m}");
+    }
+    assert_eq!(o.reports(), 0);
+    o.say("start", &format!("I start at `{head}`."), json!({}))
+        .unwrap();
+    assert_eq!(o.reports(), 1);
+}
+
+/// Issue 2007: a start report is refused when the work tree does not hold the commit the run was
+/// dispatched from, and the refusal names that commit.
+#[test]
+fn a_start_report_is_refused_when_the_head_does_not_hold_the_dispatch_base() {
+    let o = org("rr21", "code");
+    let first = o.head();
+    let base = o.commit("dispatched.txt");
+    o.record_start(&base);
+    git(&o.worktree, &["reset", "-q", "--hard", &first]);
+    let m = refused(o.say("start", &format!("I start at {first}."), json!({})));
+    assert!(
+        m.contains(&base) && m.contains(&format!("merge {base}")),
+        "{m}"
+    );
+    assert_eq!(o.reports(), 0);
+}
+
+/// Issue 2007: a code run's done report passes its `Lessons:` line as `lessons`; only the
+/// one-line fast-forward report goes without.
+#[test]
+fn a_code_runs_done_report_passes_its_lessons_line_as_lessons() {
+    let o = org("rr22", "code");
+    let head = o.commit("a.txt");
+    let m = refused(o.say("done", "all done", json!({})));
+    assert!(m.contains("lessons"), "{m}");
+    let m = refused(o.say("done", "all done\nLessons: none matched", json!({})));
+    assert!(m.contains("Lessons: none matched"), "{m}");
+    let m = refused(o.say(
+        "done",
+        "all done\nLessons: a-note (index): used",
+        none_matched(),
+    ));
+    assert!(m.contains("a-note"), "{m}");
+    let line = format!("fast-forwarded to {head}, nothing committed");
+    let m = refused(o.say("done", &format!("{line}; and one thing more"), json!({})));
+    assert!(m.contains("lessons"), "{m}");
+    assert_eq!(o.reports(), 0);
+    o.say("done", &line, json!({})).unwrap();
+    o.say("done", "all done", none_matched()).unwrap();
+    assert_eq!(o.reports(), 2);
+}
+
+/// Issue 2007: `lessons` follows the grammar of the worker rules; a refusal quotes the entry that
+/// does not, and says which part of it.
+#[test]
+fn lessons_is_parsed_and_the_failing_part_is_named() {
+    let o = org("rr23", "code");
+    o.commit("a.txt");
+    for (entry, part) in [
+        ("a-note#e1 used", "(<source>)"),
+        ("a-note#e1 (memory): used", "source"),
+        ("A Note (index): used", "note's name"),
+        ("a-note#e1, e2 (index): used", "entry id"),
+        ("a-note (index): used (a remark)", "outcome"),
+        ("a-note (index): not applicable", "outcome"),
+    ] {
+        for line in [
+            format!("Lessons: {entry}"),
+            format!("Lessons: b-note (rule): used; {entry}"),
+        ] {
+            let m = refused(o.say("done", "all done", json!({"lessons": line})));
+            assert!(m.contains(entry) && m.contains(part), "{line}: {m}");
+        }
+    }
+    assert_eq!(o.reports(), 0);
+    for line in [
+        "Lessons: none matched",
+        "Lessons: none matched (no index)",
+        "Lessons: a-note#e1 (index): used",
+        "Lessons: a-note (brief): not applicable (no file is read); b-note#e2.1 (rule): wrong (the \
+         code says otherwise; see it); c#x_y (role): used;",
+    ] {
+        let r = o.say("done", "all done", json!({"lessons": line}));
+        assert!(r.is_ok(), "{line}: {r:?}");
+    }
+}
+
+/// Issue 2007: a follow-up in a report's text says `now` or `backlog`.
+#[test]
+fn a_follow_up_without_now_or_backlog_is_refused() {
+    let o = org("rr24", "code");
+    let head = o.commit("a.txt");
+    let start = format!("I start at {head}.");
+    for (state, text, line) in [
+        (
+            "blocked",
+            "Follow-up: widen the check.",
+            "Follow-up: widen the check.",
+        ),
+        (
+            "done",
+            "Done.\n\n## Proposed follow-ups\n\n- widen the check\n",
+            "- widen the check",
+        ),
+        (
+            "done",
+            "Follow-ups:\n- now: one thing\n- another thing\n",
+            "- another thing",
+        ),
+        (
+            "start",
+            &format!("{start}\nFollow up: a name is read twice."),
+            "Follow up: a name is read twice.",
+        ),
+    ] {
+        let more = if state == "done" {
+            none_matched()
+        } else {
+            json!({})
+        };
+        let m = refused(o.say(state, text, more));
+        assert!(
+            m.contains(line) && m.contains("now") && m.contains("backlog"),
+            "{text}: {m}"
+        );
+    }
+    assert_eq!(o.reports(), 0);
+    for text in [
+        "Follow-up (now): widen the check, seen in this run.",
+        "Follow-ups:\n- now: one thing\n- backlog: another, when it shows up\n",
+        "Follow-ups: none",
+        "Follow-up of #2002.",
+        "A draft:\n```\nFollow-up: of the draft\n```\n",
+    ] {
+        let r = o.say("done", text, none_matched());
+        assert!(r.is_ok(), "{text}: {r:?}");
+    }
+}
+
+/// Issue 2007: `nothing_open` is refused once any report of the task proposed a follow-up.
+#[test]
+fn nothing_open_is_refused_after_a_follow_up_was_proposed() {
+    let closing = || json!({"lessons": "Lessons: none matched", "nothing_open": true});
+    let proposal = "Follow-up (backlog): widen the check, when a second case shows.";
+
+    let o = org("rr25", "code");
+    o.commit("a.txt");
+    o.say("blocked", proposal, json!({})).unwrap();
+    let m = refused(o.say("done", "all done", closing()));
+    assert!(m.contains("nothing_open"), "{m}");
+    assert_eq!(o.reports(), 1);
+    o.say("done", "all done", none_matched()).unwrap();
+
+    let o = org("rr26", "code");
+    o.commit("a.txt");
+    let m = refused(o.say("done", proposal, closing()));
+    assert!(m.contains("nothing_open"), "{m}");
+    assert_eq!(o.reports(), 0);
+    o.say("done", "all done\nFollow-ups: none", closing())
+        .unwrap();
+}
+
+/// Issue 2007: a follow-up proposed after a done report that declared nothing open keeps the task
+/// open at its landing, also behind a fast-forward report.
+#[test]
+fn a_task_with_a_proposed_follow_up_is_left_open_at_its_landing() {
+    root();
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("state.db");
+    let w = StateWriter::open(&db).unwrap();
+    w.ensure_project("landed", None, Some("https://github.com/o/landed"))
+        .unwrap();
+    let door = Door::new(
+        StateWriter::open(&db).unwrap(),
+        Arc::new(Stub::new()),
+        "fake".into(),
+    );
+    let mut watch = PrWatch::from_env();
+    let tasks = [
+        ("rr27", 1, "I start."),
+        ("rr28", 2, "I start.\nFollow-up (now): the next check."),
+    ];
+    for (task, pr, start) in tasks {
+        let run = w
+            .upsert_run(&RunUpsert {
+                task_id: task,
+                project_slug: "landed",
+                title: Some(task),
+                status: Some("in_use"),
+                ..Default::default()
+            })
+            .unwrap();
+        // A code run whose work tree does not exist: nothing is left unsaved in it.
+        let place = tmp.path().join("work").join(task);
+        w.conn()
+            .execute(
+                "INSERT INTO run_launch (run_id, spawn_id, kind, agent, brief, worktree, stage)
+                 VALUES (?1, ?2, 'code', 'fake', '', ?3, 'verified')",
+                rusqlite::params![run, format!("{task}-s1"), place.to_string_lossy()],
+            )
+            .unwrap();
+        let key = issue_key(&w, Role::Worker, &format!("w-{task}"), Some(run), None).unwrap();
+        let line = format!("fast-forwarded to {LANDED_MERGE}, nothing committed");
+        for args in [
+            json!({"state": "done", "task": task, "text": "finished", "nothing_open": true,
+                   "lessons": "Lessons: none matched"}),
+            json!({"state": "start", "task": task, "text": start}),
+            json!({"state": "done", "task": task, "text": line}),
+        ] {
+            door.handle(Some(&key), "report", args, None, true).unwrap();
+        }
+        prwatch::register(&w, "pr_opened", task, "o/landed", pr, LANDED_HEAD).unwrap();
+        let event = |kind: &str, payload: Value| {
+            w.append_event(&NewEvent {
+                kind,
+                actor: Some("makibad"),
+                payload: Some(&payload),
+                run_task_id: Some(task),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let attempt = event(
+            "merge_attempted",
+            json!({"repo": "o/landed", "pr": pr, "head": LANDED_HEAD, "method": "squash",
+                   "task_id": task, "boot": merge::boot()}),
+        );
+        event(
+            "merge_done",
+            json!({"attempt": attempt, "merge_commit": LANDED_MERGE}),
+        );
+    }
+    let count = |sql: &str| -> i64 { w.conn().query_row(sql, [], |r| r.get(0)).unwrap() };
+    let until = Instant::now() + Duration::from_secs(60);
+    while count("SELECT count(*) FROM events WHERE kind = 'pr_merged'") < 2 {
+        watch.pass(&w).unwrap();
+        assert!(Instant::now() < until, "no landing");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let status = |task: &str| -> String {
+        w.conn()
+            .query_row("SELECT status FROM runs WHERE task_id = ?1", [task], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(status("rr27"), "completed");
+    assert_eq!(status("rr28"), "review");
 }

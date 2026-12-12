@@ -101,6 +101,7 @@ fn git(dir: &Path, args: &[&str]) {
 
 /// A range of `p` with room for `RUNS` tasks at once, all of them at work, and one candidate more.
 fn org() -> Org {
+    common::makibad::process_knowledge();
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     // SAFETY: the one test of this file sets them before it starts a thread.
@@ -256,11 +257,21 @@ impl Org {
             Some(&format!("{task}-s1")),
         )
         .unwrap();
-        self.call(
-            &key,
-            "report",
-            json!({"state": state, "task": task, "text": "A report."}),
-        );
+        let mut args = json!({"state": state, "task": task, "text": "A report."});
+        if state == "done" {
+            args["lessons"] = json!("Lessons: none matched");
+        }
+        if state == "start" {
+            let head = Command::new("git")
+                .arg("-C")
+                .arg(self.root.join("workers/p").join(&task))
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            let head = String::from_utf8_lossy(&head.stdout);
+            args["text"] = json!(format!("A report at {}.", head.trim()));
+        }
+        self.call(&key, "report", args);
     }
 
     /// The worker's done report, then its branch pushed and its pull request recorded.

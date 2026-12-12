@@ -344,7 +344,8 @@ impl Org {
         self.call(
             &worker,
             "report",
-            json!({"state": "done", "task": task, "text": "Done; ran the tests."}),
+            json!({"state": "done", "task": task, "text": "Done; ran the tests.",
+                   "lessons": "Lessons: none matched"}),
         );
         self.call(&self.secretary, "close", json!({"task_id": task}));
     }

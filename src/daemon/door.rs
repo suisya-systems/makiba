@@ -3996,24 +3996,8 @@ fn json_block_refusal(role: Role, to: &str, text: &str) -> Option<DoorError> {
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i].trim();
-        // A fence is three or more backticks or tildes; it closes at a line of the same
-        // character, at least as long, with nothing after it.
-        let fence = ['`', '~']
-            .into_iter()
-            .find(|c| line.starts_with(*c))
-            .map(|c| (c, line.chars().take_while(|x| *x == c).count()))
-            .filter(|(_, n)| *n >= 3);
-        if let Some((c, n)) = fence {
-            let info = &line[n * c.len_utf8()..];
+        if let Some((info, close)) = fence_at(&lines, i) {
             let json = info.trim().eq_ignore_ascii_case("json");
-            let close = lines[i + 1..]
-                .iter()
-                .position(|l| {
-                    let l = l.trim();
-                    let k = l.chars().take_while(|x| *x == c).count();
-                    k >= n && l.len() == k * c.len_utf8()
-                })
-                .map(|n| i + 1 + n);
             if let (true, Some(end)) = (json, close) {
                 let body = lines[i + 1..end].join("\n");
                 if let Some(r) = json_refusal(&body, i + 2) {
@@ -4036,6 +4020,27 @@ fn json_block_refusal(role: Role, to: &str, text: &str) -> Option<DoorError> {
         i += 1;
     }
     None
+}
+
+/// The code fence `lines[at]` opens: its info string, and the line that closes it, `None` when
+/// none does. A fence is three or more backticks or tildes; it closes at a line of the same
+/// character, at least as long, with nothing after it.
+fn fence_at<'a>(lines: &[&'a str], at: usize) -> Option<(&'a str, Option<usize>)> {
+    let line = lines[at].trim();
+    let c = ['`', '~'].into_iter().find(|c| line.starts_with(*c))?;
+    let n = line.chars().take_while(|x| *x == c).count();
+    if n < 3 {
+        return None;
+    }
+    let close = lines[at + 1..]
+        .iter()
+        .position(|l| {
+            let l = l.trim();
+            let k = l.chars().take_while(|x| *x == c).count();
+            k >= n && l.len() == k * c.len_utf8()
+        })
+        .map(|p| at + 1 + p);
+    Some((&line[n * c.len_utf8()..], close))
 }
 
 /// The refusal for `block` (starting at line `first` of the message) when it does not parse.
@@ -4497,6 +4502,397 @@ fn handed<'a>(
     })
 }
 
+/// Issue 2007: refuse a worker's report that is not of the shape the worker rules ask, and say
+/// whether it proposes a follow-up.
+fn report_shape(
+    w: &StateWriter,
+    task: &str,
+    state: &str,
+    text: &str,
+    handed: &Handed,
+) -> Result<bool, DoorError> {
+    let code: bool = w
+        .conn()
+        .query_row(
+            "SELECT l.kind = 'code' FROM run_launch l JOIN runs r ON r.id = l.run_id
+             WHERE r.task_id = ?1 ORDER BY l.id DESC LIMIT 1",
+            [task],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .unwrap_or(false);
+    if code && state == "start" {
+        start_names_head(w, task, text)?;
+    }
+    if code && state == "done" {
+        if let Some(line) = text
+            .lines()
+            .find(|l| l.starts_with("Lessons:") && handed.lessons != Some(l.trim_end()))
+        {
+            return Err(usage(format!(
+                "the text has a Lessons: line that is not passed as lessons: take {line:?} out of \
+                 the text and pass it as the argument lessons"
+            )));
+        }
+        if handed.lessons.is_none() && !fast_forward_only(text) {
+            return Err(usage(
+                "a done report of a code task passes its Lessons: line as the argument lessons \
+                 (`Lessons: none matched` when none did)",
+            ));
+        }
+    }
+    if let Some(why) = handed.lessons.and_then(lessons_fault) {
+        return Err(usage(format!(
+            "lessons is malformed: {why}. The form is `Lessons: <note>#<entry id> (<source>): \
+             used; ...` with #<entry id> left out when no entry was used, <source> one of index, \
+             brief, rule, role, and in place of `used` also `not applicable (<why>)` or \
+             `wrong (<fact>)`; or `Lessons: none matched`, `(no index)` after it when there is none"
+        )));
+    }
+    let follow_ups = follow_ups(text);
+    if let Some(line) = follow_ups.unmarked {
+        return Err(usage(format!(
+            "the follow-up {line:?} says neither now nor backlog: write the mark first, as \
+             `Follow-up (now): <what and why>`, or under a `Follow-ups:` line as \
+             `- backlog: <what, why and the condition>`; when there is none, `Follow-ups: none`"
+        )));
+    }
+    if handed.nothing_open {
+        let earlier: bool = w
+            .conn()
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM events e JOIN runs r ON r.id = e.run_id
+                 WHERE r.task_id = ?1 AND e.kind = 'worker_reported'
+                   AND json_extract(e.payload_json, '$.follow_up') = 1)",
+                [task],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if earlier || follow_ups.any {
+            return Err(usage(
+                "a report of this task proposed a follow-up, so nothing_open is not true: leave it \
+                 out",
+            ));
+        }
+    }
+    Ok(follow_ups.any)
+}
+
+/// Issue 2007: a start report of a code task names the commit its work tree is at, which holds
+/// the commit the run was dispatched from. A run with no record of that commit (made before this
+/// Issue) whose work tree cannot be read is let through.
+fn start_names_head(w: &StateWriter, task: &str, text: &str) -> Result<(), DoorError> {
+    let base: Option<String> = w
+        .conn()
+        .query_row(
+            "SELECT json_extract(e.payload_json, '$.start') FROM events e
+             JOIN runs r ON r.id = e.run_id
+             WHERE r.task_id = ?1 AND e.kind = 'run_worktree_made' ORDER BY e.id DESC LIMIT 1",
+            [task],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    let run = review_run(w, task)?;
+    let read = w
+        .conn()
+        .path()
+        .and_then(|p| Path::new(p).parent())
+        .and_then(|state| {
+            let gitdir =
+                super::run_repo::dir(&super::prepare::Places::from_env(state).settings, task);
+            let head = super::run_repo::is_run(&gitdir, &run.workplace)
+                .then(|| super::run_repo::commit(&gitdir, &run.workplace, "HEAD"))
+                .flatten()?;
+            Some((gitdir, head))
+        });
+    let Some((gitdir, head)) = read else {
+        return match base {
+            None => Ok(()),
+            Some(_) => Err(refuse(
+                ErrorKind::Conflict,
+                format!(
+                    "the HEAD of the worktree {} cannot be read, so the commit a start report \
+                     names cannot be checked",
+                    run.workplace.display()
+                ),
+                "report blocked saying so",
+            )),
+        };
+    };
+    if let Some(base) = base
+        && super::run_repo::read(
+            &gitdir,
+            &run.workplace,
+            &["merge-base", "--is-ancestor", &base, &head],
+        )
+        .is_err()
+    {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "your worktree's HEAD {head} does not hold {base}, the commit this run was \
+                 dispatched from: merge {base}, then report start naming the new HEAD"
+            ),
+            "",
+        ));
+    }
+    if !text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|t| t == head)
+    {
+        return Err(usage(format!(
+            "a start report of a code task names the commit it starts from, your worktree's \
+             HEAD, in full: {head}"
+        )));
+    }
+    Ok(())
+}
+
+/// The part of `line` (a report's `lessons`) that is not of the grammar of the worker rules, or
+/// `None`.
+fn lessons_fault(line: &str) -> Option<String> {
+    let Some(rest) = line.strip_prefix("Lessons:") else {
+        return Some("it does not start Lessons:".to_string());
+    };
+    let rest = rest.trim();
+    if matches!(rest, "none matched" | "none matched (no index)") {
+        return None;
+    }
+    let (mut depth, mut from, mut parts) = (0usize, 0, Vec::new());
+    for (at, c) in rest.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ';' if depth == 0 => {
+                parts.push(&rest[from..at]);
+                from = at + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&rest[from..]);
+    // One `;` after the last entry is let through.
+    if parts.len() > 1 && parts.last().is_some_and(|p| p.trim().is_empty()) {
+        parts.pop();
+    }
+    parts
+        .into_iter()
+        .map(str::trim)
+        .find_map(|p| lesson_fault(p).map(|why| format!("in the entry {p:?}, {why}")))
+}
+
+/// What one entry of `lessons` is wrong in, or `None`.
+fn lesson_fault(entry: &str) -> Option<&'static str> {
+    let word = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    };
+    let Some((note, rest)) = entry.split_once(" (") else {
+        return Some("there is no `(<source>)` after the note");
+    };
+    let (name, id) = note
+        .split_once('#')
+        .map_or((note, None), |(n, i)| (n, Some(i)));
+    let kebab = name.split('-').all(|w| {
+        !w.is_empty()
+            && w.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    });
+    if !kebab {
+        return Some("the note is not a note's name (kebab-case, no folder, no .md)");
+    }
+    if id.is_some_and(|i| !word(i)) {
+        return Some("what follows # is not one entry id");
+    }
+    let Some((source, outcome)) = rest.split_once("): ") else {
+        return Some("there is no `: ` and outcome after `(<source>)`");
+    };
+    if !["index", "brief", "rule", "role"].contains(&source) {
+        return Some("the source is not index, brief, rule or role");
+    }
+    let reason = |lead: &str| {
+        outcome
+            .strip_prefix(lead)
+            .and_then(|r| r.strip_suffix(')'))
+            .is_some_and(|r| !r.trim().is_empty())
+    };
+    if outcome == "used" || reason("not applicable (") || reason("wrong (") {
+        return None;
+    }
+    Some("the outcome is not `used`, `not applicable (<why>)` or `wrong (<fact>)`")
+}
+
+/// What the follow-ups of a report text say.
+#[derive(Default)]
+struct FollowUps<'a> {
+    /// The text proposes at least one.
+    any: bool,
+    /// The first that says neither `now` nor `backlog`.
+    unmarked: Option<&'a str>,
+}
+
+impl<'a> FollowUps<'a> {
+    fn add(&mut self, line: &'a str, marked: bool) {
+        self.any = true;
+        if !marked && self.unmarked.is_none() {
+            self.unmarked = Some(line.trim());
+        }
+    }
+}
+
+/// Whether `s` says there is none: the word alone, with no more than punctuation after it.
+fn says_none(s: &str) -> bool {
+    s.to_ascii_lowercase()
+        .strip_prefix("none")
+        .is_some_and(|r| {
+            r.trim_matches([' ', '.', ',', ':', ';', ')', '*', '_'])
+                .is_empty()
+        })
+}
+
+/// The words of `line` after its list marker, heading marks and emphasis, and whether it is a
+/// list item.
+fn bare_line(line: &str) -> (&str, bool) {
+    let mut s = line.trim_start();
+    let mut item = false;
+    if let Some(r) = ["- ", "* ", "+ "].iter().find_map(|m| s.strip_prefix(m)) {
+        (s, item) = (r, true);
+    } else {
+        let r = s.trim_start_matches(|c: char| c.is_ascii_digit());
+        if r.len() < s.len()
+            && let Some(r) = r.strip_prefix(". ").or_else(|| r.strip_prefix(") "))
+        {
+            (s, item) = (r, true);
+        }
+    }
+    (
+        s.trim_start_matches(['#', '*', '_', '`', '[', '(', ' ']),
+        item,
+    )
+}
+
+/// Whether `s` starts with the mark `now` or `backlog`, as a word of its own.
+fn follow_up_mark(s: &str) -> bool {
+    let s = s.trim_start_matches([':', '*', '_', '`', '[', '(', ')', ']', '-', ' ', ',']);
+    ["now", "backlog"].iter().any(|m| {
+        s.get(..m.len()).is_some_and(|w| w.eq_ignore_ascii_case(m))
+            && !s[m.len()..].starts_with(|c: char| c.is_alphanumeric())
+    })
+}
+
+/// What follows the follow-up label `bare` starts with, or `None` when it starts with none.
+fn follow_up_label(bare: &str) -> Option<&str> {
+    let lower = bare.to_ascii_lowercase();
+    let at = if lower.starts_with("proposed ") { 9 } else { 0 };
+    let word = ["follow-up", "followup", "follow up"]
+        .iter()
+        .find(|w| lower[at..].starts_with(**w))?;
+    let mut end = at + word.len();
+    if lower[end..].starts_with('s') {
+        end += 1;
+    }
+    let rest = &bare[end..];
+    // `Follow-up of #N` is the line of an Issue's text that names its parent.
+    let next = rest.trim_start().to_ascii_lowercase();
+    (!rest.starts_with(|c: char| c.is_alphanumeric()) && !next.starts_with("of #")).then_some(rest)
+}
+
+/// Read `text` for follow-ups, outside fenced code. A follow-up is a line that starts with
+/// `Follow-up` (or `Follow-ups`, `Followup`, `Follow up`, also after `Proposed `); a label with
+/// nothing after it, or ending `:` with no mark, is a heading, and each list item under it is a
+/// follow-up, however the list is indented; an item indented further than the list's own is a
+/// detail of one. Its mark is the first word after the label (a number of the label aside, or
+/// after its colon), or of the item. A heading with no list under it is itself a follow-up with no
+/// mark when it says more than the label and a count, or has prose under it that does not say
+/// there is none.
+fn follow_ups(text: &str) -> FollowUps<'_> {
+    let mut found = FollowUps::default();
+    let mut under = false;
+    // The indentation of the items of the list under the last heading.
+    let mut margin = usize::MAX;
+    // The heading under which nothing is read yet, and whether it says more than the label.
+    let mut open: Option<(&str, bool)> = None;
+    let lines: Vec<&str> = text.lines().collect();
+    let mut at = 0;
+    while at < lines.len() {
+        let line = lines[at];
+        // A block of code is not read. A fence that never closes hides nothing, and a line of
+        // inline code is no backtick fence.
+        if let Some((info, Some(end))) = fence_at(&lines, at)
+            && !(line.trim_start().starts_with('`') && info.contains('`'))
+        {
+            at = end + 1;
+            continue;
+        }
+        at += 1;
+        let (words, item) = bare_line(line);
+        if let Some(rest) = follow_up_label(words) {
+            // A list item under a heading is what the heading introduces.
+            if let Some((head, true)) = open.take()
+                && !item
+            {
+                found.add(head, false);
+            }
+            // `Follow-up 2 (now): ...`, `Follow-ups (2):`.
+            let rest = rest
+                .trim_start()
+                .trim_start_matches(|c: char| c.is_ascii_digit() || c == '#' || c == '.');
+            let tail = rest
+                .trim_matches([':', '*', '_', '.', ' '])
+                .to_ascii_lowercase();
+            let count = tail
+                .trim_matches(['(', ')'])
+                .chars()
+                .all(|c| c.is_ascii_digit());
+            // In a list under a heading, such a line is an item of it, not a heading of its own,
+            // and it does not end the list.
+            let indent = line.len() - line.trim_start().len();
+            let listed = under && item && indent <= margin;
+            if listed {
+                (margin, open) = (indent, None);
+            }
+            if says_none(&tail) {
+            } else if !listed
+                && (count || (rest.trim_end().ends_with(':') && !follow_up_mark(rest)))
+            {
+                (under, margin) = (true, usize::MAX);
+                open = Some((line, !count));
+            } else {
+                let after = rest.split_once(':').map(|(_, a)| a);
+                found.add(
+                    line,
+                    follow_up_mark(rest) || after.is_some_and(follow_up_mark),
+                );
+            }
+        } else if under {
+            let indent = line.len() - line.trim_start().len();
+            if item && indent <= margin {
+                margin = indent;
+                open = None;
+                if !says_none(words) {
+                    found.add(line, follow_up_mark(words));
+                }
+            } else if !item && words.chars().any(char::is_alphanumeric) {
+                let heading = line.trim_start().starts_with('#');
+                if let Some((head, worded)) = open.take()
+                    && !says_none(words)
+                    && (worded || !heading)
+                {
+                    found.add(head, false);
+                }
+                under = indent > 0;
+            }
+        }
+    }
+    if let Some((head, true)) = open {
+        found.add(head, false);
+    }
+    found
+}
+
 /// Save what a done report handed over, through `note`: the lines to end its body with, and
 /// whether every save held. Each file saved is put in `undo`, for the door to remove when the
 /// report does not stand.
@@ -4827,6 +5223,7 @@ fn report_saving(
         return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
     }
     let handed = handed(args, role, state, text)?;
+    let follow_up = role == Role::Worker && report_shape(w, task, state, text, &handed)?;
     // Issue 1908: a done report at a head whose latest CI failed is refused before it is stored.
     if state == "done"
         && role == Role::Worker
@@ -4973,6 +5370,10 @@ fn report_saving(
                 .all(|k| args.get(*k).is_none_or(Value::is_null))
         {
             payload["fast_forward_only"] = json!(true);
+        }
+        // Issue 2007: a later `nothing_open` of the task is refused, and no landing closes it.
+        if follow_up {
+            payload["follow_up"] = json!(true);
         }
         // Absent is not declared (Issue 1557): a note that could not be saved withdraws it, so
         // the secretary closes the task and saves it.
@@ -15455,7 +15856,116 @@ fn tool(v: Verb) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONTEXT_PARTS, Verb, curator_at_work, dispatch_issue, json, save_note, tool};
+    use super::{
+        CONTEXT_PARTS, Verb, curator_at_work, dispatch_issue, follow_ups, json, save_note, tool,
+    };
+
+    /// Issue 2007, diff review round 1: an item under a follow-ups heading is one also when the
+    /// list is indented or uses `+`; one indented further than the list's items is a detail.
+    #[test]
+    fn a_follow_up_list_is_read_however_it_is_indented() {
+        for text in [
+            "Follow-ups:\n  - widen the check",
+            "- Follow-ups:\n    - widen the check",
+            "Follow-ups:\n+ widen the check",
+            "Follow-ups:\n    - now: one thing\n  - widen the check",
+        ] {
+            let found = follow_ups(text);
+            assert!(found.any && found.unmarked.is_some(), "{text}");
+        }
+        for text in [
+            "Follow-ups:\n  - now: one thing\n    - seen in this run\n  - backlog: another",
+            "Follow-ups:\n+ now: one thing\n  continued here",
+        ] {
+            let found = follow_ups(text);
+            assert!(found.any && found.unmarked.is_none(), "{text}");
+        }
+    }
+
+    /// Issue 2007, diff review round 2: a follow-up quoted in a code block is none, whatever the
+    /// block's fence; a fence that never closes hides nothing.
+    #[test]
+    fn a_follow_up_in_a_code_block_is_not_read() {
+        for text in [
+            "```\nFollow-up: quoted\n```",
+            "~~~\nFollow-up: quoted\n~~~",
+            "````md\n```\nFollow-up: quoted\n```\n````",
+            "~~~\n```\nFollow-up: quoted\n~~~",
+        ] {
+            assert!(!follow_ups(text).any, "{text}");
+        }
+        for text in [
+            "```\nFollow-up: never closed",
+            "````\n```\nFollow-up: the fence is longer than the line after it",
+            "~~~\nquoted\n~~~\nFollow-up: after the block",
+            "```a``` is the fence\nFollow-up: not in a block\n```\n```",
+        ] {
+            assert!(follow_ups(text).unmarked.is_some(), "{text}");
+        }
+    }
+
+    /// Issue 2007, diff review round 3: a follow-ups heading with no list under it is not passed
+    /// over when it says more than its label, or has prose under it.
+    #[test]
+    fn a_follow_up_heading_without_a_list_is_not_passed_over() {
+        for text in [
+            "Follow-up: investigate the failing cases:",
+            "Follow-up: investigate the failing cases:\n\nThe two that time out.",
+            "Follow-up: check it:\n## Known limits",
+            "Follow-up: check it:\nFollow-ups: none",
+            "Follow-ups:\nwiden the check",
+            "Follow-ups:\n  widen the check",
+            "## Follow-ups\n\nThe door should also check it.",
+        ] {
+            assert!(follow_ups(text).unmarked.is_some(), "{text}");
+        }
+        for text in [
+            "Follow-ups:",
+            "## Follow-ups\n\n## Known limits\n\nThe check is of the text alone.",
+            "## Follow-ups\n\nNone.",
+            "Follow-ups:\n(none)",
+            "Follow-ups for later:\nnone",
+        ] {
+            assert!(!follow_ups(text).any, "{text}");
+        }
+    }
+
+    /// Issue 2007, diff review round 4: a line that repeats the label does not end the list it
+    /// stands in, and an item of a list is an item whatever it starts and ends with.
+    #[test]
+    fn a_labelled_item_does_not_end_the_list_it_stands_in() {
+        for text in [
+            "Follow-ups:\n- Follow-up (now): fix A\n- fix B",
+            "Follow-ups:\n- Follow-ups: none\n- fix B",
+            "Follow-ups:\nFollow-up (now): fix A\n- fix B",
+            "Follow-ups:\n- Follow-up: investigate the cases:\n- now: fix B",
+        ] {
+            assert!(follow_ups(text).unmarked.is_some(), "{text}");
+        }
+        let marked = follow_ups("Follow-ups:\n- Follow-up (now): fix A\n- backlog: fix B");
+        assert!(marked.any && marked.unmarked.is_none());
+    }
+
+    /// Issue 2007, diff review round 6: only the word `none` alone says there is none; a sentence
+    /// that starts with it proposes what it says.
+    #[test]
+    fn a_sentence_that_starts_with_none_is_a_follow_up() {
+        for text in [
+            "Follow-up: none of the timeout paths are covered; add regression tests.",
+            "Follow-ups: none, except the timeout path",
+            "Follow-ups:\nnone of the paths are covered",
+            "Follow-ups:\n- none of the paths are covered",
+        ] {
+            assert!(follow_ups(text).unmarked.is_some(), "{text}");
+        }
+        for text in [
+            "Follow-ups: none",
+            "**Follow-ups:** None.",
+            "Follow-ups:\n- none",
+        ] {
+            assert!(!follow_ups(text).any, "{text}");
+        }
+    }
 
     /// Issue 1977: a longer fence is read as a fence, a tilde fence hides its lines, and the column
     /// of an indented line counts its indentation.

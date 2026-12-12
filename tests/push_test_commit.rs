@@ -64,6 +64,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 fn root() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {
+        common::makibad::process_knowledge();
         let root = std::fs::canonicalize(tempfile::tempdir().unwrap().keep()).unwrap();
         let repo = root.join("repos/p");
         std::fs::create_dir_all(&repo).unwrap();
@@ -290,11 +291,12 @@ impl Org {
 
     /// The worker's report `state` (`done`), through the door.
     fn report(&self, state: &str) {
-        let r = self.call(
-            &self.worker,
-            "report",
-            json!({"state": state, "task": self.task, "text": format!("{state} report")}),
-        );
+        let mut args =
+            json!({"state": state, "task": self.task, "text": format!("{state} report")});
+        if state == "done" {
+            args["lessons"] = json!("Lessons: none matched");
+        }
+        let r = self.call(&self.worker, "report", args);
         assert!(r.is_ok(), "report {state}: {r:?}");
     }
 

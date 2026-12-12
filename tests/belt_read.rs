@@ -75,6 +75,7 @@ static INIT: Once = Once::new();
 /// workplaces. Each test uses a project of its own in it.
 fn init() -> PathBuf {
     INIT.call_once(|| {
+        makibad::process_knowledge();
         let home = HOME.get_or_init(|| tempfile::tempdir().unwrap());
         let root = std::fs::canonicalize(home.path()).unwrap();
         let script = root.join("gh");
@@ -323,11 +324,11 @@ impl Org {
     /// The worker of `task` reports `state` with `text`.
     fn report(&self, task: &str, state: &str, text: &str) {
         let worker = self.worker(task);
-        self.call(
-            &worker,
-            "report",
-            json!({"state": state, "task": task, "text": text}),
-        );
+        let mut args = json!({"state": state, "task": task, "text": text});
+        if state == "done" {
+            args["lessons"] = json!("Lessons: none matched");
+        }
+        self.call(&worker, "report", args);
     }
 
     /// The secretary records the pull request `pr` of `task`.
