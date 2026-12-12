@@ -282,6 +282,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.form",
     "$.generation",
     "$.head",
+    "$.head_covered",
     "$.head_oid",
     "$.ask_act",
     "$.ask_kind",
