@@ -21,8 +21,8 @@
 //! fail; one that no longer fails says its mark is to be dropped:
 //! - #2034: a `TOOLS` entry that is itself a link reopens its target folder;
 //! - #2044 (#1996 slice C): a credential-named file inside a `TOOLS` entry;
-//! - #2055: a credential-named file inside a folder the review reader or the acceptance run is
-//!   given, or a toolchain folder that is a link to one.
+//! - #2055: a credential-named file inside a folder the acceptance run is given, or a toolchain
+//!   folder that is a link to one.
 //!
 //! The acceptance part's organization is that of tests/push_acceptance_local_2001.rs: makibad runs
 //! in this process with the stand-in base, `gh` is a stand-in, and `HOME` is a fixture home of this
@@ -455,9 +455,9 @@ fn the_review_readers_mounts_reach_no_credential_place() {
     }
 }
 
-/// #2055: a reader installed by cargo in `~/.cargo/bin` is given `~/.cargo` whole.
+/// #2055: a reader installed by cargo in `~/.cargo/bin` is given `~/.cargo` with its credential-named files masked.
 #[test]
-fn known_2055_a_reader_in_cargo_bin_is_given_the_cargo_folder() {
+fn a_reader_in_cargo_bin_is_given_the_cargo_folder_masked() {
     let system = system();
     let home = new_dir();
     touch(&home.join(".cargo/bin/codex"));
@@ -468,14 +468,14 @@ fn known_2055_a_reader_in_cargo_bin_is_given_the_cargo_folder() {
         "the review reader's mounts",
         &home,
         |p| shows(&a, p),
-        &[(".cargo/credentials.toml", "#2055")],
+        &[],
         &a,
     );
 }
 
-/// #2055: a reader's own folder is given with a credential-named file inside it.
+/// #2055: a reader's own folder is given with the credential-named file inside it masked.
 #[test]
-fn known_2055_a_readers_folder_is_given_with_a_credential_inside() {
+fn a_readers_folder_is_given_with_a_credential_inside_masked() {
     let system = system();
     let home = new_dir();
     touch(&home.join("opt/codex/codex"));
@@ -487,7 +487,7 @@ fn known_2055_a_readers_folder_is_given_with_a_credential_inside() {
         "the review reader's mounts",
         &home,
         |p| shows(&a, p),
-        &[("opt/codex/.npmrc", "#2055")],
+        &[],
         &a,
     );
 }
