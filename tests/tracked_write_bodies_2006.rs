@@ -139,6 +139,15 @@ fn shell_bodies_stdin_feeds_and_verbose_flags_cannot_write_a_tracked_file() {
         // folder.
         "cd src && python3 -c 'open(\"a b.rs\", \"w\")'",
         "cd src; perl -e 'open(F, \">a b.rs\")'",
+        // Refused whole: inline code in any option cluster holding a tracked path or base
+        // name, whatever the options and the folder.
+        "perl -le 'open(F, \">src/a.rs\")'",
+        "perl -0e 'open(F, \">src/a.rs\")'",
+        "perl -l -0777 -ne 'print' -i src/a.rs",
+        "php -r 'file_put_contents(\"src/a.rs\", \"x\");'",
+        "python3 -Bc 'open(\"a.rs\", \"w\")'",
+        // Many chained cds: their relative writes still count.
+        "cd . && cd . && cd . && cd . && cd . && cd . && cd . && cd . && echo x > src/a.rs",
         // -v is verbose execution in a shell, Python and Ruby, which then read standard input.
         "printf 'echo x > src/a.rs\\n' | bash -v",
         "printf 'echo x > src/a.rs\\n' | sh -v",
@@ -172,6 +181,10 @@ fn reads_in_a_body_and_version_questions_pass() {
         "ruby -e 0 -e 'puts 1'",
         "perl -CSD -e 'print 1'",
         "cd src && python3 -c 'print(1)'",
+        "perl -le 'print 1'",
+        // Chained cds are read in bounded time (the hook's watchdog refuses after 20 s).
+        "cd . && cd . && cd . && cd . && cd . && cd . && cd . && cd . && echo x > $TMPDIR/y",
+        "cd src && cd .. && cd src && cd .. && cd src && cd .. && cd src && cd .. && cd src && cd .. && ls",
         "echo $TMPDIR && bash -c 'ls'",
         "HOME=/x git status",
         "node -r ./helper.js -e 'console.log(1)'",

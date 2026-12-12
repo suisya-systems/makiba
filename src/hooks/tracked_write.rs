@@ -39,6 +39,10 @@ const LINE: crate::lines::Id = crate::lines::S_27;
 /// How deep shell bodies are read again.
 const DEPTH: usize = 3;
 
+/// How many folders a line's relative paths may be read in before its folder counts as
+/// unreadable (each relative `cd` may double them).
+const MAX_CWDS: usize = 16;
+
 /// How long the hook waits for git's list of tracked files.
 const GIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -306,6 +310,13 @@ impl Ctx {
                 Reading::Unreadable => return None,
             };
             out.extend(joined);
+            // Each relative cd may double the candidates: they are kept unique as they grow,
+            // and past a cap the line's folder counts as unreadable.
+            out.sort();
+            out.dedup();
+            if out.len() > MAX_CWDS {
+                return None;
+            }
         }
         out.sort();
         out.dedup();
@@ -503,6 +514,15 @@ impl Ctx {
                 self.code(line, &text, &shown)?;
             }
         }
+        // Inline interpreter code in any option cluster is refused whole when any of the
+        // command's words holds a tracked file's path or base name, whatever the options and
+        // the folder.
+        if inline_marked(p, rest) {
+            let words: Vec<&str> = rest.iter().map(|w| w.value.as_str()).collect();
+            if let Some(rel) = self.holds_tracked_name(&words.join(" "))? {
+                return Err(code_refusal(&shown, &rel));
+            }
+        }
         if let Some(lang) = interpreter(p) {
             let (code, source) = inline_code(lang, rest);
             // An interpreter that changes folder before its inline code (ruby's -C, any
@@ -628,6 +648,21 @@ impl Ctx {
         .at("apply"))
     }
 
+    /// The tracked file whose path or base name `text` holds anywhere, as a substring.
+    fn holds_tracked_name(&self, text: &str) -> Result<Option<String>, Refusal> {
+        let t = self.tracked()?;
+        Ok(t.files
+            .iter()
+            .find(|f| {
+                text.contains(f.as_str())
+                    || Path::new(f.as_str())
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| text.contains(n))
+            })
+            .cloned())
+    }
+
     /// Rule 8: inline code that names a tracked file (or the missing keep folder).
     fn code(&self, line: &Line, code: &str, shown: &str) -> Result<(), Refusal> {
         let tokens: Vec<&str> = code
@@ -644,22 +679,10 @@ impl Ctx {
         if !bound_only(line.text, "HOME") && (code.contains('~') || code.contains("HOME")) {
             return Err(unreadable(shown, "inline code on a line that binds HOME"));
         }
-        let t = self.tracked()?;
-        // A tracked path anywhere in the code (with spaces or any other character in it).
-        if let Some(rel) = t.files.iter().find(|f| code.contains(f.as_str())) {
-            return Err(code_refusal(shown, rel));
-        }
-        // On a line that changes folder (or whose folder cannot be read), a relative path in
-        // the code may name a tracked file by any tail: its base name anywhere is refused.
-        if line.cwds.as_deref() != Some(std::slice::from_ref(&self.cwd))
-            && let Some(rel) = t.files.iter().find(|f| {
-                Path::new(f.as_str())
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| code.contains(n))
-            })
-        {
-            return Err(code_refusal(shown, rel));
+        // A tracked path or base name anywhere in the code (spaces or any other character in
+        // it, from any folder).
+        if let Some(rel) = self.holds_tracked_name(code)? {
+            return Err(code_refusal(shown, &rel));
         }
         for tok in &tokens {
             let w = text_word(tok);
@@ -669,14 +692,6 @@ impl Ctx {
                         return Err(code_refusal(shown, &rel));
                     }
                 }
-            }
-            let tok = tok.trim_start_matches("./");
-            if let Some(rel) = t
-                .files
-                .iter()
-                .find(|f| tok == f.as_str() || tok.ends_with(&format!("/{f}")))
-            {
-                return Err(code_refusal(shown, rel));
             }
         }
         Ok(())
@@ -1208,6 +1223,35 @@ fn inline_code(lang: Lang, rest: &[Word]) -> (Vec<String>, Source<'_>) {
         }
     };
     (code, source)
+}
+
+/// True when program `p` is an interpreter given inline code: any short option cluster of
+/// `rest` holds one of its code letters (python `c`; node `e`, `p`; perl `e`, `E`; ruby `e`;
+/// php `r`; lua `e`), wherever the letter stands in the cluster and wherever the cluster stands,
+/// or node's `--eval`/`--print` is given.
+fn inline_marked(p: &str, rest: &[Word]) -> bool {
+    let b = words::base(p);
+    let b = b.strip_suffix(".exe").unwrap_or(&b);
+    let letters: &[char] = match interpreter(p) {
+        Some(Lang::Python) => &['c'],
+        Some(Lang::Node) => &['e', 'p'],
+        Some(Lang::Perl) => &['e', 'E'],
+        Some(Lang::Ruby) => &['e'],
+        None if b.starts_with("php") => &['r'],
+        None if b.starts_with("lua") || b == "luajit" => &['e'],
+        None => return false,
+    };
+    rest.iter().any(|w| {
+        let v = w.value.as_str();
+        if let Some(long) = v.strip_prefix("--") {
+            return interpreter(p) == Some(Lang::Node)
+                && ["eval", "print"]
+                    .iter()
+                    .any(|n| long == *n || long.starts_with(&format!("{n}=")));
+        }
+        v.strip_prefix('-')
+            .is_some_and(|s| s.chars().any(|c| letters.contains(&c)))
+    })
 }
 
 /// The code of every word of `rest` spelled as a node or ruby code option (`-e`, a cluster
