@@ -23,8 +23,11 @@
 //! push's refusals.
 
 use serde_json::{Value, json};
+use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 /// The file of the list in makibad's hooks folder.
 pub const FILE: &str = "private-strings";
@@ -128,15 +131,74 @@ pub fn derive(
     out
 }
 
+/// How long `git` or `uname` may take, and how long what it started may hold its output after it.
+const RUN_TIMEOUT: Duration = Duration::from_secs(5);
+const OUTPUT_GRACE: Duration = Duration::from_millis(500);
+
+/// `program`'s exit and stdout, never waited for without an end (Issue 2049: the door reads the
+/// list while a request holds its lock). It runs in a process group of its own: past
+/// `RUN_TIMEOUT`, or when something it started still holds its output `OUTPUT_GRACE` after it
+/// exited, the group is ended.
+fn bounded(program: &str, args: &[&str]) -> Result<(ExitStatus, Vec<u8>), String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("cannot run {program}: {e}"))?;
+    let group = -(child.id() as i32);
+    let end_group = || {
+        // SAFETY: a signal to the group of a child this function started.
+        unsafe { libc::kill(group, libc::SIGKILL) };
+    };
+    let mut pipe = child.stdout.take().expect("stdout is piped");
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        pipe.read_to_end(&mut out).map(|_| out)
+    });
+    let deadline = Instant::now() + RUN_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            waited => {
+                end_group();
+                let _ = child.wait();
+                return Err(match waited {
+                    Err(e) => format!("cannot wait for {program}: {e}"),
+                    Ok(_) => format!("{program} timed out"),
+                });
+            }
+        }
+    };
+    for end in [true, false] {
+        let until = Instant::now() + OUTPUT_GRACE;
+        while !reader.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if reader.is_finished() {
+            break;
+        }
+        if end {
+            end_group();
+        }
+    }
+    if !reader.is_finished() {
+        return Err(format!("the output of {program} was not closed"));
+    }
+    match reader.join() {
+        Ok(Ok(out)) => Ok((status, out)),
+        _ => Err(format!("cannot read the output of {program}")),
+    }
+}
+
 /// git's global value of `key`, include directives followed; `None` when it is unset.
 fn global_git(key: &str) -> Result<Option<String>, String> {
-    let out = Command::new("git")
-        .args(["config", "--global", "--includes", "--get", key])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("cannot run git config: {e}"))?;
-    match out.status.code() {
-        Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned())),
+    let (status, stdout) = bounded("git", &["config", "--global", "--includes", "--get", key])?;
+    match status.code() {
+        Some(0) => Ok(Some(String::from_utf8_lossy(&stdout).into_owned())),
         Some(1) => Ok(None),
         code => Err(format!(
             "git config --global --get {key} failed (exit {})",
@@ -150,15 +212,10 @@ fn host_name() -> Option<String> {
     if let Ok(name) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
         return Some(name);
     }
-    let out = Command::new("uname")
-        .arg("-n")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    out.status
+    let (status, stdout) = bounded("uname", &["-n"]).ok()?;
+    status
         .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        .then(|| String::from_utf8_lossy(&stdout).into_owned())
 }
 
 /// The list as makibad sees its own machine: `HOME`, git's global identity, the host name.
@@ -437,6 +494,21 @@ mod tests {
         std::fs::write(&blocked, "").unwrap();
         let unmade = write(&blocked.join("hooks"), &[]).unwrap_err();
         assert!(!unmade.contains(&blocked.display().to_string()), "{unmade}");
+    }
+
+    /// Issue 2049: what a program started may hold its output open: the program's own output
+    /// is still read, and nothing waits for the other's end (a minute here).
+    #[test]
+    fn a_held_output_does_not_hold_the_read() {
+        let started = Instant::now();
+        let (status, out) = bounded("sh", &["-c", "echo name; sleep 60 & exit 0"]).unwrap();
+        assert!(status.success());
+        assert_eq!(out, b"name\n");
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     /// Diff review round 1: the host name is found where there is no `/proc` too (macOS), by
