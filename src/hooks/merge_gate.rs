@@ -39,6 +39,12 @@
 //! `run_in_background`. After them it runs `gh_body::check` (Issue 2012, steps S-26 and S-13): the
 //! title and body of `gh issue create`, `gh pr create` and `gh pr edit` keep the skills' form and
 //! the project's artifact language.
+//!
+//! Every refusal of these checks shows no string makibad knows to be private to the person's
+//! machine (Issue 2082): when the secretary's launch named makibad's state folder, the list is read
+//! there (`gh_body::hooks_dir`) on a refusal, gh call or not, and the command, the reason and the
+//! words refused on go through `gh_body::redact_shown`. A list that cannot be read fails closed:
+//! the refusal stands under its line and shows no word of the command, saying why.
 
 use super::deny_push;
 use super::shell;
@@ -51,6 +57,11 @@ const VERB: &str = "a merge or an enqueue goes through makibad: call mcp__makiba
 const LINE: crate::lines::Id = crate::lines::L_K9;
 
 pub fn check(payload: &Value) -> Result<(), super::Refusal> {
+    checked(payload).map_err(redacted)
+}
+
+/// The checks, in order; a refusal as the check wrote it.
+fn checked(payload: &Value) -> Result<(), super::Refusal> {
     if super::field(payload, "/tool_name") != "Bash" {
         return Ok(());
     }
@@ -59,6 +70,35 @@ pub fn check(payload: &Value) -> Result<(), super::Refusal> {
     parse(&command)
         .map_err(|why| super::Refusal::new(LINE, command.trim(), why).at("gh pr merge"))?;
     super::gh_body::check(payload)
+}
+
+/// What a refusal shows in place of the command when the list cannot be read.
+const WITHHELD: &str = "the command (withheld)";
+
+/// `r` with no known private string shown: unchanged when no state folder was named, redacted
+/// with the list, and with every word of the command withheld when the list cannot be read. It
+/// keeps the line and is a refusal still.
+fn redacted(r: super::Refusal) -> super::Refusal {
+    let Some(dir) = super::gh_body::hooks_dir() else {
+        return r;
+    };
+    match super::private_strings::read(&dir) {
+        Ok(list) => super::Refusal {
+            line: r.line,
+            matched: super::gh_body::redact_shown(&r.matched, &list),
+            reason: super::gh_body::redact_shown(&r.reason, &list),
+            key: r.key.map(|k| super::gh_body::redact_shown(&k, &list)),
+        },
+        // The error names no path and quotes no value (`private_strings`).
+        Err(e) => super::Refusal {
+            line: r.line,
+            matched: WITHHELD.into(),
+            reason: format!(
+                "the words of this refusal are withheld: the list of strings known to be private to the person's machine cannot be read ({e}); the refusal stands, and makibad writes the list at its start"
+            ),
+            key: None,
+        },
+    }
 }
 
 /// `Ok` for a command that cannot land or enqueue; the reason for one the hook refuses.
