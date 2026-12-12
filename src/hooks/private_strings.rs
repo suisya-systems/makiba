@@ -10,6 +10,10 @@
 //! Strict forms only: exact byte matches of the values as derived, nothing guessed. A value
 //! shorter than `MIN_LEN` bytes, and a host named `localhost` or `localhost.localdomain`, is left
 //! out, since it would match ordinary text.
+//!
+//! No error of this module names a path or quotes git's own words: the hooks folder may lie under
+//! the home folder, and git's errors name the config files it read, while these errors reach the
+//! push's refusals.
 
 use serde_json::{Value, json};
 use std::path::Path;
@@ -113,11 +117,27 @@ fn global_git(key: &str) -> Result<Option<String>, String> {
     match out.status.code() {
         Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned())),
         Some(1) => Ok(None),
-        _ => Err(format!(
-            "git config --global --get {key} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+        code => Err(format!(
+            "git config --global --get {key} failed (exit {})",
+            code.map_or("by a signal".to_string(), |c| c.to_string())
         )),
     }
+}
+
+/// The host name: Linux's `/proc/sys/kernel/hostname`, else `uname -n` (macOS has no `/proc`).
+fn host_name() -> Option<String> {
+    if let Ok(name) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+        return Some(name);
+    }
+    let out = Command::new("uname")
+        .arg("-n")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// The list as makibad sees its own machine: `HOME`, git's global identity, the host name.
@@ -125,7 +145,7 @@ pub fn derive_here() -> Result<Vec<Known>, String> {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let name = global_git("user.name")?;
     let email = global_git("user.email")?;
-    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").ok();
+    let host = host_name();
     Ok(derive(home.as_deref(), name, email, host))
 }
 
@@ -134,7 +154,7 @@ pub fn derive_here() -> Result<Vec<Known>, String> {
 pub fn write(dir: &Path, list: &[Known]) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    std::fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot make the hooks folder: {e}"))?;
     let strings: Vec<Value> = list
         .iter()
         .map(|k| json!({"kind": k.kind.key(), "value": k.value}))
@@ -150,19 +170,20 @@ pub fn write(dir: &Path, list: &[Known]) -> Result<(), String> {
         .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()));
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("cannot write {}: {e}", tmp.display()));
+        return Err(format!("cannot write the list in the hooks folder: {e}"));
     }
     std::fs::rename(&tmp, dir.join(FILE)).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        format!("cannot put the list in place in {}: {e}", dir.display())
+        format!("cannot put the list in place in the hooks folder: {e}")
     })
 }
 
 /// The list in `dir`. An absent or unreadable file, or one that is not the list, is an error.
 pub fn read(dir: &Path) -> Result<Vec<Known>, String> {
     let path = dir.join(FILE);
-    let text = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let bad = || format!("{} is not a list of known private strings", path.display());
+    let text =
+        std::fs::read(&path).map_err(|e| format!("cannot read {FILE} in the hooks folder: {e}"))?;
+    let bad = || format!("{FILE} in the hooks folder is not a list of known private strings");
     let v: Value = serde_json::from_slice(&text).map_err(|_| bad())?;
     let items = v.get("strings").and_then(Value::as_array).ok_or_else(bad)?;
     items
@@ -336,5 +357,33 @@ mod tests {
         )
         .unwrap();
         assert!(read(dir.path()).is_err());
+    }
+
+    /// Diff review round 1: the hooks folder may lie under the home folder, and these errors
+    /// reach the push's refusals, so none names the folder.
+    #[test]
+    fn no_error_names_the_hooks_folder() {
+        let top = tempfile::tempdir().unwrap();
+        let dir = top.path().join("home-standin-folder");
+        let shown = dir.display().to_string();
+        let absent = read(&dir).unwrap_err();
+        assert!(!absent.contains(&shown), "{absent}");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(FILE), "not json").unwrap();
+        let bad = read(&dir).unwrap_err();
+        assert!(!bad.contains(&shown), "{bad}");
+        // A file where the folder should be: the folder cannot be made.
+        let blocked = top.path().join("a-file-standin");
+        std::fs::write(&blocked, "").unwrap();
+        let unmade = write(&blocked.join("hooks"), &[]).unwrap_err();
+        assert!(!unmade.contains(&blocked.display().to_string()), "{unmade}");
+    }
+
+    /// Diff review round 1: the host name is found where there is no `/proc` too (macOS), by
+    /// `uname -n`; here it is found at all.
+    #[test]
+    fn the_host_name_is_found() {
+        let name = host_name().expect("a host name");
+        assert!(!name.trim().is_empty());
     }
 }
