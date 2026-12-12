@@ -13,6 +13,9 @@
 //! - A Claude Code without `allowRead` keeps the broad denies alone: its commands cannot read the
 //!   worktree at all (it fails closed). `FLOOR` records the version the lists were read and probed
 //!   on; nothing refuses a launch below it (Issue 1998 raises makiba's own floor).
+//! - A tool link never reopens a credential-named file beyond what `TOOLS` reopens by itself
+//!   (Issue 2025); a credential-named file inside a present `TOOLS` entry (`.cargo/bin`, `.npm`,
+//!   ...) is readable as before (Issue 1996).
 
 use crate::hooks::worker_boundary::resolve;
 use serde_json::Value;
@@ -80,6 +83,56 @@ const LINK_DIRS: [&str; 2] = [".local/bin", "bin"];
 
 /// Folders too wide to reopen for one link's sake: the link's target file alone is.
 const TOO_WIDE: [&str; 5] = ["", ".local", ".local/share", ".local/state", ".config"];
+
+/// The most entries `holds_credential` reads in one folder's tree before it gives up (and answers
+/// that the folder may hold one).
+const WALK_BOUND: usize = 4096;
+
+/// Whether the folder `rel` (relative to home) is one `TOOLS` reopens only in part: a proper
+/// ancestor of a `TOOLS` entry that is not itself one (`.cargo`, `.bun`, ...).
+fn partial(rel: &Path) -> bool {
+    !rel.as_os_str().is_empty()
+        && !TOOLS.iter().any(|t| Path::new(t) == rel)
+        && TOOLS
+            .iter()
+            .any(|t| Path::new(t).starts_with(rel) && Path::new(t) != rel)
+}
+
+/// Whether a file name is one `TOOLS` leaves out because it can hold a registry token.
+fn credential_name(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    name.starts_with("credentials")
+        || name.starts_with(".yarnrc")
+        || [".npmrc", ".bunfig.toml", ".pypirc", ".netrc"].contains(&name.as_ref())
+}
+
+/// Whether the tree at `dir` holds a credential-named entry, links judged by their own name and
+/// not followed. A folder that cannot be read, or a tree of more than `WALK_BOUND` entries, may
+/// hold one: true.
+fn holds_credential(dir: &Path) -> bool {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            return true;
+        };
+        for e in entries {
+            let Ok(e) = e else {
+                return true;
+            };
+            seen += 1;
+            if seen > WALK_BOUND || credential_name(&e.file_name()) {
+                return true;
+            }
+            match e.file_type() {
+                Ok(t) if t.is_dir() => stack.push(e.path()),
+                Ok(_) => {}
+                Err(_) => return true,
+            }
+        }
+    }
+    false
+}
 
 /// Why a Claude Code that printed `text` for `claude --version` is older than `FLOOR`, or cannot
 /// be read; `None` at or above it.
@@ -151,8 +204,9 @@ pub fn expand(spelling: &str, home: &Path, base: &Path) -> PathBuf {
 }
 
 /// The build-tool places of `TOOLS` present under `home`, and the target of each link in
-/// `LINK_DIRS` that lies under `home` (a folder alone; a file's folder, or the file alone when that
-/// folder is too wide), resolved.
+/// `LINK_DIRS` that lies under `home`, resolved: a folder alone, or nothing of it when it is one
+/// `TOOLS` reopens only in part or may hold a credential-named file anywhere in its tree; a file's
+/// folder, or the file alone when that folder is too wide or is such a folder (Issue 2025).
 pub fn tools(home: &Path) -> Vec<PathBuf> {
     let home = resolve(home);
     let mut out: Vec<PathBuf> = Vec::new();
@@ -179,16 +233,23 @@ pub fn tools(home: &Path) -> Vec<PathBuf> {
             if !target.starts_with(&home) || !target.exists() {
                 continue;
             }
-            // A link to a folder reopens that folder, never its siblings.
+            // A link to a folder reopens that folder, never its siblings, and nothing when the
+            // folder is one `TOOLS` reopens only in part or may hold a credential-named file.
             if target.is_dir() {
-                add(target);
+                let rel = target.strip_prefix(&home).unwrap_or(&target);
+                if !partial(rel) && !holds_credential(&target) {
+                    add(target);
+                }
                 continue;
             }
             let Some(parent) = target.parent() else {
                 continue;
             };
             let rel = parent.strip_prefix(&home).unwrap_or(parent);
-            if TOO_WIDE.iter().any(|w| rel == Path::new(w)) {
+            if TOO_WIDE.iter().any(|w| rel == Path::new(w))
+                || partial(rel)
+                || holds_credential(parent)
+            {
                 add(target.clone());
             } else {
                 add(parent.to_path_buf());
