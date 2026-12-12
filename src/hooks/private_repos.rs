@@ -17,7 +17,7 @@
 use super::private_strings::{self, Kind, Known, MIN_LEN};
 use crate::daemon::gh;
 use crate::db::writer::{NewEvent, StateWriter};
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -326,6 +326,62 @@ impl Drop for PrivateRepos {
     }
 }
 
+/// Where the repository at an origin is: for a URL of a host, the host and the whole path on it
+/// (in one letter case on github.com, whose names have none); else the origin itself.
+fn place(url: &str) -> String {
+    let url = url.trim().trim_end_matches('/');
+    let url = url.strip_suffix(".git").unwrap_or(url);
+    let parts = match url.split_once("://") {
+        Some((_, after)) => after.split_once('/'),
+        None => url.split_once(':').filter(|(a, _)| !a.contains('/')),
+    };
+    let Some((authority, path)) = parts else {
+        return url.to_string();
+    };
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = host.to_ascii_lowercase();
+    match host.as_str() {
+        "" => url.to_string(),
+        "github.com" => format!("{host}/{}", path.to_ascii_lowercase()),
+        _ => format!("{host}/{path}"),
+    }
+}
+
+/// `list` as a run of `project` reads it: without the name of its own repository, which it may
+/// write. The name stays where a registered repository somewhere else, on another host or path,
+/// has the same one: written, it would name that one too. Every reader of the list for a run goes
+/// through here.
+pub fn without_own(list: Vec<Known>, c: &Connection, project: &str) -> Vec<Known> {
+    // What cannot be read leaves the run's own name in: the reader is then stricter.
+    let Ok(origins) = origins(c) else {
+        return list;
+    };
+    let Some((_, own)) = origins.iter().find(|(slug, _)| slug == project) else {
+        return list;
+    };
+    let Some(name) = private_strings::owner_name(own) else {
+        return list;
+    };
+    let own = place(own);
+    let shared = origins.iter().any(|(_, url)| {
+        private_strings::owner_name(url).is_some_and(|n| n.eq_ignore_ascii_case(&name))
+            && place(url) != own
+    });
+    if shared {
+        return list;
+    }
+    list.into_iter()
+        .filter(|k| k.kind != Kind::PrivateRepo || !k.value.eq_ignore_ascii_case(&name))
+        .collect()
+}
+
+/// Each project's slug and origin, of those that have one.
+fn origins(c: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
+    c.prepare("SELECT slug, origin_url FROM projects WHERE origin_url IS NOT NULL ORDER BY id")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
+}
+
 /// The newest recorded reading of `repo`: `(ok, private)`.
 fn newest(w: &StateWriter, repo: &str) -> rusqlite::Result<Option<(bool, bool)>> {
     let payload: Option<String> = w
@@ -395,6 +451,35 @@ mod tests {
             rx,
         });
         p.harvest(w);
+    }
+
+    /// Diff review round 3: a run may write its own repository's name, but not where another
+    /// registered repository, on another host or path, has the same `OWNER/NAME`.
+    #[test]
+    fn a_same_named_repository_elsewhere_keeps_the_runs_own_name_listed() {
+        let own = "https://github.com/stand-in/repo-one";
+        let list = vec![Known {
+            kind: Kind::PrivateRepo,
+            value: "stand-in/repo-one".into(),
+        }];
+        let cases = [
+            // The same repository under another slug, spelled another way: still the run's own.
+            ("git@github.com:Stand-In/Repo-One.git", false),
+            ("https://github.com/stand-in/other-repo", false),
+            ("https://git.example.com/stand-in/repo-one", true),
+            ("git@git.example.com:Stand-In/repo-one.git", true),
+            ("https://git.example.com/group/stand-in/repo-one", true),
+            ("/srv/git/stand-in/repo-one", true),
+            ("stand-in/repo-one", true),
+        ];
+        for (other, stays) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+            w.ensure_project("p", None, Some(own)).unwrap();
+            w.ensure_project("q", None, Some(other)).unwrap();
+            let kept = without_own(list.clone(), w.conn(), "p");
+            assert_eq!(!kept.is_empty(), stays, "{other}");
+        }
     }
 
     /// The repositories' names in the list in `dir`.

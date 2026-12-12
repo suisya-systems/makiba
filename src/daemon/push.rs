@@ -41,6 +41,7 @@ use super::serial;
 use crate::db::Result;
 use crate::db::writer::{NewEvent, StateWriter};
 use crate::hooks::git_hook::find;
+use crate::hooks::private_repos;
 use crate::hooks::private_strings::{self, Known, Tally};
 use crate::spec::AGENT_SECRETARY;
 use rusqlite::OptionalExtension;
@@ -2670,17 +2671,7 @@ impl Push {
     ) -> std::result::Result<Vec<Known>, String> {
         self.refreshed.clone()?;
         let list = private_strings::read(&self.places.settings.with_file_name("git-hooks"))?;
-        // An origin that cannot be read leaves the run's own name in: the push is then stricter.
-        let origin: Option<String> = w
-            .conn()
-            .query_row(
-                "SELECT origin_url FROM projects WHERE slug = ?1",
-                [project],
-                |r| r.get(0),
-            )
-            .ok()
-            .flatten();
-        Ok(private_strings::without_repo(list, origin.as_deref()))
+        Ok(private_repos::without_own(list, w.conn(), project))
     }
 
     /// Issue 1575: write what the attempts' threads found, then start a thread for every attempt

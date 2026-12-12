@@ -6,9 +6,9 @@
 //! makibad derives the machine's strings at its start and writes them, with the repositories'
 //! names, to `FILE` in its hooks folder (`<state>/git-hooks`), outside every agent's write
 //! surface; its push reads it there (`read`), leaves out the run's own repository
-//! (`without_repo`) and refuses a commit that raises a known value's count, a commit message or a
-//! branch name holding one (`daemon::push`). A refusal names the kind of string, never its value:
-//! every path or name a refusal shows goes through `redact` first.
+//! (`private_repos::without_own`) and refuses a commit that raises a known value's count, a commit
+//! message or a branch name holding one (`daemon::push`). A refusal names the kind of string,
+//! never its value: every path or name a refusal shows goes through `redact` first.
 //!
 //! Strict forms only, nothing guessed. The machine's strings are exact byte matches of the values
 //! as derived. A repository's name matches in any letter case, as GitHub's names do, and only
@@ -233,16 +233,6 @@ pub fn owner_name(url: &str) -> Option<String> {
     let name = parts.next().filter(|p| !p.is_empty())?;
     let owner = parts.next().filter(|p| !p.is_empty())?;
     Some(format!("{owner}/{name}"))
-}
-
-/// `list` without the name of the repository at `origin_url`: a run may name its own.
-pub fn without_repo(list: Vec<Known>, origin_url: Option<&str>) -> Vec<Known> {
-    let Some(own) = origin_url.and_then(owner_name) else {
-        return list;
-    };
-    list.into_iter()
-        .filter(|k| k.kind != Kind::PrivateRepo || !k.value.eq_ignore_ascii_case(&own))
-        .collect()
 }
 
 /// The non-overlapping occurrences of `value` in `bytes`.
