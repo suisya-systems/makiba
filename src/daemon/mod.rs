@@ -45,6 +45,7 @@ mod prompts;
 pub mod prwatch;
 mod push;
 pub mod range_words;
+pub mod read_extend;
 pub mod ready;
 mod recover;
 mod release;
