@@ -5576,7 +5576,8 @@ fn limit_question(task: &str, finding: &str) -> String {
 
 /// Issue 2045: `Ok` when the pending entry `pending` of the run `run` of `task` is the person's
 /// own yes to `abandon_question` with `reason` as its `why` (the record an accepted limit is read
-/// from), else the refusal: an abandon that is not the person's own close needs it.
+/// from), else the refusal: an abandon that is not the person's own close needs it. A later
+/// answer other than yes to the same question for the run decides over it.
 fn abandon_yes(
     w: &StateWriter,
     task: &str,
@@ -5593,7 +5594,11 @@ fn abandon_yes(
                 "SELECT EXISTS (SELECT 1 FROM pending
                    WHERE id = ?1 AND run_id = ?2 AND kind = 'question' AND status = 'answered'
                      AND answer = 'yes' AND answered_by = ?3 AND question = ?4
-                     AND json_extract(context_json, '$.why') = ?5 AND answered_at IS NOT NULL)",
+                     AND json_extract(context_json, '$.why') = ?5 AND answered_at IS NOT NULL
+                     AND NOT EXISTS (SELECT 1 FROM pending n WHERE n.run_id = ?2
+                                     AND n.kind = 'question' AND n.question = ?4
+                                     AND n.status = 'answered' AND n.id > pending.id
+                                     AND n.answer <> 'yes'))",
                 params![id, run, crate::spec::AGENT_PERSON, question, reason],
                 |r| r.get(0),
             )
