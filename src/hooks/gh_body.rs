@@ -167,6 +167,9 @@ pub struct GhText {
     pub other_sources: Vec<String>,
     /// Why the call does not stand alone (what the hook reads may not be what gh submits).
     pub not_alone: Option<String>,
+    /// The first word of the gh call the shell may pass otherwise than as written (an expansion,
+    /// a glob, braces): it may become an option the reader does not see, `--body` included.
+    pub hidden: Option<String>,
 }
 
 /// Where the reader reads a relative path, and what `$TMPDIR`, `$HOME` and the secretary's
@@ -225,8 +228,9 @@ pub fn texts(command: &str, env: &Env) -> Result<Vec<GhText>, String> {
         .collect())
 }
 
-/// `Ok` when `command` is one simple command whose first word is gh, holding no redirection and
-/// only words `tokens` reads with certainty (a `$TMPDIR` or `$HOME` path aside).
+/// `Ok` when `command` is one simple command whose first word is gh, holding no operator or
+/// redirection outside quotes, and only words the hook reads as the shell passes them
+/// (`plain_word`).
 fn alone(command: &str) -> Result<(), String> {
     let simple = words::simple_commands(command).map_err(|_| ALONE.to_string())?;
     let [one] = simple.as_slice() else {
@@ -236,32 +240,70 @@ fn alone(command: &str) -> Result<(), String> {
         Some(w) if !words::is_assignment(w) && words::names(&w.value, "gh") => {}
         _ => return Err(format!("the gh call is not the call's first word; {ALONE}")),
     }
-    for t in super::merge_gate::tokens(command) {
-        if t.redir.is_some() {
-            return Err(format!("the call has a redirection; {ALONE}"));
-        }
-        if !t.certain && expandable(&t.text).is_none() {
-            return Err(format!(
-                "the word {:?} cannot be read plainly; {ALONE}",
-                t.text
-            ));
-        }
+    if let Some(c) = unquoted(command, "<>|&;\n`") {
+        return Err(format!(
+            "the call holds {c:?} outside quotes (a redirection or another command); {ALONE}"
+        ));
+    }
+    if let Some(w) = one.iter().find(|w| !plain_word(&w.raw)) {
+        return Err(format!(
+            "the word {:?} cannot be read plainly; {ALONE}",
+            w.raw
+        ));
     }
     Ok(())
 }
 
-/// The variable and the rest of a path written `$TMPDIR/<rest>`, `${TMPDIR}/<rest>`,
-/// `$HOME/<rest>` or `${HOME}/<rest>`, with no other `$`, backquote, `<` or `>`.
-fn expandable(text: &str) -> Option<(&'static str, &str)> {
-    let (name, rest) = [
-        ("TMPDIR", "$TMPDIR/"),
-        ("TMPDIR", "${TMPDIR}/"),
-        ("HOME", "$HOME/"),
-        ("HOME", "${HOME}/"),
-    ]
-    .iter()
-    .find_map(|(n, p)| text.strip_prefix(p).map(|r| (*n, r)))?;
-    (!rest.contains(['$', '`', '<', '>', '\\'])).then_some((name, rest))
+/// The first character of `set` in `raw` outside quotes and not escaped by a backslash.
+fn unquoted(raw: &str, set: &str) -> Option<char> {
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some('\''), '\'') => quote = None,
+            (Some('\''), _) => {}
+            (Some(_), '\\') => {
+                chars.next();
+            }
+            (Some(_), '"') => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '\\') => {
+                chars.next();
+            }
+            (None, c) if set.contains(c) => return Some(c),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// True when the word written `raw` is passed by the shell as the hook reads it: a literal
+/// word, or a body-file path of the accepted `$TMPDIR` / `$HOME` / `~` forms.
+fn plain_word(raw: &str) -> bool {
+    // Brace expansion, globs and a leading `~` change the words the shell passes, though
+    // `tokens` reads them as certain text.
+    let expands = unquoted(raw, "{}*?[").is_some() || raw.starts_with('~');
+    expansion_path(raw).is_some() || (literal(raw) && !expands)
+}
+
+/// A path written `$TMPDIR/<rest>`, `${TMPDIR}/<rest>`, their double-quoted forms, the same with
+/// HOME, or `~/<rest>`, `<rest>` holding no quote, `$`, backquote, backslash, glob, `<`, `>` or
+/// blank: the variable's name and the rest.
+fn expansion_path(raw: &str) -> Option<(&'static str, String)> {
+    let re = regex::Regex::new(
+        r#"^(?:\$(TMPDIR|HOME)|\$\{(TMPDIR|HOME)\}|"\$(TMPDIR|HOME)|"\$\{(TMPDIR|HOME)\}|(~))/([^"'$`\\<>*?\[\]{}\s]*)("?)$"#,
+    )
+    .expect("pattern");
+    let c = re.captures(raw)?;
+    if raw.starts_with('"') != (&c[7] == "\"") {
+        return None;
+    }
+    let name = match (1..=4).find_map(|i| c.get(i)).map(|m| m.as_str()) {
+        Some("TMPDIR") => "TMPDIR",
+        _ => "HOME",
+    };
+    Some((name, c[6].to_string()))
 }
 
 /// The words after `gh`: the read call, or `None` for any other gh command.
@@ -289,24 +331,26 @@ fn read_gh(args: &[Word], env: &Env, not_alone: Option<String>) -> Option<GhText
                 None => (long.to_string(), None),
             }
         } else {
-            let mut chars = v[1..].chars();
-            let c = chars.next()?;
-            let Some((_, long)) = SHORT.iter().find(|(s, _)| *s == c) else {
-                continue;
-            };
-            let rest: String = chars.collect();
-            if VALUED.contains(long) {
-                // gh takes `-F=b.md` as `-F b.md`: one `=` after the letter is a separator.
-                let rest = rest.strip_prefix('=').map(str::to_string).unwrap_or(rest);
-                (long.to_string(), (!rest.is_empty()).then_some(rest))
-            } else {
-                // Short flags joined (`-ew`).
-                for f in std::iter::once(c).chain(rest.chars()) {
-                    if let Some((_, l)) = SHORT.iter().find(|(s, _)| *s == f) {
-                        opts.entry(l.to_string()).or_default();
-                    }
+            // A cluster of short options, read as gh reads it: flags until the first option that
+            // takes a value, whose value is the rest of the word (one `=` after the letter is a
+            // separator: `-F=b.md` is `-F b.md`), else the next word (`-db BAD`, `-dbBAD`).
+            let chars: Vec<char> = v[1..].chars().collect();
+            let mut valued = None;
+            for (k, f) in chars.iter().enumerate() {
+                let Some((_, long)) = SHORT.iter().find(|(s, _)| s == f) else {
+                    break;
+                };
+                if VALUED.contains(long) {
+                    let rest: String = chars[k + 1..].iter().collect();
+                    let rest = rest.strip_prefix('=').map(str::to_string).unwrap_or(rest);
+                    valued = Some((long.to_string(), (!rest.is_empty()).then_some(rest)));
+                    break;
                 }
-                continue;
+                opts.entry(long.to_string()).or_default();
+            }
+            match valued {
+                Some(v) => v,
+                None => continue,
             }
         };
         if VALUED.contains(&name.as_str()) {
@@ -397,6 +441,10 @@ fn read_gh(args: &[Word], env: &Env, not_alone: Option<String>) -> Option<GhText
         both_bodies,
         other_sources,
         not_alone,
+        hidden: args
+            .iter()
+            .find(|w| !plain_word(&w.raw))
+            .map(|w| w.raw.clone()),
     })
 }
 
@@ -456,26 +504,13 @@ fn body_file(value: &str, raw: &str, env: &Env) -> Field {
     // A variable or `~` that the shell expands, read from the word as written (an escaped or
     // single-quoted `$` is text, not a variable). The expansion and the rest are joined as the
     // shell joins them, as text: `$TMPDIR//etc/x` is `<tmpdir>//etc/x`, not `/etc/x`.
-    let expanded = regex::Regex::new(
-        r#"^(?:\$(TMPDIR|HOME)|\$\{(TMPDIR|HOME)\}|"\$(TMPDIR|HOME)|"\$\{(TMPDIR|HOME)\}|(~))/([^"'$`\\<>*?\[\s]*)("?)$"#,
-    )
-    .expect("pattern");
-    let path = if let Some(c) = expanded.captures(raw) {
-        let quoted = raw.starts_with('"');
-        if quoted != (&c[7] == "\"") {
-            return bad(
-                "cannot be read plainly; write its path plainly or as $TMPDIR/<name>".into(),
-            );
-        }
-        let name = (1..=4)
-            .find_map(|i| c.get(i))
-            .map_or("HOME", |m| m.as_str());
+    let path = if let Some((name, rest)) = expansion_path(raw) {
         let base = match name {
             "TMPDIR" => env.tmpdir.clone(),
             _ => env.home.clone(),
         };
         match base {
-            Some(b) => PathBuf::from(format!("{}/{}", b.display(), &c[6])),
+            Some(b) => PathBuf::from(format!("{}/{rest}", b.display())),
             None => {
                 return bad(format!(
                     "names ${name}, which the hook's environment does not set"
@@ -547,6 +582,12 @@ fn form(key: &str, why: impl Into<String>) -> Broken {
 
 /// The first rule `t` breaks.
 fn check_text(t: &GhText) -> Result<(), Broken> {
+    if let Some(w) = &t.hidden {
+        return Err(form(
+            "gh",
+            format!("the word {w:?} may expand to options the hook does not see; {ALONE}"),
+        ));
+    }
     if t.verb == Verb::PrEdit && !t.title.given() && !t.body.given() {
         return Ok(());
     }
@@ -1037,6 +1078,36 @@ mod tests {
             Field::Unreadable(_)
         ));
         assert!(alone("gh pr edit 7 --title 'Fix $HOME handling'").is_ok());
+
+        // Diff review round 2: what the whole check decides, not only the field read.
+        let verdict = |c: &str| {
+            texts(c, &env)
+                .unwrap()
+                .iter()
+                .map(check_text)
+                .collect::<Result<Vec<()>, Broken>>()
+        };
+        std::fs::write(dir.join("pr.md"), "What changed.\n\nCloses #1\n").unwrap();
+        for ok in [
+            "gh pr edit 7 --body-file ${TMPDIR}/pr.md",
+            "gh pr edit 7 --body-file \"${TMPDIR}/pr.md\"",
+            "gh pr edit 7 --body-file $TMPDIR/pr.md",
+            "gh pr edit 7 -dF pr.md",
+            "gh pr edit 7 --add-label ready",
+        ] {
+            assert!(verdict(ok).is_ok(), "{ok}: {:?}", verdict(ok));
+        }
+        for refused in [
+            // A cluster whose valued option takes the rest of the word as a second body.
+            "gh pr edit 7 --body 'Closes #1' -dbBAD",
+            // Braces and a variable expand to options gh gets and the reader does not.
+            "gh pr edit 7 {--body=bad,--title=x}",
+            "gh pr edit 7 $X",
+            "gh pr edit 7 --title a*",
+        ] {
+            assert!(verdict(refused).is_err(), "{refused}");
+        }
+        assert_eq!(body("gh pr edit 7 -dbBAD"), Field::Text("BAD".into()));
     }
 
     #[test]
