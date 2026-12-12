@@ -1,0 +1,1136 @@
+//! The worker's Bash writes of a tracked file (Issue 2006, step S-27), checked by
+//! `makiba hook worker-boundary` when the tool is Bash.
+//!
+//! A worker changes a file git tracks only with the Edit or Write tool, which load the
+//! repository's path rules; and it never makes its keep folder (`.makiba-keep/`) where makibad
+//! did not, since git would not ignore that folder. This module refuses the Bash forms it can
+//! name, in strict accepted forms (the curated lesson text-hook-exceptions-do-not-converge): a
+//! write position whose path it cannot read is refused, not guessed.
+//!
+//! Refused (each reason names the Edit or Write tool):
+//! - an output redirection whose target names a tracked file (or a folder holding one), or
+//!   cannot be read;
+//! - `tee`, `sed` and `perl` in place, `cp`, `mv`: such a path among their file words;
+//! - `patch`, and `git apply` outside `git apply [-R] <patch in the keep folder>` and its
+//!   read-only forms; a git command naming an alias or the `GIT_CONFIG` variables;
+//! - inline code of python, node, perl and ruby that names a tracked file;
+//! - shell bodies (`bash -c`, `eval`, heredocs fed to a shell) read again as command lines; a
+//!   shell or interpreter reading its code from standard input; `xargs` feeding a writer;
+//! - where the keep folder is missing: `mkdir` of it, and the write forms above aimed at it.
+//!
+//! Out of reach (not refused): programs not listed (`awk -i inplace`, `dd`, `truncate`,
+//! `install`, `ln`, `rsync`, `rm`), formatters and git's own subcommands, code run from a file,
+//! inline code that builds a path, a git alias in a config file, and a link made earlier in the
+//! same command line.
+
+use super::Refusal;
+use super::words::{self, Word};
+use serde_json::Value;
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
+
+/// The keep folder at the worktree's root, which only makibad makes.
+pub const KEEP: &str = ".makiba-keep";
+
+/// The step every refusal here names.
+const LINE: crate::lines::Id = crate::lines::S_27;
+
+/// How deep shell bodies are read again.
+const DEPTH: usize = 3;
+
+/// How long the hook waits for git's list of tracked files.
+const GIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+const SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh"];
+/// Programs whose later words may be a command line they run (rule 9).
+const RUNNERS: &[&str] = &[
+    "bash", "sh", "zsh", "dash", "ksh", "eval", "su", "runuser", "script", "watch", "flock",
+];
+/// Programs that, fed by `xargs`, may write a file named on standard input (rule 10).
+const WRITERS: &[&str] = &[
+    "sed", "perl", "tee", "cp", "mv", "patch", "git", "node", "nodejs", "ruby", "bash", "sh",
+    "zsh", "dash", "ksh", "eval", "mkdir",
+];
+
+/// The refusal of a write under the missing keep folder (`shown` is what was matched).
+pub fn keep_refusal(shown: &str) -> Refusal {
+    Refusal::new(
+        LINE,
+        shown.to_string(),
+        format!(
+            "the keep folder {KEEP}/ is missing and only makibad makes it (git would not ignore yours); keep it under $TMPDIR instead and say in your report that a relaunch loses it"
+        ),
+    )
+}
+
+fn tracked_refusal(shown: &str, rel: &str) -> Refusal {
+    Refusal::new(
+        LINE,
+        shown.to_string(),
+        format!(
+            "it writes {rel}, which git tracks; change a tracked file only with the Edit or Write tool (they load the repository's path rules), never through Bash (to copy one out: cat <file> > $TMPDIR/<name>)"
+        ),
+    )
+    .at(rel.to_string())
+}
+
+fn unreadable(shown: &str, what: &str) -> Refusal {
+    Refusal::new(
+        LINE,
+        shown.to_string(),
+        format!(
+            "cannot read where {what} writes; change a tracked file only with the Edit or Write tool, and in Bash write only to literal paths or under $TMPDIR"
+        ),
+    )
+}
+
+fn code_refusal(shown: &str, rel: &str) -> Refusal {
+    Refusal::new(
+        LINE,
+        shown.to_string(),
+        format!(
+            "the inline code names {rel}, which git tracks; read it with the Read tool or cat, and change it only with the Edit or Write tool"
+        ),
+    )
+    .at(rel.to_string())
+}
+
+/// Issue 2006: whether the Bash command of `payload` may run.
+pub fn check(payload: &Value) -> Result<(), Refusal> {
+    let root = std::env::var("CLAUDE_PROJECT_DIR").unwrap_or_default();
+    if root.is_empty() {
+        return Err(Refusal::new(
+            crate::lines::L_K4,
+            "CLAUDE_PROJECT_DIR unset",
+            "CLAUDE_PROJECT_DIR is not set, so the agent's folder is not known",
+        ));
+    }
+    let root = super::worker_boundary::resolve(Path::new(&root));
+    let cwd = super::worker_boundary::payload_cwd("Bash", payload, &root.display().to_string())?;
+    let var = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .filter(|v| Path::new(v).is_absolute())
+    };
+    let mut tmps = Vec::new();
+    for t in ["TMPDIR", "CLAUDE_CODE_TMPDIR"]
+        .iter()
+        .filter_map(|n| var(n))
+    {
+        let t = PathBuf::from(t);
+        if let Some(uid) = uid() {
+            tmps.push(t.join(format!("claude-{uid}")));
+        }
+        tmps.push(t);
+    }
+    let ctx = Ctx {
+        keep_missing: std::fs::symlink_metadata(root.join(KEEP)).is_err(),
+        root,
+        cwd: PathBuf::from(cwd),
+        home: var("HOME").map(PathBuf::from),
+        tmps,
+        cdpath: std::env::var("CDPATH").is_ok_and(|v| !v.is_empty()),
+        tracked: OnceLock::new(),
+    };
+    ctx.line(&super::command(payload), 0)
+}
+
+/// The id of this process's user, read from `/proc/self`.
+fn uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+/// What the check knows of the worker's folder and environment.
+struct Ctx {
+    root: PathBuf,
+    cwd: PathBuf,
+    home: Option<PathBuf>,
+    tmps: Vec<PathBuf>,
+    cdpath: bool,
+    keep_missing: bool,
+    tracked: OnceLock<Result<Tracked, String>>,
+}
+
+/// Git's tracked files of the worktree, relative to it, and every folder above one.
+struct Tracked {
+    files: HashSet<String>,
+    dirs: HashSet<String>,
+}
+
+/// A path word as read: the paths it may be, or unreadable.
+enum Reading {
+    Paths(Vec<PathBuf>),
+    Unreadable,
+}
+
+/// How a word in a write position is judged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pos {
+    /// Refused when it names tracked or cannot be read.
+    File,
+    /// Refused only when it names tracked (a script or code value, read in case it is a file).
+    TrackedOnly,
+}
+
+impl Ctx {
+    /// The check of one command line, `depth` levels inside shell bodies.
+    fn line(&self, text: &str, depth: usize) -> Result<(), Refusal> {
+        if depth > DEPTH {
+            return Err(unreadable(text, "a shell body nested this deep"));
+        }
+        let (Ok(simple), Ok(mut cmds), Ok(written), Ok((redirs, bodies))) = (
+            words::simple_commands(text),
+            words::commands_both_ways(text),
+            words::commands_as_written(text),
+            words::redirections(text),
+        ) else {
+            return self.lost(text);
+        };
+        cmds.extend(written);
+        let cwds = self.cwds(text, &simple, &cmds);
+        let line = Line {
+            text,
+            cwds,
+            redirs: &redirs,
+            bodies: &bodies,
+        };
+        // 1. Output redirections.
+        for r in &redirs {
+            if output(r) {
+                self.judge(&line, &r.target, Pos::File, text)?;
+            }
+        }
+        // 2 to 8 on each command as it runs.
+        for c in &cmds {
+            self.command(&line, c, depth)?;
+        }
+        // 9 and 10 on the words as written (before wrappers are removed) and as resolved.
+        let resolved: Vec<Vec<Word>> = cmds.iter().map(|c| c.words.clone()).collect();
+        for ws in simple.iter().chain(resolved.iter()) {
+            self.runners(ws, depth)?;
+            self.xargs(ws, text)?;
+        }
+        // Heredocs and here-strings fed to a shell or an interpreter.
+        for b in &bodies {
+            self.fed(&line, &b.owner, &b.body, depth)?;
+        }
+        for r in redirs.iter().filter(|r| r.op == "<<<") {
+            self.fed(&line, &r.owner, &r.target.value, depth)?;
+        }
+        Ok(())
+    }
+
+    /// A line the word reader cannot cut: refused when it may write.
+    fn lost(&self, text: &str) -> Result<(), Refusal> {
+        let names = [
+            "tee", "sed", "perl", "cp", "mv", "patch", "apply", "python", "node", "ruby", "mkdir",
+            "bash", "sh", "eval", "xargs",
+        ];
+        if text.contains('>') || names.iter().any(|n| text.contains(n)) {
+            return Err(unreadable(text, "this command (its words cannot be read)"));
+        }
+        Ok(())
+    }
+
+    /// The folders a relative path of the line may be read in, or `None` when one cannot be
+    /// read (Cwd candidates).
+    fn cwds(
+        &self,
+        text: &str,
+        simple: &[Vec<Word>],
+        cmds: &[words::Command],
+    ) -> Option<Vec<PathBuf>> {
+        // A program that runs a command in another folder.
+        for ws in simple.iter().chain(cmds.iter().map(|c| &c.words)) {
+            for (i, w) in ws.iter().enumerate() {
+                let later = &ws[i + 1..];
+                let wrapper = ["env", "sudo", "doas"]
+                    .iter()
+                    .any(|n| words::names(&w.value, n));
+                if wrapper
+                    && later.iter().any(|x| {
+                        let v = x.value.as_str();
+                        v.starts_with("--ch")
+                            || (v.starts_with('-')
+                                && !v.starts_with("--")
+                                && v[1..].contains(['C', 'D']))
+                    })
+                {
+                    return None;
+                }
+                if words::names(&w.value, "find")
+                    && later
+                        .iter()
+                        .any(|x| x.value == "-execdir" || x.value == "-okdir")
+                {
+                    return None;
+                }
+            }
+        }
+        let cdpath = self.cdpath || text.contains("CDPATH");
+        let mut out = vec![self.cwd.clone()];
+        for c in cmds {
+            let p = c.program();
+            if words::names(p, "popd") {
+                return None;
+            }
+            if !(words::names(p, "cd") || words::names(p, "pushd")) {
+                continue;
+            }
+            let arg = c.words[1..]
+                .iter()
+                .find(|w| !w.value.starts_with('-') || w.value == "-");
+            let Some(arg) = arg else {
+                if words::names(p, "pushd") {
+                    return None;
+                }
+                out.extend(self.home.clone());
+                continue;
+            };
+            if arg.value == "-" {
+                return None;
+            }
+            let v = arg.value.as_str();
+            if cdpath && !(v.starts_with('/') || v.starts_with("./") || v.starts_with("../")) {
+                return None;
+            }
+            let joined: Vec<PathBuf> = match self.read_word(arg, text, Some(&out)) {
+                Reading::Paths(p) => p,
+                Reading::Unreadable => return None,
+            };
+            out.extend(joined);
+        }
+        out.sort();
+        out.dedup();
+        Some(out)
+    }
+
+    /// The paths `w` may name, read in `cwds` when relative (Path words).
+    fn read_word(&self, w: &Word, text: &str, cwds: Option<&Vec<PathBuf>>) -> Reading {
+        let raw = w.raw.as_str();
+        let value = w.value.as_str();
+        let literal = |s: &str| !s.contains(['$', '`', '*', '?', '[', '{']);
+        // `$NAME`, `${NAME}`, `"$NAME`, `"${NAME}` at the word's start, with every NAME of the
+        // text right after `$` or `${`.
+        let named = |name: &str| -> Option<String> {
+            let spelled = [
+                format!("${name}"),
+                format!("${{{name}}}"),
+                format!("\"${name}"),
+                format!("\"${{{name}}}"),
+            ];
+            if !spelled.iter().any(|s| raw.starts_with(s.as_str())) || !bound_only(text, name) {
+                return None;
+            }
+            let rest = value
+                .strip_prefix(&format!("${{{name}}}"))
+                .or_else(|| value.strip_prefix(&format!("${name}")))?;
+            (rest.is_empty() || rest.starts_with('/'))
+                .then(|| rest.trim_start_matches('/').to_string())
+        };
+        if let Some(rest) = named("TMPDIR") {
+            if !literal(&rest) || self.tmps.is_empty() {
+                return Reading::Unreadable;
+            }
+            return Reading::Paths(self.tmps.iter().map(|t| t.join(&rest)).collect());
+        }
+        let home_rest = if raw == "~" || raw.starts_with("~/") {
+            Some(
+                value
+                    .trim_start_matches('~')
+                    .trim_start_matches('/')
+                    .to_string(),
+            )
+        } else {
+            named("HOME")
+        };
+        if let Some(rest) = home_rest {
+            return match (&self.home, literal(&rest)) {
+                (Some(h), true) => Reading::Paths(vec![h.join(rest)]),
+                _ => Reading::Unreadable,
+            };
+        }
+        if !literal(value) || value.starts_with('~') {
+            return Reading::Unreadable;
+        }
+        let p = Path::new(value);
+        if p.is_absolute() {
+            return Reading::Paths(vec![p.to_path_buf()]);
+        }
+        match cwds {
+            Some(c) => Reading::Paths(c.iter().map(|d| d.join(p)).collect()),
+            None => Reading::Unreadable,
+        }
+    }
+
+    /// Refuses `w` in position `pos`: a tracked path, an unreadable one (for `Pos::File`), or
+    /// one under the missing keep folder.
+    fn judge(&self, line: &Line, w: &Word, pos: Pos, shown: &str) -> Result<(), Refusal> {
+        match self.read_word(w, line.text, line.cwds.as_ref()) {
+            Reading::Unreadable => match pos {
+                Pos::File => Err(unreadable(shown, &format!("`{}`", w.raw)).at(w.raw.clone())),
+                Pos::TrackedOnly => Ok(()),
+            },
+            Reading::Paths(paths) => {
+                for p in &paths {
+                    if self.under_keep(p) {
+                        return Err(keep_refusal(shown));
+                    }
+                    if let Some(rel) = self.names_tracked(p, false)? {
+                        return Err(tracked_refusal(shown, &rel));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn under_keep(&self, p: &Path) -> bool {
+        if !self.keep_missing {
+            return false;
+        }
+        let keep = self.root.join(KEEP);
+        fold(p).starts_with(&keep) || super::worker_boundary::resolve(p).starts_with(&keep)
+    }
+
+    /// The tracked path (or folder holding one, unless `files_only`) that `p` names, relative to
+    /// the worktree; git's list is read once, and only for a path inside the worktree.
+    fn names_tracked(&self, p: &Path, files_only: bool) -> Result<Option<String>, Refusal> {
+        let mut rels = Vec::new();
+        for q in [fold(p), super::worker_boundary::resolve(p)] {
+            if let Ok(rel) = q.strip_prefix(&self.root) {
+                rels.push(rel.to_string_lossy().into_owned());
+            }
+        }
+        if rels.is_empty() {
+            return Ok(None);
+        }
+        let t = self.tracked()?;
+        for rel in rels {
+            let hit = t.files.contains(&rel) || (!files_only && t.dirs.contains(&rel));
+            if hit {
+                return Ok(Some(if rel.is_empty() { ".".into() } else { rel }));
+            }
+        }
+        Ok(None)
+    }
+
+    fn tracked(&self) -> Result<&Tracked, Refusal> {
+        self.tracked
+            .get_or_init(|| list_tracked(&self.root))
+            .as_ref()
+            .map_err(|e| {
+                Refusal::new(
+                    LINE,
+                    "git ls-files",
+                    format!("cannot read git's tracked files ({e}); change files with the Edit or Write tool"),
+                )
+            })
+    }
+
+    /// Rules 2 to 8 on one command.
+    fn command(&self, line: &Line, c: &words::Command, depth: usize) -> Result<(), Refusal> {
+        let Some(first) = c.words.first() else {
+            return Ok(());
+        };
+        let shown = c.shown();
+        let rest = &c.words[1..];
+        let p = first.value.as_str();
+        let is = |n: &str| words::names(p, n);
+        // 5b. A program that cannot be read may be any writer.
+        if p.contains(['$', '`']) {
+            for w in rest {
+                self.judge(line, w, Pos::File, &shown)?;
+            }
+            return Ok(());
+        }
+        if is("tee") {
+            let mut ended = false;
+            for w in rest {
+                if !ended && w.value == "--" {
+                    ended = true;
+                    continue;
+                }
+                if ended || !w.value.starts_with('-') {
+                    self.judge(line, w, Pos::File, &shown)?;
+                }
+            }
+        } else if is("sed") {
+            if let Some(pos) = sed_positions(rest) {
+                for (w, pos) in pos {
+                    self.judge(line, w, pos, &shown)?;
+                }
+            }
+        } else if is("cp") || is("mv") {
+            self.copy(line, rest, &shown)?;
+        } else if is("patch") {
+            return Err(Refusal::new(
+                LINE,
+                shown,
+                "patch writes the files its input names, which this hook cannot read; change files with the Edit or Write tool, or take a kept patch out with git apply -R",
+            )
+            .at("patch"));
+        } else if is("git") {
+            self.git(line, c, &shown)?;
+        } else if is("mkdir") && self.keep_missing {
+            for w in rest.iter().filter(|w| !w.value.starts_with('-')) {
+                if let Reading::Paths(ps) = self.read_word(w, line.text, line.cwds.as_ref())
+                    && ps.iter().any(|p| self.under_keep(p))
+                {
+                    return Err(keep_refusal(&shown));
+                }
+            }
+        }
+        if is("perl") {
+            let (inplace, positions, code) = perl_words(rest);
+            if inplace {
+                for (w, pos) in positions {
+                    self.judge(line, w, pos, &shown)?;
+                }
+            }
+            for text in code {
+                self.code(line, &text, &shown)?;
+            }
+        }
+        if let Some(lang) = interpreter(p) {
+            let (code, source) = inline_code(lang, rest);
+            // perl's code was read above.
+            if lang != Lang::Perl {
+                for text in &code {
+                    self.code(line, text, &shown)?;
+                }
+            }
+            let named = match source {
+                Source::Named => true,
+                Source::Script(w) => self.existing_file(line, w),
+                Source::Stdin => false,
+            };
+            if !named && !self.owns_input(line, p) && !asks_version(rest) {
+                return Err(unreadable(&shown, "code read from standard input"));
+            }
+        }
+        if SHELLS.iter().any(|s| is(s)) {
+            self.shell_stdin(line, p, rest, &shown, depth)?;
+        }
+        Ok(())
+    }
+
+    /// Rule 5: every candidate of `cp` or `mv`.
+    fn copy(&self, line: &Line, rest: &[Word], shown: &str) -> Result<(), Refusal> {
+        let mut ended = false;
+        for w in rest {
+            let v = w.value.as_str();
+            if !ended && v == "--" {
+                ended = true;
+                continue;
+            }
+            // A part of a quoted word keeps its quoting: a `$` or `~` in it is not read.
+            let part = |s: &str| {
+                let mut p = text_word(s);
+                if w.quoted() {
+                    p.raw = format!("'{s}'");
+                }
+                p
+            };
+            if !ended && v.starts_with("--") {
+                if let Some((_, after)) = v.split_once('=') {
+                    self.judge(line, &part(after), Pos::File, shown)?;
+                }
+                continue;
+            }
+            if !ended && v.starts_with('-') && v.len() > 1 {
+                let chars: Vec<char> = v.chars().collect();
+                for k in 2..chars.len() {
+                    let suffix: String = chars[k..].iter().collect();
+                    self.judge(line, &part(&suffix), Pos::File, shown)?;
+                }
+                continue;
+            }
+            self.judge(line, w, Pos::File, shown)?;
+        }
+        Ok(())
+    }
+
+    /// Rule 7: git apply's accepted forms, and aliases.
+    fn git(&self, line: &Line, c: &words::Command, shown: &str) -> Result<(), Refusal> {
+        if c.words.iter().any(|w| w.value.contains("alias.")) || line.text.contains("GIT_CONFIG") {
+            return Err(unreadable(
+                shown,
+                "this git command (an alias may run any command)",
+            ));
+        }
+        let mut i = 1;
+        let mut globals = Vec::new();
+        while let Some(w) = c.words.get(i) {
+            if !w.value.starts_with('-') {
+                break;
+            }
+            globals.push(w.value.clone());
+            i += if super::shell::git_takes_value(&w.value) {
+                2
+            } else {
+                1
+            };
+        }
+        if c.words.get(i).is_none_or(|w| w.value != "apply") {
+            return Ok(());
+        }
+        let args = &c.words[i + 1..];
+        let (opts, operands): (Vec<&Word>, Vec<&Word>) = args
+            .iter()
+            .partition(|w| w.value.starts_with('-') && w.value != "-");
+        let only = |set: &[&str]| opts.iter().all(|o| set.contains(&o.value.as_str()));
+        let read_only = ["--check", "--stat", "--numstat", "--summary"];
+        if !opts.is_empty() && only(&read_only) {
+            return Ok(());
+        }
+        let keep = self.root.join(KEEP);
+        let kept = operands.len() == 1
+            && matches!(
+                self.read_word(operands[0], line.text, line.cwds.as_ref()),
+                Reading::Paths(ps) if !ps.is_empty()
+                    && ps.iter().all(|p| super::worker_boundary::resolve(p).starts_with(&keep))
+            );
+        let globals_ok = globals.iter().all(|g| g == "--no-pager" || g == "-P");
+        if globals_ok && kept && only(&["-R", "--reverse", "-v", "--verbose"]) {
+            return Ok(());
+        }
+        Err(Refusal::new(
+            LINE,
+            shown.to_string(),
+            format!(
+                "git apply writes tracked files; only git apply [-R] of a patch in {KEEP}/ and its read-only forms (--check, --stat, --numstat, --summary) pass; change files with the Edit or Write tool"
+            ),
+        )
+        .at("apply"))
+    }
+
+    /// Rule 8: inline code that names a tracked file (or the missing keep folder).
+    fn code(&self, line: &Line, code: &str, shown: &str) -> Result<(), Refusal> {
+        let tokens: Vec<&str> = code
+            .split(|c: char| !(c.is_ascii_alphanumeric() || "._/+@~-".contains(c)))
+            .filter(|t| !t.is_empty() && t.chars().any(|c| c.is_ascii_alphanumeric()))
+            .collect();
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        if self.keep_missing && tokens.iter().any(|t| t.split('/').any(|p| p == KEEP)) {
+            return Err(keep_refusal(shown));
+        }
+        let t = self.tracked()?;
+        for tok in &tokens {
+            let w = text_word(tok);
+            if let Reading::Paths(ps) = self.read_word(&w, line.text, line.cwds.as_ref()) {
+                for p in &ps {
+                    if let Some(rel) = self.names_tracked(p, true)? {
+                        return Err(code_refusal(shown, &rel));
+                    }
+                }
+            }
+            let tok = tok.trim_start_matches("./");
+            if let Some(rel) = t
+                .files
+                .iter()
+                .find(|f| tok == f.as_str() || tok.ends_with(&format!("/{f}")))
+            {
+                return Err(code_refusal(shown, rel));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a heredoc or here-string of the line feeds the program `p`.
+    fn owns_input(&self, line: &Line, p: &str) -> bool {
+        let fed = |owner: &[String]| owner.iter().any(|o| o == p);
+        line.bodies.iter().any(|b| fed(&b.owner))
+            || line.redirs.iter().any(|r| r.op == "<<<" && fed(&r.owner))
+    }
+
+    /// Rule 9b for a shell: code from standard input.
+    fn shell_stdin(
+        &self,
+        line: &Line,
+        p: &str,
+        rest: &[Word],
+        shown: &str,
+        _depth: usize,
+    ) -> Result<(), Refusal> {
+        let cluster = |w: &&Word| w.value.starts_with('-') && !w.value.starts_with("--");
+        if rest
+            .iter()
+            .filter(cluster)
+            .any(|w| w.value[1..].contains('c'))
+        {
+            return Ok(());
+        }
+        if asks_version(rest) || self.owns_input(line, p) {
+            return Ok(());
+        }
+        let reads_stdin = rest
+            .iter()
+            .filter(cluster)
+            .any(|w| w.value[1..].contains('s'));
+        let script = rest.iter().find(|w| !w.value.starts_with('-'));
+        let is_file = script.is_some_and(|w| self.existing_file(line, w));
+        if reads_stdin || !is_file {
+            return Err(unreadable(shown, "code read from standard input"));
+        }
+        Ok(())
+    }
+
+    fn existing_file(&self, line: &Line, w: &Word) -> bool {
+        w.value != "-"
+            && matches!(
+                self.read_word(w, line.text, line.cwds.as_ref()),
+                Reading::Paths(ps) if ps.iter().any(|p| p.is_file())
+            )
+    }
+
+    /// Rule 9: after a runner, every later word is read again as a command line.
+    fn runners(&self, ws: &[Word], depth: usize) -> Result<(), Refusal> {
+        for (i, w) in ws.iter().enumerate() {
+            if !RUNNERS.iter().any(|r| words::names(&w.value, r)) {
+                continue;
+            }
+            let later = &ws[i + 1..];
+            for x in later {
+                if x.value.trim().is_empty() || x.value == w.value {
+                    continue;
+                }
+                self.line(&x.value, depth + 1)?;
+            }
+            if words::names(&w.value, "eval") && later.len() > 1 {
+                let joined: Vec<&str> = later.iter().map(|x| x.value.as_str()).collect();
+                self.line(&joined.join(" "), depth + 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Rule 10: `xargs` or `parallel` feeding a writer.
+    fn xargs(&self, ws: &[Word], text: &str) -> Result<(), Refusal> {
+        for (i, w) in ws.iter().enumerate() {
+            if !(words::names(&w.value, "xargs") || words::names(&w.value, "parallel")) {
+                continue;
+            }
+            let feeds = ws[i + 1..].iter().any(|x| {
+                WRITERS.iter().any(|n| words::names(&x.value, n)) || interpreter(&x.value).is_some()
+            });
+            if feeds {
+                return Err(unreadable(text, "a command fed by xargs").at(w.value.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    /// A heredoc body or here-string fed to `owner`'s command: a shell's is read as a line,
+    /// an interpreter's as code.
+    fn fed(&self, line: &Line, owner: &[String], body: &str, depth: usize) -> Result<(), Refusal> {
+        let shell = owner.is_empty()
+            || owner
+                .iter()
+                .any(|o| SHELLS.iter().chain(&["eval"]).any(|s| words::names(o, s)));
+        let lang = owner.is_empty() || owner.iter().any(|o| interpreter(o).is_some());
+        if shell {
+            self.line(body, depth + 1)?;
+        }
+        if lang {
+            self.code(line, body, line.text)?;
+        }
+        Ok(())
+    }
+}
+
+/// What a line's rules share.
+struct Line<'a> {
+    text: &'a str,
+    cwds: Option<Vec<PathBuf>>,
+    redirs: &'a [words::Redirect],
+    bodies: &'a [words::Heredoc],
+}
+
+/// True when every `name` in `text` stands right after `$` or `${` (no assignment or binding).
+fn bound_only(text: &str, name: &str) -> bool {
+    text.match_indices(name).all(|(at, _)| {
+        let before = &text[..at];
+        before.ends_with('$') || before.ends_with("${")
+    })
+}
+
+/// A word written as `text`, unquoted (a part of another word, or a token of code).
+fn text_word(text: &str) -> Word {
+    words::text_word(text.to_string())
+}
+
+/// True for an output redirection (not a descriptor's copy or close).
+fn output(r: &words::Redirect) -> bool {
+    if !r.op.contains('>') {
+        return false;
+    }
+    let dup = r.op.ends_with('&') && !r.op.starts_with('&');
+    let t = r.target.value.as_str();
+    !(dup && (t == "-" || (!t.is_empty() && t.chars().all(|c| c.is_ascii_digit()))))
+}
+
+/// `p` with `.` and `..` folded, no link followed.
+fn fold(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Git's tracked files of `root`, with a deadline.
+fn list_tracked(root: &Path) -> Result<Tracked, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["-c", "core.fsmonitor=false", "ls-files", "-z"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    let mut stdout = child.stdout.take().ok_or("no output of git")?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        stdout.read_to_end(&mut buf).map(|_| buf)
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if started.elapsed() < GIT_DEADLINE => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("git ls-files took too long".into());
+            }
+            Err(e) => return Err(format!("cannot wait for git: {e}")),
+        }
+    };
+    let out = reader
+        .join()
+        .map_err(|_| "cannot read git's output".to_string())?
+        .map_err(|e| format!("cannot read git's output: {e}"))?;
+    if !status.success() {
+        return Err("git ls-files failed".into());
+    }
+    let mut files = HashSet::new();
+    let mut dirs = HashSet::new();
+    for f in out.split(|b| *b == 0).filter(|f| !f.is_empty()) {
+        let f = String::from_utf8_lossy(f).into_owned();
+        dirs.insert(String::new());
+        let mut at = 0;
+        while let Some(i) = f[at..].find('/') {
+            dirs.insert(f[..at + i].to_string());
+            at += i + 1;
+        }
+        files.insert(f);
+    }
+    Ok(Tracked { files, dirs })
+}
+
+/// Rule 3: the words of a `sed` in place and their positions, or `None` when not in place
+/// (GNU sed 4.9's option string `bsnrzuEe:f:l:i::V:`).
+fn sed_positions(rest: &[Word]) -> Option<Vec<(&Word, Pos)>> {
+    let mut inplace = false;
+    let mut has_script_opt = false;
+    let mut out = Vec::new();
+    let mut operands = Vec::new();
+    let mut i = 0;
+    let mut ended = false;
+    while i < rest.len() {
+        let w = &rest[i];
+        let v = w.value.as_str();
+        i += 1;
+        if ended || v == "-" || !v.starts_with('-') {
+            operands.push(w);
+            continue;
+        }
+        if v == "--" {
+            ended = true;
+            continue;
+        }
+        if let Some(long) = v.strip_prefix("--") {
+            let (name, value) = match long.split_once('=') {
+                Some((n, _)) => (n, true),
+                None => (long, false),
+            };
+            let prefix = |full: &str| !name.is_empty() && full.starts_with(name);
+            if prefix("in-place") && name.starts_with('i') {
+                inplace = true;
+            } else if prefix("expression") {
+                has_script_opt = true;
+                if !value && i < rest.len() {
+                    out.push((&rest[i], Pos::TrackedOnly));
+                    i += 1;
+                }
+            } else if prefix("file") || name == "f" {
+                has_script_opt = true;
+                if !value {
+                    i += 1;
+                }
+            } else if prefix("line-length") && !value {
+                i += 1;
+            }
+            continue;
+        }
+        let letters: Vec<char> = v[1..].chars().collect();
+        for (k, ch) in letters.iter().enumerate() {
+            let attached = k + 1 < letters.len();
+            match ch {
+                'i' => {
+                    inplace = true;
+                    break;
+                }
+                'e' => {
+                    has_script_opt = true;
+                    if !attached && i < rest.len() {
+                        out.push((&rest[i], Pos::TrackedOnly));
+                        i += 1;
+                    }
+                    break;
+                }
+                'f' | 'l' | 'V' => {
+                    if *ch == 'f' {
+                        has_script_opt = true;
+                    }
+                    if !attached {
+                        i += 1;
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    if !inplace {
+        return None;
+    }
+    for (n, w) in operands.into_iter().enumerate() {
+        let pos = if n == 0 && !has_script_opt {
+            Pos::TrackedOnly
+        } else {
+            Pos::File
+        };
+        out.push((w, pos));
+    }
+    Some(out)
+}
+
+/// Rule 4 and perl's part of rule 8: whether perl runs in place, its words' positions, and its
+/// `-e`/`-E` code.
+fn perl_words(rest: &[Word]) -> (bool, Vec<(&Word, Pos)>, Vec<String>) {
+    let mut inplace = false;
+    let mut code = Vec::new();
+    let mut operands = Vec::new();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut ended = false;
+    while i < rest.len() {
+        let w = &rest[i];
+        let v = w.value.as_str();
+        i += 1;
+        if ended || v == "-" || !v.starts_with('-') {
+            operands.push(w);
+            ended = true;
+            continue;
+        }
+        if v == "--" {
+            ended = true;
+            continue;
+        }
+        if v.starts_with("--") {
+            continue;
+        }
+        let letters: Vec<char> = v[1..].chars().collect();
+        let mut k = 0;
+        while k < letters.len() {
+            let ch = letters[k];
+            let tail: String = letters[k + 1..].iter().collect();
+            match ch {
+                'i' => {
+                    inplace = true;
+                    break;
+                }
+                'e' | 'E' | 'I' => {
+                    let value = if tail.is_empty() && i < rest.len() {
+                        i += 1;
+                        Some(&rest[i - 1])
+                    } else {
+                        None
+                    };
+                    if ch != 'I' {
+                        match value {
+                            Some(w) => {
+                                code.push(w.value.clone());
+                                out.push((w, Pos::TrackedOnly));
+                            }
+                            None => code.push(tail),
+                        }
+                    }
+                    break;
+                }
+                'F' | 'M' | 'm' | 'x' | 'd' | 'D' | 'C' | 'V' => break,
+                '0' | 'l' => {
+                    k += 1;
+                    while k < letters.len() && (letters[k].is_ascii_hexdigit() || letters[k] == 'x')
+                    {
+                        k += 1;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+    }
+    // Operands after the first non-option word are all operands (perl stops at it).
+    let has_code = !code.is_empty();
+    for (n, w) in operands.into_iter().enumerate() {
+        if n == 0 && !has_code {
+            continue;
+        }
+        out.push((w, Pos::File));
+    }
+    (inplace, out, code)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lang {
+    Python,
+    Node,
+    Perl,
+    Ruby,
+}
+
+/// The interpreter a program word names (rule 8).
+fn interpreter(p: &str) -> Option<Lang> {
+    let b = words::base(p);
+    let b = b.strip_suffix(".exe").unwrap_or(&b);
+    if b.starts_with("python") && b[6..].chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return Some(Lang::Python);
+    }
+    match b {
+        "node" | "nodejs" => Some(Lang::Node),
+        "perl" => Some(Lang::Perl),
+        "ruby" => Some(Lang::Ruby),
+        _ => None,
+    }
+}
+
+/// What an interpreter runs besides inline code.
+enum Source<'a> {
+    /// Nothing named: code from standard input.
+    Stdin,
+    /// A module (`python -m`) or inline code.
+    Named,
+    /// A script file word, which must exist.
+    Script(&'a Word),
+}
+
+/// The inline code of an interpreter's words, and what else it runs.
+fn inline_code(lang: Lang, rest: &[Word]) -> (Vec<String>, Source<'_>) {
+    let mut code = Vec::new();
+    let mut operand = false;
+    let mut script = None;
+    let mut i = 0;
+    while i < rest.len() {
+        let v = rest[i].value.as_str();
+        i += 1;
+        if v == "-" {
+            break;
+        }
+        if v == "--" {
+            script = rest.get(i).filter(|w| w.value != "-");
+            break;
+        }
+        if !v.starts_with('-') {
+            script = Some(&rest[i - 1]);
+            break;
+        }
+        if let Some(long) = v.strip_prefix("--") {
+            if lang == Lang::Node {
+                for name in ["eval", "print"] {
+                    if let Some(c) = long.strip_prefix(&format!("{name}=")) {
+                        code.push(c.to_string());
+                    } else if long == name && i < rest.len() {
+                        code.push(rest[i].value.clone());
+                        i += 1;
+                    }
+                }
+            }
+            continue;
+        }
+        let letters: Vec<char> = v[1..].chars().collect();
+        let code_letters: &[char] = match lang {
+            Lang::Python => &['c'],
+            Lang::Node => &['e', 'p'],
+            Lang::Perl => &['e', 'E'],
+            Lang::Ruby => &['e'],
+        };
+        let value_letters: &[char] = match lang {
+            Lang::Python => &['m', 'W', 'X'],
+            _ => &[],
+        };
+        for (k, ch) in letters.iter().enumerate() {
+            let tail: String = letters[k + 1..].iter().collect();
+            if code_letters.contains(ch) {
+                if tail.is_empty() {
+                    if i < rest.len() {
+                        code.push(rest[i].value.clone());
+                        i += 1;
+                    }
+                } else {
+                    code.push(tail);
+                }
+                break;
+            }
+            if value_letters.contains(ch) {
+                if *ch == 'm' {
+                    operand = true;
+                }
+                if tail.is_empty() {
+                    i += 1;
+                }
+                break;
+            }
+        }
+        if operand || !code.is_empty() {
+            break;
+        }
+    }
+    let source = if operand || !code.is_empty() {
+        Source::Named
+    } else {
+        match script {
+            Some(w) => Source::Script(w),
+            None => Source::Stdin,
+        }
+    };
+    (code, source)
+}
+
+/// True when the words only ask for a version or help, so nothing is read from standard input.
+fn asks_version(rest: &[Word]) -> bool {
+    rest.iter().any(|w| {
+        matches!(
+            w.value.as_str(),
+            "--version" | "-V" | "--help" | "-h" | "-v"
+        )
+    })
+}

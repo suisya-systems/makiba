@@ -10,7 +10,10 @@
 //! Unlike the original, nothing outside the folder takes a note: a worker hands its note in its
 //! done report.
 //!
-//! The file tools only: a Bash command that writes is bounded by the sandbox's write surface.
+//! A Bash command that writes is bounded by the sandbox's write surface; Issue 2006 adds, through
+//! `tracked_write`, the refusal of a Bash write of a file git tracks and of making the keep
+//! folder where it is missing, and the file tools' refusal of a write under that missing folder
+//! (step S-27).
 //!
 //! Issue 1995: for the tools that read (Read, Grep, Glob), the hook applies the `allowRead` and
 //! `denyRead` lists of the settings file `read_scope::VAR` names, as the sandbox applies them to
@@ -53,10 +56,11 @@ pub fn tool_path(payload: &Value) -> Result<String, Refusal> {
 }
 
 pub fn check(payload: &Value) -> Result<(), Refusal> {
-    if let Some(tool @ ("Read" | "Grep" | "Glob")) =
-        payload.get("tool_name").and_then(Value::as_str)
-    {
-        return check_read(tool, payload);
+    match payload.get("tool_name").and_then(Value::as_str) {
+        Some(tool @ ("Read" | "Grep" | "Glob")) => return check_read(tool, payload),
+        // Issue 2006: a Bash command that writes a tracked file, or makes the keep folder.
+        Some("Bash") => return super::tracked_write::check(payload),
+        _ => {}
     }
     let path = tool_path(payload)?;
     let root = std::env::var("CLAUDE_PROJECT_DIR").unwrap_or_default();
@@ -90,6 +94,11 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
         ));
     }
     if file.starts_with(&root) && file != root {
+        // Issue 2006: a write under the keep folder where makibad did not make it.
+        let keep = root.join(super::tracked_write::KEEP);
+        if file.starts_with(&keep) && std::fs::symlink_metadata(&keep).is_err() {
+            return Err(super::tracked_write::keep_refusal(&path));
+        }
         return Ok(());
     }
     if let Some(home) = std::env::var_os("HOME") {
