@@ -460,7 +460,6 @@ fn a_worker_reads_only_its_own_places_and_the_build_tools() {
         home.join(".rustup"),
         home.join(".gitconfig"),
         home.join(".local/bin"),
-        home.join("tools"),
         home.join(".claude/shell-snapshots"),
     ];
     for w in &want {
@@ -481,6 +480,8 @@ fn a_worker_reads_only_its_own_places_and_the_build_tools() {
         home.join(".volta"),
         home.join("elsewhere"),
         home.join("q-hooks"),
+        // A tool link's target outside the TOOLS entries reopens nothing (Issue 2025).
+        home.join("tools"),
     ] {
         assert!(
             !holds(&allow, &not),
