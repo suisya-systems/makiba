@@ -22,7 +22,8 @@
 //!
 //! A trust boundary is a path under `.github/` or `.claude/`, `.mcp.json`, an existing test, or an
 //! entry of the project's trust list `.github/trust-paths` at the base. A base without a readable
-//! trust list gives no approval by makibad (fail closed).
+//! trust list gives no approval by makibad (fail closed). Issue 2053: the list also holds every
+//! test file the base's `src/lines.rs` names, where there is such a file (`lines_names`).
 
 use super::gate;
 use super::run_repo;
@@ -33,6 +34,8 @@ use std::process::{Command, Stdio};
 
 /// The project's trust list, read at a base.
 pub const TRUST_FILE: &str = ".github/trust-paths";
+/// Issue 2053: the registry whose named tests are on the trust list without being written there.
+pub(crate) const LINES_FILE: &str = "src/lines.rs";
 /// Trust boundaries of every project, whatever its list says.
 pub(crate) const BUILT_IN: &[&str] = &[".github/", ".claude/", ".mcp.json"];
 /// Who answers a design entry it approves itself.
@@ -88,8 +91,54 @@ pub fn files_of(note: &str) -> Option<Vec<String>> {
     (!files.is_empty()).then_some(files)
 }
 
-/// The trust list of the project at `base`: its entries, or `None` when the file is missing or
-/// holds a line that is neither a plain path, a `#` line nor blank.
+/// Issue 2053: every quoted `tests/` file path in `LINES_FILE` as the tree `rev` holds it, none
+/// when it holds no such file. A text scan, so it also takes a path a comment quotes (more is
+/// asked, never less); `tests/gate_lines_trust_names.rs` holds that it takes every name the
+/// registry has. `None` when git fails or the file held is not a regular one.
+fn lines_names(repo: &Path, rev: &str) -> Option<Vec<String>> {
+    let entry = git(repo, &["ls-tree", "-z", rev, "--", LINES_FILE])?;
+    if entry.is_empty() {
+        return Some(Vec::new());
+    }
+    if !entry.starts_with(b"100") {
+        return None;
+    }
+    let text = git(repo, &["cat-file", "blob", &format!("{rev}:{LINES_FILE}")])?;
+    let text = String::from_utf8_lossy(&text);
+    let names = text.match_indices("\"tests/").filter_map(|(at, _)| {
+        let (name, _) = text[at + 1..].split_once('"')?;
+        // A file only: a quoted folder would cover every test under it.
+        (plain(name) && !name.ends_with('/')).then(|| name.to_string())
+    });
+    Some(names.collect())
+}
+
+/// Issue 2053: whether `head` no longer names a test that `LINES_FILE` names at a merge base of
+/// `base` and `head`. Every merge base is read: one of a criss-cross history may hold the file as
+/// `head` does while another names more. A read that fails is "yes": the person is asked.
+pub(crate) fn drops_lines_name(repo: &Path, base: &str, head: &str) -> bool {
+    let entry = |rev: &str| git(repo, &["ls-tree", "-z", rev, "--", LINES_FILE]);
+    let read = || {
+        let bases = git(repo, &["merge-base", "--all", base, head])?;
+        let at_head = entry(head)?;
+        for mb in String::from_utf8_lossy(&bases).split_whitespace() {
+            // The same entry names the same tests.
+            if entry(mb)? == at_head {
+                continue;
+            }
+            let kept = lines_names(repo, head)?;
+            if lines_names(repo, mb)?.iter().any(|n| !kept.contains(n)) {
+                return Some(true);
+            }
+        }
+        Some(false)
+    };
+    read().unwrap_or(true)
+}
+
+/// The trust list of the project at `base`: the entries of its file, and the tests its
+/// `LINES_FILE` names (`lines_names`); `None` when the file is missing or holds a line that is
+/// neither a plain path, a `#` line nor blank, or when `LINES_FILE` cannot be read.
 pub fn trust_list(repo: &Path, base: &str) -> Option<Vec<String>> {
     let text = git(repo, &["show", &format!("{base}:{TRUST_FILE}")])?;
     let text = String::from_utf8(text).ok()?;
@@ -103,6 +152,7 @@ pub fn trust_list(repo: &Path, base: &str) -> Option<Vec<String>> {
         }
         out.push(line.to_string());
     }
+    out.extend(lines_names(repo, base)?);
     Some(out)
 }
 
@@ -535,5 +585,57 @@ mod tests {
         assert!(overlaps("a.rs", "a.rs"));
         assert!(!overlaps("src/hooks/", "src/hooksx.rs"));
         assert!(!overlaps("a.rs", "a.rsx"));
+    }
+
+    /// Issue 2053: two merge bases, `git merge-base`'s single one holding the registry as the
+    /// head does; the other names a test the head drops.
+    #[test]
+    fn a_name_of_any_merge_base_is_missed_when_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        // `git merge-base` picks among merge bases by commit time, so each commit is dated.
+        let at = |seconds: u32, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(["-c", run_repo::HOOKS_OFF, "-c", "commit.gpgsign=false"])
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .env("GIT_COMMITTER_DATE", format!("@{seconds} +0000"))
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let run = |args: &[&str]| at(0, args);
+        let commit = |registry: Option<&str>, other: &str, seconds: u32| {
+            if let Some(text) = registry {
+                std::fs::write(repo.join(LINES_FILE), text).unwrap();
+            }
+            std::fs::write(repo.join(other), other).unwrap();
+            run(&["add", "--all"]);
+            at(seconds, &["commit", "-q", "-m", other]);
+            run(&["rev-parse", "HEAD"])
+        };
+        let merge = |first: &str, second: &str, registry: &str| {
+            run(&["checkout", "-q", "--detach", first]);
+            run(&["merge", "-q", "--no-commit", "--no-ff", second]);
+            commit(Some(registry), "merged", 1_000_400)
+        };
+        let names = "\"tests/x.rs\"\n";
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let root = commit(Some(names), "root", 1_000_100);
+        // The later of the two bases is the one picked.
+        let dropped = commit(Some("none\n"), "dropped", 1_000_300);
+        run(&["checkout", "-q", "--detach", &root]);
+        let kept = commit(None, "kept", 1_000_200);
+        let base = merge(&dropped, &kept, names);
+        let head = merge(&kept, &dropped, "none\n");
+        let all = run(&["merge-base", "--all", &base, &head]);
+        assert!(all.contains(&dropped) && all.contains(&kept), "{all}");
+        let single = run(&["merge-base", &base, &head]);
+        assert_eq!(single, dropped, "the case needs the dropping side picked");
+        assert!(drops_lines_name(repo, &base, &head));
+        assert!(!drops_lines_name(repo, &base, &base));
     }
 }

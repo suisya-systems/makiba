@@ -8331,6 +8331,15 @@ pub(crate) fn safety_list_warning() -> Warned {
     }
 }
 
+/// The warning of Issue 2053: the pull request drops tests `src/lines.rs` named.
+pub(crate) fn safety_names_warning() -> Warned {
+    let file = super::design_approval::LINES_FILE;
+    Warned {
+        line: format!("the pull request drops tests from the list of safety tests ({file})"),
+        part: json!({"key": "safety_names", "file": file}),
+    }
+}
+
 /// The warning of Issue 282: a range approved under another mode than the one now.
 pub(crate) fn range_warning(id: i64, approved: &str, mode: &str) -> Warned {
     Warned {
@@ -9533,7 +9542,12 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
         v.merged_tests.is_empty() && gate::everyday_only(&clone, &base, head, &asked_files);
     v.everyday = everyday;
     match gate::own_paths(&clone, &base, head) {
-        Ok(own) => v.list_changed = own.iter().any(|p| p == super::design_approval::TRUST_FILE),
+        Ok(own) => {
+            use super::design_approval::{TRUST_FILE, drops_lines_name};
+            v.list_changed = own.iter().any(|p| p == TRUST_FILE);
+            // Not asked of `own`, which is read against one merge base alone.
+            v.names_dropped = drops_lines_name(&clone, &base, head);
+        }
         Err(e) if v.result != "rejected" => {
             v.result = "rejected".into();
             v.reason = format!(
@@ -10038,8 +10052,13 @@ impl Door {
         }
         // Issue 1535: the list of safety tests says what an early project is not asked about, so a
         // change to it is the person's to decide, in either phase and mode.
-        if event.as_ref().is_some_and(|v| v.list_changed) {
-            let Warned { line, part } = safety_list_warning();
+        // Issue 2053: so is a change that drops a test from it through `src/lines.rs`.
+        let list_warnings = event.as_ref().map_or_else(Vec::new, |v| {
+            let changed = v.list_changed.then(safety_list_warning);
+            let dropped = v.names_dropped.then(safety_names_warning);
+            changed.into_iter().chain(dropped).collect()
+        });
+        for Warned { line, part } in list_warnings {
             if allow {
                 warn = true;
                 parts.push(part);
@@ -10300,7 +10319,9 @@ impl Door {
             && language.is_empty()
             && !order.holds()
             && !order.person_holds()
-            && !event.as_ref().is_some_and(|v| v.list_changed);
+            && !event
+                .as_ref()
+                .is_some_and(|v| v.list_changed || v.names_dropped);
         let mut asked_back = false;
         if stale_only && let Some(t) = now.task.as_deref() {
             // The id of the newest command when the worker was asked at this head, if it was:
