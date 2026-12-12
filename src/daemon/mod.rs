@@ -62,7 +62,7 @@ mod tick;
 pub mod translate;
 mod triage;
 pub mod unasked;
-pub use project::hosts_of;
+pub use project::{hosts_of, reads_of};
 pub use push::sync_request;
 pub use triage::owner_repo_from_url;
 mod verify;
@@ -591,6 +591,16 @@ fn serve_until(
     let mut translate = translate::Translate::from_env(dir);
     let close = close::Close::new(Places::from_env(dir), org.to_string_lossy().into_owned());
     let mut push = push::Push::new(Places::from_env(dir));
+    // Issue 2010: the known private strings, derived once per start into the hooks folder; the
+    // push keeps how it went and refuses every job while it failed. No value is printed.
+    {
+        let hooks = Places::from_env(dir).settings.with_file_name("git-hooks");
+        let refreshed = crate::hooks::private_strings::refresh(&hooks);
+        if let Err(why) = &refreshed {
+            eprintln!("makibad: the list of known private strings: {why}");
+        }
+        push.private_strings_refreshed(refreshed);
+    }
     let mut merge = merge::Merge::new();
     // Issue 844: makibad's own merge request of a ready head nobody asked for, through a door of
     // its own on the same state.db (the merge verb serialises on the write transaction).

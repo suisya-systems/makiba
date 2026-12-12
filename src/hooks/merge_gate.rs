@@ -33,6 +33,10 @@
 //! (`dequeuePullRequest`) only narrows and passes. This stops mistakes, not an adversary: a renamed
 //! binary, a script on disk, other HTTP clients and the GitHub web UI are outside it. The bound
 //! against landing around makibad is GitHub's branch protection, not this hook.
+//!
+//! Before the landing rules it runs `ci_watch::check` (Issue 2020, step S-25 of `crate::lines`):
+//! a call that waits on CI or loops on sleep in the foreground is refused, unless it is run with
+//! `run_in_background`.
 
 use super::deny_push;
 use super::shell;
@@ -48,6 +52,7 @@ pub fn check(payload: &Value) -> Result<(), super::Refusal> {
     if super::field(payload, "/tool_name") != "Bash" {
         return Ok(());
     }
+    super::ci_watch::check(payload)?;
     let command = super::command(payload);
     parse(&command).map_err(|why| super::Refusal::new(LINE, command.trim(), why).at("gh pr merge"))
 }
@@ -166,8 +171,9 @@ const RUNNERS: &[&str] = &[
     "php", "lua", "sed", "awk", "gawk", "less", "eval", "source", ".", "watch", "script", "make",
     "just", "npx", "uvx", "flock", "ionice", "chrt", "taskset", "strace", "unbuffer",
 ];
-/// Programs that only read or print text: `gh` among their words is a mention.
-const TEXT: &[&str] = &[
+/// Programs that only read or print text: `gh` among their words is a mention (`ci_watch` reads
+/// `sleep` among them the same way).
+pub(super) const TEXT: &[&str] = &[
     "echo", "printf", "grep", "egrep", "fgrep", "zgrep", "rg", "cat", "head", "tail", "wc", "ls",
     "diff", "tee", "sed", "git", "jq", "sort", "uniq", "cut", "tr", "less", "more", "true",
     "false", "test", "[", "cd", "pwd", "mkdir", "touch", "cp", "mv", "rm", "ln", "chmod", "date",

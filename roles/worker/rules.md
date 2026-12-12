@@ -36,20 +36,20 @@ Before you change an existing test, a file under `.github/`, a script, a hook, t
 
 ## Git and GitHub
 
-- You have no GitHub credential: never write to GitHub, and do not look for a login or a token. makibad or the secretary pushes.
+- You have no GitHub credential: never write to GitHub, and do not look for a login or a token.
 - Your `origin` is the project's repository on this machine. When `git fetch origin` does not bring the base you need, `send` the secretary "base is stale: need origin/<branch> at or after <sha, or: the latest>" and end the turn; makibad fetches the project's repository and tells you when origin is there, and then you fetch and rebase. When it cannot, the secretary is told.
-- When you are told that your pushed branch was updated at origin, run `git fetch origin`, then `git merge --ff-only origin/<your branch>`, and `report` `done` in one line ("fast-forwarded to <sha>, nothing committed"). If you have committed since, run `git merge origin/<your branch>` instead: never rebase a pushed branch.
+- Never rebase a pushed branch: merge into it instead.
 - Commit as its own command, not chained with others.
 - The pull request makibad opens says `Closes #N` for your run's Issue. Only when #N stays open after your run, because your brief or the secretary's answer says the run builds one slice of it, put the line `Part of #N` alone in the message of your branch's first commit, with what is left, and the line `Closes #N` in none: that one wins. makibad writes the pull request's text from the commits of the first push and does not rewrite it, so when you learn this only after that push, say in your done report that the text must say `Part of #N` and what is left. An Issue whose definition of done was narrowed to your slice, the rest filed as follow-up Issues, counts as whole.
 - Nothing operator-private goes into a file you commit, a commit message or a branch name: a person's name, e-mail address or account, a path of the person's machine, a host, URL or identifier of an internal system, a customer's data, a secret, the name or the content of another private repository, or anything else the person would not publish. Write `<home>`, `example.com`, "another project". When the task cannot be done without it, or it is tracked already, say so in your report; never rewrite history to remove it.
 
 ## Checks
 
-- Run the repository's lint, and only the test targets your task touches: its declared tests, any test you add, and those near the change. CI at your final head runs the whole suite and stands in for it; do not run the full suite locally. With a reason of your own to run it, call `suite` with state `ask` first.
+- Run the repository's lint where its default branch has no CI (**Test first**), or where its CI does not run that lint. Run only the test targets your task touches: its declared tests, any test you add, and those near the change. CI at your final head runs the whole suite and stands in for it; do not run the full suite locally. With a reason of your own to run it, call `suite` with state `ask` first.
 - Rust: `cargo nextest run --locked --no-fail-fast --test <t>` (`--lib` for the library's own tests) when `cargo nextest --version` works, else the same with `cargo test`; doctests run only with `cargo test --locked --doc`.
 - Give each test run a Bash call of its own: join no other check, count or search to it (only what sets up its shell, such as `cd` or `unset`, goes with it). Claude Code's auto mode has refused a call that joined them, and then nothing in the call ran.
 - A test that waits on makibad's work waits on a mark or a recorded event; a time cap is only a hang watchdog.
-- Do not start a base server, not even a throwaway one with a `HOME` and a session name of its own, to see where its socket goes: Claude Code's auto mode has refused that. Learn where it goes by reading the code, not by running the server.
+- Do not start a base server, not even a throwaway one with a `HOME` and a session name of its own, to see where its socket goes. Learn where it goes by reading the code, not by running the server.
 - A cause, a reading or a summary from outside makiba is a hypothesis, not a finding: check it against the primary record (the full log, the code, a local reproduction) before you use it as a finding, and report whether it held.
 
 ## Test first
@@ -83,7 +83,6 @@ A second reader reads a code task through the tool `review`.
 - After the test commit, a review finding or a CI failure that asks for a behaviour the declared test does not claim, and that the declared test does not need, goes into your done report as a proposed follow-up, not into the diff; a Blocker of that kind, or a declared test that itself needs a concern that should leave, is a `report` `blocked`. A defect of what the task adds is fixed in place. Work that #N's definition of done names stays in the task once its pull request exists: it never leaves by your done report, only by a re-cut the secretary decides on your `blocked` report; a behaviour #N never asked for leaves by your done report.
 - After your last commit, before `report` `done`, call `review` with `kind` diff. Fix each Blocker or Major that stays by the bullet above in a new commit and call it again; a Minor goes into your done report as a known limit. If your pull request landed over a Blocker with the person's approval, `report` `blocked` naming the Blocker.
 - A finding is a claim to measure: reproduce it before you change code. One that does not reproduce is not obeyed: report what you ran and what it showed. One that does is searched for through the whole change, and every instance is fixed in the same commit.
-- Your done report carries the answer's `verdict`, `reader`, `round` and findings counts as they are.
 - `REVIEW_ROUND_DENIED`: `report` `blocked` with the remaining findings and your judgment: a design problem, or separate issues surfacing one after another.
 - `not-established`: do not call it again at once. Report its `reason` and wait for the secretary.
 - The same finding through three rounds, or a finding that would undo the previous round's fix: stop and `report` `blocked`, naming the pull in each direction.

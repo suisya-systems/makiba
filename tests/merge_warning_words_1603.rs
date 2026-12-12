@@ -360,8 +360,23 @@ impl Case {
         id
     }
 
+    /// Issue 2021: the PR watch's `queue_readiness` `ready` of `head` of PR `pr`, which a merge
+    /// request at that head needs.
+    fn told_ready(&self, pr: i64, head: &str) {
+        let w = StateWriter::open(&self.db).unwrap();
+        w.append_event(&NewEvent {
+            kind: "queue_readiness",
+            actor: Some("makibad"),
+            payload: Some(&json!({"repo": self.repo, "pr": pr, "head_oid": head,
+                                  "verdict": "ready"})),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+
     /// The secretary's `merge` request for PR 7 at `head`: its pending entry's warnings.
     fn request(&self, head: &str) -> Vec<String> {
+        self.told_ready(7, head);
         let a = self
             .door
             .handle(

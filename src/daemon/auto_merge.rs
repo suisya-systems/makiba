@@ -115,7 +115,8 @@ pub(super) struct Again {
 }
 
 /// Issue 1805: the newest merge request of `head` of `repo#pr`, anyone's (but one refused for a
-/// hold, Issue 1976), when it could not be
+/// hold, Issue 1976, for a head never told ready, Issue 2021, or for an `update` or `hold`
+/// readiness, Issue 2042), when it could not be
 /// run (the gate answered `unavailable` with no pending entry, or its act ended `merge_unknown`
 /// with the pull request open), no merge act of the head came after it and makibad has not asked
 /// again after it.
@@ -136,7 +137,7 @@ fn again_due(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<Option<A
                AND lower(json_extract(args_json, '$.repo')) = lower(?1)
                AND json_extract(args_json, '$.pr') = ?2
                AND lower(json_extract(args_json, '$.head')) = lower(?3)
-               AND NOT {HELD}
+               AND NOT {NOT_COUNTED}
              ORDER BY id DESC LIMIT 1"
             ),
             params![repo, pr, head],
@@ -377,13 +378,17 @@ pub(super) fn old_hold(
     .optional()?)
 }
 
-/// Issue 1976: the merge request command `m` was refused for a hold (a `merge_request_held`
-/// names it): it is not the head's request, so makibad asks for the head after the lift.
-const HELD: &str = "EXISTS (SELECT 1 FROM events h WHERE h.kind = 'merge_request_held'
+/// The merge request command `m` was refused for a hold (Issue 1976, a `merge_request_held` names
+/// it), or for a head never told ready (Issue 2021) or whose readiness is `update` or `hold` (Issue
+/// 2042), a `merge_request_unready` naming it: it is not the head's request, so makibad asks for
+/// the head after the lift, or once it is told ready.
+const NOT_COUNTED: &str = "EXISTS (SELECT 1 FROM events h
+                      WHERE h.kind IN ('merge_request_held', 'merge_request_unready')
                       AND json_extract(h.payload_json, '$.command_id') = m.id)";
 
 /// Whether a merge request for `head` of `repo#pr` was made, by anyone (makibad included), but a
-/// request refused for a hold (Issue 1976).
+/// request refused for a hold (Issue 1976), for a head never told ready (Issue 2021) or for an
+/// `update` or `hold` readiness (Issue 2042).
 fn requested(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<bool> {
     Ok(c.query_row(
         &format!(
@@ -392,7 +397,7 @@ fn requested(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<bool> {
                AND lower(json_extract(args_json, '$.repo')) = lower(?1)
                AND json_extract(args_json, '$.pr') = ?2
                AND lower(json_extract(args_json, '$.head')) = lower(?3)
-               AND NOT {HELD})"
+               AND NOT {NOT_COUNTED})"
         ),
         params![repo, pr, head],
         |q| q.get(0),

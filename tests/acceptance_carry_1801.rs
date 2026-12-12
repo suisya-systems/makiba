@@ -470,7 +470,22 @@ impl Case {
             .handle(Some(&self.secretary), name, args, None, true)
     }
 
+    /// Issue 2021: the PR watch's `queue_readiness` `ready` of `head` of PR `pr`, which a merge
+    /// request at that head needs.
+    fn told_ready(&self, pr: i64, head: &str) {
+        let w = StateWriter::open(&self.db).unwrap();
+        w.append_event(&NewEvent {
+            kind: "queue_readiness",
+            actor: Some("makibad"),
+            payload: Some(&json!({"repo": self.repo, "pr": pr, "head_oid": head,
+                                  "verdict": "ready"})),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+
     fn request_at(&self, head: &str, method: &str) -> Value {
+        self.told_ready(7, head);
         self.tool(
             "merge",
             json!({"action": "request", "repo": self.repo, "pr": 7, "head": head, "method": method}),

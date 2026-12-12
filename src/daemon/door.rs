@@ -502,6 +502,8 @@ fn more_args(v: Verb) -> &'static [&'static str] {
             "owners_read",
             "hosts_read",
             "hosts",
+            "reads_read",
+            "reads",
             "notes",
             "ci_words",
             "branch",
@@ -1862,6 +1864,23 @@ fn asked_already(
     context: &Value,
     own: Option<i64>,
 ) -> Result<(), DoorError> {
+    match same_stop_entry(c, task, context, own)? {
+        None => Ok(()),
+        Some((id, asked)) => Err(refuse(
+            ErrorKind::Conflict,
+            format!("pending entry {id} of task {task} is already open for this stop: {asked:?}"),
+            "the person is asked once: act on that entry (a merge entry is closed by the merge); a question of another stop says so with the pending tool's stop_line (budget, tests, gate or own), and your own design or review-round question is withdrawn before it is asked otherwise",
+        )),
+    }
+}
+
+/// The entry `asked_already` refuses for: its number and question.
+fn same_stop_entry(
+    c: &Connection,
+    task: &str,
+    context: &Value,
+    own: Option<i64>,
+) -> Result<Option<(i64, String)>, DoorError> {
     let design = context["kind"] == "design";
     let rounds = context.get("review_rounds").is_some();
     let open: Option<(i64, String)> = c
@@ -1899,14 +1918,43 @@ fn asked_already(
         )
         .optional()
         .map_err(internal)?;
-    match open {
-        None => Ok(()),
-        Some((id, asked)) => Err(refuse(
-            ErrorKind::Conflict,
-            format!("pending entry {id} of task {task} is already open for this stop: {asked:?}"),
-            "the person is asked once: act on that entry (a merge entry is closed by the merge); a question of another stop says so with the pending tool's stop_line (budget, tests, gate or own), and your own design or review-round question is withdrawn before it is asked otherwise",
-        )),
+    Ok(open)
+}
+
+/// Whether the turn `key` has an `unasked_question` raised and not cleared (Issue 1774).
+fn unasked_open(c: &Connection, key: &str) -> Result<bool, DoorError> {
+    c.query_row(
+        "SELECT COALESCE((SELECT kind FROM events
+           WHERE kind IN ('anomaly_raised', 'anomaly_cleared')
+             AND json_extract(payload_json, '$.rule') = 'unasked_question'
+             AND json_extract(payload_json, '$.turn_key') = ?1
+           ORDER BY id DESC LIMIT 1) = 'anomaly_raised', 0)",
+        [key],
+        |r| r.get(0),
+    )
+    .map_err(internal)
+}
+
+/// The answer to an add that links the entry `id` to the turn `key` (Issue 2029). The add's
+/// owner mark, which is only ever set, goes on the linked entry.
+fn link(c: &Connection, id: i64, status: &str, key: &str, context: &Value) -> Response {
+    if context["owner"] == true {
+        c.execute(
+            "UPDATE pending SET context_json = json_set(context_json, '$.owner', json('true'))
+             WHERE id = ?1",
+            [id],
+        )
+        .map_err(internal)?;
     }
+    Ok(json!({"id": id, "status": status, "covers": key}))
+}
+
+/// The turn key in the secretary's `covers` when its unasked question is raised (Issue 2029).
+fn covering<'a>(c: &Connection, role: Role, args: &'a Value) -> Result<Option<&'a str>, DoorError> {
+    Ok(match args.get("covers").and_then(Value::as_str) {
+        Some(key) if role == Role::Secretary && unasked_open(c, key)? => Some(key),
+        _ => None,
+    })
 }
 
 fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
@@ -1937,18 +1985,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                 return Err(usage(format!("why is no_question or no_task, not {why:?}")));
             }
             // Only a raised one: a clear of a turn not raised (yet) would hide its question.
-            let open: bool = c
-                .query_row(
-                    "SELECT COALESCE((SELECT kind FROM events
-                       WHERE kind IN ('anomaly_raised', 'anomaly_cleared')
-                         AND json_extract(payload_json, '$.rule') = 'unasked_question'
-                         AND json_extract(payload_json, '$.turn_key') = ?1
-                       ORDER BY id DESC LIMIT 1) = 'anomaly_raised', 0)",
-                    [key],
-                    |r| r.get(0),
-                )
-                .map_err(internal)?;
-            if !open {
+            if !unasked_open(c, key)? {
                 return Err(refuse(
                     ErrorKind::NotFound,
                     format!("no open unasked_question for the turn {key:?}"),
@@ -2018,6 +2055,25 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
             if !run_exists(w, task)? {
                 return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
             }
+            // Issue 2029: with covers of a raised unasked question, an entry that already holds
+            // the question is linked to the turn, neither refused nor made a second time.
+            let linking = covering(c, role, args)?;
+            if let Some(key) = linking {
+                let escalated: Option<i64> = c
+                    .query_row(
+                        "SELECT p.id FROM pending p JOIN runs r ON r.id = p.run_id
+                         WHERE r.task_id = ?1 AND p.kind = 'question' AND p.question = ?2
+                           AND p.status = 'escalated' AND p.prompt_text IS NULL
+                         ORDER BY p.id LIMIT 1",
+                        params![task, q],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(internal)?;
+                if let Some(id) = escalated {
+                    return link(c, id, "escalated", key, &context);
+                }
+            }
             answered_decides(c, task, q)?;
             // The same question of the same task, still open, is that entry (pending_decisions.py
             // `append`); once escalated, withdrawn or answered, it opens a new one. An entry made
@@ -2041,8 +2097,21 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                 .map_err(internal)?;
                 return Ok(json!({"id": id, "status": "open"}));
             }
-            if role == Role::Secretary {
-                asked_already(c, task, &context, None)?;
+            if role == Role::Secretary
+                && let Err(refused) = asked_already(c, task, &context, None)
+            {
+                let Some(key) = linking else {
+                    return Err(refused);
+                };
+                let Some((id, _)) = same_stop_entry(c, task, &context, None)? else {
+                    return Err(refused);
+                };
+                let status: String = c
+                    .query_row("SELECT status FROM pending WHERE id = ?1", [id], |r| {
+                        r.get(0)
+                    })
+                    .map_err(internal)?;
+                return link(c, id, &status, key, &context);
             }
             c.execute(
                 "INSERT INTO pending (run_id, kind, question, context_json)
@@ -2054,6 +2123,26 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
         }
         action @ ("escalate" | "withdraw") => {
             let id = id_arg(args)?;
+            // Issue 2029: an entry already put to the person, named with covers, is linked to
+            // the turn whose question was raised as unasked, and left as it is. A merge asks
+            // the person while it is open.
+            if action == "escalate"
+                && let Some(key) = covering(c, role, args)?
+            {
+                let put: Option<String> = c
+                    .query_row(
+                        "SELECT status FROM pending WHERE id = ?1
+                           AND (status IN ('escalated', 'answered')
+                                OR (kind = 'merge' AND status = 'open'))",
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(internal)?;
+                if let Some(status) = put {
+                    return Ok(json!({"id": id, "status": status, "covers": key}));
+                }
+            }
             // Issue 432: a pending merge stays open for the person's key (an escalated one could
             // not be approved) and is withdrawn by merge withdraw, with its notice.
             let merge: bool = c
@@ -6817,6 +6906,9 @@ fn config(w: &StateWriter, actor: &str, args: &Value) -> Response {
 
 fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
     let key = str_arg(args, "key")?;
+    if key == super::project::READS_KEY {
+        return read_paths(w, args);
+    }
     if super::settings::find(key).is_none() {
         return Err(usage(format!(
             "no setting {key:?}; the settings are {}",
@@ -7075,6 +7167,28 @@ fn network_hosts(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Re
     Ok(v)
 }
 
+/// `config get read_paths --project <slug>` (Issue 1996): the project's kept list of folders under
+/// home its workers may read, read by slug whether or not the project is registered yet. No verb
+/// sets it: makibad writes it at `setup apply`, from the reviewed tool groups only.
+fn read_paths(w: &StateWriter, args: &Value) -> Response {
+    let key = super::project::READS_KEY;
+    if str_arg(args, "action")? != "get" {
+        return Err(refuse(
+            ErrorKind::Denied,
+            format!("{key} is written by makibad only: makiba setup drafts it"),
+            "",
+        ));
+    }
+    let project = args
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| usage(format!("{key} is a project's: name it with --project")))?;
+    plain_name("project", project)?;
+    let v = super::language::get(w.conn(), project, key).map_err(internal)?;
+    Ok(json!({"key": key, "project": project, "value": v}))
+}
+
 /// `config get|set secretary_read_paths` (Issue 2011): the folders of the person's the secretary
 /// may read, a comma list of absolute paths (`secretary_reads::paths_value`). Stored as
 /// `config_set`; the secretary's hook reads the newest at each read, so it applies at once.
@@ -7221,7 +7335,11 @@ fn setup_blocked(conn: &Connection, record: &Value) -> rusqlite::Result<Option<&
     let hosts_differ = !super::setup::new_hosts(record).is_empty()
         && setup_setting(conn, slug, super::project::HOSTS_KEY)?
             != super::setup::text(record, "hosts_read");
-    if owners_differ || hosts_differ {
+    // Issue 1996: as for hosts, the kept list must still be the one the proposal was read with.
+    let reads_differ = !super::setup::new_reads(record).is_empty()
+        && setup_setting(conn, slug, super::project::READS_KEY)?
+            != super::setup::text(record, "reads_read");
+    if owners_differ || hosts_differ || reads_differ {
         return Ok(Some("changed"));
     }
     if slug.is_empty() {
@@ -7310,6 +7428,27 @@ pub(super) fn setup_checked(args: &Value) -> Result<Value, DoorError> {
     if slug.is_none() && (register || !hosts.is_empty()) {
         return Err(bad("a project and its hosts need a slug"));
     }
+    // Issue 1996: the tool groups makibad drafted, by name only; the door maps each to its paths
+    // at the apply. A record without them (kept before, or by an older setup) drafts nothing.
+    let mut reads = Vec::new();
+    for r in args["reads"].as_array().into_iter().flatten() {
+        let group = super::setup::text(r, "group");
+        if crate::agents::read_scope::paths_of(group).is_none() {
+            return Err(bad("an unknown tool group"));
+        }
+        let sources: Vec<String> = r["sources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .take(16)
+            .map(super::setup::shown)
+            .collect();
+        reads.push(json!({"group": group, "sources": sources}));
+    }
+    if slug.is_none() && !reads.is_empty() {
+        return Err(bad("a project's tool groups need a slug"));
+    }
     let mut notes = Vec::new();
     for n in list("notes")? {
         let kind = super::setup::text(n, "kind");
@@ -7336,6 +7475,10 @@ pub(super) fn setup_checked(args: &Value) -> Result<Value, DoorError> {
         "hosts": hosts,
         "notes": notes,
     });
+    if !reads.is_empty() {
+        record["reads"] = reads.into();
+        record["reads_read"] = super::setup::shown(super::setup::text(args, "reads_read")).into();
+    }
     if let Some(w @ ("no_ci" | "publish_only")) = args["ci_words"].as_str() {
         record["ci_words"] = w.into();
     }
@@ -7623,6 +7766,52 @@ fn asking_changed(conn: &Connection, project: &str, read: &Value) -> rusqlite::R
     )
 }
 
+/// Issue 1996: the `read_paths` value a kept read sets, `None` when it drafts no new group: the
+/// spellings it was read with, then each entry of its groups (`read_scope::GROUPS`) not already
+/// there. A group no table names, or an entry `read_scope::crossing` refuses in makibad's home as
+/// it stands now, refuses the whole read.
+fn setup_reads(record: &Value) -> Result<Option<String>, DoorError> {
+    use crate::agents::read_scope;
+    let groups = super::setup::new_reads(record);
+    if groups.is_empty() {
+        return Ok(None);
+    }
+    let home = read_scope::home().ok_or_else(|| {
+        refuse(
+            ErrorKind::Unavailable,
+            "no home folder is known: the tool groups' folders are read in it; nothing set",
+            "",
+        )
+    })?;
+    let mut value: Vec<String> = super::setup::parts(super::setup::text(record, "reads_read"))
+        .into_iter()
+        .map(String::from)
+        .collect();
+    for g in groups {
+        let entries = read_scope::paths_of(g).ok_or_else(|| {
+            refuse(
+                ErrorKind::Conflict,
+                format!("{g:?} is no tool group; nothing set"),
+                "",
+            )
+        })?;
+        for e in entries {
+            let s = read_scope::spelled(e);
+            if let Some(why) = read_scope::crossing(&s, &home) {
+                return Err(refuse(
+                    ErrorKind::Conflict,
+                    format!("{why}; nothing set"),
+                    "",
+                ));
+            }
+            if !value.contains(&s) {
+                value.push(s);
+            }
+        }
+    }
+    Ok(Some(value.join(",")))
+}
+
 /// The door's `setup` (the person's alone: no other role lists the verb), in its transaction:
 /// `propose` keeps a record and answers its read number, `show` answers a current one, `apply`
 /// sets what it holds. An error rolls all of it back.
@@ -7670,6 +7859,9 @@ fn setup_verb(w: &StateWriter, actor: &str, args: &Value) -> Response {
             {
                 return Err(refuse(ErrorKind::Conflict, "nothing to apply", ""));
             }
+            // Issue 1996: the tool groups' paths, each asked against the lines in makibad's home
+            // as it stands now, before anything is set: one that crosses refuses the whole read.
+            let reads = setup_reads(&record)?;
             let set = |key: &str, project: Option<&str>, value: String, had: &str| {
                 let mut args = json!({"action": "set", "key": key, "value": value, "expect": had});
                 if let Some(p) = project {
@@ -7714,6 +7906,19 @@ fn setup_verb(w: &StateWriter, actor: &str, args: &Value) -> Response {
                     super::setup::with(had, &new),
                     had,
                 )?;
+            }
+            if let Some(value) = reads {
+                let had = super::setup::text(&record, "reads_read");
+                if setup_setting(w.conn(), slug, super::project::READS_KEY).map_err(internal)?
+                    != had
+                {
+                    let why = format!(
+                        "{} of {slug} changed since this setup read it; nothing set",
+                        super::project::READS_KEY
+                    );
+                    return Err(refuse(ErrorKind::Conflict, why, ""));
+                }
+                super::project::set_reads(w, actor, slug, &value).map_err(internal)?;
             }
             let read = &record["read"];
             event("setup_applied", &json!({"repo": repo, "read": read}))?;
@@ -11101,23 +11306,64 @@ fn merge_check(w: &StateWriter, repo: &str, pr: i64) -> Result<String, DoorError
             "wait for the update's notice and the new head's notices",
         ));
     }
-    if let Some(head) = super::prwatch::newest_head(w.conn(), &task).map_err(internal)?
-        && let Some(r) =
-            super::prwatch::newest_readiness(w.conn(), repo, pr, &head).map_err(internal)?
-        && matches!(r.verdict.as_str(), "update" | "hold")
-    {
-        return Err(refuse(
-            ErrorKind::Conflict,
-            format!(
-                "{repo}#{pr} at {} is not ready for the queue (makibad's queue_readiness {}: {}); nothing was judged or sent",
-                &head[..head.len().min(7)],
-                r.id,
-                r.reason.as_deref().unwrap_or("update")
-            ),
-            "wait for its update and the new head's notices; a conflict the update could not resolve goes to the worker",
-        ));
+    if let Some((_, u)) = readiness_refusal(w.conn(), repo, pr, &task).map_err(internal)? {
+        return Err(u.refusal);
     }
     Ok(task)
+}
+
+/// `merge_check`'s readiness rule for `repo#pr` followed by `task`: the run's newest head, when its
+/// newest `queue_readiness` is `update` or `hold`, with that record and the refusal it makes.
+/// Issue 2042: `refuse_request` reads it again to record such a refusal as `refuse_unready` does.
+fn readiness_refusal(
+    c: &Connection,
+    repo: &str,
+    pr: i64,
+    task: &str,
+) -> crate::db::Result<Option<(String, Unready)>> {
+    let Some(head) = super::prwatch::newest_head(c, task)? else {
+        return Ok(None);
+    };
+    let Some(r) = super::prwatch::newest_readiness(c, repo, pr, &head)? else {
+        return Ok(None);
+    };
+    if !matches!(r.verdict.as_str(), "update" | "hold") {
+        return Ok(None);
+    }
+    let refusal = refuse(
+        ErrorKind::Conflict,
+        format!(
+            "{repo}#{pr} at {} is not ready for the queue (makibad's queue_readiness {}: {}); nothing was judged or sent",
+            &head[..head.len().min(7)],
+            r.id,
+            r.reason.as_deref().unwrap_or("update")
+        ),
+        "wait for its update and the new head's notices; a conflict the update could not resolve goes to the worker",
+    );
+    let u = Unready {
+        readiness: Some(r.id),
+        verdict: Some(r.verdict),
+        refusal,
+    };
+    Ok(Some((head, u)))
+}
+
+/// Issue 2042: whether `e` is `merge_check`'s readiness refusal of `repo#pr`, read again as
+/// `merge_check` reads it (the run it finds, its newest head): that run's task, the head and the
+/// record. `None` when it is another refusal, or the record changed since.
+fn readiness_refused(
+    c: &Connection,
+    repo: &str,
+    pr: i64,
+    e: &DoorError,
+) -> Option<(String, String, Unready)> {
+    let task = super::prwatch::followed(c, None)
+        .ok()?
+        .into_iter()
+        .find(|f| f.pr == pr && f.repo.eq_ignore_ascii_case(repo))?
+        .task;
+    let (head, u) = readiness_refusal(c, repo, pr, &task).ok()??;
+    (u.refusal == *e).then_some((task, head, u))
 }
 
 /// Issue 1976: a hold that stands on a pull request, and the refusal of a merge it makes.
@@ -11205,7 +11451,9 @@ fn hold_stands(c: &Connection, repo: &str, pr: i64) -> crate::db::Result<Option<
 /// Issue 1976: record the refusal `e` of a merge request (not makibad's own) and, when it is a
 /// hold's, a `merge_request_held` that names its command, in one transaction: such a command is
 /// not the head's merge request for makibad (`auto_merge::requested`, `again_due`), so makibad
-/// asks for the head after the lift.
+/// asks for the head after the lift. Issue 2042: when it is `merge_check`'s readiness refusal (an
+/// `update` or `hold` verdict), it is recorded by `refuse_unready`, so makibad asks for the head
+/// once it is told ready.
 fn refuse_request(
     w: &StateWriter,
     actor: &str,
@@ -11219,6 +11467,9 @@ fn refuse_request(
     let held = match hold_stands(w.conn(), repo, pr) {
         Ok(Some(h)) if h.refusal == e => h,
         _ => {
+            if let Some((task, head, u)) = readiness_refused(w.conn(), repo, pr, &e) {
+                return refuse_unready(w, actor, args, idem, &task, (repo, pr, &head), u);
+            }
             let _ = record(w, actor, "merge", args, idem, &r);
             return r;
         }
@@ -11250,6 +11501,142 @@ fn refuse_request(
         Err(err) => {
             let _ = w.rollback();
             eprintln!("makibad: cannot record a held merge request of {actor}: {err}");
+        }
+    }
+    r
+}
+
+/// Issue 2021 (stop line 8): why a merge request at `head` of `repo#pr` is refused for its
+/// readiness: the newest `queue_readiness` at that head (its id and verdict, when there is one)
+/// and the refusal.
+struct Unready {
+    readiness: Option<i64>,
+    verdict: Option<String>,
+    refusal: DoorError,
+}
+
+/// Issue 2021 (stop line 8): a merge request that is neither makibad's own nor the person's goes
+/// on only at a head whose newest `queue_readiness` is `ready`, or under one of the line's
+/// exceptions: (a) the newest is `unknown` (readiness could not judge it) and the request carries
+/// the secretary's finding `found_ready`; (b) the newest CI watch result of the pull request is a
+/// `ci_watch_failed` at the head whose reason starts `no_checks:` (the no-checks request); (c)
+/// makibad itself asked for the head on the by-construction path (a request of its own whose
+/// `auto.approvable` is set, auto_merge.rs). `None` when it goes on.
+fn unready_refusal(
+    c: &Connection,
+    args: &Value,
+    repo: &str,
+    pr: i64,
+    head: &str,
+) -> Result<Option<Unready>, DoorError> {
+    let newest = super::prwatch::newest_readiness(c, repo, pr, head).map_err(internal)?;
+    let verdict = newest.as_ref().map(|r| r.verdict.as_str());
+    if verdict == Some("ready") {
+        return Ok(None);
+    }
+    let found = args
+        .get("found_ready")
+        .and_then(Value::as_str)
+        .is_some_and(|t| !t.trim().is_empty());
+    if verdict == Some("unknown") && found {
+        return Ok(None);
+    }
+    let watch: Option<(String, Option<String>, Option<String>)> = c
+        .query_row(
+            "SELECT kind, json_extract(payload_json, '$.head_oid'),
+                    json_extract(payload_json, '$.reason') FROM events
+             WHERE kind IN ('ci_completed', 'ci_watch_failed')
+               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_extract(payload_json, '$.pr') = ?2
+             ORDER BY id DESC LIMIT 1",
+            params![repo, pr],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    if let Some((kind, Some(h), Some(reason))) = &watch
+        && kind == "ci_watch_failed"
+        && h.eq_ignore_ascii_case(head)
+        && reason.starts_with("no_checks:")
+    {
+        return Ok(None);
+    }
+    let by_construction: bool = c
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM commands WHERE verb = 'merge' AND actor = 'makibad'
+               AND coalesce(json_extract(args_json, '$.action'), 'request') = 'request'
+               AND lower(json_extract(args_json, '$.repo')) = lower(?1)
+               AND json_extract(args_json, '$.pr') = ?2
+               AND lower(json_extract(args_json, '$.head')) = lower(?3)
+               AND json_type(args_json, '$.auto.approvable') = 'integer')",
+            params![repo, pr, head],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if by_construction {
+        return Ok(None);
+    }
+    let what = match &newest {
+        None => "none is recorded".to_string(),
+        Some(r) => format!("the newest is queue_readiness {}: {}", r.id, r.verdict),
+    };
+    Ok(Some(Unready {
+        readiness: newest.as_ref().map(|r| r.id),
+        verdict: newest.as_ref().map(|r| r.verdict.clone()),
+        refusal: refuse(
+            ErrorKind::Conflict,
+            format!(
+                "{repo}#{pr} at {} has no queue-readiness record that says it can be queued ({what}); nothing was judged or sent",
+                &head[..head.len().min(7)]
+            ),
+            "wait for the queue-readiness notice: makibad asks for a ready head itself. For a head makibad cannot judge, judge it by the readiness rule and ask again with found_ready (your finding)",
+        ),
+    }))
+}
+
+/// Issue 2021: record the refusal `u` of a merge request at `head` and a `merge_request_unready`
+/// that names its command, in one transaction: such a command is not the head's merge request
+/// for makibad (`auto_merge::requested`, `again_due`), so makibad asks for the head once it is
+/// told ready.
+#[allow(clippy::too_many_arguments)]
+fn refuse_unready(
+    w: &StateWriter,
+    actor: &str,
+    args: &Value,
+    idem: Option<&str>,
+    task: &str,
+    (repo, pr, head): (&str, i64, &str),
+    u: Unready,
+) -> Response {
+    let r: Response = Err(u.refusal.clone());
+    if begin_as(w, "door merge unready").is_err() {
+        let _ = record(w, actor, "merge", args, idem, &r);
+        return r;
+    }
+    let written = (|| -> crate::db::Result<()> {
+        let Some(command) = insert_command(w, actor, "merge", args, idem, "rejected", &r) else {
+            return Err(crate::db::Error::Sqlite(
+                rusqlite::Error::QueryReturnedNoRows,
+            ));
+        };
+        w.append_event(&NewEvent {
+            kind: "merge_request_unready",
+            actor: Some(actor),
+            payload: Some(
+                &json!({"command_id": command, "task_id": task, "repo": repo,
+                                  "pr": pr, "head": head, "readiness": u.readiness,
+                                  "verdict": u.verdict, "by": actor}),
+            ),
+            run_task_id: Some(task),
+            ..Default::default()
+        })?;
+        Ok(())
+    })();
+    match written.and_then(|()| w.commit()) {
+        Ok(()) => {}
+        Err(err) => {
+            let _ = w.rollback();
+            eprintln!("makibad: cannot record an unready merge request of {actor}: {err}");
         }
     }
     r
@@ -12503,18 +12890,50 @@ impl Door {
         // Issue 872: a refusal of makibad's own request before the gate's verdict records
         // nothing, so it does not count as the head's merge request; makibad asks again once the
         // head waits again.
-        if let Err(e) = merge_check(&w, &repo, pr) {
-            return if auto {
-                Err(e)
-            } else {
-                refuse_request(&w, actor, args, idem, &repo, pr, e)
-            };
+        let followed = match merge_check(&w, &repo, pr) {
+            Ok(t) => t,
+            Err(e) => {
+                return if auto {
+                    Err(e)
+                } else {
+                    refuse_request(&w, actor, args, idem, &repo, pr, e)
+                };
+            }
+        };
+        // Issue 2021 (stop line 8): a request that is neither makibad's own (bound by its own
+        // readiness reading) nor made with the person's key goes on only at a head told ready, or
+        // under one of the line's exceptions; refused before the gate, nothing judged or sent.
+        let bound = !auto && role != Role::Person;
+        if bound {
+            match unready_refusal(w.conn(), args, &repo, pr, &head) {
+                Ok(None) => {}
+                Ok(Some(u)) => {
+                    return refuse_unready(&w, actor, args, idem, &followed, (&repo, pr, &head), u);
+                }
+                Err(e) => return fail(&w, Err(e)),
+            }
         }
         let gated = self.gate_for_merge(w, "door merge", (actor, args, idem), (&repo, pr, &head));
         let (w, rows, found) = match gated {
             Ok(g) => g,
             Err(r) => return r,
         };
+        // Issue 2021: read again first in the transaction that records the request, before any of
+        // its exits commits: a readiness or watch record committed while the lock was released is
+        // the one judged, and the gate's row goes with the refusal.
+        if bound {
+            match unready_refusal(w.conn(), args, &repo, pr, &head) {
+                Ok(None) => {}
+                Ok(Some(u)) => {
+                    let _ = w.rollback();
+                    return refuse_unready(&w, actor, args, idem, &followed, (&repo, pr, &head), u);
+                }
+                Err(e) => {
+                    let _ = w.rollback();
+                    return fail(&w, Err(e));
+                }
+            }
+        }
         // Issue 621: read in the transaction that records the request, so a read or a setting
         // committed while the lock was released is the one judged.
         match required_checks_refusal(&w, &repo) {
@@ -15187,7 +15606,7 @@ fn tool(v: Verb) -> Value {
             &["task_id"],
         ),
         Verb::Pending => (
-            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. The person is asked once: add is refused, with the entry's number, while an unanswered entry of the task asks about the same stop (a stop question makibad wrote, or your own escalated design or review-round question). stop_line (budget, tests, gate) names the stop your question is about, own says it is about none of them; a stop makibad writes later of that line takes your entry's place. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it sets such an allowance, and that yes raises the task's allowance to the entry's number by itself. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them. set_aside (id, reason) is the secretary's own: it sets aside the entry of a step auto mode refused for the secretary when nothing needs it, with a one-line reason; the entry leaves the person's list but stays listed with the reason, and the person can still answer or withdraw it. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold.",
+            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. The person is asked once: add is refused, with the entry's number, while an unanswered entry of the task asks about the same stop (a stop question makibad wrote, or your own escalated design or review-round question). stop_line (budget, tests, gate) names the stop your question is about, own says it is about none of them; a stop makibad writes later of that line takes your entry's place. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it sets such an allowance, and that yes raises the task's allowance to the entry's number by itself. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them. set_aside (id, reason) is the secretary's own: it sets aside the entry of a step auto mode refused for the secretary when nothing needs it, with a one-line reason; the entry leaves the person's list but stays listed with the reason, and the person can still answer or withdraw it. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; when an entry already holds that question, escalate with its id and covers links it (also an escalated or answered one) instead of making another; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold.",
             Map::from_iter(
                 [
                     (
@@ -15378,7 +15797,7 @@ fn tool(v: Verb) -> Value {
             &["state", "task"],
         ),
         Verb::Merge => (
-            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. The person's approval of a landing carries to a later head when every commit since is a merge of the base and the branch's own diff to the base is the same patch, by the same method, with no warning they were not shown and no hold for their answer: the answer is then accepted with approval_carried naming the approved head and entry, and no entry is made. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then posts the signed comment and reruns the failed jobs itself, and the next request at that head and method, once CI passed there, lands on that approval. makibad itself asks for such a head, at once, when its CI failed in acceptance alone and every acceptance-check line of that job's log is approvable (not when one says not approvable, another check failed or a hold stands): do not call merge for it, and its notice gives the answer. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it. A head makibad told you can be queued and that no merge request named is asked for by makibad itself, at once (after the set time MAKIBA_AUTO_MERGE_AFTER_MS when one is set), through the same gate, and you get a notice afterwards: do not call merge on that notice, and when a pull request must wait, hold it before the head you push can be ready. makibad asks for a head once; once a merge request that names the head is recorded, yours or its own, it asks again only after a request that could not be run. When its notice says the gate allowed its request, do not call merge for that head. When a merge request at a head (yours or makibad's) ends unavailable with no pending entry, or its merge act ends not known with the pull request open, makibad asks again for that head itself, by the same method, at most 3 times, while the head is the one it told you can be queued and no hold stands, and a notice tells you when it asks no more: do not call merge for that head meanwhile. Every other outcome is yours to act on, as the same answer to your own request would be: pending, unavailable naming a pending entry (the person's, as pending is), refused, refused by GitHub, not known for a pull request that could not be read, any outcome of the person's merge approve, or a head never told ready: deal with the cause and call merge again; a head under a hold waits for the hold's end. action hold with reason and either task (the task id, also before any pull request is recorded) or repo and pr keeps that task's pull request from being merged (for example, to land another one first); the hold stays across new heads and ends only at action lift (task, or repo and pr; optional reason), a landing or the run's close. A hold until another change lands names it with at most one of after_pr or after_issue (of the same repository, as an order does; refused when it has landed already). A hold for the person's answer takes for_person true and its question: reason is the question, with background, if_yes, if_no, recommend and why (plain once a conversation language is set; stop_kind and recommend_answer for a range task; owner as pending takes it); makibad makes the task's escalated pending entry from them in the same call (pending_id in the answer), and refuses the hold without them. Only the person's yes to that entry, its withdrawal, a landing or the run's close ends such a hold; its no keeps it; lift ends only the ordinary hold beside it. A hold refuses every merge request while it stands (yours, the person's and makibad's own) and the person's merge approve, saying what ends it; a request refused for a hold does not count as the head's request, so makibad asks after the lift. A hold is refused while a merge act of makibad awaits its landing. A refusal only the person's own merge on GitHub passes (no declared test, an edited existing test outside a range, a protected path changed) at a head whose CI and review passed makes a hand-merge request for the person, which the merge closes; tell the person its link. action hand with repo, pr and reason (one line) makes one in any other case the person must merge by hand, at the newest recorded head, with a hold; action withdraw with its id withdraws it.",
+            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. The person's approval of a landing carries to a later head when every commit since is a merge of the base and the branch's own diff to the base is the same patch, by the same method, with no warning they were not shown and no hold for their answer: the answer is then accepted with approval_carried naming the approved head and entry, and no entry is made. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then posts the signed comment and reruns the failed jobs itself, and the next request at that head and method, once CI passed there, lands on that approval. makibad itself asks for such a head, at once, when its CI failed in acceptance alone and every acceptance-check line of that job's log is approvable (not when one says not approvable, another check failed or a hold stands): do not call merge for it, and its notice gives the answer. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. Refused (conflict), nothing judged, at a head whose newest queue readiness is not ready (no can-be-queued notice), but for: a head makibad cannot judge (readiness unknown), with your finding by the readiness rule as found_ready; the request for a head with no checks (its CI watch ended no_checks:); and a head makibad itself asked for by construction. Such a refusal does not count as the head's request, so makibad asks once the head is told ready; the person's own request is not refused for this. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it. A head makibad told you can be queued and that no merge request named is asked for by makibad itself, at once (after the set time MAKIBA_AUTO_MERGE_AFTER_MS when one is set), through the same gate, and you get a notice afterwards: do not call merge on that notice, and when a pull request must wait, hold it before the head you push can be ready. makibad asks for a head once; once a merge request that names the head is recorded, yours or its own, it asks again only after a request that could not be run. When its notice says the gate allowed its request, do not call merge for that head. When a merge request at a head (yours or makibad's) ends unavailable with no pending entry, or its merge act ends not known with the pull request open, makibad asks again for that head itself, by the same method, at most 3 times, while the head is the one it told you can be queued and no hold stands, and a notice tells you when it asks no more: do not call merge for that head meanwhile. Every other outcome is yours to act on, as the same answer to your own request would be: pending, unavailable naming a pending entry (the person's, as pending is), refused, refused by GitHub, not known for a pull request that could not be read, any outcome of the person's merge approve, or a head never told ready: deal with the cause and call merge again; a head under a hold waits for the hold's end. action hold with reason and either task (the task id, also before any pull request is recorded) or repo and pr keeps that task's pull request from being merged (for example, to land another one first); the hold stays across new heads and ends only at action lift (task, or repo and pr; optional reason), a landing or the run's close. A hold until another change lands names it with at most one of after_pr or after_issue (of the same repository, as an order does; refused when it has landed already). A hold for the person's answer takes for_person true and its question: reason is the question, with background, if_yes, if_no, recommend and why (plain once a conversation language is set; stop_kind and recommend_answer for a range task; owner as pending takes it); makibad makes the task's escalated pending entry from them in the same call (pending_id in the answer), and refuses the hold without them. Only the person's yes to that entry, its withdrawal, a landing or the run's close ends such a hold; its no keeps it; lift ends only the ordinary hold beside it. A hold refuses every merge request while it stands (yours, the person's and makibad's own) and the person's merge approve, saying what ends it; a request refused for a hold does not count as the head's request, so makibad asks after the lift. A hold is refused while a merge act of makibad awaits its landing. A refusal only the person's own merge on GitHub passes (no declared test, an edited existing test outside a range, a protected path changed) at a head whose CI and review passed makes a hand-merge request for the person, which the merge closes; tell the person its link. action hand with repo, pr and reason (one line) makes one in any other case the person must merge by hand, at the newest recorded head, with a hold; action withdraw with its id withdraws it.",
             Map::from_iter([
                 (
                     "action".into(),
@@ -15397,6 +15816,7 @@ fn tool(v: Verb) -> Value {
                 ("task".into(), text.clone()),
                 ("reason".into(), text.clone()),
                 ("for_person".into(), json!({"type": "boolean"})),
+                ("found_ready".into(), text.clone()),
                 (
                     "stop_kind".into(),
                     json!({"type": "string", "enum": ["design", "scope", "order", "naming", "other"]}),

@@ -3,7 +3,8 @@
 //! entry it held before kept) and reopen (`allowRead`) only the task's own places and the build
 //! tools found under home, credential files left out; no `allowRead` entry is, holds or lies inside
 //! another `denyRead` entry. The hook `worker-boundary` holds the Read, Grep and Glob tools, which
-//! run outside the sandbox, to the same lists. The secretary's settings are not changed.
+//! run outside the sandbox, to the same lists. The secretary does not get a worker's scope (its
+//! own is Issue 2032's).
 //!
 //! What CI cannot show, Claude Code's own sandbox applying the lists to Bash, is probe P-1995
 //! (`read_scope::FLOOR`).
@@ -247,6 +248,9 @@ fn launched() -> (Org, makibad::Knowledge) {
     let q = root.join("repos/q");
     std::fs::create_dir_all(&p).unwrap();
     git(&p, &["init", "-q", "-b", "main"]);
+    // Issue 1996: p's files show the rust tool group, whose folders its worker reads.
+    std::fs::write(p.join("Cargo.toml"), "[package]\nname = \"p\"\n").unwrap();
+    git(&p, &["add", "Cargo.toml"]);
     std::fs::create_dir_all(&q).unwrap();
     git(
         &q,
@@ -523,20 +527,24 @@ fn a_worker_reads_only_its_own_places_and_the_build_tools() {
         "the curator's workplace is not readable: {curator}"
     );
 
-    // The secretary is not changed.
+    // The secretary does not get a worker's scope: no run's git folder, no scanner's hooks
+    // (its own scope is Issue 2032's, tests/secretary_bash_reads_2032.rs).
     let secretary = org.settings(&org.secretary);
-    let sfs = &secretary["sandbox"]["filesystem"];
-    assert!(
-        sfs["allowRead"].is_null(),
-        "the secretary got allowRead: {secretary}"
-    );
-    assert!(
-        !strings(&sfs["denyRead"])
-            .iter()
-            .any(|d| Path::new(d) == home),
-        "the secretary's denyRead changed: {secretary}"
-    );
-    assert!(secretary["env"][read_scope::VAR].is_null(), "{secretary}");
+    let secretary_allow: Vec<PathBuf> = strings(&secretary["sandbox"]["filesystem"]["allowRead"])
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    for not in [
+        org.state.join("git/t1"),
+        org.state.join("git/t3"),
+        org.state.join("git-hooks"),
+    ] {
+        assert!(
+            !holds(&secretary_allow, &not),
+            "the secretary's allowRead holds {}: {secretary}",
+            not.display()
+        );
+    }
 
     // The hook, on the file tools that read, with t1's lists.
     let scope = t1["env"][read_scope::VAR].as_str().unwrap().to_string();

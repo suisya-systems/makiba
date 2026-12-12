@@ -104,6 +104,7 @@ ids! {
     L_K11 = Kept 11,
     L_K12 = Kept 12,
     L_K13 = Kept 13,
+    L_K14 = Kept 14,
     L_N1 = New 1,
     L_N2 = New 2,
     L_N3 = New 3,
@@ -137,6 +138,7 @@ ids! {
     S_22 = Step 22,
     S_23 = Step 23,
     S_24 = Step 24,
+    S_25 = Step 25,
 }
 
 /// What holds a line or a step.
@@ -1031,6 +1033,58 @@ pub const ENTRIES: &[Entry] = &[
         ],
     },
     Entry {
+        id: L_K14,
+        statement: "No string makibad knows to be private to the person's machine reaches the remote by its push, in a file, a path, a commit message or the branch name.",
+        holders: &[
+            Holder::Test {
+                file: "tests/private_strings_2010.rs",
+                func: Some(
+                    "the_list_is_derived_at_launch_outside_the_worktree_and_denied_for_write",
+                ),
+            },
+            Holder::Test {
+                file: "tests/push_private_strings_2010.rs",
+                func: Some(
+                    "a_commit_adding_the_home_path_is_refused_and_nothing_reaches_the_remote",
+                ),
+            },
+            Holder::Test {
+                file: "tests/push_private_strings_2010.rs",
+                func: Some("a_commit_message_holding_the_email_is_refused"),
+            },
+            Holder::Test {
+                file: "tests/push_private_strings_2010.rs",
+                func: Some("a_branch_name_holding_the_user_name_is_refused_before_any_fetch"),
+            },
+            Holder::Test {
+                file: "tests/push_private_strings_2010.rs",
+                func: Some(
+                    "an_occurrence_the_remote_already_tracks_is_not_refused_on_an_unrelated_commit_or_a_rename",
+                ),
+            },
+            Holder::Test {
+                file: "tests/push_private_strings_2010.rs",
+                func: Some("a_merge_bringing_an_occurrence_one_side_holds_is_not_refused"),
+            },
+            Holder::Test {
+                file: "tests/push_private_strings_2010.rs",
+                func: Some("a_file_named_after_a_known_value_is_refused_and_shown_redacted"),
+            },
+            Holder::Test {
+                file: "tests/push_private_strings_2010.rs",
+                func: Some("a_missing_list_refuses_the_push"),
+            },
+            Holder::Test {
+                file: "tests/push_private_strings_2010.rs",
+                func: Some("a_gitlink_named_after_a_known_value_is_refused"),
+            },
+            Holder::Test {
+                file: "tests/push_private_strings_2010.rs",
+                func: Some("a_failed_refresh_at_start_refuses_every_push_even_with_a_stale_list"),
+            },
+        ],
+    },
+    Entry {
         id: L_N1,
         statement: "No agent writes the base's trusted code.",
         holders: &[
@@ -1099,7 +1153,24 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/startup_dialog.rs",
                 func: Some("no_key_is_ever_sent_to_a_terminal_that_has_a_status"),
             },
-            Holder::Open(Some(49)),
+            Holder::Test {
+                file: "tests/prompt_relay.rs",
+                func: Some(
+                    "a_prompt_answered_yes_receives_exactly_one_key_and_the_agent_continues",
+                ),
+            },
+            Holder::Test {
+                file: "tests/prompt_relay.rs",
+                func: Some(
+                    "a_prompt_whose_text_changed_since_it_was_recorded_is_stale_and_gets_no_key",
+                ),
+            },
+            Holder::Test {
+                file: "tests/prompt_relay.rs",
+                func: Some(
+                    "a_prompt_the_module_does_not_recognize_is_a_question_with_the_screen_and_gets_no_key",
+                ),
+            },
         ],
     },
     Entry {
@@ -1115,17 +1186,63 @@ pub const ENTRIES: &[Entry] = &[
     Entry {
         id: L_N5,
         statement: "A worker ends only when the secretary has its report, or a person says so.",
-        holders: &[Holder::Open(Some(36))],
+        holders: &[
+            Holder::Test {
+                file: "tests/close_gate.rs",
+                func: Some("close_before_any_report_is_a_conflict_and_nothing_is_ended"),
+            },
+            Holder::Test {
+                file: "tests/close_gate.rs",
+                func: Some(
+                    "close_abandon_before_a_report_is_accepted_and_the_run_becomes_abandoned",
+                ),
+            },
+            Holder::Test {
+                file: "tests/close_accepted_limit.rs",
+                func: Some(
+                    "a_merged_run_with_an_accepted_blocker_closes_completed_and_shows_the_limit",
+                ),
+            },
+            Holder::Test {
+                file: "tests/close_accepted_limit.rs",
+                func: Some("without_the_persons_acceptance_the_close_is_refused"),
+            },
+            Holder::Open(Some(2045)),
+        ],
     },
     Entry {
         id: L_N6,
         statement: "Workers survive a renewal or crash of the secretary.",
-        holders: &[Holder::Open(Some(46))],
+        holders: &[
+            Holder::Test {
+                file: "tests/renew.rs",
+                func: Some("a_renewal_replaces_the_secretary_and_nothing_else"),
+            },
+            Holder::Open(Some(2046)),
+        ],
     },
     Entry {
         id: L_N7,
         statement: "makiba never stops or restarts the base on its own.",
-        holders: &[Holder::Open(Some(41))],
+        holders: &[
+            Holder::Test {
+                file: "tests/down_cli.rs",
+                func: Some("down_refuses_inside_an_agent_and_bad_arguments"),
+            },
+            Holder::Test {
+                file: "tests/base_upgrade.rs",
+                func: Some("no_at_s2_stops_nothing"),
+            },
+            Holder::Test {
+                file: "tests/up_core_environment.rs",
+                func: Some("a_core_started_without_makibas_environment_is_refused"),
+            },
+            Holder::Test {
+                file: "tests/up_replace_empty_core.rs",
+                func: Some("a_core_listing_a_terminal_is_refused_and_kept"),
+            },
+            Holder::Open(Some(2046)),
+        ],
     },
     Entry {
         id: L_N8,
@@ -1552,6 +1669,33 @@ pub const ENTRIES: &[Entry] = &[
             Holder::Test {
                 file: "tests/secretary_reads_2011.rs",
                 func: Some("a_path_the_person_named_is_read_and_the_secretary_cannot_name_one"),
+            },
+        ],
+    },
+    Entry {
+        id: S_25,
+        statement: "The secretary waits on CI in no foreground shell call.",
+        holders: &[
+            Holder::Hook("merge-gate"),
+            Holder::Settings {
+                file: "roles/secretary/settings.json",
+                entry: "hook merge-gate",
+            },
+            Holder::Test {
+                file: "tests/secretary_ci_watch_2020.rs",
+                func: Some("ci_watches_and_long_sleeps_are_refused_naming_the_step"),
+            },
+            Holder::Test {
+                file: "tests/secretary_ci_watch_2020.rs",
+                func: Some("sleep_loops_are_refused"),
+            },
+            Holder::Test {
+                file: "tests/secretary_ci_watch_2020.rs",
+                func: Some("short_sleeps_reads_and_mentions_pass"),
+            },
+            Holder::Test {
+                file: "tests/secretary_ci_watch_2020.rs",
+                func: Some("a_call_run_in_background_passes"),
             },
         ],
     },

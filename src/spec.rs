@@ -130,6 +130,7 @@ pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
     "merge_held",
     "merge_hold_lifted",
     "merge_request_held",
+    "merge_request_unready",
     "acceptance_approved",
     "acceptance_step",
     "stop_passed",
@@ -404,6 +405,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
 pub const COMMAND_ARGS_PATHS: &[&str] = &[
     "$.abandon",
     "$.action",
+    "$.auto.approvable",
     "$.base",
     "$.covers",
     "$.fix",
@@ -665,6 +667,10 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
     (
         "projects[].network_hosts",
         "the hosts listed for the project, a comma list",
+    ),
+    (
+        "projects[].read_paths",
+        "the folders under home the project's workers may read beside their own places and the tool folders their worktree's files show, a comma list written by makibad only",
     ),
     ("projects[].phase", "the project's phase, early or stable"),
     ("projects[].repo", "the project's repository as OWNER/NAME"),

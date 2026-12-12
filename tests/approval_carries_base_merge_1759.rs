@@ -316,8 +316,20 @@ impl Case {
         self.secretary(json!({"action": "request", "repo": self.repo, "pr": 7, "head": head}))
     }
 
-    /// The secretary's `merge` with `args`.
+    /// The secretary's `merge` with `args`; a request's head is told ready first (Issue 2021: the
+    /// PR watch's `queue_readiness` `ready`, which a merge request at that head needs).
     fn secretary(&self, args: Value) -> Result<Value, DoorError> {
+        if args["action"] == json!("request") {
+            let w = StateWriter::open(&self.db).unwrap();
+            w.append_event(&NewEvent {
+                kind: "queue_readiness",
+                actor: Some("makibad"),
+                payload: Some(&json!({"repo": self.repo, "pr": args["pr"],
+                                      "head_oid": args["head"], "verdict": "ready"})),
+                ..Default::default()
+            })
+            .unwrap();
+        }
         self.door
             .handle(Some(&self.secretary), "merge", args, None, true)
     }
