@@ -529,36 +529,39 @@ impl Prepare {
                 start = run_repo::commit(&gitdir, &workplace, "HEAD");
             }
             super::crash::hold("worktree_ready");
-            // One transaction: the stage never moves without the record of the start.
-            let n = w
-                .transaction(|w| {
-                    let n = w.conn().execute(
-                        "UPDATE run_launch SET stage = 'worktree_ready'
-                         WHERE id = ?1 AND stage = 'planned'",
-                        [l.id],
-                    )?;
-                    // The first record stays: a launch prepared again finds the worker's own HEAD.
-                    let recorded: bool = w.conn().query_row(
+            // The record of the start goes first: the stage never says `worktree_ready` without
+            // it. A launch stopped between the two is still `planned`, prepared again.
+            if let Some(start) = &start {
+                // The first record stays: a launch prepared again finds the worker's own HEAD.
+                let recorded: bool = w
+                    .conn()
+                    .query_row(
                         "SELECT EXISTS (SELECT 1 FROM events e JOIN runs r ON r.id = e.run_id
                          WHERE r.task_id = ?1 AND e.kind = 'run_worktree_made')",
                         [l.task.as_deref()],
                         |q| q.get(0),
-                    )?;
-                    if n > 0
-                        && !recorded
-                        && let Some(start) = &start
-                    {
-                        w.append_event(&crate::db::writer::NewEvent {
-                            kind: "run_worktree_made",
-                            actor: Some("makibad"),
-                            payload: Some(&serde_json::json!({"start": start})),
-                            run_task_id: l.task.as_deref(),
-                            ..Default::default()
-                        })?;
-                    }
-                    Ok(n)
+                    )
+                    .map_err(|e| db(e.into()))?;
+                if !recorded {
+                    w.append_event(&crate::db::writer::NewEvent {
+                        kind: "run_worktree_made",
+                        actor: Some("makibad"),
+                        payload: Some(&serde_json::json!({"start": start})),
+                        run_task_id: l.task.as_deref(),
+                        ..Default::default()
+                    })
+                    .map_err(db)?;
+                }
+            }
+            let n = w
+                .write(|| {
+                    w.conn().execute(
+                        "UPDATE run_launch SET stage = 'worktree_ready'
+                         WHERE id = ?1 AND stage = 'planned'",
+                        [l.id],
+                    )
                 })
-                .map_err(db)?;
+                .map_err(|e| db(e.into()))?;
             if n == 0 {
                 return Ok(false);
             }
