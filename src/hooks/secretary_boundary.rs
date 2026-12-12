@@ -13,6 +13,9 @@
 //! - The temporary folder is `TMPDIR`, which the launch's environment names (Issue 243).
 //!
 //! Paths are compared after resolving symbolic links and `..`, as `worker-boundary` does.
+//!
+//! Issue 2011: matched also on the Read, Grep and Glob tools, it holds the secretary's reads
+//! (`secretary_reads`).
 
 use super::Refusal;
 use super::worker_boundary::{LOCKED, resolve, tool_path};
@@ -23,6 +26,12 @@ use std::path::{Path, PathBuf};
 pub const MEMORY_VAR: &str = "MAKIBA_SECRETARY_MEMORY";
 
 pub fn check(payload: &Value) -> Result<(), Refusal> {
+    // Issue 2011: the reading tools read only the secretary's places.
+    if let Some(tool @ ("Read" | "Grep" | "Glob")) =
+        payload.get("tool_name").and_then(Value::as_str)
+    {
+        return super::secretary_reads::file_tool(tool, payload);
+    }
     let root = std::env::var("CLAUDE_PROJECT_DIR").unwrap_or_default();
     let others: Vec<String> = [MEMORY_VAR, "TMPDIR"]
         .iter()

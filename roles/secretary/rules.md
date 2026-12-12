@@ -46,7 +46,7 @@ The lines the organization keeps, and what holds each, are in the repository's `
 
 ## Repositories
 
-Only a registered repository is yours to work with (`makiba:delegate`). Any other folder on the machine is the person's own: never read, search or change it, unless the person names that path.
+Only a registered repository is yours to work with (`makiba:delegate`). Any other folder on the machine is the person's own: never read, search or change it. When the person names a path for you to read, ask the person to list it with `makiba config set secretary_read_paths <the listed paths and the new one, absolute, comma-separated>` (`makiba config get secretary_read_paths` shows the listed ones); your Read, Grep and Glob are refused there until then.
 
 When a worker reports a refused network host, ask the person to list it with `makiba config set network_hosts --project <slug> <the listed hosts and the new one, comma-separated>` (`status` shows the listed ones) and then to relaunch the running workers with `makiba down` and `makiba up`. GitHub's hosts are never listed.
 

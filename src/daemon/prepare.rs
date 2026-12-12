@@ -702,6 +702,7 @@ impl Prepare {
                 &super::attachments::dir(state).display().to_string(),
             )
             .map_err(|e| e.to_string())?;
+            self.secretary_reads(&settings_file)?;
         }
         super::crash::hold("settings_ready");
         let n = w
@@ -881,6 +882,40 @@ impl Prepare {
         }
         let home = crate::hooks::worker_boundary::resolve(&home);
         agents::set_read_scope(file, &home, mount, &scope.kept).map_err(|e| e.to_string())
+    }
+
+    /// Issue 2011: name in the secretary's settings at `file` what its reading tools may read
+    /// beside its own folders (`secretary_reads::Scope`): the state.db and the repositories
+    /// folder it finds the active projects' clones and the person's named paths by, makiba's
+    /// workers, docs and knowledge folders, and the settings' `denyRead` entries, expanded.
+    fn secretary_reads(&self, file: &Path) -> std::result::Result<(), String> {
+        use crate::agents::read_scope;
+        use crate::hooks::secretary_reads::{SCOPE_VAR, Scope};
+        let home = read_scope::home()
+            .ok_or("no home folder is known: the secretary's read scope is built on it")?;
+        let absolute =
+            |p: &Path| std::path::absolute(p).map_err(|e| format!("{}: {e}", p.display()));
+        let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let settings: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+        let deny = settings["sandbox"]["filesystem"]["denyRead"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .map(|d| read_scope::expand(d, &home, Path::new("/")))
+            .collect();
+        let scope = Scope {
+            state_db: absolute(&self.places.state_db)?,
+            repos: absolute(&self.places.repos)?,
+            places: vec![
+                absolute(&self.places.workers)?,
+                absolute(&self.places.docs)?,
+                absolute(&super::curator::knowledge_dir())?,
+            ],
+            deny,
+        };
+        agents::set_env(file, SCOPE_VAR, &scope.to_json().to_string()).map_err(|e| e.to_string())
     }
 
     /// `<state>/git-hooks`, absolute.

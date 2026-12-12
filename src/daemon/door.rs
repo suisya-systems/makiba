@@ -6432,6 +6432,9 @@ fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
     if key == super::project::HOSTS_KEY {
         return network_hosts(w, actor, action, args);
     }
+    if key == crate::hooks::secretary_reads::PATHS_KEY {
+        return secretary_read_paths(w, actor, action, args);
+    }
     if key == super::call::KEY {
         return notify_command(w, actor, action, args);
     }
@@ -6668,6 +6671,32 @@ fn network_hosts(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Re
     v["applies"] = json!(
         "at the next launch of each worker of the project (makiba down, then makiba up, relaunches running ones)"
     );
+    Ok(v)
+}
+
+/// `config get|set secretary_read_paths` (Issue 2011): the folders of the person's the secretary
+/// may read, a comma list of absolute paths (`secretary_reads::paths_value`). Stored as
+/// `config_set`; the secretary's hook reads the newest at each read, so it applies at once.
+/// `config` is the person's verb alone: the secretary never names a path itself.
+fn secretary_read_paths(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {
+    let key = crate::hooks::secretary_reads::PATHS_KEY;
+    let shown = |v: Option<&str>| json!({"key": key, "project": null, "value": v});
+    if action == "get" {
+        let v = super::language::get(w.conn(), "", key).map_err(internal)?;
+        return Ok(shown(v.as_deref()));
+    }
+    let value =
+        crate::hooks::secretary_reads::paths_value(str_arg(args, "value")?).map_err(usage)?;
+    expected(w, "", key, args)?;
+    w.append_event(&NewEvent {
+        kind: "config_set",
+        actor: Some(actor),
+        payload: Some(&json!({"project": "", "key": key, "value": value})),
+        ..Default::default()
+    })
+    .map_err(internal)?;
+    let mut v = shown(Some(&value));
+    v["applies"] = json!("at once, to the secretary's next read");
     Ok(v)
 }
 
