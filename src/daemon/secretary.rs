@@ -410,7 +410,9 @@ impl Secretary {
         if r.actor != "makibad" && !r.ended {
             self.person_read = None;
             if self.person_active(w)? {
-                return Ok(());
+                // Back before the ending: once they are idle again the secretary's own state is
+                // looked at again too, as it may be at work on what they typed.
+                return progress(w, r.id, &json!({}));
             }
             progress(w, r.id, &json!({"old": r.old, "ended": true}))?;
         }
@@ -1011,6 +1013,41 @@ mod tests {
             )
             .unwrap();
         assert_eq!((revoked, launches), (1, 1));
+    }
+
+    /// The person typed after `old` was recorded and before a terminal was ended: the renewal goes
+    /// back to waiting (no `old`, nothing ended), so the secretary's state is checked again.
+    #[test]
+    fn a_prompt_after_old_was_recorded_sends_the_renewal_back_to_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("secretary")).unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        let now = now_iso(&w).unwrap();
+        std::fs::write(dir.path().join("secretary/.fake-person-input"), &now).unwrap();
+        w.conn()
+            .execute(
+                "INSERT INTO run_launch (run_id, role, spawn_id, agent, brief, worktree)
+                 VALUES (NULL, 'secretary', 'spawn-old', 'fake', 'b', '/w')",
+                [],
+            )
+            .unwrap();
+        w.conn()
+            .execute(
+                "INSERT INTO commands (actor, verb, args_json, status, result_json)
+                 VALUES ('secretary', 'renew', ?1, 'accepted', ?2)",
+                [
+                    json!({"handover": "the state"}).to_string(),
+                    json!({"ok": true, "result": {"old": "spawn-old", "renewal": "accepted"}})
+                        .to_string(),
+                ],
+            )
+            .unwrap();
+        let mut s = Secretary::from_env(dir.path());
+        s.agent = "fake".into();
+        s.pass(&w, &Stub::new()).unwrap();
+        let r = renewal(&w).unwrap().expect("the renewal was finished");
+        assert!(!r.ending, "the ending went on while the person typed");
+        assert!(!r.ended);
     }
 
     /// A renewal with no secretary before it (`old` null) goes on to the launch, and a failed
