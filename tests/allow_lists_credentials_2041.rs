@@ -21,8 +21,6 @@
 //! fail; one that no longer fails says its mark is to be dropped:
 //! - #2034: a `TOOLS` entry that is itself a link reopens its target folder;
 //! - #2044 (#1996 slice C): a credential-named file inside a `TOOLS` entry;
-//! - #2055: a credential-named file inside a folder the acceptance run is given, or a toolchain
-//!   folder that is a link to one.
 //!
 //! The acceptance part's organization is that of tests/push_acceptance_local_2001.rs: makibad runs
 //! in this process with the stand-in base, `gh` is a stand-in, and `HOME` is a fixture home of this
@@ -820,6 +818,14 @@ fn acceptance_run_arguments() -> Vec<String> {
 fn the_local_acceptance_runs_mounts_reach_no_credential_place_but_the_known_ones() {
     let a = acceptance_run_arguments();
     let home = root().join("home");
+    // #2066: the two cases once marked #2055 stay credential places of the fixture.
+    let places = credential_places(&home);
+    for rel in [".cargo/bin/credentials.toml", "pylib/.pypirc"] {
+        assert!(
+            places.contains(&home.join(rel)),
+            "the case {rel} is no credential place of the fixture: {places:?}"
+        );
+    }
     assert!(
         shows(&a, &home.join(".cargo/bin/cargo")),
         "the toolchain is not given: {a:?}"
@@ -828,10 +834,7 @@ fn the_local_acceptance_runs_mounts_reach_no_credential_place_but_the_known_ones
         "the local acceptance run's mounts",
         &home,
         |p| shows(&a, p),
-        &[
-            (".cargo/bin/credentials.toml", "#2055"),
-            ("pylib/.pypirc", "#2055"),
-        ],
+        &[],
         &a,
     );
 }

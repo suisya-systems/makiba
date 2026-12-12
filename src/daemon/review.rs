@@ -1577,12 +1577,7 @@ fn shown_by(p: &Path, given: &[PathBuf], hidden: &[PathBuf]) -> bool {
 }
 
 /// The mounts of the system folders and of a reader's program (Issue 262, Issue 568), for
-/// `bounded_reader`: each folder of `system` read-only (a link kept as a link), a tmpfs on a
-/// `home` that lies in one, `/etc/resolv.conf` where it leads elsewhere, the program's own
-/// folders and files, and the covers of the `deny` places the folders given hold. A program file
-/// or folder under the hidden home is given back after its tmpfs. makibad passes `SYSTEM`; a
-/// test passes a system folder of its own. It runs nothing: it reads the files' metadata, the
-/// program's first bytes and makibad's `PATH` (for a script's interpreter).
+/// `bounded_reader`: `plan_mounts` with the one program, no writable folder and no other mounts.
 #[doc(hidden)]
 pub fn program_mounts(
     system: &[&Path],
@@ -1590,6 +1585,51 @@ pub fn program_mounts(
     home: Option<&Path>,
     deny: &[PathBuf],
 ) -> Result<Vec<String>, String> {
+    plan_mounts(&MountPlan {
+        system,
+        programs: &[program.to_path_buf()],
+        home,
+        deny,
+        writable: None,
+        extra: &[],
+    })
+}
+
+/// What `plan_mounts` is asked to mount (Issue 2066).
+#[doc(hidden)]
+pub struct MountPlan<'a> {
+    /// The system folders, each given whole: makibad passes `SYSTEM`, a test a folder of its own.
+    pub system: &'a [&'a Path],
+    /// The programs whose files and folders are given.
+    pub programs: &'a [PathBuf],
+    /// The person's home: hidden where it lies in a system folder.
+    pub home: Option<&'a Path>,
+    /// The places no one may see (`denied`).
+    pub deny: &'a [PathBuf],
+    /// A folder bound read-write (the acceptance run's scratch folder).
+    pub writable: Option<&'a Path>,
+    /// More read-only mounts, each (source, destination).
+    pub extra: &'a [(PathBuf, PathBuf)],
+}
+
+/// One mount plan (Issue 262, Issue 568, Issue 2055, Issue 2066), in this order: each system
+/// folder once (a link kept as a link) and a tmpfs on a home that lies in one;
+/// `/etc/resolv.conf` where it leads elsewhere, only when there are programs; the programs' own
+/// folders; the extra mounts whose destination is not in `writable`; the masks of everything bound
+/// so far; `writable` read-write; the extra mounts inside it and their masks; the program files
+/// given alone. The masks cover the `deny` places, every credential-named entry found in a
+/// program's folder or an extra mount (a link in one mount is covered where another shows its
+/// target), and every extra mount left out, where any bind shows them. An extra mount is left out
+/// when its source lies in a denied place, cannot be read whole, or is itself a link to a folder
+/// holding a credential-named entry. A file bound alone (resolv.conf, a program file), a program's
+/// folder or an extra mount is left out when it, or the place it really lies, is under a
+/// credential-named entry found, the place such an entry leads to, or an extra mount left out: a
+/// mask covers only places inside a bind's source, so such a bind would show what is covered. It runs
+/// nothing: it reads the files' metadata, the folders given, the programs' first bytes and
+/// makibad's `PATH` (for a script's interpreter).
+#[doc(hidden)]
+pub fn plan_mounts(p: &MountPlan) -> Result<Vec<String>, String> {
+    let (system, home, deny) = (p.system, p.home, p.deny);
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let mut a: Vec<String> = vec![];
     let ro = |a: &mut Vec<String>, from: &Path, to: &Path| {
@@ -1625,19 +1665,26 @@ pub fn program_mounts(
             && system.iter().any(|d| p.starts_with(d))
             && !under_hidden(p)
     };
-    if let Ok(r) = std::fs::canonicalize("/etc/resolv.conf")
-        && !in_system(&r)
-    {
-        ro(&mut a, &r, &r);
-    }
     let mut files: Vec<PathBuf> = vec![];
-    // The credential-named entries inside the program's folders (Issue 2055), each masked where
+    // The programs' folders, each with the program file it was given for (none for a
+    // `node_modules` folder): bound after resolv.conf, and only when no cover holds them, which
+    // waits for what every folder holds.
+    let mut folders: Vec<(PathBuf, Option<PathBuf>)> = vec![];
+    // The credential-named entries inside the programs' folders (Issue 2055), each masked where
     // it shows like a denied place. A folder that cannot be read whole is not given (a program's
     // folder leaves the file given alone, a `node_modules` folder is left out), and what was found
     // in it is still covered: a credential-named link's target may lie in a folder given.
     // System folders are not read for them (they are root's, and large).
     let mut found: Vec<PathBuf> = vec![];
-    for f in program_files(program) {
+    let mut program_files_all: Vec<PathBuf> = vec![];
+    for program in p.programs {
+        for f in program_files(program) {
+            if !program_files_all.contains(&f) {
+                program_files_all.push(f);
+            }
+        }
+    }
+    for f in program_files_all {
         if in_system(&f) {
             continue;
         }
@@ -1647,7 +1694,7 @@ pub fn program_mounts(
                 let (entries, failed) = credential_entries(&root);
                 found.extend(entries);
                 if failed.is_none() {
-                    ro(&mut a, &root, &root);
+                    folders.push((root.clone(), Some(f.clone())));
                     given.push(root);
                 } else {
                     files.push(f);
@@ -1662,23 +1709,125 @@ pub fn program_mounts(
             let (entries, failed) = credential_entries(&nm);
             found.extend(entries);
             if failed.is_none() {
-                ro(&mut a, &nm, &nm);
+                folders.push((nm.clone(), None));
                 given.push(nm);
             }
         }
     }
-    let covered: Vec<PathBuf> = deny.iter().cloned().chain(found).collect();
-    for q in masks(&given, &covered) {
-        match q.symlink_metadata() {
-            Ok(m) if m.is_dir() => a.extend(["--tmpfs".into(), s(&q)]),
-            Ok(_) => ro(&mut a, Path::new("/dev/null"), &q),
-            Err(_) => {}
+    // The extra mounts (Issue 2066): before the writable folder, or inside it after it.
+    let mut before: Vec<(PathBuf, PathBuf)> = vec![];
+    let mut inside: Vec<(PathBuf, PathBuf)> = vec![];
+    let mut left_out: Vec<PathBuf> = vec![];
+    for (from, to) in p.extra {
+        let fr = real(from);
+        if deny
+            .iter()
+            .any(|q| from.starts_with(q) || fr.starts_with(real(q)))
+        {
+            continue;
+        }
+        let (entries, failed) = credential_entries(from);
+        let link = from
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink());
+        let leave = failed.is_some() || (link && !entries.is_empty());
+        found.extend(entries);
+        if leave {
+            for q in [from.clone(), fr] {
+                if !left_out.contains(&q) {
+                    left_out.push(q);
+                }
+            }
+        } else if p.writable.is_some_and(|w| to.starts_with(w)) {
+            inside.push((from.clone(), to.clone()));
+        } else {
+            before.push((from.clone(), to.clone()));
         }
     }
+    // What a file bound alone or a mount's source may not be, or lie under: a credential-named
+    // entry found, the place it really lies or leads to, and an extra mount left out. A mask
+    // covers only places inside a bind's source, so a bind made inside one of these would show
+    // what its cover hides (the diff review of Issue 2066).
+    let mut blocked: Vec<PathBuf> = left_out.clone();
+    for e in &found {
+        for q in [e.clone(), real(e)] {
+            if !blocked.contains(&q) {
+                blocked.push(q);
+            }
+        }
+    }
+    let alone_ok = |f: &Path| {
+        let fr = real(f);
+        !blocked
+            .iter()
+            .any(|b| f.starts_with(b) || fr.starts_with(b))
+    };
+    // A program's folder inside a cover is not given (its file then goes alone, if it may).
+    let mut dropped: Vec<PathBuf> = vec![];
+    for (d, f) in &folders {
+        if !alone_ok(d) {
+            dropped.push(d.clone());
+            if let Some(f) = f {
+                files.push(f.clone());
+            }
+        }
+    }
+    given.retain(|g| !dropped.contains(g));
+    before.retain(|(from, _)| alone_ok(from));
+    inside.retain(|(from, _)| alone_ok(from));
+    if !p.programs.is_empty()
+        && let Ok(r) = std::fs::canonicalize("/etc/resolv.conf")
+        && !in_system(&r)
+        && alone_ok(&r)
+    {
+        ro(&mut a, &r, &r);
+    }
+    for (d, _) in folders.iter().filter(|(d, _)| !dropped.contains(d)) {
+        ro(&mut a, d, d);
+    }
+    for (from, to) in &before {
+        ro(&mut a, from, to);
+    }
+    let covered: Vec<PathBuf> = deny.iter().cloned().chain(found).chain(left_out).collect();
+    // The masks of the mounts `binds` (source, destination), each written once: what a mask
+    // covers in a source is covered at the place the source is bound.
+    let mut written: Vec<PathBuf> = vec![];
+    let mut mask = |a: &mut Vec<String>, binds: &[(PathBuf, PathBuf)]| {
+        for (from, to) in binds {
+            for q in masks(std::slice::from_ref(from), &covered) {
+                let Ok(rel) = q.strip_prefix(from) else {
+                    continue;
+                };
+                let at = to.join(rel);
+                if written.contains(&at) {
+                    continue;
+                }
+                match q.symlink_metadata() {
+                    Ok(m) if m.is_dir() => a.extend(["--tmpfs".into(), s(&at)]),
+                    Ok(_) => a.extend(["--ro-bind".into(), "/dev/null".into(), s(&at)]),
+                    Err(_) => continue,
+                }
+                written.push(at);
+            }
+        }
+    };
+    let first: Vec<(PathBuf, PathBuf)> = given
+        .iter()
+        .map(|g| (g.clone(), g.clone()))
+        .chain(before.iter().cloned())
+        .collect();
+    mask(&mut a, &first);
+    if let Some(w) = p.writable {
+        a.extend(["--bind".into(), s(w), s(w)]);
+    }
+    for (from, to) in &inside {
+        ro(&mut a, from, to);
+    }
+    mask(&mut a, &inside);
     // A program that is a link (an npm `bin` entry) stays a link to its real place, which is
     // given by its own folder or file above: bound as a file, a script would run away from the
     // package it loads its parts from.
-    for f in &files {
+    for f in files.iter().filter(|f| alone_ok(f)) {
         if f.symlink_metadata()
             .is_ok_and(|m| m.file_type().is_symlink())
         {
