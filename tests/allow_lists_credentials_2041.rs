@@ -571,6 +571,8 @@ fn acceptance_home(home: &Path) {
 fn root() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {
+        // Issue 2007: a done report's `lessons` is saved as a note.
+        makibad::process_knowledge();
         let root = new_dir();
         for d in ["repos", "workers", "docs", "answers", "home"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
@@ -771,7 +773,8 @@ fn acceptance_run_arguments() -> Vec<String> {
     let r = door.handle(
         Some(&worker),
         "report",
-        json!({"state": "done", "task": name, "text": format!("test commit {head}.")}),
+        json!({"state": "done", "task": name, "text": format!("test commit {head}."),
+               "lessons": "Lessons: none matched"}),
         None,
         true,
     );
