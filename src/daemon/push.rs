@@ -1193,7 +1193,7 @@ fn work(places: &Places, j: &Job) -> Outcome {
             first_push(&repo, j, &base, &sent)?;
             approved_changes(&repo, j, &base, &sent)?;
             // Issue 2001: the declared tests, judged by the acceptance check's own rules.
-            match local_acceptance(places, &repo, j, &base, &sent, &sent)? {
+            match local_acceptance(places, &repo, j, &base, &sent)? {
                 Local::Go => {}
                 Local::Unjudged(why) => *j.before.unjudged.borrow_mut() = Some(why),
                 Local::Refused { side, lines } => {
@@ -1324,17 +1324,16 @@ fn held_at_push(
 /// Issue 2001: the acceptance check's own judgement of `sent`, before it goes: the test-commit side
 /// when `sent` is the branch's test commit alone, the head side for a later head. Only where the
 /// base names an acceptance check (`.github/acceptance-check`), `sent` has a test commit, and the
-/// push destination does not hold `tip` already (`held_at_push`; a failed read refuses): `sent`
-/// itself, or for `update` the worker's head that `sent` merges the base onto, whose commits are
-/// published when it is held. A head that changes a build or dependency manifest (`MANIFESTS`) is
-/// not judged: the boundary has no network to fetch what it adds.
+/// push destination does not hold `sent` already (`held_at_push`; a failed read refuses). For
+/// `update`, `sent` is the head that goes, a merge of the base included. A head that changes a
+/// build or dependency manifest (`MANIFESTS`) is not judged: the boundary has no network to fetch
+/// what it adds.
 fn local_acceptance(
     places: &Places,
     dir: &Path,
     j: &Job,
     base: &str,
     sent: &str,
-    tip: &str,
 ) -> std::result::Result<Local, String> {
     match gate::repo_check(dir, base) {
         Ok(Some(_)) => {}
@@ -1346,7 +1345,7 @@ fn local_acceptance(
         Ok(None) => return Ok(Local::Go),
         Err(e) => return Ok(Local::Unjudged(e.0)),
     };
-    if held_at_push(dir, &j.branch, &j.task, tip)? {
+    if held_at_push(dir, &j.branch, &j.task, sent)? {
         return Ok(Local::Go);
     }
     let side = if m == sent { "test-commit" } else { "head" };
@@ -1499,26 +1498,29 @@ fn in_scratch(
             )?);
         }
     }
-    // The scratch folder read-write, then what is bound into it or beside it read-only.
+    // The scratch folder read-write, then what is bound into it or beside it read-only. Each of
+    // those (`extra`) is masked as `program_mounts` masks its own: a denied place inside one is
+    // hidden at the place it shows, and one that lies inside a denied place is not given at all.
     a.extend(["--bind".into(), s(scratch), s(scratch)]);
-    let ro = |a: &mut Vec<String>, from: &Path, to: &Path| {
+    let mut extra: Vec<(PathBuf, PathBuf)> = vec![];
+    let ro = |extra: &mut Vec<(PathBuf, PathBuf)>, from: &Path, to: &Path| {
         if from.exists() {
-            a.extend(["--ro-bind".into(), s(from), s(to)]);
+            extra.push((from.to_path_buf(), to.to_path_buf()));
         }
     };
     for objects in alternates.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        ro(&mut a, Path::new(objects), Path::new(objects));
+        ro(&mut extra, Path::new(objects), Path::new(objects));
     }
     let cargo_home = std::env::var_os("CARGO_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| person.as_ref().map(|h| h.join(".cargo")));
     if let Some(ch) = &cargo_home {
-        ro(&mut a, &ch.join("bin"), &ch.join("bin"));
+        ro(&mut extra, &ch.join("bin"), &ch.join("bin"));
         for sub in ["registry", "git"] {
             if ch.join(sub).exists() {
                 mkdir(&cargo.join(sub))?;
-                ro(&mut a, &ch.join(sub), &cargo.join(sub));
+                ro(&mut extra, &ch.join(sub), &cargo.join(sub));
             }
         }
     }
@@ -1527,7 +1529,7 @@ fn in_scratch(
         .map(PathBuf::from)
         .or_else(|| person.as_ref().map(|h| h.join(".rustup")));
     if let Some(rh) = &rustup_home {
-        ro(&mut a, rh, rh);
+        ro(&mut extra, rh, rh);
     }
     // The person's Python user packages (pytest installed with `pip install --user`), found by
     // their place since HOME is the scratch folder's.
@@ -1536,8 +1538,9 @@ fn in_scratch(
         .map(|h| h.join(".local"))
         .filter(|b| b.join("lib").is_dir());
     if let Some(ub) = &user_base {
-        ro(&mut a, &ub.join("lib"), &ub.join("lib"));
+        ro(&mut extra, &ub.join("lib"), &ub.join("lib"));
     }
+    a.extend(masked_mounts(&extra, &deny));
     a.extend(["--chdir".into(), s(&repo), "--".into(), s(&bash)]);
     a.extend([
         s(&script),
@@ -1577,6 +1580,42 @@ fn in_scratch(
             boundary.display()
         )
     })
+}
+
+/// Issue 2001: bubblewrap's arguments for the read-only mounts `extra` (from, to) beside the
+/// system's: a mount whose source lies inside a denied place (its path or its real path) is left
+/// out; the others are bound, and after all of them every denied place inside one is hidden where
+/// it shows (`review::masks`, mapped from the source to the place it is bound at): a folder by an
+/// empty one, a file by /dev/null.
+fn masked_mounts(extra: &[(PathBuf, PathBuf)], deny: &[PathBuf]) -> Vec<String> {
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let kept: Vec<&(PathBuf, PathBuf)> = extra
+        .iter()
+        .filter(|(from, _)| {
+            !deny
+                .iter()
+                .any(|q| from.starts_with(q) || real(from).starts_with(real(q)))
+        })
+        .collect();
+    let mut a: Vec<String> = vec![];
+    for (from, to) in &kept {
+        a.extend(["--ro-bind".into(), s(from), s(to)]);
+    }
+    for (from, to) in &kept {
+        for q in super::review::masks(std::slice::from_ref(from), deny) {
+            let Ok(rel) = q.strip_prefix(from) else {
+                continue;
+            };
+            let at = to.join(rel);
+            match q.symlink_metadata() {
+                Ok(m) if m.is_dir() => a.extend(["--tmpfs".into(), s(&at)]),
+                Ok(_) => a.extend(["--ro-bind".into(), "/dev/null".into(), s(&at)]),
+                Err(_) => {}
+            }
+        }
+    }
+    a
 }
 
 /// The checker's path in a repository (`gate::CHECKER` is its built-in copy).
@@ -1633,7 +1672,17 @@ fn read_checker(
             }
             Local::Refused { side, lines }
         }
-        Some(1) => Local::Go,
+        Some(1)
+            if out
+                .lines()
+                .any(|l| l.starts_with("acceptance-check: approvable ")) =>
+        {
+            Local::Go
+        }
+        Some(1) => Local::Unjudged(format!(
+            "the checker failed with no record an approval could lift: {}",
+            checker_line()
+        )),
         Some(3) => Local::Unjudged(checker_line()),
         Some(n) => Local::Unjudged(format!("the checker exited {n}: {}", checker_line())),
         None => Local::Unjudged(format!(
@@ -2129,11 +2178,10 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
     // Issue 1422: the head that goes, the merge included (a base other than the default branch
     // can bring changes of its own).
     approved_changes(dir, j, &judged, &new)?;
-    // Issue 2001: worker commits the push destination does not hold go only once the declared
-    // tests are judged at the head that goes; a merge of the base onto a head it holds adds
-    // nothing of the worker's.
+    // Issue 2001: the head that goes, a merge of the base included (the base can break a declared
+    // test as well as the worker's commits can), is judged unless the push destination holds it.
     if let Some(places) = &j.before.local {
-        match local_acceptance(places, dir, j, &judged, &new, head)? {
+        match local_acceptance(places, dir, j, &judged, &new)? {
             Local::Go => {}
             Local::Unjudged(why) => *j.before.unjudged.borrow_mut() = Some(why),
             Local::Refused { side, lines } => {
@@ -3322,6 +3370,13 @@ mod tests {
                 "bwrap: setting up uid map: Permission denied",
             ),
             (Some(0), false, "", ""),
+            // A failure with neither an approvable record nor `not approvable`.
+            (
+                Some(1),
+                false,
+                "acceptance-check: x fails at head h\nACCEPTANCE: fail\n",
+                "",
+            ),
             (Some(2), false, "", "usage"),
             (None, false, "", ""),
             (Some(0), true, "ACCEPTANCE: pass\n", ""),
@@ -3354,5 +3409,40 @@ mod tests {
         assert_eq!(lines[0].chars().count(), LOCAL_LINE_CHARS);
         assert!(lines[0].ends_with('…'));
         assert_eq!(lines[LOCAL_LINES], "(7 more lines)");
+    }
+
+    /// Issue 2001: a denied place inside a mount of the local check is hidden where the mount
+    /// shows it, after every bind; a mount inside a denied place is not given.
+    #[test]
+    fn the_local_check_masks_denied_places_in_its_own_mounts() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let cache = root.join("cargo-registry");
+        std::fs::create_dir_all(cache.join("keys")).unwrap();
+        std::fs::write(cache.join("token"), "secret").unwrap();
+        let state = root.join("state");
+        std::fs::create_dir_all(state.join("inside")).unwrap();
+        let to = root.join("scratch/cargo/registry");
+        let a = masked_mounts(
+            &[
+                (cache.clone(), to.clone()),
+                (state.join("inside"), state.join("inside")),
+            ],
+            &[cache.join("keys"), cache.join("token"), state.clone()],
+        );
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        assert_eq!(
+            a,
+            vec![
+                "--ro-bind".to_string(),
+                s(&cache),
+                s(&to),
+                "--tmpfs".into(),
+                s(&to.join("keys")),
+                "--ro-bind".into(),
+                "/dev/null".into(),
+                s(&to.join("token")),
+            ]
+        );
     }
 }

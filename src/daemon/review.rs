@@ -1322,8 +1322,8 @@ fn with_real(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 /// Where a denied place shows inside the folders given: its own path under a given folder, and,
 /// when a given folder or the place is reached through a link, the path under the given folder
 /// at which its real place shows. Links themselves are left out: what they lead to is covered at
-/// its real place.
-fn masks(given: &[PathBuf], deny: &[PathBuf]) -> Vec<PathBuf> {
+/// its real place. Issue 2001: makibad's local acceptance check masks its own mounts with it.
+pub(super) fn masks(given: &[PathBuf], deny: &[PathBuf]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = vec![];
     for g in given {
         let gr = real(g);
