@@ -114,13 +114,20 @@ fn lines_names(repo: &Path, rev: &str) -> Option<Vec<String>> {
 }
 
 /// Issue 2053: whether `head` no longer names a test that `LINES_FILE` names at a merge base of
-/// `base` and `head`. A read that fails is "yes": the person is asked.
+/// `base` and `head`. Every merge base is read: one of a criss-cross history may hold the file as
+/// `head` does while another names more. A read that fails is "yes": the person is asked.
 pub(crate) fn drops_lines_name(repo: &Path, base: &str, head: &str) -> bool {
+    let entry = |rev: &str| git(repo, &["ls-tree", "-z", rev, "--", LINES_FILE]);
     let read = || {
         let bases = git(repo, &["merge-base", "--all", base, head])?;
-        let at_head = lines_names(repo, head)?;
+        let at_head = entry(head)?;
         for mb in String::from_utf8_lossy(&bases).split_whitespace() {
-            if lines_names(repo, mb)?.iter().any(|n| !at_head.contains(n)) {
+            // The same entry names the same tests.
+            if entry(mb)? == at_head {
+                continue;
+            }
+            let kept = lines_names(repo, head)?;
+            if lines_names(repo, mb)?.iter().any(|n| !kept.contains(n)) {
                 return Some(true);
             }
         }
@@ -578,5 +585,51 @@ mod tests {
         assert!(overlaps("a.rs", "a.rs"));
         assert!(!overlaps("src/hooks/", "src/hooksx.rs"));
         assert!(!overlaps("a.rs", "a.rsx"));
+    }
+
+    /// Issue 2053: two merge bases, `git merge-base`'s single one holding the registry as the
+    /// head does; the other names a test the head drops.
+    #[test]
+    fn a_name_of_any_merge_base_is_missed_when_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(["-c", run_repo::HOOKS_OFF, "-c", "commit.gpgsign=false"])
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let commit = |registry: Option<&str>, other: &str| {
+            if let Some(text) = registry {
+                std::fs::write(repo.join(LINES_FILE), text).unwrap();
+            }
+            std::fs::write(repo.join(other), other).unwrap();
+            run(&["add", "--all"]);
+            run(&["commit", "-q", "-m", other]);
+            run(&["rev-parse", "HEAD"])
+        };
+        let merge = |first: &str, second: &str, registry: &str| {
+            run(&["checkout", "-q", "--detach", first]);
+            run(&["merge", "-q", "--no-commit", "--no-ff", second]);
+            commit(Some(registry), "merged")
+        };
+        let names = "\"tests/x.rs\"\n";
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let root = commit(Some(names), "root");
+        let dropped = commit(Some("none\n"), "dropped");
+        run(&["checkout", "-q", "--detach", &root]);
+        let kept = commit(None, "kept");
+        let base = merge(&dropped, &kept, names);
+        let head = merge(&kept, &dropped, "none\n");
+        let single = run(&["merge-base", &base, &head]);
+        assert_eq!(single, dropped, "the case needs the dropping side picked");
+        assert!(drops_lines_name(repo, &base, &head));
+        assert!(!drops_lines_name(repo, &base, &base));
     }
 }

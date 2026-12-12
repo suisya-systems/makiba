@@ -8897,10 +8897,10 @@ fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> Found {
     v.everyday = everyday;
     match gate::own_paths(&clone, &base, head) {
         Ok(own) => {
-            use super::design_approval::{LINES_FILE, TRUST_FILE, drops_lines_name};
+            use super::design_approval::{TRUST_FILE, drops_lines_name};
             v.list_changed = own.iter().any(|p| p == TRUST_FILE);
-            v.names_dropped =
-                own.iter().any(|p| p == LINES_FILE) && drops_lines_name(&clone, &base, head);
+            // Not asked of `own`, which is read against one merge base alone.
+            v.names_dropped = drops_lines_name(&clone, &base, head);
         }
         Err(e) if v.result != "rejected" => {
             v.result = "rejected".into();
