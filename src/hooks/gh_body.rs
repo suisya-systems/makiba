@@ -296,6 +296,8 @@ fn read_gh(args: &[Word], env: &Env, not_alone: Option<String>) -> Option<GhText
             };
             let rest: String = chars.collect();
             if VALUED.contains(long) {
+                // gh takes `-F=b.md` as `-F b.md`: one `=` after the letter is a separator.
+                let rest = rest.strip_prefix('=').map(str::to_string).unwrap_or(rest);
                 (long.to_string(), (!rest.is_empty()).then_some(rest))
             } else {
                 // Short flags joined (`-ew`).
@@ -416,8 +418,21 @@ fn unquoted_glob(raw: &str) -> bool {
     false
 }
 
+/// True when the word written `raw` is one word `tokens` reads with certainty: plain characters,
+/// single quotes, or double quotes without `$`, backquote, backslash or `!`; so its value is
+/// what the shell passes, a `$` or backquote inside single quotes included.
+fn literal(raw: &str) -> bool {
+    match super::merge_gate::tokens(raw).as_slice() {
+        [t] => t.certain && t.redir.is_none(),
+        _ => false,
+    }
+}
+
 /// A title or inline body word: its text, or why it cannot be known.
 fn plain_text(value: &str, raw: &str, what: &str) -> Field {
+    if literal(raw) {
+        return Field::Text(value.to_string());
+    }
     if value.contains(['$', '`']) || unquoted_glob(raw) {
         return Field::Unreadable(format!(
             "the {what} {value:?} holds an expansion the hook cannot know"
@@ -438,27 +453,38 @@ fn body_file(value: &str, raw: &str, env: &Env) -> Field {
     if unquoted_glob(raw) {
         return bad("holds a glob; write its path plainly".into());
     }
-    let path = if let Some((name, rest)) = expandable(value).filter(|_| !raw.contains('\'')) {
+    // A variable or `~` that the shell expands, read from the word as written (an escaped or
+    // single-quoted `$` is text, not a variable). The expansion and the rest are joined as the
+    // shell joins them, as text: `$TMPDIR//etc/x` is `<tmpdir>//etc/x`, not `/etc/x`.
+    let expanded = regex::Regex::new(
+        r#"^(?:\$(TMPDIR|HOME)|\$\{(TMPDIR|HOME)\}|"\$(TMPDIR|HOME)|"\$\{(TMPDIR|HOME)\}|(~))/([^"'$`\\<>*?\[\s]*)("?)$"#,
+    )
+    .expect("pattern");
+    let path = if let Some(c) = expanded.captures(raw) {
+        let quoted = raw.starts_with('"');
+        if quoted != (&c[7] == "\"") {
+            return bad(
+                "cannot be read plainly; write its path plainly or as $TMPDIR/<name>".into(),
+            );
+        }
+        let name = (1..=4)
+            .find_map(|i| c.get(i))
+            .map_or("HOME", |m| m.as_str());
         let base = match name {
             "TMPDIR" => env.tmpdir.clone(),
             _ => env.home.clone(),
         };
         match base {
-            Some(b) => b.join(rest),
+            Some(b) => PathBuf::from(format!("{}/{}", b.display(), &c[6])),
             None => {
                 return bad(format!(
                     "names ${name}, which the hook's environment does not set"
                 ));
             }
         }
-    } else if let Some(rest) = value.strip_prefix("~/").filter(|_| raw.starts_with("~/")) {
-        match &env.home {
-            Some(h) => h.join(rest),
-            None => return bad("names ~, which the hook's environment does not set".into()),
-        }
-    } else if value.contains(['$', '`']) {
+    } else if !literal(raw) {
         return bad(
-            "holds an expansion the hook cannot know; write its path plainly or as $TMPDIR/<name>"
+            "cannot be read plainly (an expansion, an escape or a glob); write its path plainly or as $TMPDIR/<name>"
                 .into(),
         );
     } else if Path::new(value).is_absolute() {
@@ -960,6 +986,57 @@ mod tests {
         ] {
             assert!(alone(c).is_err(), "{c}");
         }
+    }
+
+    /// Diff review round 1 of Issue 2012: the body file and the title the hook reads are those gh
+    /// gets, for an escaped `$`, a `$TMPDIR` path whose rest is absolute, `-F=<file>`, and a
+    /// literal `$` inside single quotes.
+    #[test]
+    fn the_text_read_is_the_text_gh_gets() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().canonicalize().unwrap();
+        std::fs::write(dir.join("b.md"), "valid").unwrap();
+        std::fs::write(dir.join("=b.md"), "other").unwrap();
+        let env = Env {
+            cwd: Some(dir.clone()),
+            tmpdir: Some(dir.clone()),
+            home: None,
+            secretary: Some(dir.clone()),
+        };
+        let body = |c: &str| texts(c, &env).unwrap().pop().unwrap().body;
+        let title = |c: &str| texts(c, &env).unwrap().pop().unwrap().title;
+        assert_eq!(body("gh pr edit 7 -F=b.md"), Field::Text("valid".into()));
+        assert_eq!(
+            body("gh pr edit 7 --body-file \"$TMPDIR/b.md\""),
+            Field::Text("valid".into())
+        );
+        assert_eq!(
+            body("gh pr edit 7 --body-file ${TMPDIR}/b.md"),
+            Field::Text("valid".into())
+        );
+        // Bash passes the escaped word as the relative path `$TMPDIR/b.md`, not the expansion.
+        assert!(matches!(
+            body("gh pr edit 7 --body-file \\$TMPDIR/b.md"),
+            Field::Unreadable(_)
+        ));
+        // `$TMPDIR//<dir>/b.md` is `<dir>//<dir>/b.md` to the shell, which is not there.
+        let doubled = format!("gh pr edit 7 --body-file $TMPDIR/{}/b.md", dir.display());
+        assert!(matches!(body(&doubled), Field::Unreadable(_)), "{doubled}");
+        // A quote that does not close: the command cannot be read, and so is refused.
+        assert!(texts("gh pr edit 7 --body-file \"$TMPDIR/b.md", &env).is_err());
+        assert!(matches!(
+            body("gh pr edit 7 --body-file $TMPDIR/b.md\"\""),
+            Field::Unreadable(_)
+        ));
+        assert_eq!(
+            title("gh pr edit 7 --title 'Fix $HOME and `x` handling'"),
+            Field::Text("Fix $HOME and `x` handling".into())
+        );
+        assert!(matches!(
+            title("gh pr edit 7 --title \"$X\""),
+            Field::Unreadable(_)
+        ));
+        assert!(alone("gh pr edit 7 --title 'Fix $HOME handling'").is_ok());
     }
 
     #[test]
