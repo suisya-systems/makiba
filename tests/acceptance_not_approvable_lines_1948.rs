@@ -248,6 +248,17 @@ impl Org {
                        "baseRefName": "main", "headRefOid": A})
             ),
         );
+        // Issue 2021: the PR watch's `queue_readiness` `ready` of A, which a merge request at
+        // that head needs.
+        let w = StateWriter::open(&self.dir.join("state.db")).unwrap();
+        w.append_event(&NewEvent {
+            kind: "queue_readiness",
+            actor: Some("makibad"),
+            payload: Some(&json!({"repo": self.repo, "pr": 5, "head_oid": A,
+                                  "verdict": "ready"})),
+            ..Default::default()
+        })
+        .unwrap();
         self.tool(
             "merge",
             json!({"action": "request", "repo": self.repo, "pr": 5, "head": A}),

@@ -345,8 +345,23 @@ impl Case {
             .unwrap_or_else(|e| panic!("gate: {e:?}"))
     }
 
+    /// Issue 2021: the PR watch's `queue_readiness` `ready` of `head` of PR `pr`, which a merge
+    /// request at that head needs.
+    fn told_ready(&self, pr: i64, head: &str) {
+        let w = StateWriter::open(&self.db).unwrap();
+        w.append_event(&NewEvent {
+            kind: "queue_readiness",
+            actor: Some("makibad"),
+            payload: Some(&json!({"repo": self.repo, "pr": pr, "head_oid": head,
+                                  "verdict": "ready"})),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+
     /// The secretary's request to land PR 7 at `head`: the pending entry it waits in.
     fn request(&self, head: &str) -> i64 {
+        self.told_ready(7, head);
         let v = self
             .door
             .handle(

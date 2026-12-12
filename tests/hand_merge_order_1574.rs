@@ -363,8 +363,23 @@ impl Case {
         );
     }
 
+    /// Issue 2021: the PR watch's `queue_readiness` `ready` of `head` of PR `pr`, which a merge
+    /// request at that head needs.
+    fn told_ready(&self, pr: i64, head: &str) {
+        let w = StateWriter::open(&self.db).unwrap();
+        w.append_event(&NewEvent {
+            kind: "queue_readiness",
+            actor: Some("makibad"),
+            payload: Some(&json!({"repo": self.repo, "pr": pr, "head_oid": head,
+                                  "verdict": "ready"})),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+
     /// The secretary's `merge` request for PR `pr` at `head`, refused for no declared test.
     fn refused(&self, pr: i64, head: &str) {
+        self.told_ready(pr, head);
         let v = self.secretary(
             "merge",
             json!({"action": "request", "repo": self.repo, "pr": pr, "head": head}),
