@@ -649,6 +649,18 @@ impl Ctx {
         if let Some(rel) = t.files.iter().find(|f| code.contains(f.as_str())) {
             return Err(code_refusal(shown, rel));
         }
+        // On a line that changes folder (or whose folder cannot be read), a relative path in
+        // the code may name a tracked file by any tail: its base name anywhere is refused.
+        if line.cwds.as_deref() != Some(std::slice::from_ref(&self.cwd))
+            && let Some(rel) = t.files.iter().find(|f| {
+                Path::new(f.as_str())
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| code.contains(n))
+            })
+        {
+            return Err(code_refusal(shown, rel));
+        }
         for tok in &tokens {
             let w = text_word(tok);
             if let Reading::Paths(ps) = self.read_word(&w, line.text, line.cwds.as_ref()) {
@@ -733,10 +745,16 @@ impl Ctx {
     /// A shell body on a line `outer` that binds HOME is refused whole: the body's tilde and
     /// `$HOME` would be read against the hook's own HOME.
     fn home_kept(&self, outer: &str) -> Result<(), Refusal> {
-        if bound_only(outer, "HOME") {
-            return Ok(());
+        // The same holds for the folders a `$TMPDIR` path is read in.
+        for name in ["HOME", "TMPDIR", "CLAUDE_CODE_TMPDIR"] {
+            if !bound_only(outer, name) {
+                return Err(unreadable(
+                    outer,
+                    &format!("a shell body on a line that binds {name}"),
+                ));
+            }
         }
-        Err(unreadable(outer, "a shell body on a line that binds HOME"))
+        Ok(())
     }
 
     /// Rule 9: after a runner, every later word is read again as a command line, starting in

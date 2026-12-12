@@ -3,9 +3,11 @@
 //! where one command of the line runs that program, takes `-v` for a version only where the
 //! program stops on it and only among the options, reads every `-e` of node and ruby wherever
 //! it stands, keeps a redirection's operator past a substitution in its target, and reads no
-//! tilde as its own `HOME` once the line binds `HOME`. Three classes are refused whole: a shell
-//! body or inline code on a line that binds `HOME`, inline code run in another folder (`-C`,
-//! `--chdir`), and inline code that names a tracked path anywhere, spaces included.
+//! tilde as its own `HOME` once the line binds `HOME`. Some classes are refused whole: a shell
+//! body on a line that binds `HOME`, `TMPDIR` or `CLAUDE_CODE_TMPDIR`; inline code that may
+//! expand a home path on a line that binds `HOME`; inline code run in another folder (`-C`,
+//! `--chdir`); inline code that names a tracked path anywhere, spaces included; and inline code
+//! holding a tracked file's base name on a line that changes folder.
 //!
 //! The hook runs as Claude Code would, with a Bash payload, in a git repository of its own
 //! whose tracked files are `src/a.rs` and `src/a b.rs`. `HOME` and `TMPDIR` are folders
@@ -128,6 +130,15 @@ fn shell_bodies_stdin_feeds_and_verbose_flags_cannot_write_a_tracked_file() {
         // Refused whole: inline code naming a tracked path anywhere, spaces included.
         "python3 -c 'open(\"src/a b.rs\", \"w\")'",
         "node -e 'require(\"fs\").writeFileSync(\"./src/a b.rs\", \"x\")'",
+        // Refused whole: a shell body on a line that binds TMPDIR or CLAUDE_CODE_TMPDIR.
+        "TMPDIR=src bash <<'EOF'\necho x > $TMPDIR/a.rs\nEOF",
+        "env TMPDIR=src bash -c 'echo x > $TMPDIR/a.rs'",
+        "read TMPDIR <<< src; bash -c 'echo x > $TMPDIR/a.rs'",
+        "env CLAUDE_CODE_TMPDIR=src bash -c 'echo x > $CLAUDE_CODE_TMPDIR/a.rs'",
+        // Refused whole: inline code holding a tracked file's base name on a line that changes
+        // folder.
+        "cd src && python3 -c 'open(\"a b.rs\", \"w\")'",
+        "cd src; perl -e 'open(F, \">a b.rs\")'",
         // -v is verbose execution in a shell, Python and Ruby, which then read standard input.
         "printf 'echo x > src/a.rs\\n' | bash -v",
         "printf 'echo x > src/a.rs\\n' | sh -v",
@@ -160,6 +171,8 @@ fn reads_in_a_body_and_version_questions_pass() {
         "bash <<< 'echo x > $TMPDIR/y'",
         "ruby -e 0 -e 'puts 1'",
         "perl -CSD -e 'print 1'",
+        "cd src && python3 -c 'print(1)'",
+        "echo $TMPDIR && bash -c 'ls'",
         "HOME=/x git status",
         "node -r ./helper.js -e 'console.log(1)'",
         "echo x > ~/a",
