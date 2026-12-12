@@ -593,40 +593,46 @@ mod tests {
     fn a_name_of_any_merge_base_is_missed_when_dropped() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path();
-        let run = |args: &[&str]| {
+        // `git merge-base` picks among merge bases by commit time, so each commit is dated.
+        let at = |seconds: u32, args: &[&str]| {
             let out = Command::new("git")
                 .arg("-C")
                 .arg(repo)
                 .args(["-c", run_repo::HOOKS_OFF, "-c", "commit.gpgsign=false"])
                 .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
                 .args(args)
+                .env("GIT_COMMITTER_DATE", format!("@{seconds} +0000"))
                 .output()
                 .unwrap();
             String::from_utf8(out.stdout).unwrap().trim().to_string()
         };
-        let commit = |registry: Option<&str>, other: &str| {
+        let run = |args: &[&str]| at(0, args);
+        let commit = |registry: Option<&str>, other: &str, seconds: u32| {
             if let Some(text) = registry {
                 std::fs::write(repo.join(LINES_FILE), text).unwrap();
             }
             std::fs::write(repo.join(other), other).unwrap();
             run(&["add", "--all"]);
-            run(&["commit", "-q", "-m", other]);
+            at(seconds, &["commit", "-q", "-m", other]);
             run(&["rev-parse", "HEAD"])
         };
         let merge = |first: &str, second: &str, registry: &str| {
             run(&["checkout", "-q", "--detach", first]);
             run(&["merge", "-q", "--no-commit", "--no-ff", second]);
-            commit(Some(registry), "merged")
+            commit(Some(registry), "merged", 1_000_400)
         };
         let names = "\"tests/x.rs\"\n";
         run(&["init", "-q", "-b", "main"]);
         std::fs::create_dir_all(repo.join("src")).unwrap();
-        let root = commit(Some(names), "root");
-        let dropped = commit(Some("none\n"), "dropped");
+        let root = commit(Some(names), "root", 1_000_100);
+        // The later of the two bases is the one picked.
+        let dropped = commit(Some("none\n"), "dropped", 1_000_300);
         run(&["checkout", "-q", "--detach", &root]);
-        let kept = commit(None, "kept");
+        let kept = commit(None, "kept", 1_000_200);
         let base = merge(&dropped, &kept, names);
         let head = merge(&kept, &dropped, "none\n");
+        let all = run(&["merge-base", "--all", &base, &head]);
+        assert!(all.contains(&dropped) && all.contains(&kept), "{all}");
         let single = run(&["merge-base", &base, &head]);
         assert_eq!(single, dropped, "the case needs the dropping side picked");
         assert!(drops_lines_name(repo, &base, &head));
