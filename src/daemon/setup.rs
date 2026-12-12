@@ -600,7 +600,7 @@ fn read_github(
         unread: publishes.is_none(),
         trust_list: !whole || files.contains(&super::design_approval::TRUST_FILE),
         test_folders: test_folders(&files),
-        tools: crate::agents::read_scope::recognise(&files),
+        tools: crate::agents::tool_groups::recognise(&files),
         signers: tree["tree"]
             .as_array()
             .into_iter()
@@ -728,8 +728,8 @@ fn reads_value(record: &Value) -> Vec<String> {
         .map(String::from)
         .collect();
     for g in new_reads(record) {
-        for e in crate::agents::read_scope::paths_of(g).unwrap_or_default() {
-            let s = crate::agents::read_scope::spelled(e);
+        for e in crate::agents::tool_groups::paths_of(g).unwrap_or_default() {
+            let s = crate::agents::tool_groups::spelled(e);
             if !value.contains(&s) {
                 value.push(s);
             }
@@ -1049,7 +1049,7 @@ pub(super) fn read_proposal(
     let stored_reads = match &chosen {
         Some((s, _)) => door(
             "config",
-            json!({"action": "get", "key": crate::daemon::project::READS_KEY, "project": s}),
+            json!({"action": "get", "key": crate::agents::tool_groups::READS_KEY, "project": s}),
         )
         .ok()
         .map(|v| stored(&v)),
@@ -1089,9 +1089,9 @@ pub(super) fn read_proposal(
             .tools
             .iter()
             .filter(|(g, _)| {
-                crate::agents::read_scope::paths_of(g).is_some_and(|entries| {
+                crate::agents::tool_groups::paths_of(g).is_some_and(|entries| {
                     entries.iter().any(|e| {
-                        !parts(had).contains(&crate::agents::read_scope::spelled(e).as_str())
+                        !parts(had).contains(&crate::agents::tool_groups::spelled(e).as_str())
                     })
                 })
             })

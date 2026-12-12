@@ -142,10 +142,9 @@ pub fn hosts_of(c: &rusqlite::Connection, project: &str) -> rusqlite::Result<Vec
         .collect())
 }
 
-/// The project's list of the folders under home its workers may read beside their own places and
-/// the tool groups their worktree's files show (Issue 1996). Written by makibad only (the door's
-/// `setup apply`); `config get` reads it, no verb sets it.
-pub const READS_KEY: &str = "read_paths";
+/// The project's list of the folders under home its workers may read (Issue 1996): see
+/// `tool_groups::READS_KEY`.
+pub const READS_KEY: &str = crate::agents::tool_groups::READS_KEY;
 
 /// The `read_paths` of `project`, each a `~/`-spelling (or an absolute path); none while unset.
 pub fn reads_of(c: &rusqlite::Connection, project: &str) -> rusqlite::Result<Vec<String>> {
