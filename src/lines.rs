@@ -1871,6 +1871,16 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/secretary_private_strings_2048.rs",
                 func: Some("texts_without_a_known_string_pass_and_a_missing_list_refuses"),
             },
+            // Issue 2082: no refusal of the hook shows a known value, the CI watch's and the
+            // landing rules' included; an unreadable list withholds the command.
+            Holder::Test {
+                file: "tests/merge_gate_redact_2082.rs",
+                func: Some("ci_watch_and_landing_refusals_show_no_known_value"),
+            },
+            Holder::Test {
+                file: "tests/merge_gate_redact_2082.rs",
+                func: Some("an_unreadable_list_withholds_the_words_and_the_refusal_stands"),
+            },
         ],
     },
 ];
