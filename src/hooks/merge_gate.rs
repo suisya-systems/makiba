@@ -36,7 +36,9 @@
 //!
 //! Before the landing rules it runs `ci_watch::check` (Issue 2020, step S-25 of `crate::lines`):
 //! a call that waits on CI or loops on sleep in the foreground is refused, unless it is run with
-//! `run_in_background`.
+//! `run_in_background`. After them it runs `gh_body::check` (Issue 2012, steps S-26 and S-13): the
+//! title and body of `gh issue create`, `gh pr create` and `gh pr edit` keep the skills' form and
+//! the project's artifact language.
 
 use super::deny_push;
 use super::shell;
@@ -54,7 +56,9 @@ pub fn check(payload: &Value) -> Result<(), super::Refusal> {
     }
     super::ci_watch::check(payload)?;
     let command = super::command(payload);
-    parse(&command).map_err(|why| super::Refusal::new(LINE, command.trim(), why).at("gh pr merge"))
+    parse(&command)
+        .map_err(|why| super::Refusal::new(LINE, command.trim(), why).at("gh pr merge"))?;
+    super::gh_body::check(payload)
 }
 
 /// `Ok` for a command that cannot land or enqueue; the reason for one the hook refuses.
@@ -194,13 +198,13 @@ fn program(word: &str) -> String {
 /// backslash or `!`. A backslash escape, a glob, an expansion, a substitution or an operator glued
 /// to the word makes it uncertain.
 #[derive(Debug, Clone)]
-struct Tok {
-    text: String,
-    certain: bool,
+pub(super) struct Tok {
+    pub(super) text: String,
+    pub(super) certain: bool,
     /// `NAME=value` before any quote.
     assignment: bool,
     /// A redirection: `Some(true)` when the operator stands alone (its target is the next word).
-    redir: Option<bool>,
+    pub(super) redir: Option<bool>,
 }
 
 fn plain(c: char) -> bool {
@@ -209,7 +213,7 @@ fn plain(c: char) -> bool {
 
 /// The words of one segment, as the shell splits them. `(`, `)`, `{` and `}` outside quotes are
 /// grouping and separate words; a `#` that starts a word starts a comment.
-fn tokens(segment: &str) -> Vec<Tok> {
+pub(super) fn tokens(segment: &str) -> Vec<Tok> {
     let mut out = Vec::new();
     let mut chars = segment.chars().peekable();
     let new = || Tok {

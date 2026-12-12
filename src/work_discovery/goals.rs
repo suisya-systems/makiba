@@ -268,6 +268,19 @@ pub fn named_clause(body: &str) -> Option<u32> {
     None
 }
 
+/// Every list line `- G<n> ...` under the Issue's first `Goal clause` heading, before the next
+/// heading: the lines `named_clause` reads the first of (Issue 2012, which wants exactly one).
+pub fn clause_lines(body: &str) -> Vec<&str> {
+    let mut lines = super::refs::splitlines(body).into_iter();
+    if !lines.any(|l| GOAL_HEADING.is_match(l)) {
+        return Vec::new();
+    }
+    lines
+        .take_while(|l| !ANY_HEADING.is_match(l))
+        .filter(|l| NAMED.is_match(l))
+        .collect()
+}
+
 /// The line of an Issue's `Goal clause` section when the section names no clause it can read (no
 /// list line `- G<n> ...`, or a number that does not parse): its first non-blank line, trimmed, or
 /// `(empty)`. `None` when the body has no such heading or `named_clause` reads a number.
