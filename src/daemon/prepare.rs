@@ -515,6 +515,8 @@ impl Prepare {
             .ok_or_else(|| format!("no launch role named {:?}", l.role))?;
         let workplace = PathBuf::from(&l.worktree);
         if l.stage == "planned" {
+            // Issue 2007: where the run's work tree stands before any worker has had it.
+            let mut start = None;
             // A launch without a run starts in its folder (Issue 166); a document task in its own.
             if l.task.is_none() {
                 std::fs::create_dir_all(&workplace).map_err(|e| e.to_string())?;
@@ -522,17 +524,40 @@ impl Prepare {
                 std::fs::create_dir_all(workplace.join("out")).map_err(|e| e.to_string())?;
             } else {
                 self.add_worktree(l, &workplace)?;
+                let task = l.task.as_deref().unwrap_or_default();
+                let gitdir = run_repo::dir(&self.places.settings, task);
+                start = run_repo::commit(&gitdir, &workplace, "HEAD");
             }
             super::crash::hold("worktree_ready");
             let n = w
                 .write(|| {
-                    w.conn().execute(
+                    let n = w.conn().execute(
                         "UPDATE run_launch SET stage = 'worktree_ready'
                          WHERE id = ?1 AND stage = 'planned'",
                         [l.id],
-                    )
+                    )?;
+                    // The first record stays: a launch prepared again finds the worker's own HEAD.
+                    let recorded: bool = w.conn().query_row(
+                        "SELECT EXISTS (SELECT 1 FROM events e JOIN runs r ON r.id = e.run_id
+                         WHERE r.task_id = ?1 AND e.kind = 'run_worktree_made')",
+                        [l.task.as_deref()],
+                        |q| q.get(0),
+                    )?;
+                    if n > 0
+                        && !recorded
+                        && let Some(start) = &start
+                    {
+                        w.append_event(&crate::db::writer::NewEvent {
+                            kind: "run_worktree_made",
+                            actor: Some("makibad"),
+                            payload: Some(&serde_json::json!({"start": start})),
+                            run_task_id: l.task.as_deref(),
+                            ..Default::default()
+                        })?;
+                    }
+                    Ok::<_, crate::db::Error>(n)
                 })
-                .map_err(|e| db(e.into()))?;
+                .map_err(db)?;
             if n == 0 {
                 return Ok(false);
             }

@@ -1230,7 +1230,19 @@ pub const ENTRIES: &[Entry] = &[
     Entry {
         id: S_3,
         statement: "A task starts from the newest origin/main, and its first report says the sha.",
-        holders: &[Holder::Open(None)],
+        holders: &[
+            Holder::Test {
+                file: "tests/review_record.rs",
+                func: Some("a_code_runs_start_report_names_the_head_of_its_work_tree"),
+            },
+            Holder::Test {
+                file: "tests/review_record.rs",
+                func: Some(
+                    "a_start_report_is_refused_when_the_head_does_not_hold_the_dispatch_base",
+                ),
+            },
+            Holder::Open(None),
+        ],
     },
     Entry {
         id: S_4,
@@ -1371,8 +1383,14 @@ pub const ENTRIES: &[Entry] = &[
     },
     Entry {
         id: S_15,
-        statement: "The done report says which kinds of file the diff touches, how the change was run and its known limits.",
-        holders: &[Holder::Open(None)],
+        statement: "The done report says which kinds of file the diff touches, how the change was run and its known limits, and marks each follow-up now or backlog.",
+        holders: &[
+            Holder::Test {
+                file: "tests/review_record.rs",
+                func: Some("a_follow_up_without_now_or_backlog_is_refused"),
+            },
+            Holder::Open(None),
+        ],
     },
     Entry {
         id: S_16,
