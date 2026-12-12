@@ -414,8 +414,8 @@ fn split(
 /// folder that can be entered but not listed, leaves every place out, since a credential link in
 /// what was not read may lead into any of them; a place with a folder that cannot be entered, or
 /// that is or lies inside a credential place, is left out alone; one that holds none is kept
-/// whole; any other is split into the pieces beside its credential places (`split`), a piece the
-/// sandbox would read as a pattern left out.
+/// whole; any other is split into the pieces beside its credential places (`split`). Last, any
+/// kept path that is not UTF-8 or that the sandbox would read as a pattern is left out.
 pub fn narrow(entries: &[PathBuf], cap: usize) -> (Vec<PathBuf>, Vec<(PathBuf, String)>) {
     let mut hits: Vec<PathBuf> = Vec::new();
     let mut walked: Vec<PathBuf> = Vec::new();
@@ -451,32 +451,33 @@ pub fn narrow(entries: &[PathBuf], cap: usize) -> (Vec<PathBuf>, Vec<(PathBuf, S
         let mut out = Vec::new();
         match split(&entry, &inside, &mut pieces, &mut out) {
             Ok(()) => {
-                for p in pieces {
-                    if patterned(&p) {
-                        left.push((
-                            p,
-                            "it lies beside a credential-named place and holds a character the sandbox reads as a pattern".into(),
-                        ));
-                    } else {
-                        kept.push(p);
-                    }
-                }
+                kept.extend(pieces);
                 left.extend(out);
             }
             Err(why) => left.push((entry, why)),
         }
     }
-    // The settings hold paths as text: a kept place or piece whose path is not UTF-8 would be
-    // written with U+FFFD and could name a credential place (diff review rounds 7 and 8).
-    let (kept, lossy): (Vec<PathBuf>, Vec<PathBuf>) =
-        kept.into_iter().partition(|p| p.to_str().is_some());
-    left.extend(lossy.into_iter().map(|p| {
-        (
-            p,
-            "its path is not UTF-8, which the settings cannot hold as it is".to_string(),
-        )
-    }));
-    (kept, left)
+    // Every kept place or piece, whole or split, is written into the settings as text and read by
+    // the sandbox: a path that is not UTF-8 would be written with U+FFFD (diff review rounds 7
+    // and 8), and one with a pattern character would match more than itself (round 9); either
+    // could name a credential place the walk closed.
+    let mut written = Vec::new();
+    for p in kept {
+        if p.to_str().is_none() {
+            left.push((
+                p,
+                "its path is not UTF-8, which the settings cannot hold as it is".into(),
+            ));
+        } else if patterned(&p) {
+            left.push((
+                p,
+                "its path holds a character the sandbox reads as a pattern".into(),
+            ));
+        } else {
+            written.push(p);
+        }
+    }
+    (written, left)
 }
 
 /// The places under home no read list reaches beside `PRIVATE_PLACES` and the git credential
