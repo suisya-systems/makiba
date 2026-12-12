@@ -139,6 +139,7 @@ ids! {
     S_23 = Step 23,
     S_24 = Step 24,
     S_25 = Step 25,
+    S_26 = Step 26,
 }
 
 /// What holds a line or a step.
@@ -1478,6 +1479,17 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/language_check_gate.rs",
                 func: None,
             },
+            Holder::Hook("merge-gate"),
+            Holder::Settings {
+                file: "roles/secretary/settings.json",
+                entry: "hook merge-gate",
+            },
+            Holder::Test {
+                file: "tests/secretary_gh_bodies_2012.rs",
+                func: Some(
+                    "non_english_titles_and_bodies_are_refused_unless_the_project_says_otherwise",
+                ),
+            },
             Holder::Open(None),
         ],
     },
@@ -1678,6 +1690,29 @@ pub const ENTRIES: &[Entry] = &[
             Holder::Test {
                 file: "tests/secretary_ci_watch_2020.rs",
                 func: Some("a_call_run_in_background_passes"),
+            },
+        ],
+    },
+    Entry {
+        id: S_26,
+        statement: "The secretary's Issues and pull requests carry the sections and lines the issue and pull-request skills fix.",
+        holders: &[
+            Holder::Hook("merge-gate"),
+            Holder::Settings {
+                file: "roles/secretary/settings.json",
+                entry: "hook merge-gate",
+            },
+            Holder::Test {
+                file: "tests/secretary_gh_bodies_2012.rs",
+                func: Some(
+                    "issue_bodies_that_break_a_rule_are_refused_naming_it_and_valid_ones_pass",
+                ),
+            },
+            Holder::Test {
+                file: "tests/secretary_gh_bodies_2012.rs",
+                func: Some(
+                    "pull_request_bodies_without_their_close_line_are_refused_and_with_it_pass",
+                ),
             },
         ],
     },
