@@ -90,6 +90,18 @@ struct Due {
     landings: Vec<(i64, String, bool)>,
 }
 
+impl Due {
+    /// The newest landing this job read: what a result that could not look at the base is
+    /// current through, so that it is not run and told again before the next landing or push.
+    fn landings_read(&self) -> i64 {
+        self.landings
+            .iter()
+            .map(|(id, _, _)| *id)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
 /// One candidate's result.
 #[derive(Clone, Debug)]
 struct Checked {
@@ -224,7 +236,7 @@ impl Crosscheck {
                 }))
                 .unwrap_or_else(|_| {
                     let why = "the check failed unexpectedly (a panic)".to_string();
-                    every_unchecked(&d, why, 0)
+                    every_unchecked(&d, why, d.landings_read())
                 });
                 let _ = tx.send(f);
             })
@@ -395,21 +407,13 @@ pub fn words(c: &Connection, task: &str, repo: &str, pr: i64, head: &str) -> Res
     };
     match s.ended {
         Some((id, p, true)) => {
-            let named: Vec<Value> = p["tasks"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
+            let tasks = p["tasks"].as_array().cloned().unwrap_or_default();
+            let named: Vec<Value> = tasks
+                .iter()
                 .filter(|t| t["outcome"].as_str().is_some_and(|o| NAMED.contains(&o)))
+                .cloned()
                 .collect();
-            let text = if named.is_empty() {
-                format!(
-                    "the other open tasks' declared tests pass on the merged tree ({})",
-                    list(&s.candidates)
-                )
-            } else {
-                format!("the check named: {}", named_text(&named))
-            };
+            let text = ended_text(&tasks, &named);
             Ok(Some(
                 json!({"state": "ended", "event": id, "named": named, "text": text}),
             ))
@@ -431,6 +435,42 @@ pub fn words(c: &Connection, task: &str, repo: &str, pr: i64, head: &str) -> Res
 }
 
 /// One line per named task of a recorded check.
+/// The answer's text of a current check whose record holds `tasks`, `named` of them named.
+fn ended_text(tasks: &[Value], named: &[Value]) -> String {
+    if !named.is_empty() {
+        return format!("the check named: {}", named_text(named));
+    }
+    let of = |outcome: &str| -> Vec<String> {
+        tasks
+            .iter()
+            .filter(|t| t["outcome"].as_str().unwrap_or("left_out") == outcome)
+            .map(|t| {
+                format!(
+                    "{} ({}#{})",
+                    t["task_id"].as_str().unwrap_or("?"),
+                    t["repo"].as_str().unwrap_or("?"),
+                    t["pr"]
+                )
+            })
+            .collect()
+    };
+    let (passes, left) = (of("passes"), of("left_out"));
+    let mut parts = Vec::new();
+    if !passes.is_empty() {
+        parts.push(format!(
+            "the other open tasks' declared tests pass on the merged tree ({})",
+            passes.join(", ")
+        ));
+    }
+    if !left.is_empty() {
+        parts.push(format!(
+            "{} have no declared test, so nothing of theirs was run",
+            left.join(", ")
+        ));
+    }
+    parts.join("; ")
+}
+
 fn named_text(named: &[Value]) -> String {
     let mut parts: Vec<String> = named
         .iter()
@@ -654,10 +694,12 @@ fn run(places: &Places, d: &Due, cancel: &AtomicBool, cap: Duration) -> Found {
         if cancel.load(Ordering::SeqCst) {
             return Found::Cancelled;
         }
+        // Named against the landings this job read: the result stays current until the next
+        // landing or push, and is not run and told again on every pass.
         return every_unchecked(
             d,
             format!("the base origin/{} could not be fetched", d.branch),
-            0,
+            d.landings_read(),
         );
     };
     // The recorded landings: a recent one not in the base yet holds the job; an older one that is
@@ -854,6 +896,13 @@ fn run(places: &Places, d: &Due, cancel: &AtomicBool, cap: Duration) -> Found {
                 cancel,
             )
         };
+        // What is left of the job's time now, after this candidate's fetch and merges.
+        let left = cap.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            c.why = Some("the check's time ran out".into());
+            tasks.push(c);
+            continue;
+        }
         let bound = left.min(push::LOCAL_CAP);
         let ran_out = |t0: Instant| bound < push::LOCAL_CAP && t0.elapsed() >= bound;
         let t0 = Instant::now();
@@ -873,7 +922,6 @@ fn run(places: &Places, d: &Due, cancel: &AtomicBool, cap: Duration) -> Found {
             Ok(Local::Unjudged(why)) => c.why = Some(why),
             Ok(Local::Refused { lines, .. }) => {
                 c.lines = kept(&lines);
-                let base_left = cap.saturating_sub(start.elapsed());
                 let m0 = match merge(&clone, h, &base, &format!("{held}/m0")) {
                     Ok(Ok(m)) => Some(m),
                     Ok(Err(files)) => {
@@ -893,6 +941,8 @@ fn run(places: &Places, d: &Due, cancel: &AtomicBool, cap: Duration) -> Found {
                     }
                 };
                 if let Some(m0) = m0 {
+                    // What is left of the job's time once the baseline is merged.
+                    let base_left = cap.saturating_sub(start.elapsed());
                     if base_left.is_zero() {
                         c.outcome = Some("breaks_unsure");
                         c.why = Some(
@@ -1037,4 +1087,78 @@ fn write(
         super::door::notice(w, AGENT_SECRETARY, &d.task, &body)?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn due(landings: Vec<(i64, String, bool)>) -> Due {
+        Due {
+            waits_on: 3,
+            task: "p".into(),
+            repo: "o/r".into(),
+            pr: 7,
+            head: "h".into(),
+            project: 1,
+            slug: "no-such-clone".into(),
+            branch: "main".into(),
+            candidates: vec![("c1".into(), "o/r".into(), 11, "c".into())],
+            landings,
+        }
+    }
+
+    /// A base that cannot be fetched is named unchecked against the landings the job read, so the
+    /// result is current until the next landing and is not run and told again on every pass.
+    #[test]
+    fn a_base_that_cannot_be_fetched_is_checked_through_the_landings_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let places = Places {
+            workers: dir.path().join("w"),
+            docs: dir.path().join("d"),
+            repos: dir.path().join("repos"),
+            settings: dir.path().join("s"),
+            state_db: dir.path().join("state.db"),
+        };
+        let d = due(vec![(5, "abc".into(), false), (9, String::new(), true)]);
+        match run(&places, &d, &AtomicBool::new(false), JOB_CAP) {
+            Found::Done {
+                landed_through,
+                tasks,
+                ..
+            } => {
+                assert_eq!(landed_through, 9);
+                assert_eq!(tasks[0].outcome, Some("unchecked"));
+                assert!(
+                    tasks[0]
+                        .why
+                        .as_deref()
+                        .unwrap()
+                        .contains("could not be fetched")
+                );
+            }
+            _ => panic!("not done"),
+        }
+    }
+
+    /// A check that left a task out for having no declared test does not say that task's tests
+    /// pass.
+    #[test]
+    fn a_task_left_out_is_not_said_to_pass() {
+        let tasks = vec![
+            json!({"task_id": "c1", "repo": "o/r", "pr": 11, "outcome": "passes"}),
+            json!({"task_id": "c2", "repo": "o/r", "pr": 12, "outcome": "left_out"}),
+        ];
+        let text = ended_text(&tasks, &[]);
+        assert!(
+            text.contains("pass on the merged tree (c1 (o/r#11))"),
+            "{text}"
+        );
+        assert!(
+            text.contains("c2 (o/r#12)") && text.contains("no declared test"),
+            "{text}"
+        );
+        let only_left = ended_text(&tasks[1..], &[]);
+        assert!(!only_left.contains("pass"), "{only_left}");
+    }
 }
