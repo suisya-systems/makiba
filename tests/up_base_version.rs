@@ -155,7 +155,9 @@ fn refused(version: &str) -> String {
         Some(ErrorKind::Unavailable.exit_code()),
         "{said}"
     );
-    assert!(took < Duration::from_secs(1), "took {took:?}: {said}");
+    // Only a hang watchdog: "refused before anything starts" is shown by the assertions below
+    // (no hc run, no makibad, no ledger), not by speed, which varies under load.
+    assert!(took < Duration::from_secs(30), "took {took:?}: {said}");
     assert!(!s.path("hc.rec").exists(), "hc was run: {said}");
     assert!(!s.lock().exists(), "makibad was started: {said}");
     assert!(
