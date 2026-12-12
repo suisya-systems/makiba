@@ -130,6 +130,7 @@ pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
     "merge_held",
     "merge_hold_lifted",
     "merge_request_held",
+    "merge_request_unready",
     "acceptance_approved",
     "acceptance_step",
     "stop_passed",
@@ -402,6 +403,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
 pub const COMMAND_ARGS_PATHS: &[&str] = &[
     "$.abandon",
     "$.action",
+    "$.auto.approvable",
     "$.base",
     "$.covers",
     "$.fix",

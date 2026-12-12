@@ -10818,6 +10818,142 @@ fn refuse_request(
     r
 }
 
+/// Issue 2021 (stop line 8): why a merge request at `head` of `repo#pr` is refused for its
+/// readiness: the newest `queue_readiness` at that head (its id and verdict, when there is one)
+/// and the refusal.
+struct Unready {
+    readiness: Option<i64>,
+    verdict: Option<String>,
+    refusal: DoorError,
+}
+
+/// Issue 2021 (stop line 8): a merge request that is neither makibad's own nor the person's goes
+/// on only at a head whose newest `queue_readiness` is `ready`, or under one of the line's
+/// exceptions: (a) the newest is `unknown` (readiness could not judge it) and the request carries
+/// the secretary's finding `found_ready`; (b) the newest CI watch result of the pull request is a
+/// `ci_watch_failed` at the head whose reason starts `no_checks:` (the no-checks request); (c)
+/// makibad itself asked for the head on the by-construction path (a request of its own whose
+/// `auto.approvable` is set, auto_merge.rs). `None` when it goes on.
+fn unready_refusal(
+    c: &Connection,
+    args: &Value,
+    repo: &str,
+    pr: i64,
+    head: &str,
+) -> Result<Option<Unready>, DoorError> {
+    let newest = super::prwatch::newest_readiness(c, repo, pr, head).map_err(internal)?;
+    let verdict = newest.as_ref().map(|r| r.verdict.as_str());
+    if verdict == Some("ready") {
+        return Ok(None);
+    }
+    let found = args
+        .get("found_ready")
+        .and_then(Value::as_str)
+        .is_some_and(|t| !t.trim().is_empty());
+    if verdict == Some("unknown") && found {
+        return Ok(None);
+    }
+    let watch: Option<(String, Option<String>, Option<String>)> = c
+        .query_row(
+            "SELECT kind, json_extract(payload_json, '$.head_oid'),
+                    json_extract(payload_json, '$.reason') FROM events
+             WHERE kind IN ('ci_completed', 'ci_watch_failed')
+               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_extract(payload_json, '$.pr') = ?2
+             ORDER BY id DESC LIMIT 1",
+            params![repo, pr],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    if let Some((kind, Some(h), Some(reason))) = &watch
+        && kind == "ci_watch_failed"
+        && h.eq_ignore_ascii_case(head)
+        && reason.starts_with("no_checks:")
+    {
+        return Ok(None);
+    }
+    let by_construction: bool = c
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM commands WHERE verb = 'merge' AND actor = 'makibad'
+               AND coalesce(json_extract(args_json, '$.action'), 'request') = 'request'
+               AND lower(json_extract(args_json, '$.repo')) = lower(?1)
+               AND json_extract(args_json, '$.pr') = ?2
+               AND lower(json_extract(args_json, '$.head')) = lower(?3)
+               AND json_type(args_json, '$.auto.approvable') = 'integer')",
+            params![repo, pr, head],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if by_construction {
+        return Ok(None);
+    }
+    let what = match &newest {
+        None => "none is recorded".to_string(),
+        Some(r) => format!("the newest is queue_readiness {}: {}", r.id, r.verdict),
+    };
+    Ok(Some(Unready {
+        readiness: newest.as_ref().map(|r| r.id),
+        verdict: newest.as_ref().map(|r| r.verdict.clone()),
+        refusal: refuse(
+            ErrorKind::Conflict,
+            format!(
+                "{repo}#{pr} at {} has no queue-readiness record that says it can be queued ({what}); nothing was judged or sent",
+                &head[..head.len().min(7)]
+            ),
+            "wait for the queue-readiness notice: makibad asks for a ready head itself. For a head makibad cannot judge, judge it by the readiness rule and ask again with found_ready (your finding)",
+        ),
+    }))
+}
+
+/// Issue 2021: record the refusal `u` of a merge request at `head` and a `merge_request_unready`
+/// that names its command, in one transaction: such a command is not the head's merge request
+/// for makibad (`auto_merge::requested`, `again_due`), so makibad asks for the head once it is
+/// told ready.
+#[allow(clippy::too_many_arguments)]
+fn refuse_unready(
+    w: &StateWriter,
+    actor: &str,
+    args: &Value,
+    idem: Option<&str>,
+    task: &str,
+    (repo, pr, head): (&str, i64, &str),
+    u: Unready,
+) -> Response {
+    let r: Response = Err(u.refusal.clone());
+    if begin_as(w, "door merge unready").is_err() {
+        let _ = record(w, actor, "merge", args, idem, &r);
+        return r;
+    }
+    let written = (|| -> crate::db::Result<()> {
+        let Some(command) = insert_command(w, actor, "merge", args, idem, "rejected", &r) else {
+            return Err(crate::db::Error::Sqlite(
+                rusqlite::Error::QueryReturnedNoRows,
+            ));
+        };
+        w.append_event(&NewEvent {
+            kind: "merge_request_unready",
+            actor: Some(actor),
+            payload: Some(
+                &json!({"command_id": command, "task_id": task, "repo": repo,
+                                  "pr": pr, "head": head, "readiness": u.readiness,
+                                  "verdict": u.verdict, "by": actor}),
+            ),
+            run_task_id: Some(task),
+            ..Default::default()
+        })?;
+        Ok(())
+    })();
+    match written.and_then(|()| w.commit()) {
+        Ok(()) => {}
+        Err(err) => {
+            let _ = w.rollback();
+            eprintln!("makibad: cannot record an unready merge request of {actor}: {err}");
+        }
+    }
+    r
+}
+
 /// Each path with the object ids it was judged from (`none` for a missing entry).
 fn change_list(items: &[super::gate::Change], names: &[&str]) -> String {
     items
@@ -12066,18 +12202,50 @@ impl Door {
         // Issue 872: a refusal of makibad's own request before the gate's verdict records
         // nothing, so it does not count as the head's merge request; makibad asks again once the
         // head waits again.
-        if let Err(e) = merge_check(&w, &repo, pr) {
-            return if auto {
-                Err(e)
-            } else {
-                refuse_request(&w, actor, args, idem, &repo, pr, e)
-            };
+        let followed = match merge_check(&w, &repo, pr) {
+            Ok(t) => t,
+            Err(e) => {
+                return if auto {
+                    Err(e)
+                } else {
+                    refuse_request(&w, actor, args, idem, &repo, pr, e)
+                };
+            }
+        };
+        // Issue 2021 (stop line 8): a request that is neither makibad's own (bound by its own
+        // readiness reading) nor made with the person's key goes on only at a head told ready, or
+        // under one of the line's exceptions; refused before the gate, nothing judged or sent.
+        let bound = !auto && role != Role::Person;
+        if bound {
+            match unready_refusal(w.conn(), args, &repo, pr, &head) {
+                Ok(None) => {}
+                Ok(Some(u)) => {
+                    return refuse_unready(&w, actor, args, idem, &followed, (&repo, pr, &head), u);
+                }
+                Err(e) => return fail(&w, Err(e)),
+            }
         }
         let gated = self.gate_for_merge(w, "door merge", (actor, args, idem), (&repo, pr, &head));
         let (w, rows, found) = match gated {
             Ok(g) => g,
             Err(r) => return r,
         };
+        // Issue 2021: read again first in the transaction that records the request, before any of
+        // its exits commits: a readiness or watch record committed while the lock was released is
+        // the one judged, and the gate's row goes with the refusal.
+        if bound {
+            match unready_refusal(w.conn(), args, &repo, pr, &head) {
+                Ok(None) => {}
+                Ok(Some(u)) => {
+                    let _ = w.rollback();
+                    return refuse_unready(&w, actor, args, idem, &followed, (&repo, pr, &head), u);
+                }
+                Err(e) => {
+                    let _ = w.rollback();
+                    return fail(&w, Err(e));
+                }
+            }
+        }
         // Issue 621: read in the transaction that records the request, so a read or a setting
         // committed while the lock was released is the one judged.
         match required_checks_refusal(&w, &repo) {
@@ -14941,7 +15109,7 @@ fn tool(v: Verb) -> Value {
             &["state", "task"],
         ),
         Verb::Merge => (
-            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. The person's approval of a landing carries to a later head when every commit since is a merge of the base and the branch's own diff to the base is the same patch, by the same method, with no warning they were not shown and no hold for their answer: the answer is then accepted with approval_carried naming the approved head and entry, and no entry is made. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then posts the signed comment and reruns the failed jobs itself, and the next request at that head and method, once CI passed there, lands on that approval. makibad itself asks for such a head, at once, when its CI failed in acceptance alone and every acceptance-check line of that job's log is approvable (not when one says not approvable, another check failed or a hold stands): do not call merge for it, and its notice gives the answer. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it. A head makibad told you can be queued and that no merge request named is asked for by makibad itself, at once (after the set time MAKIBA_AUTO_MERGE_AFTER_MS when one is set), through the same gate, and you get a notice afterwards: do not call merge on that notice, and when a pull request must wait, hold it before the head you push can be ready. makibad asks for a head once; once a merge request that names the head is recorded, yours or its own, it asks again only after a request that could not be run. When its notice says the gate allowed its request, do not call merge for that head. When a merge request at a head (yours or makibad's) ends unavailable with no pending entry, or its merge act ends not known with the pull request open, makibad asks again for that head itself, by the same method, at most 3 times, while the head is the one it told you can be queued and no hold stands, and a notice tells you when it asks no more: do not call merge for that head meanwhile. Every other outcome is yours to act on, as the same answer to your own request would be: pending, unavailable naming a pending entry (the person's, as pending is), refused, refused by GitHub, not known for a pull request that could not be read, any outcome of the person's merge approve, or a head never told ready: deal with the cause and call merge again; a head under a hold waits for the hold's end. action hold with reason and either task (the task id, also before any pull request is recorded) or repo and pr keeps that task's pull request from being merged (for example, to land another one first); the hold stays across new heads and ends only at action lift (task, or repo and pr; optional reason), a landing or the run's close. A hold until another change lands names it with at most one of after_pr or after_issue (of the same repository, as an order does; refused when it has landed already). A hold for the person's answer takes for_person true and its question: reason is the question, with background, if_yes, if_no, recommend and why (plain once a conversation language is set; stop_kind and recommend_answer for a range task; owner as pending takes it); makibad makes the task's escalated pending entry from them in the same call (pending_id in the answer), and refuses the hold without them. Only the person's yes to that entry, its withdrawal, a landing or the run's close ends such a hold; its no keeps it; lift ends only the ordinary hold beside it. A hold refuses every merge request while it stands (yours, the person's and makibad's own) and the person's merge approve, saying what ends it; a request refused for a hold does not count as the head's request, so makibad asks after the lift. A hold is refused while a merge act of makibad awaits its landing. A refusal only the person's own merge on GitHub passes (no declared test, an edited existing test outside a range, a protected path changed) at a head whose CI and review passed makes a hand-merge request for the person, which the merge closes; tell the person its link. action hand with repo, pr and reason (one line) makes one in any other case the person must merge by hand, at the newest recorded head, with a hold; action withdraw with its id withdraws it.",
+            "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. The person's approval of a landing carries to a later head when every commit since is a merge of the base and the branch's own diff to the base is the same patch, by the same method, with no warning they were not shown and no hold for their answer: the answer is then accepted with approval_carried naming the approved head and entry, and no entry is made. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then posts the signed comment and reruns the failed jobs itself, and the next request at that head and method, once CI passed there, lands on that approval. makibad itself asks for such a head, at once, when its CI failed in acceptance alone and every acceptance-check line of that job's log is approvable (not when one says not approvable, another check failed or a hold stands): do not call merge for it, and its notice gives the answer. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. Refused (conflict), nothing judged, at a head whose newest queue readiness is not ready (no can-be-queued notice), but for: a head makibad cannot judge (readiness unknown), with your finding by the readiness rule as found_ready; the request for a head with no checks (its CI watch ended no_checks:); and a head makibad itself asked for by construction. Such a refusal does not count as the head's request, so makibad asks once the head is told ready; the person's own request is not refused for this. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it. A head makibad told you can be queued and that no merge request named is asked for by makibad itself, at once (after the set time MAKIBA_AUTO_MERGE_AFTER_MS when one is set), through the same gate, and you get a notice afterwards: do not call merge on that notice, and when a pull request must wait, hold it before the head you push can be ready. makibad asks for a head once; once a merge request that names the head is recorded, yours or its own, it asks again only after a request that could not be run. When its notice says the gate allowed its request, do not call merge for that head. When a merge request at a head (yours or makibad's) ends unavailable with no pending entry, or its merge act ends not known with the pull request open, makibad asks again for that head itself, by the same method, at most 3 times, while the head is the one it told you can be queued and no hold stands, and a notice tells you when it asks no more: do not call merge for that head meanwhile. Every other outcome is yours to act on, as the same answer to your own request would be: pending, unavailable naming a pending entry (the person's, as pending is), refused, refused by GitHub, not known for a pull request that could not be read, any outcome of the person's merge approve, or a head never told ready: deal with the cause and call merge again; a head under a hold waits for the hold's end. action hold with reason and either task (the task id, also before any pull request is recorded) or repo and pr keeps that task's pull request from being merged (for example, to land another one first); the hold stays across new heads and ends only at action lift (task, or repo and pr; optional reason), a landing or the run's close. A hold until another change lands names it with at most one of after_pr or after_issue (of the same repository, as an order does; refused when it has landed already). A hold for the person's answer takes for_person true and its question: reason is the question, with background, if_yes, if_no, recommend and why (plain once a conversation language is set; stop_kind and recommend_answer for a range task; owner as pending takes it); makibad makes the task's escalated pending entry from them in the same call (pending_id in the answer), and refuses the hold without them. Only the person's yes to that entry, its withdrawal, a landing or the run's close ends such a hold; its no keeps it; lift ends only the ordinary hold beside it. A hold refuses every merge request while it stands (yours, the person's and makibad's own) and the person's merge approve, saying what ends it; a request refused for a hold does not count as the head's request, so makibad asks after the lift. A hold is refused while a merge act of makibad awaits its landing. A refusal only the person's own merge on GitHub passes (no declared test, an edited existing test outside a range, a protected path changed) at a head whose CI and review passed makes a hand-merge request for the person, which the merge closes; tell the person its link. action hand with repo, pr and reason (one line) makes one in any other case the person must merge by hand, at the newest recorded head, with a hold; action withdraw with its id withdraws it.",
             Map::from_iter([
                 (
                     "action".into(),
@@ -14960,6 +15128,7 @@ fn tool(v: Verb) -> Value {
                 ("task".into(), text.clone()),
                 ("reason".into(), text.clone()),
                 ("for_person".into(), json!({"type": "boolean"})),
+                ("found_ready".into(), text.clone()),
                 (
                     "stop_kind".into(),
                     json!({"type": "string", "enum": ["design", "scope", "order", "naming", "other"]}),
