@@ -1126,10 +1126,8 @@ fn a_job_past_its_budget_names_the_task_unchecked() {
     }
     let c = Case::new("cc-budget");
     c.hold();
-    // SAFETY: nextest runs each case in a process of its own; only `Crosscheck::new` reads it,
-    // here, before its pass starts a thread.
-    unsafe { std::env::set_var(crosscheck::JOB_CAP_ENV, "1000") };
-    let mut cc = c.crosscheck();
+    // A budget of this pass alone: the acceptance checker runs every case in one process.
+    let mut cc = c.crosscheck().job_cap(Duration::from_secs(1));
     let checks = c.checks(&mut cc, 1);
     let t = task_of(&checks[0], "c1");
     assert_eq!(t["outcome"], "unchecked", "{}", checks[0]);

@@ -169,6 +169,13 @@ impl Crosscheck {
         self
     }
 
+    /// A job's budget of `cap` in place of `JOB_CAP` or the environment's (tests: a budget of
+    /// one pass, not of the process).
+    pub fn job_cap(mut self, cap: Duration) -> Crosscheck {
+        self.job_cap = cap;
+        self
+    }
+
     /// Whether a job is running.
     pub fn running(&self) -> bool {
         self.job.is_some()
@@ -949,7 +956,9 @@ fn run(places: &Places, d: &Due, cancel: &AtomicBool, cap: Duration) -> Found {
                             "the check's time ran out before the base alone was checked".into(),
                         );
                     } else {
-                        match check(&base, &m0, base_left.min(push::LOCAL_CAP)) {
+                        let base_bound = base_left.min(push::LOCAL_CAP);
+                        let t0 = Instant::now();
+                        match check(&base, &m0, base_bound) {
                             Err(e) if e == push::CHECK_CANCELLED => {
                                 cancelled = true;
                                 break;
@@ -960,6 +969,17 @@ fn run(places: &Places, d: &Due, cancel: &AtomicBool, cap: Duration) -> Found {
                                 c.why =
                                     Some("it fails on the base without this landing too".into());
                                 c.lines = kept(&lines);
+                            }
+                            // The checker's own words name its cap of LOCAL_CAP; a run bounded
+                            // by the rest of the job's budget is told as that.
+                            Ok(Local::Unjudged(_))
+                                if base_bound < push::LOCAL_CAP && t0.elapsed() >= base_bound =>
+                            {
+                                c.outcome = Some("breaks_unsure");
+                                c.why = Some(
+                                    "the check's time ran out before the base alone was checked"
+                                        .into(),
+                                );
                             }
                             Ok(Local::Unjudged(why)) | Err(why) => {
                                 c.outcome = Some("breaks_unsure");

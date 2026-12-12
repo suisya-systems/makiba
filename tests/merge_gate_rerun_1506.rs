@@ -676,6 +676,27 @@ fn makibads_own_request_is_an_entry_when_the_list_changes_once() {
                "reason": Value::Null, "own_checks": [], "landings": [], "watched": false,
                "command": Value::Null}),
     );
+    // Issue 2078: makibad asks only once the check of the other open tasks' declared tests on
+    // the merged tree has ended; here it has, with t8 at PR 8's head (its test commit alone)
+    // named unchecked, as that check records it.
+    let readiness: i64 = Connection::open(&c.db)
+        .unwrap()
+        .query_row(
+            "SELECT max(id) FROM events WHERE kind = 'queue_readiness'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    c.event(
+        "crosscheck_ended",
+        Some("t1"),
+        json!({"repo": c.repo, "pr": 7, "head_oid": c.head, "waits_on": readiness,
+               "landed_through": 0, "base": "main", "base_tip": c.base, "merged": Value::Null,
+               "checked": [{"task_id": "t8", "head": c.head8}],
+               "tasks": [{"task_id": "t8", "repo": c.repo, "pr": 8, "head": c.head8,
+                          "outcome": "unchecked", "why": "only its test commit is pushed"}],
+               "took_ms": 0}),
+    );
     c.change_during(1, None);
     let auto = json!({"task": "t1", "readiness": Value::Null, "since": T1, "after_ms": 0,
                       "waited_ms": 0});
