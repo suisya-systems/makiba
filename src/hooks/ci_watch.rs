@@ -109,9 +109,22 @@ fn refused(text: &str, depth: usize, in_loop: bool) -> Option<(String, String)> 
         });
     };
     let looping = in_loop || holds(text, "while") || holds(text, "until");
-    // The words after an `eval`, which the reader resolves away as a wrapper.
+    // The words after an `eval`, which the reader resolves away as a wrapper; and a sleep that
+    // `xargs` or `parallel` runs, whose operands come from their input, not from the line.
     if let Ok(simple) = words::simple_commands(text) {
         for ws in &simple {
+            let feeder = ws.iter().position(|w| {
+                words::names(&w.value, "xargs") || words::names(&w.value, "parallel")
+            });
+            if let Some(f) = feeder
+                && ws[f + 1..].iter().any(|w| words::names(&w.value, "sleep"))
+            {
+                let shown: Vec<&str> = ws.iter().map(|w| w.raw.as_str()).collect();
+                return Some((
+                    shown.join(" "),
+                    "a sleep run by xargs or parallel takes its operands from their input".into(),
+                ));
+            }
             for (i, w) in ws.iter().enumerate() {
                 if w.value == "eval" {
                     let body = values(&ws[i + 1..]).join(" ");
@@ -377,6 +390,23 @@ mod tests {
             "type sleep",
             "zsh -oerrexit -c 'sleep 2'",
         ] {
+            assert_eq!(refused(cmd, 0, false), None, "{cmd:?}");
+        }
+    }
+
+    /// The diff review of Issue 2020, round 4: a sleep fed its operands by xargs or parallel.
+    #[test]
+    fn a_sleep_fed_by_xargs_or_parallel_is_refused() {
+        for cmd in [
+            "echo 600 | xargs sleep",
+            "echo 600 | xargs sleep 2",
+            "echo 600 | xargs -n1 sleep",
+            "echo 600 | parallel sleep",
+            "echo 600 | /usr/bin/xargs /bin/sleep",
+        ] {
+            assert!(refused(cmd, 0, false).is_some(), "not refused: {cmd:?}");
+        }
+        for cmd in ["echo a b | xargs echo sleep-free", "printf 'xargs sleep'"] {
             assert_eq!(refused(cmd, 0, false), None, "{cmd:?}");
         }
     }
