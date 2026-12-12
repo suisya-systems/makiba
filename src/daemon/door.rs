@@ -4755,13 +4755,20 @@ fn follow_ups(text: &str) -> FollowUps<'_> {
                 .trim_matches(['(', ')'])
                 .chars()
                 .all(|c| c.is_ascii_digit());
+            // In a list under a heading, such a line is an item of it, not a heading of its own,
+            // and it does not end the list.
+            let indent = line.len() - line.trim_start().len();
+            let listed = under && item && indent <= margin;
+            if listed {
+                (margin, open) = (indent, None);
+            }
             if says_none(&tail) {
-                under = false;
-            } else if count || (rest.trim_end().ends_with(':') && !follow_up_mark(rest)) {
+            } else if !listed
+                && (count || (rest.trim_end().ends_with(':') && !follow_up_mark(rest)))
+            {
                 (under, margin) = (true, usize::MAX);
                 open = Some((line, !count));
             } else {
-                under = false;
                 let after = rest.split_once(':').map(|(_, a)| a);
                 found.add(
                     line,
@@ -15498,6 +15505,22 @@ mod tests {
         ] {
             assert!(!follow_ups(text).any, "{text}");
         }
+    }
+
+    /// Issue 2007, diff review round 4: a line that repeats the label does not end the list it
+    /// stands in, and an item of a list is an item whatever it starts and ends with.
+    #[test]
+    fn a_labelled_item_does_not_end_the_list_it_stands_in() {
+        for text in [
+            "Follow-ups:\n- Follow-up (now): fix A\n- fix B",
+            "Follow-ups:\n- Follow-ups: none\n- fix B",
+            "Follow-ups:\nFollow-up (now): fix A\n- fix B",
+            "Follow-ups:\n- Follow-up: investigate the cases:\n- now: fix B",
+        ] {
+            assert!(follow_ups(text).unmarked.is_some(), "{text}");
+        }
+        let marked = follow_ups("Follow-ups:\n- Follow-up (now): fix A\n- backlog: fix B");
+        assert!(marked.any && marked.unmarked.is_none());
     }
 
     /// Issue 1977: a longer fence is read as a fence, a tilde fence hides its lines, and the column
