@@ -1062,6 +1062,16 @@ impl Door {
         if r.is_err() && w.rollback().is_ok() {
             let _ = begin_as(&w, &label);
         }
+        // Issue 2096: a set of the secretary's read paths answers with those its launch leaves out.
+        let r = r.map(|mut answer| {
+            if v == Verb::Config
+                && answer["key"] == crate::hooks::secretary_reads::PATHS_KEY
+                && args.get("action").and_then(Value::as_str) == Some("set")
+            {
+                answer["left_out"] = read_paths_left_out(&w, &*self.base, &answer);
+            }
+            answer
+        });
         // A report refused after its notes were saved leaves none of them (Issue 1557).
         if r.is_err() && v == Verb::Report {
             for (path, _) in &undo {
@@ -7617,6 +7627,28 @@ fn secretary_read_paths(w: &StateWriter, actor: &str, action: &str, args: &Value
     v["applies"] = json!(read_paths_applies(!revoked.is_empty()));
     v["revoked"] = json!(revoked);
     Ok(v)
+}
+
+/// Issue 2096: the paths of the set `answer` that the secretary's next launch leaves out of what
+/// its Bash may read, each with why, as that launch decides it (`prepare::secretary_left_out`).
+/// `null` when that cannot be told: the set stands either way, a revocation too.
+fn read_paths_left_out(w: &StateWriter, base: &dyn Base, answer: &Value) -> Value {
+    let named = crate::hooks::secretary_reads::named(answer["value"].as_str().unwrap_or_default());
+    let left = w
+        .opened()
+        .and_then(|db| super::prepare::secretary_left_out(&named, db, &base.worker_denies()));
+    let Some(left) = left else {
+        return Value::Null;
+    };
+    left.into_iter()
+        .map(|l| {
+            let mut record = json!({"path": l.path, "why": l.why, "reason": l.reason});
+            if let Some(entry) = l.entry {
+                record["entry"] = json!(entry);
+            }
+            record
+        })
+        .collect()
 }
 
 /// When a change of `secretary_read_paths` reaches the secretary (Issue 2064): its file tools at
