@@ -7572,7 +7572,10 @@ fn read_paths(w: &StateWriter, args: &Value) -> Response {
 
 /// `config get|set secretary_read_paths` (Issue 2011): the folders of the person's the secretary
 /// may read, a comma list of absolute paths (`secretary_reads::paths_value`). Stored as
-/// `config_set`; the secretary's hook reads the newest at each read, so it applies at once.
+/// `config_set`; the secretary's hook reads the newest at each read, so its file tools take it at
+/// once. Its Bash's sandbox reads the paths once, at launch (Issue 2064): an added path reaches
+/// Bash at the next launch, and a revoked one renews the secretary at once
+/// (`secretary::renew_for_revocation`), in this transaction.
 /// `config` is the person's verb alone: the secretary never names a path itself.
 fn secretary_read_paths(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {
     let key = crate::hooks::secretary_reads::PATHS_KEY;
@@ -7591,6 +7594,15 @@ fn secretary_read_paths(w: &StateWriter, actor: &str, action: &str, args: &Value
     let value =
         crate::hooks::secretary_reads::paths_value(str_arg(args, "value")?).map_err(usage)?;
     expected(w, "", key, args)?;
+    let old = super::language::get(w.conn(), "", key)
+        .map_err(internal)?
+        .unwrap_or_default();
+    let new = crate::hooks::secretary_reads::named(&value);
+    let revoked: Vec<String> = crate::hooks::secretary_reads::named(&old)
+        .into_iter()
+        .filter(|p| !new.contains(p))
+        .map(|p| p.display().to_string())
+        .collect();
     w.append_event(&NewEvent {
         kind: "config_set",
         actor: Some(actor),
@@ -7598,9 +7610,23 @@ fn secretary_read_paths(w: &StateWriter, actor: &str, action: &str, args: &Value
         ..Default::default()
     })
     .map_err(internal)?;
+    if !revoked.is_empty() {
+        super::secretary::renew_for_revocation(w).map_err(internal)?;
+    }
     let mut v = shown(Some(&value));
-    v["applies"] = json!("at once, to the secretary's next read");
+    v["applies"] = json!(read_paths_applies(!revoked.is_empty()));
+    v["revoked"] = json!(revoked);
     Ok(v)
+}
+
+/// When a change of `secretary_read_paths` reaches the secretary (Issue 2064): its file tools at
+/// once, its Bash at its next launch, which a revocation begins at once.
+fn read_paths_applies(revoked: bool) -> &'static str {
+    if revoked {
+        "at once to the secretary's Read, Grep and Glob; to its Bash when the secretary is renewed, which this change began: makibad ends the running secretary without waiting for it to be idle, and its Bash may read the revoked paths until then"
+    } else {
+        "at once to the secretary's Read, Grep and Glob; to its Bash at the secretary's next launch (makiba down --secretary and makiba up launch it now)"
+    }
 }
 
 /// `config get|set required_checks --project <slug>` (Issue 621): the checks the project's
