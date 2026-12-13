@@ -14,6 +14,12 @@
 //! worktree's files show (`recognise`) and the project's kept list (`read_paths`, drafted at
 //! `makiba setup`), each refused when it crosses a line (`crossing`). The curator keeps `tools`.
 //!
+//! Issue 2044: a tool place never reopens a credential-named file inside it. Each spelling is
+//! reopened as `places` gives it: a manager's folder as the parts its tools read (`MANAGERS`), a
+//! bin folder as one entry or as its plain files, a tree or a file whole; a tree or bin folder
+//! that holds another tool location, or a path the sandbox would read as a pattern, is left out.
+//! `read_extend` refuses a grant a relaunch would not reopen as one place.
+//!
 //! Known limits:
 //! - Other users' homes and a WSL automount root other than `/mnt` are not denied.
 //! - A Claude Code without `allowRead` keeps the broad denies alone: its commands cannot read the
@@ -55,6 +61,7 @@ pub const TOOLS: &[&str] = &[
     ".npm",
     ".local/share/pnpm",
     ".yarn/berry",
+    ".yarn/bin",
     ".cache/node",
     ".cache/node-gyp",
     ".cache/pnpm",
@@ -150,23 +157,435 @@ pub fn expand(spelling: &str, home: &Path, base: &Path) -> PathBuf {
     resolve(&path)
 }
 
-/// The build-tool places of `TOOLS` present under `home`, resolved. A link in `~/bin` or
-/// `~/.local/bin` reopens nothing more (Issue 2025): a tool whose link points outside the `TOOLS`
-/// entries reads nothing there until it is granted explicitly (Issue 1996).
+/// The build-tool places of `TOOLS` present under `home`, resolved, each reopened as `places`
+/// gives it. A link in `~/bin` or `~/.local/bin` reopens nothing more (Issue 2025): a tool whose
+/// link points outside the `TOOLS` entries reads nothing there until it is granted explicitly
+/// (Issue 1996).
 pub fn tools(home: &Path) -> Vec<PathBuf> {
     let home = resolve(home);
-    let mut out: Vec<PathBuf> = Vec::new();
-    let mut add = |p: PathBuf| {
-        if !out.contains(&p) {
-            out.push(p);
+    let locs = locations(&home);
+    let mut out = Places::default();
+    for t in TOOLS {
+        out.top(&home, &spelled(t), &locs);
+    }
+    out.kept
+}
+
+/// What a tool location is (Issue 2044): a manager's folder, reopened as its parts (`MANAGERS`);
+/// a bin folder, listed one level (`Places::bin`); a tree, reopened whole; a file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Manager(usize),
+    Bin,
+    Tree,
+    File,
+}
+
+/// The managers' folders and the parts their tools read (Issue 2044), each a pattern under the
+/// folder and its kind. A `*` part stands for each child folder there (or link to one), listed at
+/// the launch; `.` is the folder itself. What is not a part is not reopened. Lib folders, install
+/// trees and caches are reopened whole and not searched (a recorded residual: a credential-named
+/// file inside one, such as npm's own packaged `.npmrc`, stays readable).
+const MANAGERS: &[(&str, &[(&str, Kind)])] = &[
+    (
+        ".rustup",
+        &[
+            ("settings.toml", Kind::File),
+            ("toolchains/*/bin", Kind::Bin),
+            ("toolchains/*/lib", Kind::Tree),
+            ("toolchains/*/libexec", Kind::Tree),
+            ("toolchains/*/share", Kind::Tree),
+        ],
+    ),
+    (
+        ".nvm",
+        &[
+            ("nvm.sh", Kind::File),
+            ("nvm-exec", Kind::File),
+            ("bash_completion", Kind::File),
+            ("alias", Kind::Tree),
+            ("versions/node/*/bin", Kind::Bin),
+            ("versions/node/*/lib", Kind::Tree),
+            ("versions/node/*/include", Kind::Tree),
+            ("versions/node/*/share", Kind::Tree),
+        ],
+    ),
+    (
+        ".volta",
+        &[
+            ("bin", Kind::Bin),
+            ("layout.v4", Kind::File),
+            ("tools/image", Kind::Tree),
+            ("tools/user", Kind::Tree),
+        ],
+    ),
+    (
+        ".local/share/fnm",
+        &[
+            ("fnm", Kind::File),
+            ("aliases", Kind::Tree),
+            ("node-versions/*/installation/bin", Kind::Bin),
+            ("node-versions/*/installation/lib", Kind::Tree),
+            ("node-versions/*/installation/include", Kind::Tree),
+            ("node-versions/*/installation/share", Kind::Tree),
+        ],
+    ),
+    (
+        ".pyenv",
+        &[
+            ("bin", Kind::Bin),
+            ("shims", Kind::Bin),
+            ("version", Kind::File),
+            ("libexec", Kind::Tree),
+            ("plugins", Kind::Tree),
+            ("versions/*/bin", Kind::Bin),
+            ("versions/*/lib", Kind::Tree),
+            ("versions/*/include", Kind::Tree),
+            ("versions/*/share", Kind::Tree),
+        ],
+    ),
+    ("go", &[("bin", Kind::Bin), ("pkg", Kind::Tree)]),
+    // A Go toolchain reads its own `src` and `pkg`: each version stays whole.
+    ("sdk", &[("*", Kind::Tree)]),
+    // pnpm's home holds its executables.
+    (
+        ".local/share/pnpm",
+        &[
+            (".", Kind::Bin),
+            ("store", Kind::Tree),
+            ("global", Kind::Tree),
+        ],
+    ),
+];
+
+/// The bin folders of `TOOLS` outside the managers.
+const BINS: &[&str] = &[".cargo/bin", ".bun/bin", ".yarn/bin", ".local/bin", "bin"];
+
+/// The files of `TOOLS`.
+const FILES: &[&str] = &[
+    ".cargo/config.toml",
+    ".cargo/config",
+    ".gitconfig",
+    ".config/git/config",
+    ".config/git/ignore",
+    ".config/git/attributes",
+];
+
+/// Folders whose every entry can hold a credential (as the model of Issue 2041).
+const CREDENTIAL_DIRS: &[&str] = &[".ssh", ".aws", ".docker"];
+
+/// Whether the name `name` can hold a credential: a name of `CREDENTIAL_NAMES` or
+/// `CREDENTIAL_DIRS`, or one starting `.yarnrc` or `credentials`, compared on bytes.
+fn credential_named(name: &std::ffi::OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let n = name.as_bytes();
+    CREDENTIAL_NAMES
+        .iter()
+        .chain(CREDENTIAL_DIRS)
+        .any(|c| c.as_bytes() == n)
+        || n.starts_with(b".yarnrc")
+        || n.starts_with(b"credentials")
+}
+
+/// Whether the sandbox reads `text`, in a read list, as the path it spells: no character it reads
+/// as a pattern (`* ? [ ] { } \`) and no control character.
+fn plain(text: &str) -> bool {
+    !text.contains(['*', '?', '[', ']', '{', '}', '\\']) && !text.chars().any(char::is_control)
+}
+
+/// Why the spelling `s`, resolved to `r`, cannot enter a read list as spelled, or `None`.
+fn unwritable(s: &str, r: &Path) -> Option<String> {
+    match r.to_str() {
+        None => Some(format!("{s} resolves to a path that is not UTF-8")),
+        Some(t) if !plain(s) || !plain(t) => Some(format!(
+            "{s} resolves to {t}, which the sandbox would read as a pattern"
+        )),
+        Some(_) => None,
+    }
+}
+
+/// `spelling` as a path under `home`, links not resolved; `None` for a spelling that is neither
+/// absolute nor `~/`.
+fn path_of(home: &Path, spelling: &str) -> Option<PathBuf> {
+    match spelling.strip_prefix("~/") {
+        Some(rest) => Some(home.join(rest)),
+        None if Path::new(spelling).is_absolute() => Some(PathBuf::from(spelling)),
+        None => None,
+    }
+}
+
+/// The spelling `s` without a trailing `/`.
+fn trimmed(s: &str) -> &str {
+    match s.trim_end_matches('/') {
+        "" => s,
+        t => t,
+    }
+}
+
+/// The spellings the manager pattern `pattern` names under the spelling `s`, with each child of a
+/// `*` part left out (and why) when its name is no plain name or can hold a credential, or when
+/// its folder cannot be listed.
+fn concrete(home: &Path, s: &str, pattern: &str) -> (Vec<String>, Vec<(String, String)>) {
+    let join = |a: &str, b: &str| match b {
+        "" | "." => a.to_string(),
+        b => format!("{a}/{b}"),
+    };
+    let Some((pre, post)) = pattern.split_once('*') else {
+        return (vec![join(s, pattern)], vec![]);
+    };
+    let dir = join(s, pre.trim_end_matches('/'));
+    let post = post.trim_start_matches('/');
+    let mut out = (vec![], vec![]);
+    let Some(path) = path_of(home, &dir) else {
+        return out;
+    };
+    let entries = match std::fs::read_dir(&path) {
+        Ok(e) => e,
+        Err(_) if std::fs::symlink_metadata(&path).is_err() => return out,
+        Err(e) => {
+            out.1
+                .push((dir, format!("its folder cannot be listed: {e}")));
+            return out;
         }
     };
-    for t in TOOLS {
-        if let Some(p) = present(&home, &spelled(t)) {
-            add(p);
+    let mut children: Vec<std::ffi::OsString> = entries
+        .flatten()
+        .filter(|e| {
+            e.file_type().is_ok_and(|t| t.is_dir())
+                || std::fs::metadata(e.path()).is_ok_and(|m| m.is_dir())
+        })
+        .map(|e| e.file_name())
+        .collect();
+    children.sort();
+    for name in children {
+        let shown = format!("{dir}/{}", name.to_string_lossy());
+        match name.to_str() {
+            Some(n) if plain(n) && !credential_named(&name) => {
+                out.0.push(join(&join(&dir, n), post))
+            }
+            Some(_) if credential_named(&name) => {
+                out.1.push((shown, "its name can hold a credential".into()))
+            }
+            _ => out.1.push((shown, "its name is no plain name".into())),
         }
     }
     out
+}
+
+/// A tool location present under home: a manager's folder or a bin folder, by its spelling and
+/// its resolved path.
+struct Loc {
+    spelling: String,
+    real: PathBuf,
+    kind: Kind,
+}
+
+/// Every tool location present under `home` (resolved): the managers' folders, their bin parts
+/// and `BINS`.
+fn locations(home: &Path) -> Vec<Loc> {
+    let mut locs = vec![];
+    for (i, (entry, parts)) in MANAGERS.iter().enumerate() {
+        let s = spelled(entry);
+        let Some(real) = present(home, &s) else {
+            continue;
+        };
+        locs.push(Loc {
+            spelling: s.clone(),
+            real,
+            kind: Kind::Manager(i),
+        });
+        for (pattern, _) in parts.iter().filter(|(_, k)| *k == Kind::Bin) {
+            for sp in concrete(home, &s, pattern).0 {
+                if let Some(real) = present(home, &sp) {
+                    locs.push(Loc {
+                        spelling: sp,
+                        real,
+                        kind: Kind::Bin,
+                    });
+                }
+            }
+        }
+    }
+    for b in BINS {
+        let s = spelled(b);
+        if let Some(real) = present(home, &s) {
+            locs.push(Loc {
+                spelling: s,
+                real,
+                kind: Kind::Bin,
+            });
+        }
+    }
+    locs
+}
+
+/// The paths a launch reopens for tool spellings, and those left out with why.
+#[derive(Default)]
+struct Places {
+    kept: Vec<PathBuf>,
+    left: Vec<(String, String)>,
+}
+
+impl Places {
+    fn keep(&mut self, p: PathBuf) {
+        if !self.kept.contains(&p) {
+            self.kept.push(p);
+        }
+    }
+
+    /// The spelling `s` as the place `crossing` and `present` find, or `None` (left out, or
+    /// nothing there).
+    fn find(&mut self, home: &Path, s: &str) -> Option<PathBuf> {
+        if let Some(why) = crossing(s, home) {
+            self.left.push((s.to_string(), why));
+            return None;
+        }
+        let r = present(home, s)?;
+        if let Some(why) = unwritable(s, &r) {
+            self.left.push((s.to_string(), why));
+            return None;
+        }
+        Some(r)
+    }
+
+    /// A spelling a list names: a manager's own folder keeps its kind (another location that is
+    /// an alias of it does not change it); any other spelling's kind is that of the place it
+    /// really is (another manager's folder, then another bin folder), else its own (a bin
+    /// location, `FILES`, else a tree).
+    fn top(&mut self, home: &Path, s: &str, locs: &[Loc]) {
+        let s = trimmed(s);
+        let Some(r) = self.find(home, s) else {
+            return;
+        };
+        let other = |want: fn(Kind) -> bool| {
+            locs.iter()
+                .find(|l| l.spelling != s && l.real == r && want(l.kind))
+                .map(|l| l.kind)
+        };
+        let own = MANAGERS
+            .iter()
+            .position(|(e, _)| spelled(e) == s)
+            .map(Kind::Manager);
+        let kind = own
+            .or_else(|| other(|k| matches!(k, Kind::Manager(_))))
+            .or_else(|| other(|k| k == Kind::Bin))
+            .unwrap_or_else(|| {
+                if locs.iter().any(|l| l.spelling == s && l.kind == Kind::Bin) {
+                    Kind::Bin
+                } else if FILES.iter().any(|f| spelled(f) == s) {
+                    Kind::File
+                } else {
+                    Kind::Tree
+                }
+            });
+        self.as_kind(home, s, r, kind, locs);
+    }
+
+    /// A manager's part: found, then of the kind its table gives it, never dispatched again.
+    fn part(&mut self, home: &Path, s: &str, kind: Kind, locs: &[Loc]) {
+        if let Some(r) = self.find(home, s) {
+            self.as_kind(home, s, r, kind, locs);
+        }
+    }
+
+    fn as_kind(&mut self, home: &Path, s: &str, r: PathBuf, kind: Kind, locs: &[Loc]) {
+        match kind {
+            Kind::Manager(i) => {
+                for (pattern, kind) in MANAGERS[i].1 {
+                    let (spellings, left) = concrete(home, s, pattern);
+                    self.left.extend(left);
+                    for sp in spellings {
+                        self.part(home, &sp, *kind, locs);
+                    }
+                }
+            }
+            Kind::Bin => self.bin(s, r, locs),
+            Kind::Tree => match locs.iter().find(|l| l.real.starts_with(&r)) {
+                Some(l) => self.left.push((
+                    s.to_string(),
+                    format!(
+                        "it holds {}, which is reopened only as its parts",
+                        l.spelling
+                    ),
+                )),
+                None => self.keep(r),
+            },
+            Kind::File => match std::fs::metadata(&r) {
+                Ok(m) if m.is_file() => self.keep(r),
+                _ => self
+                    .left
+                    .push((s.to_string(), "it is not a regular file".into())),
+            },
+        }
+    }
+
+    /// A bin folder `s` at `r`: one entry when no entry of it is credential-named or a folder;
+    /// else its plain regular files, each its own entry (a link is read where it leads, so it is
+    /// not written); left out when it cannot be listed or holds another tool location.
+    fn bin(&mut self, s: &str, r: PathBuf, locs: &[Loc]) {
+        if let Some(l) = locs.iter().find(|l| l.real != r && l.real.starts_with(&r)) {
+            self.left.push((
+                s.to_string(),
+                format!(
+                    "it holds {}, which is reopened only as its parts",
+                    l.spelling
+                ),
+            ));
+            return;
+        }
+        let listed: std::io::Result<Vec<(std::ffi::OsString, std::fs::FileType)>> =
+            std::fs::read_dir(&r).and_then(|entries| {
+                entries
+                    .map(|e| e.and_then(|e| Ok((e.file_name(), e.file_type()?))))
+                    .collect()
+            });
+        let mut children = match listed {
+            Ok(c) => c,
+            Err(e) => {
+                self.left
+                    .push((s.to_string(), format!("it cannot be listed: {e}")));
+                return;
+            }
+        };
+        if !children
+            .iter()
+            .any(|(n, t)| credential_named(n) || t.is_dir())
+        {
+            self.keep(r);
+            return;
+        }
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, t) in children {
+            let shown = format!("{s}/{}", name.to_string_lossy());
+            let why = if credential_named(&name) {
+                "its name can hold a credential"
+            } else if !t.is_file() {
+                "a split bin folder reopens only its plain files"
+            } else if !name.to_str().is_some_and(plain) {
+                "its name is no plain name"
+            } else {
+                self.keep(r.join(&name));
+                continue;
+            };
+            self.left.push((shown, why.into()));
+        }
+    }
+}
+
+/// The paths the tool spelling `spelling` (`~/x` in `home`, or absolute) is reopened as (Issue
+/// 2044), and the spellings left out with why: refused by `crossing`, nothing when nothing is
+/// there, and left out when its path or resolved path is not UTF-8 or holds a character the
+/// sandbox reads as a pattern. Its kind is that of the place it really is: a manager's folder is
+/// reopened as its parts (`MANAGERS`), each found again and of the kind its table gives it; a bin
+/// folder as one entry, or as its plain regular files when it holds a credential-named entry or a
+/// folder; a tree or a file whole. A tree or a bin folder that holds another tool location is left
+/// out: it would undo that location's narrowing.
+pub fn places(home: &Path, spelling: &str) -> (Vec<PathBuf>, Vec<(String, String)>) {
+    let home = resolve(home);
+    let locs = locations(&home);
+    let mut out = Places::default();
+    out.top(&home, spelling, &locs);
+    (out.kept, out.left)
 }
 
 // Issue 1996: the tool groups and their recognition, in a module of their own that the person's
@@ -255,8 +674,8 @@ pub fn present(home: &Path, spelling: &str) -> Option<PathBuf> {
 }
 
 /// A worker launch's tool places (Issue 1996): `ALWAYS`, then the entries of each group of
-/// `groups`, then the spellings of `listed` (the project's `read_paths`), each kept when present
-/// under `home`. One that `crossing` refuses, or an unknown group, is left out with why.
+/// `groups`, then the spellings of `listed` (the project's `read_paths`), each reopened as `places`
+/// gives it. One that `places` leaves out, or an unknown group, is left out with why.
 pub fn reads(
     home: &Path,
     groups: &[&str],
@@ -272,19 +691,15 @@ pub fn reads(
         }
     }
     spellings.extend(listed.iter().cloned());
-    let mut kept: Vec<PathBuf> = Vec::new();
+    let locs = locations(&home);
+    let mut out = Places {
+        kept: Vec::new(),
+        left,
+    };
     for s in spellings {
-        if let Some(why) = crossing(&s, &home) {
-            left.push((s, why));
-            continue;
-        }
-        if let Some(p) = present(&home, &s)
-            && !kept.contains(&p)
-        {
-            kept.push(p);
-        }
+        out.top(&home, &s, &locs);
     }
-    (kept, left)
+    (out.kept, out.left)
 }
 
 /// What `allowed` keeps and what it leaves out, each with the deny it would reopen.

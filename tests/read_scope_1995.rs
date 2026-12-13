@@ -229,6 +229,7 @@ fn launched() -> (Org, makibad::Knowledge) {
     }
     for f in [
         ".cargo/registry/x",
+        ".rustup/settings.toml",
         ".cargo/credentials.toml",
         ".npmrc",
         ".gitconfig",
@@ -461,7 +462,7 @@ fn a_worker_reads_only_its_own_places_and_the_build_tools() {
         exe.clone(),
         home.join(".cargo/bin"),
         home.join(".cargo/registry"),
-        home.join(".rustup"),
+        home.join(".rustup/settings.toml"),
         home.join(".gitconfig"),
         home.join(".local/bin"),
         home.join(".claude/shell-snapshots"),

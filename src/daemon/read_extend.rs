@@ -7,8 +7,9 @@
 //! - refused: it holds a comma (a read list is a comma list) or a character the sandbox reads as a
 //!   pattern (`WILD`, in the spelling or the resolved path); `read_scope::crossing` refuses it;
 //!   nothing is there (a launch keeps only what `read_scope::present` finds); the run's settings
-//!   cannot be read; or a rebuild of those settings would not reopen it (`read_scope::allowed`
-//!   drops it, or the hook's lists still refuse it with it added);
+//!   cannot be read; or a rebuild of those settings would not reopen it (`read_scope::places`
+//!   splits it into parts or leaves it out, Issue 2044; `read_scope::allowed` drops it; or the
+//!   hook's lists still refuse it with it added);
 //! - listed: the settings the run's newest launch runs with already let it be read, so the list
 //!   was not the cause and nothing changes;
 //! - stale: the project's `read_paths` holds it already (another run's yes after this launch was
@@ -136,6 +137,13 @@ fn opens(
         return Err(format!(
             "it resolves to {}, which the sandbox would read as a pattern",
             resolved.display()
+        ));
+    }
+    // Issue 2044: a relaunch reopens a kept line as `read_scope::places` gives it; a path it would
+    // split into parts or leave out would not be reopened as granted.
+    if read_scope::places(home, path).0 != [resolved.clone()] {
+        return Err(format!(
+            "a relaunch would not reopen {path} as one place: it is reopened only as its parts, or left out"
         ));
     }
     let Some(settings) = settings else {

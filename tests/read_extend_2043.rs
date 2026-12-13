@@ -478,6 +478,32 @@ fn no_crossing_path_is_opened_at_the_report_or_on_the_persons_yes() {
     assert!(org.rec.events("read_path_added").is_empty());
 }
 
+/// Issue 2044: a bin folder a relaunch would reopen only as its parts (it holds a credential-named
+/// file) is refused at the report: a yes to it would not take effect.
+#[test]
+fn a_split_bin_folder_is_refused_at_the_report() {
+    let World { home, .. } = world();
+    for f in [".cargo/bin/cargo", ".cargo/bin/credentials.toml"] {
+        std::fs::create_dir_all(home.join(".cargo/bin")).unwrap();
+        std::fs::write(home.join(f), "stand-in").unwrap();
+    }
+    let org = DoorOrg::new(&["b1"], false);
+    let path = "~/.cargo/bin";
+    org.report("b1", path)
+        .unwrap_or_else(|e| panic!("the report naming {path} was not taken: {e:?}"));
+    assert_eq!(
+        org.rec.outcomes("b1", path),
+        vec!["refused".to_string()],
+        "{:?}",
+        org.rec.events("read_refused")
+    );
+    assert!(
+        org.rec.entries("b1", path).is_empty(),
+        "{path} made an entry"
+    );
+    assert!(org.rec.read_paths().is_empty(), "{path} opened something");
+}
+
 /// In a run of a range, a withdrawn entry does not swallow a later report of the same path.
 #[test]
 fn a_withdrawn_read_entry_is_asked_again_on_a_new_report() {
