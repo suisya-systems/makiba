@@ -1,11 +1,12 @@
-//! Issue 735: the person and the secretary learn when the running `makibad` is older than the
-//! changes landed on the project's default branch.
+//! Issue 735: the person learns when the running `makibad` is older than the changes landed on
+//! the project's default branch (Issue 1991: the person, not the secretary).
 //!
 //! On 2026-11-29 two defects were chased that came from a `makibad` built before the fixes it was
 //! believed to run. Here a `makibad` "built at" the fixture's base commit (the debug-build test
 //! seam `MAKIBA_BUILD_COMMIT`) says its commit in `makiba status`; a later commit on `main` that
-//! changes `src/` gives one notice to the secretary and the status line, a commit that changes
-//! only `docs/` gives no notice, and the next commit that changes `src/` gives one more.
+//! changes `src/` gives the status line, and its `build_behind` event says the notice was held back
+//! for the person (Issue 1991: no notice to the secretary); a commit that changes only `docs/`
+//! holds back nothing, and the next commit that changes `src/` gives the line with the new count.
 //!
 //! `makibad` runs in this process on the stub base, as in tests/landing_test_commits.rs. The
 //! project's clone sits in the repositories folder with the GitHub URL as its origin, mapped to a
@@ -221,6 +222,20 @@ impl Org {
             .unwrap()
     }
 
+    /// The payload of the newest `build_behind` event.
+    fn last_behind_event(&self) -> Value {
+        let p: String = self
+            .conn()
+            .query_row(
+                "SELECT payload_json FROM events WHERE kind = 'build_behind'
+                 ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&p).unwrap()
+    }
+
     /// Wait until the status reads `tip` as the default branch's head past the build.
     fn read_at(&self, tip: &str) -> Value {
         let mut last = Value::Null;
@@ -233,8 +248,9 @@ impl Org {
 }
 
 /// The Issue's case: a build at one commit, a later landing on `main` that changes `src/` gives
-/// the notice once and the status line; a landing that changes only `docs/` gives none; the next
-/// landing that changes `src/` gives one more.
+/// the status line and holds the notice back for the person; a landing that changes only `docs/`
+/// holds back nothing; the next landing that changes `src/` gives the line with the new count.
+/// No notice reaches the secretary (Issue 1991).
 #[test]
 fn a_build_behind_a_change_to_src_is_told_once_per_landing() {
     let home = init();
@@ -256,7 +272,7 @@ fn a_build_behind_a_change_to_src_is_told_once_per_landing() {
     );
     assert!(!text.contains("rebuild and restart"), "{text}");
 
-    // A landing that changes src/: one notice, and the status line.
+    // A landing that changes src/: the status line, and the notice held back for the person.
     let one = land(&home, "fix: a fix", &[("src/lib.rs", "// fixed\n")]);
     let behind = org.read_at(&one);
     assert_eq!(behind["landings"], 1, "{behind}");
@@ -264,36 +280,52 @@ fn a_build_behind_a_change_to_src_is_told_once_per_landing() {
     let line = format!(
         "makibad runs {short}; main has 1 later changes to src/; rebuild and restart to use them"
     );
-    wait("the notice of the change to src/", || {
-        !org.behind_notices().is_empty()
-    });
-    let notices = org.behind_notices();
-    assert_eq!(notices.len(), 1, "{notices:?}");
-    assert!(notices[0].contains(&line), "{notices:?}");
+    let event = org.last_behind_event();
+    assert_eq!(event["tip"], *one, "{event}");
+    assert_eq!(event["noticed"], false, "{event}");
+    assert_eq!(event["suppressed"], "person_only", "{event}");
+    assert!(
+        org.behind_notices().is_empty(),
+        "{:?}",
+        org.behind_notices()
+    );
     let text = org.status_text();
     assert!(text.contains(&line), "the status line:\n{text}");
 
-    // A landing that changes only docs/: read, and no second notice.
+    // A landing that changes only docs/: read, nothing held back, and no notice.
     let two = land(&home, "docs: words", &[("docs/a.md", "words\n")]);
     let behind = org.read_at(&two);
     assert_eq!(behind["landings"], 2, "{behind}");
     assert_eq!(behind["src_changes"], 1, "{behind}");
+    let event = org.last_behind_event();
+    assert_eq!(event["tip"], *two, "{event}");
+    assert_eq!(event["noticed"], false, "{event}");
+    assert!(event.get("suppressed").is_none(), "{event}");
     // Several more scans of the same tip.
     std::thread::sleep(Duration::from_millis(1000));
-    assert_eq!(org.behind_notices().len(), 1, "{:?}", org.behind_notices());
+    assert!(
+        org.behind_notices().is_empty(),
+        "{:?}",
+        org.behind_notices()
+    );
 
-    // The next landing that changes src/: one more notice.
+    // The next landing that changes src/: the line with the new count, held back again.
     let three = land(&home, "fix: another", &[("src/b.rs", "// b\n")]);
     let behind = org.read_at(&three);
     assert_eq!(behind["src_changes"], 2, "{behind}");
     let line = format!(
         "makibad runs {short}; main has 2 later changes to src/; rebuild and restart to use them"
     );
-    wait("the notice of the second change to src/", || {
-        org.behind_notices().len() == 2
-    });
+    let event = org.last_behind_event();
+    assert_eq!(event["tip"], *three, "{event}");
+    assert_eq!(event["noticed"], false, "{event}");
+    assert_eq!(event["suppressed"], "person_only", "{event}");
     std::thread::sleep(Duration::from_millis(1000));
-    let notices = org.behind_notices();
-    assert_eq!(notices.len(), 2, "{notices:?}");
-    assert!(notices[1].contains(&line), "{notices:?}");
+    assert!(
+        org.behind_notices().is_empty(),
+        "{:?}",
+        org.behind_notices()
+    );
+    let text = org.status_text();
+    assert!(text.contains(&line), "the status line:\n{text}");
 }
