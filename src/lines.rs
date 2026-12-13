@@ -944,6 +944,20 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/base_denied.rs",
                 func: Some("the_hook_refuses_empty_and_malformed_input"),
             },
+            // Issue 2088: merge-gate's refusals of the frame show no known private string, and
+            // withhold the command when the list cannot be read in time.
+            Holder::Test {
+                file: "tests/hook_frame_redact_2088.rs",
+                func: Some("a_frame_refusal_of_merge_gate_shows_no_known_value"),
+            },
+            Holder::Test {
+                file: "tests/hook_frame_redact_2088.rs",
+                func: Some("an_unreadable_list_withholds_a_frame_refusal"),
+            },
+            Holder::Test {
+                file: "tests/hook_frame_redact_2088.rs",
+                func: Some("a_stalled_list_read_withholds_a_frame_refusal_in_time"),
+            },
         ],
     },
     Entry {
