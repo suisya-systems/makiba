@@ -119,6 +119,12 @@ impl PendingContext {
         Some(Value::Object(out))
     }
 
+    /// The language the plain words were written in (Issue 2122); `None` for words recorded
+    /// without one, and for an entry with none.
+    pub fn plain_language(&self) -> Option<&str> {
+        self.0["plain"]["language"].as_str()
+    }
+
     /// What the views need to word, in the person's language, a question `makibad` or `makiba up`
     /// wrote itself (Issue 1533): `fixed`, the case of its words (`own.<case>.<part>` of the
     /// wording files) and what fills them (`n`, `pr`, `id`, the entry's own id, which the context
