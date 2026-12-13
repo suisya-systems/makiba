@@ -1194,9 +1194,10 @@ impl Prepare {
     /// repositories folder as a whole (a project registered during the session is read at once);
     /// the GitHub CLI's configuration; Claude Code's shell snapshots and this conversation's
     /// folder; the build tools; and the paths the person named (`named`). A named path is a grant,
-    /// not one of makiba's places: it is left out under `/mnt` as a tool is. Every entry that holds
-    /// a character the sandbox reads as a pattern is left out, since `read_scope::allowed`
-    /// compares paths literally. Each entry left out is printed.
+    /// not one of makiba's places: it is left out under `/mnt` as a tool is, and when it has a
+    /// credential-named part or lies in a place no read list reaches (`secretary_reads::checked`,
+    /// Issue 2101). Every entry that holds a character the sandbox reads as a pattern is left out,
+    /// since `read_scope::allowed` compares paths literally. Each entry left out is printed.
     fn secretary_read_scope(
         &self,
         workplace: &Path,
@@ -1239,9 +1240,15 @@ impl Prepare {
             .iter()
             .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()))
             .collect();
+        // Issue 2101: a named path with a credential-named part, or in a place no read list
+        // reaches, is not granted.
+        let (named, refused) = crate::hooks::secretary_reads::checked(named, &home);
+        for (p, why) in &refused {
+            eprintln!("makibad: read scope: {p} left out: {why}");
+        }
         // Build tools and named paths: neither may lie under `/mnt`.
         let mut others = read_scope::tools(&home);
-        others.extend(named.iter().cloned());
+        others.extend(named);
         let wild = |p: &Path| {
             p.to_string_lossy().contains(WILD) || resolve(p).to_string_lossy().contains(WILD)
         };
