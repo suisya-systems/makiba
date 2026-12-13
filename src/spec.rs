@@ -747,6 +747,10 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
     ),
     ("pull_requests[].ci", "the state of CI at the head"),
     (
+        "pull_requests[].hold",
+        "null, or the hold that stands on an open pull request: {event_id, by, reason, ends: {kind: lift, pr, issue, answer or answered_no, number}}",
+    ),
+    (
         "pull_requests[].head_oid",
         "the newest recorded head, the merged head once merged",
     ),

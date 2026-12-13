@@ -2942,6 +2942,20 @@ pub(crate) fn waiting_words(w: &Words, item: &Value) -> Option<String> {
     Some(w.get(&key).to_string())
 }
 
+/// Issue 1985: the words of `pull_requests[].hold`, what ends the hold, in the language of `w`;
+/// none for null or a kind this screen does not know.
+fn hold_words(w: &Words, hold: &Value) -> Option<String> {
+    let ends = &hold["ends"];
+    match ends["kind"].as_str()? {
+        "lift" => Some(w.get("pr.hold.lift").to_string()),
+        kind @ ("pr" | "issue" | "answer" | "answered_no") => {
+            let number = ends["number"].as_i64()?;
+            Some(w.fill(&format!("pr.hold.{kind}"), &[n(number)]))
+        }
+        _ => None,
+    }
+}
+
 fn pull_requests(c: &Ctx) -> Value {
     let mut rows: Vec<(i64, usize, Value)> = arr(&c.st["pull_requests"])
         .iter()
@@ -3046,11 +3060,17 @@ fn pull_requests(c: &Ctx) -> Value {
             // Issue 1587: one that nothing moves says so, and what it waits for, in this screen's
             // own language. Its merge state is in the detail already.
             let mut detail = vec![reference.clone(), merge_state_words.clone()];
+            // Issue 1985: the hold that stands, with what ends it; then a stalled head's "on hold"
+            // is not said again.
+            let hold_words = hold_words(c.w, &p["hold"]);
+            let held = hold_words.is_some();
+            detail.extend(hold_words.map(Value::from));
             let key = if p["waiting"].is_object() {
                 detail.extend(
                     arr(&p["waiting"]["for"])
                         .iter()
                         .filter(|f| f["what"] != "merge_state")
+                        .filter(|f| !(held && f["what"] == "hold"))
                         .filter_map(|f| waiting_words(c.w, f).map(Value::from)),
                 );
                 "pr.waiting"

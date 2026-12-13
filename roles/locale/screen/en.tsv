@@ -217,6 +217,11 @@ pr.merge.unknown	not yet known whether it can merge
 pr.merge.draft	draft
 pr.order.issue	after Issue #{n}
 pr.order.pr	after pull request #{n}
+pr.hold.lift	held until lifted
+pr.hold.pr	held until pull request #{n} lands
+pr.hold.issue	held until Issue #{n} lands
+pr.hold.answer	held for your answer to entry {n}
+pr.hold.answered_no	held: you answered no to entry {n}
 merge.ask	Merge #{n}?
 merge.approve	Approve the merge
 merge.reason	The gate's full text
