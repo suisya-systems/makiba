@@ -12,9 +12,15 @@
 //!   hook's lists still refuse it with it added);
 //! - listed: the settings the run's newest launch runs with already let it be read, so the list
 //!   was not the cause and nothing changes;
-//! - stale: the project's `read_paths` holds it already (another run's yes after this launch was
-//!   prepared), so the run is relaunched once (`RELAUNCH`); a run already relaunched for it is
-//!   refused instead;
+//! - added (Issue 2080): its resolved path lies inside a place `read_scope::places` keeps for a
+//!   `read_scope::TOOLS` entry (`tool_place`), and that place passes the same checks as exactly
+//!   itself: makibad adds the place's spelling to the project's `read_paths` (`read_path_added`,
+//!   actor makibad, no pending entry) and the run is relaunched (`RELAUNCH`); a run already
+//!   relaunched for the place is refused instead. A place that fails a check is not added: the
+//!   path goes on as below;
+//! - stale: the project's `read_paths` holds it, or its tool place, already (another run's yes or
+//!   add after this launch was prepared), so the run is relaunched once (`RELAUNCH`); a run
+//!   already relaunched for it is refused instead;
 //! - asked: anything else is one pending entry for the person (`ask`): a belt stop for a run of a
 //!   range, else an escalated question of the run; one waiting entry per run and path.
 //!
@@ -23,8 +29,9 @@
 //! relaunched on its conversation, and its rebuilt settings hold the path (`RELAUNCH`, read by
 //! `park`). Only the person answers such an entry, and never typed (`door`).
 //!
-//! Known limit: a path inside a `read_scope::TOOLS` place asks the person like any other; makibad
-//! adding a whole tool place by itself is a later slice.
+//! Known limit: a credential-named file inside a tool place kept whole (a tree, a manager's lib
+//! part) stays readable once the place is added, as it does for a project whose tool group
+//! reopens the place (#2044's residual); a split bin folder's credential-named entry stays closed.
 
 use crate::agents::read_scope::{self, Lists};
 use crate::db::Result;
@@ -57,8 +64,12 @@ pub const RELAUNCH: &str = "EXISTS (SELECT 1 FROM events x WHERE x.run_id = r.id
 pub enum Outcome {
     Refused(String),
     Listed,
-    Stale,
+    /// Relaunched for a spelling the project lists already: the tool place holding the path,
+    /// when it is one.
+    Stale(Option<String>),
     Asked,
+    /// The tool place holding the path, added by makibad itself (Issue 2080).
+    Added(String),
 }
 
 impl Outcome {
@@ -66,8 +77,18 @@ impl Outcome {
         match self {
             Outcome::Refused(_) => "refused",
             Outcome::Listed => "listed",
-            Outcome::Stale => "stale",
+            Outcome::Stale(_) => "stale",
             Outcome::Asked => "asked",
+            Outcome::Added(_) => "added",
+        }
+    }
+
+    /// The tool place the outcome is for, if any.
+    fn place(&self) -> Option<&str> {
+        match self {
+            Outcome::Stale(p) => p.as_deref(),
+            Outcome::Added(p) => Some(p),
+            _ => None,
         }
     }
 
@@ -80,11 +101,17 @@ impl Outcome {
             Outcome::Listed => format!(
                 "[makiba] The worker's settings already let {path} be read, so its read list was not the cause; nothing is changed."
             ),
-            Outcome::Stale => format!(
+            Outcome::Stale(None) => format!(
                 "[makiba] {path} is in the project's read_paths already: makibad relaunches the worker with it once it is idle. Send it nothing meanwhile."
+            ),
+            Outcome::Stale(Some(place)) => format!(
+                "[makiba] {path} lies inside the tool place {place}, which is in the project's read_paths already: makibad relaunches the worker with it once it is idle. Send it nothing meanwhile."
             ),
             Outcome::Asked => format!(
                 "[makiba] {path} is put to the person as a pending entry; only the person's yes adds it to the project's read_paths, and makibad then relaunches the worker with it."
+            ),
+            Outcome::Added(place) => format!(
+                "[makiba] {path} lies inside the tool place {place}: makibad added {place} to the project's read_paths by itself and relaunches the worker with it once it is idle. Nothing is asked of the person; send the worker nothing meanwhile."
             ),
         }
     }
@@ -185,12 +212,15 @@ fn opens(
     Ok(resolved)
 }
 
-/// Whether the run of `task` was relaunched for `path` already: a `read_refused` `stale` or a
-/// `read_path_added` of it older than the run's newest `worker_spawned`.
+/// Whether the run of `task` was relaunched for `path` already: a `read_refused` `stale` of it
+/// (or of its tool place, `place`) or a `read_path_added` of it older than the run's newest
+/// `worker_spawned`.
 fn relaunched_for(c: &Connection, task: &str, path: &str) -> Result<bool> {
     Ok(c.query_row(
         "SELECT EXISTS (SELECT 1 FROM events x JOIN runs r ON r.id = x.run_id
-           WHERE r.task_id = ?1 AND json_extract(x.payload_json, '$.path') = ?2
+           WHERE r.task_id = ?1
+             AND (json_extract(x.payload_json, '$.path') = ?2
+                  OR json_extract(x.payload_json, '$.place') = ?2)
              AND (x.kind = 'read_path_added'
                   OR (x.kind = 'read_refused'
                       AND json_extract(x.payload_json, '$.outcome') = 'stale'))
@@ -199,6 +229,37 @@ fn relaunched_for(c: &Connection, task: &str, path: &str) -> Result<bool> {
         params![task, path],
         |r| r.get(0),
     )?)
+}
+
+/// The spelling of the tool place that holds `resolved` (Issue 2080): the first place
+/// `read_scope::places` keeps for a `read_scope::TOOLS` entry that holds it and that `opens` lets
+/// through as exactly itself, spelled as the entry when it is the entry itself, else under the
+/// entry's spelling (a manager's part, a split bin folder's plain file), else under `~/` or
+/// absolute. `None` when no such place holds it.
+fn tool_place(home: &Path, resolved: &Path, settings: Option<&Value>) -> Option<String> {
+    let real_home = crate::hooks::worker_boundary::resolve(home);
+    for t in read_scope::TOOLS {
+        let entry = read_scope::spelled(t);
+        let (kept, _) = read_scope::places(home, &entry);
+        let at = read_scope::present(home, &entry);
+        for place in kept.iter().filter(|p| resolved.starts_with(p)) {
+            let spelling = match &at {
+                Some(a) if a == place => entry.clone(),
+                Some(a) if place.starts_with(a) => match place.strip_prefix(a) {
+                    Ok(rel) => format!("{entry}/{}", rel.to_string_lossy()),
+                    Err(_) => continue,
+                },
+                _ => match place.strip_prefix(&real_home) {
+                    Ok(rel) => format!("~/{}", rel.to_string_lossy()),
+                    Err(_) => place.to_string_lossy().into_owned(),
+                },
+            };
+            if opens(&spelling, home, settings).as_ref() == Ok(place) {
+                return Some(spelling);
+            }
+        }
+    }
+    None
 }
 
 /// What becomes of the read of `path` the worker of `task` reports refused (reads only).
@@ -219,6 +280,19 @@ pub fn decide(c: &Connection, task: &str, path: &str) -> Result<Outcome> {
     let Some(project) = project_of(c, task)? else {
         return Ok(Outcome::Refused("the run has no project".into()));
     };
+    // Issue 2080: inside a tool place, the place is added by makibad, once per run and place.
+    if let Some(place) = tool_place(&home, &resolved, settings.as_ref()) {
+        if relaunched_for(c, task, &place)? {
+            return Ok(Outcome::Refused(
+                "the worker was relaunched for it once already, so the refusal has another cause"
+                    .into(),
+            ));
+        }
+        if super::project::reads_of(c, &project)?.contains(&place) {
+            return Ok(Outcome::Stale(Some(place)));
+        }
+        return Ok(Outcome::Added(place));
+    }
     if super::project::reads_of(c, &project)?
         .iter()
         .any(|p| p == path)
@@ -229,14 +303,15 @@ pub fn decide(c: &Connection, task: &str, path: &str) -> Result<Outcome> {
                     .into(),
             ));
         }
-        return Ok(Outcome::Stale);
+        return Ok(Outcome::Stale(None));
     }
     Ok(Outcome::Asked)
 }
 
 /// Record the outcome of the report `message` of `task` naming `path`, in the caller's
 /// transaction, after the report's `worker_reported`; an `Asked` outcome puts the path to the
-/// person first. Returns the pending entry asked, if any.
+/// person first, an `Added` one adds its place after the record (`add`). Returns the pending entry
+/// asked, if any.
 pub fn record(
     w: &StateWriter,
     task: &str,
@@ -257,6 +332,9 @@ pub fn record(
     if let Some(id) = pending {
         payload["pending_id"] = json!(id);
     }
+    if let Some(place) = outcome.place() {
+        payload["place"] = json!(place);
+    }
     w.append_event(&NewEvent {
         kind: "read_refused",
         actor: Some("makibad"),
@@ -264,7 +342,42 @@ pub fn record(
         run_task_id: Some(task),
         ..Default::default()
     })?;
+    if let Outcome::Added(place) = outcome {
+        add(
+            w,
+            "makibad",
+            task,
+            place,
+            json!({"refused_path": path, "message_id": message}),
+        )?;
+    }
     Ok(pending)
+}
+
+/// Add `path` to the project of `task`'s `read_paths` when it is not there, and record
+/// `read_path_added` by `actor` with `more` in its payload, in the caller's transaction. `false`
+/// when the run has no project (nothing is written).
+fn add(w: &StateWriter, actor: &str, task: &str, path: &str, more: Value) -> Result<bool> {
+    let Some(project) = project_of(w.conn(), task)? else {
+        return Ok(false);
+    };
+    let mut list = super::project::reads_of(w.conn(), &project)?;
+    if !list.iter().any(|p| p == path) {
+        list.push(path.to_string());
+        super::project::set_reads(w, actor, &project, &list.join(","))?;
+    }
+    let mut payload = json!({"task_id": task, "project": project, "path": path});
+    if let (Some(p), Some(m)) = (payload.as_object_mut(), more.as_object()) {
+        p.extend(m.clone());
+    }
+    w.append_event(&NewEvent {
+        kind: "read_path_added",
+        actor: Some(actor),
+        payload: Some(&payload),
+        run_task_id: Some(task),
+        ..Default::default()
+    })?;
+    Ok(true)
 }
 
 /// The person's entry for `path` of `task`: the run's escalated one for the same path when one
@@ -373,30 +486,19 @@ pub fn granted(
     if let Err(why) = opens(path, &home, settings_of(w.conn(), task).as_ref()) {
         return Ok(Err(why));
     }
-    let Some(project) = project_of(w.conn(), task)? else {
+    if !add(w, actor, task, path, json!({"pending_id": id}))? {
         return Ok(Err("the run has no project".into()));
-    };
-    let mut list = super::project::reads_of(w.conn(), &project)?;
-    if !list.iter().any(|p| p == path) {
-        list.push(path.to_string());
-        super::project::set_reads(w, actor, &project, &list.join(","))?;
     }
-    w.append_event(&NewEvent {
-        kind: "read_path_added",
-        actor: Some(actor),
-        payload: Some(&json!({
-            "task_id": task, "project": project, "path": path, "pending_id": id,
-        })),
-        run_task_id: Some(task),
-        ..Default::default()
-    })?;
     Ok(Ok(()))
 }
 
-/// The path a relaunch of `task` is for (`RELAUNCH`), told to the woken worker.
+/// The path a relaunch of `task` is for (`RELAUNCH`), told to the woken worker: the tool place of a
+/// `stale` on the tool route, else the path recorded.
 pub fn relaunch_cause(c: &Connection, task: &str) -> rusqlite::Result<Option<String>> {
     c.query_row(
-        "SELECT json_extract(x.payload_json, '$.path') FROM events x JOIN runs r ON r.id = x.run_id
+        "SELECT coalesce(json_extract(x.payload_json, '$.place'),
+                         json_extract(x.payload_json, '$.path'))
+         FROM events x JOIN runs r ON r.id = x.run_id
          WHERE r.task_id = ?1
            AND (x.kind = 'read_path_added'
                 OR (x.kind = 'read_refused'
