@@ -1053,6 +1053,7 @@ impl Door {
             Verb::Peek => {
                 peeked.unwrap_or_else(|| Err(internal("peek is read by the door's handle")))
             }
+            Verb::Config => config(&w, &actor, &args, left_out),
             _ => run(
                 &w,
                 &self.agent,
@@ -1067,12 +1068,6 @@ impl Door {
         if r.is_err() && w.rollback().is_ok() {
             let _ = begin_as(&w, &label);
         }
-        let r = r.map(|mut answer| {
-            if let Some(left_out) = left_out {
-                answer["left_out"] = left_out;
-            }
-            answer
-        });
         // A report refused after its notes were saved leaves none of them (Issue 1557).
         if r.is_err() && v == Verb::Report {
             for (path, _) in &undo {
@@ -1434,7 +1429,8 @@ fn run(
                 .collect();
             Ok(json!({"messages": messages, "more": b.more}))
         }
-        Verb::Config => config(w, actor, args),
+        // What it names is read before the transaction (Issue 2096): `handle` calls `config`.
+        Verb::Config => Err(internal("config is handled by the door's handle")),
         Verb::Pr => pr(w, args, base_merge),
         Verb::Note => note(w, actor, args),
         Verb::Push => push(w, args),
@@ -7273,8 +7269,13 @@ fn show(w: &StateWriter, actor: &str, args: &Value) -> Response {
 /// `config` (spec section 12, Issue 48). A set is a `config_set` event in the command's own
 /// transaction. `config` is the person's verb alone, so each set is told to the secretary in the same transaction (Issue
 /// 612); a project's artifact language has its own notice, which says what to do with it.
-fn config(w: &StateWriter, actor: &str, args: &Value) -> Response {
-    let r = config_value(w, actor, args)?;
+/// `left_out` is `read_paths_left_out`'s: it joins the answer, and the notice names its paths
+/// (Issue 2118).
+fn config(w: &StateWriter, actor: &str, args: &Value, left_out: Option<Value>) -> Response {
+    let mut r = config_value(w, actor, args)?;
+    if let Some(left_out) = left_out {
+        r["left_out"] = left_out;
+    }
     let key = r["key"].as_str().unwrap_or_default();
     let own_notice = super::language::kind_of(key).is_some_and(|(_, per_project)| per_project);
     // Nor is a mark of what the person has looked at news for the secretary.
@@ -7290,6 +7291,19 @@ fn config(w: &StateWriter, actor: &str, args: &Value) -> Response {
         let mut body = format!("The person set {key}{of} to {value:?}.");
         if let Some(applies) = r["applies"].as_str() {
             body.push_str(&format!(" It applies {applies}."));
+        }
+        let left: Vec<String> = r["left_out"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l["path"].as_str())
+            .map(|p| format!("{p:?}"))
+            .collect();
+        if !left.is_empty() {
+            body.push_str(&format!(
+                " Its launch leaves these out, so its Bash will not get them: {}.",
+                left.join(", ")
+            ));
         }
         person_act(w, None, &body).map_err(internal)?;
     }
@@ -8315,7 +8329,7 @@ fn setup_verb(w: &StateWriter, actor: &str, args: &Value) -> Response {
                 if let Some(p) = project {
                     args["project"] = p.into();
                 }
-                config(w, actor, &args)
+                config(w, actor, &args, None)
             };
             if record["add_owner"] == json!(true) {
                 let had = super::setup::text(&record, "owners_read");
