@@ -1330,7 +1330,9 @@ impl Prepare {
         let start = start_of(&repo, &l.default_branch, l.landed.as_deref())?;
         std::fs::create_dir_all(&git_root).map_err(|e| format!("{}: {e}", git_root.display()))?;
         run_repo::take_out(&git_root, &gitdir)?;
-        run_repo::create_for_worker(&repo, &gitdir, path, &branch, &start, &self.hooks_dir()?)
+        // Issue 2084: the run's project, for its git hooks' list of known private strings.
+        let hooks = self.hooks_dir()?;
+        run_repo::create_for_project(&repo, &gitdir, path, &branch, &start, &hooks, &l.project)
     }
 }
 

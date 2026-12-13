@@ -769,9 +769,9 @@ impl Door {
             let _ = record(&w, &actor, verb, &kept, idem, &r);
             return r;
         }
-        // Issue 2049: a brief holding a known private string is refused before anything is
-        // recorded, since the command's record would hold the brief.
-        if v == Verb::Dispatch
+        // Issues 2049, 2085: a brief, or a range's brief head, holding a known private string is
+        // refused before anything is recorded, since the command's record would hold it.
+        if matches!(v, Verb::Dispatch | Verb::Range)
             && let Some(refusal) = private_brief(&w, &self.state, &args, true)
         {
             return Err(refusal);
@@ -3982,28 +3982,48 @@ fn read_issue(args: &Value, origin: Option<&str>, n: i64) -> IssueRead {
     })
 }
 
-/// The arguments a refused caller's record keeps (Issue 2049): a `dispatch` brief that
-/// `private_brief` refuses is left out of them.
+/// The arguments that become a brief, and what a refusal calls each: a `dispatch`'s brief, and a
+/// `range`'s brief head, the head of every brief of its tasks (Issue 2085).
+const BRIEF_ARGS: [(&str, &str); 2] = [("brief", "the brief"), ("brief_head", "the brief head")];
+
+/// The arguments a refused caller's record keeps (Issue 2049): where `private_brief` refuses a
+/// `dispatch` or a `range`, its briefs are left out of them.
 fn withheld<'a>(w: &StateWriter, state: &Path, verb: &str, args: &'a Value) -> Cow<'a, Value> {
     // No run comes of a refused caller's act, so no repository's name is left out of the list.
-    if verb != Verb::Dispatch.as_str() || private_brief(w, state, args, false).is_none() {
+    if ![Verb::Dispatch.as_str(), Verb::Range.as_str()].contains(&verb)
+        || private_brief(w, state, args, false).is_none()
+    {
         return Cow::Borrowed(args);
     }
     let mut kept = args.clone();
-    kept["brief"] = json!("<withheld>");
+    for (name, _) in BRIEF_ARGS {
+        if args.get(name).is_some() {
+            kept[name] = json!("<withheld>");
+        }
+    }
     Cow::Owned(kept)
 }
 
-/// Why a dispatch's brief is refused, when it is (Issue 2049): it holds a string makibad knows to
-/// be private to the person's machine, or the list of those strings cannot be known. The list is
-/// the push's, from the hooks folder; without that file it is made here as makibad makes it
-/// (`private_repos::list_now`). With `run`, the brief is read for the dispatched project's run,
-/// which may write its own repository's name (`private_repos::without_own`). Only the brief as
-/// given is read: what makibad appends to it is not the caller's. No value is shown.
+/// Why a dispatch's brief or a range's brief head (`BRIEF_ARGS`) is refused, when it is (Issues
+/// 2049, 2085): it holds a string makibad knows to be private to the person's machine, or the list
+/// of those strings cannot be known. The list is the push's, from the hooks folder; without that
+/// file it is made here as makibad makes it (`private_repos::list_now`). With `run`, the text is
+/// read for the run of the project `args` names, which may write its own repository's name
+/// (`private_repos::without_own`). Only the text as given is read: what makibad appends to it is
+/// not the caller's. No value is shown.
 fn private_brief(w: &StateWriter, state: &Path, args: &Value, run: bool) -> Option<DoorError> {
     // A brief that is not a string is refused later, but recorded with that refusal.
-    let mut brief = String::new();
-    strings(args.get("brief").filter(|b| !b.is_null())?, &mut brief);
+    let briefs: Vec<(&str, String)> = BRIEF_ARGS
+        .iter()
+        .filter_map(|(name, what)| {
+            let mut text = String::new();
+            strings(args.get(name).filter(|b| !b.is_null())?, &mut text);
+            Some((*what, text))
+        })
+        .collect();
+    if briefs.is_empty() {
+        return None;
+    }
     let hooks = super::prepare::Places::from_env(state)
         .settings
         .with_file_name("git-hooks");
@@ -4024,11 +4044,14 @@ fn private_brief(w: &StateWriter, state: &Path, args: &Value, run: bool) -> Opti
     } else {
         list
     };
-    let (kind, line) = private_strings::first(brief.as_bytes(), &list)?;
+    let (what, kind, line) = briefs.iter().find_map(|(what, text)| {
+        let (kind, line) = private_strings::first(text.as_bytes(), &list)?;
+        Some((what, kind, line))
+    })?;
     Some(refuse(
         ErrorKind::Conflict,
         format!(
-            "the brief holds {} (line {line}); nothing was recorded",
+            "{what} holds {} (line {line}); nothing was recorded",
             kind.words()
         ),
         "write <home> (or ~ for a path under it), example.com, another project and the like in its place",
@@ -5660,6 +5683,28 @@ fn report_saving(
                 .query_row("SELECT coalesce(max(id), 0) FROM pending", [], |r| r.get(0))
                 .map_err(internal)?;
             payload["pending_max"] = json!(max);
+            // Issue 2057: the entry of this stop (added after its first blocked report) that
+            // waits for its answer now. Recorded here: a withdrawal leaves no time to read later.
+            let entry: Option<i64> = w
+                .conn()
+                .query_row(
+                    "SELECT max(p.id) FROM pending p, runs r
+                     WHERE r.task_id = ?1 AND p.run_id = r.id
+                       AND p.status IN ('open','escalated')
+                       AND p.id > (
+                         SELECT min(json_extract(e.payload_json, '$.pending_max')) FROM events e
+                         WHERE e.run_id = r.id AND e.kind = 'worker_reported'
+                           AND e.id > coalesce((
+                                 SELECT max(o.id) FROM events o
+                                 WHERE o.run_id = r.id AND o.kind = 'worker_reported'
+                                   AND json_extract(o.payload_json, '$.state') != 'blocked'), 0))",
+                    [task],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if let Some(id) = entry {
+                payload["stop_entry"] = json!(id);
+            }
         }
         // Issue 2043: what makibad did with the refused read; `duties` reads it.
         if let Some((_, outcome)) = &refused_read {

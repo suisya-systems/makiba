@@ -377,6 +377,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.status",
     "$.stay",
     "$.step",
+    "$.stop_entry",
     "$.successor_of",
     "$.suppressed",
     "$.task",

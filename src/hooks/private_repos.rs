@@ -13,6 +13,8 @@
 //!   A repository not yet read by this start goes by that record; with none it is private.
 //! - The file is written at the start and whenever what it should hold changes. A write that fails
 //!   takes the file away if it can and is tried again, and until one succeeds push refuses.
+//! - Beside the strings the file holds, for each project, the name a run of it reads the list
+//!   without (`own_left_out`, Issue 2084): its git hooks run where state.db cannot be read.
 
 use super::private_strings::{self, Kind, Known, MIN_LEN};
 use crate::daemon::gh;
@@ -98,8 +100,9 @@ pub struct PrivateRepos {
     interval: Duration,
     targets: BTreeMap<Identity, Target>,
     job: Option<Job>,
-    /// The list in the file, as this start last wrote it.
-    written: Option<Vec<Known>>,
+    /// The list in the file and its map of each project's own name, as this start last wrote
+    /// them.
+    written: Option<(Vec<Known>, BTreeMap<String, String>)>,
     /// Whether this start wrote the file at all.
     wrote: bool,
     /// The last failure said on stderr.
@@ -163,11 +166,21 @@ impl PrivateRepos {
                  they can be"
             ));
         }
-        let wanted = self.wanted(w)?;
+        let list = self.wanted(w)?;
+        // Issue 2084: each project's own name, for its runs' git hooks, which cannot read the
+        // projects themselves.
+        let origins = origins(w.conn()).map_err(|e| {
+            format!("the registered projects cannot be read ({e}); makibad retries")
+        })?;
+        let own: BTreeMap<String, String> = origins
+            .iter()
+            .filter_map(|(slug, _)| Some((slug.clone(), own_left_out(&origins, slug)?)))
+            .collect();
+        let wanted = (list, own);
         if self.written.as_ref() == Some(&wanted) {
             return Ok(());
         }
-        if let Err(why) = private_strings::write(&self.dir, &wanted) {
+        if let Err(why) = private_strings::write_with_own(&self.dir, &wanted.0, &wanted.1) {
             let _ = std::fs::remove_file(&file);
             self.written = None;
             let when = if self.wrote {
@@ -366,29 +379,33 @@ pub fn list_now(w: &StateWriter) -> Result<Vec<Known>, String> {
 /// `list` as a run of `project` reads it: without the name of its own repository, which it may
 /// write. The name stays where a registered repository somewhere else, on another host or path,
 /// has the same one: written, it would name that one too. Every reader of the list for a run goes
-/// through here.
+/// through `own_left_out`: the push here, the code run's git hooks through the map the file holds
+/// (Issue 2084, `private_strings::read_for`).
 pub fn without_own(list: Vec<Known>, c: &Connection, project: &str) -> Vec<Known> {
     // What cannot be read leaves the run's own name in: the reader is then stricter.
     let Ok(origins) = origins(c) else {
         return list;
     };
-    let Some((_, own)) = origins.iter().find(|(slug, _)| slug == project) else {
+    let Some(name) = own_left_out(&origins, project) else {
         return list;
     };
-    let Some(name) = private_strings::owner_name(own) else {
-        return list;
-    };
+    list.into_iter()
+        .filter(|k| k.kind != Kind::PrivateRepo || !k.value.eq_ignore_ascii_case(&name))
+        .collect()
+}
+
+/// The name a run of `project` reads the list without, given every project's slug and origin:
+/// its own repository's `OWNER/NAME`, unless a registered repository somewhere else has the same
+/// one; none when it has no origin or the origin no such name.
+fn own_left_out(origins: &[(String, String)], project: &str) -> Option<String> {
+    let (_, own) = origins.iter().find(|(slug, _)| slug == project)?;
+    let name = private_strings::owner_name(own)?;
     let own = place(own);
     let shared = origins.iter().any(|(_, url)| {
         private_strings::owner_name(url).is_some_and(|n| n.eq_ignore_ascii_case(&name))
             && place(url) != own
     });
-    if shared {
-        return list;
-    }
-    list.into_iter()
-        .filter(|k| k.kind != Kind::PrivateRepo || !k.value.eq_ignore_ascii_case(&name))
-        .collect()
+    (!shared).then_some(name)
 }
 
 /// Each project's slug and origin, of those that have one.

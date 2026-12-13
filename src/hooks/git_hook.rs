@@ -20,8 +20,10 @@
 //! `pre-merge-commit` call records the index's tree (`MERGE_RECORD`) and `commit-msg` checks that
 //! tree against both parents. `commit-msg` and `applypatch-msg` refuse a message holding a known
 //! value. The list is read from the folder `core.hooksPath` names; an absent list refuses nothing
-//! here (the push refuses every job then). Every refusal makiba prints for these hooks passes
-//! through `private_strings::redact`.
+//! here (the push refuses every job then). It is read as the run's project reads it, without
+//! that project's own repository name, as the push reads it (Issue 2084: `RUN_PROJECT_KEY` in the
+//! run's own `config`, and `private_strings::read_for`). Every refusal makiba prints for these
+//! hooks passes through `private_strings::redact`.
 //!
 //! When the message is clean, `commit-msg` also checks a test commit before it is made (Issue
 //! 322, line L-K9; see `test_commit`): an `Acceptance-Test` line git does not read as a trailer, a
@@ -187,7 +189,53 @@ fn known_list() -> Result<Vec<Known>, Refusal> {
     {
         return Ok(Vec::new());
     }
-    private_strings::read(&dir).map_err(cannot)
+    let project = run_project().map_err(cannot)?;
+    private_strings::read_for(&dir, project.as_deref()).map_err(cannot)
+}
+
+/// The run's project (`RUN_PROJECT_KEY`, Issue 2084): named alike by the `config` file of the git
+/// folder and by that of the common git folder, each read as a file alone; else none. The worker
+/// can point either folder elsewhere (the workplace's `.git` file, a `commondir` file,
+/// `GIT_DIR`, `GIT_COMMON_DIR`), but the run's branch lives in the common folder, so a commit
+/// that reaches it has the run's own `config`, which the worker cannot write, as the common one;
+/// a folder of the worker's own as the other then names another project and nothing is left
+/// out. A value from the command line or the environment is never read. Errors name no path.
+fn run_project() -> Result<Option<String>, String> {
+    let mut named = Vec::new();
+    for which in ["--absolute-git-dir", "--git-common-dir"] {
+        let dir = git(&["rev-parse", "--path-format=absolute", which])
+            .map_err(|_| format!("git rev-parse {which} failed"))?;
+        let dir = PathBuf::from(String::from_utf8_lossy(&dir).trim_end_matches(['\r', '\n']));
+        named.push(project_in(&dir)?);
+    }
+    Ok(match &named[..] {
+        [Some(a), Some(b)] if a == b => Some(a.clone()),
+        _ => None,
+    })
+}
+
+/// `RUN_PROJECT_KEY` in the `config` file of the git folder `dir`; none when it is not there.
+fn project_in(dir: &Path) -> Result<Option<String>, String> {
+    let out = Command::new("git")
+        .arg("config")
+        .arg("--file")
+        .arg(dir.join("config"))
+        .args(["--get", RUN_PROJECT_KEY])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run git config: {e}"))?;
+    match out.status.code() {
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches(['\r', '\n'])
+                .to_string(),
+        )),
+        Some(1) => Ok(None),
+        code => Err(format!(
+            "git config --get {RUN_PROJECT_KEY} failed (exit {})",
+            code.map_or("by a signal".to_string(), |c| c.to_string())
+        )),
+    }
 }
 
 /// One entry of `git diff-index --raw -z` or `git diff-tree --raw -z` output.
@@ -695,6 +743,10 @@ pub const FORWARDED: [&str; 18] = [
 
 /// The run's configuration key naming the project's own hooks folder (Issue 236).
 pub const PROJECT_KEY: &str = "makiba.projectHooksPath";
+
+/// The run's configuration key naming its project (Issue 2084), which makibad writes before the
+/// worker exists: the list of known private strings is read without that project's own name.
+pub const RUN_PROJECT_KEY: &str = "makiba.project";
 
 /// The shell lines that run the project's hook `name` from the folder `PROJECT_KEY` names, if
 /// there is one, as the last step when `last` (its status is the script's).
