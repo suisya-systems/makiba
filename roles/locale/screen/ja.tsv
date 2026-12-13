@@ -178,6 +178,11 @@ pr.merge.unknown	マージできるか未確定
 pr.merge.draft	ドラフト
 pr.order.issue	Issue #{n} の後
 pr.order.pr	プルリクエスト #{n} の後
+pr.hold.lift	解除まで保留中
+pr.hold.pr	プルリクエスト #{n} のマージまで保留中
+pr.hold.issue	Issue #{n} のマージまで保留中
+pr.hold.answer	判断待ち {n} への回答のため保留中
+pr.hold.answered_no	判断待ち {n} に「いいえ」と回答したため保留中
 merge.ask	#{n} をマージしますか?
 merge.approve	マージを承認する
 merge.reason	ゲートの全文
