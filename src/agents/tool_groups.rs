@@ -51,7 +51,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
         ],
     ),
     ("pnpm", &[".local/share/pnpm", ".cache/pnpm"]),
-    ("yarn", &[".yarn/berry", ".cache/yarn"]),
+    ("yarn", &[".yarn/berry", ".yarn/bin", ".cache/yarn"]),
     ("bun", &[".bun/bin", ".bun/install"]),
     (
         "python",
