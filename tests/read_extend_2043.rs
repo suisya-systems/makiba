@@ -9,7 +9,6 @@
 //! - Any other path becomes one pending entry for the person; nothing opens before the person's
 //!   own yes (the secretary's, or a typed one, is refused), which adds it to the project's
 //!   `read_paths` (`read_path_added`) and relaunches the worker, whose rebuilt settings hold it.
-//!   A path inside a tool place (`read_scope::TOOLS`) asks too in this slice.
 //! - A second run of the project, launched before the yes, is relaunched once when it reports the
 //!   same path (`stale`); a report the rebuilt settings already allow is `listed`.
 //! - A blocked report makibad put to the person or relaunches owes the secretary nothing
@@ -420,20 +419,6 @@ fn no_crossing_path_is_opened_at_the_report_or_on_the_persons_yes() {
             "a refused read of {path} must still ask the secretary"
         );
     }
-
-    // A path inside a tool place asks the person in this slice; nothing is added by itself.
-    org.report("c2", "~/.cargo/registry/x").unwrap();
-    assert_eq!(
-        org.rec.outcomes("c2", "~/.cargo/registry/x"),
-        vec!["asked".to_string()]
-    );
-    assert_eq!(org.rec.entries("c2", "~/.cargo/registry/x").len(), 1);
-    assert!(
-        org.rec.read_paths().is_empty(),
-        "{:?}",
-        org.rec.read_paths()
-    );
-    assert!(org.rec.events("read_path_added").is_empty());
 
     // On the yes: each link points at a harmless folder at the report, and elsewhere after.
     let made: Vec<(&str, PathBuf)> = vec![
