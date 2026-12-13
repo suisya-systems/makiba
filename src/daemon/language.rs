@@ -162,7 +162,7 @@ pub fn stale_plain(
              WHERE kind = 'config_set' AND json_extract(payload_json, '$.project') = ''
                AND json_extract(payload_json, '$.key') = 'conversation_language'
                AND occurred_at <= ?1
-             ORDER BY id DESC LIMIT 1",
+             ORDER BY occurred_at < ?1 DESC, id DESC LIMIT 1",
             [created_at],
             |r| r.get(0),
         )
@@ -173,7 +173,7 @@ pub fn stale_plain(
         "SELECT EXISTS (SELECT 1 FROM events
            WHERE kind = 'config_set' AND json_extract(payload_json, '$.project') = ''
              AND json_extract(payload_json, '$.key') = 'conversation_language'
-             AND occurred_at > ?1 AND json_extract(payload_json, '$.value') <> ?2)",
+             AND occurred_at >= ?1 AND json_extract(payload_json, '$.value') <> ?2)",
         [created_at, &read],
         |r| r.get(0),
     )?;
