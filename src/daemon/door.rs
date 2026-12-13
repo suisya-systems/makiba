@@ -1028,6 +1028,11 @@ impl Door {
         // key, with no transaction open, so the base's waits never hold the write lock. The
         // door's lock stays held: no other request of the door comes between.
         let peeked = (v == Verb::Peek).then(|| peek(&w, &*self.base, &args));
+        // Issue 2096: what the secretary's next launch leaves out of the read paths being set.
+        // It lists folders and resolves links, so it too is read before the transaction.
+        let left_out = (v == Verb::Config)
+            .then(|| read_paths_left_out(&w, &*self.base, &args))
+            .flatten();
         if v == Verb::Answer && matches!(question(&w, &args), Ok(None)) {
             return answer_prompt(&w, &*self.base, &self.reopens, &actor, role, &args, idem);
         }
@@ -1062,6 +1067,12 @@ impl Door {
         if r.is_err() && w.rollback().is_ok() {
             let _ = begin_as(&w, &label);
         }
+        let r = r.map(|mut answer| {
+            if let Some(left_out) = left_out {
+                answer["left_out"] = left_out;
+            }
+            answer
+        });
         // A report refused after its notes were saved leaves none of them (Issue 1557).
         if r.is_err() && v == Verb::Report {
             for (path, _) in &undo {
@@ -7617,6 +7628,36 @@ fn secretary_read_paths(w: &StateWriter, actor: &str, action: &str, args: &Value
     v["applies"] = json!(read_paths_applies(!revoked.is_empty()));
     v["revoked"] = json!(revoked);
     Ok(v)
+}
+
+/// Issue 2096: the `left_out` of a request `args` that sets the secretary's read paths: those its
+/// next launch leaves out of what its Bash may read, each with why, as that launch decides it
+/// (`prepare::secretary_left_out`); `null` when that cannot be told, so the set stands either
+/// way, a revocation too. `None` for any other request, or a value the verb refuses.
+fn read_paths_left_out(w: &StateWriter, base: &dyn Base, args: &Value) -> Option<Value> {
+    use crate::hooks::secretary_reads;
+    let text = |name: &str| args.get(name).and_then(Value::as_str);
+    if text("key") != Some(secretary_reads::PATHS_KEY) || text("action") != Some("set") {
+        return None;
+    }
+    let named = secretary_reads::named(&secretary_reads::paths_value(text("value")?).ok()?);
+    let left = w
+        .opened()
+        .and_then(|db| super::prepare::secretary_left_out(&named, db, &base.worker_denies()));
+    let Some(left) = left else {
+        return Some(Value::Null);
+    };
+    Some(
+        left.into_iter()
+            .map(|l| {
+                let mut record = json!({"path": l.path, "why": l.why, "reason": l.reason});
+                if let Some(entry) = l.entry {
+                    record["entry"] = json!(entry);
+                }
+                record
+            })
+            .collect(),
+    )
 }
 
 /// When a change of `secretary_read_paths` reaches the secretary (Issue 2064): its file tools at

@@ -6,7 +6,7 @@
 
 use std::cell::Cell;
 use std::panic::Location;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rusqlite::types::Value as Sql;
@@ -34,6 +34,8 @@ pub struct StateWriter {
     /// An autocommit write is being timed by `write`, so a helper it calls is not timed again.
     timing: Cell<bool>,
     hold_log: Box<dyn Fn(&str) + Send>,
+    /// The path `open` was given; `None` for a handle made from a connection.
+    opened: Option<PathBuf>,
 }
 
 struct Hold {
@@ -190,6 +192,7 @@ impl StateWriter {
             hold: Cell::new(None),
             timing: Cell::new(false),
             hold_log: Box::new(|line| eprintln!("{line}")),
+            opened: None,
         })
     }
 
@@ -206,7 +209,14 @@ impl StateWriter {
 
     /// Open (or create) the database at `path`, migrated.
     pub fn open(path: &Path) -> Result<Self> {
-        Self::new(super::open(path)?)
+        let mut w = Self::new(super::open(path)?)?;
+        w.opened = Some(path.to_path_buf());
+        Ok(w)
+    }
+
+    /// The path `open` was given, links as they were (SQLite's own name resolves them).
+    pub(crate) fn opened(&self) -> Option<&Path> {
+        self.opened.as_deref()
     }
 
     pub fn conn(&self) -> &Connection {

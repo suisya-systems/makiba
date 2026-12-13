@@ -99,6 +99,163 @@ pub(crate) fn credentials() -> (Vec<PathBuf>, Vec<PathBuf>) {
     (vec![PathBuf::from("~/.ssh")], files)
 }
 
+/// Each path absolute as this process reads it: a relative one (a relative `MAKIBA_PERSON_KEY`,
+/// `MAKIBA_STATE_DIR` or `XDG_RUNTIME_DIR`) would be read from the agent's folder. The `~/` form
+/// is the home's in both places and is kept.
+fn absolute_unless_home(ps: Vec<PathBuf>) -> std::result::Result<Vec<PathBuf>, String> {
+    ps.into_iter()
+        .map(|p| {
+            if p.starts_with("~") {
+                Ok(p)
+            } else {
+                std::path::absolute(&p).map_err(|e| format!("{}: {e}", p.display()))
+            }
+        })
+        .collect()
+}
+
+/// The folders, then the files, makibad denies a launch of `role` for read and write, beside the
+/// role's own settings: the base's, the keys where they are now (`MAKIBA_PERSON_KEY` may move
+/// them), `state_db` with SQLite's side files, which hold the same rows, and for a role other than
+/// the secretary the person's git credentials (Issue 140, line L-K2).
+fn runtime_denies(
+    role: Role,
+    denies: &BaseDenies,
+    state_db: &Path,
+) -> std::result::Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+    let (cred_dirs, cred_files) = if role == Role::Secretary {
+        (vec![], vec![])
+    } else {
+        credentials()
+    };
+    let state_db = state_db.display().to_string();
+    let dirs = absolute_unless_home(
+        [
+            &denies.resolved[..],
+            &denies.folders[..],
+            &cred_dirs[..],
+            // The approval key's staging folder (Issue 590), for every role.
+            &[crate::cli::approval_staging_path()][..],
+        ]
+        .concat(),
+    )?;
+    let files = absolute_unless_home(
+        [
+            &[
+                crate::cli::person_key_path(),
+                crate::cli::gate_key_path(),
+                crate::cli::approval_key_path(),
+                crate::cli::operator_key_path(),
+                PathBuf::from(&state_db),
+                PathBuf::from(format!("{state_db}-wal")),
+                PathBuf::from(format!("{state_db}-shm")),
+            ][..],
+            &cred_files[..],
+        ]
+        .concat(),
+    )?;
+    Ok((dirs, files))
+}
+
+/// A path the person named for the secretary that its Bash's `allowRead` does not get as one
+/// (Issue 2096).
+pub(crate) struct LeftOut {
+    /// As named.
+    pub path: String,
+    /// `pattern`, `mount`, `home`, `deny` or `private`.
+    pub why: &'static str,
+    /// Of a `deny`: the `denyRead` entry it would reopen, as that list spells it.
+    pub entry: Option<String>,
+    pub reason: String,
+}
+
+/// Whether the sandbox reads `p`, as spelled or resolved, as a pattern: the characters are
+/// `read_scope::plain`'s (Issue 2117).
+fn wild(p: &Path) -> bool {
+    use crate::agents::read_scope::plain;
+    !plain(&p.to_string_lossy())
+        || !plain(&crate::hooks::worker_boundary::resolve(p).to_string_lossy())
+}
+
+/// Split the paths the person named into those the secretary's Bash is granted and those left out
+/// of it, given its `denyRead` entries `deny` as spelled: left out is a path the sandbox reads as
+/// a pattern, one `read_scope::allowed` does not keep as a tool's, and one
+/// `secretary_reads::checked` refuses (Issue 2101). The launch grants by it and `config set`
+/// answers with it (Issue 2096).
+fn named_left_out(
+    named: &[PathBuf],
+    deny: &[String],
+    home: &Path,
+    mount_root: &Path,
+) -> (Vec<PathBuf>, Vec<LeftOut>) {
+    use crate::agents::read_scope;
+    use crate::hooks::worker_boundary::resolve;
+    let (real_home, real_mount) = (resolve(home), resolve(mount_root));
+    let mut kept = Vec::new();
+    let mut left = Vec::new();
+    for p in named {
+        let one = std::slice::from_ref(p);
+        let refused = crate::hooks::secretary_reads::checked(one, home)
+            .1
+            .pop()
+            .map(|(_, why)| why);
+        let met = read_scope::allowed(&[], one, deny, home, mount_root)
+            .left
+            .pop()
+            .map(|(_, met)| met);
+        let mut entry = None;
+        let (why, reason) = if wild(p) {
+            ("pattern", "the sandbox reads it as a pattern".to_string())
+        } else if let Some(met) = met {
+            let why = if met == real_home {
+                "home"
+            } else if met == real_mount {
+                "mount"
+            } else {
+                entry = deny
+                    .iter()
+                    .find(|d| read_scope::expand(d, &real_home, Path::new("/")) == met)
+                    .cloned();
+                "deny"
+            };
+            (why, format!("it would reopen {}", met.display()))
+        } else if refused.is_some() {
+            ("private", String::new())
+        } else {
+            kept.push(p.clone());
+            continue;
+        };
+        left.push(LeftOut {
+            path: p.to_string_lossy().into_owned(),
+            why,
+            entry,
+            reason: refused.unwrap_or(reason),
+        });
+    }
+    (kept, left)
+}
+
+/// The `left_out` of `named` at the secretary's next launch (Issue 2096), by the deny list that
+/// launch writes: its role's, `runtime_denies` of `state_db` and the base's `denies`, the private
+/// places and the targets it closes. `None` when the list cannot be built.
+pub(crate) fn secretary_left_out(
+    named: &[PathBuf],
+    state_db: &Path,
+    denies: &BaseDenies,
+) -> Option<Vec<LeftOut>> {
+    use crate::agents::read_scope;
+    if named.is_empty() {
+        return Some(Vec::new());
+    }
+    let home = read_scope::home()?;
+    let (dirs, files) = runtime_denies(Role::Secretary, denies, state_db).ok()?;
+    let mut deny = agents::secretary_deny_read(&dirs, &files).ok()?;
+    let closed = read_scope::tool_reach(&home).closed;
+    deny.extend(closed.iter().map(|c| c.display().to_string()));
+    let mount = Path::new(read_scope::MOUNT_ROOT);
+    Some(named_left_out(named, &deny, &home, mount).1)
+}
+
 /// `<state>/tmp`, where each launch's own temporary folder is (Issue 243).
 pub fn tmp_root(settings: &Path) -> PathBuf {
     settings.with_file_name("tmp")
@@ -610,23 +767,6 @@ impl Prepare {
         let agent: Box<dyn Agent> = agents::by_name(&l.agent)
             .ok_or_else(|| format!("no agent module named {:?}", l.agent))?;
         std::fs::create_dir_all(&self.places.settings).map_err(|e| e.to_string())?;
-        // The person key where it is now (`MAKIBA_PERSON_KEY` may move it); SQLite's side files
-        // hold the same rows as `state.db`.
-        let state_db = self.places.state_db.display().to_string();
-        // A relative path (a relative `MAKIBA_PERSON_KEY`, `MAKIBA_STATE_DIR` or
-        // `XDG_RUNTIME_DIR`) would be read from the agent's folder: each is made absolute here,
-        // where it was meant. The `~/` form is the home's in both places and is kept.
-        let absolute = |ps: Vec<PathBuf>| -> std::result::Result<Vec<PathBuf>, String> {
-            ps.into_iter()
-                .map(|p| {
-                    if p.starts_with("~") {
-                        Ok(p)
-                    } else {
-                        std::path::absolute(&p).map_err(|e| format!("{}: {e}", p.display()))
-                    }
-                })
-                .collect()
-        };
         // The test agent reads no rules file, and its tests leave the share folder at its default.
         if agent.name() != "fake" {
             agents::on_path("claude")
@@ -684,12 +824,7 @@ impl Prepare {
         }
         // Claude Code's own shared folder, which its sandbox adds to the write surface itself.
         deny_write_dirs.extend(agents::CLAUDE_SHARED_TMP.map(PathBuf::from));
-        // No credential to push with or to write to GitHub (Issue 140, line L-K2).
-        let (cred_dirs, cred_files) = if role == Role::Secretary {
-            (vec![], vec![])
-        } else {
-            credentials()
-        };
+        let (deny_dirs, deny_files) = runtime_denies(role, &self.denies, &self.places.state_db)?;
         // The strict network allow-list (Issue 244, lines L-K2 and L-K7): a worker reaches its
         // project's listed hosts only, the curator none; the secretary keeps its role's.
         let allowed_hosts = match role {
@@ -701,33 +836,10 @@ impl Prepare {
             role: Some(role),
             allowed_hosts,
             write_dirs,
-            deny_dirs: absolute(
-                [
-                    &self.denies.resolved[..],
-                    &self.denies.folders[..],
-                    &cred_dirs[..],
-                    // The approval key's staging folder (Issue 590), for every role.
-                    &[crate::cli::approval_staging_path()][..],
-                ]
-                .concat(),
-            )?,
-            deny_files: absolute(
-                [
-                    &[
-                        crate::cli::person_key_path(),
-                        crate::cli::gate_key_path(),
-                        crate::cli::approval_key_path(),
-                        crate::cli::operator_key_path(),
-                        PathBuf::from(&state_db),
-                        PathBuf::from(format!("{state_db}-wal")),
-                        PathBuf::from(format!("{state_db}-shm")),
-                    ][..],
-                    &cred_files[..],
-                ]
-                .concat(),
-            )?,
+            deny_dirs,
+            deny_files,
             deny_write_dirs,
-            deny_write_files: absolute(deny_write_files)?,
+            deny_write_files: absolute_unless_home(deny_write_files)?,
         };
         // Issue 2050: the curator's curated notes and skill candidates, kept free of an alias and
         // of a stale list before its settings are written.
@@ -1228,7 +1340,6 @@ impl Prepare {
         file: &Path,
     ) -> std::result::Result<(), String> {
         use crate::agents::read_scope;
-        use crate::hooks::worker_boundary::resolve;
         let home = read_scope::home()
             .ok_or("no home folder is known: the secretary's read scope is built on it")?;
         let state = self.places.state_db.parent().unwrap_or(Path::new("."));
@@ -1261,33 +1372,40 @@ impl Prepare {
             .iter()
             .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()))
             .collect();
-        // Issue 2101: a named path with a credential-named part, or in a place no read list
-        // reaches, is not granted.
-        let (named, refused) = crate::hooks::secretary_reads::checked(named, &home);
-        for (p, why) in &refused {
-            eprintln!("makibad: read scope: {p} left out: {why}");
+        let mount = Path::new(read_scope::MOUNT_ROOT);
+        // The named paths granted: those `named_left_out` keeps, against the denies `write` will
+        // give `allowed`.
+        let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let settings: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+        let mut deny: Vec<String> = settings["sandbox"]["filesystem"]["denyRead"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        deny.extend(reach.closed.iter().map(|c| c.display().to_string()));
+        let (named, refused) = named_left_out(named, &deny, &home, mount);
+        for left in &refused {
+            eprintln!(
+                "makibad: read scope: {} left out: {}",
+                left.path, left.reason
+            );
         }
         for (spelling, why) in &reach.left {
             eprintln!("makibad: read scope: {spelling} left out: {why}");
         }
         // Build tools and named paths: neither may lie under `/mnt`.
-        let mut others = reach.kept;
-        others.extend(named);
-        // Issue 2117: the characters are `read_scope::plain`'s (`* ? [ ] { } \`, control ones).
-        let wild = |p: &Path| {
-            !read_scope::plain(&p.to_string_lossy())
-                || !read_scope::plain(&resolve(p).to_string_lossy())
-        };
         let (own, own_wild): (Vec<PathBuf>, Vec<PathBuf>) = own.into_iter().partition(|p| !wild(p));
-        let (others, others_wild): (Vec<PathBuf>, Vec<PathBuf>) =
-            others.into_iter().partition(|p| !wild(p));
+        let (mut others, others_wild): (Vec<PathBuf>, Vec<PathBuf>) =
+            reach.kept.into_iter().partition(|p| !wild(p));
+        others.extend(named);
         for p in own_wild.iter().chain(&others_wild) {
             eprintln!(
                 "makibad: read scope: {} left out: the sandbox reads it as a pattern",
                 p.display()
             );
         }
-        let mount = Path::new(read_scope::MOUNT_ROOT);
         let reach = read_scope::Reach {
             kept: others,
             left: Vec::new(),
