@@ -395,23 +395,28 @@ pub fn redact(text: &str, list: &[Known]) -> String {
     let mut out = text.to_string();
     for k in sorted {
         let words = format!("<{}>", k.kind.words());
-        if k.kind != Kind::PrivateRepo {
-            out = out.replace(&k.value, &words);
-            continue;
-        }
-        // A repository's name in any letter case, part of a longer word or not: a name shown is
-        // worse than a word cut.
-        let value = k.value.to_ascii_lowercase();
-        let (mut cut, mut last) = (String::new(), 0);
-        for (at, _) in out.to_ascii_lowercase().match_indices(&value) {
-            cut.push_str(&out[last..at]);
-            cut.push_str(&words);
-            last = at + value.len();
-        }
-        cut.push_str(&out[last..]);
-        out = cut;
+        out = if k.kind == Kind::PrivateRepo {
+            replace_any_case(&out, &k.value, &words)
+        } else {
+            out.replace(&k.value, &words)
+        };
     }
     out
+}
+
+/// `text` with `value` in any ASCII letter case replaced by `words`, part of a longer word or
+/// not: for what is shown, a repository's name shown is worse than a word cut.
+pub(crate) fn replace_any_case(text: &str, value: &str, words: &str) -> String {
+    let value = value.to_ascii_lowercase();
+    let (mut cut, mut last) = (String::new(), 0);
+    // ASCII lowercasing keeps every byte offset.
+    for (at, _) in text.to_ascii_lowercase().match_indices(&value) {
+        cut.push_str(&text[last..at]);
+        cut.push_str(words);
+        last = at + value.len();
+    }
+    cut.push_str(&text[last..]);
+    cut
 }
 
 #[cfg(test)]
