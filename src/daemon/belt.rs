@@ -409,15 +409,36 @@ pub(super) fn approve_check(w: &StateWriter, role: Role, args: &Value) -> Option
     // A refusal of the range or its id is `approve`'s to say.
     let id = args.get("id").and_then(Value::as_i64)?;
     let (read, mut check) = closed_check(w, id).ok().flatten()?;
-    check.waiting = w
+    let waiting: Vec<(i64, String)> = w
         .conn()
         .prepare(
-            "SELECT issue FROM range_candidates
+            "SELECT issue, left_out_why FROM range_candidates
              WHERE range_id = ?1 AND read_id = ?2 AND left_out_why LIKE 'waits_for%'",
         )
-        .and_then(|mut q| q.query_map(params![id, read], |r| r.get(0))?.collect())
+        .and_then(|mut q| {
+            q.query_map(params![id, read], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
         .ok()?;
+    // What they wait for is asked about too, whether or not it is the range's.
+    let mut issues: BTreeSet<i64> = check.issues.iter().copied().collect();
+    for (n, why) in waiting {
+        check.waiting.push(n);
+        issues.extend(wait_refs(&why).into_iter().flatten().flatten());
+    }
+    check.issues = issues.into_iter().collect();
     Some(check)
+}
+
+/// The references of a `waits_for` reason: an Issue of the range's repository by its number,
+/// `None` for one of another repository. `None` for any other reason.
+fn wait_refs(why: &str) -> Option<Vec<Option<i64>>> {
+    let refs = why.strip_prefix("waits_for ")?;
+    Some(
+        refs.split_whitespace()
+            .map(|r| r.strip_prefix('#').and_then(|n| n.parse().ok()))
+            .collect(),
+    )
 }
 
 /// Ask GitHub which of the check's Issues are closed, within `timeout` in all: the list of open
@@ -1321,14 +1342,8 @@ type ReadRow = (i64, bool, Option<String>);
 
 /// Whether the reason is a wait for nothing but Issues now closed, which the next read admits.
 fn waits_only_for(why: Option<&str>, closed: &BTreeSet<i64>) -> bool {
-    why.and_then(|w| w.strip_prefix("waits_for "))
-        .is_some_and(|refs| {
-            refs.split_whitespace().all(|r| {
-                r.strip_prefix('#')
-                    .and_then(|n| n.parse().ok())
-                    .is_some_and(|n: i64| closed.contains(&n))
-            })
-        })
+    why.and_then(wait_refs)
+        .is_some_and(|refs| refs.iter().all(|r| r.is_some_and(|n| closed.contains(&n))))
 }
 
 fn approve(w: &StateWriter, actor: &str, args: &Value, checked: Option<&Closed>) -> Response {
@@ -1422,6 +1437,9 @@ fn approve(w: &StateWriter, actor: &str, args: &Value, checked: Option<&Closed>)
                 let why = match answer.and_then(|a| a.held_by.get(n)) {
                     _ if closed.contains(n) => "closed".to_string(),
                     Some(pr) if waits_only_for(why.as_deref(), &closed) => format!("open_pr #{pr}"),
+                    _ if why.as_deref() == Some("closed") => {
+                        "reopened since the read (makibad reads the range again)".into()
+                    }
                     _ => why.clone().unwrap_or_else(|| "left out".into()),
                 };
                 format!("#{n}: {why}")
@@ -4506,12 +4524,16 @@ fn record_closed(w: &StateWriter, (id, read, found): &Found) -> Result<()> {
                 None => read_closed(w.conn(), *id)?,
             };
             if known != *closed {
+                // One the read left out as closed is open again: only a new read says
+                // whether it is admitted, so the range is due (`due`).
+                let reopened = !read_closed(w.conn(), *id)?.is_subset(closed);
                 event(
                     w,
                     "range_issues_closed",
                     "makibad",
                     None,
-                    json!({"range_id": id, "read_id": read, "issues": closed}),
+                    json!({"range_id": id, "read_id": read, "issues": closed,
+                           "reopened": reopened}),
                 )?;
             }
         }
@@ -4751,6 +4773,9 @@ fn due(w: &StateWriter, interval_ms: i64) -> Result<Vec<DueRead>> {
                 "{CHAIN} SELECT coalesce(max(e.id), 0) FROM events e WHERE
                    (e.kind IN ('range_proposed', 'range_approved', 'range_resumed')
                     AND json_extract(e.payload_json, '$.range_id') = ?1)
+                   OR (e.kind = 'range_issues_closed'
+                    AND json_extract(e.payload_json, '$.range_id') = ?1
+                    AND json_extract(e.payload_json, '$.reopened') = 1)
                    OR (e.kind IN ('run_closed', 'pr_opened') AND e.run_id IN
                        (SELECT r.id FROM runs r WHERE r.range_id IN (SELECT id FROM chain)))
                    OR (e.kind = 'landed_in_clone' AND e.run_id IN

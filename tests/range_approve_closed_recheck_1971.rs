@@ -180,6 +180,57 @@ fn a_later_check_outranks_the_read_when_github_is_down() {
     assert_eq!(s.issues(), "[41,42]");
 }
 
+/// A dependency outside the range that closed frees a candidate as one inside does, and is not
+/// named as left out of the range.
+#[test]
+fn a_wait_for_issues_outside_the_range_is_asked_too() {
+    let s = Seeded::new(
+        "outside",
+        &[(41, false, Some("waits_for #42 #43")), (42, true, None)],
+    );
+    s.answer("open.json", json!([{"number": 41}]));
+    s.answer("issue-42.json", json!({"state": "CLOSED"}));
+    s.answer("issue-43.json", json!({"state": "CLOSED"}));
+    let done = s.approve().expect("#41 is open and waits for nothing");
+    assert_eq!(done["closed_left_out"], json!([42]), "{done}");
+    assert_eq!(s.issues(), "[41]");
+}
+
+/// An Issue the read found closed and a check finds open again has the range read anew, so it is
+/// admitted and no longer shown as closed.
+#[test]
+fn a_reopened_issue_has_the_range_read_again() {
+    let s = Seeded::new("back", &[(41, true, None), (42, false, Some("closed"))]);
+    s.answer(
+        "open.json",
+        json!([{"number": 42, "title": "Back", "body": "Something.", "labels": [],
+                "comments": [], "createdAt": "2026-11-01T00:00:00Z"}]),
+    );
+    s.answer(
+        "issue-41.json",
+        json!({"state": "CLOSED", "title": "Done", "body": ""}),
+    );
+    let w = StateWriter::open(&s.db).unwrap();
+    let mut belt = Belt::from_env(s.answers.clone());
+    let row = |issue: i64| -> (bool, Option<String>) {
+        w.conn()
+            .query_row(
+                "SELECT admitted, left_out_why FROM range_candidates
+                 WHERE range_id = ?1 AND issue = ?2",
+                params![s.id, issue],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    };
+    let until = Instant::now() + Duration::from_secs(20);
+    while !row(42).0 {
+        assert!(Instant::now() < until, "#42 is still {:?}", row(42));
+        belt.pass(&w).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(row(41), (false, Some("closed".into())));
+}
+
 /// A candidate that waited only for a closed Issue but has an open pull request is admitted by no
 /// read, so the approval is refused and names the pull request.
 #[test]
