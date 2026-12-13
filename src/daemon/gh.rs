@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// A `gh` call that takes longer than this is killed and counts as unreadable.
-const GH_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const GH_TIMEOUT: Duration = Duration::from_secs(120);
 /// How often a waiting call looks at its cancel flag.
 pub(crate) const SLICE: Duration = Duration::from_millis(20);
 
