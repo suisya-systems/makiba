@@ -44,7 +44,9 @@
 //! machine (Issue 2082): when the secretary's launch named makibad's state folder, the list is read
 //! there (`gh_body::hooks_dir`) on a refusal, gh call or not, and the command, the reason and the
 //! words refused on go through `gh_body::redact_shown`. A list that cannot be read fails closed:
-//! the refusal stands under its line and shows no word of the command, saying why.
+//! the refusal stands under its line and shows no word of the command, saying why. The hook
+//! frame's own refusals of this hook under line L-K11 (a check that panics or overruns, a payload
+//! it cannot read) go through the same `redacted` (Issue 2088, `super::main`).
 
 use super::deny_push;
 use super::shell;
@@ -77,8 +79,9 @@ const WITHHELD: &str = "the command (withheld)";
 
 /// `r` with no known private string shown: unchanged when no state folder was named, redacted
 /// with the list, and with every word of the command withheld when the list cannot be read. It
-/// keeps the line and is a refusal still.
-fn redacted(r: super::Refusal) -> super::Refusal {
+/// keeps the line and is a refusal still. The hook frame passes its own refusals of this hook
+/// through it too (Issue 2088).
+pub(super) fn redacted(r: super::Refusal) -> super::Refusal {
     let Some(dir) = super::gh_body::hooks_dir() else {
         return r;
     };
@@ -90,14 +93,20 @@ fn redacted(r: super::Refusal) -> super::Refusal {
             key: r.key.map(|k| super::gh_body::redact_shown(&k, &list)),
         },
         // The error names no path and quotes no value (`private_strings`).
-        Err(e) => super::Refusal {
-            line: r.line,
-            matched: WITHHELD.into(),
-            reason: format!(
-                "the words of this refusal are withheld: the list of strings known to be private to the person's machine cannot be read ({e}); the refusal stands, and makibad writes the list at its start"
-            ),
-            key: None,
-        },
+        Err(e) => withheld(r.line, &e),
+    }
+}
+
+/// A refusal under `line` that shows no word of the command, because the list cannot be read
+/// (`why`): also the hook frame's, when the list is not read in time (Issue 2088).
+pub(super) fn withheld(line: crate::lines::Id, why: &str) -> super::Refusal {
+    super::Refusal {
+        line,
+        matched: WITHHELD.into(),
+        reason: format!(
+            "the words of this refusal are withheld: the list of strings known to be private to the person's machine cannot be read ({why}); the refusal stands, and makibad writes the list at its start"
+        ),
+        key: None,
     }
 }
 

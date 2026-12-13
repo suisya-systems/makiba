@@ -13,6 +13,10 @@
 //! ```text
 //! makiba: refused by hook <name> (line <id>: <statement>): <reason>. Matched: "<text>"
 //! ```
+//!
+//! For a hook whose refusals show no known private string (merge-gate), the refusals the frame
+//! makes itself under line L-K11 are redacted the same way, within a bound, and a panic prints no
+//! text of its own (Issue 2088).
 
 use serde_json::Value;
 use std::io::Read;
@@ -134,54 +138,68 @@ const FAIL_CLOSED: crate::lines::Id = crate::lines::L_K11;
 /// A hook: the payload in, `Err` to refuse.
 type Hook = fn(&Value) -> Result<(), Refusal>;
 
-/// Each hook with the lines its refusals name, [`FAIL_CLOSED`] aside, which each may name.
-const HOOKS: &[(&str, Hook, &[crate::lines::Id])] = &[
-    ("deny-base", deny_base::check, &[crate::lines::L_N2]),
-    ("deny-push", deny_push::check, &[crate::lines::L_K2]),
+/// What a hook whose refusals show no known private string does to a refusal the frame makes
+/// itself (Issue 2088): the same redaction as its own refusals.
+type Redact = fn(Refusal) -> Refusal;
+
+/// Each hook with the lines its refusals name, [`FAIL_CLOSED`] aside, which each may name, and
+/// the redaction of the frame's own refusals, for a hook whose refusals are redacted.
+const HOOKS: &[(&str, Hook, &[crate::lines::Id], Option<Redact>)] = &[
+    ("deny-base", deny_base::check, &[crate::lines::L_N2], None),
+    ("deny-push", deny_push::check, &[crate::lines::L_K2], None),
     (
         "deny-dangerous-git",
         deny_dangerous_git::check,
         &[crate::lines::L_K3],
+        None,
     ),
     (
         "deny-no-verify",
         deny_no_verify::check,
         &[crate::lines::L_K3],
+        None,
     ),
     (
         "deny-no-verify-code-run",
         deny_no_verify::check_code_run,
         &[crate::lines::L_K3],
+        None,
     ),
     (
         "deny-workers-delete",
         deny_workers_delete::check,
         &[crate::lines::L_K6],
+        None,
     ),
     (
         "deny-rm-expansion",
         deny_rm_expansion::check,
         &[crate::lines::S_21],
+        None,
     ),
     (
         "full-suite",
         full_suite::check,
         &[crate::lines::S_1, crate::lines::S_2],
+        None,
     ),
     (
         "worker-boundary",
         worker_boundary::check,
         &[crate::lines::L_K4, crate::lines::L_K5, crate::lines::L_K15],
+        None,
     ),
     (
         "secretary-boundary",
         secretary_boundary::check,
         &[crate::lines::L_K5, crate::lines::S_24],
+        None,
     ),
     (
         "deny-foreground-subagent",
         deny_foreground_subagent::check,
         &[crate::lines::L_K8],
+        None,
     ),
     (
         "merge-gate",
@@ -193,6 +211,7 @@ const HOOKS: &[(&str, Hook, &[crate::lines::Id])] = &[
             crate::lines::S_26,
             crate::lines::S_28,
         ],
+        Some(merge_gate::redacted),
     ),
 ];
 
@@ -202,7 +221,7 @@ pub fn lines_named(name: Option<&str>) -> Vec<crate::lines::Id> {
     let of_hooks = HOOKS
         .iter()
         .filter(|(n, ..)| name.is_none_or(|name| *n == name))
-        .flat_map(|(_, _, lines)| lines.iter().copied());
+        .flat_map(|(_, _, lines, _)| lines.iter().copied());
     match name {
         Some(_) => of_hooks.collect(),
         None => of_hooks.chain([FAIL_CLOSED]).collect(),
@@ -244,7 +263,7 @@ pub fn main(args: &[String]) -> ExitCode {
     if name == Some("auto-refused") {
         return auto_refused::main(args.get(1).map(String::as_str));
     }
-    let Some(&(_, hook, _)) = HOOKS.iter().find(|(n, ..)| Some(*n) == name) else {
+    let Some(&(_, hook, _, redact)) = HOOKS.iter().find(|(n, ..)| Some(*n) == name) else {
         let names: Vec<&str> = HOOKS
             .iter()
             .map(|(n, ..)| *n)
@@ -255,13 +274,19 @@ pub fn main(args: &[String]) -> ExitCode {
         eprintln!("usage: makiba hook <{}>", names.join("|"));
         return ExitCode::from(2);
     };
+    let fault = Fault::read();
     // Every hook, the merge gate too (Issue 433: it asks no door), answers within the same budget.
-    let budget = CHECK_BUDGET;
+    let budget = fault.budget(CHECK_BUDGET);
+    // A panic's own text may quote the input (a string cut off a char boundary prints it): a hook
+    // whose refusals are redacted prints none (Issue 2088); its refusal line still says it.
+    if redact.is_some() {
+        std::panic::set_hook(Box::new(|_| {}));
+    }
     let mut raw = Vec::new();
     let verdict = match std::io::stdin().read_to_end(&mut raw) {
-        Err(e) => Err(payload_refused(format!(
+        Err(e) => Err(Stop::Frame(payload_refused(format!(
             "cannot read the hook payload: {e}"
-        ))),
+        )))),
         Ok(_) => {
             // What the check reads, for a refusal of the frame: the command, or the payload.
             let seen = read_payload(&raw)
@@ -273,26 +298,31 @@ pub fn main(args: &[String]) -> ExitCode {
             let started = std::thread::Builder::new()
                 .stack_size(CHECK_STACK)
                 .spawn(move || {
-                    let _ = tx.send(read_payload(&raw).map_err(payload_refused).and_then(|p| {
-                        let len = command(&p).len();
-                        if len > COMMAND_LIMIT {
-                            return Err(Refusal::new(
-                                FAIL_CLOSED,
-                                format!("the command, {len} bytes"),
-                                format!(
-                                    "the command is longer than {COMMAND_LIMIT} bytes; split it, or write long text with the file tools"
-                                ),
-                            ));
-                        }
-                        hook(&p)
-                    }));
+                    let checked = read_payload(&raw)
+                        .map_err(|e| Stop::Frame(payload_refused(e)))
+                        .and_then(|p| {
+                            let command = command(&p);
+                            let len = command.len();
+                            if len > COMMAND_LIMIT {
+                                return Err(Stop::Frame(Refusal::new(
+                                    FAIL_CLOSED,
+                                    format!("the command, {len} bytes"),
+                                    format!(
+                                        "the command is longer than {COMMAND_LIMIT} bytes; split it, or write long text with the file tools"
+                                    ),
+                                )));
+                            }
+                            fault.before_check(&command);
+                            hook(&p).map_err(Stop::Hook)
+                        });
+                    let _ = tx.send(checked);
                 });
             match started {
-                Err(e) => Err(Refusal::new(
+                Err(e) => Err(Stop::Frame(Refusal::new(
                     FAIL_CLOSED,
                     seen,
                     format!("cannot start the check: {e}"),
-                )),
+                ))),
                 // A panic drops the sender; a check that runs past the budget is not waited for.
                 Ok(_) => rx.recv_timeout(budget).unwrap_or_else(|e| {
                     let reason = match e {
@@ -302,10 +332,19 @@ pub fn main(args: &[String]) -> ExitCode {
                         ),
                         _ => "the check failed".into(),
                     };
-                    Err(Refusal::new(FAIL_CLOSED, seen, reason))
+                    Err(Stop::Frame(Refusal::new(FAIL_CLOSED, seen, reason)))
                 }),
             }
         }
+    };
+    let verdict = match verdict {
+        Ok(()) => Ok(()),
+        // The hook's own refusals are as the hook wrote them, redacted by it where it redacts.
+        Err(Stop::Hook(r)) => Err(r),
+        Err(Stop::Frame(r)) => Err(match redact {
+            Some(redact) => bounded(redact, r),
+            None => r,
+        }),
     };
     let name = name.unwrap_or_default();
     let refused = verdict.clone().err();
@@ -320,6 +359,78 @@ pub fn main(args: &[String]) -> ExitCode {
 /// A refusal of a payload that cannot be read (line L-K11).
 fn payload_refused(reason: String) -> Refusal {
     Refusal::new(FAIL_CLOSED, "the hook payload", reason)
+}
+
+/// Who refused: the frame (line L-K11), or the hook's check.
+enum Stop {
+    Frame(Refusal),
+    Hook(Refusal),
+}
+
+/// The longest wait for the redaction of a refusal of the frame: the list it reads may stall
+/// (a FIFO no one writes), and the frame is already past the check's budget after a timeout.
+const REDACT_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `r` passed through `redact` on a thread of its own, within [`REDACT_BUDGET`]. A redaction that
+/// does not end in time, cannot start or panics withholds every word of the command, as a list
+/// that cannot be read does (Issue 2088); the refusal stands under its line in every case.
+fn bounded(redact: Redact, r: Refusal) -> Refusal {
+    let line = r.line;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = std::thread::Builder::new().spawn(move || {
+        let _ = tx.send(redact(r));
+    });
+    let why = match started {
+        Err(_) => "its read could not be started".to_string(),
+        Ok(_) => match rx.recv_timeout(REDACT_BUDGET) {
+            Ok(shown) => return shown,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                format!("it was not read within {} s", REDACT_BUDGET.as_secs())
+            }
+            Err(_) => "its read failed".to_string(),
+        },
+    };
+    merge_gate::withheld(line, &why)
+}
+
+/// A test's fault in the check (Issue 2088), read from `MAKIBA_TEST_HOOK_FAULT` by a debug build
+/// only: `panic` makes the check panic with the command in its text; `overrun` makes the budget
+/// 1 s and the check sleep 30 s first. Either only turns a call into a refusal of the frame.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+enum Fault {
+    None,
+    Panic,
+    Overrun,
+}
+
+impl Fault {
+    fn read() -> Fault {
+        #[cfg(debug_assertions)]
+        match std::env::var("MAKIBA_TEST_HOOK_FAULT").as_deref() {
+            Ok("panic") => return Fault::Panic,
+            Ok("overrun") => return Fault::Overrun,
+            _ => {}
+        }
+        Fault::None
+    }
+
+    /// The check's budget under this fault.
+    fn budget(self, budget: std::time::Duration) -> std::time::Duration {
+        match self {
+            Fault::Overrun => std::time::Duration::from_secs(1),
+            _ => budget,
+        }
+    }
+
+    /// Run in the check's thread before the hook's check.
+    fn before_check(self, command: &str) {
+        match self {
+            Fault::None => {}
+            Fault::Panic => panic!("the test fault panics on {command:?}"),
+            Fault::Overrun => std::thread::sleep(std::time::Duration::from_secs(30)),
+        }
+    }
 }
 
 /// Exit 0 for `Ok`; else the refusal, naming hook `name`, on standard error and exit 2.
