@@ -553,7 +553,7 @@ impl Places {
                     }
                 }
             }
-            Kind::Bin => self.bin(s, r, locs),
+            Kind::Bin => self.bin(home, s, r, locs),
             Kind::Tree => match locs.iter().find(|l| l.real.starts_with(&r)) {
                 Some(l) => self.left.push((
                     s.to_string(),
@@ -573,10 +573,31 @@ impl Places {
         }
     }
 
-    /// A bin folder `s` at `r`: one entry when no entry of it is credential-named or a folder;
-    /// else its plain regular files, each its own entry (a link is read where it leads, so it is
-    /// not written); left out when it cannot be listed or holds another tool location.
-    fn bin(&mut self, s: &str, r: PathBuf, locs: &[Loc]) {
+    /// A bin folder `s` at `r`: one entry when no entry of it is credential-named, leads to a
+    /// path with a credential-named part (`credential_path`, Issue 2111) or is a folder; else its
+    /// plain regular files, each its own entry (a link is read where it leads, so it is not
+    /// written); left out when it cannot be listed or holds another tool location. Every entry
+    /// that is credential-named or leads to a credential-named path has its resolved target
+    /// closed, also when the folder is left out for holding another tool location.
+    fn bin(&mut self, home: &Path, s: &str, r: PathBuf, locs: &[Loc]) {
+        let listed: std::io::Result<Vec<(std::ffi::OsString, std::fs::FileType)>> =
+            std::fs::read_dir(&r).and_then(|entries| {
+                entries
+                    .map(|e| e.and_then(|e| Ok((e.file_name(), e.file_type()?))))
+                    .collect()
+            });
+        let listed = listed.map(|mut c| {
+            c.sort_by(|a, b| a.0.cmp(&b.0));
+            c
+        });
+        let leads = |n: &std::ffi::OsStr| credential_path(&r.join(n), home).is_some();
+        if let Ok(children) = &listed {
+            for (name, _) in children {
+                if credential_named(name) || leads(name) {
+                    self.close(resolve(&r.join(name)));
+                }
+            }
+        }
         if let Some(l) = locs.iter().find(|l| l.real != r && l.real.starts_with(&r)) {
             self.left.push((
                 s.to_string(),
@@ -587,13 +608,7 @@ impl Places {
             ));
             return;
         }
-        let listed: std::io::Result<Vec<(std::ffi::OsString, std::fs::FileType)>> =
-            std::fs::read_dir(&r).and_then(|entries| {
-                entries
-                    .map(|e| e.and_then(|e| Ok((e.file_name(), e.file_type()?))))
-                    .collect()
-            });
-        let mut children = match listed {
+        let children = match listed {
             Ok(c) => c,
             Err(e) => {
                 self.left
@@ -603,17 +618,18 @@ impl Places {
         };
         if !children
             .iter()
-            .any(|(n, t)| credential_named(n) || t.is_dir())
+            .any(|(n, t)| credential_named(n) || leads(n) || t.is_dir())
         {
             self.keep(r);
             return;
         }
-        children.sort_by(|a, b| a.0.cmp(&b.0));
         for (name, t) in children {
             let shown = format!("{s}/{}", name.to_string_lossy());
+            // Closed above.
             let why = if credential_named(&name) {
-                self.close(resolve(&r.join(&name)));
                 "its name can hold a credential"
+            } else if leads(&name) {
+                "it leads to a credential-named path"
             } else if !t.is_file() {
                 "a split bin folder reopens only its plain files"
             } else if !name.to_str().is_some_and(plain) {
@@ -632,9 +648,10 @@ impl Places {
 /// there, and left out when its path or resolved path is not UTF-8 or holds a character the
 /// sandbox reads as a pattern. Its kind is that of the place it really is: a manager's folder is
 /// reopened as its parts (`MANAGERS`), each found again and of the kind its table gives it; a bin
-/// folder as one entry, or as its plain regular files when it holds a credential-named entry or a
-/// folder; a tree or a file whole. A tree or a bin folder that holds another tool location is left
-/// out: it would undo that location's narrowing.
+/// folder as one entry, or as its plain regular files when it holds a credential-named entry, an
+/// entry that leads to a credential-named path (Issue 2111) or a folder; a tree or a file whole.
+/// A tree or a bin folder that holds another tool location is left out: it would undo that
+/// location's narrowing.
 pub fn places(home: &Path, spelling: &str) -> (Vec<PathBuf>, Vec<(String, String)>) {
     let home = resolve(home);
     let locs = locations(&home);
