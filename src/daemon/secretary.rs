@@ -88,6 +88,10 @@ struct Renewal {
     /// does.
     ended: bool,
     new: Option<String>,
+    /// A revocation of a read path hurried it (Issue 2064): it waits for nobody to be idle.
+    now: bool,
+    /// makibad's renewal for a revoked read path (Issue 2064).
+    revocation: bool,
 }
 
 impl Secretary {
@@ -359,9 +363,21 @@ impl Secretary {
         };
         let ours: Vec<&Terminal> = terminals.iter().filter(|t| self.is_ours(t)).collect();
         if !r.ending {
-            // The secretary's own request waits for it to be idle or done; makibad's relaunch has
-            // nothing to wait for.
-            if r.actor != "makibad" {
+            // Issue 2064: a renewal for a revoked read path replaces a secretary that runs, once
+            // a launch under way is settled; with none running there is nothing to replace, and
+            // the next launch reads the new paths. Only here, before `old` is recorded: from then
+            // on it goes on to its launch, across restarts.
+            if r.revocation {
+                if in_flight(w)? {
+                    return Ok(());
+                }
+                if !ours.iter().any(|t| t.alive) {
+                    return finish(w, r.id, Ok(json!({"secretary": "none running"})), None);
+                }
+            }
+            // The secretary's own request waits for it to be idle or done; makibad's relaunch,
+            // and a renewal a revocation hurried (`now`), have nothing to wait for.
+            if r.actor != "makibad" && !r.now {
                 // The person first (Issue 1978): while they type, nothing else counts.
                 if self.person_active(w)? {
                     if r.person_idle_at.is_some() {
@@ -409,7 +425,7 @@ impl Secretary {
         // since `old` was recorded. From the first end on the renewal only goes on.
         if r.actor != "makibad" && !r.ended {
             self.person_read = None;
-            if self.person_active(w)? {
+            if !r.now && self.person_active(w)? {
                 // Back before the ending: once they are idle again the secretary's own state is
                 // looked at again too, as it may be at work on what they typed.
                 return progress(w, r.id, &json!({}));
@@ -432,7 +448,13 @@ impl Secretary {
         w.transaction(|w| {
             revoke_all(w)?;
             drop_asks(w)?;
-            let brief = launch_brief(w, r.handover.as_deref(), Some(r.id))?;
+            // Issue 2064: the secretary a revocation ends left no handover; its brief holds what
+            // state.db holds open and the records part, as it was ended mid-turn.
+            let open = match (&r.handover, r.revocation) {
+                (None, true) => Some(state_text(w)?),
+                _ => r.handover.clone(),
+            };
+            let brief = launch_brief(w, open.as_deref(), Some(r.id))?;
             match super::launch::add_launch(w, spec::Role::Secretary, &folder, &brief, None, &agent)
             {
                 Ok(new) => progress(w, r.id, &json!({"old": r.old, "new": new})),
@@ -499,6 +521,7 @@ impl Secretary {
         let recent: i64 = w.conn().query_row(
             "SELECT count(*) FROM commands WHERE actor = 'makibad' AND verb = 'renew'
                AND status != 'rejected'
+               AND coalesce(json_extract(args_json, '$.reason'), '') != 'read_paths_revoked'
                AND (julianday('now') - julianday(received_at)) * 86400.0 < ?1",
             [RELAUNCH_WINDOW_S],
             |r| r.get(0),
@@ -569,8 +592,55 @@ fn renewal(w: &StateWriter) -> Result<Option<Renewal>> {
             person_idle_at: text(&result["result"]["person_idle_at"]),
             ended: result["result"]["ended"] == true,
             new: text(&result["result"]["new"]),
+            now: args["now"] == true,
+            revocation: args["reason"] == REVOKED_REASON,
         }
     }))
+}
+
+/// The reason of makibad's renewal for a revoked read path (Issue 2064).
+const REVOKED_REASON: &str = "read_paths_revoked";
+
+/// Issue 2064: a path was taken out of `secretary_read_paths`, which the secretary's Bash sandbox
+/// read at launch, so the secretary is renewed now. Every renewal under way is hurried (`now`): it
+/// no longer waits for the secretary or the person to be idle, and its launch, prepared after its
+/// ending, reads the new paths. When none is under way, or the oldest has already ended its
+/// terminals (its launch may have read the old paths), makibad's own renewal is added after it.
+/// In the caller's transaction.
+pub(crate) fn renew_for_revocation(w: &StateWriter) -> Result<()> {
+    w.transaction(|w| {
+        let oldest: Option<Option<String>> = w
+            .conn()
+            .query_row(
+                "SELECT result_json FROM commands WHERE verb = 'renew' AND status = 'accepted'
+                 ORDER BY id LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        w.conn().execute(
+            "UPDATE commands SET args_json = json_set(coalesce(args_json, '{}'), '$.now', json('true'))
+             WHERE verb = 'renew' AND status = 'accepted'",
+            [],
+        )?;
+        let begun = |result: &Option<String>| {
+            let result: Value = result
+                .as_deref()
+                .and_then(|r| serde_json::from_str(r).ok())
+                .unwrap_or(Value::Null);
+            result["result"]["ended"] == true || result["result"]["new"].is_string()
+        };
+        if oldest.as_ref().is_none_or(begun) {
+            let args = json!({"reason": REVOKED_REASON, "now": true});
+            let line = json!({"ok": true, "result": {"renewal": "accepted"}});
+            w.conn().execute(
+                "INSERT INTO commands (actor, verb, args_json, status, result_json)
+                 VALUES ('makibad', 'renew', ?1, 'accepted', ?2)",
+                params![args.to_string(), line.to_string()],
+            )?;
+        }
+        Ok(())
+    })
 }
 
 /// Write the renewal's progress into its row, which stays `accepted`; the result keeps the shape
