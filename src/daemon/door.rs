@@ -2219,7 +2219,9 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
             if let Some(plain) = context.get("plain")
                 && let Some(id) = stale_escalated(c, task, q)?
             {
-                rounds_shown(c, Some(id), q, &context)?;
+                // Checked against what the entry holds, not the rounds this call gives: only the
+                // words are kept.
+                rounds_shown(c, Some(id), q, &json!({"plain": plain}))?;
                 c.execute(
                     "UPDATE pending SET context_json = json_set(context_json, '$.plain', json(?1))
                      WHERE id = ?2",
