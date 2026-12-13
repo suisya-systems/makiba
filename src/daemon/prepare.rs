@@ -169,12 +169,12 @@ pub(crate) struct LeftOut {
     pub reason: String,
 }
 
-/// Whether the sandbox reads `p`, as spelled or resolved, as a pattern.
+/// Whether the sandbox reads `p`, as spelled or resolved, as a pattern: the characters are
+/// `read_scope::plain`'s (Issue 2117).
 fn wild(p: &Path) -> bool {
-    p.to_string_lossy().contains(WILD)
-        || crate::hooks::worker_boundary::resolve(p)
-            .to_string_lossy()
-            .contains(WILD)
+    use crate::agents::read_scope::plain;
+    !plain(&p.to_string_lossy())
+        || !plain(&crate::hooks::worker_boundary::resolve(p).to_string_lossy())
 }
 
 /// Split the paths the person named into those the secretary's Bash is granted and those left out
@@ -282,9 +282,6 @@ fn make_tmp_dir(settings: &Path, id: i64) -> std::result::Result<PathBuf, String
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(shown)?;
     Ok(dir)
 }
-
-/// The characters Claude Code's sandbox reads as a pattern in a path entry (Issue 2032).
-const WILD: [char; 4] = ['*', '?', '[', ']'];
 
 /// The GitHub CLI's configuration folder, as gh finds it: `GH_CONFIG_DIR` when non-empty, else
 /// `$XDG_CONFIG_HOME/gh` when that is non-empty, else `<home>/.config/gh` (Issue 2032).
@@ -1327,7 +1324,8 @@ impl Prepare {
     /// folder; the build tools; and the paths the person named (`named`). A named path is a grant,
     /// not one of makiba's places: it is left out under `/mnt` as a tool is, and when it has a
     /// credential-named part or lies in a place no read list reaches (`secretary_reads::checked`,
-    /// Issue 2101). Every entry that holds a character the sandbox reads as a pattern is left out,
+    /// Issue 2101). Every entry that holds a character the sandbox reads as a pattern
+    /// (`read_scope::plain`, Issue 2117), as spelled or resolved, is left out,
     /// since `read_scope::allowed` compares paths literally. Each entry left out is printed.
     /// Issue 2107: the build tools are `reach` (`read_scope::tool_reach`), written by
     /// `read_scope::write` as a worker's are: the targets it closes become `denyRead` entries
