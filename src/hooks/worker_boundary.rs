@@ -21,6 +21,10 @@
 //! no denied place. A search pattern that climbs (`..`) is refused. Without the variable or the
 //! file, a read is refused. Not measured: whether Claude Code's Glob follows links when it lists
 //! (a Read of what it found is checked again).
+//!
+//! A plan under `~/.claude/plans`, which the file tools may write, is read back beside those
+//! lists, but never one with a credential-named part, as spelled or resolved
+//! (`read_scope::credential_path`, Issue 2110).
 
 use super::Refusal;
 use crate::agents::read_scope::{self, Lists};
@@ -149,12 +153,15 @@ fn check_read(tool: &str, payload: &Value) -> Result<(), Refusal> {
         Target::File { path, shown } => {
             // A plan the file tools may write (`~/.claude/plans/`, as `check` allows) is read back:
             // only when that folder is no link (it resolves to its own spelling), and never under
-            // a specific deny.
+            // a specific deny, nor when a part of it, as the tool spelled it or resolved, is a
+            // credential name (Issue 2110: such a path is read only where the lists let it).
             let plans = resolve(&home.join(".claude/plans"));
             if plans == resolve(home).join(".claude/plans")
                 && path.starts_with(&plans)
                 && path != plans
                 && !lists.denies_specifically(&path)
+                && read_scope::credential_path(&read_scope::unresolved(&shown, home, root), home)
+                    .is_none()
             {
                 return Ok(());
             }

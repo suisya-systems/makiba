@@ -145,7 +145,13 @@ fn account_home() -> Option<PathBuf> {
 /// `spelling` as an absolute, resolved path: `~` and `~/x` in `home`, a relative spelling in
 /// `base`, then links and `..` resolved.
 pub fn expand(spelling: &str, home: &Path, base: &Path) -> PathBuf {
-    let path = if spelling == "~" {
+    resolve(&unresolved(spelling, home, base))
+}
+
+/// `spelling` as an absolute path as spelled (Issue 2110): `~` and `~/x` in `home`, a relative
+/// spelling in `base`; no link or `..` resolved.
+pub fn unresolved(spelling: &str, home: &Path, base: &Path) -> PathBuf {
+    if spelling == "~" {
         home.to_path_buf()
     } else if let Some(rest) = spelling.strip_prefix("~/") {
         home.join(rest)
@@ -153,8 +159,7 @@ pub fn expand(spelling: &str, home: &Path, base: &Path) -> PathBuf {
         PathBuf::from(spelling)
     } else {
         base.join(spelling)
-    };
-    resolve(&path)
+    }
 }
 
 /// The build-tool places of `TOOLS` present under `home`, resolved, each reopened as `places`
@@ -703,19 +708,23 @@ pub fn crossing(spelling: &str, home: &Path) -> Option<String> {
 /// `credentials`), or `None`. Below home only the parts after it count: the home folder's own name
 /// is the account's. `crossing` refuses by it first; `Places` closes what it refuses (Issue 2100).
 fn credential_part(spelling: &str, home: &Path) -> Option<String> {
-    let home = resolve(home);
-    let raw = if spelling == "~" {
-        home.clone()
-    } else if let Some(rest) = spelling.strip_prefix("~/") {
-        home.join(rest)
-    } else if Path::new(spelling).is_absolute() {
-        PathBuf::from(spelling)
-    } else {
+    if spelling != "~" && !spelling.starts_with("~/") && !Path::new(spelling).is_absolute() {
         return None;
-    };
-    let real = resolve(&raw);
+    }
+    let home = resolve(home);
+    credential_path(&unresolved(spelling, &home, Path::new("/")), &home)
+}
+
+/// The part of the absolute path `raw`, as given or with its links resolved, that is a credential
+/// name by `credential_part`'s rule, or `None`; below `home` (as given or resolved) only the parts
+/// after it count. The hook `worker-boundary` reads a plan back only when this is `None` (Issue
+/// 2110).
+pub fn credential_path(raw: &Path, home: &Path) -> Option<String> {
+    let real_home = resolve(home);
+    let real = resolve(raw);
     let named = |p: &Path| {
-        p.strip_prefix(&home)
+        p.strip_prefix(&real_home)
+            .or_else(|_| p.strip_prefix(home))
             .unwrap_or(p)
             .components()
             .find_map(|c| {
@@ -726,7 +735,7 @@ fn credential_part(spelling: &str, home: &Path) -> Option<String> {
                 .then(|| n.into_owned())
             })
     };
-    named(&raw).or_else(|| named(&real))
+    named(raw).or_else(|| named(&real))
 }
 
 /// Why the person's named read path `spelling` cannot be granted (Issue 2101), or `None`:
