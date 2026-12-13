@@ -5,7 +5,8 @@
 //! `decide`, in the report's transaction, takes the path as spelled (`~/...` or absolute):
 //!
 //! - refused: it holds a comma (a read list is a comma list) or a character the sandbox reads as a
-//!   pattern (`WILD`, in the spelling or the resolved path); `read_scope::crossing` refuses it;
+//!   pattern or a control character (`read_scope::plain`, Issue 2117, in the spelling or the
+//!   resolved path); `read_scope::crossing` refuses it;
 //!   nothing is there (a launch keeps only what `read_scope::present` finds); the run's settings
 //!   cannot be read; or a rebuild of those settings would not reopen it (`read_scope::places`
 //!   splits it into parts or leaves it out, Issue 2044; `read_scope::allowed` drops it; or the
@@ -45,10 +46,6 @@ pub const ARG: &str = "refused_read";
 
 /// The stop's line (`pending.context_json` `stop_line`) and the context key of the path.
 pub const LINE: &str = "read_path";
-
-/// The characters Claude Code's sandbox reads as a pattern in a path entry (as `prepare` keeps
-/// them out of the secretary's grants, Issue 2032).
-const WILD: [char; 4] = ['*', '?', '[', ']'];
 
 /// A run `r` is to be relaunched for a grown read list: it has a `read_path_added` of its own, or
 /// a `read_refused` of outcome `stale`, newer than its newest `run_unparked` and
@@ -149,8 +146,11 @@ fn opens(
     if path.contains(',') {
         return Err("a read list entry holds no comma".into());
     }
-    if path.contains(WILD) {
-        return Err("the sandbox reads * ? [ ] in a path as a pattern".into());
+    if !read_scope::plain(path) {
+        return Err(
+            "the sandbox reads * ? [ ] { } \\ in a path as a pattern, and a read list holds no control character"
+                .into(),
+        );
     }
     if let Some(why) = read_scope::crossing(path, home) {
         return Err(why);
@@ -160,7 +160,7 @@ fn opens(
     let Some(resolved) = read_scope::present(home, path).filter(|p| p.exists()) else {
         return Err("nothing is there, so a launch would not reopen it".into());
     };
-    if resolved.to_string_lossy().contains(WILD) {
+    if !read_scope::plain(&resolved.to_string_lossy()) {
         return Err(format!(
             "it resolves to {}, which the sandbox would read as a pattern",
             resolved.display()
