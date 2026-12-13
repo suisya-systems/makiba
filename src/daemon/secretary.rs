@@ -605,17 +605,20 @@ const REVOKED_REASON: &str = "read_paths_revoked";
 /// read at launch, so the secretary is renewed now. Every renewal under way is hurried (`now`): it
 /// no longer waits for the secretary or the person to be idle, and its launch, prepared after its
 /// ending, reads the new paths. When none is under way, or the oldest has already ended its
-/// terminals (its launch may have read the old paths), makibad's own renewal is added after it.
-/// In the caller's transaction.
+/// terminals (its launch may have read the old paths), makibad's own renewal is added after it,
+/// carrying the oldest's handover: the secretary that oldest launches is ended at once, so the
+/// handover must reach the one launched after it. In the caller's transaction.
 pub(crate) fn renew_for_revocation(w: &StateWriter) -> Result<()> {
     w.transaction(|w| {
-        let oldest: Option<Option<String>> = w
+        let oldest: Option<(i64, Option<String>, Option<String>)> = w
             .conn()
             .query_row(
-                "SELECT result_json FROM commands WHERE verb = 'renew' AND status = 'accepted'
+                "SELECT coalesce(json_extract(args_json, '$.from'), id), result_json,
+                        json_extract(args_json, '$.handover') FROM commands
+                 WHERE verb = 'renew' AND status = 'accepted'
                  ORDER BY id LIMIT 1",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
         w.conn().execute(
@@ -630,8 +633,12 @@ pub(crate) fn renew_for_revocation(w: &StateWriter) -> Result<()> {
                 .unwrap_or(Value::Null);
             result["result"]["ended"] == true || result["result"]["new"].is_string()
         };
-        if oldest.as_ref().is_none_or(begun) {
-            let args = json!({"reason": REVOKED_REASON, "now": true});
+        if oldest.as_ref().is_none_or(|(_, result, _)| begun(result)) {
+            let mut args = json!({"reason": REVOKED_REASON, "now": true});
+            if let Some((id, _, Some(handover))) = &oldest {
+                args["handover"] = handover.as_str().into();
+                args["from"] = (*id).into();
+            }
             let line = json!({"ok": true, "result": {"renewal": "accepted"}});
             w.conn().execute(
                 "INSERT INTO commands (actor, verb, args_json, status, result_json)
@@ -1118,6 +1125,39 @@ mod tests {
         let r = renewal(&w).unwrap().expect("the renewal was finished");
         assert!(!r.ending, "the ending went on while the person typed");
         assert!(!r.ended);
+    }
+
+    /// Issue 2064: a revocation over a renewal whose replacement was already prepared adds
+    /// makibad's renewal, which carries that renewal's handover to the secretary launched after.
+    #[test]
+    fn a_revocation_renewal_carries_the_handover_of_a_begun_renewal() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        w.conn()
+            .execute(
+                "INSERT INTO commands (actor, verb, args_json, status, result_json)
+                 VALUES ('secretary', 'renew', ?1, 'accepted', ?2)",
+                [
+                    json!({"handover": "the state"}).to_string(),
+                    json!({"ok": true, "result": {"old": "s", "ended": true, "new": "n"}})
+                        .to_string(),
+                ],
+            )
+            .unwrap();
+        let first = w.conn().last_insert_rowid();
+        renew_for_revocation(&w).unwrap();
+        let args: String = w
+            .conn()
+            .query_row(
+                "SELECT args_json FROM commands WHERE actor = 'makibad' AND verb = 'renew'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let args: Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(args["handover"], "the state");
+        assert_eq!(args["from"], first);
+        assert_eq!(args["reason"], REVOKED_REASON);
     }
 
     /// A renewal with no secretary before it (`old` null) goes on to the launch, and a failed
