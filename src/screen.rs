@@ -37,6 +37,7 @@ use std::collections::{BTreeMap, HashSet};
 /// 2, added (Issue 1665): `resume`, a typed control, of the answer card of a paused range.
 /// 2, added (Issues 1673 and 1678): `answers.confirm_words` and `outcome_words`.
 /// 2, added (Issue 1729): `settings`.
+/// 2, added (Issue 1991): `behind_words`.
 /// 2, filled (Issue 1272): `row.age_words` and `top.updated_words`, null before.
 pub const INTERFACE: i64 = 2;
 
@@ -515,6 +516,8 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
     // Issue 1583: in every model, null where there is nothing to say.
     model["update"] = update(&c);
     model["build_words"] = build_words(&c);
+    // Issue 1991: in every model too.
+    model["behind_words"] = behind_words(&c);
     // Issue 1678: the button that dismisses an outcome line.
     model["outcome_words"] = json!({"dismiss": c.w.get("outcome.dismiss")});
     // Issue 1447: only when there is one.
@@ -607,6 +610,18 @@ fn build_words(c: &Ctx) -> Value {
     match str_of(&c.st["makibad"]["build_commit"]) {
         Some(commit) => json!(format!("{version} ({})", crate::build::short(commit))),
         None => json!(version),
+    }
+}
+
+/// How far the running build is behind (Issue 1991): one row, from the status read's newest
+/// `build_behind` of the running build, only when its default branch has later changes to `src/`.
+fn behind_words(c: &Ctx) -> Value {
+    let b = &c.st["makibad"]["behind"];
+    match (str_of(&b["branch"]), b["src_changes"].as_i64()) {
+        (Some(branch), Some(count)) if count > 0 => {
+            json!(c.w.fill("build.behind", &[("branch", branch.to_string()), n(count)]))
+        }
+        _ => Value::Null,
     }
 }
 
