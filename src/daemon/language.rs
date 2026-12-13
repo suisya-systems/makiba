@@ -13,6 +13,7 @@
 
 use super::door::{Response, internal, refuse, str_arg, usage};
 use crate::db::writer::{NewEvent, StateWriter};
+use crate::pending::PendingContext;
 use crate::spec::{DoorError, ErrorKind};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
@@ -132,6 +133,69 @@ pub fn conversation_language(c: &Connection) -> rusqlite::Result<Option<String>>
         Some(v) => Some(v),
         None => environment_language(),
     })
+}
+
+/// The language the person reads now (Issue 2122): [`conversation_language`], else English.
+pub fn read_language(c: &Connection) -> rusqlite::Result<String> {
+    Ok(conversation_language(c)?.unwrap_or_else(|| "en".into()))
+}
+
+/// Whether the plain words of a pending entry made at `created_at` are in another language than
+/// the person reads now (Issue 2122). Words recorded without their language are taken to be of the
+/// conversation language in force when the entry was made.
+pub fn stale_plain(
+    c: &Connection,
+    context: &PendingContext,
+    created_at: &str,
+) -> rusqlite::Result<bool> {
+    if context.plain().is_none() {
+        return Ok(false);
+    }
+    let written = match context.plain_language() {
+        Some(l) => l.to_string(),
+        None => c
+            .query_row(
+                "SELECT json_extract(payload_json, '$.value') FROM events
+                 WHERE kind = 'config_set' AND json_extract(payload_json, '$.project') = ''
+                   AND json_extract(payload_json, '$.key') = 'conversation_language'
+                   AND occurred_at <= ?1
+                 ORDER BY id DESC LIMIT 1",
+                [created_at],
+                |r| r.get(0),
+            )
+            .optional()?
+            .or_else(environment_language)
+            .unwrap_or_else(|| "en".into()),
+    };
+    Ok(written != read_language(c)?)
+}
+
+/// The open and escalated questions whose plain words are stale ([`stale_plain`]), each with its
+/// task, in the order they were made (Issue 2122).
+pub(super) fn stale_entries(c: &Connection) -> rusqlite::Result<Vec<(i64, String)>> {
+    let mut st = c.prepare(
+        "SELECT p.id, r.task_id, p.context_json, p.created_at
+         FROM pending p JOIN runs r ON r.id = p.run_id
+         WHERE p.status IN ('open', 'escalated') AND p.kind = 'question' AND p.prompt_text IS NULL
+         ORDER BY p.id",
+    )?;
+    let rows: Vec<(i64, String, PendingContext, String)> = st
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get::<_, PendingContext>(2)?,
+                r.get(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut stale = Vec::new();
+    for (id, task, context, created_at) in rows {
+        if stale_plain(c, &context, &created_at)? {
+            stale.push((id, task));
+        }
+    }
+    Ok(stale)
 }
 
 /// The task text of a first launch of `role`: `brief`, then its language sentences.
