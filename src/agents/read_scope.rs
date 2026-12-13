@@ -448,9 +448,10 @@ impl Places {
         Some(r)
     }
 
-    /// A spelling a list names: its kind is that of the place it really is (another manager's
-    /// folder, then another bin folder), else its own (`MANAGERS`, a bin location, `FILES`, else a
-    /// tree).
+    /// A spelling a list names: a manager's own folder keeps its kind (another location that is
+    /// an alias of it does not change it); any other spelling's kind is that of the place it
+    /// really is (another manager's folder, then another bin folder), else its own (a bin
+    /// location, `FILES`, else a tree).
     fn top(&mut self, home: &Path, s: &str, locs: &[Loc]) {
         let s = trimmed(s);
         let Some(r) = self.find(home, s) else {
@@ -461,12 +462,15 @@ impl Places {
                 .find(|l| l.spelling != s && l.real == r && want(l.kind))
                 .map(|l| l.kind)
         };
-        let kind = other(|k| matches!(k, Kind::Manager(_)))
+        let own = MANAGERS
+            .iter()
+            .position(|(e, _)| spelled(e) == s)
+            .map(Kind::Manager);
+        let kind = own
+            .or_else(|| other(|k| matches!(k, Kind::Manager(_))))
             .or_else(|| other(|k| k == Kind::Bin))
             .unwrap_or_else(|| {
-                if let Some(i) = MANAGERS.iter().position(|(e, _)| spelled(e) == s) {
-                    Kind::Manager(i)
-                } else if locs.iter().any(|l| l.spelling == s && l.kind == Kind::Bin) {
+                if locs.iter().any(|l| l.spelling == s && l.kind == Kind::Bin) {
                     Kind::Bin
                 } else if FILES.iter().any(|f| spelled(f) == s) {
                     Kind::File
