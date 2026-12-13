@@ -512,6 +512,14 @@ fn a_worker_and_the_curator_may_send_to_the_secretary_only() {
 #[test]
 fn send_from_a_process_that_cannot_read_the_database_still_stores_the_message() {
     let org = Org::start();
+    // The door answers before makibad's start is over, and the start opens state.db again: a mode
+    // changed under it ends makibad (Issue 2112). The loop writes this mark after the last of
+    // those opens. The cap only stops a hang.
+    let until = Instant::now() + Duration::from_secs(60);
+    while org.count("SELECT COUNT(*) FROM dispatcher WHERE subscribed = 1", []) == 0 {
+        assert!(Instant::now() < until, "watchdog: makibad never subscribed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let db = org.db_path();
     let before = std::fs::metadata(&db).unwrap().permissions();
     std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -527,8 +535,9 @@ fn send_from_a_process_that_cannot_read_the_database_still_stores_the_message() 
     );
     assert!(
         out.status.success(),
-        "makiba send failed: {}",
-        String::from_utf8_lossy(&out.stderr)
+        "makiba send failed: {}\nmakibad: {}",
+        String::from_utf8_lossy(&out.stderr),
+        std::fs::read_to_string(org.root.join("makibad.stderr")).unwrap_or_default()
     );
     assert_eq!(
         org.count(
