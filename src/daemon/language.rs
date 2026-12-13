@@ -141,8 +141,9 @@ pub fn read_language(c: &Connection) -> rusqlite::Result<String> {
 }
 
 /// Whether the plain words of a pending entry made at `created_at` are in another language than
-/// the person reads now (Issue 2122). Words recorded without their language are taken to be of the
-/// conversation language in force when the entry was made.
+/// the person reads now (Issue 2122). Words recorded without their language may have been written
+/// at any time since the entry was made: they are stale unless the conversation language has been
+/// the one read now all that time.
 pub fn stale_plain(
     c: &Connection,
     context: &PendingContext,
@@ -151,23 +152,32 @@ pub fn stale_plain(
     if context.plain().is_none() {
         return Ok(false);
     }
-    let written = match context.plain_language() {
-        Some(l) => l.to_string(),
-        None => c
-            .query_row(
-                "SELECT json_extract(payload_json, '$.value') FROM events
-                 WHERE kind = 'config_set' AND json_extract(payload_json, '$.project') = ''
-                   AND json_extract(payload_json, '$.key') = 'conversation_language'
-                   AND occurred_at <= ?1
-                 ORDER BY id DESC LIMIT 1",
-                [created_at],
-                |r| r.get(0),
-            )
-            .optional()?
-            .or_else(environment_language)
-            .unwrap_or_else(|| "en".into()),
-    };
-    Ok(written != read_language(c)?)
+    let read = read_language(c)?;
+    if let Some(written) = context.plain_language() {
+        return Ok(written != read);
+    }
+    let at_creation: String = c
+        .query_row(
+            "SELECT json_extract(payload_json, '$.value') FROM events
+             WHERE kind = 'config_set' AND json_extract(payload_json, '$.project') = ''
+               AND json_extract(payload_json, '$.key') = 'conversation_language'
+               AND occurred_at <= ?1
+             ORDER BY id DESC LIMIT 1",
+            [created_at],
+            |r| r.get(0),
+        )
+        .optional()?
+        .or_else(environment_language)
+        .unwrap_or_else(|| "en".into());
+    let changed: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events
+           WHERE kind = 'config_set' AND json_extract(payload_json, '$.project') = ''
+             AND json_extract(payload_json, '$.key') = 'conversation_language'
+             AND occurred_at > ?1 AND json_extract(payload_json, '$.value') <> ?2)",
+        [created_at, &read],
+        |r| r.get(0),
+    )?;
+    Ok(changed || at_creation != read)
 }
 
 /// The open and escalated questions whose plain words are stale ([`stale_plain`]), each with its
