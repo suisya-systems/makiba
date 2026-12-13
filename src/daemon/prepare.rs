@@ -963,22 +963,24 @@ impl Prepare {
                 }
             }
         }
-        let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
-        let settings: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
-        let deny: Vec<String> = settings["sandbox"]["filesystem"]["denyRead"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect();
         let mount = Path::new(read_scope::MOUNT_ROOT);
-        let tools = if role == Role::Curator {
-            read_scope::tools(&home)
+        // Issue 2100: the targets of tool entries refused by a credential name are closed.
+        let reach = if role == Role::Curator {
+            let reach = read_scope::tool_reach(&home);
+            for (spelling, why) in &reach.left {
+                eprintln!("makibad: read scope: {spelling} left out: {why}");
+            }
+            reach
         } else {
             self.project_tools(w, l, workplace, &home)?
         };
-        let scope = read_scope::allowed(&own, &tools, &deny, &home, mount);
+        let scope = read_scope::write(file, &home, mount, &own, &reach)?;
+        for closed in &reach.closed {
+            eprintln!(
+                "makibad: read scope: {} closed: a tool entry refused by a credential name leads there",
+                closed.display()
+            );
+        }
         for (entry, met) in &scope.left {
             eprintln!(
                 "makibad: read scope: {} left out: it would reopen {}",
@@ -986,8 +988,7 @@ impl Prepare {
                 met.display()
             );
         }
-        let home = crate::hooks::worker_boundary::resolve(&home);
-        agents::set_read_scope(file, &home, mount, &scope.kept).map_err(|e| e.to_string())
+        Ok(())
     }
 
     /// Issue 1996: a worker launch's tool places under `home` (`read_scope::reads`): `ALWAYS`, the
@@ -1000,7 +1001,7 @@ impl Prepare {
         l: &Launch,
         workplace: &Path,
         home: &Path,
-    ) -> std::result::Result<Vec<PathBuf>, String> {
+    ) -> std::result::Result<crate::agents::read_scope::Reach, String> {
         use crate::agents::read_scope;
         let mut groups: Vec<&'static str> = Vec::new();
         if let Some(task) = l.task.as_deref().filter(|_| l.kind != "document") {
@@ -1016,11 +1017,11 @@ impl Prepare {
             }
         }
         let listed = super::project::reads_of(w.conn(), &l.project).map_err(|e| e.to_string())?;
-        let (kept, left) = read_scope::reads(home, &groups, &listed);
-        for (spelling, why) in &left {
+        let reach = read_scope::worker_reach(home, &groups, &listed);
+        for (spelling, why) in &reach.left {
             eprintln!("makibad: read scope: {spelling} left out: {why}");
         }
-        Ok(kept)
+        Ok(reach)
     }
 
     /// Issue 2011: name in the secretary's settings at `file` what its reading tools may read

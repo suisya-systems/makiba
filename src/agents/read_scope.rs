@@ -162,13 +162,29 @@ pub fn expand(spelling: &str, home: &Path, base: &Path) -> PathBuf {
 /// link points outside the `TOOLS` entries reads nothing there until it is granted explicitly
 /// (Issue 1996).
 pub fn tools(home: &Path) -> Vec<PathBuf> {
+    tool_reach(home).kept
+}
+
+/// What a launch's tool spellings reach (Issue 2100): the paths reopened, the spellings left out
+/// with why, and the resolved targets of those left out because a part of their name can hold a
+/// credential, which `write` closes as `denyRead` entries.
+#[derive(Debug, Default)]
+pub struct Reach {
+    pub kept: Vec<PathBuf>,
+    pub left: Vec<(String, String)>,
+    pub closed: Vec<PathBuf>,
+}
+
+/// The curator's reach: every `TOOLS` entry present under `home`, as `tools` reopens them, with
+/// what is left out and closed.
+pub fn tool_reach(home: &Path) -> Reach {
     let home = resolve(home);
     let locs = locations(&home);
     let mut out = Places::default();
     for t in TOOLS {
         out.top(&home, &spelled(t), &locs);
     }
-    out.kept
+    out.reach()
 }
 
 /// What a tool location is (Issue 2044): a manager's folder, reopened as its parts (`MANAGERS`);
@@ -322,20 +338,25 @@ fn trimmed(s: &str) -> &str {
     }
 }
 
+/// What `concrete` finds: the spellings a manager pattern names, those left out with why, and the
+/// resolved paths of the children left out because their name can hold a credential (Issue 2100).
+#[derive(Default)]
+struct Concrete(Vec<String>, Vec<(String, String)>, Vec<PathBuf>);
+
 /// The spellings the manager pattern `pattern` names under the spelling `s`, with each child of a
-/// `*` part left out (and why) when its name is no plain name or can hold a credential, or when
-/// its folder cannot be listed.
-fn concrete(home: &Path, s: &str, pattern: &str) -> (Vec<String>, Vec<(String, String)>) {
+/// `*` part left out (and why) when its name is no plain name or can hold a credential (its
+/// resolved path then closed), or when its folder cannot be listed.
+fn concrete(home: &Path, s: &str, pattern: &str) -> Concrete {
     let join = |a: &str, b: &str| match b {
         "" | "." => a.to_string(),
         b => format!("{a}/{b}"),
     };
     let Some((pre, post)) = pattern.split_once('*') else {
-        return (vec![join(s, pattern)], vec![]);
+        return Concrete(vec![join(s, pattern)], vec![], vec![]);
     };
     let dir = join(s, pre.trim_end_matches('/'));
     let post = post.trim_start_matches('/');
-    let mut out = (vec![], vec![]);
+    let mut out = Concrete::default();
     let Some(path) = path_of(home, &dir) else {
         return out;
     };
@@ -363,7 +384,8 @@ fn concrete(home: &Path, s: &str, pattern: &str) -> (Vec<String>, Vec<(String, S
             Some(n) if plain(n) && !credential_named(&name) => {
                 out.0.push(join(&join(&dir, n), post))
             }
-            Some(_) if credential_named(&name) => {
+            _ if credential_named(&name) => {
+                out.2.push(resolve(&path.join(&name)));
                 out.1.push((shown, "its name can hold a credential".into()))
             }
             _ => out.1.push((shown, "its name is no plain name".into())),
@@ -396,6 +418,7 @@ fn locations(home: &Path) -> Vec<Loc> {
         });
         for (pattern, _) in parts.iter().filter(|(_, k)| *k == Kind::Bin) {
             for sp in concrete(home, &s, pattern).0 {
+                // What it closes is closed where the manager is reopened (`Places::as_kind`).
                 if let Some(real) = present(home, &sp) {
                     locs.push(Loc {
                         spelling: sp,
@@ -419,11 +442,13 @@ fn locations(home: &Path) -> Vec<Loc> {
     locs
 }
 
-/// The paths a launch reopens for tool spellings, and those left out with why.
+/// The paths a launch reopens for tool spellings, those left out with why, and the resolved
+/// targets of those left out by a credential name (Issue 2100).
 #[derive(Default)]
 struct Places {
     kept: Vec<PathBuf>,
     left: Vec<(String, String)>,
+    closed: Vec<PathBuf>,
 }
 
 impl Places {
@@ -433,10 +458,31 @@ impl Places {
         }
     }
 
+    /// Close the resolved path `p`, whatever its form (`write` judges whether it can be written).
+    fn close(&mut self, p: PathBuf) {
+        if !self.closed.contains(&p) {
+            self.closed.push(p);
+        }
+    }
+
+    fn reach(self) -> Reach {
+        Reach {
+            kept: self.kept,
+            left: self.left,
+            closed: self.closed,
+        }
+    }
+
     /// The spelling `s` as the place `crossing` and `present` find, or `None` (left out, or
-    /// nothing there).
+    /// nothing there). One `crossing` refuses by a credential name closes what is there (Issue
+    /// 2100); a refusal for another reason is a deny already.
     fn find(&mut self, home: &Path, s: &str) -> Option<PathBuf> {
         if let Some(why) = crossing(s, home) {
+            if credential_part(s, home).is_some()
+                && let Some(r) = present(home, s)
+            {
+                self.close(r);
+            }
             self.left.push((s.to_string(), why));
             return None;
         }
@@ -492,8 +538,11 @@ impl Places {
         match kind {
             Kind::Manager(i) => {
                 for (pattern, kind) in MANAGERS[i].1 {
-                    let (spellings, left) = concrete(home, s, pattern);
+                    let Concrete(spellings, left, closed) = concrete(home, s, pattern);
                     self.left.extend(left);
+                    for c in closed {
+                        self.close(c);
+                    }
                     for sp in spellings {
                         self.part(home, &sp, *kind, locs);
                     }
@@ -558,6 +607,7 @@ impl Places {
         for (name, t) in children {
             let shown = format!("{s}/{}", name.to_string_lossy());
             let why = if credential_named(&name) {
+                self.close(resolve(&r.join(&name)));
                 "its name can hold a credential"
             } else if !t.is_file() {
                 "a split bin folder reopens only its plain files"
@@ -618,6 +668,9 @@ pub fn crossing(spelling: &str, home: &Path) -> Option<String> {
     if spelling != "~" && !spelling.starts_with("~/") && !Path::new(spelling).is_absolute() {
         return Some(format!("{spelling} is neither absolute nor under ~/"));
     }
+    if let Some(n) = credential_part(spelling, home) {
+        return Some(format!("{spelling}: {n} can hold a credential"));
+    }
     let home = resolve(home);
     let raw = if spelling == "~" {
         home.clone()
@@ -627,22 +680,6 @@ pub fn crossing(spelling: &str, home: &Path) -> Option<String> {
         PathBuf::from(spelling)
     };
     let real = resolve(&raw);
-    // Below home, only the parts after it: the home folder's own name is the account's.
-    let named = |p: &Path| {
-        p.strip_prefix(&home)
-            .unwrap_or(p)
-            .components()
-            .find_map(|c| {
-                let n = c.as_os_str().to_string_lossy();
-                (CREDENTIAL_NAMES.contains(&n.as_ref())
-                    || n.starts_with(".yarnrc")
-                    || n.starts_with("credentials"))
-                .then(|| n.into_owned())
-            })
-    };
-    if let Some(n) = named(&raw).or_else(|| named(&real)) {
-        return Some(format!("{spelling}: {n} can hold a credential"));
-    }
     let (_, files) = crate::daemon::prepare::credentials();
     let lines = crate::agents::PRIVATE_PLACES
         .iter()
@@ -659,6 +696,37 @@ pub fn crossing(spelling: &str, home: &Path) -> Option<String> {
         }
     }
     None
+}
+
+/// The part of `spelling` (`~`, `~/x` in `home`, or absolute), as spelled or with its links
+/// resolved, that is a credential name (`CREDENTIAL_NAMES`, or one starting `.yarnrc` or
+/// `credentials`), or `None`. Below home only the parts after it count: the home folder's own name
+/// is the account's. `crossing` refuses by it first; `Places` closes what it refuses (Issue 2100).
+fn credential_part(spelling: &str, home: &Path) -> Option<String> {
+    let home = resolve(home);
+    let raw = if spelling == "~" {
+        home.clone()
+    } else if let Some(rest) = spelling.strip_prefix("~/") {
+        home.join(rest)
+    } else if Path::new(spelling).is_absolute() {
+        PathBuf::from(spelling)
+    } else {
+        return None;
+    };
+    let real = resolve(&raw);
+    let named = |p: &Path| {
+        p.strip_prefix(&home)
+            .unwrap_or(p)
+            .components()
+            .find_map(|c| {
+                let n = c.as_os_str().to_string_lossy();
+                (CREDENTIAL_NAMES.contains(&n.as_ref())
+                    || n.starts_with(".yarnrc")
+                    || n.starts_with("credentials"))
+                .then(|| n.into_owned())
+            })
+    };
+    named(&raw).or_else(|| named(&real))
 }
 
 /// Why the person's named read path `spelling` cannot be granted (Issue 2101), or `None`:
@@ -706,6 +774,12 @@ pub fn reads(
     groups: &[&str],
     listed: &[String],
 ) -> (Vec<PathBuf>, Vec<(String, String)>) {
+    let reach = worker_reach(home, groups, listed);
+    (reach.kept, reach.left)
+}
+
+/// A worker launch's reach (Issue 2100): what `reads` reopens and leaves out, and what it closes.
+pub fn worker_reach(home: &Path, groups: &[&str], listed: &[String]) -> Reach {
     let home = resolve(home);
     let mut spellings: Vec<String> = ALWAYS.iter().map(|e| spelled(e)).collect();
     let mut left = Vec::new();
@@ -718,13 +792,75 @@ pub fn reads(
     spellings.extend(listed.iter().cloned());
     let locs = locations(&home);
     let mut out = Places {
-        kept: Vec::new(),
         left,
+        ..Places::default()
     };
     for s in spellings {
         out.top(&home, &s, &locs);
     }
-    (out.kept, out.left)
+    out.reach()
+}
+
+/// Write the read scope of a worker's or the curator's launch into its settings file `file`
+/// (Issue 2100): the targets `reach` closes become `denyRead` entries, given to `allowed` with the
+/// file's own `denyRead` before it keeps the own places `own` and the tool places of `reach` (an
+/// entry that is, holds or lies inside a closed target is left out), then home and `mount_root`
+/// are denied and what `allowed` kept becomes `allowRead` (`agents::set_read_scope`).
+///
+/// A closed target no literal specific deny can close refuses the launch, the file left as it
+/// was: one that is not UTF-8 or holds a character the sandbox reads as a pattern; one that is or
+/// holds home or `mount_root` (both read as the broad denies, never as specific ones) or `/`; one
+/// that is, holds or lies inside an own place.
+pub fn write(
+    file: &Path,
+    home: &Path,
+    mount_root: &Path,
+    own: &[PathBuf],
+    reach: &Reach,
+) -> Result<Scope, String> {
+    let home = resolve(home);
+    let mount = resolve(mount_root);
+    let own_real: Vec<PathBuf> = own.iter().map(|o| resolve(o)).collect();
+    for c in &reach.closed {
+        let why = match c.to_str() {
+            None => Some("it is not UTF-8"),
+            Some(t) if !plain(t) => Some("the sandbox would read it as a pattern"),
+            Some(_) if home.starts_with(c) || mount.starts_with(c) => Some(
+                "it is or holds the home folder or the mount root, which are denied only whole",
+            ),
+            Some(_) => own_real
+                .iter()
+                .any(|o| o.starts_with(c) || c.starts_with(o))
+                .then_some("it is, holds or lies inside one of the launch's own places"),
+        };
+        if let Some(why) = why {
+            return Err(format!(
+                "a tool entry refused by a credential name leads to {}, which no read deny can close: {why}; remove that link",
+                c.display()
+            ));
+        }
+    }
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let settings: Value =
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+    let mut deny: Vec<String> = settings["sandbox"]["filesystem"]["denyRead"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+    let closed: Vec<String> = reach
+        .closed
+        .iter()
+        .map(|c| c.display().to_string())
+        .collect();
+    deny.extend(closed.iter().cloned());
+    let scope = allowed(own, &reach.kept, &deny, &home, mount_root);
+    // The denies first: a write cut short after them leaves the launch reading less, not more.
+    super::add_read_denies(file, &closed).map_err(|e| format!("{}: {e}", file.display()))?;
+    super::set_read_scope(file, &home, mount_root, &scope.kept)
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(scope)
 }
 
 /// What `allowed` keeps and what it leaves out, each with the deny it would reopen.
