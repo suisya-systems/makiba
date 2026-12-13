@@ -74,7 +74,13 @@ fn world() -> &'static World {
         ] {
             std::fs::create_dir_all(home.join(d)).unwrap();
         }
-        for f in [".gitconfig", ".npmrc", ".ssh/id_ed25519"] {
+        for f in [
+            ".gitconfig",
+            ".npmrc",
+            ".ssh/id_ed25519",
+            ".nvm/nvm.sh",
+            ".rustup/settings.toml",
+        ] {
             std::fs::write(home.join(f), "x").unwrap();
         }
         std::os::unix::fs::symlink(home.join(".ssh"), home.join(".cache/deno")).unwrap();
@@ -598,8 +604,8 @@ fn a_launch_reads_its_projects_tools_and_not_another_projects() {
         )
     });
 
-    let node = [home.join(".nvm"), home.join(".npm")];
-    let rust = [home.join(".cargo/bin"), home.join(".rustup")];
+    let node = [home.join(".nvm/nvm.sh"), home.join(".npm")];
+    let rust = [home.join(".cargo/bin"), home.join(".rustup/settings.toml")];
     let always = home.join(".gitconfig");
     let holds = |allow: &[PathBuf], p: &Path| allow.iter().any(|a| p.starts_with(a));
 
@@ -621,7 +627,10 @@ fn a_launch_reads_its_projects_tools_and_not_another_projects() {
         assert!(!holds(&r, n), "tr holds {}: {r:?}", n.display());
     }
     // The forged list: only ~/.nvm of it.
-    assert!(holds(&s, &home.join(".nvm")), "ts lacks ~/.nvm: {s:?}");
+    assert!(
+        holds(&s, &home.join(".nvm/nvm.sh")),
+        "ts lacks ~/.nvm/nvm.sh: {s:?}"
+    );
     for not in [
         home.join(".ssh"),
         home.join(".npmrc"),
