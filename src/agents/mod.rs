@@ -653,6 +653,25 @@ pub fn set_read_scope(
     write_settings(path, &settings, written_on(path, &text))
 }
 
+/// Add each of `denies` to the `denyRead` list of the settings file at `path`, written by
+/// `write_task_settings`, when it is not there yet (Issue 2100: the targets of tool entries
+/// refused by a credential name, `read_scope::write`).
+pub fn add_read_denies(path: &Path, denies: &[String]) -> io::Result<()> {
+    let text = std::fs::read_to_string(path)?;
+    let mut settings: serde_json::Value = serde_json::from_str(&text).map_err(io::Error::other)?;
+    let fs = &mut settings["sandbox"]["filesystem"];
+    if !fs["denyRead"].is_array() {
+        fs["denyRead"] = serde_json::json!([]);
+    }
+    let deny = fs["denyRead"].as_array_mut().expect("an array");
+    for d in denies {
+        if !deny.iter().any(|v| v.as_str() == Some(d)) {
+            deny.push(d.as_str().into());
+        }
+    }
+    write_settings(path, &settings, written_on(path, &text))
+}
+
 /// Set the variable `var` to `value` in the `env` of the settings file at `path`, written by
 /// `write_task_settings` (Issue 1440).
 pub fn set_env(path: &Path, var: &str, value: &str) -> io::Result<()> {
