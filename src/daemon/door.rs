@@ -5683,6 +5683,28 @@ fn report_saving(
                 .query_row("SELECT coalesce(max(id), 0) FROM pending", [], |r| r.get(0))
                 .map_err(internal)?;
             payload["pending_max"] = json!(max);
+            // Issue 2057: the entry of this stop (added after its first blocked report) that
+            // waits for its answer now. Recorded here: a withdrawal leaves no time to read later.
+            let entry: Option<i64> = w
+                .conn()
+                .query_row(
+                    "SELECT max(p.id) FROM pending p, runs r
+                     WHERE r.task_id = ?1 AND p.run_id = r.id
+                       AND p.status IN ('open','escalated')
+                       AND p.id > (
+                         SELECT min(json_extract(e.payload_json, '$.pending_max')) FROM events e
+                         WHERE e.run_id = r.id AND e.kind = 'worker_reported'
+                           AND e.id > coalesce((
+                                 SELECT max(o.id) FROM events o
+                                 WHERE o.run_id = r.id AND o.kind = 'worker_reported'
+                                   AND json_extract(o.payload_json, '$.state') != 'blocked'), 0))",
+                    [task],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if let Some(id) = entry {
+                payload["stop_entry"] = json!(id);
+            }
         }
         // Issue 2043: what makibad did with the refused read; `duties` reads it.
         if let Some((_, outcome)) = &refused_read {
