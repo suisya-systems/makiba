@@ -9,7 +9,9 @@
 //! - the clone `<repos>/<slug>` of each registered project whose status is `active`, read from
 //!   state.db at each call;
 //! - each path the person named in the setting `PATHS_KEY`, read from state.db at each call:
-//!   `config` is the person's verb alone, so the secretary cannot name one itself;
+//!   `config` is the person's verb alone, so the secretary cannot name one itself; a named path
+//!   with a credential-named part, or in a place no read list reaches, is left out (`checked`,
+//!   Issue 2101);
 //! - the folder of this conversation (`transcript_path` of the payload, without `.jsonl`), where
 //!   Claude Code keeps a tool output too large to show.
 //!
@@ -119,9 +121,26 @@ pub fn named(value: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The clones of the active projects and the paths the person named, from the state.db at `db`;
-/// none of either when it cannot be read.
-fn recorded(db: &Path, repos: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+/// The named paths `paths` the secretary may be granted, and those left out with why (Issue
+/// 2101): a path `read_scope::granted_crossing` refuses, for a credential-named part or a place no
+/// read list reaches, is left out; `home` stands for `~`. Its Bash sandbox and its file tools both
+/// read the named paths through this.
+pub fn checked(paths: &[PathBuf], home: &Path) -> (Vec<PathBuf>, Vec<(String, String)>) {
+    let mut kept = Vec::new();
+    let mut left = Vec::new();
+    for p in paths {
+        let shown = p.to_string_lossy().into_owned();
+        match read_scope::granted_crossing(&shown, home) {
+            Some(why) => left.push((shown, why)),
+            None => kept.push(p.clone()),
+        }
+    }
+    (kept, left)
+}
+
+/// The clones of the active projects and the paths the person named that `checked` keeps (`home`
+/// for `~`), from the state.db at `db`; none of either when it cannot be read.
+fn recorded(db: &Path, repos: &Path, home: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let Ok(conn) =
         rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
     else {
@@ -149,7 +168,7 @@ fn recorded(db: &Path, repos: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let paths = crate::daemon::language::get(&conn, "", PATHS_KEY)
         .ok()
         .flatten()
-        .map(|v| named(&v))
+        .map(|v| checked(&named(&v), home).0)
         .unwrap_or_default();
     (clones, paths)
 }
@@ -198,7 +217,7 @@ pub fn file_tool(tool: &str, payload: &Value) -> Result<(), Refusal> {
     .map(PathBuf::from)
     .collect();
     allow.extend(scope.places.iter().cloned());
-    let (clones, paths) = recorded(&scope.state_db, &scope.repos);
+    let (clones, paths) = recorded(&scope.state_db, &scope.repos, Path::new(&home));
     allow.extend(clones);
     allow.extend(paths);
     allow.extend(conversation(payload));

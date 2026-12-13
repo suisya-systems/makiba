@@ -661,6 +661,31 @@ pub fn crossing(spelling: &str, home: &Path) -> Option<String> {
     None
 }
 
+/// Why the person's named read path `spelling` cannot be granted (Issue 2101), or `None`:
+/// `crossing` refuses it, or a part of it (as spelled or resolved; below home only the parts after
+/// home) is a name `credential_named` gives, which adds the folders `.ssh`, `.aws` and `.docker`
+/// to `crossing`'s names.
+pub fn granted_crossing(spelling: &str, home: &Path) -> Option<String> {
+    if let Some(why) = crossing(spelling, home) {
+        return Some(why);
+    }
+    let home = resolve(home);
+    // `crossing` refused every spelling that is neither absolute nor `~/`.
+    let raw = path_of(&home, spelling)?;
+    let real = resolve(&raw);
+    let part = |p: &Path| {
+        p.strip_prefix(&home)
+            .unwrap_or(p)
+            .components()
+            .map(|c| c.as_os_str())
+            .find(|n| credential_named(n))
+            .map(|n| n.to_string_lossy().into_owned())
+    };
+    part(&raw)
+        .or_else(|| part(&real))
+        .map(|n| format!("{spelling}: {n} can hold a credential"))
+}
+
 /// `spelling` (`~/x` in `home`, or absolute), resolved, when something is there; `None` when
 /// nothing is, or for any other spelling. Every reader of a tool place goes through it.
 pub fn present(home: &Path, spelling: &str) -> Option<PathBuf> {
