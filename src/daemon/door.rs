@@ -15954,7 +15954,7 @@ fn tool(v: Verb) -> Value {
             &["to", "text"],
         ),
         Verb::Report => (
-            "Report on a task to the secretary: start, done or blocked, with text. A worker's done may pass note with note_topic (its lesson note) and lessons (its Lessons: line), which makibad saves, and nothing_open true (no follow-up proposed on this task and nothing left to decide or do): makibad then closes the task once it lands. A worker's blocked report may pass refused_read: the one path its sandbox or the hook worker-boundary refused to read that the task needs; makibad records it, refuses a path no read list reaches, and otherwise puts it to the person, whose yes alone adds it to the project's read list and relaunches the worker with it.",
+            "Report on a task to the secretary: start, done or blocked, with text. A worker's done may pass note with note_topic (its lesson note) and lessons (its Lessons: line), which makibad saves, and nothing_open true (no follow-up proposed on this task and nothing left to decide or do): makibad then closes the task once it lands. A worker's blocked report may pass refused_read: the one path its sandbox or the hook worker-boundary refused to read that the task needs; makibad records it, refuses a path no read list reaches, adds by itself the build-tool place that holds it (a place of the fixed tool table) and relaunches the worker with it, and otherwise puts it to the person, whose yes alone adds it to the project's read list and relaunches the worker with it.",
             Map::from_iter([
                 (
                     "state".into(),
