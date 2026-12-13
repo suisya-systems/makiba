@@ -309,8 +309,9 @@ fn credential_named(name: &std::ffi::OsStr) -> bool {
 }
 
 /// Whether the sandbox reads `text`, in a read list, as the path it spells: no character it reads
-/// as a pattern (`* ? [ ] { } \`) and no control character.
-fn plain(text: &str) -> bool {
+/// as a pattern (`* ? [ ] { } \`) and no control character. The one owner of those characters
+/// for every writer of a read list (Issue 2117: the secretary's launch and `read_extend` ask it).
+pub fn plain(text: &str) -> bool {
     !text.contains(['*', '?', '[', ']', '{', '}', '\\']) && !text.chars().any(char::is_control)
 }
 

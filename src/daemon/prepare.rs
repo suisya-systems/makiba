@@ -126,9 +126,6 @@ fn make_tmp_dir(settings: &Path, id: i64) -> std::result::Result<PathBuf, String
     Ok(dir)
 }
 
-/// The characters Claude Code's sandbox reads as a pattern in a path entry (Issue 2032).
-const WILD: [char; 4] = ['*', '?', '[', ']'];
-
 /// The GitHub CLI's configuration folder, as gh finds it: `GH_CONFIG_DIR` when non-empty, else
 /// `$XDG_CONFIG_HOME/gh` when that is non-empty, else `<home>/.config/gh` (Issue 2032).
 fn gh_config_dir(home: &Path) -> PathBuf {
@@ -1215,7 +1212,8 @@ impl Prepare {
     /// folder; the build tools; and the paths the person named (`named`). A named path is a grant,
     /// not one of makiba's places: it is left out under `/mnt` as a tool is, and when it has a
     /// credential-named part or lies in a place no read list reaches (`secretary_reads::checked`,
-    /// Issue 2101). Every entry that holds a character the sandbox reads as a pattern is left out,
+    /// Issue 2101). Every entry that holds a character the sandbox reads as a pattern
+    /// (`read_scope::plain`, Issue 2117), as spelled or resolved, is left out,
     /// since `read_scope::allowed` compares paths literally. Each entry left out is printed.
     /// Issue 2107: the build tools are `reach` (`read_scope::tool_reach`), written by
     /// `read_scope::write` as a worker's are: the targets it closes become `denyRead` entries
@@ -1275,8 +1273,10 @@ impl Prepare {
         // Build tools and named paths: neither may lie under `/mnt`.
         let mut others = reach.kept;
         others.extend(named);
+        // Issue 2117: the characters are `read_scope::plain`'s (`* ? [ ] { } \`, control ones).
         let wild = |p: &Path| {
-            p.to_string_lossy().contains(WILD) || resolve(p).to_string_lossy().contains(WILD)
+            !read_scope::plain(&p.to_string_lossy())
+                || !read_scope::plain(&resolve(p).to_string_lossy())
         };
         let (own, own_wild): (Vec<PathBuf>, Vec<PathBuf>) = own.into_iter().partition(|p| !wild(p));
         let (others, others_wild): (Vec<PathBuf>, Vec<PathBuf>) =
