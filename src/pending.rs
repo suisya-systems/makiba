@@ -60,11 +60,18 @@ impl PendingContext {
         "text",
         "text_sum",
         "to",
+        "transfer",
         "unavailable",
         "warning_parts",
         "warnings",
         "why",
     ];
+
+    /// What a transfer's entry asks to copy (Issue 2139): `task`, `name`, `size`, `sha256`,
+    /// `reason`, `launch`, `worktree`, as `daemon::transfer::ask` wrote them.
+    pub fn transfer(&self) -> Option<&Value> {
+        Some(&self.0["transfer"]).filter(|t| t.is_object())
+    }
 
     /// `text` parsed, or the error of an unreadable text.
     pub fn parse(text: &str) -> Result<PendingContext, serde_json::Error> {
@@ -130,8 +137,8 @@ impl PendingContext {
     /// What the views need to word, in the person's language, a question `makibad` or `makiba up`
     /// wrote itself (Issue 1533): `fixed`, the case of its words (`own.<case>.<part>` of the
     /// wording files) and what fills them (`n`, `pr`, `id`, the entry's own id, which the context
-    /// does not hold, and `path` and `project` of a read-path question); `tests`, the existing
-    /// tests a yes lets in; and `shown`, the other lines a
+    /// does not hold, `path` and `project` of a read-path question, and `task`, `name` and `size`
+    /// of a transfer); `tests`, the existing tests a yes lets in; and `shown`, the other lines a
     /// yes is about, which stay in view. `None` for any other entry, and for one that lacks what
     /// its words need: it is shown as it was asked. `pending add` and `pending escalate` write
     /// neither `by` nor `key`, so an agent's question is never one.
@@ -186,7 +193,18 @@ impl PendingContext {
             fixed["path"] = self.str("read_path")?.into();
             fixed["project"] = self.str("project")?.into();
         }
-        Some(serde_json::json!({"fixed": fixed, "tests": tests, "shown": shown}))
+        // Issue 2139: what a transfer copies, and to which task.
+        if case == "transfer" {
+            let t = self.transfer()?;
+            fixed["task"] = serde_json::json!(t["task"].as_str()?);
+            fixed["name"] = serde_json::json!(t["name"].as_str()?);
+            fixed["size"] = serde_json::json!(t["size"].as_u64()?);
+        }
+        Some(serde_json::json!({
+            "fixed": fixed,
+            "tests": tests,
+            "shown": shown,
+        }))
     }
 
     /// `own` of a merge entry (Issue 1552): a hand-merge request, which is never read as a merge
@@ -234,6 +252,8 @@ impl PendingContext {
             "tests" if self.list("helpers").is_some_and(|h| !h.is_empty()) => "test_files",
             "tests" => "tests",
             "decision" if self.0["ahead_issue"].is_i64() => "ahead",
+            // Issue 2139: a file the secretary asks makibad to copy into a run's kept folder.
+            "transfer" => "transfer",
             // Issue 1586: of the secretary, which has no task to hold or end.
             AUTO if self.str("subject") == Some("secretary") && self.0["again"] == true => {
                 "auto_secretary_again"

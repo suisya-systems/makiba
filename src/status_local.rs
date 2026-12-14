@@ -1086,6 +1086,14 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         m.insert("context".into(), context(&parsed, screen));
         // Issue 1754: the hold whose question for the person this entry is; null for any other.
         m.insert("hold".into(), json!(parsed.hold()));
+        // Issue 2139: what a transfer entry asks to copy, in fields of their own; null for any
+        // other entry.
+        let transfer = match parsed.transfer() {
+            Some(t) => json!({"task": t["task"], "name": t["name"], "size": t["size"],
+                              "sha256": t["sha256"]}),
+            None => Value::Null,
+        };
+        m.insert("transfer".into(), transfer);
         // Issue 1529: the question in plain words. Issue 1533: of an entry makibad wrote itself,
         // from the fixed words of its case. Issue 1553: so is an entry made from a screen, a
         // worker's prompt, recognized (kind `prompt`) or not; nothing of its screen goes in.

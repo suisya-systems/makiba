@@ -63,6 +63,7 @@ pub mod snapshot;
 pub mod suite;
 mod tick;
 pub mod tracked_files;
+pub mod transfer;
 pub mod translate;
 mod triage;
 pub mod unasked;
