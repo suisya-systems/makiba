@@ -4,7 +4,8 @@
 //! The pass is driven in this process with a stand-in `gh`, a stand-in boundary that runs what
 //! follows `--`, and a stand-in model program, so no `makibad` runs. That the real boundary hides
 //! files is claimed by the tests of the second reader, whose mount plan the call uses. The sample
-//! words are ASCII: what counts is which text is recorded, not its language.
+//! words are Japanese, written as JSON escapes: only words in the conversation language are
+//! recorded (Issue 2147).
 //!
 //! Nothing here waits for a time: a loop ends on what the pass or a stand-in did, and its limit
 //! is only the watchdog of a hang.
@@ -36,20 +37,27 @@ printf '%s\n' "$@" > "$log/args-$n"
 printf '%s\n' "$input" > "$log/stdin-$n"
 ls -A . > "$log/cwd-$n"
 (cd "$HOME" && find . -type f) > "$log/home-$n"
-title="Own title $n"
+title='\\u984c '"$n"
+summary='\\u8981\\u7d04'
 if [ ! -f "$log/fixed" ]; then
   case "$input" in
     *FAILS*) exit 1 ;;
     *PROSE*) printf '{"is_error":false,"result":"Here is the title"}\n'; exit 0 ;;
-    *LONG*) title=$(printf '%0121d' 0) ;;
+    *LONG*) title='\\u984c'$(printf '%0121d' 0) ;;
+    *ENGLISH*) title='Own title'; summary='Own summary' ;;
+    *HALF*) summary='Own summary' ;;
+    *CYRILLIC*) title='\\u984c \\u043f\\u0440' ;;
   esac
 fi
+case "$input" in
+  *NAMED*) title='makiba \\u984c'; summary='\\u8981\\u7d04 makiba' ;;
+esac
 case "$input" in
   *HOLD*)
     : > "$log/holding"
     while [ ! -f "$log/release" ]; do sleep 0.02; done ;;
 esac
-printf '{"is_error":false,"result":"{\\"title\\":\\"%s\\",\\"summary\\":\\"Own summary\\"}"}\n' "$title"
+printf '{"is_error":false,"result":"{\\"title\\":\\"%s\\",\\"summary\\":\\"%s\\"}"}\n' "$title" "$summary"
 "#;
 
 const GH: &str = r#"#!/bin/sh
@@ -342,8 +350,8 @@ fn every_issue_status_names_gets_words_once_for_the_title_it_is_shown_with() {
                 .eq_ignore_ascii_case("acme/widget"),
             "{p}"
         );
-        assert_eq!(p["title"], format!("Own title {}", p["issue"]), "{p}");
-        assert_eq!(p["summary"], "Own summary", "{p}");
+        assert_eq!(p["title"], format!("\u{984c} {}", p["issue"]), "{p}");
+        assert_eq!(p["summary"], "\u{8981}\u{7d04}", "{p}");
     }
     assert_eq!(org.calls(), 4);
     // Only the body is read from GitHub: the title is the one the person is shown.
@@ -364,7 +372,7 @@ fn every_issue_status_names_gets_words_once_for_the_title_it_is_shown_with() {
         .iter()
         .find(|r| r["issue"] == json!(1))
         .unwrap();
-    assert_eq!(row["title"], "Own title 1", "{row}");
+    assert_eq!(row["title"], "\u{984c} 1", "{row}");
     assert_eq!(row["original"], "English title 1", "{row}");
 }
 
@@ -431,6 +439,38 @@ fn a_failed_call_writes_nothing_holds_no_other_back_and_is_tried_again() {
             (2, "PROSE 2"),
             (3, "LONG 3"),
             (4, "English title 4"),
+        ])
+    );
+}
+
+#[test]
+fn words_not_in_the_conversation_language_are_not_kept_and_are_asked_again() {
+    let org = Org::new();
+    org.scan(
+        &[
+            (1, "ENGLISH 1"),
+            (2, "CYRILLIC 2"),
+            (3, "HALF 3"),
+            (4, "NAMED 4"),
+        ],
+        &[],
+    );
+    let mut t = org.translate();
+    for _ in 0..4 {
+        assert!(org.one(&mut t));
+    }
+    // A Latin name among the Japanese is kept.
+    assert_eq!(org.written_for(), titles(&[(4, "NAMED 4")]));
+    assert_eq!(org.calls(), 4);
+    org.touch("fixed");
+    org.all(&mut t);
+    assert_eq!(
+        org.written_for(),
+        titles(&[
+            (1, "ENGLISH 1"),
+            (2, "CYRILLIC 2"),
+            (3, "HALF 3"),
+            (4, "NAMED 4"),
         ])
     );
 }
