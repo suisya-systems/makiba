@@ -1011,6 +1011,30 @@ impl Door {
             }
             _ => (w, None),
         };
+        // Issue 1971: which of a range's Issues are closed is asked of GitHub at the person's
+        // approval, with the lock released.
+        let check = (v == Verb::Range)
+            .then(|| super::belt::approve_check(&w, role, &args))
+            .flatten();
+        let (w, closed) = match check {
+            Some(check) => {
+                drop(w);
+                let found = super::belt::closed_on_github(
+                    &super::gh::program(),
+                    &check,
+                    &std::sync::atomic::AtomicBool::new(false),
+                    ISSUE_READ_TIMEOUT,
+                );
+                let w = self.writer();
+                if let Some(idem) = idem
+                    && let Some(first) = replay(&w, &actor, idem).map_err(internal)?
+                {
+                    return first;
+                }
+                (w, Some(found))
+            }
+            None => (w, None),
+        };
         if v == Verb::Events {
             // A read that a client repeats: recorded, it would write a row and an event per
             // poll and show the client its own polls (spec section 3). Refusals are recorded above.
@@ -1075,6 +1099,11 @@ impl Door {
         // key, with no transaction open, so the base's waits never hold the write lock. The
         // door's lock stays held: no other request of the door comes between.
         let peeked = (v == Verb::Peek).then(|| peek(&w, &*self.base, &args));
+        // Issue 2096: what the secretary's next launch leaves out of the read paths being set.
+        // It lists folders and resolves links, so it too is read before the transaction.
+        let left_out = (v == Verb::Config)
+            .then(|| read_paths_left_out(&w, &*self.base, &args))
+            .flatten();
         if v == Verb::Answer && matches!(question(&w, &args), Ok(None)) {
             return answer_prompt(&w, &*self.base, &self.reopens, &actor, role, &args, idem);
         }
@@ -1092,9 +1121,13 @@ impl Door {
             Verb::Candidate => candidate(&w, &actor, &args, &mut undo),
             Verb::Goal => goal(&w, &actor, &args, &mut undo),
             Verb::Dispatch => dispatch(&w, &self.agent, &actor, &args, issue.as_ref()),
+            Verb::Range if closed.is_some() => {
+                super::belt::range_checked(&w, &actor, role, &args, closed.as_ref())
+            }
             Verb::Peek => {
                 peeked.unwrap_or_else(|| Err(internal("peek is read by the door's handle")))
             }
+            Verb::Config => config(&w, &actor, &args, left_out),
             _ => run(
                 &w,
                 &self.agent,
@@ -1470,7 +1503,8 @@ fn run(
                 .collect();
             Ok(json!({"messages": messages, "more": b.more}))
         }
-        Verb::Config => config(w, actor, args),
+        // What it names is read before the transaction (Issue 2096): `handle` calls `config`.
+        Verb::Config => Err(internal("config is handled by the door's handle")),
         Verb::Pr => pr(w, args, base_merge),
         Verb::Note => note(w, actor, args),
         Verb::Push => push(w, args),
@@ -2138,9 +2172,8 @@ fn unasked_open(c: &Connection, key: &str) -> Result<bool, DoorError> {
     .map_err(internal)
 }
 
-/// The answer to an add that links the entry `id` to the turn `key` (Issue 2029). The add's
-/// owner mark, which is only ever set, goes on the linked entry.
-fn link(c: &Connection, id: i64, status: &str, key: &str, context: &Value) -> Response {
+/// Puts the owner mark of an add's `context`, which is only ever set, on the entry `id`.
+fn mark_owner(c: &Connection, id: i64, context: &Value) -> Result<(), DoorError> {
     if context["owner"] == true {
         c.execute(
             "UPDATE pending SET context_json = json_set(context_json, '$.owner', json('true'))
@@ -2149,6 +2182,13 @@ fn link(c: &Connection, id: i64, status: &str, key: &str, context: &Value) -> Re
         )
         .map_err(internal)?;
     }
+    Ok(())
+}
+
+/// The answer to an add that links the entry `id` to the turn `key` (Issue 2029). The add's
+/// owner mark goes on the linked entry.
+fn link(c: &Connection, id: i64, status: &str, key: &str, context: &Value) -> Response {
+    mark_owner(c, id, context)?;
     Ok(json!({"id": id, "status": status, "covers": key}))
 }
 
@@ -2217,7 +2257,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                 m.insert("edits_tests".into(), json!(list));
             }
             // Issue 1529: the same question in plain words, in the person's language.
-            if let Some(plain) = plain_arg(args)?
+            if let Some(plain) = written_plain(c, args)?
                 && let Value::Object(m) = &mut context
             {
                 m.insert("plain".into(), plain);
@@ -2261,6 +2301,26 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
             // Issue 2029: with covers of a raised unasked question, an entry that already holds
             // the question is linked to the turn, neither refused nor made a second time.
             let linking = covering(c, role, args)?;
+            // Issues 2122, 2126: plain words added again renew an escalated entry; only the
+            // words and the owner mark change.
+            if let Some(plain) = context.get("plain")
+                && let Some(id) = renewed_escalated(c, task, q)?
+            {
+                // Checked against what the entry holds, not the rounds this call gives: only the
+                // words are kept.
+                rounds_shown(c, Some(id), q, &json!({"plain": plain}))?;
+                c.execute(
+                    "UPDATE pending SET context_json = json_set(context_json, '$.plain', json(?1))
+                     WHERE id = ?2",
+                    params![plain.to_string(), id],
+                )
+                .map_err(internal)?;
+                if let Some(key) = linking {
+                    return link(c, id, "escalated", key, &context);
+                }
+                mark_owner(c, id, &context)?;
+                return Ok(json!({"id": id, "status": "escalated"}));
+            }
             if let Some(key) = linking {
                 let escalated: Option<i64> = c
                     .query_row(
@@ -2279,8 +2339,9 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
             }
             answered_decides(c, task, q)?;
             // The same question of the same task, still open, is that entry (pending_decisions.py
-            // `append`); once escalated, withdrawn or answered, it opens a new one. An entry made
-            // from a screen is never it. The parts given are written into its context (Issue 255).
+            // `append`); once escalated (but for plain words, above), withdrawn or answered, it
+            // opens a new one. An entry made from a screen is never it. The parts given are
+            // written into its context (Issue 255).
             let open: Option<i64> = c
                 .query_row(
                     "SELECT p.id FROM pending p JOIN runs r ON r.id = p.run_id
@@ -2873,6 +2934,79 @@ fn plain_arg(args: &Value) -> Result<Option<Value>, DoorError> {
         )));
     }
     Ok(Some(Value::Object(plain)))
+}
+
+/// [`plain_arg`], with the language the words are written in (Issue 2122). Words that say they are
+/// written in another language than the person reads are refused (Issue 2129); words that say none
+/// are taken as of that one.
+fn written_plain(c: &Connection, args: &Value) -> Result<Option<Value>, DoorError> {
+    let mut plain = plain_arg(args)?;
+    if let Some(Value::Object(m)) = &mut plain {
+        let language = super::language::read_language(c).map_err(internal)?;
+        match &args["plain"]["language"] {
+            Value::Null => {}
+            Value::String(written) if super::language::code(written) == language => {}
+            Value::String(written) => {
+                return Err(refuse(
+                    ErrorKind::Usage,
+                    format!(
+                        "the plain words are written in {written:?}, and the person reads {language:?}"
+                    ),
+                    format!("write them in {language:?} and add them again"),
+                ));
+            }
+            _ => return Err(usage("the argument plain.language is a language code")),
+        }
+        m.insert("language".into(), json!(language));
+    }
+    Ok(plain)
+}
+
+/// The schema of `plain`, as `pending add` and a merge hold take it.
+fn plain_schema() -> Value {
+    let text = json!({"type": "string"});
+    let mut properties =
+        Map::from_iter(crate::pending::PLAIN_PARTS.map(|p| (p.into(), text.clone())));
+    properties.insert(
+        "language".into(),
+        json!({"type": "string", "description": "The code of the language these words are written in, such as ja. It is the conversation language; words in another are refused."}),
+    );
+    let required: Vec<&str> = crate::pending::PLAIN_PARTS
+        .into_iter()
+        .chain(["language"])
+        .collect();
+    json!({"type": "object", "properties": properties, "required": required})
+}
+
+/// The escalated entry of the question `q` of `task` that takes the plain words an add gives:
+/// one whose words are stale (Issue 2122), else the oldest, unless an open entry of the question
+/// waits for them. Staleness alone does not find it (Issue 2126): words are recorded with the
+/// language set when they are added, which may not be the one they are written in.
+fn renewed_escalated(c: &Connection, task: &str, q: &str) -> Result<Option<i64>, DoorError> {
+    let mut st = c
+        .prepare(
+            "SELECT p.id, p.status FROM pending p JOIN runs r ON r.id = p.run_id
+             WHERE r.task_id = ?1 AND p.kind = 'question' AND p.question = ?2
+               AND p.status IN ('open', 'escalated') AND p.prompt_text IS NULL
+             ORDER BY p.id",
+        )
+        .map_err(internal)?;
+    let asking: Vec<(i64, String)> = st
+        .query_map(params![task, q], |r| Ok((r.get(0)?, r.get(1)?)))
+        .and_then(|rows| rows.collect())
+        .map_err(internal)?;
+    let mut escalated = asking
+        .iter()
+        .filter_map(|(id, status)| (status == "escalated").then_some(*id));
+    let stale = super::language::stale_entries(c).map_err(internal)?;
+    if let Some(id) = escalated
+        .clone()
+        .find(|id| stale.iter().any(|(s, _)| s == id))
+    {
+        return Ok(Some(id));
+    }
+    let open = asking.iter().any(|(_, status)| status == "open");
+    Ok(escalated.next().filter(|_| !open))
 }
 
 /// Refuses to escalate an entry made by `add` without its plain words (Issue 1529), while the
@@ -7309,8 +7443,13 @@ fn show(w: &StateWriter, actor: &str, args: &Value) -> Response {
 /// `config` (spec section 12, Issue 48). A set is a `config_set` event in the command's own
 /// transaction. `config` is the person's verb alone, so each set is told to the secretary in the same transaction (Issue
 /// 612); a project's artifact language has its own notice, which says what to do with it.
-fn config(w: &StateWriter, actor: &str, args: &Value) -> Response {
-    let r = config_value(w, actor, args)?;
+/// `left_out` is `read_paths_left_out`'s: it joins the answer, and the notice names its paths
+/// (Issue 2118).
+fn config(w: &StateWriter, actor: &str, args: &Value, left_out: Option<Value>) -> Response {
+    let mut r = config_value(w, actor, args)?;
+    if let Some(left_out) = left_out {
+        r["left_out"] = left_out;
+    }
     let key = r["key"].as_str().unwrap_or_default();
     let own_notice = super::language::kind_of(key).is_some_and(|(_, per_project)| per_project);
     // Nor is a mark of what the person has looked at news for the secretary.
@@ -7326,6 +7465,34 @@ fn config(w: &StateWriter, actor: &str, args: &Value) -> Response {
         let mut body = format!("The person set {key}{of} to {value:?}.");
         if let Some(applies) = r["applies"].as_str() {
             body.push_str(&format!(" It applies {applies}."));
+        }
+        let left: Vec<String> = r["left_out"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l["path"].as_str())
+            .map(|p| format!("{p:?}"))
+            .collect();
+        if !left.is_empty() {
+            body.push_str(&format!(
+                " Its launch leaves these out, so its Bash will not get them: {}.",
+                left.join(", ")
+            ));
+        }
+        // Issue 2122: the plain words written before the change are not shown until they are
+        // added again.
+        if key == "conversation_language" {
+            let stale: Vec<String> = super::language::stale_entries(w.conn())
+                .map_err(internal)?
+                .into_iter()
+                .map(|(id, task)| format!("#{id} (task {task})"))
+                .collect();
+            if !stale.is_empty() {
+                body.push_str(&format!(
+                    " Pending entries {} hold plain words in another language, so the person is shown their English question: add plain again in {value:?} with pending add (the same task and question) for each.",
+                    stale.join(", ")
+                ));
+            }
         }
         person_act(w, None, &body).map_err(internal)?;
     }
@@ -7619,7 +7786,10 @@ fn read_paths(w: &StateWriter, args: &Value) -> Response {
 
 /// `config get|set secretary_read_paths` (Issue 2011): the folders of the person's the secretary
 /// may read, a comma list of absolute paths (`secretary_reads::paths_value`). Stored as
-/// `config_set`; the secretary's hook reads the newest at each read, so it applies at once.
+/// `config_set`; the secretary's hook reads the newest at each read, so its file tools take it at
+/// once. Its Bash's sandbox reads the paths once, at launch (Issue 2064): an added path reaches
+/// Bash at the next launch, and a revoked one renews the secretary at once
+/// (`secretary::renew_for_revocation`), in this transaction.
 /// `config` is the person's verb alone: the secretary never names a path itself.
 fn secretary_read_paths(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {
     let key = crate::hooks::secretary_reads::PATHS_KEY;
@@ -7638,6 +7808,15 @@ fn secretary_read_paths(w: &StateWriter, actor: &str, action: &str, args: &Value
     let value =
         crate::hooks::secretary_reads::paths_value(str_arg(args, "value")?).map_err(usage)?;
     expected(w, "", key, args)?;
+    let old = super::language::get(w.conn(), "", key)
+        .map_err(internal)?
+        .unwrap_or_default();
+    let new = crate::hooks::secretary_reads::named(&value);
+    let revoked: Vec<String> = crate::hooks::secretary_reads::named(&old)
+        .into_iter()
+        .filter(|p| !new.contains(p))
+        .map(|p| p.display().to_string())
+        .collect();
     w.append_event(&NewEvent {
         kind: "config_set",
         actor: Some(actor),
@@ -7645,9 +7824,53 @@ fn secretary_read_paths(w: &StateWriter, actor: &str, action: &str, args: &Value
         ..Default::default()
     })
     .map_err(internal)?;
+    if !revoked.is_empty() {
+        super::secretary::renew_for_revocation(w).map_err(internal)?;
+    }
     let mut v = shown(Some(&value));
-    v["applies"] = json!("at once, to the secretary's next read");
+    v["applies"] = json!(read_paths_applies(!revoked.is_empty()));
+    v["revoked"] = json!(revoked);
     Ok(v)
+}
+
+/// Issue 2096: the `left_out` of a request `args` that sets the secretary's read paths: those its
+/// next launch leaves out of what its Bash may read, each with why, as that launch decides it
+/// (`prepare::secretary_left_out`); `null` when that cannot be told, so the set stands either
+/// way, a revocation too. `None` for any other request, or a value the verb refuses.
+fn read_paths_left_out(w: &StateWriter, base: &dyn Base, args: &Value) -> Option<Value> {
+    use crate::hooks::secretary_reads;
+    let text = |name: &str| args.get(name).and_then(Value::as_str);
+    if text("key") != Some(secretary_reads::PATHS_KEY) || text("action") != Some("set") {
+        return None;
+    }
+    let named = secretary_reads::named(&secretary_reads::paths_value(text("value")?).ok()?);
+    let left = w
+        .opened()
+        .and_then(|db| super::prepare::secretary_left_out(&named, db, &base.worker_denies()));
+    let Some(left) = left else {
+        return Some(Value::Null);
+    };
+    Some(
+        left.into_iter()
+            .map(|l| {
+                let mut record = json!({"path": l.path, "why": l.why, "reason": l.reason});
+                if let Some(entry) = l.entry {
+                    record["entry"] = json!(entry);
+                }
+                record
+            })
+            .collect(),
+    )
+}
+
+/// When a change of `secretary_read_paths` reaches the secretary (Issue 2064): its file tools at
+/// once, its Bash at its next launch, which a revocation begins at once.
+fn read_paths_applies(revoked: bool) -> &'static str {
+    if revoked {
+        "at once to the secretary's Read, Grep and Glob; to its Bash when the secretary is renewed, which this change began: makibad ends the running secretary without waiting for it to be idle, and its Bash may read the revoked paths until then"
+    } else {
+        "at once to the secretary's Read, Grep and Glob; to its Bash at the secretary's next launch (makiba down --secretary and makiba up launch it now)"
+    }
 }
 
 /// `config get|set required_checks --project <slug>` (Issue 621): the checks the project's
@@ -8295,7 +8518,7 @@ fn setup_verb(w: &StateWriter, actor: &str, args: &Value) -> Response {
                 if let Some(p) = project {
                     args["project"] = p.into();
                 }
-                config(w, actor, &args)
+                config(w, actor, &args, None)
             };
             if record["add_owner"] == json!(true) {
                 let had = super::setup::text(&record, "owners_read");
@@ -14296,7 +14519,7 @@ fn merge_hold(
             }
             if let Value::Object(m) = &mut context {
                 m.extend(super::belt::stop_fields(args)?);
-                if let Some(plain) = plain_arg(args)? {
+                if let Some(plain) = written_plain(w.conn(), args)? {
                     m.insert("plain".into(), plain);
                 }
                 match args.get("owner") {
@@ -15975,7 +16198,7 @@ fn tool(v: Verb) -> Value {
             &["to", "text"],
         ),
         Verb::Report => (
-            "Report on a task to the secretary: start, done or blocked, with text. A worker's done may pass note with note_topic (its lesson note) and lessons (its Lessons: line), which makibad saves, and nothing_open true (no follow-up proposed on this task and nothing left to decide or do): makibad then closes the task once it lands. A worker's blocked report may pass refused_read: the one path its sandbox or the hook worker-boundary refused to read that the task needs; makibad records it, refuses a path no read list reaches, and otherwise puts it to the person, whose yes alone adds it to the project's read list and relaunches the worker with it.",
+            "Report on a task to the secretary: start, done or blocked, with text. A worker's done may pass note with note_topic (its lesson note) and lessons (its Lessons: line), which makibad saves, and nothing_open true (no follow-up proposed on this task and nothing left to decide or do): makibad then closes the task once it lands. A worker's blocked report may pass refused_read: the one path its sandbox or the hook worker-boundary refused to read that the task needs; makibad records it, refuses a path no read list reaches, adds by itself the build-tool place that holds it (a place of the fixed tool table) and relaunches the worker with it, and otherwise puts it to the person, whose yes alone adds it to the project's read list and relaunches the worker with it.",
             Map::from_iter([
                 (
                     "state".into(),
@@ -16070,7 +16293,7 @@ fn tool(v: Verb) -> Value {
             &["task_id"],
         ),
         Verb::Pending => (
-            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. The person is asked once: add is refused, with the entry's number, while an unanswered entry of the task asks about the same stop (a stop question makibad wrote, or your own escalated design or review-round question). stop_line (budget, tests, gate) names the stop your question is about, own says it is about none of them; a stop makibad writes later of that line takes your entry's place. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it sets such an allowance, and that yes raises the task's allowance to the entry's number by itself. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them. set_aside (id, reason) is the secretary's own: it sets aside the entry of a step auto mode refused for the secretary when nothing needs it, with a one-line reason; the entry leaves the person's list but stays listed with the reason, and the person can still answer or withdraw it. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; when an entry already holds that question, escalate with its id and covers links it (also an escalated or answered one) instead of making another; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold.",
+            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. The person is asked once: add is refused, with the entry's number, while an unanswered entry of the task asks about the same stop (a stop question makibad wrote, or your own escalated design or review-round question). stop_line (budget, tests, gate) names the stop your question is about, own says it is about none of them; a stop makibad writes later of that line takes your entry's place. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it sets such an allowance, and that yes raises the task's allowance to the entry's number by itself. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why), and in language the code of the language they are written in (words in another are refused): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them. set_aside (id, reason) is the secretary's own: it sets aside the entry of a step auto mode refused for the secretary when nothing needs it, with a one-line reason; the entry leaves the person's list but stays listed with the reason, and the person can still answer or withdraw it. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; when an entry already holds that question, escalate with its id and covers links it (also an escalated or answered one) instead of making another; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold.",
             Map::from_iter(
                 [
                     (
@@ -16109,13 +16332,7 @@ fn tool(v: Verb) -> Value {
                         json!({"type": ["integer", "string"]}),
                     ),
                     ("owner".into(), json!({"type": "boolean"})),
-                    (
-                        "plain".into(),
-                        json!({"type": "object",
-                               "properties": Map::from_iter(
-                                   crate::pending::PLAIN_PARTS.map(|p| (p.into(), text.clone()))),
-                               "required": crate::pending::PLAIN_PARTS}),
-                    ),
+                    ("plain".into(), plain_schema()),
                 ]
                 .into_iter()
                 .chain(CONTEXT_PARTS.map(|p| (p.into(), text.clone()))),
@@ -16290,13 +16507,7 @@ fn tool(v: Verb) -> Value {
                     json!({"type": "string", "enum": ["yes", "no", "none"]}),
                 ),
                 ("owner".into(), json!({"type": "boolean"})),
-                (
-                    "plain".into(),
-                    json!({"type": "object",
-                           "properties": Map::from_iter(
-                               crate::pending::PLAIN_PARTS.map(|p| (p.into(), text.clone()))),
-                           "required": crate::pending::PLAIN_PARTS}),
-                ),
+                ("plain".into(), plain_schema()),
             ]
             .into_iter()
             .chain(CONTEXT_PARTS.map(|p| (p.into(), text.clone()))),

@@ -45,7 +45,7 @@
 //! of a known value are found. A mention (`echo "gh issue create"`) is no gh call and passes.
 
 use super::Refusal;
-use super::private_strings::{self, Known};
+use super::private_strings::{self, Kind, Known};
 use super::words::{self, Word};
 use crate::work_discovery::{goals, refs};
 use serde_json::Value;
@@ -742,7 +742,10 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
 
 /// `text` with each form a refusal may show a known value in replaced by `<` and its kind's
 /// words and `>`, longest first: the value as written, as Rust's `{:?}` escapes it once and
-/// twice, as a double-quoted shell word writes it, and that form escaped by `{:?}`.
+/// twice, as a double-quoted shell word writes it, and that form escaped by `{:?}`. A
+/// repository's name is replaced in any letter case (Issue 2089) and, unlike where a text is
+/// judged, part of a longer word or not: in a command or an escaped text a letter may stand
+/// before a name that stands alone (`-bOwner/Name`, `\nOwner/Name`).
 pub fn redact_shown(text: &str, list: &[Known]) -> String {
     let esc = |s: &str| s.escape_debug().to_string();
     let shell = |s: &str| {
@@ -751,9 +754,11 @@ pub fn redact_shown(text: &str, list: &[Known]) -> String {
             .replace('$', "\\$")
             .replace('`', "\\`")
     };
-    let mut forms: Vec<(String, String)> = Vec::new();
+    // Each form once for each way it is matched: (the form, its marker, in any letter case).
+    let mut forms: Vec<(String, String, bool)> = Vec::new();
     for k in list {
         let marker = format!("<{}>", k.kind.words());
+        let any_case = k.kind == Kind::PrivateRepo;
         for f in [
             k.value.clone(),
             esc(&k.value),
@@ -761,15 +766,19 @@ pub fn redact_shown(text: &str, list: &[Known]) -> String {
             shell(&k.value),
             esc(&shell(&k.value)),
         ] {
-            if !f.is_empty() && !forms.iter().any(|(g, _)| *g == f) {
-                forms.push((f, marker.clone()));
+            if !f.is_empty() && !forms.iter().any(|(g, _, a)| *g == f && *a == any_case) {
+                forms.push((f, marker.clone(), any_case));
             }
         }
     }
-    forms.sort_by_key(|(f, _)| std::cmp::Reverse(f.len()));
+    forms.sort_by_key(|(f, _, _)| std::cmp::Reverse(f.len()));
     let mut out = text.to_string();
-    for (f, marker) in forms {
-        out = out.replace(&f, &marker);
+    for (f, marker, any_case) in forms {
+        out = if any_case {
+            private_strings::replace_any_case(&out, &f, &marker)
+        } else {
+            out.replace(&f, &marker)
+        };
     }
     out
 }

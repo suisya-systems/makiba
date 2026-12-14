@@ -1480,6 +1480,9 @@ fn in_scratch(
         mkdir(d)?;
     }
     let source = std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // Issue 2133: hooks are off in the scratch clone's own config, which the checker's worktrees
+    // read, not in the environment, which every declared test would inherit: a test's own
+    // temporary repositories keep their hooks.
     git(
         scratch,
         &[
@@ -1487,6 +1490,8 @@ fn in_scratch(
             "-q",
             "--shared",
             "--no-checkout",
+            "--config",
+            run_repo::HOOKS_OFF,
             &s(&source),
             &s(&repo),
         ],
@@ -1584,9 +1589,6 @@ fn in_scratch(
         base.into(),
         sent.into(),
     ]);
-    let (key, value) = run_repo::HOOKS_OFF
-        .split_once('=')
-        .unwrap_or((run_repo::HOOKS_OFF, ""));
     let mut c = Command::new(boundary);
     c.current_dir(&repo).args(a).env_clear();
     if let Some(path) = std::env::var_os("PATH") {
@@ -1596,10 +1598,7 @@ fn in_scratch(
         .env("TMPDIR", &tmp)
         .env("CARGO_HOME", &cargo)
         .env("CARGO_NET_OFFLINE", "true")
-        .env("LANG", "C.UTF-8")
-        .env("GIT_CONFIG_COUNT", "1")
-        .env("GIT_CONFIG_KEY_0", key)
-        .env("GIT_CONFIG_VALUE_0", value);
+        .env("LANG", "C.UTF-8");
     if let Some(rh) = &rustup_home {
         c.env("RUSTUP_HOME", rh);
     }

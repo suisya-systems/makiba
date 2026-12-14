@@ -51,7 +51,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
         ],
     ),
     ("pnpm", &[".local/share/pnpm", ".cache/pnpm"]),
-    ("yarn", &[".yarn/berry", ".cache/yarn"]),
+    ("yarn", &[".yarn/berry", ".yarn/bin", ".cache/yarn"]),
     ("bun", &[".bun/bin", ".bun/install"]),
     (
         "python",
@@ -87,16 +87,28 @@ const SOURCES: usize = 3;
 /// `package.json` somewhere, not necessarily in the same folder), `pyproject.toml`, `setup.py`,
 /// `setup.cfg`, `Pipfile`, `uv.lock`, `requirements*.txt` or a `.py` file (python), `Cargo.toml`
 /// (rust), `go.mod` (go), `deno.json(c)` (deno), `.pre-commit-config.yaml` (pre-commit). A
-/// lockfile alone shows nothing.
+/// lockfile alone shows nothing. A `*.test.js`, `*.test.mjs` or `*.test.cjs` file directly in a
+/// folder `tests` also shows node (Issue 2121), and node alone.
 pub fn recognise(files: &[&str]) -> BTreeMap<&'static str, Vec<String>> {
     let mut found: BTreeMap<&'static str, Vec<String>> = Default::default();
+    let mut package_json = false;
     for path in files {
         if path.split('/').any(|c| c == "node_modules") {
             continue;
         }
-        let name = path.rsplit('/').next().unwrap_or(path);
+        let mut parts = path.rsplit('/');
+        let name = parts.next().unwrap_or(path);
+        let in_tests = parts.next() == Some("tests");
+        package_json |= name == "package.json";
         let group = match name {
             "package.json" => "node",
+            n if in_tests
+                && [".test.js", ".test.mjs", ".test.cjs"]
+                    .iter()
+                    .any(|e| n.ends_with(e)) =>
+            {
+                "node"
+            }
             "pnpm-lock.yaml" | "pnpm-workspace.yaml" => "pnpm",
             "yarn.lock" | ".yarnrc.yml" => "yarn",
             "bun.lock" | "bun.lockb" | "bunfig.toml" => "bun",
@@ -114,7 +126,7 @@ pub fn recognise(files: &[&str]) -> BTreeMap<&'static str, Vec<String>> {
             sources.push(path.to_string());
         }
     }
-    if !found.contains_key("node") {
+    if !package_json {
         for g in ["pnpm", "yarn", "bun"] {
             found.remove(g);
         }

@@ -1,10 +1,11 @@
 //! Issue 1555, first slice: a note that asks nothing of the secretary wakes nobody.
 //!
-//! A worker's start report, the notice that a pull request was added to the merge queue, the
-//! person's yes to a design that already reached the worker, and a repeated "rebuild and restart"
-//! notice are held: no push and no wake line of their own. They go with the next message that does
-//! wake the secretary, in the same push, and by themselves after half an hour. Nothing is dropped:
-//! `inbox` returns them as any other message.
+//! A worker's start report, the notice that a pull request was added to the merge queue and the
+//! person's yes to a design that already reached the worker are held: no push and no wake line of
+//! their own. They go with the next message that does wake the secretary, in the same push, and by
+//! themselves after half an hour. Nothing is dropped: `inbox` returns them as any other message.
+//! The "rebuild and restart" reminder, held when repeated until Issue 1991, now reaches the
+//! secretary neither first nor repeated: it is the person's.
 //!
 //! Everything runs in this process: the door, the delivery pass with a channel that records its
 //! pushes and a clock the test moves, makibad's merge pass with a stand-in `gh`, and the
@@ -453,8 +454,10 @@ fn the_merge_queue_notice_waits() {
     assert_eq!(org.pushed_now(&mut d), Vec::<String>::new());
 }
 
+/// Issue 1991: each landing that changes src/ is recorded with the reminder held back for the
+/// person, and nothing reaches the secretary, the first or a repeat.
 #[test]
-fn a_repeated_rebuild_notice_waits_and_the_first_does_not() {
+fn the_rebuild_reminder_reaches_the_secretary_neither_first_nor_repeated() {
     let org = Org::new();
     let home = init();
     let origin = home.join("origin");
@@ -463,18 +466,31 @@ fn a_repeated_rebuild_notice_waits_and_the_first_does_not() {
         git(&origin, &["add", &format!("src/{name}")]);
         git(&origin, &["commit", "-q", "-m", name]);
     };
+    let held_back = || -> i64 {
+        org.w
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM events WHERE kind = 'build_behind'
+                   AND json_extract(payload_json, '$.suppressed') = 'person_only'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
     let mut behind = Behind::from_env(home.join("repos"));
     let mut d = org.delivery(&["secretary"], Duration::ZERO);
     land("a.rs");
-    wait_until("the first notice", || {
+    wait_until("the first reminder held back", || {
         behind.pass(&org.w).unwrap();
-        org.notices_like("rebuild and restart") == 1
+        held_back() == 1
     });
-    assert_eq!(org.pushed_now(&mut d).len(), 1);
+    assert_eq!(org.notices_like("rebuild and restart"), 0);
+    assert_eq!(org.pushed_now(&mut d), Vec::<String>::new());
     land("b.rs");
-    wait_until("the second notice", || {
+    wait_until("the second reminder held back", || {
         behind.pass(&org.w).unwrap();
-        org.notices_like("rebuild and restart") == 2
+        held_back() == 2
     });
+    assert_eq!(org.notices_like("rebuild and restart"), 0);
     assert_eq!(org.pushed_now(&mut d), Vec::<String>::new());
 }

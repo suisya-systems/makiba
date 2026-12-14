@@ -346,6 +346,72 @@ pub(super) fn standing_hold(
     }
 }
 
+/// Issue 1985: for each `(repo, pr)` of `prs`, the hold that stands on it, as the door's refusal
+/// reads it (Issue 1976): on any run that follows it, at that run's newest head, `standing_hold`;
+/// the first found. `{event_id, by, reason, ends}`, where `ends` is what ends it: `{kind: lift}`,
+/// `{kind: pr | issue, number}` (its `until`), `{kind: answer, number}` (its pending entry, not
+/// answered yet) or `{kind: answered_no, number}` (that entry answered, a yes having ended the
+/// hold already). `None` where no hold stands. Read only.
+pub(crate) fn holds(c: &Connection, prs: &[(&str, i64)]) -> Result<Vec<Option<Value>>> {
+    if prs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let follows = super::prwatch::followed(c, None)?;
+    prs.iter()
+        .map(|&(repo, pr)| hold_on(c, &follows, repo, pr))
+        .collect()
+}
+
+/// `holds` of one pull request, among the followed pull requests `follows`.
+fn hold_on(
+    c: &Connection,
+    follows: &[super::prwatch::Followed],
+    repo: &str,
+    pr: i64,
+) -> Result<Option<Value>> {
+    for f in follows {
+        if f.pr != pr || !f.repo.eq_ignore_ascii_case(repo) {
+            continue;
+        }
+        let Some(head) = super::prwatch::newest_head(c, &f.task)? else {
+            continue;
+        };
+        let Some(hold) = standing_hold(c, &f.task, repo, pr, &head)? else {
+            continue;
+        };
+        let payload: Value = c
+            .query_row(
+                "SELECT payload_json FROM events WHERE id = ?1",
+                [hold],
+                |q| q.get::<_, Option<String>>(0),
+            )?
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        let ends = if let Some(entry) = payload["pending_id"].as_i64() {
+            let answered: bool = c
+                .query_row(
+                    "SELECT status = 'answered' FROM pending WHERE id = ?1",
+                    [entry],
+                    |q| q.get(0),
+                )
+                .optional()?
+                .unwrap_or(false);
+            let kind = if answered { "answered_no" } else { "answer" };
+            json!({"kind": kind, "number": entry})
+        } else if let (Some(after @ ("pr" | "issue")), Some(number)) = (
+            payload["until"]["after"].as_str(),
+            payload["until"]["number"].as_i64(),
+        ) {
+            json!({"kind": after, "number": number})
+        } else {
+            json!({"kind": "lift"})
+        };
+        return Ok(Some(json!({"event_id": hold, "by": payload["by"],
+                              "reason": payload["reason"], "ends": ends})));
+    }
+    Ok(None)
+}
+
 /// A hold with no `keep`: the pull request's newest `merge_held` names the head, and neither a
 /// lift of the pull request or of the run, nor a head recorded, a close, a landing, the run's
 /// close or an ordinary kept hold recorded over it (Issue 1754) on the task's run follows it.

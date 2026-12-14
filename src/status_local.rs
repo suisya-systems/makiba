@@ -1110,7 +1110,12 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
                 crate::screen::own_words(&words, &mut fixed);
                 Some(fixed)
             }
-            None => parsed.plain().filter(|_| !screen),
+            // Issue 2122: words in a language the person has left are not shown.
+            None => {
+                let created_at = m["created_at"].as_str().unwrap_or_default();
+                let stale = crate::daemon::language::stale_plain(conn, &parsed, created_at)?;
+                parsed.plain().filter(|_| !screen && !stale)
+            }
         };
         m.insert("plain".into(), plain.unwrap_or(Value::Null));
         // Issue 1414: what `makiba merge approve` prints of a merge entry, read from its own
@@ -1499,7 +1504,28 @@ fn pull_requests(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         out.push(pull_request(conn, row, repo, pr)?);
     }
     add_waiting(conn, &mut out)?;
+    add_holds(conn, &mut out)?;
     Ok(out)
+}
+
+/// Issue 1985: `hold` of each open pull request, the hold that stands on it
+/// (`auto_merge::holds`); null on any other, and where none stands.
+fn add_holds(conn: &Connection, prs: &mut [Value]) -> rusqlite::Result<()> {
+    let (at, open): (Vec<usize>, Vec<(String, i64)>) = prs
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p["state"] == "open")
+        .filter_map(|(i, p)| Some((i, (p["repo"].as_str()?.to_string(), p["pr"].as_i64()?))))
+        .unzip();
+    let open: Vec<(&str, i64)> = open.iter().map(|(r, n)| (r.as_str(), *n)).collect();
+    let holds = crate::daemon::auto_merge::holds(conn, &open)
+        .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
+    for (i, hold) in at.into_iter().zip(holds) {
+        if let Some(hold) = hold {
+            prs[i]["hold"] = hold;
+        }
+    }
+    Ok(())
 }
 
 /// Issue 1587: `waiting` on each open pull request whose CI passed and that nothing moves
@@ -1575,7 +1601,8 @@ fn waiting_text(conn: &Connection) -> String {
 /// repository, number and head after the newest `pr_closed` unless the head was recorded again
 /// since, else null); `state` (`merged`, `closed` or `open`); `merged_via`, `merged_by`; and
 /// `merge_state` (of an open pull request, the newest `pr_read` when it is of `head_oid`); and
-/// `at_test_commit` (Issue 1206: `head_oid` was pushed as its branch's test commit alone).
+/// `at_test_commit` (Issue 1206: `head_oid` was pushed as its branch's test commit alone); and
+/// `hold`, null here, filled by `add_holds` (Issue 1985).
 fn pull_request(conn: &Connection, row: &Value, repo: &str, pr: i64) -> rusqlite::Result<Value> {
     let merged: Option<Value> = row["merged"]
         .as_str()
@@ -1670,7 +1697,7 @@ fn pull_request(conn: &Connection, row: &Value, repo: &str, pr: i64) -> rusqlite
         json!({"repo": repo, "pr": pr, "task_id": row["task_id"], "title": title,
               "head_oid": head, "ci": ci, "state": state, "merged_via": of_merge("merged_via"),
               "merged_by": of_merge("merged_by"), "merge_state": merge_state,
-              "merge_order": merge_order, "at_test_commit": at_test_commit}),
+              "merge_order": merge_order, "at_test_commit": at_test_commit, "hold": null}),
     )
 }
 

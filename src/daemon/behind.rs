@@ -18,10 +18,13 @@
 //! - Read past the build: the tip, the landings (`--first-parent` commits) and those of them that
 //!   change `src/`, and the newest of these.
 //! - `build_behind` is written when the project, the branch or the tip differs from the last one
-//!   this start wrote (with `project` null once no single project holds the build); one notice to the
-//!   secretary when a landing that changes `src/` is newer than the last one told (not it, and not
-//!   one of its ancestors, so a rewind tells nothing). A landing that changes only other paths
-//!   tells nothing. Kept in memory: a new start tells again.
+//!   this start wrote (with `project` null once no single project holds the build). A landing that
+//!   changes `src/` and is newer than the last one told (not it, and not one of its ancestors, so a
+//!   rewind tells nothing) is told: the event says it (`noticed`, or `suppressed` with the gate's
+//!   reason) and makibad's log says the line. The gate (`notify_gate::decide`) holds the notice to
+//!   the secretary back since Issue 1991 (`person_only`): only the person can rebuild, and reads it
+//!   in `makiba status` and on the screen (`screen::model`'s `behind_words`). A landing that
+//!   changes only other paths tells nothing. Kept in memory: a new start tells again.
 
 use super::gh::{GhError, run_gh};
 use crate::db::Result;

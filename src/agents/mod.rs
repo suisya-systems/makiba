@@ -471,17 +471,6 @@ pub fn deny_private_places(path: &Path) -> io::Result<()> {
         Err(e) => return Err(e),
     };
     let mut settings: serde_json::Value = serde_json::from_str(&text).map_err(io::Error::other)?;
-    let add = |list: &mut serde_json::Value, more: &[String]| {
-        if !list.is_array() {
-            *list = serde_json::json!([]);
-        }
-        let list = list.as_array_mut().expect("an array");
-        for m in more {
-            if !list.iter().any(|v| v.as_str() == Some(m)) {
-                list.push(m.as_str().into());
-            }
-        }
-    };
     let places: Vec<String> = PRIVATE_PLACES.iter().map(|p| p.to_string()).collect();
     let rules: Vec<String> = PRIVATE_PLACES
         .iter()
@@ -490,11 +479,53 @@ pub fn deny_private_places(path: &Path) -> io::Result<()> {
             [format!("Read({t})"), format!("Edit({t})")]
         })
         .collect();
-    add(&mut settings["permissions"]["deny"], &rules);
+    add_missing(&mut settings["permissions"]["deny"], &rules);
     let fs = &mut settings["sandbox"]["filesystem"];
-    add(&mut fs["denyRead"], &places);
-    add(&mut fs["denyWrite"], &places);
+    add_missing(&mut fs["denyRead"], &places);
+    add_missing(&mut fs["denyWrite"], &places);
     write_settings(path, &settings, written_on(path, &text))
+}
+
+/// Add each of `more` to the settings list `list`, made if it is not one, when it is not there yet.
+fn add_missing(list: &mut serde_json::Value, more: &[String]) {
+    if !list.is_array() {
+        *list = serde_json::json!([]);
+    }
+    let list = list.as_array_mut().expect("an array");
+    for m in more {
+        if !list.iter().any(|v| v.as_str() == Some(m)) {
+            list.push(m.as_str().into());
+        }
+    }
+}
+
+/// The settings of `role`'s own template, `{}` for a launch without one.
+fn role_template(role: Option<Role>) -> io::Result<serde_json::Value> {
+    match role.and_then(role_files) {
+        Some((_, text)) => serde_json::from_str(text).map_err(io::Error::other),
+        None => Ok(serde_json::json!({})),
+    }
+}
+
+/// The `denyRead` entries of a secretary launch whose task denies the folders `dirs` and the files
+/// `files`, as `write_sandbox_settings` and then `deny_private_places` write them (Issue 2096:
+/// `config set secretary_read_paths` answers by it before there is such a launch).
+pub(crate) fn secretary_deny_read(dirs: &[PathBuf], files: &[PathBuf]) -> io::Result<Vec<String>> {
+    let mut settings = role_template(Some(Role::Secretary))?;
+    let list = &mut settings["sandbox"]["filesystem"]["denyRead"];
+    let task: Vec<String> = dirs
+        .iter()
+        .chain(files)
+        .map(|p| p.display().to_string())
+        .collect();
+    add_missing(list, &task);
+    add_missing(list, &PRIVATE_PLACES.map(String::from));
+    Ok(list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect())
 }
 
 /// The per-task settings file both modules write: the role's settings when `task` names a role,
@@ -528,23 +559,9 @@ fn write_sandbox_settings(path: &Path, task: &TaskSettings) -> io::Result<()> {
                 .map(|f| format!("Edit({})", rule_path(f))),
         )
         .collect();
-    let mut settings: serde_json::Value = match task.role.and_then(role_files) {
-        Some((_, role)) => serde_json::from_str(role).map_err(io::Error::other)?,
-        None => serde_json::json!({}),
-    };
+    let mut settings = role_template(task.role)?;
     // Each list keeps the role's entries and gains the task's that it does not hold yet.
-    let add = |list: &mut serde_json::Value, more: Vec<String>| {
-        if !list.is_array() {
-            *list = serde_json::json!([]);
-        }
-        let list = list.as_array_mut().expect("an array");
-        for m in more {
-            if !list.iter().any(|v| v.as_str() == Some(&m)) {
-                list.push(m.into());
-            }
-        }
-    };
-    add(&mut settings["permissions"]["deny"], rules);
+    add_missing(&mut settings["permissions"]["deny"], &rules);
     // The role's own door tools, by full name and nothing wider (Issue 292): a call of one is not
     // put to the auto mode classifier. Generated from the verb table, so a new verb is not missed.
     if let Some(role) = task.role {
@@ -555,12 +572,12 @@ fn write_sandbox_settings(path: &Path, task: &TaskSettings) -> io::Result<()> {
             Role::Curator => R::Curator,
             Role::Person => R::Person,
         };
-        add(
+        add_missing(
             &mut settings["permissions"]["allow"],
-            crate::daemon::door::tools_of(spec_role)
+            &crate::daemon::door::tools_of(spec_role)
                 .into_iter()
                 .map(|v| format!("mcp__makiba__{}", v.as_str()))
-                .collect(),
+                .collect::<Vec<_>>(),
         );
     }
     let sandbox = &mut settings["sandbox"];
@@ -569,20 +586,17 @@ fn write_sandbox_settings(path: &Path, task: &TaskSettings) -> io::Result<()> {
     sandbox["allowUnsandboxedCommands"] = false.into();
     let fs = &mut sandbox["filesystem"];
     fs["allowWrite"] = shown(&task.write_dirs).into();
-    add(&mut fs["denyRead"], denied.clone());
-    add(&mut fs["denyWrite"], denied);
-    add(&mut fs["denyWrite"], shown(&task.deny_write_dirs));
-    add(&mut fs["denyWrite"], shown(&task.deny_write_files));
+    add_missing(&mut fs["denyRead"], &denied);
+    add_missing(&mut fs["denyWrite"], &denied);
+    add_missing(&mut fs["denyWrite"], &shown(&task.deny_write_dirs));
+    add_missing(&mut fs["denyWrite"], &shown(&task.deny_write_files));
     if let Some(hosts) = &task.allowed_hosts {
         // A host outside the list is refused in every permission mode, with no prompt; a
         // project's own settings cannot add one under it.
         let net = &mut settings["sandbox"]["network"];
         net["strictAllowlist"] = true.into();
         net["allowedDomains"] = hosts.clone().into();
-        add(
-            &mut net["deniedDomains"],
-            GITHUB_HOSTS.iter().map(|h| h.to_string()).collect(),
-        );
+        add_missing(&mut net["deniedDomains"], &GITHUB_HOSTS.map(String::from));
     }
     let template = task.role.and_then(role_files);
     write_settings(
@@ -650,6 +664,25 @@ pub fn set_read_scope(
         settings["env"] = serde_json::json!({});
     }
     settings["env"][read_scope::VAR] = path.display().to_string().into();
+    write_settings(path, &settings, written_on(path, &text))
+}
+
+/// Add each of `denies` to the `denyRead` list of the settings file at `path`, written by
+/// `write_task_settings`, when it is not there yet (Issue 2100: the targets of tool entries
+/// refused by a credential name, `read_scope::write`).
+pub fn add_read_denies(path: &Path, denies: &[String]) -> io::Result<()> {
+    let text = std::fs::read_to_string(path)?;
+    let mut settings: serde_json::Value = serde_json::from_str(&text).map_err(io::Error::other)?;
+    let fs = &mut settings["sandbox"]["filesystem"];
+    if !fs["denyRead"].is_array() {
+        fs["denyRead"] = serde_json::json!([]);
+    }
+    let deny = fs["denyRead"].as_array_mut().expect("an array");
+    for d in denies {
+        if !deny.iter().any(|v| v.as_str() == Some(d)) {
+            deny.push(d.as_str().into());
+        }
+    }
     write_settings(path, &settings, written_on(path, &text))
 }
 

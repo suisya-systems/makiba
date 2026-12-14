@@ -334,9 +334,233 @@ fn db(e: crate::db::Error) -> DoorError {
     internal(e)
 }
 
+/// Issue 1971: the Issues of a proposed range's newest complete read, to ask GitHub which are
+/// closed.
+pub(super) struct ClosedCheck {
+    repo: String,
+    issues: Vec<i64>,
+    /// The candidates left out for a wait, whose open pull requests an approval asks for too.
+    waiting: Vec<i64>,
+}
+
+/// What GitHub answered to a [`ClosedCheck`].
+pub(super) struct Answer {
+    closed: BTreeSet<i64>,
+    /// An open pull request that closes a waiting candidate, by the candidate.
+    held_by: BTreeMap<i64, i64>,
+    /// The waiting candidates that no open pull request closes, by a list read whole.
+    unheld: BTreeSet<i64>,
+}
+
+/// Issue 1971: which of the range's Issues GitHub says are closed, or why it could not be asked.
+pub(super) type Closed = std::result::Result<Answer, String>;
+
+/// The check of range `id`, `None` unless it is `proposed` with a complete read that names its
+/// repository and holds an Issue.
+fn closed_check(w: &StateWriter, id: i64) -> Result<Option<(i64, ClosedCheck)>> {
+    let listed: Option<String> = w
+        .conn()
+        .query_row(
+            "SELECT issues_json FROM ranges WHERE id = ?1 AND status = 'proposed'",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(listed) = listed else {
+        return Ok(None);
+    };
+    let Some(read) = newest_complete_read(w, id)? else {
+        return Ok(None);
+    };
+    let repo: Option<String> = w.conn().query_row(
+        "SELECT json_extract(payload_json, '$.repo') FROM events WHERE id = ?1",
+        [read],
+        |r| r.get(0),
+    )?;
+    let mut issues: BTreeSet<i64> = serde_json::from_str::<Vec<i64>>(&listed)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let mut q = w
+        .conn()
+        .prepare("SELECT issue FROM range_candidates WHERE range_id = ?1 AND read_id = ?2")?;
+    for n in q.query_map(params![id, read], |r| r.get(0))? {
+        issues.insert(n?);
+    }
+    Ok(repo.filter(|_| !issues.is_empty()).map(|repo| {
+        let issues = issues.into_iter().collect();
+        let waiting = Vec::new();
+        (
+            read,
+            ClosedCheck {
+                repo,
+                issues,
+                waiting,
+            },
+        )
+    }))
+}
+
+/// What the door reads from GitHub before the person's `range approve`, with its lock released.
+pub(super) fn approve_check(w: &StateWriter, role: Role, args: &Value) -> Option<ClosedCheck> {
+    if role != Role::Person || args.get("action").and_then(Value::as_str) != Some("approve") {
+        return None;
+    }
+    // A refusal of the range or its id is `approve`'s to say.
+    let id = args.get("id").and_then(Value::as_i64)?;
+    let (read, mut check) = closed_check(w, id).ok().flatten()?;
+    let waiting: Vec<(i64, String)> = w
+        .conn()
+        .prepare(
+            "SELECT issue, left_out_why FROM range_candidates
+             WHERE range_id = ?1 AND read_id = ?2 AND left_out_why LIKE 'waits_for%'",
+        )
+        .and_then(|mut q| {
+            q.query_map(params![id, read], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+        .ok()?;
+    // What they wait for is asked about too, whether or not it is the range's.
+    let mut issues: BTreeSet<i64> = check.issues.iter().copied().collect();
+    for (n, why) in waiting {
+        check.waiting.push(n);
+        issues.extend(wait_refs(&why).into_iter().flatten().flatten());
+    }
+    check.issues = issues.into_iter().collect();
+    Some(check)
+}
+
+/// The references of a `waits_for` reason: an Issue of the range's repository by its number,
+/// `None` for one of another repository. `None` for any other reason.
+fn wait_refs(why: &str) -> Option<Vec<Option<i64>>> {
+    let refs = why.strip_prefix("waits_for ")?;
+    Some(
+        refs.split_whitespace()
+            .map(|r| r.strip_prefix('#').and_then(|n| n.parse().ok()))
+            .collect(),
+    )
+}
+
+/// Ask GitHub which of the check's Issues are closed, within `timeout` in all: the list of open
+/// Issues once, then each Issue it does not name by itself, so that a list cut short closes none.
+pub(super) fn closed_on_github(
+    gh: &str,
+    check: &ClosedCheck,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Closed {
+    let started = Instant::now();
+    let host = format!("github.com/{}", check.repo);
+    let ask = |args: &[&str]| -> std::result::Result<Value, String> {
+        let left = timeout.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Err("gh timed out".into());
+        }
+        let text = super::gh::run_gh_for(gh, args, cancel, left).map_err(|e| match e {
+            GhError::Missing => format!("{gh} not found"),
+            GhError::Cancelled => "cancelled".into(),
+            GhError::Failed(f) => f.message,
+        })?;
+        serde_json::from_str(&text).map_err(|_| "gh wrote no JSON".to_string())
+    };
+    let limit = ISSUE_LIMIT.to_string();
+    let list = [
+        "issue", "list", "--repo", &host, "--state", "open", "--limit", &limit, "--json", "number",
+    ];
+    let open: BTreeSet<i64> = ask(&list)?
+        .as_array()
+        .ok_or("gh issue list returned no array")?
+        .iter()
+        .filter_map(|i| i["number"].as_i64())
+        .collect();
+    let mut closed = BTreeSet::new();
+    for n in check.issues.iter().filter(|n| !open.contains(n)) {
+        let num = n.to_string();
+        let view = ["issue", "view", &num, "--repo", &host, "--json", "state"];
+        if ask(&view)?["state"] == json!("CLOSED") {
+            closed.insert(*n);
+        }
+    }
+    let (mut held_by, mut unheld) = (BTreeMap::new(), BTreeSet::new());
+    if !check.waiting.is_empty() {
+        let limit = PR_LIMIT.to_string();
+        let prs = ask(&[
+            "pr",
+            "list",
+            "--repo",
+            &host,
+            "--state",
+            "open",
+            "--limit",
+            &limit,
+            "--json",
+            "number,closingIssuesReferences",
+        ])?;
+        let prs = prs.as_array().ok_or("gh pr list returned no array")?;
+        let mut whole = prs.len() < PR_LIMIT;
+        for p in prs {
+            let refs = p["closingIssuesReferences"].as_array();
+            whole &= refs.is_none_or(|r| r.len() < NESTED_LIMIT);
+            for n in refs.into_iter().flatten() {
+                if let (Some(n), Some(pr)) = (n["number"].as_i64(), p["number"].as_i64()) {
+                    held_by.insert(n, pr);
+                }
+            }
+        }
+        if whole {
+            let free = check.waiting.iter().filter(|n| !held_by.contains_key(n));
+            unheld = free.copied().collect();
+        }
+    }
+    Ok(Answer {
+        closed,
+        held_by,
+        unheld,
+    })
+}
+
+/// Issue 1971: the Issues the newest check found closed since the read of a `proposed` range,
+/// `None` when no check of that read is recorded: then the read's own `closed` rows stand.
+fn closed_since(c: &Connection, id: i64) -> rusqlite::Result<Option<BTreeSet<i64>>> {
+    let payload: Option<String> = c
+        .query_row(
+            "SELECT e.payload_json FROM events e WHERE e.kind = 'range_issues_closed'
+               AND json_extract(e.payload_json, '$.range_id') = ?1
+               AND json_extract(e.payload_json, '$.read_id') IN
+                   (SELECT read_id FROM range_candidates WHERE range_id = ?1)
+               AND EXISTS (SELECT 1 FROM ranges g WHERE g.id = ?1 AND g.status = 'proposed')
+             ORDER BY e.id DESC LIMIT 1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(payload
+        .and_then(|p| serde_json::from_str::<Value>(&p).ok())
+        .and_then(|p| p["issues"].as_array().cloned())
+        .map(|a| a.iter().filter_map(Value::as_i64).collect()))
+}
+
+/// The Issues the read of range `id` itself found closed.
+fn read_closed(c: &Connection, id: i64) -> rusqlite::Result<BTreeSet<i64>> {
+    c.prepare("SELECT issue FROM range_candidates WHERE range_id = ?1 AND left_out_why = 'closed'")?
+        .query_map([id], |r| r.get(0))?
+        .collect()
+}
+
 /// `range` (spec section 12). The door has checked the verb against the role; `approve` and
 /// `resume` are the person's alone, whatever else the role may do.
 pub(super) fn range(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
+    range_checked(w, actor, role, args, None)
+}
+
+/// `range`, with what GitHub answered before an `approve` (`approve_check`).
+pub(super) fn range_checked(
+    w: &StateWriter,
+    actor: &str,
+    role: Role,
+    args: &Value,
+    closed: Option<&Closed>,
+) -> Response {
     let action = str_arg(args, "action")?;
     if ["approve", "resume"].contains(&action) && role != Role::Person {
         return Err(refuse(
@@ -370,7 +594,7 @@ pub(super) fn range(w: &StateWriter, actor: &str, role: Role, args: &Value) -> R
     }
     let r = match action {
         "propose" => propose(w, actor, args),
-        "approve" => approve(w, actor, args),
+        "approve" => approve(w, actor, args, closed),
         "resume" => move_status(w, actor, args, "paused", "active", "range_resumed"),
         "pause" => move_status(w, actor, args, "active", "paused", "range_paused"),
         // Issue 1933: `end_proposed` is `range end --if-proposed`, an action of its own so that a
@@ -452,6 +676,24 @@ fn person_told(w: &StateWriter, actor: &str, action: &str, args: &Value, r: &Val
                 replaced.push_str(&format!(
                     "; the older drafts {} ended (replaced)",
                     drafts.join(", ")
+                ));
+            }
+            // Issue 1971: what was closed by now and so is not in the approved range.
+            let dropped: Vec<String> = r["closed_left_out"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|n| format!("#{n}"))
+                .collect();
+            if !dropped.is_empty() {
+                replaced.push_str(&format!(
+                    "; it left out {}, closed by the approval",
+                    dropped.join(", ")
+                ));
+            }
+            if let Some(e) = r["closed_check_error"].as_str() {
+                replaced.push_str(&format!(
+                    "; GitHub could not be asked which of its Issues are closed now ({e})"
                 ));
             }
             format!(
@@ -1095,7 +1337,16 @@ fn others_live(w: &StateWriter, g: &Range, but: Option<i64>) -> Result<Vec<i64>>
         .collect::<rusqlite::Result<_>>()?)
 }
 
-fn approve(w: &StateWriter, actor: &str, args: &Value) -> Response {
+/// The candidates of a read as `approve` judges them: Issue, admitted, why left out.
+type ReadRow = (i64, bool, Option<String>);
+
+/// Whether the reason is a wait for nothing but Issues now closed, which the next read admits.
+fn waits_only_for(why: Option<&str>, closed: &BTreeSet<i64>) -> bool {
+    why.and_then(wait_refs)
+        .is_some_and(|refs| refs.iter().all(|r| r.is_some_and(|n| closed.contains(&n))))
+}
+
+fn approve(w: &StateWriter, actor: &str, args: &Value, checked: Option<&Closed>) -> Response {
     let g = load(w, int_arg(args, "id")?)?;
     if g.status != "proposed" {
         return Err(conflict(format!(
@@ -1120,43 +1371,90 @@ fn approve(w: &StateWriter, actor: &str, args: &Value) -> Response {
             "look at the range again (makiba range approve shows it) and approve that",
         ));
     }
+    let rows: Vec<ReadRow> = w
+        .conn()
+        .prepare(
+            "SELECT issue, admitted, left_out_why FROM range_candidates
+             WHERE range_id = ?1 AND read_id = ?2 ORDER BY position",
+        )
+        .and_then(|mut q| {
+            q.query_map(params![g.id, read], |r| {
+                Ok((r.get(0)?, r.get::<_, i64>(1)? == 1, r.get(2)?))
+            })?
+            .collect()
+        })
+        .map_err(|e| db(e.into()))?;
+    let listed: Vec<i64> = w
+        .conn()
+        .query_row(
+            "SELECT issues_json FROM ranges WHERE id = ?1",
+            [g.id],
+            |r| r.get::<_, String>(0),
+        )
+        .map(|l| serde_json::from_str(&l).unwrap_or_default())
+        .map_err(|e| db(e.into()))?;
+    // Issue 1971: the Issues closed by now are left out of the range. GitHub's answer of this
+    // approval says which; when it could not be asked, the newest check of this read, and without
+    // one what the read itself found.
+    let answer = checked.and_then(|c| c.as_ref().ok());
+    let check_error = checked.and_then(|c| c.as_ref().err());
+    let closed = match answer {
+        Some(answer) => answer.closed.clone(),
+        None => match closed_since(w.conn(), g.id).map_err(|e| db(e.into()))? {
+            Some(checked) => checked,
+            None => read_closed(w.conn(), g.id).map_err(|e| db(e.into()))?,
+        },
+    };
+    let members: BTreeSet<i64> = rows
+        .iter()
+        .map(|(n, ..)| *n)
+        .chain(listed.iter().copied())
+        .collect();
+    let dropped: Vec<i64> = members.intersection(&closed).copied().collect();
+    let open: Vec<&ReadRow> = rows.iter().filter(|(n, ..)| !closed.contains(n)).collect();
+    let lane = is_lane(w.conn(), g.id).map_err(|e| db(e.into()))?;
+    // A lane whose `issues` were all dropped would name nothing and so take the whole ledger.
+    let none_open = !dropped.is_empty()
+        && ((open.is_empty() && !rows.is_empty())
+            || (lane && !listed.is_empty() && listed.iter().all(|n| closed.contains(n))));
     // Issue 1776: a read that admits no Issue starts nothing, so it is not approved; the refusal
     // lists each Issue with its reason.
     // A triage lane's read has no goal clause by design and an idle lane stays active until an
     // Issue serves a clause, so a lane is approved on any read (Issue 1430).
-    let left_out: Vec<(i64, String)> = if is_lane(w.conn(), g.id).map_err(|e| db(e.into()))? {
-        Vec::new()
-    } else {
-        let mut q = w
-            .conn()
-            .prepare(
-                "SELECT issue, admitted, left_out_why FROM range_candidates
-                 WHERE range_id = ?1 AND read_id = ?2 ORDER BY position",
-            )
-            .map_err(|e| db(e.into()))?;
-        let rows: Vec<(i64, bool, Option<String>)> = q
-            .query_map(params![g.id, read], |r| {
-                Ok((r.get(0)?, r.get::<_, i64>(1)? == 1, r.get(2)?))
-            })
-            .and_then(|m| m.collect())
-            .map_err(|e| db(e.into()))?;
-        if rows.iter().any(|(_, admitted, _)| *admitted) {
-            Vec::new()
-        } else {
-            rows.into_iter()
-                .map(|(n, _, why)| (n, why.unwrap_or_else(|| "left out".into())))
-                .collect()
-        }
-    };
-    if !left_out.is_empty() {
-        let list: Vec<String> = left_out
+    let admits_none = !lane
+        && !rows.is_empty()
+        && !open.iter().any(|(n, admitted, why)| {
+            // Freed by the closing: waited for closed Issues only, and no pull request holds it.
+            *admitted
+                || (!dropped.is_empty()
+                    && waits_only_for(why.as_deref(), &closed)
+                    && answer.is_some_and(|a| a.unheld.contains(n)))
+        });
+    if none_open || admits_none {
+        let list: Vec<String> = rows
             .iter()
-            .map(|(n, why)| format!("#{n}: {why}"))
+            .map(|(n, _, why)| {
+                let why = match answer.and_then(|a| a.held_by.get(n)) {
+                    _ if closed.contains(n) => "closed".to_string(),
+                    Some(pr) if waits_only_for(why.as_deref(), &closed) => format!("open_pr #{pr}"),
+                    _ if why.as_deref() == Some("closed") => {
+                        "reopened since the read (makibad reads the range again)".into()
+                    }
+                    _ => why.clone().unwrap_or_else(|| "left out".into()),
+                };
+                format!("#{n}: {why}")
+            })
             .collect();
+        let says = if none_open {
+            "has no Issue left open"
+        } else {
+            "'s read admits no Issue"
+        };
+        let space = if none_open { " " } else { "" };
         return Err(refuse(
             ErrorKind::Conflict,
             format!(
-                "range {}'s read admits no Issue, so approving it starts nothing: {}",
+                "range {}{space}{says}, so approving it starts nothing: {}",
                 g.id,
                 list.join("; ")
             ),
@@ -1215,7 +1513,27 @@ fn approve(w: &StateWriter, actor: &str, args: &Value) -> Response {
         .into_iter()
         .collect();
     replaced.extend(others_live(w, &g, replaced.first().copied()).map_err(db)?);
+    // What the person was shown, read while the range is still `proposed` and marked so.
+    let shown = candidates(w.conn(), g.id).map_err(|e| db(e.into()))?;
     let store = || -> Result<Vec<i64>> {
+        // Issue 1971: the range's own list only; nothing changes on GitHub.
+        if !dropped.is_empty() {
+            let kept: Vec<i64> = listed
+                .iter()
+                .copied()
+                .filter(|n| !closed.contains(n))
+                .collect();
+            w.conn().execute(
+                "UPDATE ranges SET issues_json = ?2 WHERE id = ?1",
+                params![g.id, json!(kept).to_string()],
+            )?;
+            for n in &dropped {
+                w.conn().execute(
+                    "DELETE FROM range_candidates WHERE range_id = ?1 AND issue = ?2",
+                    params![g.id, n],
+                )?;
+            }
+        }
         for old in &replaced {
             end_range(w, *old, "replaced", actor)?;
         }
@@ -1251,7 +1569,6 @@ fn approve(w: &StateWriter, actor: &str, args: &Value) -> Response {
              WHERE id = ?1",
             params![g.id, actor, mode, read],
         )?;
-        let shown = candidates(w.conn(), g.id)?;
         event(
             w,
             "range_approved",
@@ -1259,15 +1576,19 @@ fn approve(w: &StateWriter, actor: &str, args: &Value) -> Response {
             None,
             json!({"range_id": g.id, "approved_by": actor, "approval_mode": mode,
                    "read_id": read, "shown": shown, "replaced": replaced,
-                   "replaces_ignored": ignored, "drafts_ended": drafts}),
+                   "replaces_ignored": ignored, "drafts_ended": drafts,
+                   "closed_left_out": dropped}),
         )?;
         Ok(drafts)
     };
     let drafts = store().map_err(db)?;
-    Ok(
-        json!({"id": g.id, "status": "active", "approval_mode": mode, "replaced": replaced,
-              "replaces_ignored": ignored, "drafts_ended": drafts}),
-    )
+    let mut answer = json!({"id": g.id, "status": "active", "approval_mode": mode,
+                            "replaced": replaced, "replaces_ignored": ignored,
+                            "drafts_ended": drafts, "closed_left_out": dropped});
+    if let Some(e) = check_error {
+        answer["closed_check_error"] = json!(e);
+    }
+    Ok(answer)
 }
 
 fn move_status(
@@ -4103,22 +4424,22 @@ pub(super) fn in_clone(
 /// A job of the belt on a thread of its own: one range's read, or the clone checks (Issue 1157:
 /// each range is read in a job of its own, and the clone checks in another, so that a slow or
 /// hung job holds back no other's).
-struct Job {
+struct Job<T = Outcome> {
     through: i64,
     activation: Option<i64>,
     cancel: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
-    rx: Receiver<Outcome>,
-    done: Option<Outcome>,
+    rx: Receiver<T>,
+    done: Option<T>,
 }
 
-impl Job {
+impl<T: Send + 'static> Job<T> {
     /// Start `work` on a thread of its own; its outcome is sent unless it was cancelled.
     fn start(
         through: i64,
         activation: Option<i64>,
-        work: impl FnOnce(&AtomicBool) -> Outcome + Send + 'static,
-    ) -> Job {
+        work: impl FnOnce(&AtomicBool) -> T + Send + 'static,
+    ) -> Job<T> {
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
         let handle = {
@@ -4140,10 +4461,14 @@ impl Job {
         }
     }
 
-    /// Whether the job has finished: its outcome received (and recorded, in a transaction of its
-    /// own) or its thread gone with the sender dropped (cancelled or crashed: nothing to write, a
-    /// read stays due). An outcome is kept until its transaction commits.
-    fn finish(&mut self, w: &StateWriter, agent: &str) -> Result<bool> {
+    /// Whether the job has finished: its outcome received (and recorded by `record`, in a
+    /// transaction of its own) or its thread gone with the sender dropped (cancelled or crashed:
+    /// nothing to write, a read stays due). An outcome is kept until its transaction commits.
+    fn settle(
+        &mut self,
+        w: &StateWriter,
+        record: impl FnOnce(&StateWriter, i64, Option<i64>, &T) -> Result<()>,
+    ) -> Result<bool> {
         let mut finished = self.done.is_some();
         if !finished {
             match self.rx.try_recv() {
@@ -4158,7 +4483,7 @@ impl Job {
         if finished {
             if let Some(o) = &self.done {
                 let (through, activation) = (self.through, self.activation);
-                w.transaction(|w| record(w, through, activation, o, agent))?;
+                w.transaction(|w| record(w, through, activation, o))?;
             }
             self.stop();
         }
@@ -4173,6 +4498,49 @@ impl Job {
     }
 }
 
+impl Job {
+    fn finish(&mut self, w: &StateWriter, agent: &str) -> Result<bool> {
+        self.settle(w, |w, through, activation, o| {
+            record(w, through, activation, o, agent)
+        })
+    }
+}
+
+/// Issue 1971: a proposed range's Issues found closed: the range, the read checked and GitHub's
+/// answer.
+type Found = (i64, i64, Closed);
+
+/// Record a check, when what is closed changed, for the read still shown.
+fn record_closed(w: &StateWriter, (id, read, found): &Found) -> Result<()> {
+    match found {
+        Err(e) => eprintln!("makibad: range {id}: asking which Issues are closed failed: {e}"),
+        Ok(Answer { closed, .. }) => {
+            if newest_complete_read(w, *id)? != Some(*read) {
+                return Ok(());
+            }
+            // Written when it differs from what stands: the last check, else the read.
+            let known = match closed_since(w.conn(), *id)? {
+                Some(known) => known,
+                None => read_closed(w.conn(), *id)?,
+            };
+            if known != *closed {
+                // One the read left out as closed is open again: only a new read says
+                // whether it is admitted, so the range is due (`due`).
+                let reopened = !read_closed(w.conn(), *id)?.is_subset(closed);
+                event(
+                    w,
+                    "range_issues_closed",
+                    "makibad",
+                    None,
+                    json!({"range_id": id, "read_id": read, "issues": closed,
+                           "reopened": reopened}),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The belt's pass of `makibad`: the reads, the clone checks and the fill each tick.
 pub struct Belt {
     gh: String,
@@ -4185,6 +4553,10 @@ pub struct Belt {
     fresh: BTreeSet<i64>,
     /// The clone checks under way.
     clones: Option<Job>,
+    /// Issue 1971: the checks of proposed ranges' closed Issues under way, and when each range
+    /// was last checked.
+    checks: BTreeMap<i64, Job<Found>>,
+    checked: BTreeMap<i64, Instant>,
     /// The answers of the reads' searches by an Issue's number, shared by the reads (Issue 1088).
     naming: Arc<Mutex<NamingCache>>,
     last_landing: Option<Instant>,
@@ -4207,6 +4579,8 @@ impl Belt {
             reads: BTreeMap::new(),
             fresh: BTreeSet::new(),
             clones: None,
+            checks: BTreeMap::new(),
+            checked: BTreeMap::new(),
             naming: Arc::default(),
             last_landing: None,
             landing_retry: Duration::from_millis(
@@ -4263,6 +4637,7 @@ impl Belt {
             });
             self.reads.insert(id, job);
         }
+        self.check_closed(w)?;
         if self.clones.is_some()
             || self
                 .last_landing
@@ -4306,8 +4681,51 @@ impl Belt {
     }
 }
 
+impl Belt {
+    /// Issue 1971: a `proposed` range is not read again, so which of its Issues have closed is
+    /// asked every interval (at most `RETRY_MS`), for the preview and the screen to mark them.
+    fn check_closed(&mut self, w: &StateWriter) -> Result<()> {
+        let ids: Vec<i64> = self.checks.keys().copied().collect();
+        for id in ids {
+            if let Some(job) = self.checks.get_mut(&id)
+                && job.settle(w, |w, _, _, found| record_closed(w, found))?
+            {
+                self.checks.remove(&id);
+            }
+        }
+        let proposed: Vec<i64> = w
+            .conn()
+            .prepare("SELECT id FROM ranges WHERE status = 'proposed'")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        self.checked.retain(|id, _| proposed.contains(id));
+        let every = Duration::from_millis(self.interval_ms.clamp(0, RETRY_MS) as u64);
+        for id in proposed {
+            if self.checks.contains_key(&id)
+                || self.checked.get(&id).is_some_and(|t| t.elapsed() < every)
+            {
+                continue;
+            }
+            // Marked before the look, so that a range with no read yet is not looked up at
+            // every tick.
+            self.checked.insert(id, Instant::now());
+            let Some((read, check)) = closed_check(w, id)? else {
+                continue;
+            };
+            let gh = self.gh.clone();
+            let job = Job::start(0, None, move |cancel| {
+                let found = closed_on_github(&gh, &check, cancel, super::gh::GH_TIMEOUT);
+                (id, read, found)
+            });
+            self.checks.insert(id, job);
+        }
+        Ok(())
+    }
+}
+
 impl Drop for Belt {
     fn drop(&mut self) {
+        self.checks.values_mut().for_each(Job::stop);
         for job in self.reads.values_mut().chain(self.clones.as_mut()) {
             job.stop();
         }
@@ -4355,6 +4773,9 @@ fn due(w: &StateWriter, interval_ms: i64) -> Result<Vec<DueRead>> {
                 "{CHAIN} SELECT coalesce(max(e.id), 0) FROM events e WHERE
                    (e.kind IN ('range_proposed', 'range_approved', 'range_resumed')
                     AND json_extract(e.payload_json, '$.range_id') = ?1)
+                   OR (e.kind = 'range_issues_closed'
+                    AND json_extract(e.payload_json, '$.range_id') = ?1
+                    AND json_extract(e.payload_json, '$.reopened') = 1)
                    OR (e.kind IN ('run_closed', 'pr_opened') AND e.run_id IN
                        (SELECT r.id FROM runs r WHERE r.range_id IN (SELECT id FROM chain)))
                    OR (e.kind = 'landed_in_clone' AND e.run_id IN
@@ -5333,7 +5754,14 @@ fn candidates(c: &Connection, id: i64) -> rusqlite::Result<Vec<Value>> {
             )
         })?
         .collect::<rusqlite::Result<_>>()?;
+    // Issue 1971: one found closed since the read is marked as the read marks a closed one.
+    let closed = closed_since(c, id)?.unwrap_or_default();
     for k in &mut out {
+        if k["issue"].as_i64().is_some_and(|n| closed.contains(&n)) {
+            k["admitted"] = json!(false);
+            k["left_out_why"] = json!("closed");
+            k["design_only_waits"] = Value::Null;
+        }
         let waits: Vec<i64> = k["design_only_waits"]
             .as_array()
             .into_iter()
@@ -5972,10 +6400,16 @@ fn items(
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
+    let closed = closed_since(c, id)?.unwrap_or_default();
     for (issue, title, admitted, why, body, waits) in rest {
         if seen.contains(&issue) {
             continue;
         }
+        let (admitted, why, waits) = if closed.contains(&issue) {
+            (false, Some("closed".to_string()), None)
+        } else {
+            (admitted, why, waits)
+        };
         let mut it = item(&json!(issue), json!(title), "not_in");
         it["why"] = json!(match (admitted, why) {
             (false, Some(w)) => w,

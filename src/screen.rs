@@ -37,6 +37,7 @@ use std::collections::{BTreeMap, HashSet};
 /// 2, added (Issue 1665): `resume`, a typed control, of the answer card of a paused range.
 /// 2, added (Issues 1673 and 1678): `answers.confirm_words` and `outcome_words`.
 /// 2, added (Issue 1729): `settings`.
+/// 2, added (Issue 1991): `behind_words`.
 /// 2, filled (Issue 1272): `row.age_words` and `top.updated_words`, null before.
 pub const INTERFACE: i64 = 2;
 
@@ -515,6 +516,8 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
     // Issue 1583: in every model, null where there is nothing to say.
     model["update"] = update(&c);
     model["build_words"] = build_words(&c);
+    // Issue 1991: in every model too.
+    model["behind_words"] = behind_words(&c);
     // Issue 1678: the button that dismisses an outcome line.
     model["outcome_words"] = json!({"dismiss": c.w.get("outcome.dismiss")});
     // Issue 1447: only when there is one.
@@ -607,6 +610,18 @@ fn build_words(c: &Ctx) -> Value {
     match str_of(&c.st["makibad"]["build_commit"]) {
         Some(commit) => json!(format!("{version} ({})", crate::build::short(commit))),
         None => json!(version),
+    }
+}
+
+/// How far the running build is behind (Issue 1991): one row, from the status read's newest
+/// `build_behind` of the running build, only when its default branch has later changes to `src/`.
+fn behind_words(c: &Ctx) -> Value {
+    let b = &c.st["makibad"]["behind"];
+    match (str_of(&b["branch"]), b["src_changes"].as_i64()) {
+        (Some(branch), Some(count)) if count > 0 => {
+            json!(c.w.fill("build.behind", &[("branch", branch.to_string()), n(count)]))
+        }
+        _ => Value::Null,
     }
 }
 
@@ -2942,6 +2957,20 @@ pub(crate) fn waiting_words(w: &Words, item: &Value) -> Option<String> {
     Some(w.get(&key).to_string())
 }
 
+/// Issue 1985: the words of `pull_requests[].hold`, what ends the hold, in the language of `w`;
+/// none for null or a kind this screen does not know.
+fn hold_words(w: &Words, hold: &Value) -> Option<String> {
+    let ends = &hold["ends"];
+    match ends["kind"].as_str()? {
+        "lift" => Some(w.get("pr.hold.lift").to_string()),
+        kind @ ("pr" | "issue" | "answer" | "answered_no") => {
+            let number = ends["number"].as_i64()?;
+            Some(w.fill(&format!("pr.hold.{kind}"), &[n(number)]))
+        }
+        _ => None,
+    }
+}
+
 fn pull_requests(c: &Ctx) -> Value {
     let mut rows: Vec<(i64, usize, Value)> = arr(&c.st["pull_requests"])
         .iter()
@@ -3046,11 +3075,17 @@ fn pull_requests(c: &Ctx) -> Value {
             // Issue 1587: one that nothing moves says so, and what it waits for, in this screen's
             // own language. Its merge state is in the detail already.
             let mut detail = vec![reference.clone(), merge_state_words.clone()];
+            // Issue 1985: the hold that stands, with what ends it; then a stalled head's "on hold"
+            // is not said again.
+            let hold_words = hold_words(c.w, &p["hold"]);
+            let held = hold_words.is_some();
+            detail.extend(hold_words.map(Value::from));
             let key = if p["waiting"].is_object() {
                 detail.extend(
                     arr(&p["waiting"]["for"])
                         .iter()
                         .filter(|f| f["what"] != "merge_state")
+                        .filter(|f| !(held && f["what"] == "hold"))
                         .filter_map(|f| waiting_words(c.w, f).map(Value::from)),
                 );
                 "pr.waiting"

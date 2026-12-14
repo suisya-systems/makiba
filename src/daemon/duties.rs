@@ -27,7 +27,8 @@
 //!   while an entry of the same stop waited for its answer (Issue 2057,
 //!   `worker_reported.stop_entry`) owes nothing, also once that entry is answered or withdrawn. A
 //!   report whose refused read makibad put to the person or relaunches the worker for (Issue 2043,
-//!   `worker_reported.read_outcome` `asked` or `stale`) owes nothing.
+//!   `worker_reported.read_outcome` `asked` or `stale`; Issue 2080, `added`: makibad added its
+//!   tool place itself) owes nothing.
 
 use rusqlite::{Connection, params};
 
@@ -143,7 +144,7 @@ pub fn read(conn: &Connection) -> rusqlite::Result<Vec<Duty>> {
                                           AND event_id > ?4)
                              OR EXISTS (SELECT 1 FROM events r WHERE r.id = ?4
                                           AND (json_extract(r.payload_json, '$.read_outcome')
-                                                 IN ('asked', 'stale')
+                                                 IN ('asked', 'stale', 'added')
                                                OR json_extract(r.payload_json, '$.stop_entry')
                                                     IS NOT NULL))",
                         params![run, at, worker, event],
