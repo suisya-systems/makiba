@@ -283,7 +283,10 @@ fn the_groups_set_apart_what_a_person_changes_and_show_the_values() {
         ["allowed_repo_owners", "renew_idle_minutes"]
     );
     for g in &groups[1..] {
-        assert_eq!(sorted(&g["main"]), ["artifact_language", "asking"]);
+        assert_eq!(
+            sorted(&g["main"]),
+            ["artifact_language", "asking", "triage_lane"]
+        );
         assert_eq!(sorted(&g["rest"]), ["network_hosts", "required_checks"]);
     }
 
@@ -362,8 +365,8 @@ fn the_line_of_each_choice_sets_it() {
             ran += 1;
         }
     }
-    // The conversation language, and each project's level and language.
-    assert_eq!(ran, 2 + 2 * (3 + 2));
+    // The conversation language, and each project's level, language and triage lane.
+    assert_eq!(ran, 2 + 2 * (3 + 2 + 2));
     assert_eq!(
         org.entry("en", Some("acme"), "asking")["choices"][1]["line"],
         "makiba config set asking flagged --project acme"
@@ -469,6 +472,7 @@ fn what_loosens_what_is_asked_is_marked_with_its_words() {
         "asking flagged",
         "network_hosts",
         "required_checks",
+        "triage_lane on",
     ];
     assert_eq!(marked, want.map(String::from).into());
     assert_eq!(

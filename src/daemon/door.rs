@@ -7618,6 +7618,9 @@ fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
     if key == super::gate::MODE_KEY {
         return mode_setting(w, actor, action, args);
     }
+    if key == super::settings::TRIAGE_LANE_KEY {
+        return triage_lane_setting(w, actor, action, args);
+    }
     if key == super::settings::CAPACITY_KEY || key == super::settings::RENEW_IDLE_KEY {
         return number_setting(w, key, actor, action, args);
     }
@@ -11746,6 +11749,61 @@ fn asking_setting(w: &StateWriter, actor: &str, action: &str, args: &Value) -> R
         level
     };
     Ok(json!({"key": key, "project": project, "value": value}))
+}
+
+/// `config get|set triage_lane --project <slug>` (Issue 2151): whether makibad keeps a triage lane
+/// of the project running, `on` or `off` (off when never set). Setting it `on` is the person's
+/// approval of the lane in place of `range approve`, so, as only the person proposes a lane by hand
+/// (`belt::range_checked`), only the person's own key sets it: `config` has no agent role, and the
+/// operator, who has the person's role with a key of its own, is refused here. An `on` records the
+/// project's merge approval mode, which the lanes it starts are approved under; it starts the lane
+/// in this transaction, or answers why it is held. An `off` ends the lanes the setting started.
+fn triage_lane_setting(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {
+    let key = super::settings::TRIAGE_LANE_KEY;
+    let project = args
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| usage(format!("{key} is a project's: name it with --project")))?;
+    plain_name("project", project)?;
+    if action == "get" {
+        let value = super::language::get(w.conn(), project, key)
+            .map_err(internal)?
+            .unwrap_or_else(|| super::settings::TRIAGE_LANE_DEFAULT.into());
+        return Ok(json!({"key": key, "project": project, "value": value}));
+    }
+    if actor != crate::spec::AGENT_PERSON {
+        return Err(refuse(
+            ErrorKind::Denied,
+            format!("only the person sets {key}, with the person key"),
+            format!("the person runs makiba config set {key} in their own shell"),
+        ));
+    }
+    let value = str_arg(args, "value")?;
+    if !["on", "off"].contains(&value) {
+        return Err(usage(format!("{key} is one of on, off, not {value:?}")));
+    }
+    active_project(w, project)?;
+    let mut payload = json!({"project": project, "key": key, "value": value});
+    if value == "on" {
+        let mode = super::gate::project_mode(w.conn(), Some(project)).map_err(internal)?;
+        payload["approval_mode"] = json!(mode);
+    }
+    w.append_event(&NewEvent {
+        kind: "config_set",
+        actor: Some(actor),
+        payload: Some(&payload),
+        ..Default::default()
+    })
+    .map_err(internal)?;
+    let held = if value == "on" {
+        super::belt::keep_setting_lanes(w).map_err(internal)?;
+        super::belt::setting_held(w, project).map_err(internal)?
+    } else {
+        super::belt::end_setting_lanes(w, project, actor).map_err(internal)?;
+        None
+    };
+    Ok(json!({"key": key, "project": project, "value": value, "held": held}))
 }
 
 /// `config get|set merge_approval_mode --project <slug>` (Issue 1547). A project with no setting

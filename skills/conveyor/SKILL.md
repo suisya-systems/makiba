@@ -10,7 +10,7 @@ The person approves a range once, and `makibad` dispatches its next task wheneve
 
 - Only the person's key approves or resumes a range: ask them to run `makiba range approve <id>` in their own shell, never for their key.
 - Nothing widens an approved range: more Issues, budget or slots are a new proposal.
-- A triage lane is the person's alone. When they want one, you may draft its brief head as a file and give them the commands: `makiba range propose --lane triage --project <p> --at-once 1 --budget-tasks <n> --brief-head-file <f>`, then `makiba range approve <id>`. An Issue it leaves out as `lane (no goal clause)` goes in once you add the section the person asks for. You may pause or end a lane, and carry its stops, as any range's.
+- A triage lane is the person's alone. The simplest way is their setting, in their own shell or the screen's Settings: `makiba config set triage_lane on --project <p>` (off: `... off ...`); you never set it. makibad then starts the lane with its own brief head, restarts it when its budget is spent, and tells you each start, restart and end; a lane ended by hand stays ended until the person sets it on again. When they want a lane by hand instead, you may draft its brief head as a file and give them the commands: `makiba range propose --lane triage --project <p> --at-once 1 --budget-tasks <n> --brief-head-file <f>`, then `makiba range approve <id>`. An Issue it leaves out as `lane (no goal clause)` goes in once you add the section the person asks for. You may pause or end a lane, and carry its stops, as any range's.
 
 ## 1. Drafting the range
 
