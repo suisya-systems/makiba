@@ -498,10 +498,7 @@ fn core_environment(session: &str, the_base: &dyn base::Base, dir: &Path) -> Res
             if let Err((_, e)) = with_ledger(dir, |w| {
                 daemon::door::up_notice(w, &body).map_err(|e| (ErrorKind::Internal, e.to_string()))
             }) {
-                eprintln!(
-                    "base: the notice to the secretary was not written: {e}; tell the secretary \
-                     the line above"
-                );
+                keep_notice(dir, "base", NOTICE, std::slice::from_ref(&body), &e);
             }
             Ok(())
         }
@@ -600,8 +597,9 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
     })?;
     // Issue 695: the failures of earlier `up`s kept beside the ledger become their notice and
     // entry now that it can be written. One that is not taken stays for the next `up`.
+    // Those of the approval key step wait for that step's own transaction (`write_key_step`).
     match with_ledger(&dir, |w| {
-        take_kept(w, &dir).map_err(|e| (ErrorKind::Internal, e))
+        take_records(w, &dir, false).map_err(|e| (ErrorKind::Internal, e))
     }) {
         Ok(taken) => remove_kept(&taken),
         Err((_, e)) => say_not_taken(&e),
@@ -619,37 +617,25 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
     // pending entry, written here, before makibad starts or beside a running one. A failed write
     // does not stop `up`, as nothing in the key step does. Issue 949: the entry carries the case
     // a pass lets past, when the step gives one.
-    if !needs_person.is_empty()
-        && let Err((_, e)) = with_ledger(&dir, |w| {
-            daemon::door::up_needs_person_pass(
-                w,
-                "approval_key",
-                &needs_person,
-                None,
-                pass.as_ref(),
-            )
-            .map_err(|e| (ErrorKind::Internal, e.to_string()))
-        })
-    {
-        eprintln!(
-            "approval key: the notice to the secretary was not written: {e}; tell the secretary \
-             the lines above"
-        );
-    }
     // Issue 696: a clean step withdraws the entry an earlier `up` left open for it, with one
-    // notice; with none open, no writer is opened for it.
-    if needs_person.is_empty()
-        && read_only(&dir)
+    // notice; with none open and no record of it kept, no writer is opened for it.
+    if !needs_person.is_empty()
+        || key_record_waits(&dir)
+        || read_only(&dir)
             .is_some_and(|c| daemon::door::up_entry_open(&c, "approval_key").unwrap_or(false))
-        && let Err((_, e)) = with_ledger(&dir, |w| {
-            daemon::door::up_clean(w, "approval_key")
-                .map_err(|e| (ErrorKind::Internal, e.to_string()))
-        })
     {
-        eprintln!(
-            "approval key: its open pending entry was not withdrawn: {e}; tell the secretary \
-             the key is made or kept with no warning"
-        );
+        match with_ledger(&dir, |w| {
+            write_key_step(w, &dir, &needs_person, pass.as_ref())
+        }) {
+            Ok(taken) => remove_kept(&taken),
+            Err((_, e)) if !needs_person.is_empty() => {
+                keep_notice(&dir, "approval key", "approval_key", &needs_person, &e);
+            }
+            Err((_, e)) => eprintln!(
+                "approval key: its open pending entry was not withdrawn: {e}; tell the secretary \
+                 the key is made or kept with no warning"
+            ),
+        }
     }
     let internal = |e: crate::db::Error| (ErrorKind::Internal, e.to_string());
     // Suspended before the base is back: a makibad still running would otherwise see the stopped
@@ -1767,8 +1753,12 @@ fn now() -> Result<String, String> {
 
 /// The folder beside the ledger where a failing `up` keeps its record when the ledger cannot be
 /// written (Issue 695): one file `<at>.<pid>.json` per failure, written whole under a `.tmp` name
-/// and renamed into place, so that a reader never sees part of one.
+/// and renamed into place, so that a reader never sees part of one. A notice an `up` that went
+/// on could not write is kept there too (Issue 2150), as `<at>.<pid>.<subject>.json`.
 const KEPT: &str = "up-needs-person";
+
+/// The subject of a kept record that is one notice to the secretary, with no pending entry.
+const NOTICE: &str = "notice";
 
 /// How long a failing `up` waits for the ledger's write lock before it keeps its record beside
 /// the ledger: it has failed already, perhaps on a busy ledger.
@@ -1921,13 +1911,45 @@ fn keep_beside(
     lines: &[String],
     ledger_error: &str,
 ) -> Result<std::path::PathBuf, String> {
+    keep_record(dir, "up", lines, ledger_error)
+}
+
+/// A notice to the secretary that could not be written (`error`), of an `up` that goes on: keep
+/// it beside the ledger for the next `up` to deliver (Issue 2150) and say where, or, when it
+/// cannot be kept either, say its lines for the person to pass on.
+fn keep_notice(dir: &Path, what: &str, subject: &str, lines: &[String], error: &str) {
+    match keep_record(dir, subject, lines, error) {
+        Ok(path) => eprintln!(
+            "{what}: the notice to the secretary was not written: {error}; kept in {} for the \
+             next makiba up",
+            path.display()
+        ),
+        Err(e) => eprintln!(
+            "{what}: the notice to the secretary was not written: {error}; not kept either ({e}); \
+             tell the secretary this: {}",
+            lines.join(" | ")
+        ),
+    }
+}
+
+/// `keep_beside` for a record of `subject`.
+fn keep_record(
+    dir: &Path,
+    subject: &str,
+    lines: &[String],
+    ledger_error: &str,
+) -> Result<std::path::PathBuf, String> {
     use std::io::Write as _;
     let kept = kept_folder(dir, true)?.ok_or("no folder")?;
     let at = now()?;
-    let stem = format!("{at}.{}", std::process::id());
+    // Two records of one `up` never share a name.
+    let stem = match subject {
+        "up" => format!("{at}.{}", std::process::id()),
+        _ => format!("{at}.{}.{subject}", std::process::id()),
+    };
     let (tmp, name) = (format!("{stem}.tmp"), format!("{stem}.json"));
     let path = kept.path.join(&name);
-    let record = serde_json::json!({"subject": "up", "lines": lines, "at": at,
+    let record = serde_json::json!({"subject": subject, "lines": lines, "at": at,
                                     "ledger_error": ledger_error});
     let mut f = kept
         .open_at(&tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o600)
@@ -1942,13 +1964,23 @@ fn keep_beside(
     Ok(path)
 }
 
-/// In the caller's transaction: every record kept beside the ledger, oldest first, becomes its
-/// notice and entry (`door::up_needs_person`, subject `up`), so that the newest lines are the
-/// entry's. Returns the records taken, to be removed once the transaction is committed: a commit
-/// that fails leaves them for the next `up`. A file that is no record (a link, anything not a
-/// regular file, or no JSON record) is said on stderr and taken; one that cannot be read is said
-/// and left for the next `up`. Every record is opened in the folder's handle, never by its path.
+/// `take_records` of every record, as the tests take them in.
+#[cfg(test)]
 fn take_kept(w: &StateWriter, dir: &Path) -> Result<Taken, String> {
+    take_records(w, dir, true)
+}
+
+/// In the caller's transaction: every record kept beside the ledger, oldest first, becomes its
+/// notice and entry (`door::up_needs_person`, of the record's subject), so that the newest lines
+/// are the entry's; one of subject `NOTICE` becomes its notice alone (`take_notice`). Returns the
+/// records taken, to be removed once the transaction is committed: a commit that fails leaves
+/// them for the next `up`. A file that is no record (a link, anything not a regular file, or no
+/// JSON record) is said on stderr and taken; one that cannot be read is said and left for the
+/// next `up`. Every record is opened in the folder's handle, never by its path.
+///
+/// Without `key_step`, those of the approval key step stay: their entry carries no pass of its
+/// own, so only that step, which writes the pass again, takes them in (Issue 2150).
+fn take_records(w: &StateWriter, dir: &Path, key_step: bool) -> Result<Taken, String> {
     use std::io::Read as _;
     let Some(kept) = kept_folder(dir, false)? else {
         return Ok(Taken {
@@ -1997,14 +2029,24 @@ fn take_kept(w: &StateWriter, dir: &Path) -> Result<Taken, String> {
                 .iter()
                 .map(|l| l.as_str().map(str::to_string))
                 .collect();
-            (r["subject"] == "up").then_some((lines?, r["at"].as_str()?.to_string()))
+            let subject = r["subject"].as_str()?;
+            ["up", "approval_key", NOTICE]
+                .contains(&subject)
+                .then_some((subject, lines?, r["at"].as_str()?.to_string()))
         });
         match parsed {
-            Some((lines, at)) => {
+            Some(("approval_key", ..)) if !key_step => continue,
+            Some((NOTICE, lines, at)) => take_notice(w, &lines.join(" "), &at)?,
+            Some((subject, lines, mut at)) => {
+                // A clock stepped back since the record was kept: its time is never after now, so
+                // that the key step's own write, with its pass, still supersedes it (Issue 2150).
+                if subject == "approval_key" {
+                    at = at.min(now()?);
+                }
                 let id = name.trim_end_matches(".json");
                 daemon::door::up_needs_person(
                     w,
-                    "up",
+                    subject,
                     &lines,
                     Some(daemon::door::UpKept { at: &at, id }),
                 )
@@ -2021,6 +2063,25 @@ fn take_kept(w: &StateWriter, dir: &Path) -> Result<Taken, String> {
         kept: Some(kept),
         names,
     })
+}
+
+/// The notice of a kept record of subject `NOTICE`, kept at `at`, written once: a record whose
+/// removal failed is taken in again, and its words with their time are already a message.
+fn take_notice(w: &StateWriter, body: &str, at: &str) -> Result<(), String> {
+    let body = format!("{body} (kept beside the ledger since {at})");
+    let told: bool = w
+        .conn()
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages
+             WHERE sender = 'makibad' AND recipient = ?1 AND kind = 'notice' AND body = ?2)",
+            [crate::spec::AGENT_SECRETARY, body.as_str()],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !told {
+        daemon::door::up_notice(w, &body).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn remove_kept(taken: &Taken) {
@@ -2046,18 +2107,48 @@ fn say_not_taken(e: &str) {
     );
 }
 
-/// `take_kept` in a savepoint of the caller's transaction (Issue 836): on its error whatever it
+/// Whether a record of the approval key step is kept beside the ledger (Issue 2150), told by its
+/// name, so that a clean step opens a writer for it.
+fn key_record_waits(dir: &Path) -> bool {
+    kept_folder(dir, false)
+        .ok()
+        .flatten()
+        .and_then(|kept| kept.names().ok())
+        .is_some_and(|names| names.iter().any(|n| n.ends_with(".approval_key.json")))
+}
+
+/// In the caller's transaction, what the approval key step leaves in the ledger: the records kept
+/// of it, then the entry of its lines `needs_person` with `pass`, or, with no lines, the open
+/// entry withdrawn. One transaction, so that a kept record's entry, which carries no pass of its
+/// own, is never committed without what this step says of it (Issue 2150).
+fn write_key_step(
+    w: &StateWriter,
+    dir: &Path,
+    needs_person: &[String],
+    pass: Option<&serde_json::Value>,
+) -> Result<Taken, Failure> {
+    let taken = take_kept_or_none(w, dir, true)?;
+    let written = if needs_person.is_empty() {
+        daemon::door::up_clean(w, "approval_key").map(drop)
+    } else {
+        daemon::door::up_needs_person_pass(w, "approval_key", needs_person, None, pass).map(drop)
+    };
+    written.map_err(|e| (ErrorKind::Internal, e.to_string()))?;
+    Ok(taken)
+}
+
+/// `take_records` in a savepoint of the caller's transaction (Issue 836): on its error whatever it
 /// wrote is rolled back (a take-in mark without its notice would make every later `up` skip that
 /// record), the error is said on stderr, and nothing is taken, so the caller still writes its own
 /// record. An error of the savepoint itself is returned.
-fn take_kept_or_none(w: &StateWriter, dir: &Path) -> Result<Taken, Failure> {
+fn take_kept_or_none(w: &StateWriter, dir: &Path, key_step: bool) -> Result<Taken, Failure> {
     let sql = |q: &str| {
         w.conn()
             .execute_batch(q)
             .map_err(|e| (ErrorKind::Internal, format!("cannot write state.db: {e}")))
     };
     sql("SAVEPOINT take_kept")?;
-    match take_kept(w, dir) {
+    match take_records(w, dir, key_step) {
         Ok(taken) => {
             sql("RELEASE take_kept")?;
             Ok(taken)
@@ -2101,7 +2192,7 @@ pub(crate) fn record_failure(printed: String) {
              ledger's write lock"
         )),
         None => with_ledger_for(&dir, FAILURE_WAIT, |w| {
-            let taken = take_kept_or_none(w, &dir)?;
+            let taken = take_kept_or_none(w, &dir, false)?;
             daemon::door::up_needs_person(w, "up", &lines, None)
                 .map_err(|e| (ErrorKind::Internal, e.to_string()))?;
             Ok(taken)
@@ -2238,6 +2329,69 @@ mod tests {
         assert_eq!(take_kept(&w, dir.path()).unwrap().names.len(), 1);
         w.commit().unwrap();
         assert_eq!(up_rows(&w), (vec!["[\"new\"]".to_string()], 2));
+    }
+
+    /// Issue 2150, diff review: a failing `up` leaves the key step's kept record for an `up` that
+    /// reaches the key step, so no entry of it is ever without the pass that step gives.
+    #[test]
+    fn a_failing_up_leaves_the_key_steps_kept_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines = ["approval key: not made".to_string()];
+        let kept = keep_record(dir.path(), "approval_key", &lines, "busy").unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        w.begin().unwrap();
+        let taken = take_kept_or_none(&w, dir.path(), false).unwrap();
+        w.commit().unwrap();
+        assert!(taken.names.is_empty(), "{:?}", taken.names);
+        assert_eq!(up_rows(&w), (Vec::new(), 0));
+        assert!(kept.exists());
+        assert!(key_record_waits(dir.path()));
+        // The key step's own write fails after the record's: neither stays.
+        w.conn()
+            .execute_batch(
+                "CREATE TRIGGER refuse_new BEFORE INSERT ON messages
+                 WHEN NEW.body NOT LIKE '%kept beside the ledger since%'
+                 BEGIN SELECT RAISE(ABORT, 'test: notice refused'); END;",
+            )
+            .unwrap();
+        w.begin().unwrap();
+        assert!(write_key_step(&w, dir.path(), &lines, None).is_err());
+        w.rollback().unwrap();
+        assert_eq!(up_rows(&w), (Vec::new(), 0));
+        assert!(kept.exists());
+        w.conn().execute_batch("DROP TRIGGER refuse_new;").unwrap();
+        w.begin().unwrap();
+        let taken = write_key_step(&w, dir.path(), &lines, None).unwrap();
+        w.commit().unwrap();
+        assert_eq!(taken.names.len(), 1);
+        assert_eq!(up_rows(&w).1, 2);
+    }
+
+    /// Issue 2150, diff review: a key step's record kept before the clock stepped back, so dated
+    /// after now, is still superseded by the step's own write: the entry carries its pass.
+    #[test]
+    fn a_key_record_dated_after_now_leaves_the_pass_of_the_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines = ["approval key: not made".to_string()];
+        let kept = keep_record(dir.path(), "approval_key", &lines, "busy").unwrap();
+        let record = serde_json::json!({"subject": "approval_key", "lines": lines,
+                                        "at": "2999-01-01T00:00:00.000Z", "ledger_error": "busy"});
+        std::fs::write(&kept, format!("{record}\n")).unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        let pass = serde_json::json!({"case_sum": "current"});
+        w.begin().unwrap();
+        let taken = write_key_step(&w, dir.path(), &lines, Some(&pass)).unwrap();
+        w.commit().unwrap();
+        assert_eq!(taken.names.len(), 1);
+        let got: String = w
+            .conn()
+            .query_row(
+                "SELECT json_extract(context_json, '$.pass.case_sum') FROM pending",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(got, "current");
     }
 
     /// Issue 695, diff review: a kept record that cannot be read now is left in place for a later
