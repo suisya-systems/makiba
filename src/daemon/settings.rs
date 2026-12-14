@@ -17,6 +17,11 @@ pub const CAPACITY_KEY: &str = "max_concurrent_workers";
 pub const RENEW_IDLE_KEY: &str = "renew_idle_minutes";
 /// The minutes when the person set none.
 pub const RENEW_IDLE_DEFAULT: u32 = 5;
+/// Whether makibad keeps a triage lane of the project running (Issue 2151): `on` or `off`, off
+/// when never set. Setting it `on` is the person's approval of the lane (`belt::keep_setting_lanes`).
+pub const TRIAGE_LANE_KEY: &str = "triage_lane";
+/// Its value when never set.
+pub const TRIAGE_LANE_DEFAULT: &str = "off";
 
 pub enum Kind {
     /// One of these values; the words of a value are the row of this prefix and the value.
@@ -78,10 +83,14 @@ fn asking() -> Vec<&'static str> {
         .collect()
 }
 
+fn on_off() -> Vec<&'static str> {
+    vec!["on", "off"]
+}
+
 const LANG: &str = "settings.lang.";
 
 /// Every setting `config` knows (spec section 12).
-pub static SETTINGS: [Setting; 13] = [
+pub static SETTINGS: [Setting; 14] = [
     setting(
         CAPACITY_KEY,
         false,
@@ -148,6 +157,16 @@ pub static SETTINGS: [Setting; 13] = [
         setting(ASKING_KEY, true, Kind::Choice(asking, "asking."), true),
         Loosens::Values(&["flagged", "fewest"]),
     ),
+    // Issue 2151: `on` starts work with no range approval of the person's.
+    loosening(
+        setting(
+            TRIAGE_LANE_KEY,
+            true,
+            Kind::Choice(on_off, "setting.triage_lane."),
+            true,
+        ),
+        Loosens::Values(&["on"]),
+    ),
     // The paths the person named for the secretary to read (Issue 2011); no screen row yet.
     setting(
         crate::hooks::secretary_reads::PATHS_KEY,
@@ -210,7 +229,11 @@ pub fn read(
             } else {
                 let stored = super::language::get(c, p, s.key)?;
                 let set = stored.is_some();
-                let unset = (s.key == "artifact_language").then(|| "en".to_string());
+                let unset = match s.key {
+                    "artifact_language" => Some("en".to_string()),
+                    TRIAGE_LANE_KEY => Some(TRIAGE_LANE_DEFAULT.to_string()),
+                    _ => None,
+                };
                 (json!(stored.or(unset)), set)
             };
             out.push(json!({"project": p, "key": s.key, "value": value, "set": set}));

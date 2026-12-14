@@ -154,6 +154,7 @@ pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
     "tracked_write_answered",
     "transfer_asked",
     "file_transferred",
+    "triage_lane_held",
 ];
 
 /// The kinds of a message (`messages.kind`, spec section 5).
@@ -269,6 +270,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.allow",
     "$.allowed",
     "$.approval",
+    "$.approval_mode",
     "$.approved_in",
     "$.attempt",
     "$.backlog_refs",
@@ -380,6 +382,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.run_attempt",
     "$.run_attempts",
     "$.run_id",
+    "$.setting",
     "$.shared",
     "$.spawn_id",
     "$.stage",

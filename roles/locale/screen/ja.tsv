@@ -505,6 +505,11 @@ setting.asking	確認を求める頻度
 setting.asking.does	どの変更であなたの「はい」を待つかを決めます。
 setting.asking.flagged.confirm	CI と makiba の確認を通った変更は、あなたに確認せずにマージできるようになります。
 setting.asking.fewest.confirm	CI と makiba の確認を通った変更は、あなたに確認せずにマージできるようになります。普段のテストの変更も、より多くが確認なしになります。
+setting.triage_lane	トリアージ枠
+setting.triage_lane.does	もう 1 人のワーカーが、このプロジェクトのゴールに役立つ Issue にゴールの順で取り組みます。範囲の承認は求めません。
+setting.triage_lane.on	オン
+setting.triage_lane.off	オフ
+setting.triage_lane.on.confirm	ゴールに役立つ Issue の作業が、あなたの範囲の承認なしに自動で始まります（5 タスクずつ）。オフにするまで続きます。
 setting.artifact_language	プルリクエストと Issue の言語
 setting.artifact_language.does	このプロジェクトのプルリクエスト、Issue、コミットメッセージをこの言語で書きます。
 setting.allowed_repo_owners	窓口がリポジトリを追加してよい GitHub の所有者
