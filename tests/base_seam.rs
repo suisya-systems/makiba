@@ -1,11 +1,13 @@
 //! M1-1: the base is a part that can be replaced. No file under `src/` outside `src/base/` names
 //! `herdr` or `hc` (the module `herdr` is private to `base`, so the compiler stops an import; this
-//! test holds the names, comments and strings included).
+//! test holds the names, comments and strings included), and none names a variable of the base,
+//! `HC_*` (Issue 2149).
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The files under `root/src` outside `root/src/base` that name `herdr` or `hc` as a word.
+/// The files under `root/src` outside `root/src/base` that name `herdr` or `hc` as a word, or a
+/// word that starts with `hc_`, in any case.
 fn violations(root: &Path) -> Vec<String> {
     fn walk(dir: &Path, skip: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -33,7 +35,11 @@ fn violations(root: &Path) -> Vec<String> {
         for (n, line) in text.lines().enumerate() {
             let hit = line
                 .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                .any(|w| w.eq_ignore_ascii_case("herdr") || w.eq_ignore_ascii_case("hc"));
+                .any(|w| {
+                    w.eq_ignore_ascii_case("herdr")
+                        || w.eq_ignore_ascii_case("hc")
+                        || w.to_ascii_lowercase().starts_with("hc_")
+                });
             if hit {
                 found.push(format!("{}:{}: {}", f.display(), n + 1, line.trim()));
             }
@@ -69,4 +75,11 @@ fn the_scan_fails_on_a_scratch_tree_with_an_offending_module() {
 
     fs::write(src.join("leak.rs"), "fn x() { run(\"hc\"); }\n").unwrap();
     assert_eq!(violations(dir.path()).len(), 1);
+
+    let variable = "const V: &str = \"HC_SESSION\";\n";
+    fs::write(src.join("base/vars.rs"), variable).unwrap();
+    fs::write(src.join("leak.rs"), variable).unwrap();
+    let found = violations(dir.path());
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("leak.rs"));
 }
