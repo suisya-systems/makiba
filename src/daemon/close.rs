@@ -323,6 +323,11 @@ impl Close {
         if j.task.is_empty() || j.task.starts_with('.') || j.task.contains(['/', '\\']) {
             return Err(format!("task id {:?} is not a plain name", j.task));
         }
+        // Issue 2006: the check after the worker's calls ends with its terminals.
+        let hooks = self.places.settings.with_file_name("git-hooks");
+        timed(&j.task, "the tracked-files folder delete", || {
+            super::tracked_files::remove(&hooks, &j.task)
+        })?;
         let settings = self.places.settings.join(format!("{}.json", j.task));
         match timed(&j.task, "the settings file delete", || {
             std::fs::remove_file(&settings)

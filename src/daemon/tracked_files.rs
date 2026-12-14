@@ -1,0 +1,428 @@
+//! Issue 2006, layer 2: makibad's side of the check after a worker's calls
+//! (`crate::hooks::tracked_files`).
+//!
+//! - `TrackedFiles::pass` takes each stop the hook wrote (`stops/<stop id>.json` in the task's
+//!   folder) in as the event `tracked_write_stopped` and one pending question of the run, the
+//!   abandon question (`door::abandon_question`), answered only by the person
+//!   (`door::tracked_write_refusal`). A stop whose file still stands and whose every entry was
+//!   withdrawn is asked again, with no second event. The person's no lifts the stop: the hook's
+//!   state goes first and the stop file last, then `tracked_write_answered` is recorded. A yes is
+//!   recorded only: the stop stays until the secretary's abandon close.
+//! - `push_refusal` is the push's check of the content leaving the run: while a stop stands, or
+//!   its entry is open, nothing goes; else each regular-file blob of the head's tree must be in a
+//!   trusted tree (the base, the branch at origin, a head the ledger records for the task) or let
+//!   through by `certified`.
+//! - `remove` ends the folder with the run's close.
+
+use crate::db::Result;
+use crate::db::writer::{NewEvent, StateWriter};
+use crate::hooks::tracked_files as hook;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+/// The stop's line (`pending.context_json` `stop_line`).
+pub const LINE: &str = "tracked_write";
+
+/// The folder of the task's check under the hooks folder (`<state>/git-hooks`).
+pub const DIR: &str = "tracked-files";
+
+/// How long the pass waits for a task's lock: a hook holding it is judged again next tick.
+const PASS_WAIT: Duration = Duration::from_millis(500);
+
+/// `<hooks>/tracked-files/<task>`.
+pub fn dir(hooks: &Path, task: &str) -> PathBuf {
+    hooks.join(DIR).join(task)
+}
+
+/// Whether `task` is a plain file name.
+fn plain(task: &str) -> bool {
+    !task.is_empty() && !task.starts_with('.') && !task.contains(['/', '\\', '\0'])
+}
+
+/// The task's folder removed with its close, under its lock.
+pub fn remove(hooks: &Path, task: &str) -> std::result::Result<(), String> {
+    if !plain(task) {
+        return Err(format!("task id {task:?} is not a plain name"));
+    }
+    let d = dir(hooks, task);
+    if !d.exists() {
+        return Ok(());
+    }
+    // The terminals are ended: a hook still holding the lock is past its own budget.
+    let _lock = hook::lock(&d, hook::LOCK_WAIT).ok();
+    match std::fs::remove_dir_all(&d) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", d.display())),
+        _ => Ok(()),
+    }
+}
+
+// --- The pass ---------------------------------------------------------------------------------
+
+pub struct TrackedFiles {
+    hooks: PathBuf,
+}
+
+impl TrackedFiles {
+    /// The pass of the organization whose state folder is `state`.
+    pub fn new(state: &Path) -> TrackedFiles {
+        TrackedFiles {
+            hooks: state.join("git-hooks"),
+        }
+    }
+
+    pub fn pass(&self, w: &StateWriter) -> Result<()> {
+        for f in std::fs::read_dir(self.hooks.join(DIR))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let task = f.file_name().to_string_lossy().into_owned();
+            if !plain(&task) {
+                continue;
+            }
+            let open: Option<i64> = w
+                .conn()
+                .query_row(
+                    "SELECT id FROM runs WHERE task_id = ?1
+                       AND status NOT IN ('completed', 'abandoned')",
+                    [&task],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if open.is_none() {
+                continue;
+            }
+            let d = f.path();
+            let stops = match hook::lock(&d, PASS_WAIT) {
+                Ok(_lock) => hook::stops(&d),
+                Err(_) => continue,
+            };
+            for (id, record) in stops {
+                if record.is_none() {
+                    eprintln!(
+                        "makibad: the stop {id} of {task} cannot be read; it stands and is asked"
+                    );
+                }
+                let record = record.unwrap_or_else(|| json!({}));
+                w.transaction(|w| ask(w, &task, &id, &record))?;
+            }
+        }
+        self.answers(w)
+    }
+
+    /// Acts on each answer of the person to a stop that has no `tracked_write_answered` yet.
+    fn answers(&self, w: &StateWriter) -> Result<()> {
+        let rows: Vec<(i64, String, String, String)> = w
+            .conn()
+            .prepare(
+                "SELECT p.id, r.task_id, p.answer, json_extract(p.context_json, '$.stop_id')
+                   FROM pending p JOIN runs r ON r.id = p.run_id
+                  WHERE json_extract(p.context_json, '$.stop_line') = ?1
+                    AND p.status = 'answered' AND p.answered_by = ?2
+                    AND json_extract(p.context_json, '$.stop_id') IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM events e
+                         WHERE e.kind = 'tracked_write_answered'
+                           AND json_extract(e.payload_json, '$.pending_id') = p.id)
+                  ORDER BY p.id",
+            )?
+            .query_map(params![LINE, crate::spec::AGENT_PERSON], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        for (id, task, answer, stop) in rows {
+            if !plain(&task) || !plain(&stop) {
+                continue;
+            }
+            if answer == "no" {
+                let d = dir(&self.hooks, &task);
+                let Ok(_lock) = hook::lock(&d, PASS_WAIT) else {
+                    continue;
+                };
+                if let Err(e) = lift(&d, &stop) {
+                    eprintln!("makibad: the stop {stop} of {task} cannot be lifted: {e}");
+                    continue;
+                }
+            }
+            w.transaction(|w| {
+                w.append_event(&NewEvent {
+                    kind: "tracked_write_answered",
+                    actor: Some("makibad"),
+                    payload: Some(&json!({
+                        "task_id": task, "pending_id": id, "stop_id": stop, "answer": answer,
+                    })),
+                    run_task_id: Some(&task),
+                    ..Default::default()
+                })
+                .map(|_| ())
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// The person's no: the hook's state removed while the stop file stands, the stop file last.
+fn lift(d: &Path, stop: &str) -> std::result::Result<(), String> {
+    let file = d.join(hook::STOPS).join(format!("{stop}.json"));
+    if !file.exists() {
+        // Cut off after its removal: only the event is left to record.
+        return Ok(());
+    }
+    let gone = |r: std::io::Result<()>, what: &str| match r {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{what}: {e}")),
+        _ => Ok(()),
+    };
+    gone(std::fs::remove_file(d.join(hook::STATE)), hook::STATE)?;
+    for sub in [hook::BLOBS, hook::INFLIGHT, hook::DONE] {
+        gone(std::fs::remove_dir_all(d.join(sub)), sub)?;
+    }
+    gone(std::fs::remove_file(&file), "the stop file")
+}
+
+/// The stop `id` of `task`: its event and entry when it has no event; a new entry when every entry
+/// of it was withdrawn.
+fn ask(w: &StateWriter, task: &str, id: &str, record: &Value) -> Result<()> {
+    let c = w.conn();
+    let known: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'tracked_write_stopped'
+                          AND json_extract(payload_json, '$.stop_id') = ?1)",
+        [id],
+        |r| r.get(0),
+    )?;
+    let standing: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pending
+                         WHERE json_extract(context_json, '$.stop_line') = ?1
+                           AND json_extract(context_json, '$.stop_id') = ?2
+                           AND status <> 'withdrawn')",
+        params![LINE, id],
+        |r| r.get(0),
+    )?;
+    if known && standing {
+        return Ok(());
+    }
+    let text = |k: &str| record[k].as_str().unwrap_or_default().to_string();
+    let list = |k: &str| -> Vec<String> {
+        record[k]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    };
+    let cause = match text("cause") {
+        c if c.is_empty() => "a stop that cannot be read".to_string(),
+        c => c,
+    };
+    let paths = list("paths");
+    if !known {
+        w.append_event(&NewEvent {
+            kind: "tracked_write_stopped",
+            actor: Some("makibad"),
+            payload: Some(&json!({
+                "task_id": task, "stop_id": id, "cause": cause, "paths": paths,
+            })),
+            run_task_id: Some(task),
+            ..Default::default()
+        })?;
+    }
+    let shown = if paths.is_empty() {
+        "no path named".to_string()
+    } else {
+        paths.join(", ")
+    };
+    let why = format!("a Bash call changed what git tracks past the worktree: {cause}; {shown}");
+    let context = json!({
+        "by": "makibad", "to": crate::spec::AGENT_PERSON, "stop_line": LINE, "stop_id": id,
+        "owner": true, "why": why,
+        "background": format!(
+            "The check after each of {task}'s calls found that a call changed files git tracks in \
+             a way it could not only undo ({cause}). What it could put back in the worktree it \
+             put back; what is in the run's index or commits it cannot undo. Every call of the \
+             worker but a blocked report is refused until this is answered. The calls: {}",
+            list("calls").join("; ")
+        ),
+        "if_yes": "the secretary closes the run as abandoned with --abandon, --reason (this entry's why) and --pending (this entry): its commits stay in the project's repository, its uncommitted work is removed; the secretary then dispatches the task again",
+        "if_no": "the run goes on from its state now; makibad lifts the stop; a commit holding the change is still not pushed",
+    });
+    c.execute(
+        "INSERT INTO pending (run_id, kind, question, context_json, status)
+         VALUES ((SELECT id FROM runs WHERE task_id = ?1), 'question', ?2, ?3, 'escalated')",
+        params![
+            task,
+            super::door::abandon_question(task),
+            context.to_string()
+        ],
+    )?;
+    let entry = c.last_insert_rowid();
+    let body = format!(
+        "{task} is stopped by the check after its calls (a Bash call changed what git tracks past \
+         the worktree: {cause}), pending entry {entry}: {}. Put it to the person with its link; \
+         only the person answers it, and the answer comes back to you. A withdrawn entry is asked \
+         again while the stop stands.",
+        super::door::abandon_question(task)
+    );
+    super::door::notice(w, crate::spec::AGENT_SECRETARY, task, &body)?;
+    Ok(())
+}
+
+// --- The push check ---------------------------------------------------------------------------
+
+/// What the push check reads of the ledger when the job starts.
+#[derive(Clone, Debug, Default)]
+pub struct Ledger {
+    /// Every head the ledger records for the task (`branch_pushed`, `branch_updated`,
+    /// `branch_found`).
+    pub heads: Vec<String>,
+    /// An entry of the task's stops is waiting for the person.
+    pub open_entry: bool,
+}
+
+impl Ledger {
+    pub fn read(c: &Connection, task: &str) -> rusqlite::Result<Ledger> {
+        let heads = c
+            .prepare(
+                "SELECT DISTINCT h FROM (
+                   SELECT json_extract(payload_json, '$.head') AS h FROM events
+                    WHERE kind IN ('branch_pushed', 'branch_found')
+                      AND json_extract(payload_json, '$.task_id') = ?1
+                   UNION ALL SELECT json_extract(payload_json, '$.new') FROM events
+                    WHERE kind = 'branch_updated' AND json_extract(payload_json, '$.task_id') = ?1
+                   UNION ALL SELECT json_extract(payload_json, '$.old') FROM events
+                    WHERE kind = 'branch_updated' AND json_extract(payload_json, '$.task_id') = ?1)
+                 WHERE h IS NOT NULL ORDER BY h",
+            )?
+            .query_map([task], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        let open_entry = c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pending p JOIN runs r ON r.id = p.run_id
+                             WHERE r.task_id = ?1
+                               AND json_extract(p.context_json, '$.stop_line') = ?2
+                               AND p.status IN ('open', 'escalated', 'set_aside'))",
+            params![task, LINE],
+            |r| r.get(0),
+        )?;
+        Ok(Ledger { heads, open_entry })
+    }
+}
+
+/// git in the project's clone: its output, or why not.
+fn git(repo: &Path, args: &[&str]) -> std::result::Result<Vec<u8>, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["-c", super::run_repo::HOOKS_OFF])
+        .args(args)
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
+}
+
+/// (mode, blob, path) of every blob of `commit`'s tree.
+fn blobs(repo: &Path, commit: &str) -> std::result::Result<Vec<(String, String, String)>, String> {
+    let out = git(repo, &["ls-tree", "-r", "-z", "--full-tree", commit])?;
+    Ok(out
+        .split(|b| *b == 0)
+        .filter(|r| !r.is_empty())
+        .filter_map(|rec| {
+            let rec = String::from_utf8_lossy(rec);
+            let (meta, path) = rec.split_once('\t')?;
+            let f: Vec<&str> = meta.split_whitespace().collect();
+            match f.as_slice() {
+                [mode, "blob", blob] => {
+                    Some((mode.to_string(), blob.to_string(), path.to_string()))
+                }
+                _ => None,
+            }
+        })
+        .collect())
+}
+
+/// Whether `rev` names a commit in the clone.
+fn commit(repo: &Path, rev: &str) -> bool {
+    git(
+        repo,
+        &["rev-parse", "-q", "--verify", &format!("{rev}^{{commit}}")],
+    )
+    .is_ok()
+}
+
+/// Why `head` may not leave the run of `task` (Issue 2006), or `None`. `hooks` is
+/// `<state>/git-hooks`; `repo` the project's clone, where `base` and `head` are; `branch` the
+/// run's branch. A task with no folder is not checked (a launch before this check).
+pub fn push_refusal(
+    hooks: &Path,
+    repo: &Path,
+    task: &str,
+    branch: &str,
+    base: &str,
+    head: &str,
+    ledger: &Ledger,
+) -> std::result::Result<Option<String>, String> {
+    if !plain(task) {
+        return Err(format!("task id {task:?} is not a plain name"));
+    }
+    let d = dir(hooks, task);
+    if !d.is_dir() {
+        return Ok(None);
+    }
+    let (stops, certs) = {
+        let _lock = hook::lock(&d, hook::LOCK_WAIT).map_err(|e| {
+            format!("the check of the content a worker's calls wrote cannot be read: {e}")
+        })?;
+        (hook::stops(&d), hook::certified(&d))
+    };
+    if !stops.is_empty() || ledger.open_entry {
+        return Ok(Some(format!(
+            "the run is stopped by the check after its calls (a Bash call changed what git tracks \
+             past the worktree): nothing is pushed until the person answers its pending entry{}",
+            stops
+                .first()
+                .map(|(id, _)| format!(" (stop {id})"))
+                .unwrap_or_default()
+        )));
+    }
+    let mut trusted = BTreeSet::new();
+    let origin = format!("refs/remotes/origin/{branch}");
+    let mut trees = vec![base.to_string()];
+    if commit(repo, &origin) {
+        trees.push(origin);
+    }
+    trees.extend(ledger.heads.iter().filter(|h| commit(repo, h)).cloned());
+    for t in &trees {
+        trusted.extend(blobs(repo, t)?.into_iter().map(|(_, b, _)| b));
+    }
+    let ok = hook::let_through(&certs, &trusted);
+    let bad: Vec<String> = blobs(repo, head)?
+        .into_iter()
+        .filter(|(mode, b, _)| (mode == "100644" || mode == "100755") && !ok.contains(b))
+        .map(|(_, _, p)| p)
+        .collect();
+    if bad.is_empty() {
+        return Ok(None);
+    }
+    let more = if bad.len() > 20 {
+        format!(" and {} more", bad.len() - 20)
+    } else {
+        String::new()
+    };
+    Ok(Some(format!(
+        "the head holds content no file tool wrote in this run and that was not in the base or \
+         already pushed: {}{more}; write each named file once with the Write tool (the same bytes \
+         will do), commit, and push again",
+        bad.iter().take(20).cloned().collect::<Vec<_>>().join(", ")
+    )))
+}

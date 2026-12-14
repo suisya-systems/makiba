@@ -769,6 +769,29 @@ impl Prepare {
             &record.display().to_string(),
         )
         .map_err(|e| e.to_string())?;
+        // Issue 2006: where the check after a worker's call keeps its state, and the run's
+        // repository and worktree it reads; a document run has no tracked files to watch.
+        if role == Role::Worker {
+            match l.task.as_deref().filter(|_| l.kind != "document") {
+                Some(task) => {
+                    let dir = super::tracked_files::dir(&self.hooks_dir()?, task);
+                    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                    let gitdir = std::path::absolute(run_repo::dir(&self.places.settings, task))
+                        .map_err(|e| e.to_string())?;
+                    let tree = std::path::absolute(&workplace).map_err(|e| e.to_string())?;
+                    for (var, value) in [
+                        ("MAKIBA_TRACKED_DIR", dir),
+                        ("MAKIBA_RUN_GIT", gitdir),
+                        ("MAKIBA_RUN_TREE", tree),
+                    ] {
+                        agents::set_env(&settings_file, var, &value.display().to_string())
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                None => agents::set_env(&settings_file, "MAKIBA_TRACKED", "off")
+                    .map_err(|e| e.to_string())?,
+            }
+        }
         if let Some(m) = &memory {
             agents::set_memory_dir(&settings_file, m).map_err(|e| e.to_string())?;
         }

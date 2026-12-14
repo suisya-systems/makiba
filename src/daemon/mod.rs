@@ -62,6 +62,7 @@ pub mod setup;
 pub mod snapshot;
 pub mod suite;
 mod tick;
+pub mod tracked_files;
 pub mod translate;
 mod triage;
 pub mod unasked;
@@ -635,6 +636,7 @@ fn serve_until(
     let mut park = park::Park::new(&org.to_string_lossy(), park::after_from_env());
     let mut auto_refused = auto_refused::AutoRefused::new(dir);
     let hook_refused = hook_refused::HookRefused::new(dir);
+    let tracked_files = tracked_files::TrackedFiles::new(dir);
     let mut restart = false;
     while !stop.load(Ordering::SeqCst) {
         // A test's stop of the tick while the process lives (Issue 563; debug builds only).
@@ -803,6 +805,12 @@ fn serve_until(
             clock.time("hook_refused", || {
                 if let Err(e) = hook_refused.pass(&w) {
                     eprintln!("makibad: hook refused: {e}");
+                }
+            });
+            // Issue 2006: the stops of the check after a worker's calls, and their answers.
+            clock.time("tracked_files", || {
+                if let Err(e) = tracked_files.pass(&w) {
+                    eprintln!("makibad: tracked files: {e}");
                 }
             });
             // Before the dispatch pass: a task the belt puts in is taken on the same tick.

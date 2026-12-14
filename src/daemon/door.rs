@@ -141,6 +141,43 @@ fn auto_mode_refusal(
     })
 }
 
+/// Issue 2006: why `role` may not answer or withdraw the entry `args` names, a stop of the check
+/// after a worker's call (`tracked_files::LINE`), or `None`: only the person does, and never typed.
+fn tracked_write_refusal(
+    w: &StateWriter,
+    v: Verb,
+    role: Role,
+    args: &Value,
+) -> rusqlite::Result<Option<String>> {
+    let withdraw = v == Verb::Pending && args["action"] == json!("withdraw");
+    if v != Verb::Answer && !withdraw {
+        return Ok(None);
+    }
+    let Some(id) = args["id"].as_i64() else {
+        return Ok(None);
+    };
+    let entry: bool = w.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM pending WHERE id = ?1
+                          AND json_extract(context_json, '$.stop_line') = ?2)",
+        params![id, super::tracked_files::LINE],
+        |r| r.get(0),
+    )?;
+    if !entry {
+        return Ok(None);
+    }
+    Ok(if role != Role::Person {
+        Some(format!(
+            "pending entry {id} is a stop of a Bash call that changed what git tracks: only the person answers or withdraws it"
+        ))
+    } else if args["typed"] == json!(true) {
+        Some(format!(
+            "pending entry {id} is a stop of a Bash call that changed what git tracks: its answer is never typed"
+        ))
+    } else {
+        None
+    })
+}
+
 /// Issue 2043: why `role` may not answer the entry `args` names, a read a worker's sandbox
 /// refused (`read_extend`), or `None`: only the person does, and never typed. Its withdrawal is
 /// not refused: it opens nothing.
@@ -790,6 +827,16 @@ impl Door {
         }
         // Issue 1473: whether a step auto mode refused is tried again is the person's alone.
         if let Some(message) = auto_mode_refusal(&w, v, role, &args).map_err(internal)? {
+            let r = Err(refuse(
+                ErrorKind::Denied,
+                message,
+                "the person answers it with makiba answer in their own shell",
+            ));
+            let _ = record(&w, &actor, verb, &args, idem, &r);
+            return r;
+        }
+        // Issue 2006: a stop of the check after a worker's call is the person's alone, never typed.
+        if let Some(message) = tracked_write_refusal(&w, v, role, &args).map_err(internal)? {
             let r = Err(refuse(
                 ErrorKind::Denied,
                 message,

@@ -42,6 +42,8 @@ pub mod secretary_boundary;
 pub mod secretary_reads;
 pub mod shell;
 pub mod test_commit;
+pub mod tracked_files;
+pub mod tracked_write;
 pub mod words;
 pub mod worker_boundary;
 
@@ -171,7 +173,18 @@ const HOOKS: &[(&str, Hook, &[crate::lines::Id])] = &[
     (
         "worker-boundary",
         worker_boundary::check,
-        &[crate::lines::L_K4, crate::lines::L_K5, crate::lines::L_K15],
+        &[
+            crate::lines::L_K4,
+            crate::lines::L_K5,
+            crate::lines::L_K15,
+            crate::lines::S_27,
+        ],
+    ),
+    // Issue 2006, layer 2: the check after each worker call of what it did to tracked files.
+    (
+        "tracked-files",
+        tracked_files::check,
+        &[crate::lines::S_27, crate::lines::S_9],
     ),
     (
         "secretary-boundary",

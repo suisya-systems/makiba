@@ -1,0 +1,1887 @@
+//! `makiba hook tracked-files` (Issue 2006, layer 2, step S-27): the check after each worker call
+//! of what it did to the files git tracks in its worktree.
+//!
+//! The text check (`hook worker-boundary`, `tracked_write`) refuses the Bash forms it can read
+//! before they run. This hook compares the worktree after a call with the last accepted state E,
+//! restores a tracked file a Bash call changed, and refuses the call; and it records, in
+//! `certified`, the bytes a file tool's own input determines, which the push (`push_refusal` in
+//! `crate::daemon::tracked_files`) lets leave the run. What git checks out of a commit is accepted
+//! in the worktree, and judged at the push instead: the push is the boundary for content.
+//!
+//! Its folder is `MAKIBA_TRACKED_DIR` (`<state>/git-hooks/tracked-files/<task>`, made by makibad,
+//! outside the worker's write surface); the run's repository `MAKIBA_RUN_GIT` and its worktree
+//! `MAKIBA_RUN_TREE` come with it from the launch settings. A document run carries
+//! `MAKIBA_TRACKED=off`; any other launch without the three is refused (fail closed). In the folder:
+//!
+//! - `lock`: every invocation holds it for its whole read, compare, restore and record write;
+//! - `state.json`: E, with `blobs/<raw id>` holding the bytes git's objects cannot give back;
+//! - `inflight/` and `done/`: one record per call between its `PreToolUse` and the batch that
+//!   judges it; a record older than `STALE_MS` is marked stale and no longer holds judging back;
+//! - `certified`: one line per byte string a file tool demonstrably wrote (`raw clean`, and for an
+//!   Edit `raw clean source-raw source-clean`), appended only, read by the push;
+//! - `stops/<stop id>.json`: one file per stop, written without the lock; while one stands every
+//!   call but a blocked report is refused, and makibad asks the person (`daemon::tracked_files`).
+//!
+//! Choices of the build, inside the approved design: a forbidden path stops the run when its own
+//! index or HEAD-tree entry changed during the batch (the change may have been staged or
+//! committed), and is only restored otherwise; a post-hook with no record of the current
+//! generation is judged as a call with no grant once no call is in flight, and certifies nothing.
+
+use super::Refusal;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::CString;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// The step every refusal here names.
+const LINE: crate::lines::Id = crate::lines::S_27;
+
+pub const STATE: &str = "state.json";
+pub const BLOBS: &str = "blobs";
+pub const INFLIGHT: &str = "inflight";
+pub const DONE: &str = "done";
+pub const STOPS: &str = "stops";
+pub const CERTIFIED: &str = "certified";
+pub const LOCK: &str = "lock";
+
+/// The report tool, which passes a stop when it reports blocked.
+const REPORT: &str = "mcp__makiba__report";
+
+/// A record older than this no longer holds judging back.
+const STALE_MS: u64 = 60_000;
+/// A stale mark older than this is removed.
+const DAY_MS: u64 = 86_400_000;
+/// How long an invocation waits for the lock before it stops the run.
+pub const LOCK_WAIT: Duration = Duration::from_secs(10);
+/// Past this the watchdog writes a stop, before the frame's budget (`CHECK_BUDGET`, 20 s) refuses.
+const WATCHDOG: Duration = Duration::from_secs(19);
+/// How long one git may take.
+const GIT_DEADLINE: Duration = Duration::from_secs(8);
+
+/// The file tools, whose own input determines the bytes they write.
+const FILE_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
+
+/// git's subcommands a git-only line may run.
+const GIT_ONLY: &[&str] = &[
+    "merge",
+    "cherry-pick",
+    "checkout",
+    "switch",
+    "reset",
+    "revert",
+    "pull",
+    "am",
+    "rebase",
+];
+
+/// Where the hook works, from the launch settings.
+pub struct Places {
+    pub dir: PathBuf,
+    pub git: PathBuf,
+    pub tree: PathBuf,
+}
+
+/// Why a check fails: a refusal of the call, or a stop of the run.
+enum Fail {
+    Refuse(Refusal),
+    Stop {
+        cause: String,
+        paths: Vec<String>,
+        calls: Vec<String>,
+    },
+}
+
+impl From<String> for Fail {
+    fn from(cause: String) -> Fail {
+        Fail::Stop {
+            cause,
+            paths: Vec::new(),
+            calls: Vec::new(),
+        }
+    }
+}
+
+fn refusal(matched: &str, reason: impl Into<String>) -> Refusal {
+    Refusal::new(LINE, matched.to_string(), reason)
+}
+
+/// Issue 2006: the check of the call `payload` describes, at its `PreToolUse`, `PostToolUse` or
+/// `PostToolUseFailure`.
+pub fn check(payload: &Value) -> Result<(), Refusal> {
+    if std::env::var("MAKIBA_TRACKED").is_ok_and(|v| v == "off") {
+        return Ok(());
+    }
+    let var = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .filter(|v| Path::new(v).is_absolute())
+            .map(PathBuf::from)
+    };
+    let (Some(dir), Some(git), Some(tree)) = (
+        var("MAKIBA_TRACKED_DIR"),
+        var("MAKIBA_RUN_GIT"),
+        var("MAKIBA_RUN_TREE"),
+    ) else {
+        return Err(refusal(
+            "the hook's environment",
+            "MAKIBA_TRACKED_DIR, MAKIBA_RUN_GIT and MAKIBA_RUN_TREE are not all set to absolute paths, so the check after the call cannot run; the launch settings set them",
+        ));
+    };
+    let p = Places { dir, git, tree };
+    let call = shown_call(payload);
+    // The frame refuses past its budget; the watchdog first stops the run, so that a check that
+    // never ended is not taken as a pass of what the call did.
+    let ended = Arc::new(AtomicBool::new(false));
+    {
+        let (ended, dir, call) = (ended.clone(), p.dir.clone(), call.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(WATCHDOG);
+            if !ended.load(Ordering::SeqCst) {
+                let _ = write_stop(&dir, "the check took too long", &[], &[call]);
+            }
+        });
+    }
+    let verdict = run(&p, payload, &call);
+    ended.store(true, Ordering::SeqCst);
+    match verdict {
+        Ok(()) => Ok(()),
+        Err(Fail::Refuse(r)) => Err(r),
+        Err(Fail::Stop {
+            cause,
+            paths,
+            mut calls,
+        }) => {
+            if calls.is_empty() {
+                calls.push(call.clone());
+            }
+            let id = write_stop(&p.dir, &cause, &paths, &calls)
+                .unwrap_or_else(|e| format!("(not written: {e})"));
+            Err(refusal(
+                &call,
+                format!(
+                    "the run is stopped ({cause}; stop {id}): makibad asks the person; until they answer, every call but a blocked report is refused, so report blocked and wait"
+                ),
+            ))
+        }
+    }
+}
+
+fn run(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
+    std::fs::create_dir_all(&p.dir).map_err(|e| format!("cannot make {}: {e}", p.dir.display()))?;
+    let _lock = lock(&p.dir, LOCK_WAIT).map_err(Fail::from)?;
+    match super::field(payload, "/hook_event_name").as_str() {
+        "PreToolUse" => pre(p, payload, call),
+        "PostToolUse" => post(p, payload, true),
+        "PostToolUseFailure" => post(p, payload, false),
+        other => Err(Fail::Refuse(refusal(
+            call,
+            format!("the hook event {other:?} is not one this hook checks"),
+        ))),
+    }
+}
+
+/// What a refusal shows of the call.
+fn shown_call(payload: &Value) -> String {
+    let tool = super::field(payload, "/tool_name");
+    let what = match tool.as_str() {
+        "Bash" => super::command(payload),
+        "NotebookEdit" => super::field(payload, "/tool_input/notebook_path"),
+        _ => super::field(payload, "/tool_input/file_path"),
+    };
+    if what.is_empty() {
+        tool
+    } else {
+        format!("{tool}: {what}")
+    }
+}
+
+// --- The lock ---------------------------------------------------------------------------------
+
+/// The exclusive lock of a tracked-files folder, held until dropped.
+pub struct Lock(#[allow(dead_code)] OwnedFd);
+
+/// Takes the lock of `dir`, waiting at most `wait`.
+pub fn lock(dir: &Path, wait: Duration) -> Result<Lock, String> {
+    let path = c_path(&dir.join(LOCK))?;
+    // SAFETY: a plain open of a path this function built.
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "cannot open the lock {}: {}",
+            dir.join(LOCK).display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `fd` was just opened and is owned here.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let until = Instant::now() + wait;
+    loop {
+        // SAFETY: a lock call on an fd owned here.
+        if unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Lock(fd));
+        }
+        if Instant::now() >= until {
+            return Err(format!(
+                "the tracked-files lock was not free within {} s",
+                wait.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn c_path(p: &Path) -> Result<CString, String> {
+    CString::new(p.as_os_str().as_bytes()).map_err(|_| format!("{} holds a NUL", p.display()))
+}
+
+// --- Stops ------------------------------------------------------------------------------------
+
+/// A random id of 128 bits, in hex.
+pub fn random_id() -> String {
+    let mut b = [0u8; 16];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .is_err()
+    {
+        // No randomness: the time and the process, still unique enough for a file name.
+        let n = now_ms();
+        b[..8].copy_from_slice(&n.to_le_bytes());
+        b[8..12].copy_from_slice(&std::process::id().to_le_bytes());
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Writes a stop of its own (a temporary name of its own, then renamed), without the lock; its id.
+pub fn write_stop(
+    dir: &Path,
+    cause: &str,
+    paths: &[String],
+    calls: &[String],
+) -> Result<String, String> {
+    let stops = dir.join(STOPS);
+    std::fs::create_dir_all(&stops).map_err(|e| format!("cannot make {}: {e}", stops.display()))?;
+    let id = random_id();
+    let body = json!({
+        "id": id, "at_ms": now_ms(), "cause": cause, "paths": paths, "calls": calls,
+    });
+    let tmp = stops.join(format!(".{id}.part"));
+    std::fs::write(&tmp, body.to_string()).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, stops.join(format!("{id}.json")))
+        .map_err(|e| format!("cannot write the stop: {e}"))?;
+    Ok(id)
+}
+
+/// The stops standing in `dir`: each file's id (its name) and its record, `None` when it cannot
+/// be read (it stands all the same).
+pub fn stops(dir: &Path) -> Vec<(String, Option<Value>)> {
+    let mut out: Vec<(String, Option<Value>)> = std::fs::read_dir(dir.join(STOPS))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|f| {
+            let name = f.file_name().to_string_lossy().into_owned();
+            let id = name.strip_suffix(".json")?.to_string();
+            if id.starts_with('.') {
+                return None;
+            }
+            let v = std::fs::read(f.path())
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .filter(|v| v.is_object());
+            Some((id, v))
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+// --- Certified content ------------------------------------------------------------------------
+
+/// One line of `certified`: a byte string's two ids, and for an Edit its source's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cert {
+    pub raw: String,
+    pub clean: String,
+    pub source: Option<(String, String)>,
+}
+
+/// The whole lines of `certified` (a torn last line is skipped).
+pub fn certified(dir: &Path) -> Vec<Cert> {
+    let text = std::fs::read_to_string(dir.join(CERTIFIED)).unwrap_or_default();
+    let hex = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let whole = match text.rfind('\n') {
+        Some(end) => &text[..end],
+        None => "",
+    };
+    whole
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            match f.as_slice() {
+                [r, c] if hex(r) && hex(c) => Some(Cert {
+                    raw: r.to_string(),
+                    clean: c.to_string(),
+                    source: None,
+                }),
+                [r, c, sr, sc] if [r, c, sr, sc].iter().all(|x| hex(x)) => Some(Cert {
+                    raw: r.to_string(),
+                    clean: c.to_string(),
+                    source: Some((sr.to_string(), sc.to_string())),
+                }),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The ids let through by `certs` beside `trusted` (blob ids of the trusted trees): every id of a
+/// line with no source, and of a line whose source is let through, to a fixed point.
+pub fn let_through(certs: &[Cert], trusted: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut ok = trusted.clone();
+    loop {
+        let before = ok.len();
+        for c in certs {
+            let through = match &c.source {
+                None => true,
+                Some((r, cl)) => ok.contains(r) || ok.contains(cl),
+            };
+            if through {
+                ok.insert(c.raw.clone());
+                ok.insert(c.clean.clone());
+            }
+        }
+        if ok.len() == before {
+            return ok;
+        }
+    }
+}
+
+fn append_cert(dir: &Path, c: &Cert) -> Result<(), String> {
+    let line = match &c.source {
+        None => format!("{} {}\n", c.raw, c.clean),
+        Some((r, cl)) => format!("{} {} {r} {cl}\n", c.raw, c.clean),
+    };
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(CERTIFIED))
+        .map_err(|e| format!("cannot open certified: {e}"))?;
+    f.write_all(line.as_bytes())
+        .map_err(|e| format!("cannot append to certified: {e}"))
+}
+
+// --- git --------------------------------------------------------------------------------------
+
+/// git's blob id of `bytes` (SHA-1 of the object header and the bytes).
+pub fn blob_id(bytes: &[u8]) -> String {
+    let mut data = format!("blob {}\0", bytes.len()).into_bytes();
+    data.extend_from_slice(bytes);
+    sha1(&data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let mut msg = data.to_vec();
+    let bits = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bits.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 80];
+        for (i, word) in chunk.chunks(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5A827999),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let t = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = t;
+        }
+        for (x, y) in h.iter_mut().zip([a, b, c, d, e]) {
+            *x = x.wrapping_add(y);
+        }
+    }
+    let mut out = [0u8; 20];
+    for (i, x) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&x.to_be_bytes());
+    }
+    out
+}
+
+/// git on the run (`run_repo::git`): its exit code and output, within `GIT_DEADLINE`. `pure`
+/// runs it with no configuration but the run's own (no conversion program can run, [r3-1]).
+fn git(
+    p: &Places,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    pure: bool,
+) -> Result<(i32, Vec<u8>), String> {
+    let mut cmd = crate::daemon::run_repo::git(&p.git, &p.tree);
+    cmd.args(args);
+    if pure {
+        // `hash-object --path` reads the attributes of a path relative to where git runs.
+        cmd.current_dir(&p.tree);
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env_remove("XDG_CONFIG_HOME")
+            .env("HOME", "/nonexistent");
+    }
+    bounded(cmd, stdin)
+}
+
+/// `cmd`'s exit code and standard output, its process group ended past `GIT_DEADLINE`.
+fn bounded(mut cmd: Command, stdin: Option<&[u8]>) -> Result<(i32, Vec<u8>), String> {
+    cmd.process_group(0)
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| format!("cannot run git: {e}"))?;
+    let group = -(child.id() as i32);
+    if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        let bytes = bytes.to_vec();
+        std::thread::spawn(move || {
+            let _ = pipe.write_all(&bytes);
+        });
+    }
+    let mut out = child.stdout.take().expect("stdout is piped");
+    let reader = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        out.read_to_end(&mut v).map(|_| v)
+    });
+    let until = Instant::now() + GIT_DEADLINE;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(2)),
+            _ => {
+                // SAFETY: a signal to the group of a child started here.
+                unsafe { libc::kill(group, libc::SIGKILL) };
+                std::thread::spawn(move || child.wait());
+                return Err("git took too long".into());
+            }
+        }
+    };
+    let until = Instant::now() + Duration::from_millis(500);
+    while !reader.is_finished() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    if !reader.is_finished() {
+        // SAFETY: as above.
+        unsafe { libc::kill(group, libc::SIGKILL) };
+        return Err("git's output was not closed".into());
+    }
+    let out = reader
+        .join()
+        .map_err(|_| "git's output could not be read".to_string())?
+        .map_err(|e| format!("git's output: {e}"))?;
+    Ok((status.code().unwrap_or(-1), out))
+}
+
+fn git_ok(p: &Places, args: &[&str]) -> Result<Vec<u8>, String> {
+    match git(p, args, None, false)? {
+        (0, out) => Ok(out),
+        (code, _) => Err(format!("git {} exited {code}", args.join(" "))),
+    }
+}
+
+/// The id git's `add` would give `bytes` at `rel`, with only the run's own configuration
+/// ([r3-1]); a filter in that configuration is a failure.
+fn clean_id(p: &Places, rel: &str, bytes: &[u8]) -> Result<String, String> {
+    match git(p, &["config", "--get-regexp", "^filter\\."], None, true)? {
+        (1, _) => {}
+        (0, _) => {
+            return Err(
+                "the run's git configuration defines a filter, which the check would run".into(),
+            );
+        }
+        (code, _) => return Err(format!("git config exited {code}")),
+    }
+    let path = format!("--path={rel}");
+    match git(p, &["hash-object", &path, "--stdin"], Some(bytes), true)? {
+        (0, out) => {
+            let id = String::from_utf8_lossy(&out).trim().to_string();
+            if id.len() == 40 {
+                Ok(id)
+            } else {
+                Err(format!("git hash-object gave {id:?}"))
+            }
+        }
+        (code, _) => Err(format!("git hash-object exited {code}")),
+    }
+}
+
+/// The index: per path, its entries (mode, blob, stage).
+type Index = BTreeMap<String, Vec<(String, String, u8)>>;
+
+fn read_index(p: &Places) -> Result<Index, String> {
+    let out = git_ok(p, &["ls-files", "-s", "-z"])?;
+    let mut idx = Index::new();
+    for rec in out.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let rec = String::from_utf8_lossy(rec);
+        let Some((meta, path)) = rec.split_once('\t') else {
+            continue;
+        };
+        let f: Vec<&str> = meta.split_whitespace().collect();
+        if let [mode, blob, stage] = f.as_slice() {
+            idx.entry(path.to_string()).or_default().push((
+                mode.to_string(),
+                blob.to_string(),
+                stage.parse().unwrap_or(0),
+            ));
+        }
+    }
+    Ok(idx)
+}
+
+/// The commit HEAD names, if any.
+fn read_head(p: &Places) -> Result<Option<String>, String> {
+    match git(
+        p,
+        &["rev-parse", "-q", "--verify", "HEAD^{commit}"],
+        None,
+        false,
+    )? {
+        (0, out) => Ok(Some(String::from_utf8_lossy(&out).trim().to_string())),
+        _ => Ok(None),
+    }
+}
+
+/// path -> (mode, blob) of every blob of `commit`'s tree.
+fn tree_of(p: &Places, commit: &str) -> Result<BTreeMap<String, (String, String)>, String> {
+    let out = git_ok(p, &["ls-tree", "-r", "-z", "--full-tree", commit])?;
+    let mut t = BTreeMap::new();
+    for rec in out.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let rec = String::from_utf8_lossy(rec);
+        let Some((meta, path)) = rec.split_once('\t') else {
+            continue;
+        };
+        let f: Vec<&str> = meta.split_whitespace().collect();
+        if let [mode, _, blob] = f.as_slice() {
+            t.insert(path.to_string(), (mode.to_string(), blob.to_string()));
+        }
+    }
+    Ok(t)
+}
+
+// --- Files in the worktree --------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    File,
+    Exec,
+    Link,
+    Absent,
+    Other,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::File => "file",
+            Kind::Exec => "exec",
+            Kind::Link => "link",
+            Kind::Absent => "absent",
+            Kind::Other => "other",
+        }
+    }
+    fn from(s: &str) -> Kind {
+        match s {
+            "file" => Kind::File,
+            "exec" => Kind::Exec,
+            "link" => Kind::Link,
+            "absent" => Kind::Absent,
+            _ => Kind::Other,
+        }
+    }
+    /// git's mode of the kind.
+    fn mode(self) -> &'static str {
+        match self {
+            Kind::File => "100644",
+            Kind::Exec => "100755",
+            Kind::Link => "120000",
+            _ => "",
+        }
+    }
+}
+
+/// A tracked path as found: its kind, the raw-blob id of its bytes (a link's target), and the
+/// lstat tuple that lets an unchanged file skip hashing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Info {
+    kind: Kind,
+    raw: Option<String>,
+    tuple: Option<[i64; 6]>,
+}
+
+impl Info {
+    fn absent() -> Info {
+        Info {
+            kind: Kind::Absent,
+            raw: None,
+            tuple: None,
+        }
+    }
+    fn same(&self, o: &Info) -> bool {
+        self.kind == o.kind && self.raw == o.raw
+    }
+    fn json(&self) -> Value {
+        json!({"kind": self.kind.name(), "raw": self.raw, "tuple": self.tuple})
+    }
+    fn from_json(v: &Value) -> Info {
+        let tuple = v["tuple"].as_array().and_then(|a| {
+            let n: Vec<i64> = a.iter().filter_map(Value::as_i64).collect();
+            <[i64; 6]>::try_from(n).ok()
+        });
+        Info {
+            kind: Kind::from(v["kind"].as_str().unwrap_or("")),
+            raw: v["raw"].as_str().map(str::to_string),
+            tuple,
+        }
+    }
+}
+
+/// An open folder, walked from the worktree without following a link at any component.
+struct Dir(OwnedFd);
+
+impl Dir {
+    fn open_root(tree: &Path) -> Result<Dir, String> {
+        let c = c_path(tree)?;
+        // SAFETY: a plain open of a path built here.
+        let fd = unsafe {
+            libc::open(
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "cannot open the worktree {}: {}",
+                tree.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: just opened, owned here.
+        Ok(Dir(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    /// The folder `name` under this one, never through a link: `Err(errno)` when it is missing
+    /// or not a folder.
+    fn sub(&self, name: &[u8]) -> Result<Dir, i32> {
+        let c = CString::new(name).map_err(|_| libc::EINVAL)?;
+        // SAFETY: openat on an fd owned here, with a name built here.
+        let fd = unsafe {
+            libc::openat(
+                self.0.as_raw_fd(),
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO));
+        }
+        // SAFETY: just opened, owned here.
+        Ok(Dir(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    fn stat(&self, name: &CString) -> Result<libc::stat, i32> {
+        // SAFETY: a zeroed stat is a valid out-parameter.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: fstatat on an fd owned here.
+        let rc = unsafe {
+            libc::fstatat(
+                self.0.as_raw_fd(),
+                name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO));
+        }
+        Ok(st)
+    }
+}
+
+/// The parent folder of `rel` and its last name: `Ok(None)` when a component is missing,
+/// `Err(true)` when one is not a folder (a link included), `Err(false)` on another error.
+fn parent_of(root: &Dir, rel: &str) -> Result<Option<(Dir, CString)>, bool> {
+    let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    let Some((last, dirs)) = parts.split_last() else {
+        return Err(false);
+    };
+    if parts.iter().any(|s| *s == "." || *s == "..") {
+        return Err(true);
+    }
+    let mut cur = root.sub(b".").map_err(|_| false)?;
+    for d in dirs {
+        cur = match cur.sub(d.as_bytes()) {
+            Ok(x) => x,
+            Err(libc::ENOENT) => return Ok(None),
+            Err(libc::ENOTDIR) | Err(libc::ELOOP) => return Err(true),
+            Err(_) => return Err(false),
+        };
+    }
+    let name = CString::new(last.as_bytes()).map_err(|_| false)?;
+    Ok(Some((cur, name)))
+}
+
+/// What is at `rel` now, and its bytes when it is a regular file or a link (read only when
+/// `want` or the tuple differs from `prev`'s).
+fn probe(root: &Dir, rel: &str, prev: Option<&Info>) -> Result<(Info, Option<Vec<u8>>), String> {
+    let (dir, name) = match parent_of(root, rel) {
+        Ok(Some(x)) => x,
+        Ok(None) => return Ok((Info::absent(), None)),
+        Err(true) => {
+            return Ok((
+                Info {
+                    kind: Kind::Other,
+                    raw: None,
+                    tuple: None,
+                },
+                None,
+            ));
+        }
+        Err(false) => return Err(format!("cannot read the folders of {rel}")),
+    };
+    let st = match dir.stat(&name) {
+        Ok(st) => st,
+        Err(libc::ENOENT) => return Ok((Info::absent(), None)),
+        Err(e) => return Err(format!("cannot read {rel}: errno {e}")),
+    };
+    let tuple = [
+        st.st_dev as i64,
+        st.st_ino as i64,
+        st.st_size,
+        st.st_mtime * 1_000_000_000 + st.st_mtime_nsec,
+        st.st_ctime * 1_000_000_000 + st.st_ctime_nsec,
+        st.st_mode as i64,
+    ];
+    let fmt = st.st_mode & libc::S_IFMT;
+    let kind = match fmt {
+        libc::S_IFREG if st.st_mode & 0o100 != 0 => Kind::Exec,
+        libc::S_IFREG => Kind::File,
+        libc::S_IFLNK => Kind::Link,
+        _ => Kind::Other,
+    };
+    if kind == Kind::Other {
+        return Ok((
+            Info {
+                kind,
+                raw: None,
+                tuple: Some(tuple),
+            },
+            None,
+        ));
+    }
+    // A file changed in the last two seconds is read again: a coarse clock can give a rewrite of
+    // the same size the same times.
+    let settled = (now_ms() as i64) / 1000 - st.st_mtime.max(st.st_ctime) > 2;
+    if let Some(prev) = prev
+        && settled
+        && prev.kind == kind
+        && prev.tuple == Some(tuple)
+        && prev.raw.is_some()
+    {
+        return Ok((prev.clone(), None));
+    }
+    let bytes = if kind == Kind::Link {
+        let mut buf = vec![0u8; 4096];
+        // SAFETY: readlinkat into a buffer of the length given.
+        let n = unsafe {
+            libc::readlinkat(
+                dir.0.as_raw_fd(),
+                name.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            return Err(format!("cannot read the link {rel}"));
+        }
+        buf.truncate(n as usize);
+        buf
+    } else {
+        read_regular(&dir, &name).map_err(|e| format!("cannot read {rel}: {e}"))?
+    };
+    Ok((
+        Info {
+            kind,
+            raw: Some(blob_id(&bytes)),
+            tuple: Some(tuple),
+        },
+        Some(bytes),
+    ))
+}
+
+/// The bytes of the regular file `name` in `dir`, opened without following a link and without
+/// blocking on a FIFO, checked regular again once open.
+fn read_regular(dir: &Dir, name: &CString) -> Result<Vec<u8>, String> {
+    // SAFETY: openat on an fd owned here.
+    let fd = unsafe {
+        libc::openat(
+            dir.0.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    // SAFETY: just opened, owned here.
+    let mut f = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    let regular = f.metadata().map(|m| m.is_file()).unwrap_or(false);
+    if !regular {
+        return Err("not a regular file".into());
+    }
+    let mut v = Vec::new();
+    f.read_to_end(&mut v).map_err(|e| e.to_string())?;
+    Ok(v)
+}
+
+/// The bytes of a regular file at `rel` now, with its kind, or `None` when it is not one.
+fn regular_bytes(p: &Places, rel: &str) -> Result<Option<(Kind, Vec<u8>)>, String> {
+    let root = Dir::open_root(&p.tree)?;
+    let (info, bytes) = probe(&root, rel, None)?;
+    Ok(match (info.kind, bytes) {
+        (Kind::File | Kind::Exec, Some(b)) => Some((info.kind, b)),
+        _ => None,
+    })
+}
+
+// --- The state E ------------------------------------------------------------------------------
+
+struct State {
+    generation: String,
+    head: Option<String>,
+    index: Index,
+    files: BTreeMap<String, Info>,
+    keep_missing: bool,
+}
+
+impl State {
+    fn load(dir: &Path) -> Result<Option<State>, String> {
+        let raw = match std::fs::read(dir.join(STATE)) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("cannot read {STATE}: {e}")),
+        };
+        let v: Value =
+            serde_json::from_slice(&raw).map_err(|e| format!("{STATE} cannot be read: {e}"))?;
+        let mut index = Index::new();
+        for e in v["index"].as_array().into_iter().flatten() {
+            index
+                .entry(e[0].as_str().unwrap_or("").to_string())
+                .or_default()
+                .push((
+                    e[1].as_str().unwrap_or("").to_string(),
+                    e[2].as_str().unwrap_or("").to_string(),
+                    e[3].as_u64().unwrap_or(0) as u8,
+                ));
+        }
+        let files = v["files"]
+            .as_object()
+            .map(|o| {
+                o.iter()
+                    .map(|(k, i)| (k.clone(), Info::from_json(i)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(Some(State {
+            generation: v["gen"].as_str().unwrap_or("").to_string(),
+            head: v["head"].as_str().map(str::to_string),
+            index,
+            files,
+            keep_missing: v["keep_missing"].as_bool().unwrap_or(false),
+        }))
+    }
+
+    fn save(&self, dir: &Path) -> Result<(), String> {
+        let index: Vec<Value> = self
+            .index
+            .iter()
+            .flat_map(|(p, es)| es.iter().map(move |(m, b, s)| json!([p, m, b, s])))
+            .collect();
+        let files: serde_json::Map<String, Value> = self
+            .files
+            .iter()
+            .map(|(k, i)| (k.clone(), i.json()))
+            .collect();
+        let v = json!({
+            "gen": self.generation, "head": self.head, "index": index, "files": files,
+            "keep_missing": self.keep_missing,
+        });
+        let part = dir.join(format!("{STATE}.part"));
+        std::fs::write(&part, v.to_string()).map_err(|e| format!("{}: {e}", part.display()))?;
+        std::fs::rename(&part, dir.join(STATE)).map_err(|e| format!("cannot write {STATE}: {e}"))
+    }
+
+    /// The state now, hashing only what changed since `prev`; the bytes of each file whose raw
+    /// id is not its index blob are kept in `blobs/`, so that they can be restored.
+    fn take(
+        p: &Places,
+        prev: Option<&State>,
+        generation: &str,
+        also: &[String],
+    ) -> Result<State, String> {
+        let head = read_head(p)?;
+        let index = read_index(p)?;
+        let root = Dir::open_root(&p.tree)?;
+        let mut files = BTreeMap::new();
+        let mut paths: BTreeSet<String> = index
+            .iter()
+            .filter(|(_, es)| es.iter().all(|(m, ..)| m != "160000"))
+            .map(|(k, _)| k.clone())
+            .collect();
+        paths.extend(also.iter().cloned());
+        for rel in paths {
+            let before = prev.and_then(|s| s.files.get(&rel));
+            let (info, bytes) = probe(&root, &rel, before)?;
+            if let (Some(raw), Some(bytes)) = (&info.raw, &bytes) {
+                let staged = index
+                    .get(&rel)
+                    .is_some_and(|es| es.iter().any(|(_, b, s)| *s == 0 && b == raw));
+                if !staged {
+                    keep_blob(&p.dir, raw, bytes)?;
+                }
+            }
+            files.insert(rel, info);
+        }
+        let keep_missing =
+            std::fs::symlink_metadata(p.tree.join(super::tracked_write::KEEP)).is_err();
+        Ok(State {
+            generation: generation.to_string(),
+            head,
+            index,
+            files,
+            keep_missing,
+        })
+    }
+}
+
+fn keep_blob(dir: &Path, raw: &str, bytes: &[u8]) -> Result<(), String> {
+    let blobs = dir.join(BLOBS);
+    let path = blobs.join(raw);
+    if path.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&blobs).map_err(|e| format!("cannot make {BLOBS}: {e}"))?;
+    let part = blobs.join(format!(".{raw}.part"));
+    std::fs::write(&part, bytes).map_err(|e| format!("cannot keep a copy: {e}"))?;
+    std::fs::rename(&part, &path).map_err(|e| format!("cannot keep a copy: {e}"))
+}
+
+/// The bytes whose raw id is `raw`: the kept copy, else git's object; checked against the id.
+fn bytes_of(p: &Places, raw: &str) -> Result<Vec<u8>, String> {
+    let bytes = match std::fs::read(p.dir.join(BLOBS).join(raw)) {
+        Ok(b) => b,
+        Err(_) => git_ok(p, &["cat-file", "blob", raw])?,
+    };
+    if blob_id(&bytes) != raw {
+        return Err(format!("the bytes kept for {raw} do not match it"));
+    }
+    Ok(bytes)
+}
+
+// --- Records ----------------------------------------------------------------------------------
+
+/// One call's record, in `inflight/` or `done/`.
+#[derive(Clone)]
+struct Rec {
+    name: String,
+    v: Value,
+}
+
+impl Rec {
+    fn s(&self, k: &str) -> &str {
+        self.v[k].as_str().unwrap_or("")
+    }
+    fn b(&self, k: &str) -> bool {
+        self.v[k].as_bool().unwrap_or(false)
+    }
+    fn tool(&self) -> &str {
+        self.s("tool")
+    }
+    fn is_file_tool(&self) -> bool {
+        FILE_TOOLS.contains(&self.tool())
+    }
+}
+
+fn read_recs(dir: &Path, sub: &str) -> Vec<Rec> {
+    let mut out: Vec<Rec> = std::fs::read_dir(dir.join(sub))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|f| {
+            let name = f.file_name().to_string_lossy().into_owned();
+            let id = name.strip_suffix(".json")?.to_string();
+            if id.starts_with('.') {
+                return None;
+            }
+            let v = std::fs::read(f.path())
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .filter(Value::is_object)?;
+            Some(Rec { name: id, v })
+        })
+        .collect();
+    out.sort_by_key(|r| (r.v["at_ms"].as_u64().unwrap_or(0), r.name.clone()));
+    out
+}
+
+fn write_rec(dir: &Path, sub: &str, r: &Rec) -> Result<(), String> {
+    let d = dir.join(sub);
+    std::fs::create_dir_all(&d).map_err(|e| format!("cannot make {sub}: {e}"))?;
+    let part = d.join(format!(".{}.part", r.name));
+    std::fs::write(&part, r.v.to_string()).map_err(|e| format!("{}: {e}", part.display()))?;
+    std::fs::rename(&part, d.join(format!("{}.json", r.name)))
+        .map_err(|e| format!("cannot write a record: {e}"))
+}
+
+fn remove_rec(dir: &Path, sub: &str, name: &str) {
+    let _ = std::fs::remove_file(dir.join(sub).join(format!("{name}.json")));
+}
+
+/// A file name for the call `id`.
+fn rec_name(id: &str) -> String {
+    let ok = !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if ok {
+        id.to_string()
+    } else {
+        format!("x{}", &blob_id(id.as_bytes())[..32])
+    }
+}
+
+/// The tracked path a file tool's input names, relative to the worktree, if inside it.
+fn tool_rel(p: &Places, payload: &Value, tool: &str) -> Option<String> {
+    let key = if tool == "NotebookEdit" {
+        "/tool_input/notebook_path"
+    } else {
+        "/tool_input/file_path"
+    };
+    let fp = super::field(payload, key);
+    if fp.is_empty() {
+        return None;
+    }
+    let path = Path::new(&fp);
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        p.tree.join(path)
+    };
+    let resolved = super::worker_boundary::resolve(&path);
+    let root = super::worker_boundary::resolve(&p.tree);
+    resolved
+        .strip_prefix(&root)
+        .ok()
+        .map(|r| r.to_string_lossy().into_owned())
+        .filter(|r| !r.is_empty())
+}
+
+/// Whether the Bash line is git only, and the kept patches its `git apply -R` names.
+fn git_only(command: &str) -> (bool, Vec<String>) {
+    use super::words;
+    let none = (false, Vec::new());
+    if command.contains("$(") || command.contains('`') || command.contains("<(") {
+        return none;
+    }
+    let (Ok(both), Ok(written), Ok((redirs, bodies))) = (
+        words::commands_both_ways(command),
+        words::commands_as_written(command),
+        words::redirections(command),
+    ) else {
+        return none;
+    };
+    if !bodies.is_empty() {
+        return none;
+    }
+    for r in &redirs {
+        let out = r.op.contains('>');
+        let t = r.target.value.as_str();
+        let fine = t == "/dev/null"
+            || t.starts_with("$TMPDIR/")
+            || t.starts_with("${TMPDIR}/")
+            || (r.op.ends_with('&') || r.op.starts_with(">&"))
+                && t.chars().all(|c| c.is_ascii_digit());
+        if out && !fine {
+            return none;
+        }
+    }
+    let mut patches = Vec::new();
+    let mut any = false;
+    for c in both.iter().chain(written.iter()) {
+        let ws: Vec<&str> = c.words.iter().map(|w| w.value.as_str()).collect();
+        if ws.is_empty() {
+            continue;
+        }
+        if !c.assigns.is_empty() || ws[0] != "git" {
+            return none;
+        }
+        let mut i = 1;
+        while let Some(w) = ws.get(i) {
+            if !w.starts_with('-') {
+                break;
+            }
+            if *w != "--no-pager" && *w != "-P" {
+                return none;
+            }
+            i += 1;
+        }
+        let Some(sub) = ws.get(i) else {
+            return none;
+        };
+        if GIT_ONLY.contains(sub) {
+            any = true;
+            continue;
+        }
+        if *sub == "apply" {
+            let rest = &ws[i + 1..];
+            let reverse = rest.iter().any(|w| *w == "-R" || *w == "--reverse");
+            let operands: Vec<&&str> = rest.iter().filter(|w| !w.starts_with('-')).collect();
+            let opts_ok = rest
+                .iter()
+                .filter(|w| w.starts_with('-'))
+                .all(|w| ["-R", "--reverse", "-v", "--verbose"].contains(w));
+            let keep = format!("{}/", super::tracked_write::KEEP);
+            let kept = operands.len() == 1
+                && operands[0].starts_with(&keep)
+                && !operands[0].contains("..");
+            if reverse && opts_ok && kept {
+                // The line is read both ways and as written: each patch once.
+                if !patches.iter().any(|p| p == operands[0]) {
+                    patches.push(operands[0].to_string());
+                }
+                any = true;
+                continue;
+            }
+        }
+        return none;
+    }
+    (any, patches)
+}
+
+/// The paths a patch's headers name.
+fn patch_paths(p: &Places, rel: &str) -> BTreeSet<String> {
+    let Ok(root) = Dir::open_root(&p.tree) else {
+        return BTreeSet::new();
+    };
+    let Ok(Some((dir, name))) = parent_of(&root, rel) else {
+        return BTreeSet::new();
+    };
+    let Ok(bytes) = read_regular(&dir, &name) else {
+        return BTreeSet::new();
+    };
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter_map(|l| {
+            l.strip_prefix("--- a/")
+                .or_else(|| l.strip_prefix("+++ b/"))
+        })
+        .map(|s| s.split('\t').next().unwrap_or(s).trim_end().to_string())
+        .collect()
+}
+
+// --- PreToolUse -------------------------------------------------------------------------------
+
+fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
+    let tool = super::field(payload, "/tool_name");
+    let standing = stops(&p.dir);
+    if !standing.is_empty() {
+        if tool == REPORT && payload["tool_input"]["state"] == json!("blocked") {
+            return Ok(());
+        }
+        let cause = standing
+            .iter()
+            .find_map(|(_, v)| {
+                v.as_ref()
+                    .and_then(|v| v["cause"].as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "a stop that cannot be read".into());
+        return Err(Fail::Refuse(refusal(
+            call,
+            format!(
+                "the run is stopped ({cause}; stop {}): only a blocked report passes until the person answers; report blocked and wait",
+                standing[0].0
+            ),
+        )));
+    }
+    let now = now_ms();
+    // 2. Stale marks.
+    for mut r in read_recs(&p.dir, INFLIGHT) {
+        let at = r.v["at_ms"].as_u64().unwrap_or(0);
+        if now.saturating_sub(at) > DAY_MS {
+            remove_rec(&p.dir, INFLIGHT, &r.name);
+        } else if !r.b("stale") && now.saturating_sub(at) > STALE_MS {
+            r.v["stale"] = json!(true);
+            r.v["judged"] = json!(false);
+            write_rec(&p.dir, INFLIGHT, &r)?;
+        }
+    }
+    let e = State::load(&p.dir)?;
+    let e = match e {
+        // 3. Judged only when no unmarked call is in flight.
+        Some(e) => {
+            discard_other_generations(&p.dir, &e.generation);
+            if !busy(&p.dir) {
+                judge(p, &e)?;
+            }
+            State::load(&p.dir)?.unwrap_or(e)
+        }
+        // 4. No E yet: E is the state now, in a new generation; nothing is certified.
+        None => {
+            let generation = random_id();
+            let s = State::take(p, None, &generation, &[])?;
+            s.save(&p.dir)?;
+            s
+        }
+    };
+    // 5. The call is registered.
+    let is_file = FILE_TOOLS.contains(&tool.as_str());
+    if tool != "Bash" && !is_file {
+        return Ok(());
+    }
+    let id = super::field(payload, "/tool_use_id");
+    let name = if id.is_empty() {
+        format!("x{}", random_id())
+    } else {
+        rec_name(&id)
+    };
+    let mut v = json!({
+        "tool": tool, "id": id, "gen": e.generation, "at_ms": now, "stale": false, "judged": false,
+    });
+    let inflight = read_recs(&p.dir, INFLIGHT);
+    if tool == "Bash" {
+        let (only, patches) = git_only(&super::command(payload));
+        v["git_only"] = json!(only);
+        v["patches"] = json!(patches);
+        v["command"] = json!(super::command(payload));
+        // [r6-1] Every file-tool call in flight has a Bash call in its span now.
+        for mut r in inflight.into_iter().filter(Rec::is_file_tool) {
+            r.v["bash_seen"] = json!(true);
+            write_rec(&p.dir, INFLIGHT, &r)?;
+        }
+    } else {
+        let rel = tool_rel(p, payload, &tool);
+        v["file"] = json!(rel);
+        v["bash_seen"] = json!(
+            inflight
+                .iter()
+                .any(|r| r.tool() == "Bash" && !r.b("judged"))
+        );
+        if let (Some(rel), true) = (&rel, tool == "Edit" || tool == "MultiEdit")
+            && let Some((_, bytes)) = regular_bytes(p, rel)?
+        {
+            let raw = blob_id(&bytes);
+            keep_blob(&p.dir, &raw, &bytes)?;
+            let clean = clean_id(p, rel, &bytes)?;
+            v["source"] = json!({"raw": raw, "clean": clean});
+        }
+    }
+    write_rec(&p.dir, INFLIGHT, &Rec { name, v })?;
+    Ok(())
+}
+
+/// Whether an unmarked call is in flight.
+fn busy(dir: &Path) -> bool {
+    read_recs(dir, INFLIGHT).iter().any(|r| !r.b("stale"))
+}
+
+/// Records of another generation are of a state the no answer removed: discarded.
+fn discard_other_generations(dir: &Path, generation: &str) {
+    for sub in [INFLIGHT, DONE] {
+        for r in read_recs(dir, sub) {
+            if r.s("gen") != generation {
+                remove_rec(dir, sub, &r.name);
+            }
+        }
+    }
+}
+
+// --- PostToolUse ------------------------------------------------------------------------------
+
+fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
+    // Nothing is judged while a stop stands: the person's answer decides.
+    if !stops(&p.dir).is_empty() {
+        return Ok(());
+    }
+    let Some(e) = State::load(&p.dir)? else {
+        let s = State::take(p, None, &random_id(), &[])?;
+        s.save(&p.dir)?;
+        return Ok(());
+    };
+    discard_other_generations(&p.dir, &e.generation);
+    let tool = super::field(payload, "/tool_name");
+    let id = super::field(payload, "/tool_use_id");
+    let name = rec_name(&id);
+    let found = read_recs(&p.dir, INFLIGHT)
+        .into_iter()
+        .find(|r| r.name == name && r.s("gen") == e.generation);
+    let mut rec = match found {
+        Some(r) => r,
+        // [r6-2] No record of this generation: a call with no grant, which certifies nothing.
+        None => Rec {
+            name: format!("x{}", random_id()),
+            v: json!({"tool": "Bash", "id": id, "gen": e.generation, "at_ms": now_ms(),
+                      "git_only": false, "patches": [], "synthetic": true}),
+        },
+    };
+    if rec.is_file_tool()
+        && !rec.b("synthetic")
+        && let Some(rel) = rec.v["file"].as_str().map(str::to_string)
+    {
+        {
+            let now = regular_bytes(p, &rel)?;
+            let expected = expected_bytes(p, &rec, payload);
+            let matches = match (&now, &expected) {
+                (Some((_, b)), Some(x)) => b == x,
+                _ => false,
+            };
+            match &now {
+                Some((kind, bytes)) => {
+                    let raw = blob_id(bytes);
+                    keep_blob(&p.dir, &raw, bytes)?;
+                    rec.v["after"] = json!(raw);
+                    rec.v["after_kind"] = json!(kind.name());
+                    if succeeded && matches && tool != "NotebookEdit" {
+                        let clean = clean_id(p, &rel, bytes)?;
+                        let source = (tool == "Edit" || tool == "MultiEdit")
+                            .then(|| {
+                                Some((
+                                    rec.v["source"]["raw"].as_str()?.to_string(),
+                                    rec.v["source"]["clean"].as_str()?.to_string(),
+                                ))
+                            })
+                            .flatten();
+                        let is_edit = tool == "Edit" || tool == "MultiEdit";
+                        // An Edit of no recorded source certifies nothing: its start is unknown.
+                        if !is_edit || source.is_some() {
+                            append_cert(&p.dir, &Cert { raw, clean, source })?;
+                        }
+                    }
+                }
+                None => rec.v["after"] = Value::Null,
+            }
+            rec.v["matches"] = json!(matches);
+        }
+    }
+    rec.v["posted_ms"] = json!(now_ms());
+    rec.v["judged"] = json!(false);
+    write_rec(&p.dir, DONE, &rec)?;
+    remove_rec(&p.dir, INFLIGHT, &rec.name);
+    if busy(&p.dir) {
+        return Ok(());
+    }
+    judge(p, &e)
+}
+
+/// The bytes the file-tool call's own input determines, if they can be told.
+fn expected_bytes(p: &Places, rec: &Rec, payload: &Value) -> Option<Vec<u8>> {
+    let input = &payload["tool_input"];
+    match rec.tool() {
+        "Write" => input["content"].as_str().map(|s| s.as_bytes().to_vec()),
+        "Edit" | "MultiEdit" => {
+            let edits: Vec<&Value> = if rec.tool() == "Edit" {
+                vec![input]
+            } else {
+                input["edits"].as_array()?.iter().collect()
+            };
+            let mut text = match rec.v["source"]["raw"].as_str() {
+                Some(raw) => String::from_utf8(bytes_of(p, raw).ok()?).ok()?,
+                None => String::new(),
+            };
+            let had_source = rec.v["source"].is_object();
+            for (i, e) in edits.iter().enumerate() {
+                let old = e["old_string"].as_str()?;
+                let new = e["new_string"].as_str()?;
+                if old.is_empty() {
+                    // Only a first edit of a file that was not there may create it.
+                    if had_source || i > 0 {
+                        return None;
+                    }
+                    text = new.to_string();
+                    continue;
+                }
+                if !text.contains(old) {
+                    return None;
+                }
+                text = if e["replace_all"].as_bool().unwrap_or(false) {
+                    text.replace(old, new)
+                } else {
+                    text.replacen(old, new, 1)
+                };
+            }
+            Some(text.into_bytes())
+        }
+        _ => None,
+    }
+}
+
+// --- Judging ----------------------------------------------------------------------------------
+
+/// What a forbidden path is put back to.
+enum Target {
+    /// E's kind and bytes.
+    E(Info),
+    /// A file tool's after-bytes.
+    After(String, Kind),
+}
+
+/// Judges the batch (every record in `done/` and every stale record not judged yet) against E:
+/// restores what no rule accepts, and replaces E.
+fn judge(p: &Places, e: &State) -> Result<(), Fail> {
+    let done = read_recs(&p.dir, DONE);
+    let stale: Vec<Rec> = read_recs(&p.dir, INFLIGHT)
+        .into_iter()
+        .filter(|r| r.b("stale") && !r.b("judged"))
+        .collect();
+    let batch: Vec<&Rec> = done.iter().chain(stale.iter()).collect();
+    let e_paths: Vec<String> = e.files.keys().cloned().collect();
+    let c = State::take(p, Some(e), &e.generation, &e_paths)?;
+    let root = Dir::open_root(&p.tree)?;
+    // The last file-tool call of the batch per path, by when its post-hook ran.
+    let mut last: BTreeMap<String, &Rec> = BTreeMap::new();
+    for r in batch
+        .iter()
+        .filter(|r| r.is_file_tool() && r.v.get("posted_ms").is_some())
+    {
+        if let Some(rel) = r.v["file"].as_str() {
+            let newer = last.get(rel).is_none_or(|o| {
+                o.v["posted_ms"].as_u64().unwrap_or(0) <= r.v["posted_ms"].as_u64().unwrap_or(0)
+            });
+            if newer {
+                last.insert(rel.to_string(), r);
+            }
+        }
+    }
+    let git_recs: Vec<&&Rec> = batch.iter().filter(|r| r.b("git_only")).collect();
+    let mut head_tree: Option<BTreeMap<String, (String, String)>> = None;
+    let mut forbidden: Vec<(String, Target)> = Vec::new();
+    for (rel, ef) in &e.files {
+        let cf = c.files.get(rel).cloned().unwrap_or_else(Info::absent);
+        if let Some(r) = last.get(rel) {
+            // [r6-1] Bytes other than the input's, with a Bash call in the call's span.
+            if !r.b("matches") && r.b("bash_seen") {
+                forbidden.push((rel.clone(), Target::E(ef.clone())));
+                continue;
+            }
+            // [r7-2] A deletion, or an exec bit alone, is accepted first.
+            if cf.kind == Kind::Absent {
+                continue;
+            }
+            match r.v["after"].as_str() {
+                Some(after)
+                    if cf.raw.as_deref() == Some(after)
+                        && matches!(cf.kind, Kind::File | Kind::Exec) => {}
+                Some(after) => {
+                    let kind = Kind::from(r.s("after_kind"));
+                    forbidden.push((rel.clone(), Target::After(after.to_string(), kind)));
+                }
+                None if cf.same(ef) => {}
+                None => forbidden.push((rel.clone(), Target::E(ef.clone()))),
+            }
+            continue;
+        }
+        if cf.same(ef) || cf.kind == Kind::Absent {
+            continue;
+        }
+        let exec_only = matches!(cf.kind, Kind::File | Kind::Exec)
+            && matches!(ef.kind, Kind::File | Kind::Exec)
+            && cf.raw == ef.raw;
+        if exec_only {
+            continue;
+        }
+        let mut accepted = false;
+        for r in &git_recs {
+            if git_accepts(p, &root, r, rel, &cf, &c, &mut head_tree)? {
+                accepted = true;
+                break;
+            }
+        }
+        if !accepted {
+            forbidden.push((rel.clone(), Target::E(ef.clone())));
+        }
+    }
+    let keep_made = e.keep_missing && !c.keep_missing;
+    if forbidden.is_empty() && !keep_made {
+        return finish(p, c, &done, &stale);
+    }
+    // Restore, then tell whether the change went past the worktree.
+    let mut paths: Vec<String> = forbidden.iter().map(|(r, _)| r.clone()).collect();
+    for (rel, target) in &forbidden {
+        restore(p, &root, rel, target)?;
+    }
+    if keep_made {
+        paths.push(format!("{}/", super::tracked_write::KEEP));
+        let keep = p.tree.join(super::tracked_write::KEEP);
+        if std::fs::remove_dir(&keep).is_err() {
+            return Err(Fail::Stop {
+                cause: "a Bash call made the missing keep folder and put files in it".into(),
+                paths,
+                calls: calls_of(&batch),
+            });
+        }
+    }
+    let past = past_worktree(p, e, &c, &forbidden)?;
+    let after = State::take(p, Some(&c), &e.generation, &e_paths)?;
+    finish(p, after, &done, &stale)?;
+    if past {
+        return Err(Fail::Stop {
+            cause: format!(
+                "a Bash call changed what git tracks past the worktree (the index or a commit holds {})",
+                paths.join(", ")
+            ),
+            paths,
+            calls: calls_of(&batch),
+        });
+    }
+    let calls = calls_of(&batch);
+    Err(Fail::Refuse(refusal(
+        &calls.join("; "),
+        format!(
+            "this Bash call changed {}, which git tracks; the change is undone; change a tracked file only with the Edit or Write tool",
+            paths.join(", ")
+        ),
+    )))
+}
+
+/// The Bash calls of the batch, as shown.
+fn calls_of(batch: &[&Rec]) -> Vec<String> {
+    let mut v: Vec<String> = batch
+        .iter()
+        .filter(|r| r.tool() == "Bash")
+        .map(|r| {
+            let c = r.s("command");
+            if c.is_empty() {
+                "a call with no record".to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect();
+    if v.is_empty() {
+        v.push("a write made outside any recorded call".into());
+    }
+    v
+}
+
+/// E replaced by `s`; the batch's records gone; copies nothing names removed.
+fn finish(p: &Places, s: State, done: &[Rec], stale: &[Rec]) -> Result<(), Fail> {
+    s.save(&p.dir)?;
+    for r in done {
+        remove_rec(&p.dir, DONE, &r.name);
+    }
+    for r in stale {
+        let mut r = r.clone();
+        r.v["judged"] = json!(true);
+        write_rec(&p.dir, INFLIGHT, &r)?;
+    }
+    let mut named: BTreeSet<String> = s.files.values().filter_map(|i| i.raw.clone()).collect();
+    for sub in [INFLIGHT, DONE] {
+        for r in read_recs(&p.dir, sub) {
+            named.extend(r.v["after"].as_str().map(str::to_string));
+            named.extend(r.v["source"]["raw"].as_str().map(str::to_string));
+        }
+    }
+    for f in std::fs::read_dir(p.dir.join(BLOBS))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let n = f.file_name().to_string_lossy().into_owned();
+        if !named.contains(&n) {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+    Ok(())
+}
+
+/// Whether the git-only record `r` accepts what is at `rel` now.
+fn git_accepts(
+    p: &Places,
+    root: &Dir,
+    r: &Rec,
+    rel: &str,
+    cf: &Info,
+    c: &State,
+    head_tree: &mut Option<BTreeMap<String, (String, String)>>,
+) -> Result<bool, String> {
+    let entries = c.index.get(rel).cloned().unwrap_or_default();
+    if entries.iter().any(|(_, _, s)| *s > 0) {
+        return Ok(true);
+    }
+    if !r.b("stale")
+        && r.v["patches"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|patch| patch_paths(p, patch).contains(rel))
+    {
+        return Ok(true);
+    }
+    let mut candidates: Vec<(String, String)> = entries
+        .iter()
+        .filter(|(_, _, s)| *s == 0)
+        .map(|(m, b, _)| (m.clone(), b.clone()))
+        .collect();
+    if head_tree.is_none() {
+        *head_tree = Some(match &c.head {
+            Some(h) => tree_of(p, h)?,
+            None => BTreeMap::new(),
+        });
+    }
+    if let Some(t) = head_tree.as_ref().and_then(|t| t.get(rel)) {
+        candidates.push(t.clone());
+    }
+    let mode = cf.kind.mode();
+    let fitting: Vec<&(String, String)> = candidates.iter().filter(|(m, _)| m == mode).collect();
+    if fitting.is_empty() {
+        return Ok(false);
+    }
+    if fitting
+        .iter()
+        .any(|(_, b)| cf.raw.as_deref() == Some(b.as_str()))
+    {
+        return Ok(true);
+    }
+    if cf.kind == Kind::Link {
+        return Ok(false);
+    }
+    // [r3-3] What git checked out with its conversions: the clean id of the bytes on disk.
+    let (_, bytes) = probe(root, rel, None)?;
+    let Some(bytes) = bytes else {
+        return Ok(false);
+    };
+    let clean = clean_id(p, rel, &bytes)?;
+    Ok(fitting.iter().any(|(_, b)| *b == clean))
+}
+
+/// Whether a forbidden path's own index or HEAD-tree entry changed between E and C: its bytes may
+/// be staged or committed, which the hook does not undo.
+fn past_worktree(
+    p: &Places,
+    e: &State,
+    c: &State,
+    forbidden: &[(String, Target)],
+) -> Result<bool, String> {
+    let mut e_tree = None;
+    let mut c_tree = None;
+    for (rel, _) in forbidden {
+        if e.index.get(rel) != c.index.get(rel) {
+            return Ok(true);
+        }
+        if e.head != c.head {
+            if e_tree.is_none() {
+                e_tree = Some(match &e.head {
+                    Some(h) => tree_of(p, h)?,
+                    None => BTreeMap::new(),
+                });
+                c_tree = Some(match &c.head {
+                    Some(h) => tree_of(p, h)?,
+                    None => BTreeMap::new(),
+                });
+            }
+            let (et, ct) = (e_tree.as_ref().unwrap(), c_tree.as_ref().unwrap());
+            if et.get(rel) != ct.get(rel) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Puts `rel` back to `target`, through folder handles that follow no link.
+fn restore(p: &Places, root: &Dir, rel: &str, target: &Target) -> Result<(), Fail> {
+    let fail = |why: String| Fail::Stop {
+        cause: format!("{rel} cannot be restored: {why}"),
+        paths: vec![rel.to_string()],
+        calls: Vec::new(),
+    };
+    let (dir, name) = match parent_of(root, rel) {
+        Ok(Some(x)) => x,
+        Ok(None) => return Err(fail("a folder above it is missing".into())),
+        Err(true) => return Err(fail("a folder above it is not a folder".into())),
+        Err(false) => return Err(fail("its folders cannot be read".into())),
+    };
+    let (kind, raw) = match target {
+        Target::E(i) => (i.kind, i.raw.clone()),
+        Target::After(raw, kind) => (*kind, Some(raw.clone())),
+    };
+    let tmp = CString::new(format!(".makiba-restore-{}", random_id())).expect("no NUL");
+    let rename = |dir: &Dir| -> Result<(), Fail> {
+        // SAFETY: renameat within one folder handle owned here.
+        let rc = unsafe {
+            libc::renameat(
+                dir.0.as_raw_fd(),
+                tmp.as_ptr(),
+                dir.0.as_raw_fd(),
+                name.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: as above.
+            unsafe { libc::unlinkat(dir.0.as_raw_fd(), tmp.as_ptr(), 0) };
+            return Err(fail(format!("cannot put it in place: {err}")));
+        }
+        Ok(())
+    };
+    match kind {
+        Kind::File | Kind::Exec => {
+            let raw = raw.ok_or_else(|| fail("no bytes are known".into()))?;
+            let bytes = bytes_of(p, &raw).map_err(fail)?;
+            let mode = if kind == Kind::Exec { 0o755 } else { 0o644 };
+            // SAFETY: openat creating a new name in a folder handle owned here.
+            let fd = unsafe {
+                libc::openat(
+                    dir.0.as_raw_fd(),
+                    tmp.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    mode as libc::c_uint,
+                )
+            };
+            if fd < 0 {
+                return Err(fail(std::io::Error::last_os_error().to_string()));
+            }
+            // SAFETY: just opened, owned here.
+            let mut f = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+            f.write_all(&bytes).map_err(|e| fail(e.to_string()))?;
+            // SAFETY: fchmod on an fd owned here (the umask may have narrowed the mode).
+            unsafe { libc::fchmod(f.as_raw_fd(), mode) };
+            drop(f);
+            rename(&dir)
+        }
+        Kind::Link => {
+            let raw = raw.ok_or_else(|| fail("no target is known".into()))?;
+            let target = bytes_of(p, &raw).map_err(fail)?;
+            let t =
+                CString::new(target).map_err(|_| fail("the link's target holds a NUL".into()))?;
+            // SAFETY: symlinkat in a folder handle owned here.
+            if unsafe { libc::symlinkat(t.as_ptr(), dir.0.as_raw_fd(), tmp.as_ptr()) } != 0 {
+                return Err(fail(std::io::Error::last_os_error().to_string()));
+            }
+            rename(&dir)
+        }
+        Kind::Absent => match dir.stat(&name) {
+            Err(libc::ENOENT) => Ok(()),
+            Ok(st) if st.st_mode & libc::S_IFMT == libc::S_IFDIR => {
+                Err(fail("a folder stands where nothing was".into()))
+            }
+            _ => {
+                // SAFETY: unlinkat of a name in a folder handle owned here.
+                if unsafe { libc::unlinkat(dir.0.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+                    return Err(fail(std::io::Error::last_os_error().to_string()));
+                }
+                Ok(())
+            }
+        },
+        Kind::Other => Err(fail("what was there cannot be made again".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blob_ids_are_gits() {
+        assert_eq!(blob_id(b""), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
+        assert_eq!(blob_id(b"a\n"), "78981922613b2afb6025042ff6bd878ac1994e85");
+        let long = vec![b'x'; 1000];
+        assert_eq!(blob_id(&long).len(), 40);
+    }
+
+    #[test]
+    fn git_only_lines() {
+        assert!(git_only("git merge --ff-only origin/makiba/x").0);
+        assert!(git_only("git checkout HEAD~1 -- src/a.rs").0);
+        assert!(!git_only("git reset --hard x && git status").0);
+        assert_eq!(
+            git_only("git apply -R .makiba-keep/x.patch"),
+            (true, vec![".makiba-keep/x.patch".to_string()])
+        );
+        assert!(!git_only("git apply .makiba-keep/x.patch").0);
+        assert!(!git_only("git merge x > src/a.rs").0);
+        assert!(git_only("git merge x > /dev/null 2>&1").0);
+        assert!(!git_only("sed -i s/a/b/ f").0);
+        assert!(!git_only("git -c core.hooksPath=x merge y").0);
+    }
+
+    #[test]
+    fn a_certified_edit_is_let_through_only_from_a_trusted_source() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let c = "c".repeat(40);
+        let certs = vec![Cert {
+            raw: b.clone(),
+            clean: b.clone(),
+            source: Some((a.clone(), a.clone())),
+        }];
+        assert!(let_through(&certs, &BTreeSet::new()).is_empty());
+        let trusted: BTreeSet<String> = [a.clone()].into();
+        assert!(let_through(&certs, &trusted).contains(&b));
+        let write = Cert {
+            raw: c.clone(),
+            clean: c.clone(),
+            source: None,
+        };
+        assert!(let_through(&[write], &BTreeSet::new()).contains(&c));
+    }
+}
