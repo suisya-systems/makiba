@@ -504,9 +504,22 @@ fn place(
     let Some(bytes) = bytes else {
         return Err("the copy makibad held is gone".into());
     };
-    place_in(&dir, &format!(".{name}.{id}.part"), name, bytes, |f, b| {
-        f.write_all(b)
-    })?;
+    // The temporary name is the entry's own and short whatever `name` is (NAME_MAX). One left by
+    // a yes that stopped before its rename is removed first: unlinkat follows no link, and only
+    // this entry's yes, under the door's lock, writes that name.
+    let tmp = format!(".part-{id}");
+    let c_tmp = CString::new(tmp.as_str()).expect("no NUL");
+    // SAFETY: `c_tmp` is a valid C string and `dir` an open folder descriptor.
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), c_tmp.as_ptr(), 0) } != 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::ENOENT) {
+            return Err(format!(
+                "a temporary file left in {FOLDER} cannot be removed: {}",
+                e.kind()
+            ));
+        }
+    }
+    place_in(&dir, &tmp, name, bytes, |f, b| f.write_all(b))?;
     Ok(Placed::Written)
 }
 
@@ -579,7 +592,7 @@ pub fn granted(w: &StateWriter, id: i64) -> Result<std::result::Result<(), Strin
         run_task_id: Some(&task),
         ..Default::default()
     })?;
-    let _ = std::fs::remove_dir_all(state.join(STAGING).join(id.to_string()));
+    // The staged copy is removed by `sweep`, once this record is committed.
     // Woken first, so that the wake names the transfer; the notice then waits in its box.
     super::park::unpark(w, &task, "transfer", json!(id))?;
     super::door::notice(
@@ -593,16 +606,33 @@ pub fn granted(w: &StateWriter, id: i64) -> Result<std::result::Result<(), Strin
     Ok(Ok(()))
 }
 
-/// A no to, or the withdrawal of, pending entry `id`: when it is a transfer's, its staged copy is
-/// removed.
-pub fn dropped(w: &StateWriter, id: i64) -> Result<()> {
-    if !is_entry(w.conn(), id)? {
-        return Ok(());
+/// After a door verb is committed: the staged copy of each entry that no longer waits (answered
+/// or withdrawn) is removed. It runs after the commit, never in the transaction, so that an
+/// answer whose record does not stand leaves the bytes a later yes needs. A folder whose entry
+/// was never committed (an ask whose record failed) goes too.
+pub fn sweep(c: &Connection) {
+    let Some(state) = state_dir(c) else {
+        return;
+    };
+    let Ok(folders) = std::fs::read_dir(state.join(STAGING)) else {
+        return;
+    };
+    for f in folders.flatten() {
+        let Some(id) = f.file_name().to_str().and_then(|s| s.parse::<i64>().ok()) else {
+            continue;
+        };
+        let waits: bool = c
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM pending WHERE id = ?1
+                                  AND status IN ('open', 'escalated'))",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap_or(true);
+        if !waits {
+            let _ = std::fs::remove_dir_all(f.path());
+        }
     }
-    if let Some(state) = state_dir(w.conn()) {
-        let _ = std::fs::remove_dir_all(state.join(STAGING).join(id.to_string()));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -635,6 +665,41 @@ mod tests {
         assert!(r.unwrap_err().contains("already"));
         assert_eq!(std::fs::read(tmp.path().join("f")).unwrap(), b"bytes");
         assert!(!tmp.path().join(".f.2.part").exists());
+    }
+
+    /// A worktree with its kept folder, for `place`.
+    fn kept() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(super::super::run_repo::KEEP)).unwrap();
+        tmp
+    }
+
+    #[test]
+    fn a_temporary_file_left_by_a_stopped_yes_does_not_block_the_next() {
+        let tmp = kept();
+        let folder = tmp.path().join(super::super::run_repo::KEEP).join(FOLDER);
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join(".part-7"), b"half").unwrap();
+        let sha = sha256_hex(b"bytes");
+        assert_eq!(
+            place(tmp.path(), "f", 7, Some(b"bytes"), &sha),
+            Ok(Placed::Written)
+        );
+        assert_eq!(std::fs::read(folder.join("f")).unwrap(), b"bytes");
+        assert!(!folder.join(".part-7").exists());
+    }
+
+    #[test]
+    fn a_name_of_the_longest_length_is_placed() {
+        let tmp = kept();
+        let name = "n".repeat(255);
+        let sha = sha256_hex(b"bytes");
+        assert_eq!(
+            place(tmp.path(), &name, 123456789, Some(b"bytes"), &sha),
+            Ok(Placed::Written)
+        );
+        let folder = tmp.path().join(super::super::run_repo::KEEP).join(FOLDER);
+        assert_eq!(std::fs::read(folder.join(&name)).unwrap(), b"bytes");
     }
 
     #[test]

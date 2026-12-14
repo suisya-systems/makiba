@@ -1236,6 +1236,10 @@ impl Door {
             unsave();
             return Err(internal(e));
         }
+        // Issue 2139: a transfer's held copy goes only once its answer or withdrawal is committed.
+        if r.is_ok() && matches!(v, Verb::Answer | Verb::Pending) {
+            super::transfer::sweep(w.conn());
+        }
         // Issues 1104 and 1244: the full-suite markers change only after the verb that changed a
         // grant (a grant, a hand-off, a release, a report, a close) is committed, so that a verb
         // rolled back leaves no marker the ledger never granted and removes none that stands.
@@ -2543,8 +2547,6 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                     // Issue 1754: the question of a hold for the person takes its hold with it.
                     hold_question_ended(w, "makibad", id, "its question was withdrawn")
                         .map_err(internal)?;
-                    // Issue 2139: a withdrawn transfer drops the copy makibad held.
-                    super::transfer::dropped(w, id).map_err(internal)?;
                     // A parked run whose last question is withdrawn waits for nobody (Issue 283).
                     super::park::settle(w).map_err(internal)?;
                 }
@@ -3519,20 +3521,17 @@ fn answer(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
             "withdraw the entry (pending, action withdraw)",
         ));
     }
-    // Issue 2139: the person's yes to a transfer copies the file; any other answer drops the copy
-    // makibad held.
-    if super::transfer::is_entry(w.conn(), q.id).map_err(internal)? {
-        if q.answer == "yes" {
-            if let Err(why) = super::transfer::granted(w, q.id).map_err(internal)? {
-                return Err(refuse(
-                    ErrorKind::Conflict,
-                    format!("the file is not copied: {why}; nothing was recorded"),
-                    "withdraw the entry (pending, action withdraw)",
-                ));
-            }
-        } else {
-            super::transfer::dropped(w, q.id).map_err(internal)?;
-        }
+    // Issue 2139: the person's yes to a transfer copies the file. The copy makibad held goes with
+    // any answer, after the commit (`transfer::sweep`).
+    if q.answer == "yes"
+        && super::transfer::is_entry(w.conn(), q.id).map_err(internal)?
+        && let Err(why) = super::transfer::granted(w, q.id).map_err(internal)?
+    {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!("the file is not copied: {why}; nothing was recorded"),
+            "withdraw the entry (pending, action withdraw)",
+        ));
     }
     // A parked worker is woken by its answer, named as such (Issue 283).
     if q.to != crate::spec::AGENT_SECRETARY
