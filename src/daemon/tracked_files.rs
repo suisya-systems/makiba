@@ -20,7 +20,7 @@ use crate::db::writer::{NewEvent, StateWriter};
 use crate::hooks::tracked_files as hook;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -361,6 +361,99 @@ fn commit(repo: &Path, rev: &str) -> bool {
     .is_ok()
 }
 
+/// The tree `git merge-tree --write-tree` writes for `a` and `b`, conflicts included (exit 1);
+/// `None` for any other answer.
+fn merge_tree(repo: &Path, a: &str, b: &str) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["-c", super::run_repo::HOOKS_OFF])
+        .args(["merge-tree", "--write-tree", a, b])
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        return None;
+    }
+    let first = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()?
+        .trim()
+        .to_string();
+    (first.len() == 40 && first.bytes().all(|c| c.is_ascii_hexdigit())).then_some(first)
+}
+
+/// Issue 2145 (B2): what is let through, `certs` over `trusted`, with the files git itself combined
+/// in the merge commits of `commits`. A merge's allowance (each blob of it that git's own merge of
+/// its two parents writes at that path and neither parent holds there) is granted only once every
+/// new blob of both parents and of every merge base is let through without it: built from below,
+/// so that no allowance can let through what it was made from.
+fn with_merges(
+    repo: &Path,
+    certs: &[hook::Cert],
+    trusted: BTreeSet<String>,
+    commits: &str,
+    new: &BTreeSet<String>,
+) -> std::result::Result<BTreeSet<String>, String> {
+    let regular = |c: &str| -> std::result::Result<BTreeMap<String, String>, String> {
+        Ok(blobs(repo, c)?
+            .into_iter()
+            .filter(|(m, ..)| m == "100644" || m == "100755")
+            .map(|(_, b, p)| (p, b))
+            .collect())
+    };
+    // (inputs, allowance) of each two-parent commit git can merge again.
+    let mut merges: Vec<(BTreeSet<String>, BTreeSet<String>)> = Vec::new();
+    for c in commits.lines().filter(|c| !c.is_empty()) {
+        let parents = String::from_utf8_lossy(&git(repo, &["show", "-s", "--format=%P", c])?)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let [p1, p2] = parents.as_slice() else {
+            continue;
+        };
+        let Some(written) = merge_tree(repo, p1, p2) else {
+            continue;
+        };
+        let (t1, t2, w) = (regular(p1)?, regular(p2)?, regular(&written)?);
+        let allowance: BTreeSet<String> = regular(c)?
+            .into_iter()
+            .filter(|(p, b)| w.get(p) == Some(b) && t1.get(p) != Some(b) && t2.get(p) != Some(b))
+            .map(|(_, b)| b)
+            .collect();
+        if allowance.is_empty() {
+            continue;
+        }
+        let mut inputs: BTreeSet<String> = t1.into_values().chain(t2.into_values()).collect();
+        let bases = String::from_utf8_lossy(&git(repo, &["merge-base", "--all", p1, p2])?)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        for base in &bases {
+            inputs.extend(regular(base)?.into_values());
+        }
+        merges.push((inputs, allowance));
+    }
+    let mut ok = hook::let_through(certs, &trusted);
+    let mut granted = vec![false; merges.len()];
+    loop {
+        let mut more = false;
+        for (i, (inputs, allowance)) in merges.iter().enumerate() {
+            if !granted[i] && inputs.iter().all(|b| !new.contains(b) || ok.contains(b)) {
+                granted[i] = true;
+                more = true;
+                ok.extend(allowance.iter().cloned());
+            }
+        }
+        if !more {
+            return Ok(ok);
+        }
+        ok = hook::let_through(certs, &ok);
+    }
+}
+
 /// Why `head` may not leave the run of `task` (Issue 2006), or `None`. `hooks` is
 /// `<state>/git-hooks`; `repo` the project's clone, where `base` and `head` are; `branch` the
 /// run's branch. A task with no folder is not checked (a launch before this check).
@@ -407,7 +500,26 @@ pub fn push_refusal(
     for t in &trees {
         trusted.extend(blobs(repo, t)?.into_iter().map(|(_, b, _)| b));
     }
-    let ok = hook::let_through(&certs, &trusted);
+    // Issue 2145 (B1): an Edit's source is trusted when a trusted commit's history holds it, not
+    // only its tree: the base may have moved the file on since the Edit.
+    let sources: BTreeSet<&str> = certs
+        .iter()
+        .filter_map(|c| c.source.as_ref())
+        .flat_map(|(r, cl)| [r.as_str(), cl.as_str()])
+        .filter(|id| !trusted.contains(*id))
+        .collect();
+    if !sources.is_empty() {
+        let mut args = vec!["rev-list", "--objects"];
+        args.extend(trees.iter().map(String::as_str));
+        let out = git(repo, &args)?;
+        for l in String::from_utf8_lossy(&out).lines() {
+            if let Some(id) = l.split(' ').next()
+                && sources.contains(id)
+            {
+                trusted.insert(id.to_string());
+            }
+        }
+    }
     // Issue 2132: every commit of the new history, oldest first, and the objects it brings that no
     // trusted commit reaches; an already pushed commit is not judged again.
     let walk = |how: &[&str]| -> std::result::Result<String, String> {
@@ -423,6 +535,7 @@ pub fn push_refusal(
         .filter_map(|l| l.split(' ').next())
         .map(str::to_string)
         .collect();
+    let ok = with_merges(repo, &certs, trusted, &commits, &new)?;
     // Each refused blob once: the first commit and path that hold it.
     let mut seen = BTreeSet::new();
     let mut bad: Vec<(String, String)> = Vec::new();
