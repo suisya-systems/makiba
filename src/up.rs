@@ -498,10 +498,7 @@ fn core_environment(session: &str, the_base: &dyn base::Base, dir: &Path) -> Res
             if let Err((_, e)) = with_ledger(dir, |w| {
                 daemon::door::up_notice(w, &body).map_err(|e| (ErrorKind::Internal, e.to_string()))
             }) {
-                eprintln!(
-                    "base: the notice to the secretary was not written: {e}; tell the secretary \
-                     the line above"
-                );
+                keep_notice(dir, "base", NOTICE, std::slice::from_ref(&body), &e);
             }
             Ok(())
         }
@@ -631,10 +628,7 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
             .map_err(|e| (ErrorKind::Internal, e.to_string()))
         })
     {
-        eprintln!(
-            "approval key: the notice to the secretary was not written: {e}; tell the secretary \
-             the lines above"
-        );
+        keep_notice(&dir, "approval key", "approval_key", &needs_person, &e);
     }
     // Issue 696: a clean step withdraws the entry an earlier `up` left open for it, with one
     // notice; with none open, no writer is opened for it.
@@ -1767,8 +1761,12 @@ fn now() -> Result<String, String> {
 
 /// The folder beside the ledger where a failing `up` keeps its record when the ledger cannot be
 /// written (Issue 695): one file `<at>.<pid>.json` per failure, written whole under a `.tmp` name
-/// and renamed into place, so that a reader never sees part of one.
+/// and renamed into place, so that a reader never sees part of one. A notice an `up` that went
+/// on could not write is kept there too (Issue 2150), as `<at>.<pid>.<subject>.json`.
 const KEPT: &str = "up-needs-person";
+
+/// The subject of a kept record that is one notice to the secretary, with no pending entry.
+const NOTICE: &str = "notice";
 
 /// How long a failing `up` waits for the ledger's write lock before it keeps its record beside
 /// the ledger: it has failed already, perhaps on a busy ledger.
@@ -1921,13 +1919,45 @@ fn keep_beside(
     lines: &[String],
     ledger_error: &str,
 ) -> Result<std::path::PathBuf, String> {
+    keep_record(dir, "up", lines, ledger_error)
+}
+
+/// A notice to the secretary that could not be written (`error`), of an `up` that goes on: keep
+/// it beside the ledger for the next `up` to deliver (Issue 2150) and say where, or, when it
+/// cannot be kept either, say its lines for the person to pass on.
+fn keep_notice(dir: &Path, what: &str, subject: &str, lines: &[String], error: &str) {
+    match keep_record(dir, subject, lines, error) {
+        Ok(path) => eprintln!(
+            "{what}: the notice to the secretary was not written: {error}; kept in {} for the \
+             next makiba up",
+            path.display()
+        ),
+        Err(e) => eprintln!(
+            "{what}: the notice to the secretary was not written: {error}; not kept either ({e}); \
+             tell the secretary this: {}",
+            lines.join(" | ")
+        ),
+    }
+}
+
+/// `keep_beside` for a record of `subject`.
+fn keep_record(
+    dir: &Path,
+    subject: &str,
+    lines: &[String],
+    ledger_error: &str,
+) -> Result<std::path::PathBuf, String> {
     use std::io::Write as _;
     let kept = kept_folder(dir, true)?.ok_or("no folder")?;
     let at = now()?;
-    let stem = format!("{at}.{}", std::process::id());
+    // Two records of one `up` never share a name.
+    let stem = match subject {
+        "up" => format!("{at}.{}", std::process::id()),
+        _ => format!("{at}.{}.{subject}", std::process::id()),
+    };
     let (tmp, name) = (format!("{stem}.tmp"), format!("{stem}.json"));
     let path = kept.path.join(&name);
-    let record = serde_json::json!({"subject": "up", "lines": lines, "at": at,
+    let record = serde_json::json!({"subject": subject, "lines": lines, "at": at,
                                     "ledger_error": ledger_error});
     let mut f = kept
         .open_at(&tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o600)
@@ -1943,8 +1973,8 @@ fn keep_beside(
 }
 
 /// In the caller's transaction: every record kept beside the ledger, oldest first, becomes its
-/// notice and entry (`door::up_needs_person`, subject `up`), so that the newest lines are the
-/// entry's. Returns the records taken, to be removed once the transaction is committed: a commit
+/// notice and entry (`door::up_needs_person`, of the record's subject), so that the newest lines
+/// are the entry's; one of subject `NOTICE` becomes its notice alone (`take_notice`). Returns the records taken, to be removed once the transaction is committed: a commit
 /// that fails leaves them for the next `up`. A file that is no record (a link, anything not a
 /// regular file, or no JSON record) is said on stderr and taken; one that cannot be read is said
 /// and left for the next `up`. Every record is opened in the folder's handle, never by its path.
@@ -1997,14 +2027,18 @@ fn take_kept(w: &StateWriter, dir: &Path) -> Result<Taken, String> {
                 .iter()
                 .map(|l| l.as_str().map(str::to_string))
                 .collect();
-            (r["subject"] == "up").then_some((lines?, r["at"].as_str()?.to_string()))
+            let subject = r["subject"].as_str()?;
+            ["up", "approval_key", NOTICE]
+                .contains(&subject)
+                .then_some((subject, lines?, r["at"].as_str()?.to_string()))
         });
         match parsed {
-            Some((lines, at)) => {
+            Some((NOTICE, lines, at)) => take_notice(w, &lines.join(" "), &at)?,
+            Some((subject, lines, at)) => {
                 let id = name.trim_end_matches(".json");
                 daemon::door::up_needs_person(
                     w,
-                    "up",
+                    subject,
                     &lines,
                     Some(daemon::door::UpKept { at: &at, id }),
                 )
@@ -2021,6 +2055,25 @@ fn take_kept(w: &StateWriter, dir: &Path) -> Result<Taken, String> {
         kept: Some(kept),
         names,
     })
+}
+
+/// The notice of a kept record of subject `NOTICE`, kept at `at`, written once: a record whose
+/// removal failed is taken in again, and its words with their time are already a message.
+fn take_notice(w: &StateWriter, body: &str, at: &str) -> Result<(), String> {
+    let body = format!("{body} (kept beside the ledger since {at})");
+    let told: bool = w
+        .conn()
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages
+             WHERE sender = 'makibad' AND recipient = ?1 AND kind = 'notice' AND body = ?2)",
+            [crate::spec::AGENT_SECRETARY, body.as_str()],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !told {
+        daemon::door::up_notice(w, &body).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn remove_kept(taken: &Taken) {
