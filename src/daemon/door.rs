@@ -2889,14 +2889,46 @@ fn plain_arg(args: &Value) -> Result<Option<Value>, DoorError> {
     Ok(Some(Value::Object(plain)))
 }
 
-/// [`plain_arg`], with the language the words are written in (Issue 2122).
+/// [`plain_arg`], with the language the words are written in (Issue 2122). Words that say they are
+/// written in another language than the person reads are refused (Issue 2129); words that say none
+/// are taken as of that one.
 fn written_plain(c: &Connection, args: &Value) -> Result<Option<Value>, DoorError> {
     let mut plain = plain_arg(args)?;
     if let Some(Value::Object(m)) = &mut plain {
         let language = super::language::read_language(c).map_err(internal)?;
+        match &args["plain"]["language"] {
+            Value::Null => {}
+            Value::String(written) if super::language::code(written) == language => {}
+            Value::String(written) => {
+                return Err(refuse(
+                    ErrorKind::Usage,
+                    format!(
+                        "the plain words are written in {written:?}, and the person reads {language:?}"
+                    ),
+                    format!("write them in {language:?} and add them again"),
+                ));
+            }
+            _ => return Err(usage("the argument plain.language is a language code")),
+        }
         m.insert("language".into(), json!(language));
     }
     Ok(plain)
+}
+
+/// The schema of `plain`, as `pending add` and a merge hold take it.
+fn plain_schema() -> Value {
+    let text = json!({"type": "string"});
+    let mut properties =
+        Map::from_iter(crate::pending::PLAIN_PARTS.map(|p| (p.into(), text.clone())));
+    properties.insert(
+        "language".into(),
+        json!({"type": "string", "description": "The code of the language these words are written in, such as ja. It is the conversation language; words in another are refused."}),
+    );
+    let required: Vec<&str> = crate::pending::PLAIN_PARTS
+        .into_iter()
+        .chain(["language"])
+        .collect();
+    json!({"type": "object", "properties": properties, "required": required})
 }
 
 /// The escalated entry of the question `q` of `task` that takes the plain words an add gives:
@@ -16214,7 +16246,7 @@ fn tool(v: Verb) -> Value {
             &["task_id"],
         ),
         Verb::Pending => (
-            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. The person is asked once: add is refused, with the entry's number, while an unanswered entry of the task asks about the same stop (a stop question makibad wrote, or your own escalated design or review-round question). stop_line (budget, tests, gate) names the stop your question is about, own says it is about none of them; a stop makibad writes later of that line takes your entry's place. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it sets such an allowance, and that yes raises the task's allowance to the entry's number by itself. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them. set_aside (id, reason) is the secretary's own: it sets aside the entry of a step auto mode refused for the secretary when nothing needs it, with a one-line reason; the entry leaves the person's list but stays listed with the reason, and the person can still answer or withdraw it. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; when an entry already holds that question, escalate with its id and covers links it (also an escalated or answered one) instead of making another; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold.",
+            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. The person is asked once: add is refused, with the entry's number, while an unanswered entry of the task asks about the same stop (a stop question makibad wrote, or your own escalated design or review-round question). stop_line (budget, tests, gate) names the stop your question is about, own says it is about none of them; a stop makibad writes later of that line takes your entry's place. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it sets such an allowance, and that yes raises the task's allowance to the entry's number by itself. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why), and in language the code of the language they are written in (words in another are refused): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them. set_aside (id, reason) is the secretary's own: it sets aside the entry of a step auto mode refused for the secretary when nothing needs it, with a one-line reason; the entry leaves the person's list but stays listed with the reason, and the person can still answer or withdraw it. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; when an entry already holds that question, escalate with its id and covers links it (also an escalated or answered one) instead of making another; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold.",
             Map::from_iter(
                 [
                     (
@@ -16253,13 +16285,7 @@ fn tool(v: Verb) -> Value {
                         json!({"type": ["integer", "string"]}),
                     ),
                     ("owner".into(), json!({"type": "boolean"})),
-                    (
-                        "plain".into(),
-                        json!({"type": "object",
-                               "properties": Map::from_iter(
-                                   crate::pending::PLAIN_PARTS.map(|p| (p.into(), text.clone()))),
-                               "required": crate::pending::PLAIN_PARTS}),
-                    ),
+                    ("plain".into(), plain_schema()),
                 ]
                 .into_iter()
                 .chain(CONTEXT_PARTS.map(|p| (p.into(), text.clone()))),
@@ -16434,13 +16460,7 @@ fn tool(v: Verb) -> Value {
                     json!({"type": "string", "enum": ["yes", "no", "none"]}),
                 ),
                 ("owner".into(), json!({"type": "boolean"})),
-                (
-                    "plain".into(),
-                    json!({"type": "object",
-                           "properties": Map::from_iter(
-                               crate::pending::PLAIN_PARTS.map(|p| (p.into(), text.clone()))),
-                           "required": crate::pending::PLAIN_PARTS}),
-                ),
+                ("plain".into(), plain_schema()),
             ]
             .into_iter()
             .chain(CONTEXT_PARTS.map(|p| (p.into(), text.clone()))),
