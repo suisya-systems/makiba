@@ -2177,7 +2177,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                 m.insert("edits_tests".into(), json!(list));
             }
             // Issue 1529: the same question in plain words, in the person's language.
-            if let Some(plain) = plain_arg(args)?
+            if let Some(plain) = written_plain(c, args)?
                 && let Value::Object(m) = &mut context
             {
                 m.insert("plain".into(), plain);
@@ -2221,6 +2221,24 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
             // Issue 2029: with covers of a raised unasked question, an entry that already holds
             // the question is linked to the turn, neither refused nor made a second time.
             let linking = covering(c, role, args)?;
+            // Issue 2122: an escalated entry whose plain words are in a language the person has
+            // left takes them again; nothing else of it changes.
+            if let Some(plain) = context.get("plain")
+                && let Some(id) = stale_escalated(c, task, q)?
+            {
+                // Checked against what the entry holds, not the rounds this call gives: only the
+                // words are kept.
+                rounds_shown(c, Some(id), q, &json!({"plain": plain}))?;
+                c.execute(
+                    "UPDATE pending SET context_json = json_set(context_json, '$.plain', json(?1))
+                     WHERE id = ?2",
+                    params![plain.to_string(), id],
+                )
+                .map_err(internal)?;
+                if linking.is_none() {
+                    return Ok(json!({"id": id, "status": "escalated"}));
+                }
+            }
             if let Some(key) = linking {
                 let escalated: Option<i64> = c
                     .query_row(
@@ -2833,6 +2851,34 @@ fn plain_arg(args: &Value) -> Result<Option<Value>, DoorError> {
         )));
     }
     Ok(Some(Value::Object(plain)))
+}
+
+/// [`plain_arg`], with the language the words are written in (Issue 2122).
+fn written_plain(c: &Connection, args: &Value) -> Result<Option<Value>, DoorError> {
+    let mut plain = plain_arg(args)?;
+    if let Some(Value::Object(m)) = &mut plain {
+        let language = super::language::read_language(c).map_err(internal)?;
+        m.insert("language".into(), json!(language));
+    }
+    Ok(plain)
+}
+
+/// The escalated question `q` of `task` whose plain words are stale (Issue 2122).
+fn stale_escalated(c: &Connection, task: &str, q: &str) -> Result<Option<i64>, DoorError> {
+    for (id, of) in super::language::stale_entries(c).map_err(internal)? {
+        let asks: bool = c
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM pending
+                                WHERE id = ?1 AND status = 'escalated' AND question = ?2)",
+                params![id, q],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if of == task && asks {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
 }
 
 /// Refuses to escalate an entry made by `add` without its plain words (Issue 1529), while the
@@ -7304,6 +7350,21 @@ fn config(w: &StateWriter, actor: &str, args: &Value, left_out: Option<Value>) -
                 " Its launch leaves these out, so its Bash will not get them: {}.",
                 left.join(", ")
             ));
+        }
+        // Issue 2122: the plain words written before the change are not shown until they are
+        // added again.
+        if key == "conversation_language" {
+            let stale: Vec<String> = super::language::stale_entries(w.conn())
+                .map_err(internal)?
+                .into_iter()
+                .map(|(id, task)| format!("#{id} (task {task})"))
+                .collect();
+            if !stale.is_empty() {
+                body.push_str(&format!(
+                    " Pending entries {} hold plain words in another language, so the person is shown their English question: add plain again in {value:?} with pending add (the same task and question) for each.",
+                    stale.join(", ")
+                ));
+            }
         }
         person_act(w, None, &body).map_err(internal)?;
     }
@@ -14330,7 +14391,7 @@ fn merge_hold(
             }
             if let Value::Object(m) = &mut context {
                 m.extend(super::belt::stop_fields(args)?);
-                if let Some(plain) = plain_arg(args)? {
+                if let Some(plain) = written_plain(w.conn(), args)? {
                     m.insert("plain".into(), plain);
                 }
                 match args.get("owner") {

@@ -1110,7 +1110,12 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
                 crate::screen::own_words(&words, &mut fixed);
                 Some(fixed)
             }
-            None => parsed.plain().filter(|_| !screen),
+            // Issue 2122: words in a language the person has left are not shown.
+            None => {
+                let created_at = m["created_at"].as_str().unwrap_or_default();
+                let stale = crate::daemon::language::stale_plain(conn, &parsed, created_at)?;
+                parsed.plain().filter(|_| !screen && !stale)
+            }
         };
         m.insert("plain".into(), plain.unwrap_or(Value::Null));
         // Issue 1414: what `makiba merge approve` prints of a merge entry, read from its own
