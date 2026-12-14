@@ -246,17 +246,22 @@ pub fn transcript_path(folder: &Path, session: &str) -> Option<PathBuf> {
 /// The main-chain lines of the last `TRANSCRIPT_TAIL` bytes of the transcript at `path`, oldest
 /// first (Issue 1774); `None` when it cannot be read. A user line is a prompt unless it carries a
 /// tool's result; an assistant line is its text when it holds text and no tool call, a tool call
-/// otherwise, and is left out when it holds neither (thinking alone). Side chains, meta lines,
-/// lines of other types and lines with no time are left out.
+/// otherwise, and is left out when it holds neither (thinking alone). Side chains, lines of other
+/// types and lines with no time are left out.
+///
+/// A meta user line with no tool's result (a channel notice) is a prompt too: it starts a turn
+/// with no typed prompt (Issue 2157). One written directly after a prompt is part of that prompt
+/// and is left out.
 pub fn transcript_lines(path: &Path) -> Option<Vec<super::TurnLine>> {
     use super::{Said, TurnLine};
     let text = tail(path, TRANSCRIPT_TAIL).ok()?;
-    let mut out = Vec::new();
+    let mut out: Vec<TurnLine> = Vec::new();
     for line in text.lines() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        if v["isSidechain"] == true || v["isMeta"] == true {
+        let meta = v["isMeta"] == true;
+        if v["isSidechain"] == true || meta && v["type"] != "user" {
             continue;
         }
         let Some(at) = v["timestamp"].as_str() else {
@@ -283,6 +288,9 @@ pub fn transcript_lines(path: &Path) -> Option<Vec<super::TurnLine>> {
             }
             _ => continue,
         };
+        if meta && what == Said::Prompt && out.last().is_some_and(|l| l.what == Said::Prompt) {
+            continue;
+        }
         out.push(TurnLine {
             at: at.to_string(),
             what,

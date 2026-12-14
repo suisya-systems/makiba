@@ -322,8 +322,8 @@ pub fn pick<T>(asking: Vec<(String, T, T, bool)>) -> Option<(String, T, T, bool)
 /// The run of text lines written after `after` that ends just before `closed`, with the last
 /// prompt before it; `None` when there is none.
 fn run_before(upto: &[&TurnLine], closed: usize, after: Option<i64>) -> Option<Reply> {
-    // Issue 2038: a turn opened by a meta line (a channel notice) has no prompt line, so its words
-    // follow the words of the turn before with nothing between them: the run stops at `after`.
+    // Issue 2038: the run stops at `after`, so it never takes in the words of the turn before,
+    // whatever stands between them.
     let own = |l: &TurnLine| {
         matches!(l.what, Said::Text(_))
             && after.is_none_or(|a| parse_time(&l.at).is_some_and(|t| t > a))
