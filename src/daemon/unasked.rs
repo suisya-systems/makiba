@@ -275,8 +275,9 @@ fn words_closed_between(lines: &[TurnLine], after: i64, end: i64) -> bool {
 /// - the newest run of text so closed: the turn's own final words when its end was recorded in
 ///   time, and also when a message reached it mid-turn;
 /// - the run closed by the first prompt after the turn's own prompt (its first prompt after
-///   `after`): the turn's words when its end was recorded late, after the next turn had begun
-///   (a restart dates it at the resync), whose own words are then the newest.
+///   `after`) that follows no tool's line: the turn's words when its end was recorded late, after
+///   the next turn had begun (a restart dates it at the resync), whose own words are then the
+///   newest.
 ///
 /// A run written at or before `after` is a turn before and is left out.
 pub fn final_replies(lines: &[TurnLine], after: Option<i64>, until: i64) -> Vec<Reply> {
@@ -293,7 +294,9 @@ pub fn final_replies(lines: &[TurnLine], after: Option<i64>, until: i64) -> Vec<
         let start = upto
             .iter()
             .position(|l| l.what == Said::Prompt && parse_time(&l.at).is_some_and(|t| t > a))?;
-        let next = (start + 1..upto.len()).find(|&e| upto[e].what == Said::Prompt)?;
+        // A prompt after a tool's line reached the turn while it ran: it closes nothing.
+        let next = (start + 1..upto.len())
+            .find(|&e| upto[e].what == Said::Prompt && upto[e - 1].what != Said::Other)?;
         text_before(next).then_some(next)
     });
     let mut out: Vec<Reply> = Vec::new();
@@ -488,6 +491,25 @@ mod tests {
         let picked = pick(vec![r("Turn 2?", false), r("Turn 1?", false)]);
         assert_eq!(picked, Some(r("Turn 2?", false)));
         assert_eq!(pick::<i64>(vec![]), None);
+    }
+
+    /// Issue 2157: a notice that reached the turn after a tool's line does not close it: a late
+    /// end still reads the words the next turn's prompt closed.
+    #[test]
+    fn a_late_turn_end_reads_past_a_notice_that_reached_the_turn() {
+        let lines = vec![
+            line("01", Said::Prompt),
+            line("02", Said::Other),
+            line("03", Said::Prompt),
+            line("04", Said::Text("Shall I merge?".into())),
+            line("09", Said::Prompt),
+            line("10", Said::Text("Next turn.".into())),
+        ];
+        let after = parse_time("2026-12-09T10:00:00.500Z");
+        let until = parse_time("2026-12-09T10:00:11.000Z").unwrap();
+        let replies = final_replies(&lines, after, until);
+        let texts: Vec<&str> = replies.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, ["Next turn.", "Shall I merge?"]);
     }
 
     fn first(lines: &[TurnLine], after: Option<i64>, until: i64) -> Option<Reply> {
