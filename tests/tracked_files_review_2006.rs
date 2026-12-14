@@ -4,7 +4,9 @@
 //!
 //! - `git apply` of a patch in the keep folder, forward or with `-R`, is a git-only call: the
 //!   paths its headers name are not put back, and the bytes it brings back are those an Edit
-//!   wrote, already certified, so the push lets them through.
+//!   wrote, already certified, so the push lets them through. The patch may be named by any
+//!   path into the keep folder, and a header's name is read as git wrote it (quoted, or ended
+//!   by a tab with its spaces kept).
 //! - An Edit of a tracked file whose name ends in a newline is judged on that name, not on the
 //!   name without it.
 //! - With `MAKIBA_TRACKED=off` (a document run), `worker-boundary` reads no tracked files from
@@ -22,6 +24,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const NL_NAME: &str = "n\n";
+const SPACED: &str = "t ";
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -96,6 +99,7 @@ fn run() -> Run {
     std::fs::write(tree.join("a.txt"), "alpha\n").unwrap();
     std::fs::write(tree.join("n"), "plain\n").unwrap();
     std::fs::write(tree.join(NL_NAME), "newline\n").unwrap();
+    std::fs::write(tree.join(SPACED), "spaced\n").unwrap();
     git(&tree, &["add", "-A"]);
     git(&tree, &["commit", "-q", "-m", "first"]);
     std::fs::create_dir(tree.join(".makiba-keep")).unwrap();
@@ -189,23 +193,53 @@ impl Run {
     }
 }
 
-/// The kept-patch round trip: an Edit, its patch kept, taken out with `-R` and put back
-/// forward; nothing is undone and the bytes put back are certified.
+impl Run {
+    /// The kept-patch round trip on `rel`: an Edit of `old` to `new`, its patch kept, taken out
+    /// with `-R` and put back forward, the patch named as `word`; nothing is undone and the
+    /// bytes put back are certified.
+    fn round_trip(&self, rel: &str, old: &str, new: &str, word: &str) {
+        let before = self.read(rel);
+        let out = self.edit(rel, old, new);
+        assert!(out.passed(), "{out:?}");
+        let after = self.read(rel);
+        let patch = git(&self.tree, &["diff", "--", rel]);
+        std::fs::write(self.path(".makiba-keep/change.patch"), patch).unwrap();
+        let out = self.bash(&format!("git apply -R {word}"));
+        assert!(out.passed(), "{word}: {out:?}");
+        assert_eq!(self.read(rel), before);
+        let out = self.bash(&format!("git apply {word}"));
+        assert!(out.passed(), "{word}: {out:?}");
+        assert_eq!(self.read(rel), after);
+        assert!(self.certified(rel));
+        assert!(stops(&self.dir).is_empty());
+    }
+}
+
 #[test]
 fn a_kept_patch_taken_out_and_applied_again_is_kept() {
     let r = run();
-    let out = r.edit("a.txt", "alpha", "alpha edit");
-    assert!(out.passed(), "{out:?}");
-    let patch = git(&r.tree, &["diff", "--", "a.txt"]);
-    std::fs::write(r.path(".makiba-keep/change.patch"), patch).unwrap();
-    let out = r.bash("git apply -R .makiba-keep/change.patch");
-    assert!(out.passed(), "{out:?}");
-    assert_eq!(r.read("a.txt"), "alpha\n");
-    let out = r.bash("git apply .makiba-keep/change.patch");
-    assert!(out.passed(), "{out:?}");
-    assert_eq!(r.read("a.txt"), "alpha edit\n");
-    assert!(r.certified("a.txt"));
-    assert!(stops(&r.dir).is_empty());
+    r.round_trip("a.txt", "alpha", "alpha edit", ".makiba-keep/change.patch");
+}
+
+/// The text check reads the patch's path with `.` and `..` applied and from the call's folder;
+/// so does the check after the call.
+#[test]
+fn a_kept_patch_named_another_way_is_kept() {
+    let r = run();
+    r.round_trip("a.txt", "alpha", "alpha one", "./.makiba-keep/change.patch");
+    let absolute = r.path(".makiba-keep/change.patch");
+    let word = format!("'{}'", absolute.display());
+    r.round_trip("n", "plain", "plain two", &word);
+}
+
+/// git quotes a name with a newline in the patch's headers, and ends a name with a trailing
+/// space by a tab; both names are read as git wrote them.
+#[test]
+fn a_kept_patch_of_a_quoted_or_spaced_name_is_kept() {
+    let r = run();
+    let word = ".makiba-keep/change.patch";
+    r.round_trip(NL_NAME, "newline", "newline two", word);
+    r.round_trip(SPACED, "spaced", "spaced two", word);
 }
 
 /// An Edit of the file named `n` and a newline is that file's Edit: kept and certified, and the

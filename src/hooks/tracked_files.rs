@@ -1126,8 +1126,9 @@ fn tool_rel(p: &Places, payload: &Value) -> Option<String> {
         .filter(|r| !r.is_empty())
 }
 
-/// Whether the Bash line is git only, and the kept patches its `git apply [-R]` names.
-fn git_only(command: &str) -> (bool, Vec<String>) {
+/// Whether the Bash line, run in `cwd`, is git only, and the kept patches its `git apply [-R]`
+/// names.
+fn git_only(command: &str, cwd: &Path, tree: &Path) -> (bool, Vec<String>) {
     use super::words;
     let none = (false, Vec::new());
     if command.contains("$(") || command.contains('`') || command.contains("<(") {
@@ -1191,14 +1192,14 @@ fn git_only(command: &str) -> (bool, Vec<String>) {
                 .iter()
                 .filter(|w| w.starts_with('-'))
                 .all(|w| ["-R", "--reverse", "-v", "--verbose"].contains(w));
-            let keep = format!("{}/", super::tracked_write::KEEP);
-            let kept = operands.len() == 1
-                && operands[0].starts_with(&keep)
-                && !operands[0].contains("..");
-            if opts_ok && kept {
+            let kept = match operands.as_slice() {
+                [one] => kept_patch(one, cwd, tree),
+                _ => None,
+            };
+            if let (true, Some(kept)) = (opts_ok, kept) {
                 // The line is read both ways and as written: each patch once.
-                if !patches.iter().any(|p| p == operands[0]) {
-                    patches.push(operands[0].to_string());
+                if !patches.contains(&kept) {
+                    patches.push(kept);
                 }
                 any = true;
                 continue;
@@ -1207,6 +1208,25 @@ fn git_only(command: &str) -> (bool, Vec<String>) {
         return none;
     }
     (any, patches)
+}
+
+/// The kept patch `word` names, relative to the worktree (`.makiba-keep/...`), read from the
+/// call's folder `cwd` with links resolved, as the text check reads it: any spelling of a path
+/// inside the keep folder.
+fn kept_patch(word: &str, cwd: &Path, tree: &Path) -> Option<String> {
+    use super::worker_boundary::resolve;
+    let keep = resolve(tree).join(super::tracked_write::KEEP);
+    let path = resolve(&cwd.join(word));
+    let inside = path.strip_prefix(&keep).ok()?;
+    if inside.as_os_str().is_empty() {
+        return None;
+    }
+    Some(
+        Path::new(super::tracked_write::KEEP)
+            .join(inside)
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 /// The paths a patch's headers name.
@@ -1220,14 +1240,69 @@ fn patch_paths(p: &Places, rel: &str) -> BTreeSet<String> {
     let Ok(bytes) = read_regular(&dir, &name) else {
         return BTreeSet::new();
     };
-    String::from_utf8_lossy(&bytes)
-        .lines()
+    header_paths(&bytes)
+}
+
+/// The paths of a patch's `--- a/` and `+++ b/` headers, byte for byte: a name git quoted is
+/// unquoted, and an unquoted one ends at a tab or the line's end, its spaces kept.
+fn header_paths(patch: &[u8]) -> BTreeSet<String> {
+    patch
+        .split(|b| *b == b'\n')
         .filter_map(|l| {
-            l.strip_prefix("--- a/")
-                .or_else(|| l.strip_prefix("+++ b/"))
+            let (rest, side) = if let Some(r) = l.strip_prefix(b"--- ") {
+                (r, b"a/")
+            } else {
+                (l.strip_prefix(b"+++ ")?, b"b/")
+            };
+            let name = if rest.first() == Some(&b'"') {
+                unquote(&rest[1..])?
+            } else {
+                rest.split(|b| *b == b'\t').next()?.to_vec()
+            };
+            let name = name.strip_prefix(side)?;
+            (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned())
         })
-        .map(|s| s.split('\t').next().unwrap_or(s).trim_end().to_string())
         .collect()
+}
+
+/// A name git quoted, from after its opening quote to its closing one, with git's C escapes
+/// (`\\`, `\"`, `\a`, `\b`, `\t`, `\n`, `\v`, `\f`, `\r` and three octal digits) decoded.
+fn unquote(s: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    loop {
+        match *s.get(i)? {
+            b'"' => return Some(out),
+            b'\\' => {
+                let e = *s.get(i + 1)?;
+                i += 2;
+                out.push(match e {
+                    b'\\' => b'\\',
+                    b'"' => b'"',
+                    b'a' => 7,
+                    b'b' => 8,
+                    b't' => b'\t',
+                    b'n' => b'\n',
+                    b'v' => 11,
+                    b'f' => 12,
+                    b'r' => b'\r',
+                    b'0'..=b'3' => {
+                        let d = s.get(i..i + 2)?;
+                        if !d.iter().all(|c| (b'0'..=b'7').contains(c)) {
+                            return None;
+                        }
+                        i += 2;
+                        (e - b'0') * 64 + (d[0] - b'0') * 8 + (d[1] - b'0')
+                    }
+                    _ => return None,
+                });
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
 }
 
 // --- PreToolUse -------------------------------------------------------------------------------
@@ -1301,7 +1376,11 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
     });
     let inflight = read_recs(&p.dir, INFLIGHT);
     if tool == "Bash" {
-        let (only, patches) = git_only(&super::command(payload));
+        let tree = p.tree.display().to_string();
+        let (only, patches) = match super::worker_boundary::payload_cwd("Bash", payload, &tree) {
+            Ok(cwd) => git_only(&super::command(payload), Path::new(&cwd), &p.tree),
+            Err(_) => (false, Vec::new()),
+        };
         v["git_only"] = json!(only);
         v["patches"] = json!(patches);
         v["command"] = json!(super::command(payload));
@@ -1847,23 +1926,43 @@ mod tests {
 
     #[test]
     fn git_only_lines() {
-        assert!(git_only("git merge --ff-only origin/makiba/x").0);
-        assert!(git_only("git checkout HEAD~1 -- src/a.rs").0);
-        assert!(!git_only("git reset --hard x && git status").0);
+        let tree = Path::new("/nonexistent-makiba-tree");
+        let only = |line: &str| git_only(line, tree, tree);
+        let kept = (true, vec![".makiba-keep/x.patch".to_string()]);
+        assert!(only("git merge --ff-only origin/makiba/x").0);
+        assert!(only("git checkout HEAD~1 -- src/a.rs").0);
+        assert!(!only("git reset --hard x && git status").0);
+        assert_eq!(only("git apply -R .makiba-keep/x.patch"), kept);
+        assert_eq!(only("git apply .makiba-keep/x.patch"), kept);
+        assert_eq!(only("git apply ./.makiba-keep/x.patch"), kept);
         assert_eq!(
-            git_only("git apply -R .makiba-keep/x.patch"),
-            (true, vec![".makiba-keep/x.patch".to_string()])
+            only("git apply /nonexistent-makiba-tree/.makiba-keep/x.patch"),
+            kept
         );
         assert_eq!(
-            git_only("git apply .makiba-keep/x.patch"),
-            (true, vec![".makiba-keep/x.patch".to_string()])
+            git_only("git apply ../.makiba-keep/x.patch", &tree.join("src"), tree),
+            kept
         );
-        assert!(!git_only("git apply $TMPDIR/x.patch").0);
-        assert!(!git_only("git apply --index .makiba-keep/x.patch").0);
-        assert!(!git_only("git merge x > src/a.rs").0);
-        assert!(git_only("git merge x > /dev/null 2>&1").0);
-        assert!(!git_only("sed -i s/a/b/ f").0);
-        assert!(!git_only("git -c core.hooksPath=x merge y").0);
+        assert!(!only("git apply .makiba-keep/../x.patch").0);
+        assert!(!only("git apply .makiba-keep").0);
+        assert!(!only("git apply $TMPDIR/x.patch").0);
+        assert!(!only("git apply --index .makiba-keep/x.patch").0);
+        assert!(!only("git merge x > src/a.rs").0);
+        assert!(only("git merge x > /dev/null 2>&1").0);
+        assert!(!only("sed -i s/a/b/ f").0);
+        assert!(!only("git -c core.hooksPath=x merge y").0);
+    }
+
+    #[test]
+    fn patch_headers_are_read_byte_for_byte() {
+        let patch = b"diff --git a/x b/x\n--- a/plain\n+++ b/plain\n--- a/t \t\n+++ b/t \t\n\
+            --- \"a/n\\n\"\n+++ \"b/n\\n\"\n--- \"a/\\303\\251\"\n+++ /dev/null\n";
+        let want: BTreeSet<String> = ["plain", "t ", "n\n", "\u{e9}"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(header_paths(patch), want);
+        assert!(header_paths(b"--- \"a/bad\\q\"\n").is_empty());
     }
 
     #[test]
