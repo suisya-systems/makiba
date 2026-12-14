@@ -1243,36 +1243,113 @@ fn patch_paths(p: &Places, rel: &str) -> BTreeSet<String> {
     header_paths(&bytes)
 }
 
-/// The paths of a patch's `--- a/` and `+++ b/` headers, byte for byte: a name git quoted is
-/// unquoted, and an unquoted one ends at a tab or the line's end, its spaces kept.
+/// The paths a patch's headers name, byte for byte: `--- a/` and `+++ b/`, both names of
+/// `diff --git` (the only header of a binary, mode-only or empty file's patch), and `rename` or
+/// `copy` `from` and `to`. A name git quoted is unquoted; an unquoted one ends at a tab or the
+/// line's end with its spaces kept, and `diff --git`'s two unquoted names are read only where
+/// they are the same name.
 fn header_paths(patch: &[u8]) -> BTreeSet<String> {
-    patch
-        .split(|b| *b == b'\n')
-        .filter_map(|l| {
-            let (rest, side) = if let Some(r) = l.strip_prefix(b"--- ") {
-                (r, b"a/")
-            } else {
-                (l.strip_prefix(b"+++ ")?, b"b/")
+    let mut out = BTreeSet::new();
+    let mut add = |name: &[u8]| {
+        if !name.is_empty() {
+            out.insert(String::from_utf8_lossy(name).into_owned());
+        }
+    };
+    for l in patch.split(|b| *b == b'\n') {
+        if let Some(rest) = l.strip_prefix(b"diff --git ") {
+            for name in git_line_names(rest) {
+                add(&name);
+            }
+            continue;
+        }
+        let (rest, side): (&[u8], &[u8]) = if let Some(r) = l.strip_prefix(b"--- ") {
+            (r, b"a/")
+        } else if let Some(r) = l.strip_prefix(b"+++ ") {
+            (r, b"b/")
+        } else if let Some(r) = [
+            &b"rename from "[..],
+            b"rename to ",
+            b"copy from ",
+            b"copy to ",
+        ]
+        .iter()
+        .find_map(|p| l.strip_prefix(*p))
+        {
+            (r, b"")
+        } else {
+            continue;
+        };
+        let name = if rest.first() == Some(&b'"') {
+            match unquote(&rest[1..]) {
+                Some((name, _)) => name,
+                None => continue,
+            }
+        } else {
+            match rest.split(|b| *b == b'\t').next() {
+                Some(name) => name.to_vec(),
+                None => continue,
+            }
+        };
+        if let Some(name) = name.strip_prefix(side) {
+            add(name);
+        }
+    }
+    out
+}
+
+/// The names of a `diff --git` line after its prefix, without their `a/` and `b/`.
+fn git_line_names(rest: &[u8]) -> Vec<Vec<u8>> {
+    // One quoted name or both: each read whole.
+    if rest.first() == Some(&b'"') || rest.last() == Some(&b'"') {
+        let (first, after) = if rest.first() == Some(&b'"') {
+            let Some((name, used)) = unquote(&rest[1..]) else {
+                return Vec::new();
             };
-            let name = if rest.first() == Some(&b'"') {
-                unquote(&rest[1..])?
-            } else {
-                rest.split(|b| *b == b'\t').next()?.to_vec()
+            let Some(after) = rest[1 + used..].strip_prefix(b" ") else {
+                return Vec::new();
             };
-            let name = name.strip_prefix(side)?;
-            (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned())
-        })
-        .collect()
+            (name, after)
+        } else {
+            let Some(at) = rest.windows(3).position(|w| w == b" \"b") else {
+                return Vec::new();
+            };
+            (rest[..at].to_vec(), &rest[at + 1..])
+        };
+        let second = if after.first() == Some(&b'"') {
+            match unquote(&after[1..]) {
+                Some((name, _)) => name,
+                None => return Vec::new(),
+            }
+        } else {
+            after.to_vec()
+        };
+        return match (first.strip_prefix(b"a/"), second.strip_prefix(b"b/")) {
+            (Some(a), Some(b)) => vec![a.to_vec(), b.to_vec()],
+            _ => Vec::new(),
+        };
+    }
+    // `a/<name> b/<name>`: the same name twice, split where the halves agree.
+    let n = rest.len();
+    if n < 5 || n.is_multiple_of(2) {
+        return Vec::new();
+    }
+    let half = (n - 1) / 2;
+    let (a, b) = (&rest[..half], &rest[half + 1..]);
+    match (a.strip_prefix(b"a/"), b.strip_prefix(b"b/")) {
+        (Some(x), Some(y)) if x == y && rest[half] == b' ' => vec![x.to_vec()],
+        _ => Vec::new(),
+    }
 }
 
 /// A name git quoted, from after its opening quote to its closing one, with git's C escapes
-/// (`\\`, `\"`, `\a`, `\b`, `\t`, `\n`, `\v`, `\f`, `\r` and three octal digits) decoded.
-fn unquote(s: &[u8]) -> Option<Vec<u8>> {
+/// (`\\`, `\"`, `\a`, `\b`, `\t`, `\n`, `\v`, `\f`, `\r` and three octal digits) decoded; with
+/// the count of bytes read, the closing quote included.
+fn unquote(s: &[u8]) -> Option<(Vec<u8>, usize)> {
     let mut out = Vec::new();
     let mut i = 0;
     loop {
         match *s.get(i)? {
-            b'"' => return Some(out),
+            b'"' => return Some((out, i + 1)),
             b'\\' => {
                 let e = *s.get(i + 1)?;
                 i += 2;
@@ -1957,12 +2034,31 @@ mod tests {
     fn patch_headers_are_read_byte_for_byte() {
         let patch = b"diff --git a/x b/x\n--- a/plain\n+++ b/plain\n--- a/t \t\n+++ b/t \t\n\
             --- \"a/n\\n\"\n+++ \"b/n\\n\"\n--- \"a/\\303\\251\"\n+++ /dev/null\n";
-        let want: BTreeSet<String> = ["plain", "t ", "n\n", "\u{e9}"]
+        let want: BTreeSet<String> = ["x", "plain", "t ", "n\n", "\u{e9}"]
             .iter()
             .map(|s| s.to_string())
             .collect();
         assert_eq!(header_paths(patch), want);
         assert!(header_paths(b"--- \"a/bad\\q\"\n").is_empty());
+        let set =
+            |names: &[&str]| -> BTreeSet<String> { names.iter().map(|s| s.to_string()).collect() };
+        // A binary patch has only its `diff --git` line.
+        let binary = b"diff --git a/b in b/b in\nindex 1..2 100644\nGIT binary patch\nliteral 3\n";
+        assert_eq!(header_paths(binary), set(&["b in"]));
+        assert_eq!(
+            header_paths(b"diff --git \"a/n\\n\" \"b/n\\n\"\nGIT binary patch\n"),
+            set(&["n\n"])
+        );
+        assert_eq!(
+            header_paths(b"diff --git a/x \"b/y\\n\"\n"),
+            set(&["x", "y\n"])
+        );
+        assert_eq!(
+            header_paths(b"diff --git a/o b/p\nrename from o\nrename to p\n"),
+            set(&["o", "p"])
+        );
+        // Two different unquoted names cannot be split; their rename lines name them.
+        assert!(header_paths(b"diff --git a/o b/p\n").is_empty());
     }
 
     #[test]

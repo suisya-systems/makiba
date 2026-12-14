@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const NL_NAME: &str = "n\n";
 const SPACED: &str = "t ";
+const BINARY: &str = "b in";
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -100,6 +101,7 @@ fn run() -> Run {
     std::fs::write(tree.join("n"), "plain\n").unwrap();
     std::fs::write(tree.join(NL_NAME), "newline\n").unwrap();
     std::fs::write(tree.join(SPACED), "spaced\n").unwrap();
+    std::fs::write(tree.join(BINARY), "bin\0one\n").unwrap();
     git(&tree, &["add", "-A"]);
     git(&tree, &["commit", "-q", "-m", "first"]);
     std::fs::create_dir(tree.join(".makiba-keep")).unwrap();
@@ -198,11 +200,17 @@ impl Run {
     /// with `-R` and put back forward, the patch named as `word`; nothing is undone and the
     /// bytes put back are certified.
     fn round_trip(&self, rel: &str, old: &str, new: &str, word: &str) {
+        self.round_trip_of(rel, || self.edit(rel, old, new), word);
+    }
+
+    /// The round trip after the file-tool call `change` of `rel`, its patch made by
+    /// `git diff --binary`.
+    fn round_trip_of(&self, rel: &str, change: impl FnOnce() -> Out, word: &str) {
         let before = self.read(rel);
-        let out = self.edit(rel, old, new);
+        let out = change();
         assert!(out.passed(), "{out:?}");
         let after = self.read(rel);
-        let patch = git(&self.tree, &["diff", "--", rel]);
+        let patch = git(&self.tree, &["diff", "--binary", "--", rel]);
         std::fs::write(self.path(".makiba-keep/change.patch"), patch).unwrap();
         let out = self.bash(&format!("git apply -R {word}"));
         assert!(out.passed(), "{word}: {out:?}");
@@ -240,6 +248,23 @@ fn a_kept_patch_of_a_quoted_or_spaced_name_is_kept() {
     let word = ".makiba-keep/change.patch";
     r.round_trip(NL_NAME, "newline", "newline two", word);
     r.round_trip(SPACED, "spaced", "spaced two", word);
+}
+
+/// A binary file's patch names it only on its `diff --git` line.
+#[test]
+fn a_kept_binary_patch_is_kept() {
+    let r = run();
+    let content = "bin\0two\n";
+    let input = json!({"file_path": r.path(BINARY), "content": content});
+    let write = || {
+        r.call("Write", &input, || {
+            std::fs::write(r.path(BINARY), content).unwrap();
+        })
+    };
+    r.round_trip_of(BINARY, write, ".makiba-keep/change.patch");
+    let patch = std::fs::read_to_string(r.path(".makiba-keep/change.patch")).unwrap();
+    assert!(patch.contains("GIT binary patch"), "{patch}");
+    assert!(!patch.contains("\n--- "), "{patch}");
 }
 
 /// An Edit of the file named `n` and a newline is that file's Edit: kept and certified, and the
