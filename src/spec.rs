@@ -152,6 +152,8 @@ pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
     "read_path_added",
     "tracked_write_stopped",
     "tracked_write_answered",
+    "transfer_asked",
+    "file_transferred",
 ];
 
 /// The kinds of a message (`messages.kind`, spec section 5).
@@ -245,6 +247,7 @@ pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
     "text",
     "text_sum",
     "to",
+    "transfer",
     "unavailable",
     "warning_parts",
     "warnings",
@@ -662,6 +665,23 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
     ),
     ("pending[].task_id", "the task of the entry"),
     ("pending[].to", "whom the stop is put to, null when not set"),
+    (
+        "pending[].transfer",
+        "what a transfer entry asks to copy, null for another entry",
+    ),
+    (
+        "pending[].transfer.name",
+        "the name of the file the secretary asks to copy",
+    ),
+    (
+        "pending[].transfer.sha256",
+        "the sha256 of the bytes makibad holds and copies on a yes",
+    ),
+    ("pending[].transfer.size", "the size of the file in bytes"),
+    (
+        "pending[].transfer.task",
+        "the task whose kept folder the file is copied into",
+    ),
     ("pr_watches[].head_oid", "the watched head"),
     ("pr_watches[].pr", "the watched pull request's number"),
     (
@@ -1324,6 +1344,7 @@ pub enum Verb {
     Setup,
     Upgrade,
     Doctor,
+    Transfer,
 }
 
 impl Verb {
@@ -1366,6 +1387,7 @@ impl Verb {
         Verb::Setup,
         Verb::Upgrade,
         Verb::Doctor,
+        Verb::Transfer,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -1408,6 +1430,7 @@ impl Verb {
             Verb::Setup => "setup",
             Verb::Upgrade => "upgrade",
             Verb::Doctor => "doctor",
+            Verb::Transfer => "transfer",
         }
     }
 }
@@ -1716,6 +1739,13 @@ pub const VERBS: &[VerbSpec] = &[
         roles: &[],
         tool: false,
         meaning: "Say what is wrong on this machine and how to mend it; changes nothing.",
+    },
+    VerbSpec {
+        verb: Verb::Transfer,
+        forms: &["--task <t> --file <f> --reason <r>"],
+        roles: ONLY_SECRETARY,
+        tool: true,
+        meaning: "Ask the person to let makibad copy a file of the secretary's folder into one run's kept folder.",
     },
 ];
 

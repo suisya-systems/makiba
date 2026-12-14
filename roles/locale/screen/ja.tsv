@@ -378,6 +378,11 @@ own.permission_unknown.if_yes	受け付けません。何も押されず、何�
 own.permission_unknown.if_no	「はい」と同じで、受け付けません。
 own.permission_unknown.recommend	ここでは、どちらも答えないでください。
 own.permission_unknown.why	makiba がキーを押すのは、形が分かる確認だけです。
+own.transfer.question	秘書が、自分のフォルダにある {name}（{size} バイト）を、タスク {task} の保管フォルダへコピーするよう makibad に求めています。コピーしますか?
+own.transfer.if_yes	makibad がタスク {task} のワークツリーの .makiba-keep/transferred/{name} にコピーし、作業者に知らせます。読み取りの一覧は変わりません。
+own.transfer.if_no	何もコピーしません。makibad が預かっていた写しも消します。
+own.transfer.recommend	推奨はありません。
+own.transfer.why	このファイルが何のためのものかは、秘書だけが知っています。
 setup.approve	このリポジトリを承認
 setup.owner	窓口は {x} のすべてのリポジトリを登録して取得できるようになります
 setup.host.npm	{path} がここからパッケージを取得します({n}件)

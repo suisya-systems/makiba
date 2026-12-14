@@ -379,6 +379,11 @@ own.permission_unknown.if_yes	Not accepted: nothing is pressed or sent. This que
 own.permission_unknown.if_no	Not accepted, the same as yes.
 own.permission_unknown.recommend	Give neither answer here.
 own.permission_unknown.why	makiba presses a key only for a request it recognizes.
+own.transfer.question	The secretary asks makibad to copy {name} ({size} bytes) from its folder into task {task}'s kept folder. Should it be copied?
+own.transfer.if_yes	makibad copies it to .makiba-keep/transferred/{name} in task {task}'s worktree and tells the worker. No read list changes.
+own.transfer.if_no	Nothing is copied, and makibad removes the copy it was holding.
+own.transfer.recommend	No recommendation.
+own.transfer.why	Only the secretary knows what the file is for.
 setup.approve	Approve this repository
 setup.owner	The secretary may then register and fetch every repository of {x}
 setup.host.npm	{path} downloads packages from it ({n})

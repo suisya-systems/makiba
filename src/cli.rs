@@ -630,6 +630,17 @@ pub enum Command {
         #[arg(long)]
         handover_file: PathBuf,
     },
+    /// Ask the person to let makibad copy a file of the secretary's folder into one task's kept
+    /// folder.
+    Transfer {
+        #[arg(long)]
+        task: String,
+        /// A path under the secretary's folder; makibad opens it, not this command.
+        #[arg(long)]
+        file: String,
+        #[arg(long)]
+        reason: String,
+    },
     /// Store a handover without replacing the secretary: the one `makiba up` launches next
     /// resumes from it.
     Handover {
@@ -1091,6 +1102,10 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
         } => (
             "pr",
             json!({"state": state, "repo": repo, "pr": pr, "head": head, "task": task}),
+        ),
+        Command::Transfer { task, file, reason } => (
+            "transfer",
+            json!({"task": task, "file": file, "reason": reason}),
         ),
         Command::Push { task, head: None } => ("push", json!({"task": task})),
         Command::Push {

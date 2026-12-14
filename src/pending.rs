@@ -58,11 +58,18 @@ impl PendingContext {
         "text",
         "text_sum",
         "to",
+        "transfer",
         "unavailable",
         "warning_parts",
         "warnings",
         "why",
     ];
+
+    /// What a transfer's entry asks to copy (Issue 2139): `task`, `name`, `size`, `sha256`,
+    /// `reason`, `launch`, `worktree`, as `daemon::transfer::ask` wrote them.
+    pub fn transfer(&self) -> Option<&Value> {
+        Some(&self.0["transfer"]).filter(|t| t.is_object())
+    }
 
     /// `text` parsed, or the error of an unreadable text.
     pub fn parse(text: &str) -> Result<PendingContext, serde_json::Error> {
@@ -176,8 +183,16 @@ impl PendingContext {
             | "auto_secretary_again" => question.lines().map(String::from).collect(),
             _ => Vec::new(),
         };
+        let mut fixed = serde_json::json!({"case": case, "n": n, "pr": pr, "id": id});
+        // Issue 2139: what a transfer copies, and to which task.
+        if case == "transfer" {
+            let t = self.transfer()?;
+            fixed["task"] = serde_json::json!(t["task"].as_str()?);
+            fixed["name"] = serde_json::json!(t["name"].as_str()?);
+            fixed["size"] = serde_json::json!(t["size"].as_u64()?);
+        }
         Some(serde_json::json!({
-            "fixed": {"case": case, "n": n, "pr": pr, "id": id},
+            "fixed": fixed,
             "tests": tests,
             "shown": shown,
         }))
@@ -228,6 +243,8 @@ impl PendingContext {
             "tests" if self.list("helpers").is_some_and(|h| !h.is_empty()) => "test_files",
             "tests" => "tests",
             "decision" if self.0["ahead_issue"].is_i64() => "ahead",
+            // Issue 2139: a file the secretary asks makibad to copy into a run's kept folder.
+            "transfer" => "transfer",
             // Issue 1586: of the secretary, which has no task to hold or end.
             AUTO if self.str("subject") == Some("secretary") && self.0["again"] == true => {
                 "auto_secretary_again"

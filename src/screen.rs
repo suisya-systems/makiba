@@ -974,7 +974,8 @@ fn top(c: &Ctx, rows: &[Value]) -> Value {
 pub(crate) fn own_words(w: &Words, plain: &mut Value) {
     let fixed = plain["fixed"].clone();
     let case = fixed["case"].as_str().unwrap_or_default();
-    let mut values: Vec<(&str, String)> = ["n", "pr", "id", "task"]
+    // Issue 2139: a transfer's file name and size.
+    let mut values: Vec<(&str, String)> = ["n", "pr", "id", "task", "name", "size"]
         .into_iter()
         .filter_map(|name| match &fixed[name] {
             Value::Null => None,
