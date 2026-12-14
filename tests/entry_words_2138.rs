@@ -29,17 +29,18 @@ const NOW_MS: i64 = 1_797_206_400_000;
 /// The places that write a row of `pending` outside test modules, and how many each file has.
 /// `src/daemon/door.rs` has two whose words are an agent's (`pending add` and a merge hold, which
 /// refuse to escalate without them), and two of `makibad`'s own (`makiba up`, a merge).
-const INSERTS: [(&str, usize); 6] = [
+const INSERTS: [(&str, usize); 7] = [
     ("daemon/auto_refused.rs", 1),
     ("daemon/belt.rs", 2),
     ("daemon/door.rs", 4),
     ("daemon/prompts.rs", 1),
     ("daemon/read_extend.rs", 1),
     ("daemon/tracked_files.rs", 1),
+    ("daemon/transfer.rs", 1),
 ];
 
 /// The lines of the stops (`belt::Stop`) each file writes, as its source names them.
-const STOP_LINES: [(&str, &str); 8] = [
+const STOP_LINES: [(&str, &str); 9] = [
     ("daemon/ahead.rs", "\"decision\""),
     ("daemon/auto_refused.rs", "LINE"),
     ("daemon/belt.rs", "\"budget\""),
@@ -48,6 +49,7 @@ const STOP_LINES: [(&str, &str); 8] = [
     ("daemon/belt.rs", "\"pause\""),
     ("daemon/belt.rs", "\"tests\""),
     ("daemon/read_extend.rs", "LINE"),
+    ("daemon/transfer.rs", "LINE"),
 ];
 
 /// The subjects `makiba up` writes an entry for.
@@ -180,6 +182,16 @@ fn samples() -> Vec<(&'static str, &'static str, &'static str, Value)> {
             "question",
             q,
             json!({"by": "makibad", "stop_line": "tracked_write", "why": "a call changed it"}),
+        ),
+        (
+            "transfer",
+            "question",
+            q,
+            stop(
+                "transfer",
+                "transfer:t:1",
+                json!({"transfer": {"task": "t", "name": "a.json", "size": 3}}),
+            ),
         ),
         (
             "merge",
