@@ -19,6 +19,7 @@ use makiba::db::writer::{RunUpsert, StateWriter};
 use makiba::spec::Role;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -210,6 +211,53 @@ fn strings(v: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Write `text` as `name` in the run's worktree as a worker's Write tool does (Issue 2006): through
+/// the run's `hook tracked-files`, with the environment its launch settings `settings` give it, so
+/// the push lets the bytes leave the run.
+fn file_tool_write(settings: &Path, name: &str, text: &str) {
+    let settings: Value =
+        serde_json::from_str(&std::fs::read_to_string(settings).unwrap()).unwrap();
+    let var = |v: &str| {
+        settings["env"][v]
+            .as_str()
+            .unwrap_or_else(|| panic!("the launch settings set no {v}"))
+            .to_string()
+    };
+    let tree = PathBuf::from(var("MAKIBA_RUN_TREE"));
+    let input = json!({"file_path": tree.join(name), "content": text});
+    for event in ["PreToolUse", "PostToolUse"] {
+        if event == "PostToolUse" {
+            std::fs::write(tree.join(name), text).unwrap();
+        }
+        let payload = json!({
+            "hook_event_name": event, "tool_name": "Write", "tool_input": input,
+            "tool_use_id": "toolu_1", "cwd": tree, "session_id": "s",
+        });
+        let mut child = Command::new(env!("CARGO_BIN_EXE_makiba"))
+            .args(["hook", "tracked-files"])
+            .envs(["MAKIBA_TRACKED_DIR", "MAKIBA_RUN_GIT", "MAKIBA_RUN_TREE"].map(|v| (v, var(v))))
+            .env_remove("MAKIBA_TRACKED")
+            .env_remove("MAKIBA_REFUSAL_RECORD")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "the {event} hook of the Write of {name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 /// A settings path as the sandbox reads it: `~/` is the home folder; an existing path resolved.
 fn resolved(entry: &str) -> PathBuf {
     let p = match entry.strip_prefix("~/") {
@@ -288,7 +336,11 @@ fn a_code_run_has_a_repository_of_its_own_and_its_commit_still_reaches_the_remot
 
     // 3. A commit in the workplace works, and the clone's refs and objects stay as they were.
     let before = clone_state(clone);
-    std::fs::write(wt.join("work.txt"), "the worker's change\n").unwrap();
+    file_tool_write(
+        &org.state().join(format!("settings/{TASK}.json")),
+        "work.txt",
+        "the worker's change\n",
+    );
     git(&wt, &["add", "work.txt"]);
     git(&wt, &["commit", "-q", "-m", "the worker's commit"]);
     let head = git(&wt, &["rev-parse", "HEAD"]);
