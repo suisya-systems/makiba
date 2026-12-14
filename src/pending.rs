@@ -45,7 +45,9 @@ impl PendingContext {
         "pass",
         "plain",
         "pr",
+        "project",
         "range_id",
+        "read_path",
         "reason",
         "recommend",
         "recommend_answer",
@@ -128,7 +130,8 @@ impl PendingContext {
     /// What the views need to word, in the person's language, a question `makibad` or `makiba up`
     /// wrote itself (Issue 1533): `fixed`, the case of its words (`own.<case>.<part>` of the
     /// wording files) and what fills them (`n`, `pr`, `id`, the entry's own id, which the context
-    /// does not hold); `tests`, the existing tests a yes lets in; and `shown`, the other lines a
+    /// does not hold, and `path` and `project` of a read-path question); `tests`, the existing
+    /// tests a yes lets in; and `shown`, the other lines a
     /// yes is about, which stay in view. `None` for any other entry, and for one that lacks what
     /// its words need: it is shown as it was asked. `pending add` and `pending escalate` write
     /// neither `by` nor `key`, so an agent's question is never one.
@@ -174,13 +177,16 @@ impl PendingContext {
             | "auto_again"
             | "auto_secretary"
             | "auto_secretary_again" => question.lines().map(String::from).collect(),
+            // Issue 2138: what changed, which the question does not name.
+            "tracked_write" => vec![self.str("why")?.to_string()],
             _ => Vec::new(),
         };
-        Some(serde_json::json!({
-            "fixed": {"case": case, "n": n, "pr": pr, "id": id},
-            "tests": tests,
-            "shown": shown,
-        }))
+        let mut fixed = serde_json::json!({"case": case, "n": n, "pr": pr, "id": id});
+        if case == "read_path" {
+            fixed["path"] = self.str("read_path")?.into();
+            fixed["project"] = self.str("project")?.into();
+        }
+        Some(serde_json::json!({"fixed": fixed, "tests": tests, "shown": shown}))
     }
 
     /// `own` of a merge entry (Issue 1552): a hand-merge request, which is never read as a merge
@@ -235,6 +241,9 @@ impl PendingContext {
             AUTO if self.str("subject") == Some("secretary") => "auto_secretary",
             AUTO if self.0["again"] == true => "auto_again",
             AUTO => "auto",
+            // Issue 2138: the stops of a task with a range and with none.
+            crate::daemon::read_extend::LINE => "read_path",
+            crate::daemon::tracked_files::LINE => "tracked_write",
             _ => return None,
         })
     }

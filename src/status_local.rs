@@ -1107,6 +1107,10 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         };
         let plain = match fixed {
             Some(mut fixed) => {
+                // Issue 2138: its words name the task, which its context does not keep.
+                if fixed["fixed"]["case"] == "tracked_write" {
+                    fixed["fixed"]["task"] = m["task_id"].clone();
+                }
                 crate::screen::own_words(&words, &mut fixed);
                 Some(fixed)
             }
