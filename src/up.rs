@@ -20,7 +20,7 @@
 
 use crate::agents::version;
 use crate::base::{self, BaseError};
-use crate::daemon::{self, launch::UNSET, person_key};
+use crate::daemon::{self, launch, person_key};
 use crate::db::writer::StateWriter;
 use crate::spec::ErrorKind;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -34,20 +34,11 @@ const USAGE: &str = "usage: makiba up [--no-secretary]\n";
 /// this line of a newer one's `up`, so it keeps its words.
 pub(crate) const STARTED: &str = "makibad: started";
 
-/// The base's own terminal variables (spec section 6.4).
-const BASE_VARS: &[&str] = &[
-    "HC_SESSION",
-    "HC_SOCKET",
-    "HC_SCOPE",
-    "HC_TERMINAL_ID",
-    "HC_TERMINAL_SOCKET",
-];
-
 /// The variable that shows `up` runs inside an agent or in a terminal of the base, if any.
 pub(crate) fn agent_variable() -> Option<String> {
     std::env::vars_os()
         .filter_map(|(k, _)| k.into_string().ok())
-        .find(|k| k.starts_with("CLAUDE") || BASE_VARS.contains(&k.as_str()))
+        .find(|k| k.starts_with("CLAUDE") || base::TERMINAL_VARS.contains(&k.as_str()))
 }
 
 /// Claude Code's own variable, if any: this program was started by an agent, wherever it runs.
@@ -287,7 +278,7 @@ fn start_daemon(dir: &Path, secretary: bool) -> Result<(), Failure> {
         .stdout(log.try_clone().map_err(unavailable("makibad.log"))?)
         .stderr(log)
         .process_group(0);
-    for v in UNSET {
+    for v in launch::unset() {
         cmd.env_remove(v);
     }
     let mut child = cmd.spawn().map_err(unavailable("cannot start makibad"))?;
