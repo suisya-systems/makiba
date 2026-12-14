@@ -1979,6 +1979,13 @@ fn keep_record(
 /// regular file, or no JSON record) is said on stderr and taken; one that cannot be read is said
 /// and left for the next `up`. Every record is opened in the folder's handle, never by its path.
 fn take_kept(w: &StateWriter, dir: &Path) -> Result<Taken, String> {
+    take_records(w, dir, true)
+}
+
+/// `take_kept`, or, without `key_step`, every record but those of the approval key step, which
+/// stay: their entry carries no pass of its own, so only an `up` that goes on to the key step,
+/// where the pass is written again, takes them in (Issue 2150).
+fn take_records(w: &StateWriter, dir: &Path, key_step: bool) -> Result<Taken, String> {
     use std::io::Read as _;
     let Some(kept) = kept_folder(dir, false)? else {
         return Ok(Taken {
@@ -2033,6 +2040,7 @@ fn take_kept(w: &StateWriter, dir: &Path) -> Result<Taken, String> {
                 .then_some((subject, lines?, r["at"].as_str()?.to_string()))
         });
         match parsed {
+            Some(("approval_key", ..)) if !key_step => continue,
             Some((NOTICE, lines, at)) => take_notice(w, &lines.join(" "), &at)?,
             Some((subject, lines, at)) => {
                 let id = name.trim_end_matches(".json");
@@ -2099,7 +2107,8 @@ fn say_not_taken(e: &str) {
     );
 }
 
-/// `take_kept` in a savepoint of the caller's transaction (Issue 836): on its error whatever it
+/// `take_records` of a failing `up`, which reaches no key step, in a savepoint of the caller's
+/// transaction (Issue 836): on its error whatever it
 /// wrote is rolled back (a take-in mark without its notice would make every later `up` skip that
 /// record), the error is said on stderr, and nothing is taken, so the caller still writes its own
 /// record. An error of the savepoint itself is returned.
@@ -2110,7 +2119,7 @@ fn take_kept_or_none(w: &StateWriter, dir: &Path) -> Result<Taken, Failure> {
             .map_err(|e| (ErrorKind::Internal, format!("cannot write state.db: {e}")))
     };
     sql("SAVEPOINT take_kept")?;
-    match take_kept(w, dir) {
+    match take_records(w, dir, false) {
         Ok(taken) => {
             sql("RELEASE take_kept")?;
             Ok(taken)
@@ -2291,6 +2300,26 @@ mod tests {
         assert_eq!(take_kept(&w, dir.path()).unwrap().names.len(), 1);
         w.commit().unwrap();
         assert_eq!(up_rows(&w), (vec!["[\"new\"]".to_string()], 2));
+    }
+
+    /// Issue 2150, diff review: a failing `up` leaves the key step's kept record for an `up` that
+    /// reaches the key step, so no entry of it is ever without the pass that step gives.
+    #[test]
+    fn a_failing_up_leaves_the_key_steps_kept_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines = ["approval key: not made".to_string()];
+        let kept = keep_record(dir.path(), "approval_key", &lines, "busy").unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        w.begin().unwrap();
+        let taken = take_kept_or_none(&w, dir.path()).unwrap();
+        w.commit().unwrap();
+        assert!(taken.names.is_empty(), "{:?}", taken.names);
+        assert_eq!(up_rows(&w), (Vec::new(), 0));
+        assert!(kept.exists());
+        w.begin().unwrap();
+        assert_eq!(take_kept(&w, dir.path()).unwrap().names.len(), 1);
+        w.commit().unwrap();
+        assert_eq!(up_rows(&w).1, 1);
     }
 
     /// Issue 695, diff review: a kept record that cannot be read now is left in place for a later
