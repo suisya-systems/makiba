@@ -218,6 +218,7 @@ pr.merge.draft	draft
 pr.order.issue	after Issue #{n}
 pr.order.pr	after pull request #{n}
 pr.hold.lift	held until lifted
+pr.hold.lift_reason	held until lifted: {x}
 pr.hold.pr	held until pull request #{n} lands
 pr.hold.issue	held until Issue #{n} lands
 pr.hold.answer	held for your answer to entry {n}

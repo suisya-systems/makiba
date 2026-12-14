@@ -2957,12 +2957,30 @@ pub(crate) fn waiting_words(w: &Words, item: &Value) -> Option<String> {
     Some(w.get(&key).to_string())
 }
 
+/// The most characters of a hold's reason a row shows (Issue 2135).
+const HOLD_REASON_CHARS: usize = 120;
+
 /// Issue 1985: the words of `pull_requests[].hold`, what ends the hold, in the language of `w`;
-/// none for null or a kind this screen does not know.
+/// none for null or a kind this screen does not know. Issue 2135: a hold that only a lift ends
+/// also says its reason, as written, in one line and cut.
 fn hold_words(w: &Words, hold: &Value) -> Option<String> {
     let ends = &hold["ends"];
     match ends["kind"].as_str()? {
-        "lift" => Some(w.get("pr.hold.lift").to_string()),
+        "lift" => {
+            let line = str_of(&hold["reason"])
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if line.is_empty() {
+                return Some(w.get("pr.hold.lift").to_string());
+            }
+            let cut = match line.char_indices().nth(HOLD_REASON_CHARS) {
+                Some((end, _)) => format!("{}\u{2026}", &line[..end]),
+                None => line,
+            };
+            Some(w.fill("pr.hold.lift_reason", &[("x", cut)]))
+        }
         kind @ ("pr" | "issue" | "answer" | "answered_no") => {
             let number = ends["number"].as_i64()?;
             Some(w.fill(&format!("pr.hold.{kind}"), &[n(number)]))
