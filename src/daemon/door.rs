@@ -2125,9 +2125,8 @@ fn unasked_open(c: &Connection, key: &str) -> Result<bool, DoorError> {
     .map_err(internal)
 }
 
-/// The answer to an add that links the entry `id` to the turn `key` (Issue 2029). The add's
-/// owner mark, which is only ever set, goes on the linked entry.
-fn link(c: &Connection, id: i64, status: &str, key: &str, context: &Value) -> Response {
+/// Puts the owner mark of an add's `context`, which is only ever set, on the entry `id`.
+fn mark_owner(c: &Connection, id: i64, context: &Value) -> Result<(), DoorError> {
     if context["owner"] == true {
         c.execute(
             "UPDATE pending SET context_json = json_set(context_json, '$.owner', json('true'))
@@ -2136,6 +2135,13 @@ fn link(c: &Connection, id: i64, status: &str, key: &str, context: &Value) -> Re
         )
         .map_err(internal)?;
     }
+    Ok(())
+}
+
+/// The answer to an add that links the entry `id` to the turn `key` (Issue 2029). The add's
+/// owner mark goes on the linked entry.
+fn link(c: &Connection, id: i64, status: &str, key: &str, context: &Value) -> Response {
+    mark_owner(c, id, context)?;
     Ok(json!({"id": id, "status": status, "covers": key}))
 }
 
@@ -2248,10 +2254,10 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
             // Issue 2029: with covers of a raised unasked question, an entry that already holds
             // the question is linked to the turn, neither refused nor made a second time.
             let linking = covering(c, role, args)?;
-            // Issue 2122: an escalated entry whose plain words are in a language the person has
-            // left takes them again; nothing else of it changes.
+            // Issues 2122, 2126: plain words added again renew an escalated entry; only the
+            // words and the owner mark change.
             if let Some(plain) = context.get("plain")
-                && let Some(id) = stale_escalated(c, task, q)?
+                && let Some(id) = renewed_escalated(c, task, q)?
             {
                 // Checked against what the entry holds, not the rounds this call gives: only the
                 // words are kept.
@@ -2262,9 +2268,11 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                     params![plain.to_string(), id],
                 )
                 .map_err(internal)?;
-                if linking.is_none() {
-                    return Ok(json!({"id": id, "status": "escalated"}));
+                if let Some(key) = linking {
+                    return link(c, id, "escalated", key, &context);
                 }
+                mark_owner(c, id, &context)?;
+                return Ok(json!({"id": id, "status": "escalated"}));
             }
             if let Some(key) = linking {
                 let escalated: Option<i64> = c
@@ -2284,8 +2292,9 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
             }
             answered_decides(c, task, q)?;
             // The same question of the same task, still open, is that entry (pending_decisions.py
-            // `append`); once escalated, withdrawn or answered, it opens a new one. An entry made
-            // from a screen is never it. The parts given are written into its context (Issue 255).
+            // `append`); once escalated (but for plain words, above), withdrawn or answered, it
+            // opens a new one. An entry made from a screen is never it. The parts given are
+            // written into its context (Issue 255).
             let open: Option<i64> = c
                 .query_row(
                     "SELECT p.id FROM pending p JOIN runs r ON r.id = p.run_id
@@ -2890,22 +2899,35 @@ fn written_plain(c: &Connection, args: &Value) -> Result<Option<Value>, DoorErro
     Ok(plain)
 }
 
-/// The escalated question `q` of `task` whose plain words are stale (Issue 2122).
-fn stale_escalated(c: &Connection, task: &str, q: &str) -> Result<Option<i64>, DoorError> {
-    for (id, of) in super::language::stale_entries(c).map_err(internal)? {
-        let asks: bool = c
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM pending
-                                WHERE id = ?1 AND status = 'escalated' AND question = ?2)",
-                params![id, q],
-                |r| r.get(0),
-            )
-            .map_err(internal)?;
-        if of == task && asks {
-            return Ok(Some(id));
-        }
+/// The escalated entry of the question `q` of `task` that takes the plain words an add gives:
+/// one whose words are stale (Issue 2122), else the oldest, unless an open entry of the question
+/// waits for them. Staleness alone does not find it (Issue 2126): words are recorded with the
+/// language set when they are added, which may not be the one they are written in.
+fn renewed_escalated(c: &Connection, task: &str, q: &str) -> Result<Option<i64>, DoorError> {
+    let mut st = c
+        .prepare(
+            "SELECT p.id, p.status FROM pending p JOIN runs r ON r.id = p.run_id
+             WHERE r.task_id = ?1 AND p.kind = 'question' AND p.question = ?2
+               AND p.status IN ('open', 'escalated') AND p.prompt_text IS NULL
+             ORDER BY p.id",
+        )
+        .map_err(internal)?;
+    let asking: Vec<(i64, String)> = st
+        .query_map(params![task, q], |r| Ok((r.get(0)?, r.get(1)?)))
+        .and_then(|rows| rows.collect())
+        .map_err(internal)?;
+    let mut escalated = asking
+        .iter()
+        .filter_map(|(id, status)| (status == "escalated").then_some(*id));
+    let stale = super::language::stale_entries(c).map_err(internal)?;
+    if let Some(id) = escalated
+        .clone()
+        .find(|id| stale.iter().any(|(s, _)| s == id))
+    {
+        return Ok(Some(id));
     }
-    Ok(None)
+    let open = asking.iter().any(|(_, status)| status == "open");
+    Ok(escalated.next().filter(|_| !open))
 }
 
 /// Refuses to escalate an entry made by `add` without its plain words (Issue 1529), while the
