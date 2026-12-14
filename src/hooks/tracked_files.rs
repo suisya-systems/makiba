@@ -1210,6 +1210,37 @@ fn git_only(command: &str, cwd: &Path, tree: &Path) -> (bool, Vec<String>) {
     (any, patches)
 }
 
+/// Issue 2145: the git step of the Bash line that checks files out of commits (a `GIT_ONLY`
+/// subcommand, or `apply`), read past git's global options and their arguments; `None` when the
+/// line runs none, or cannot be read.
+fn history_step(command: &str) -> Option<String> {
+    let both = super::words::commands_both_ways(command).ok()?;
+    let written = super::words::commands_as_written(command).ok()?;
+    for c in both.iter().chain(written.iter()) {
+        let ws: Vec<&str> = c.words.iter().map(|w| w.value.as_str()).collect();
+        let is_git = ws
+            .first()
+            .is_some_and(|w| Path::new(w).file_name().is_some_and(|n| n == "git"));
+        if !is_git {
+            continue;
+        }
+        let mut i = 1;
+        while let Some(w) = ws.get(i) {
+            match *w {
+                "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => i += 2,
+                w if w.starts_with('-') => i += 1,
+                _ => break,
+            }
+        }
+        if let Some(sub) = ws.get(i)
+            && (GIT_ONLY.contains(sub) || *sub == "apply")
+        {
+            return Some(sub.to_string());
+        }
+    }
+    None
+}
+
 /// The kept patch `word` names, relative to the worktree (`.makiba-keep/...`), read from the
 /// call's folder `cwd` with links resolved, as the text check reads it: any spelling of a path
 /// inside the keep folder.
@@ -1458,6 +1489,17 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
             Ok(cwd) => git_only(&super::command(payload), Path::new(&cwd), &p.tree),
             Err(_) => (false, Vec::new()),
         };
+        // Issue 2145: a step that checks files out of commits, joined with anything else, is
+        // refused before it runs; run after, its files would be judged as Bash writes and its
+        // commit would stop the run.
+        if !only && let Some(step) = history_step(&super::command(payload)) {
+            return Err(Fail::Refuse(refusal(
+                call,
+                format!(
+                    "`git {step}` changes tracked files from commits, and the check after the call accepts that only when the step is alone in its call; nothing ran. Run it in a Bash call of its own, from the worktree: no pipe, no other command, no `cd`, no `-C` or `-c`, output redirected only to $TMPDIR or /dev/null"
+                ),
+            )));
+        }
         v["git_only"] = json!(only);
         v["patches"] = json!(patches);
         v["command"] = json!(super::command(payload));
