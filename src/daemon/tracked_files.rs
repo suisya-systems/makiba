@@ -9,9 +9,10 @@
 //!   state goes first and the stop file last, then `tracked_write_answered` is recorded. A yes is
 //!   recorded only: the stop stays until the secretary's abandon close.
 //! - `push_refusal` is the push's check of the content leaving the run: while a stop stands, or
-//!   its entry is open, nothing goes; else each regular-file blob of the head's tree must be in a
-//!   trusted tree (the base, the branch at origin, a head the ledger records for the task) or let
-//!   through by `certified`.
+//!   its entry is open, nothing goes; else each regular-file blob of every commit the push would
+//!   send (Issue 2132: reachable from the head and from no trusted commit: the base, the branch
+//!   at origin, a head the ledger records for the task) must be in a trusted tree or let through
+//!   by `certified`. The refusal names the first commit and path that hold each such blob.
 //! - `remove` ends the folder with the run's close.
 
 use crate::db::Result;
@@ -397,20 +398,45 @@ pub fn push_refusal(
     }
     let mut trusted = BTreeSet::new();
     let origin = format!("refs/remotes/origin/{branch}");
+    let pushed = commit(repo, &origin);
     let mut trees = vec![base.to_string()];
-    if commit(repo, &origin) {
-        trees.push(origin);
+    if pushed {
+        trees.push(origin.clone());
     }
     trees.extend(ledger.heads.iter().filter(|h| commit(repo, h)).cloned());
     for t in &trees {
         trusted.extend(blobs(repo, t)?.into_iter().map(|(_, b, _)| b));
     }
     let ok = hook::let_through(&certs, &trusted);
-    let bad: Vec<String> = blobs(repo, head)?
-        .into_iter()
-        .filter(|(mode, b, _)| (mode == "100644" || mode == "100755") && !ok.contains(b))
-        .map(|(_, _, p)| p)
+    // Issue 2132: every commit of the new history, oldest first, and the objects it brings that no
+    // trusted commit reaches; an already pushed commit is not judged again.
+    let walk = |how: &[&str]| -> std::result::Result<String, String> {
+        let mut args = vec!["rev-list"];
+        args.extend(how);
+        args.extend([head, "--not"]);
+        args.extend(trees.iter().map(String::as_str));
+        Ok(String::from_utf8_lossy(&git(repo, &args)?).into_owned())
+    };
+    let commits = walk(&["--topo-order", "--reverse"])?;
+    let new: BTreeSet<String> = walk(&["--objects"])?
+        .lines()
+        .filter_map(|l| l.split(' ').next())
+        .map(str::to_string)
         .collect();
+    // Each refused blob once: the first commit and path that hold it.
+    let mut seen = BTreeSet::new();
+    let mut bad: Vec<(String, String)> = Vec::new();
+    for c in commits.lines().filter(|c| !c.is_empty()) {
+        for (mode, b, p) in blobs(repo, c)? {
+            if (mode == "100644" || mode == "100755")
+                && new.contains(&b)
+                && !ok.contains(&b)
+                && seen.insert(b)
+            {
+                bad.push((c.to_string(), p));
+            }
+        }
+    }
     if bad.is_empty() {
         return Ok(None);
     }
@@ -419,10 +445,22 @@ pub fn push_refusal(
     } else {
         String::new()
     };
+    let named = bad
+        .iter()
+        .take(20)
+        .map(|(c, p)| format!("{p} in commit {}", &c[..c.len().min(12)]))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let back = if pushed {
+        format!("the last pushed commit (origin/{branch})")
+    } else {
+        format!("the base ({base})")
+    };
     Ok(Some(format!(
-        "the head holds content no file tool wrote in this run and that was not in the base or \
-         already pushed: {}{more}; write each named file once with the Write tool (the same bytes \
-         will do), commit, and push again",
-        bad.iter().take(20).cloned().collect::<Vec<_>>().join(", ")
+        "the unpushed commits hold content no file tool wrote in this run and that was not in the \
+         base or already pushed: {named}{more}; a later commit that removes or rewrites it does \
+         not take it out of the pushed history. Rebuild the unpushed commits so that none holds \
+         it: for example `git reset --soft` to {back}, write each named file you keep with the \
+         Write tool (or remove it), commit again, and push again"
     )))
 }

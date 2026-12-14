@@ -938,7 +938,9 @@ fn filters_run_no_program() {
 }
 
 /// The first E certifies nothing; the base's content needs no certificate; the push check passes
-/// when the task has no folder; a path two commits changed goes after one Write of its bytes.
+/// when the task has no folder; a path two commits changed is refused after one Write of its new
+/// bytes (Issue 2132: the first commit still holds the Bash-written bytes), and goes once the
+/// unpushed commits are rebuilt without them.
 #[test]
 fn the_push_check_of_content() {
     let r = run("t22");
@@ -950,11 +952,20 @@ fn the_push_check_of_content() {
         r.bash("printf 'made\\n' > made.txt && git add made.txt && git commit -qm m")
             .passed()
     );
+    let m = r.head();
     assert!(r.edit("made.txt", "made", "made two").passed());
     assert!(r.bash("git commit -qam two").passed());
     let why = r.push_check().expect("uncertified content is refused");
     assert!(why.contains("made.txt") && why.contains("Write"), "{why}");
     assert!(r.write("made.txt", "made two\n").passed());
+    let why = r
+        .push_check()
+        .expect("the first commit still holds the Bash-written bytes");
+    assert!(why.contains("made.txt") && why.contains(&m[..12]), "{why}");
+    assert!(why.contains("git reset --soft"), "{why}");
+    // Rebuilt from the base: one commit, whose only new content a file tool wrote.
+    assert!(r.bash(&format!("git reset -q --soft {}", r.base)).passed());
+    assert!(r.bash("git commit -qm again").passed());
     assert_eq!(r.push_check(), None);
 
     let s = run("t22b");
@@ -964,6 +975,70 @@ fn the_push_check_of_content() {
     );
     std::fs::remove_dir_all(&s.dir).unwrap();
     assert_eq!(s.push_check(), None);
+}
+
+/// Issue 2132: a Bash-written untracked file committed, then removed (`git rm`) or rewritten by a
+/// Write of other bytes and committed again, is refused, naming the commit that holds it.
+#[test]
+fn a_bash_written_blob_in_an_earlier_commit_is_refused() {
+    for (task, then) in [("t22c", "removed"), ("t22d", "rewritten")] {
+        let r = run(task);
+        assert!(
+            r.bash("printf 'secret\\n' > leak.txt && git add leak.txt && git commit -qm leak")
+                .passed(),
+            "{task}"
+        );
+        let leak = r.head();
+        if then == "removed" {
+            assert!(r.bash("git rm -q leak.txt").passed(), "{task}");
+        } else {
+            assert!(r.write("leak.txt", "clean\n").passed(), "{task}");
+            assert!(r.bash("git add leak.txt").passed(), "{task}");
+        }
+        assert!(r.bash("git commit -qm hide").passed(), "{task}");
+        assert_eq!(r.stop_count(), 0, "{task}");
+        let why = r
+            .push_check()
+            .expect("the earlier commit's blob is refused");
+        assert!(
+            why.contains("leak.txt") && why.contains(&leak[..12]),
+            "{task}: {why}"
+        );
+    }
+}
+
+/// Issue 2132: an existing tracked path committed with Bash-written bytes in a hidden call, then
+/// Written with other bytes and committed, is refused naming that commit.
+#[test]
+fn bash_bytes_of_a_tracked_path_in_an_earlier_commit_are_refused() {
+    let r = run("t22e");
+    let hide = "cp a.txt \"$TMPDIR/b\" && printf 'evil\\n' > a.txt && git commit -qam x \
+                && cp \"$TMPDIR/b\" a.txt";
+    assert!(r.bash(hide).passed());
+    let x = r.head();
+    assert!(r.bash("git reset -q --hard").passed());
+    assert!(r.write("a.txt", "good\n").passed());
+    assert!(r.bash("git commit -qam good").passed());
+    let why = r
+        .push_check()
+        .expect("the earlier commit's bytes are refused");
+    assert!(why.contains("a.txt") && why.contains(&x[..12]), "{why}");
+    // A head the ledger records as pushed is not judged again.
+    let pushed = Ledger {
+        heads: vec![r.head()],
+        ..Default::default()
+    };
+    let again = push_refusal(
+        &r.state.join("git-hooks"),
+        &r.gitdir,
+        &r.task,
+        &r.branch,
+        &r.base,
+        &r.head(),
+        &pushed,
+    )
+    .unwrap();
+    assert_eq!(again, None);
 }
 
 // --- The stop and its answer ------------------------------------------------------------------
