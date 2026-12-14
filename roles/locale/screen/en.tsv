@@ -426,6 +426,8 @@ update.done	Update finished.
 update.failed	Update failed:
 update.check_failed	Could not check what you typed:
 update.mismatch	What you typed is not {id}: nothing was done.
+# Issue 1991: how far the running build is behind its default branch.
+build.behind	{branch} has {n} later changes to src/ than this build; rebuild and restart makiba to use them
 # Issue 1673: the words of an answer's confirmation.
 answer.confirm.line_yes	Answer entry {id}: yes
 answer.confirm.line_no	Answer entry {id}: no

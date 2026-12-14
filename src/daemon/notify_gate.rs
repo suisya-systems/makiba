@@ -25,18 +25,20 @@ const fn d(send: bool, reason: &'static str) -> Decision {
 }
 
 /// The gate for a notice about `kind` (an anomaly rule name, `unknown_terminal`,
-/// `binary_replaced`, or `worker_spawn_failed`). The two anomalies about the secretary are told to the person, not to
-/// the secretary; every other known kind is actionable, and an unknown one is sent.
+/// `binary_replaced`, or `worker_spawn_failed`). The two anomalies about the secretary and
+/// `build_behind` are told to the person, not to the secretary; every other known kind is
+/// actionable, and an unknown one is sent.
 pub fn decide(kind: &str) -> Decision {
     match kind {
         "secretary_gone" | "secretary_still" => d(false, "person_only"),
+        // Issue 1991 (was Issue 735's notice to the secretary): only the person can rebuild and
+        // restart makibad; the screen and `makiba status` tell the person.
+        "build_behind" => d(false, "person_only"),
         "blocked_question" | "blocked_permission" | "blocked_auth" | "error" | "gone"
         | "done_no_report" | "no_status" | "unknown_terminal" => d(true, "actionable"),
         "worker_spawn_failed" => d(true, "actionable"),
         // Issue 340: the secretary has the person run `makiba down` and `makiba up`.
         "binary_replaced" => d(true, "actionable"),
-        // Issue 735: the secretary has the person rebuild and restart makibad.
-        "build_behind" => d(true, "actionable"),
         // Issue 621: the secretary has the person restore the branch's required checks.
         "required_checks" => d(true, "actionable"),
         // Issue 726: the secretary has the person give the holding folder back its mode or owner.

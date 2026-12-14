@@ -425,6 +425,8 @@ update.done	更新が完了しました。
 update.failed	更新できませんでした:
 update.check_failed	入力を確認できませんでした:
 update.mismatch	入力が {id} と違うため、何もしていません。
+# Issue 1991: how far the running build is behind its default branch.
+build.behind	{branch} にはこのビルドより後の src/ への変更が {n} 件あります。使うには makiba をビルドし直して再起動してください。
 # Issue 1673: the words of an answer's confirmation.
 answer.confirm.line_yes	判断待ち {id} に「はい」と回答
 answer.confirm.line_no	判断待ち {id} に「いいえ」と回答

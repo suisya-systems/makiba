@@ -4,8 +4,9 @@
 //! `--first-parent`, and takes the newest landing that changes `src/` the same way. The test of
 //! Issue 735 (tests/build_behind.rs) lands only linear commits, where `--first-parent` changes
 //! nothing. Here `main` takes a merge whose side branch changes `src/` (one landing, one change to
-//! `src/`, one notice, the merge as the newest) and then a merge whose side branch changes only
-//! `docs/` (one more landing, no change to `src/`, no notice).
+//! `src/`, the notice held back for the person (Issue 1991), the merge as the newest) and then a
+//! merge whose side branch changes only `docs/` (one more landing, no change to `src/`, nothing
+//! held back). No notice reaches the secretary.
 //!
 //! The harness is the one of tests/build_behind.rs: `makibad` runs in this process on the stub
 //! base, "built at" the fixture's base commit (`MAKIBA_BUILD_COMMIT`); the project's clone has the
@@ -28,6 +29,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(60);
+const MAKIBA: &str = env!("CARGO_BIN_EXE_makiba");
 const SLUG: &str = "p800";
 
 const STAND_IN: &str = "#!/bin/sh\necho \"unexpected call: $*\" >&2\nexit 2\n";
@@ -210,6 +212,16 @@ impl Org {
         makiba::status_local::read(&self.state.join("state.db")).unwrap()
     }
 
+    /// `makiba status`'s text, run with the test's own binary.
+    fn status_text(&self) -> String {
+        let out = Command::new(MAKIBA)
+            .arg("status")
+            .env("MAKIBA_STATE_DIR", &self.state)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
     /// The bodies of makibad's notices to the secretary that say the build is behind.
     fn behind_notices(&self) -> Vec<String> {
         let c = self.conn();
@@ -251,8 +263,9 @@ impl Org {
 }
 
 /// The Issue's case: a merge landing whose side branch changes `src/` in two commits is one
-/// landing and one change to `src/`, told once with the merge as the newest; a merge landing whose
-/// side branch changes only `docs/` is one more landing and tells nothing.
+/// landing and one change to `src/`, held back for the person with the merge as the newest; a
+/// merge landing whose side branch changes only `docs/` is one more landing and holds back
+/// nothing. No notice reaches the secretary (Issue 1991).
 #[test]
 fn merge_landings_are_counted_once_and_a_docs_only_merge_tells_nothing() {
     let home = init();
@@ -283,15 +296,19 @@ fn merge_landings_are_counted_once_and_a_docs_only_merge_tells_nothing() {
     let line = format!(
         "makibad runs {short}; main has 1 later changes to src/; rebuild and restart to use them"
     );
-    wait("the notice of the merge that changes src/", || {
-        !org.behind_notices().is_empty()
-    });
-    let notices = org.behind_notices();
-    assert_eq!(notices.len(), 1, "{notices:?}");
-    assert!(notices[0].contains(&line), "{notices:?}");
+    assert_eq!(event["noticed"], false, "{event}");
+    assert_eq!(event["suppressed"], "person_only", "{event}");
+    assert_eq!(event["landings"], 1, "{event}");
     assert!(
-        notices[0].contains("1 landings after the build"),
-        "{notices:?}"
+        org.behind_notices().is_empty(),
+        "{:?}",
+        org.behind_notices()
+    );
+    let text = org.status_text();
+    assert!(text.contains(&line), "the status line:\n{text}");
+    assert!(
+        text.contains(&format!("main of {SLUG} has 1 later landings")),
+        "the build line:\n{text}"
     );
 
     // A merge whose side branch changes only docs/: one more landing, no change to src/.
@@ -305,7 +322,13 @@ fn merge_landings_are_counted_once_and_a_docs_only_merge_tells_nothing() {
     assert_eq!(behind["src_changes"], 1, "{behind}");
     let event = org.last_behind_event();
     assert_eq!(event["newest_src"], *one, "{event}");
-    // Several more scans of the same tip: no second notice.
+    assert_eq!(event["noticed"], false, "{event}");
+    assert!(event.get("suppressed").is_none(), "{event}");
+    // Several more scans of the same tip: still no notice.
     std::thread::sleep(Duration::from_millis(1000));
-    assert_eq!(org.behind_notices().len(), 1, "{:?}", org.behind_notices());
+    assert!(
+        org.behind_notices().is_empty(),
+        "{:?}",
+        org.behind_notices()
+    );
 }
