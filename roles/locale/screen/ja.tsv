@@ -368,6 +368,16 @@ own.auto_secretary_again.if_yes	窓口は実行せず、あなたに任せます
 own.auto_secretary_again.if_no	この操作は行われません。
 own.auto_secretary_again.recommend	推奨はありません。
 own.auto_secretary_again.why	止められた理由は、makiba には分かりません。
+own.read_path.question	プロジェクト {project} のワーカーが {path} を読めるようにしますか? サンドボックスが読み取りを拒否したため、ワーカーが止まっています。
+own.read_path.if_yes	makiba がプロジェクトのワーカーの読み取り先に追加し、ワーカーを再起動します。このプロジェクトの今後のワーカーも読めるようになります。
+own.read_path.if_no	何も開放しません。ワーカーはそのパスを読まずに作業を続けます。
+own.read_path.recommend	推奨はありません。
+own.read_path.why	そのパスが何に必要だったかは、ワーカーにしか分かりません。
+own.tracked_write.question	ワーカーのコマンドが、git で管理しているファイルを、makiba では元に戻しきれない形で変更しました（タスク {task}。内容は下にあります）。このタスクを打ち切りますか?
+own.tracked_write.if_yes	窓口がタスクを打ち切り、やり直します。コミットは残り、コミットしていない作業は削除されます。
+own.tracked_write.if_no	タスクは今の状態のまま続きます。その変更を含むコミットは、引き続きプッシュされません。
+own.tracked_write.recommend	推奨はありません。
+own.tracked_write.why	その変更に問題がないかは、makiba には分かりません。
 own.permission.question	作業者が、作業中の一つの操作について許可を求めています（タスク {task}）。操作の内容はここには出ません。先に、その作業者の端末で要求の全文を確認してください。許可しますか?
 own.permission.if_yes	その操作を今回だけ許可します。それまでに要求が変わっていれば、何も押されません。
 own.permission.if_no	要求を取り消すキーを押します。その後の作業者の動きは、makiba は確認しません。それまでに要求が変わっていれば、何も押されません。

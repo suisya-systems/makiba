@@ -1,0 +1,494 @@
+//! Issue 2138: every pending entry `makibad` writes for the person has plain words in the
+//! conversation language.
+//!
+//! - The read-path question, of a task with and without a range, and the stop of the check after a
+//!   worker's calls are written by their real writers, and `makiba status` and the screen's model
+//!   show them in the person's language.
+//! - The check: every place in `src/` that writes a pending entry is listed here, with the cases
+//!   of the words its entries take. A new place, or a new line of a stop, fails until it is listed
+//!   with a sample of what it stores; a listed case fails when its words are taken out.
+
+// source-scan: yes
+
+use makiba::base::stub::Stub;
+use makiba::daemon::door::{Door, issue_key};
+use makiba::daemon::tracked_files::TrackedFiles;
+use makiba::db::writer::{NewEvent, RunUpsert, StateWriter};
+use makiba::pending::{PLAIN_PARTS, PendingContext};
+use makiba::screen::{self, Words};
+use makiba::spec::Role;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+/// 2026-12-14T00:00:00Z in milliseconds.
+const NOW_MS: i64 = 1_797_206_400_000;
+
+/// The places that write a row of `pending` outside test modules, and how many each file has.
+/// `src/daemon/door.rs` has two whose words are an agent's (`pending add` and a merge hold, which
+/// refuse to escalate without them), and two of `makibad`'s own (`makiba up`, a merge).
+const INSERTS: [(&str, usize); 6] = [
+    ("daemon/auto_refused.rs", 1),
+    ("daemon/belt.rs", 2),
+    ("daemon/door.rs", 4),
+    ("daemon/prompts.rs", 1),
+    ("daemon/read_extend.rs", 1),
+    ("daemon/tracked_files.rs", 1),
+];
+
+/// The lines of the stops (`belt::Stop`) each file writes, as its source names them.
+const STOP_LINES: [(&str, &str); 8] = [
+    ("daemon/ahead.rs", "\"decision\""),
+    ("daemon/auto_refused.rs", "LINE"),
+    ("daemon/belt.rs", "\"budget\""),
+    ("daemon/belt.rs", "\"ended\""),
+    ("daemon/belt.rs", "\"gate\""),
+    ("daemon/belt.rs", "\"pause\""),
+    ("daemon/belt.rs", "\"tests\""),
+    ("daemon/read_extend.rs", "LINE"),
+];
+
+/// The subjects `makiba up` writes an entry for.
+const UP_SUBJECTS: [&str; 2] = ["approval_key", "up"];
+
+/// The cases whose words are fixed by what the writer stores: the case, the entry's kind, its
+/// question and its context.
+fn samples() -> Vec<(&'static str, &'static str, &'static str, Value)> {
+    let stop = |line: &str, key: &str, more: Value| {
+        let mut c = json!({"by": "makibad", "stop_line": line, "range_id": 1, "key": key});
+        for (k, v) in more.as_object().unwrap() {
+            c[k] = v.clone();
+        }
+        c
+    };
+    let q = "asked";
+    let up = |subject: &str| json!({"by": "makiba up", "subject": subject});
+    let auto = |subject: &str, again: bool| json!({"by": "makibad", "stop_line": "auto_mode", "subject": subject, "again": again});
+    let hand = |cause: &str| json!({"hand": true, "repo": "o/p", "pr": 7, "cause": cause, "reason": "a reason"});
+    let mut all = vec![
+        ("up", "question", q, up("up")),
+        ("up_key", "question", q, up("approval_key")),
+        ("ended", "question", q, stop("ended", "ended:1", json!({}))),
+        (
+            "spent_tasks",
+            "question",
+            q,
+            stop("budget", "budget_tasks:1", json!({})),
+        ),
+        (
+            "spent_hours",
+            "question",
+            q,
+            stop("budget", "budget_hours:1", json!({})),
+        ),
+        (
+            "fixes",
+            "question",
+            q,
+            stop("budget", "fixes:t:3", json!({"pr": "o/p#7"})),
+        ),
+        (
+            "pause_gate",
+            "question",
+            "paused: the merge gate refused two pull requests of the range in a row",
+            stop("pause", "pause:1:9", json!({})),
+        ),
+        (
+            "pause_launch",
+            "question",
+            "paused: two launches of the range failed in a row",
+            stop("pause", "pause:1:10", json!({})),
+        ),
+        (
+            "gate_read",
+            "question",
+            q,
+            stop(
+                "gate",
+                "gate-read:x",
+                json!({"pr": "o/p#7", "unavailable": true}),
+            ),
+        ),
+        (
+            "gate",
+            "question",
+            q,
+            stop("gate", "gate:x", json!({"pr": "o/p#7"})),
+        ),
+        (
+            "gate_pass",
+            "question",
+            q,
+            stop(
+                "gate",
+                "gate:x#1",
+                json!({"pr": "o/p#7", "pass": {"case_sum": "1"}}),
+            ),
+        ),
+        (
+            "language",
+            "question",
+            q,
+            stop("gate", "language:x", json!({"pr": "o/p#7"})),
+        ),
+        (
+            "tests",
+            "question",
+            q,
+            stop(
+                "tests",
+                "tests:x",
+                json!({"pr": "o/p#7", "tests": ["tests/a.rs"]}),
+            ),
+        ),
+        (
+            "test_files",
+            "question",
+            q,
+            stop(
+                "tests",
+                "tests:x#1",
+                json!({"pr": "o/p#7", "helpers": ["a helper"]}),
+            ),
+        ),
+        (
+            "ahead",
+            "question",
+            q,
+            stop("decision", "ahead-x", json!({"ahead_issue": 4})),
+        ),
+        ("auto", "question", q, auto("", false)),
+        ("auto_again", "question", q, auto("", true)),
+        ("auto_secretary", "question", q, auto("secretary", false)),
+        (
+            "auto_secretary_again",
+            "question",
+            q,
+            auto("secretary", true),
+        ),
+        (
+            "read_path",
+            "question",
+            q,
+            json!({"by": "makibad", "stop_line": "read_path", "read_path": "/opt/x",
+                   "project": "p"}),
+        ),
+        (
+            "tracked_write",
+            "question",
+            q,
+            json!({"by": "makibad", "stop_line": "tracked_write", "why": "a call changed it"}),
+        ),
+        (
+            "merge",
+            "merge",
+            q,
+            json!({"repo": "o/p", "pr": 7, "text": "the text"}),
+        ),
+        (
+            "merge_sign",
+            "merge",
+            q,
+            json!({"repo": "o/p", "pr": 7, "text": "the text", "approval": "the approval text"}),
+        ),
+    ];
+    for cause in [
+        "no_test",
+        "tests_edited",
+        "protected_path",
+        "approved_changed",
+        "told",
+    ] {
+        all.push(("hand", "merge", q, hand(cause)));
+    }
+    all
+}
+
+/// `src` without its `#[cfg(test)]` modules.
+fn outside_tests(src: &str) -> String {
+    let mut out = String::new();
+    let mut lines = src.lines();
+    while let Some(line) = lines.next() {
+        if line == "#[cfg(test)]" {
+            let next = lines.next().unwrap_or_default();
+            if next.starts_with("mod ") && next.ends_with('{') {
+                for inside in lines.by_ref() {
+                    if inside == "}" {
+                        break;
+                    }
+                }
+                continue;
+            }
+            out.push_str(next);
+            out.push('\n');
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Every Rust file under `dir` but the files that hold only tests, by its path under `src/`.
+fn sources(root: &Path, dir: &Path, into: &mut BTreeMap<String, String>) {
+    for f in std::fs::read_dir(dir).unwrap() {
+        let path = f.unwrap().path();
+        if path.is_dir() {
+            sources(root, &path, into);
+        } else if path.extension().is_some_and(|e| e == "rs")
+            && path.file_name().is_some_and(|n| n != "tests.rs")
+        {
+            let name = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            into.insert(
+                name,
+                outside_tests(&std::fs::read_to_string(&path).unwrap()),
+            );
+        }
+    }
+}
+
+#[test]
+fn every_writer_of_a_pending_entry_is_listed() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut all = BTreeMap::new();
+    sources(&root, &root, &mut all);
+
+    let mut inserts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut lines = BTreeSet::new();
+    let mut subjects = BTreeSet::new();
+    for (name, src) in &all {
+        let n = src.matches("INTO pending (").count() + src.matches("INTO pending\n").count();
+        if n > 0 {
+            inserts.insert(name, n);
+        }
+        if src.contains("Stop {") {
+            for l in src.lines() {
+                if let Some(v) = l
+                    .trim()
+                    .strip_prefix("line: ")
+                    .and_then(|v| v.strip_suffix(','))
+                    && (v.starts_with('"') || v.chars().all(|c| c.is_ascii_uppercase()))
+                {
+                    lines.insert((name.as_str(), v));
+                }
+            }
+        }
+        for call in ["up_needs_person(", "up_needs_person_pass("] {
+            for after in src.split(call).skip(1) {
+                let mut args = after.split(',').map(str::trim);
+                args.next();
+                if let Some(s) = args
+                    .next()
+                    .and_then(|a| a.strip_prefix('"'))
+                    .and_then(|a| a.strip_suffix('"'))
+                {
+                    subjects.insert(s);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        inserts,
+        INSERTS.into_iter().collect(),
+        "a place that writes a pending entry is new or gone: give its entries plain words \
+         (pending::PendingContext::own and the own.<case> rows), add a sample and list it"
+    );
+    assert_eq!(
+        lines,
+        STOP_LINES.into_iter().collect(),
+        "a stop of a new line: give it plain words, add a sample and list it"
+    );
+    assert_eq!(subjects, UP_SUBJECTS.into_iter().collect());
+}
+
+#[test]
+fn every_case_of_an_entry_of_makibads_own_has_words_in_japanese() {
+    let (en, ja) = (Words::new("en"), Words::new("ja"));
+    let mut missing = Vec::new();
+    // An entry made from a worker's screen (`daemon/prompts.rs`) gets its case from `status`.
+    let mut cases = vec!["permission", "permission_unknown"];
+    for (case, kind, question, context) in samples() {
+        let own = PendingContext::of(context.clone()).own(1, kind, question);
+        if own.as_ref().is_none_or(|o| o["fixed"]["case"] != case) {
+            missing.push(format!("{case}: its context gives {own:?}"));
+        }
+        cases.push(case);
+    }
+    for case in cases {
+        for part in PLAIN_PARTS {
+            // A merge has no recommendation.
+            if matches!(case, "merge" | "merge_sign" | "hand")
+                && matches!(part, "recommend" | "why")
+            {
+                continue;
+            }
+            let key = format!("own.{case}.{part}");
+            let (e, j) = (en.get(&key), ja.get(&key));
+            if e == key || j == key || e == j {
+                missing.push(key);
+            }
+        }
+    }
+    assert_eq!(missing, Vec::<String>::new());
+}
+
+struct Org {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    state: PathBuf,
+    w: StateWriter,
+}
+
+impl Org {
+    /// A project `p` with no GitHub repository, the run `n-inventory` with no range, the run
+    /// `r1-5` of the active range 1, and the conversation language `ja`.
+    fn new() -> Org {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let state = root.join("state");
+        std::fs::create_dir_all(state.join("settings")).unwrap();
+        std::fs::create_dir_all(root.join("home/data/corpus")).unwrap();
+        let w = StateWriter::open(&state.join("state.db")).unwrap();
+        let project = w.ensure_project("p", None, None).unwrap();
+        w.conn()
+            .execute(
+                "INSERT INTO ranges (id, project_id, issues_json, at_once, budget_tasks,
+                                     brief_head, proposed_by, status, approved_by, approved_at)
+                 VALUES (1, ?1, '[5]', 1, 1, 'Brief head.', 'secretary', 'active', 'person',
+                         '2026-12-07T00:00:00.000Z')",
+                [project],
+            )
+            .unwrap();
+        for task in ["n-inventory", "r1-5"] {
+            w.upsert_run(&RunUpsert {
+                task_id: task,
+                project_slug: "p",
+                title: Some("T"),
+                status: Some("in_use"),
+                ..Default::default()
+            })
+            .unwrap();
+            std::fs::write(
+                state.join("settings").join(format!("{task}.json")),
+                json!({"sandbox": {"filesystem": {"denyRead": ["~/"], "allowRead": []}}})
+                    .to_string(),
+            )
+            .unwrap();
+        }
+        w.conn()
+            .execute("UPDATE runs SET range_id = 1 WHERE task_id = 'r1-5'", [])
+            .unwrap();
+        w.append_event(&NewEvent {
+            kind: "config_set",
+            actor: Some("person"),
+            payload: Some(&json!({"project": "", "key": "conversation_language", "value": "ja"})),
+            ..Default::default()
+        })
+        .unwrap();
+        Org {
+            _tmp: tmp,
+            root,
+            state,
+            w,
+        }
+    }
+
+    /// The worker of `task` reports the read of `path` refused, through the door.
+    fn refused_read(&self, task: &str, path: &str) {
+        let run: i64 = self
+            .w
+            .conn()
+            .query_row("SELECT id FROM runs WHERE task_id = ?1", [task], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let worker =
+            issue_key(&self.w, Role::Worker, &format!("w-{task}"), Some(run), None).unwrap();
+        let door = Door::new(
+            StateWriter::open(&self.state.join("state.db")).unwrap(),
+            Arc::new(Stub::new()),
+            "fake".into(),
+        );
+        let args = json!({"state": "blocked", "task": task, "text": "A read was refused.",
+                          "refused_read": path});
+        door.handle(Some(&worker), "report", args, None, true)
+            .unwrap_or_else(|e| panic!("{:?} {}", e.kind, e.message));
+    }
+
+    fn status(&self) -> Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_makiba"))
+            .args(["status", "--json"])
+            .env("MAKIBA_STATE_DIR", &self.state)
+            .env("MAKIBA_PERSON_KEY", self.root.join("person.key"))
+            .env("MAKIBA_GATE_KEY", self.root.join("gate.key"))
+            .env("MAKIBA_DOOR", "none")
+            .env("MAKIBA_PORT", "0")
+            .env("MAKIBA_BASE", "stub")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+}
+
+#[test]
+fn the_entries_of_the_real_writers_are_shown_in_japanese() {
+    let org = Org::new();
+    let home = org.root.join("home");
+    // SAFETY: the only test of this file that reads or writes HOME; the other two read no
+    // environment.
+    unsafe { std::env::set_var("HOME", &home) };
+    let path = home.join("data/corpus").to_string_lossy().into_owned();
+    org.refused_read("n-inventory", &path);
+    org.refused_read("r1-5", &path);
+    let stops = org.state.join("git-hooks/tracked-files/n-inventory/stops");
+    std::fs::create_dir_all(&stops).unwrap();
+    std::fs::write(
+        stops.join("s1.json"),
+        json!({"cause": "a commit was made", "paths": ["src/a.rs"]}).to_string(),
+    )
+    .unwrap();
+    TrackedFiles::new(&org.state).pass(&org.w).unwrap();
+
+    let status = org.status();
+    let entries = status["pending"].as_array().unwrap();
+    let cases = ["read_path", "read_path", "tracked_write"];
+    assert_eq!(entries.len(), cases.len(), "{status}");
+    let ja = Words::new("ja");
+    for (entry, case) in entries.iter().zip(cases) {
+        let task = entry["task_id"].as_str().unwrap().to_string();
+        let values = [
+            ("path", path.clone()),
+            ("project", "p".to_string()),
+            ("task", task),
+        ];
+        let plain = &entry["plain"];
+        for part in PLAIN_PARTS {
+            let text = ja.fill(&format!("own.{case}.{part}"), &values);
+            assert!(!text.starts_with("own.") && !text.contains('{'), "{text}");
+            assert_eq!(plain[part], json!(text), "{case} {part}: {entry}");
+        }
+        let mut alone = status.clone();
+        alone["pending"] = json!([entry]);
+        let model = screen::model(&alone, NOW_MS, &ja);
+        let shown = &model["answers"]["entries"][0];
+        for part in PLAIN_PARTS {
+            let text = plain[part].as_str().unwrap();
+            let drawn = shown[part].as_str().unwrap_or_default();
+            assert_eq!(
+                drawn.split('\n').next(),
+                Some(text),
+                "{case} {part}: {shown}"
+            );
+        }
+    }
+    // What the yes to the stop is about stays in view.
+    let why = entries[2]["context"]["why"].clone();
+    assert_eq!(entries[2]["plain"]["shown"], json!([why]), "{status}");
+}
