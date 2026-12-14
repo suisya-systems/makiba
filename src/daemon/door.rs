@@ -964,6 +964,30 @@ impl Door {
             }
             _ => (w, None),
         };
+        // Issue 1971: which of a range's Issues are closed is asked of GitHub at the person's
+        // approval, with the lock released.
+        let check = (v == Verb::Range)
+            .then(|| super::belt::approve_check(&w, role, &args))
+            .flatten();
+        let (w, closed) = match check {
+            Some(check) => {
+                drop(w);
+                let found = super::belt::closed_on_github(
+                    &super::gh::program(),
+                    &check,
+                    &std::sync::atomic::AtomicBool::new(false),
+                    ISSUE_READ_TIMEOUT,
+                );
+                let w = self.writer();
+                if let Some(idem) = idem
+                    && let Some(first) = replay(&w, &actor, idem).map_err(internal)?
+                {
+                    return first;
+                }
+                (w, Some(found))
+            }
+            None => (w, None),
+        };
         if v == Verb::Events {
             // A read that a client repeats: recorded, it would write a row and an event per
             // poll and show the client its own polls (spec section 3). Refusals are recorded above.
@@ -1050,6 +1074,9 @@ impl Door {
             Verb::Candidate => candidate(&w, &actor, &args, &mut undo),
             Verb::Goal => goal(&w, &actor, &args, &mut undo),
             Verb::Dispatch => dispatch(&w, &self.agent, &actor, &args, issue.as_ref()),
+            Verb::Range if closed.is_some() => {
+                super::belt::range_checked(&w, &actor, role, &args, closed.as_ref())
+            }
             Verb::Peek => {
                 peeked.unwrap_or_else(|| Err(internal("peek is read by the door's handle")))
             }
