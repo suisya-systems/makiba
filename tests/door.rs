@@ -472,7 +472,8 @@ fn each_role_is_listed_exactly_the_tools_of_its_verbs() {
             "range",
             "review",
             "suite",
-            "merge"
+            "merge",
+            "transfer"
         ])
     );
     let limited = set(&["report", "send", "show", "inbox"]);
