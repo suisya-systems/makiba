@@ -2975,7 +2975,8 @@ fn context_arg(args: &Value) -> Result<Value, DoorError> {
 }
 
 /// `pending add`'s `plain` (Issue 1529): the question in plain words, every one of
-/// `crate::pending::PLAIN_PARTS` a text that is not blank; `None` when it is not given.
+/// `crate::pending::PLAIN_PARTS` a text that is not blank, with a `background` when one is given
+/// (Issue 2148); `None` when it is not given.
 fn plain_arg(args: &Value) -> Result<Option<Value>, DoorError> {
     let given = match args.get("plain") {
         None | Some(Value::Null) => return Ok(None),
@@ -2997,6 +2998,14 @@ fn plain_arg(args: &Value) -> Result<Option<Value>, DoorError> {
             "the argument plain holds no text for {}",
             missing.join(", ")
         )));
+    }
+    match given.get("background") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(t)) if t.trim().is_empty() => {}
+        Some(Value::String(t)) => {
+            plain.insert("background".into(), json!(t));
+        }
+        Some(_) => return Err(usage("the argument plain.background is text")),
     }
     Ok(Some(Value::Object(plain)))
 }
@@ -3032,6 +3041,7 @@ fn plain_schema() -> Value {
     let text = json!({"type": "string"});
     let mut properties =
         Map::from_iter(crate::pending::PLAIN_PARTS.map(|p| (p.into(), text.clone())));
+    properties.insert("background".into(), text.clone());
     properties.insert(
         "language".into(),
         json!({"type": "string", "description": "The code of the language these words are written in, such as ja. It is the conversation language; words in another are refused."}),
@@ -16428,7 +16438,7 @@ fn tool(v: Verb) -> Value {
             &["task_id"],
         ),
         Verb::Pending => (
-            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. The person is asked once: add is refused, with the entry's number, while an unanswered entry of the task asks about the same stop (a stop question makibad wrote, or your own escalated design or review-round question). stop_line (budget, tests, gate) names the stop your question is about, own says it is about none of them; a stop makibad writes later of that line takes your entry's place. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it sets such an allowance, and that yes raises the task's allowance to the entry's number by itself. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why), and in language the code of the language they are written in (words in another are refused): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them. set_aside (id, reason) is the secretary's own: it sets aside the entry of a step auto mode refused for the secretary when nothing needs it, with a one-line reason; the entry leaves the person's list but stays listed with the reason, and the person can still answer or withdraw it. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; when an entry already holds that question, escalate with its id and covers links it (also an escalated or answered one) instead of making another; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold.",
+            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. The person is asked once: add is refused, with the entry's number, while an unanswered entry of the task asks about the same stop (a stop question makibad wrote, or your own escalated design or review-round question). stop_line (budget, tests, gate) names the stop your question is about, own says it is about none of them; a stop makibad writes later of that line takes your entry's place. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it sets such an allowance, and that yes raises the task's allowance to the entry's number by itself. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why, and background where the entry has one), and in language the code of the language they are written in (words in another are refused): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them. set_aside (id, reason) is the secretary's own: it sets aside the entry of a step auto mode refused for the secretary when nothing needs it, with a one-line reason; the entry leaves the person's list but stays listed with the reason, and the person can still answer or withdraw it. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; when an entry already holds that question, escalate with its id and covers links it (also an escalated or answered one) instead of making another; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold.",
             Map::from_iter(
                 [
                     (

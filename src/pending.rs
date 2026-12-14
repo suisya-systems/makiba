@@ -116,12 +116,16 @@ impl PendingContext {
 
     /// The plain words (Issue 1529), each of `PLAIN_PARTS`, and `tests`, the existing tests a yes
     /// lets the design edit (`edits_tests`): a view that shows the plain words in place of the
-    /// question still names them (Issue 843). `None` unless every part is a text.
+    /// question still names them (Issue 843). `None` unless every part is a text. `background`
+    /// (Issue 2148) is there only where the words hold one.
     pub fn plain(&self) -> Option<Value> {
         let stored = &self.0["plain"];
         let mut out = serde_json::Map::new();
         for part in PLAIN_PARTS {
             out.insert(part.into(), stored[part].as_str()?.into());
+        }
+        if let Some(background) = stored["background"].as_str() {
+            out.insert("background".into(), background.into());
         }
         let tests = self.list("edits_tests").unwrap_or_default();
         out.insert("tests".into(), tests.into());

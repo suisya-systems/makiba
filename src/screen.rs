@@ -38,6 +38,7 @@ use std::collections::{BTreeMap, HashSet};
 /// 2, added (Issues 1673 and 1678): `answers.confirm_words` and `outcome_words`.
 /// 2, added (Issue 1729): `settings`.
 /// 2, added (Issue 1991): `behind_words`.
+/// 2, added (Issue 2148): `answers.card_words` and each answer entry's `plain`.
 /// 2, filled (Issue 1272): `row.age_words` and `top.updated_words`, null before.
 pub const INTERFACE: i64 = 2;
 
@@ -1050,6 +1051,13 @@ fn plain_words(w: &Words, entry: &mut Value, p: &Value) {
     for part in ["if_yes", "if_no", "recommend", "why"] {
         entry[part] = plain[part].clone();
     }
+    // Issue 2148: the parts in the person's language beside the fields above, whose `background`
+    // is the question and its background as they were asked.
+    entry["plain"] = json!({
+        "question": question, "if_yes": plain["if_yes"], "if_no": plain["if_no"],
+        "recommend": plain["recommend"], "why": plain["why"],
+        "background": plain["background"],
+    });
 }
 
 /// Issue 1665: the card of the stop of a range `makibad` paused offers `resume`, behind the typed
@@ -1157,6 +1165,7 @@ fn answers(c: &Ctx) -> Value {
                 "background": ctx["background"], "if_yes": ctx["if_yes"], "if_no": ctx["if_no"],
                 "recommend": ctx["recommend"], "why": ctx["why"],
                 "recommended_answer": recommended, "age_s": c.age_s(&p["created_at"]),
+                "plain": null,
                 "range_id": p["range_id"], "stop_line": p["stop_line"],
                 "stop_kind": stop.map_or(Value::Null, |s| s["kind"].clone()),
                 "lines": lines,
@@ -1187,11 +1196,20 @@ fn answers(c: &Ctx) -> Value {
             )
         })
         .collect();
+    let card_words: Map<String, Value> = ANSWER_CARD
+        .iter()
+        .map(|k| (k.to_string(), json!(c.w.get(&format!("answer.card.{k}")))))
+        .collect();
     json!({"entries": rows, "with_secretary": open,
            "words": {"discuss": c.w.get("answer.discuss"),
                      "discussing": c.w.get("answer.discussing")},
+           "card_words": card_words,
            "confirm_words": confirm_words})
 }
+
+/// The keys of `answers.card_words` (Issue 2148), each from the row `answer.card.<key>`; the
+/// screen puts the part where `{text}` stands.
+const ANSWER_CARD: [&str; 6] = ["recommend", "if_yes", "if_no", "background", "why", "more"];
 
 /// The keys of `answers.confirm_words` (Issue 1673), each from the row `answer.confirm.<key>`.
 const ANSWER_CONFIRM: [&str; 16] = [
