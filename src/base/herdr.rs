@@ -899,7 +899,7 @@ impl Base for Herdr {
         let hc = std::env::var_os("HC_BIN").unwrap_or_else(|| "hc".into());
         let mut cmd = std::process::Command::new(&hc);
         cmd.args(["server", "start"]);
-        for v in crate::daemon::launch::UNSET {
+        for v in crate::daemon::launch::unset() {
             cmd.env_remove(v);
         }
         for (var, value) in core_environment() {

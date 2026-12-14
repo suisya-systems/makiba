@@ -17,6 +17,15 @@ pub mod upgrade;
 pub mod uses;
 pub mod version;
 
+/// The base's own terminal variables (spec section 6.4).
+pub const TERMINAL_VARS: &[&str] = &[
+    "HC_SESSION",
+    "HC_SOCKET",
+    "HC_SCOPE",
+    "HC_TERMINAL_ID",
+    "HC_TERMINAL_SOCKET",
+];
+
 /// The real base, reached at `socket`; every call has `timeout` as its read and write timeout.
 pub fn connect(socket: &Path, timeout: Duration) -> Box<dyn Base> {
     Box::new(herdr::Herdr::new(socket.to_path_buf(), timeout))

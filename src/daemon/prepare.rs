@@ -1038,7 +1038,7 @@ impl Prepare {
             super::curator::knowledge_dir(),
             home.join(read_scope::SHELL_SNAPSHOTS),
         ];
-        // A launch inherits the base's `CLAUDE_CONFIG_DIR` (not in `launch::UNSET`): the shell
+        // A launch inherits the base's `CLAUDE_CONFIG_DIR` (not in `launch::unset()`): the shell
         // snapshots of the configuration folder makibad sees too, when that is not the default.
         if let Some(snapshots) = crate::agents::claude_code::config_dir()
             .map(|c| c.join("shell-snapshots"))

@@ -54,8 +54,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// Spec section 6.4: removed for every agent (carried from paddock), then the base's own.
-pub const UNSET: &[&str] = &[
+/// Spec section 6.4: removed for every agent (carried from paddock); `unset` adds the base's own.
+const AGENT_UNSET: &[&str] = &[
     "CLAUDE_CODE_CHILD_SESSION",
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_CODE_MESSAGING_SOCKET",
@@ -70,12 +70,15 @@ pub const UNSET: &[&str] = &[
     "GITHUB_ENTERPRISE_TOKEN",
     // Bare mode turns skills off (Issue 182).
     "CLAUDE_CODE_SIMPLE",
-    "HC_SESSION",
-    "HC_SOCKET",
-    "HC_SCOPE",
-    "HC_TERMINAL_ID",
-    "HC_TERMINAL_SOCKET",
 ];
+
+/// Every variable removed for every agent, then the base's own (`base::TERMINAL_VARS`).
+pub fn unset() -> impl Iterator<Item = &'static str> {
+    AGENT_UNSET
+        .iter()
+        .chain(crate::base::TERMINAL_VARS)
+        .copied()
+}
 
 /// Spec section 6.4: given to the secretary as `makibad` has them, removed when it has none, so
 /// the base's configuration folder its terminals inherit does not reach it (Issue 295).
@@ -462,7 +465,7 @@ impl Launch {
             "MAKIBA_SHARE_DIR".to_string(),
             crate::cli::share_dir().display().to_string(),
         )]);
-        let mut unset: Vec<String> = UNSET.iter().map(|v| v.to_string()).collect();
+        let mut unset: Vec<String> = unset().map(str::to_string).collect();
         // The secretary's conversation-language hook (Issue 1018) reads the setting from this
         // organization's state.db: the folder this process uses, absolute, since the terminal
         // inherits the base's environment and its own working folder.
