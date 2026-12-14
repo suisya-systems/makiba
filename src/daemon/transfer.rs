@@ -53,6 +53,10 @@ pub const FOLDER: &str = "transferred";
 /// The folder of the state folder that holds the staged copies, one folder per entry.
 const STAGING: &str = "transfers";
 
+/// The start of a temporary name in the kept folder's `FOLDER`: `.part-<entry>`. No source file
+/// may be named so.
+const TMP_PREFIX: &str = ".part-";
+
 /// The state folder: the folder of the database `c` is open on.
 fn state_dir(c: &Connection) -> Option<PathBuf> {
     let db = c.path().filter(|p| !p.is_empty())?;
@@ -140,8 +144,15 @@ fn source_parts(secretary: &Path, file: &str) -> std::result::Result<Vec<String>
             }
         }
     }
-    if parts.is_empty() {
+    let Some(name) = parts.last() else {
         return Err("the path names no file".into());
+    };
+    // The kept folder's temporary names are makibad's own: a copy under one would be taken for
+    // a yes's leftover and removed.
+    if name.starts_with(TMP_PREFIX) {
+        return Err(format!(
+            "a file named {TMP_PREFIX}... is not copied: makibad keeps those names for its writes"
+        ));
     }
     Ok(parts)
 }
@@ -507,7 +518,7 @@ fn place(
     // The temporary name is the entry's own and short whatever `name` is (NAME_MAX). One left by
     // a yes that stopped before its rename is removed first: unlinkat follows no link, and only
     // this entry's yes, under the door's lock, writes that name.
-    let tmp = format!(".part-{id}");
+    let tmp = format!("{TMP_PREFIX}{id}");
     let c_tmp = CString::new(tmp.as_str()).expect("no NUL");
     // SAFETY: `c_tmp` is a valid C string and `dir` an open folder descriptor.
     if unsafe { libc::unlinkat(dir.as_raw_fd(), c_tmp.as_ptr(), 0) } != 0 {
@@ -713,7 +724,17 @@ mod tests {
             source_parts(s, "/state/secretary/notes/a.json").unwrap(),
             ["notes", "a.json"]
         );
-        for bad in ["../x", "notes/../a", "/etc/passwd", "", ".", "a,b", "a*b"] {
+        for bad in [
+            "../x",
+            "notes/../a",
+            "/etc/passwd",
+            "",
+            ".",
+            "a,b",
+            "a*b",
+            ".part-7",
+            "notes/.part-1",
+        ] {
             assert!(source_parts(s, bad).is_err(), "{bad}");
         }
     }
