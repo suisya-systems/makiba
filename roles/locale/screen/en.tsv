@@ -369,7 +369,7 @@ own.auto_secretary_again.if_yes	The secretary leaves it to you and does not do i
 own.auto_secretary_again.if_no	The step is not done.
 own.auto_secretary_again.recommend	No recommendation.
 own.auto_secretary_again.why	makiba does not know why it was refused.
-own.read_path.question	Should the workers of project {project} be able to read {path}? A worker stopped because its sandbox refused to read it.
+own.read_path.question	Should the workers of project {project} be able to read {path}? A worker cannot go on because its sandbox refused to read it.
 own.read_path.if_yes	makiba adds it to what the project's workers may read and starts the worker again with it. Later workers of the project read it too.
 own.read_path.if_no	Nothing is opened, and the worker goes on without it.
 own.read_path.recommend	No recommendation.
