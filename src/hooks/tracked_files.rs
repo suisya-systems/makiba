@@ -1105,13 +1105,9 @@ fn rec_name(id: &str) -> String {
 }
 
 /// The tracked path a file tool's input names, relative to the worktree, if inside it.
-fn tool_rel(p: &Places, payload: &Value, tool: &str) -> Option<String> {
-    let key = if tool == "NotebookEdit" {
-        "/tool_input/notebook_path"
-    } else {
-        "/tool_input/file_path"
-    };
-    let fp = super::field(payload, key);
+fn tool_rel(p: &Places, payload: &Value) -> Option<String> {
+    // Byte for byte, as worker-boundary reads it: a trimmed name could be another file.
+    let fp = super::worker_boundary::tool_path(payload).ok()?;
     if fp.is_empty() {
         return None;
     }
@@ -1130,7 +1126,7 @@ fn tool_rel(p: &Places, payload: &Value, tool: &str) -> Option<String> {
         .filter(|r| !r.is_empty())
 }
 
-/// Whether the Bash line is git only, and the kept patches its `git apply -R` names.
+/// Whether the Bash line is git only, and the kept patches its `git apply [-R]` names.
 fn git_only(command: &str) -> (bool, Vec<String>) {
     use super::words;
     let none = (false, Vec::new());
@@ -1187,8 +1183,9 @@ fn git_only(command: &str) -> (bool, Vec<String>) {
             continue;
         }
         if *sub == "apply" {
+            // Either way round, as the text check lets it run: applying a kept patch forward
+            // writes no more than its reverse could, and the push check judges the bytes.
             let rest = &ws[i + 1..];
-            let reverse = rest.iter().any(|w| *w == "-R" || *w == "--reverse");
             let operands: Vec<&&str> = rest.iter().filter(|w| !w.starts_with('-')).collect();
             let opts_ok = rest
                 .iter()
@@ -1198,7 +1195,7 @@ fn git_only(command: &str) -> (bool, Vec<String>) {
             let kept = operands.len() == 1
                 && operands[0].starts_with(&keep)
                 && !operands[0].contains("..");
-            if reverse && opts_ok && kept {
+            if opts_ok && kept {
                 // The line is read both ways and as written: each patch once.
                 if !patches.iter().any(|p| p == operands[0]) {
                     patches.push(operands[0].to_string());
@@ -1314,7 +1311,7 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
             write_rec(&p.dir, INFLIGHT, &r)?;
         }
     } else {
-        let rel = tool_rel(p, payload, &tool);
+        let rel = tool_rel(p, payload);
         v["file"] = json!(rel);
         v["bash_seen"] = json!(
             inflight
@@ -1857,7 +1854,12 @@ mod tests {
             git_only("git apply -R .makiba-keep/x.patch"),
             (true, vec![".makiba-keep/x.patch".to_string()])
         );
-        assert!(!git_only("git apply .makiba-keep/x.patch").0);
+        assert_eq!(
+            git_only("git apply .makiba-keep/x.patch"),
+            (true, vec![".makiba-keep/x.patch".to_string()])
+        );
+        assert!(!git_only("git apply $TMPDIR/x.patch").0);
+        assert!(!git_only("git apply --index .makiba-keep/x.patch").0);
         assert!(!git_only("git merge x > src/a.rs").0);
         assert!(git_only("git merge x > /dev/null 2>&1").0);
         assert!(!git_only("sed -i s/a/b/ f").0);

@@ -150,6 +150,14 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
         cdpath: std::env::var("CDPATH").is_ok_and(|v| !v.is_empty()),
         tracked: OnceLock::new(),
     };
+    // A document run has no repository and nothing tracked (`MAKIBA_TRACKED=off`, set by
+    // makibad in its settings); the keep folder's rule still holds.
+    if std::env::var("MAKIBA_TRACKED").is_ok_and(|v| v == "off") {
+        let _ = ctx.tracked.set(Ok(Tracked {
+            files: HashSet::new(),
+            dirs: HashSet::new(),
+        }));
+    }
     let start = Some(vec![ctx.cwd.clone()]);
     ctx.line(&super::command(payload), 0, start.as_ref())
 }
