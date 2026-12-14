@@ -668,20 +668,9 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
     ("pending[].to", "whom the stop is put to, null when not set"),
     (
         "pending[].transfer",
-        "what a transfer entry asks to copy, null for another entry",
-    ),
-    (
-        "pending[].transfer.name",
-        "the name of the file the secretary asks to copy",
-    ),
-    (
-        "pending[].transfer.sha256",
-        "the sha256 of the bytes makibad holds and copies on a yes",
-    ),
-    ("pending[].transfer.size", "the size of the file in bytes"),
-    (
-        "pending[].transfer.task",
-        "the task whose kept folder the file is copied into",
+        "what a transfer entry asks to copy, null for another entry: `task` (whose kept folder \
+         it goes into), `name` (the file's name), `size` (its bytes) and `sha256` (of the bytes \
+         makibad holds and copies on a yes)",
     ),
     ("pr_watches[].head_oid", "the watched head"),
     ("pr_watches[].pr", "the watched pull request's number"),
