@@ -975,14 +975,15 @@ pub(crate) fn own_words(w: &Words, plain: &mut Value) {
     let fixed = plain["fixed"].clone();
     let case = fixed["case"].as_str().unwrap_or_default();
     // Issue 2139: a transfer's file name and size.
-    let mut values: Vec<(&str, String)> = ["n", "pr", "id", "task", "name", "size"]
-        .into_iter()
-        .filter_map(|name| match &fixed[name] {
-            Value::Null => None,
-            Value::String(s) => Some((name, s.clone())),
-            v => Some((name, v.to_string())),
-        })
-        .collect();
+    let mut values: Vec<(&str, String)> =
+        ["n", "pr", "id", "task", "path", "project", "name", "size"]
+            .into_iter()
+            .filter_map(|name| match &fixed[name] {
+                Value::Null => None,
+                Value::String(s) => Some((name, s.clone())),
+                v => Some((name, v.to_string())),
+            })
+            .collect();
     // A command to type is not a word of the screen: it is built here, as the controls' lines are.
     match case {
         "pause_gate" | "pause_launch" => {

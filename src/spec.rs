@@ -230,6 +230,7 @@ pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
     "pass",
     "plain",
     "pr",
+    "project",
     "range_id",
     "read_path",
     "reason",
