@@ -507,10 +507,10 @@ setting.asking.does	It decides which changes wait for your yes.
 setting.asking.flagged.confirm	Changes that pass CI and makiba's checks can then land without asking you.
 setting.asking.fewest.confirm	Changes that pass CI and makiba's checks can then land without asking you, and so can more changes to everyday tests.
 setting.triage_lane	Triage lane
-setting.triage_lane.does	One more worker takes this project's Issues that serve its goal ledger, in the ledger's order, without asking you to approve a range.
+setting.triage_lane.does	One more worker takes this project's Issues that serve its goals, in the goals' order, without asking you first.
 setting.triage_lane.on	On
 setting.triage_lane.off	Off
-setting.triage_lane.on.confirm	Work on the goal ledger's Issues then starts by itself, 5 tasks at a time, without your range approval, until you turn this off.
+setting.triage_lane.on.confirm	Work on the Issues that serve this project's goals then starts by itself, 5 tasks at a time, without asking you first, until you turn this off.
 setting.artifact_language	The language of pull requests and Issues
 setting.artifact_language.does	makiba writes this project's pull requests, Issues and commit messages in this language.
 setting.allowed_repo_owners	GitHub owners the secretary may add repositories from
