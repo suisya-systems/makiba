@@ -319,18 +319,21 @@ pub fn pick<T>(asking: Vec<(String, T, T, bool)>) -> Option<(String, T, T, bool)
     }
 }
 
-/// The run of text lines that ends just before `closed`, with the last prompt before it; `None`
-/// when it was written at or before `after`.
+/// The run of text lines written after `after` that ends just before `closed`, with the last
+/// prompt before it; `None` when there is none.
 fn run_before(upto: &[&TurnLine], closed: usize, after: Option<i64>) -> Option<Reply> {
+    // Issue 2038: a turn opened by a meta line (a channel notice) has no prompt line, so its words
+    // follow the words of the turn before with nothing between them: the run stops at `after`.
+    let own = |l: &TurnLine| {
+        matches!(l.what, Said::Text(_))
+            && after.is_none_or(|a| parse_time(&l.at).is_some_and(|t| t > a))
+    };
     let mut start = closed;
-    while start > 0 && matches!(upto[start - 1].what, Said::Text(_)) {
+    while start > 0 && own(upto[start - 1]) {
         start -= 1;
     }
     let run = &upto[start..closed];
     let last = run.last()?;
-    if after.is_some_and(|a| parse_time(&last.at).is_none_or(|t| t <= a)) {
-        return None;
-    }
     let text = run
         .iter()
         .filter_map(|l| match &l.what {
