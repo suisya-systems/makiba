@@ -2037,7 +2037,12 @@ fn take_records(w: &StateWriter, dir: &Path, key_step: bool) -> Result<Taken, St
         match parsed {
             Some(("approval_key", ..)) if !key_step => continue,
             Some((NOTICE, lines, at)) => take_notice(w, &lines.join(" "), &at)?,
-            Some((subject, lines, at)) => {
+            Some((subject, lines, mut at)) => {
+                // A clock stepped back since the record was kept: its time is never after now, so
+                // that the key step's own write, with its pass, still supersedes it (Issue 2150).
+                if subject == "approval_key" {
+                    at = at.min(now()?);
+                }
                 let id = name.trim_end_matches(".json");
                 daemon::door::up_needs_person(
                     w,
@@ -2360,6 +2365,33 @@ mod tests {
         w.commit().unwrap();
         assert_eq!(taken.names.len(), 1);
         assert_eq!(up_rows(&w).1, 2);
+    }
+
+    /// Issue 2150, diff review: a key step's record kept before the clock stepped back, so dated
+    /// after now, is still superseded by the step's own write: the entry carries its pass.
+    #[test]
+    fn a_key_record_dated_after_now_leaves_the_pass_of_the_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines = ["approval key: not made".to_string()];
+        let kept = keep_record(dir.path(), "approval_key", &lines, "busy").unwrap();
+        let record = serde_json::json!({"subject": "approval_key", "lines": lines,
+                                        "at": "2999-01-01T00:00:00.000Z", "ledger_error": "busy"});
+        std::fs::write(&kept, format!("{record}\n")).unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        let pass = serde_json::json!({"case_sum": "current"});
+        w.begin().unwrap();
+        let taken = write_key_step(&w, dir.path(), &lines, Some(&pass)).unwrap();
+        w.commit().unwrap();
+        assert_eq!(taken.names.len(), 1);
+        let got: String = w
+            .conn()
+            .query_row(
+                "SELECT json_extract(context_json, '$.pass.case_sum') FROM pending",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(got, "current");
     }
 
     /// Issue 695, diff review: a kept record that cannot be read now is left in place for a later
