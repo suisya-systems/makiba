@@ -629,7 +629,7 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
     ),
     (
         "pending[].plain",
-        "the question in plain words in the person's language, null when not set",
+        "the question in plain words in the person's language, with `background` where the words hold one, null when not set",
     ),
     (
         "pending[].plain.fixed.case",

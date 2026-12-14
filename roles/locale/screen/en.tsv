@@ -90,6 +90,13 @@ answer.no	Answer no
 answer.discuss	Discuss it first
 answer.discussing	Discussing
 answer.discuss_input	Question {n}:
+# Issue 2148: the labels of an answer card; the screen puts the part where {text} stands.
+answer.card.recommend	Recommendation: {text}
+answer.card.if_yes	If yes: {text}
+answer.card.if_no	If no: {text}
+answer.card.background	Background: {text}
+answer.card.why	Why: {text}
+answer.card.more	Background and why
 hand.title	Merge on GitHub
 hand.no_test	It declares no acceptance test, so makiba cannot land it.
 hand.tests_edited	It edits existing tests, so makiba cannot land it.
