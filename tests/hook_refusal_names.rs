@@ -52,9 +52,15 @@ impl Place {
 
     /// The exit code and standard error of `makiba hook <args>` on `stdin`.
     fn run(&self, args: &[&str], stdin: &[u8]) -> (i32, String) {
+        self.run_with(args, stdin, &[])
+    }
+
+    /// [`Place::run`] with `env` added to the hook's environment.
+    fn run_with(&self, args: &[&str], stdin: &[u8], env: &[(&str, &Path)]) -> (i32, String) {
         let mut child = Command::new(env!("CARGO_BIN_EXE_makiba"))
             .arg("hook")
             .args(args)
+            .envs(env.iter().copied())
             .env("HOME", &self.home)
             .env("MAKIBA_WORKERS_DIR", &self.workers)
             .env("MAKIBA_DOCS_DIR", self.home.join("docs"))
@@ -62,6 +68,7 @@ impl Place {
             // The place lies in the temporary folder, which the secretary's boundary lets through.
             .env_remove("TMPDIR")
             .env_remove("MAKIBA_SECRETARY_MEMORY")
+            .env_remove("MAKIBA_TRACKED")
             .current_dir(&self.worktree)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -104,6 +111,49 @@ fn refusing_hooks(p: &Place) -> BTreeSet<String> {
         .filter(|n| cfg!(target_os = "linux") || *n != "prepare-commit-msg")
         .map(str::to_string)
         .collect()
+}
+
+/// The answer of `hook tracked-files` after the Bash call `command`, which changed the tracked
+/// `a.txt` of a run repository of its own (its git folder outside the worktree, as makibad makes
+/// it); the call's pre-hook must pass.
+fn tracked_files_refusal(p: &Place, command: &str) -> (i32, String) {
+    let tree = p.home.join("run-tree");
+    let gitdir = p.home.join("run-git");
+    std::fs::create_dir_all(&tree).unwrap();
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@e"])
+            .args(args)
+            .env("HOME", &p.home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&tree)
+            .stdout(Stdio::null())
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "-q", "--separate-git-dir", gitdir.to_str().unwrap()]);
+    std::fs::write(tree.join("a.txt"), "a\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "a"]);
+    let dir = p.home.join("tracked");
+    let env = [
+        ("MAKIBA_TRACKED_DIR", dir.as_path()),
+        ("MAKIBA_RUN_GIT", gitdir.as_path()),
+        ("MAKIBA_RUN_TREE", tree.as_path()),
+    ];
+    let payload = |event: &str| {
+        json!({
+            "hook_event_name": event, "tool_name": "Bash", "tool_input": {"command": command},
+            "tool_use_id": "toolu_1", "cwd": tree, "session_id": "s",
+        })
+        .to_string()
+        .into_bytes()
+    };
+    let pre = p.run_with(&["tracked-files"], &payload("PreToolUse"), &env);
+    assert_eq!(pre.0, 0, "the pre-hook of {command:?}: {}", pre.1);
+    std::fs::write(tree.join("a.txt"), "b\n").unwrap();
+    p.run_with(&["tracked-files"], &payload("PostToolUse"), &env)
 }
 
 fn bash(command: &str) -> Vec<u8> {
@@ -332,6 +382,17 @@ fn each_hooks_refusal_names_the_hook_the_line_and_what_matched() {
         let args: Vec<&str> = std::iter::once(hook).chain(args.iter().copied()).collect();
         wrong.extend(check(hook, p.run(&args, b""), hook, "L-K12", "line 1"));
     }
+    // The check after a worker's call (Issue 2006): a Bash call that changed a file git tracks, in
+    // a run repository whose git folder is outside its worktree, as makibad makes it.
+    covered.insert("tracked-files".into());
+    let command = "echo b > a.txt";
+    wrong.extend(check(
+        "a Bash change of a tracked file",
+        tracked_files_refusal(&p, command),
+        "tracked-files",
+        "S-27",
+        command,
+    ));
     // git's flag hook, given an id it cannot read the argv of.
     if cfg!(target_os = "linux") {
         covered.insert("prepare-commit-msg".into());

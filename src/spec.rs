@@ -150,6 +150,8 @@ pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
     "hook_refused",
     "read_refused",
     "read_path_added",
+    "tracked_write_stopped",
+    "tracked_write_answered",
 ];
 
 /// The kinds of a message (`messages.kind`, spec section 5).
@@ -236,6 +238,7 @@ pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
     "review_kind",
     "review_rounds",
     "set_aside",
+    "stop_id",
     "stop_line",
     "subject",
     "tests",
@@ -328,6 +331,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.observed_at",
     "$.of",
     "$.ok",
+    "$.old",
     "$.outcome",
     "$.owner_lift",
     "$.pass_event",
@@ -382,6 +386,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.stay",
     "$.step",
     "$.stop_entry",
+    "$.stop_id",
     "$.successor_of",
     "$.suppressed",
     "$.task",

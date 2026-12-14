@@ -138,6 +138,9 @@ struct Before {
     /// or why they cannot be, which refuses the job. `None` only where no pass started the job
     /// (this module's own tests): nothing is known then.
     private: Option<std::result::Result<Vec<Known>, String>>,
+    /// Issue 2006: the ledger's heads of the task and its open stop entries, read when the job
+    /// starts (`tracked_files::push_refusal`).
+    tracked: super::tracked_files::Ledger,
 }
 
 /// Issue 1558: the run's current pull request as read when the job starts, with what the `pr`
@@ -289,6 +292,7 @@ impl Before {
             unjudged: Default::default(),
             // Set by the pass that starts the job (`Push::private_strings`).
             private: None,
+            tracked: super::tracked_files::Ledger::read(c, task)?,
         })
     }
 }
@@ -1243,6 +1247,8 @@ fn work(places: &Places, j: &Job) -> Outcome {
                 .ok()
                 .flatten()
                 .is_some_and(|(t, _)| t == sent);
+            // Issue 2006: the content leaving the run is content a file tool wrote, or trusted.
+            tracked_check(places, &repo, j, &base, &sent)?;
             push_head(&repo, &sent, &j.branch, &private)?;
             let check = j
                 .before
@@ -2404,6 +2410,30 @@ fn first_match(dir: &Path, objects: &str) -> std::result::Result<Option<Match>, 
     found
 }
 
+/// Issue 2006: `Err` with why `head` may not leave the run (`tracked_files::push_refusal`).
+fn tracked_check(
+    places: &Places,
+    repo: &Path,
+    j: &Job,
+    base: &str,
+    head: &str,
+) -> std::result::Result<(), String> {
+    let hooks = places.settings.with_file_name("git-hooks");
+    let why = super::tracked_files::push_refusal(
+        &hooks,
+        repo,
+        &j.task,
+        &j.branch,
+        base,
+        head,
+        &j.before.tracked,
+    )?;
+    match why {
+        None => Ok(()),
+        Some(why) => Err(format!("{why}; nothing was pushed")),
+    }
+}
+
 fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
     let branch = &j.branch;
     if base == branch {
@@ -2432,6 +2462,10 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
     let base_id = id(format!("refs/remotes/origin/{base}"))?;
     let old = id(own)?;
     let head = &judged_head(j, head, |judged| is_ancestor(dir, head, judged))?;
+    // Issue 2006: the worker's head is judged before makibad merges the base into it.
+    if let Some(places) = &j.before.local {
+        tracked_check(places, dir, j, &base_id, head)?;
+    }
     if !is_ancestor(dir, &old, head)? {
         // A restart after the merge was pushed and before it was recorded: origin holds the
         // worktree's head and the base, which the worktree does not (it is not written). For a
