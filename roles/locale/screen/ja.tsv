@@ -179,6 +179,7 @@ pr.merge.draft	ドラフト
 pr.order.issue	Issue #{n} の後
 pr.order.pr	プルリクエスト #{n} の後
 pr.hold.lift	解除まで保留中
+pr.hold.lift_reason	解除まで保留中: {x}
 pr.hold.pr	プルリクエスト #{n} のマージまで保留中
 pr.hold.issue	Issue #{n} のマージまで保留中
 pr.hold.answer	判断待ち {n} への回答のため保留中
