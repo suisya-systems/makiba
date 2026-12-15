@@ -28,7 +28,9 @@ CREATE INDEX idx_ranges_project ON ranges(project_id, status);
 CREATE TABLE range_candidates (
   range_id      INTEGER NOT NULL REFERENCES ranges(id) ON DELETE CASCADE,
   read_id       INTEGER NOT NULL,                 -- the range_read event of this read
-  position      INTEGER NOT NULL,                 -- the read's order: goal clause, then number
+  position      INTEGER NOT NULL,                 -- the read's order: the range's issues as named, then
+                                                  -- goal clause, then number (Issue 754); a triage
+                                                  -- lane: the clause's place in the ledger, then number
   issue         INTEGER NOT NULL,
   title         TEXT NOT NULL,
   body          TEXT NOT NULL,
