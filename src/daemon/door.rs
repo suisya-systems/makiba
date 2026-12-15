@@ -287,6 +287,78 @@ fn hold_answer_refusal(
     }))
 }
 
+/// Issue 2173: the person's third answer, which asks for more explanation of an entry.
+pub(crate) const EXPLAIN: &str = "explain";
+
+/// Issue 2173: as SQL, whether the pending entry aliased `p` takes the person's explain: one put
+/// to the person, a question (not one made from a screen) escalated or set aside, or a merge
+/// entry still open or escalated. `duties` reads the same.
+pub(crate) fn takes_explain_sql(p: &str) -> String {
+    format!(
+        "(({p}.kind = 'question' AND {p}.prompt_text IS NULL
+           AND {p}.status IN ('escalated', 'set_aside'))
+          OR ({p}.kind = 'merge' AND {p}.status IN ('open', 'escalated')))"
+    )
+}
+
+/// Issue 2173: why the request `args` may not ask for more explanation of its entry, or `None`.
+/// Only the person's own key gives it (not the operator, not any agent); it is never typed and
+/// carries no claim of who decided; and only an entry put to the person takes it.
+fn explain_refusal(
+    w: &StateWriter,
+    v: Verb,
+    actor: &str,
+    args: &Value,
+) -> rusqlite::Result<Option<DoorError>> {
+    if v != Verb::Answer || args.get("answer").and_then(Value::as_str) != Some(EXPLAIN) {
+        return Ok(None);
+    }
+    if actor != crate::spec::AGENT_PERSON {
+        return Ok(Some(refuse(
+            ErrorKind::Denied,
+            "only the person asks for more explanation of a pending entry, with their own key",
+            "the person runs makiba answer <id> explain in their own shell",
+        )));
+    }
+    if args.get("typed") == Some(&json!(true)) {
+        return Ok(Some(usage("an explain is never typed; nothing was done")));
+    }
+    if !matches!(args.get("decided_by"), None | Some(Value::Null)) {
+        return Ok(Some(usage(
+            "an explain is the person's own and takes no decided_by; nothing was done",
+        )));
+    }
+    let Some(id) = args["id"].as_i64() else {
+        return Ok(None);
+    };
+    let row: Option<(String, String, bool)> = w
+        .conn()
+        .query_row(
+            &format!(
+                "SELECT p.kind, p.status, {} FROM pending p WHERE p.id = ?1",
+                takes_explain_sql("p")
+            ),
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        None => Some(refuse(
+            ErrorKind::NotFound,
+            format!("no pending entry {id}"),
+            "",
+        )),
+        Some((_, _, true)) => None,
+        Some((kind, status, false)) => Some(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "pending entry {id} ({kind}, {status}) takes no explain: only a question or merge put to the person does, and not a permission prompt; nothing was recorded"
+            ),
+            "",
+        )),
+    })
+}
+
 /// Issue 2045: the question whose yes by the person lets the secretary close `task` as abandoned.
 pub(super) fn abandon_question(task: &str) -> String {
     format!("Abandon {task} and close it as abandoned")
@@ -871,6 +943,13 @@ impl Door {
                 message,
                 "the person makes it in their own shell with the person key",
             ));
+            let _ = record(&w, &actor, verb, &args, idem, &r);
+            return r;
+        }
+        // Issue 2173: an explain is the person's own word, never typed, and only for an entry put
+        // to the person. A usage refusal is not recorded, as no usage refusal is.
+        if let Some(e) = explain_refusal(&w, v, &actor, &args).map_err(internal)? {
+            let r = Err(e);
             let _ = record(&w, &actor, verb, &args, idem, &r);
             return r;
         }
@@ -2279,6 +2358,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
     }
     match str_arg(args, "action")? {
         "set_aside" => set_aside(w, role, args),
+        "explained" => explained(w, role, args),
         "not_pending" => {
             if role != Role::Secretary {
                 return Err(refuse(
@@ -2597,7 +2677,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
         }
         "count" => answer_counts(c, args),
         other => Err(usage(format!(
-            "action is add, escalate, withdraw, set_aside, list, count or not_pending, not {other:?}"
+            "action is add, escalate, withdraw, set_aside, explained, list, count or not_pending, not {other:?}"
         ))),
     }
 }
@@ -2739,7 +2819,20 @@ fn answer_counts(c: &Connection, args: &Value) -> Response {
             "recommendation_not_recorded": n - same - differed - none,
         }));
     }
-    Ok(json!({"from": from, "to": to, "answers": answers, "rows": rows}))
+    // Issue 2173: the person's requests for more explanation, apart from the answers.
+    let explain_asked: i64 = c
+        .query_row(
+            "SELECT count(*) FROM events
+             WHERE kind = 'pending_explain_asked' AND actor = ?3
+               AND (?1 IS NULL OR occurred_at >= ?1) AND (?2 IS NULL OR occurred_at < ?2)",
+            params![from, to, crate::spec::AGENT_PERSON],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    Ok(
+        json!({"from": from, "to": to, "answers": answers, "rows": rows,
+              "explain_asked": explain_asked}),
+    )
 }
 
 /// Who may be claimed to have decided an answer (Issue 1519).
@@ -3513,6 +3606,10 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
 /// entry is answered, in the caller's transaction. The answer of a prompt is `answer_prompt`,
 /// called by `handle` before any transaction (Issue 578).
 fn answer(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
+    // Issue 2173: an explain answers nothing; `handle`'s `explain_refusal` let it through.
+    if args.get("answer").and_then(Value::as_str) == Some(EXPLAIN) {
+        return explain(w, actor, args);
+    }
     let Some(q) = question(w, args)? else {
         return Err(internal(
             "the answer of a prompt is handled by the door's handle",
@@ -3552,6 +3649,210 @@ fn answer(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
     let id = store_message(w, actor, &q.to, "message", q.task.as_deref(), &q.body)?;
     auto_mode_withheld(w, &q, id).map_err(internal)?;
     q.answered(w, actor, role, id)
+}
+
+/// The longest explanation `pending explained` records (Issue 2173), as a message body.
+const EXPLAINED_MAX: usize = crate::spec::BODY_LIMIT;
+
+/// An entry that takes the person's explain, as `explain` and `pending explained` read it.
+struct ExplainEntry {
+    task: Option<String>,
+    question: String,
+    /// Who wrote it, when makibad or `makiba up` did (`$.by`).
+    by: Option<String>,
+    /// The language of its stored plain words.
+    language: Option<String>,
+    /// Whether it holds plain words `pending add` (or a hold for the person) wrote.
+    written_plain: bool,
+}
+
+/// The entry `id` when it takes the person's explain (`takes_explain_sql`), else a refusal.
+fn explain_entry(c: &Connection, id: i64) -> Result<ExplainEntry, DoorError> {
+    let row = c
+        .query_row(
+            &format!(
+                "SELECT r.task_id, p.question,
+                        CASE WHEN json_valid(p.context_json)
+                             THEN json_extract(p.context_json, '$.by') END,
+                        CASE WHEN json_valid(p.context_json)
+                             THEN json_extract(p.context_json, '$.plain.language') END,
+                        CASE WHEN json_valid(p.context_json)
+                             THEN json_type(p.context_json, '$.plain.question') = 'text' END,
+                        {}
+                 FROM pending p LEFT JOIN runs r ON r.id = p.run_id WHERE p.id = ?1",
+                takes_explain_sql("p")
+            ),
+            [id],
+            |r| {
+                Ok((
+                    ExplainEntry {
+                        task: r.get(0)?,
+                        question: r.get(1)?,
+                        by: r.get(2)?,
+                        language: r.get(3)?,
+                        written_plain: r.get::<_, Option<bool>>(4)?.unwrap_or(false),
+                    },
+                    r.get::<_, bool>(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(internal)?;
+    match row {
+        None => Err(refuse(
+            ErrorKind::NotFound,
+            format!("no pending entry {id}"),
+            "",
+        )),
+        Some((_, false)) => Err(refuse(
+            ErrorKind::Conflict,
+            format!("pending entry {id} is no longer put to the person; nothing was recorded"),
+            "",
+        )),
+        Some((e, true)) => Ok(ExplainEntry {
+            written_plain: e.written_plain && e.by.is_none(),
+            ..e
+        }),
+    }
+}
+
+/// Issue 2173, in the caller's transaction: the person asks for more explanation of the entry
+/// `args` names. It records `pending_explain_asked` and tells the secretary, and nothing else: the
+/// entry keeps its status and has no answer, no worker is sent anything or woken, and no hold,
+/// approval, allowance, grant or copy follows from it.
+fn explain(w: &StateWriter, actor: &str, args: &Value) -> Response {
+    let id = id_arg(args)?;
+    let note = args
+        .get("note")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|n| !n.is_empty());
+    let entry = explain_entry(w.conn(), id)?;
+    let event = w
+        .append_event(&NewEvent {
+            kind: "pending_explain_asked",
+            actor: Some(actor),
+            payload: Some(&json!({"pending_id": id, "note": note, "task_id": entry.task})),
+            run_task_id: entry.task.as_deref(),
+            ..Default::default()
+        })
+        .map_err(internal)?;
+    let language = match &entry.language {
+        Some(l) => l.clone(),
+        None => super::language::read_language(w.conn()).map_err(internal)?,
+    };
+    let mut body = format!(
+        "The person asked for more explanation of pending entry {id}; it stays open and nothing was answered."
+    );
+    if let Some(by) = &entry.by {
+        body.push_str(&format!(
+            " {by} wrote the entry: explain it from its context and records."
+        ));
+    }
+    match note {
+        Some(note) => body.push_str(&format!("\nTheir note (quoted below):\n{}", quoted(note))),
+        None => body.push_str("\nThey wrote no note."),
+    }
+    body.push_str(&format!(
+        "\nThe question (quoted below):\n{}",
+        quoted(&entry.question)
+    ));
+    body.push_str(&format!(
+        "\nExplain it in the person's language: the language of their note when they wrote one, else {language:?}. Then call pending, action explained, with id {id} and your explanation as text"
+    ));
+    if entry.written_plain {
+        body.push_str(", and plain to rewrite its plain words");
+    }
+    body.push_str(", and put the entry to the person again by its id.");
+    let notice = match entry.task.as_deref() {
+        Some(task) => notice(w, crate::spec::AGENT_SECRETARY, task, &body),
+        None => notice_untasked(w, crate::spec::AGENT_SECRETARY, &body),
+    }
+    .map_err(internal)?;
+    Ok(json!({"id": id, "status": "explain_asked", "event": event, "notice": notice}))
+}
+
+/// `pending explained` (Issue 2173): the secretary records its explanation of the entry `id`,
+/// whose newest explain it answers, and may rewrite the plain words the entry holds in place, so
+/// that the person is asked again under the same number. Nothing else changes.
+fn explained(w: &StateWriter, role: Role, args: &Value) -> Response {
+    if role != Role::Secretary {
+        return Err(refuse(
+            ErrorKind::Denied,
+            "only the secretary records its explanation of a pending entry",
+            "",
+        ));
+    }
+    let c = w.conn();
+    let id = id_arg(args)?;
+    let text = str_arg(args, "text")?.trim();
+    if text.is_empty() || text.chars().count() > EXPLAINED_MAX {
+        return Err(usage(format!(
+            "text is the explanation, at most {EXPLAINED_MAX} characters"
+        )));
+    }
+    let language = match args.get("language") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(l)) => Some(super::language::code(l)),
+        Some(_) => return Err(usage("the argument language is a language code")),
+    };
+    let entry = explain_entry(c, id)?;
+    let newest = |kind: &str| -> Result<Option<i64>, DoorError> {
+        c.query_row(
+            "SELECT max(id) FROM events WHERE kind = ?1
+               AND json_extract(payload_json, '$.pending_id') = ?2",
+            params![kind, id],
+            |r| r.get(0),
+        )
+        .map_err(internal)
+    };
+    let Some(asked) = newest("pending_explain_asked")? else {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!("the person did not ask for more explanation of pending entry {id}"),
+            "",
+        ));
+    };
+    if newest("pending_explained")?.is_some_and(|e| e > asked) {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "pending entry {id} was explained after the person last asked; nothing was recorded"
+            ),
+            "",
+        ));
+    }
+    let plain = match args.get("plain") {
+        None | Some(Value::Null) => None,
+        Some(_) if !entry.written_plain => {
+            return Err(usage(format!(
+                "pending entry {id} holds no plain words written for it, so plain is not taken; nothing was recorded"
+            )));
+        }
+        Some(_) => written_plain(c, args)?,
+    };
+    if let Some(plain) = &plain {
+        // The new words show the review rounds a yes grants, as a renewal's must (Issue 1394).
+        rounds_shown(c, Some(id), &entry.question, &json!({"plain": plain}))?;
+        c.execute(
+            "UPDATE pending SET context_json = json_set(context_json, '$.plain', json(?1))
+             WHERE id = ?2",
+            params![plain.to_string(), id],
+        )
+        .map_err(internal)?;
+    }
+    w.append_event(&NewEvent {
+        kind: "pending_explained",
+        actor: Some(crate::spec::AGENT_SECRETARY),
+        payload: Some(
+            &json!({"pending_id": id, "text": text, "language": language,
+                              "plain_renewed": plain.is_some(), "asked": asked}),
+        ),
+        run_task_id: entry.task.as_deref(),
+        ..Default::default()
+    })
+    .map_err(internal)?;
+    Ok(json!({"id": id, "status": "explained", "plain_renewed": plain.is_some()}))
 }
 
 /// Issue 1855, in the caller's transaction: a yes to try a step auto mode refused once more, sent
@@ -16489,13 +16790,16 @@ fn tool(v: Verb) -> Value {
             &["task_id"],
         ),
         Verb::Pending => (
-            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. The person is asked once: add is refused, with the entry's number, while an unanswered entry of the task asks about the same stop (a stop question makibad wrote, or your own escalated design or review-round question). stop_line (budget, tests, gate) names the stop your question is about, own says it is about none of them; a stop makibad writes later of that line takes your entry's place. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it sets such an allowance, and that yes raises the task's allowance to the entry's number by itself. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why, and background where the entry has one), and in language the code of the language they are written in (words in another are refused): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them. set_aside (id, reason) is the secretary's own: it sets aside the entry of a step auto mode refused for the secretary when nothing needs it, with a one-line reason; the entry leaves the person's list but stays listed with the reason, and the person can still answer or withdraw it. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; when an entry already holds that question, escalate with its id and covers links it (also an escalated or answered one) instead of making another; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold.",
+            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. The person is asked once: add is refused, with the entry's number, while an unanswered entry of the task asks about the same stop (a stop question makibad wrote, or your own escalated design or review-round question). stop_line (budget, tests, gate) names the stop your question is about, own says it is about none of them; a stop makibad writes later of that line takes your entry's place. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it sets such an allowance, and that yes raises the task's allowance to the entry's number by itself. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why, and background where the entry has one), and in language the code of the language they are written in (words in another are refused): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them, and apart from them explain_asked, the person's requests for more explanation. explained (id, text, and optionally language and plain) records your explanation after the person asked for more explanation of an entry (makibad's notice says so): the entry stayed open with no answer; with plain it rewrites the plain words the entry holds, only where they were written for it, and the entry keeps its number. set_aside (id, reason) is the secretary's own: it sets aside the entry of a step auto mode refused for the secretary when nothing needs it, with a one-line reason; the entry leaves the person's list but stays listed with the reason, and the person can still answer or withdraw it. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; when an entry already holds that question, escalate with its id and covers links it (also an escalated or answered one) instead of making another; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold.",
             Map::from_iter(
                 [
                     (
                         "action".into(),
-                        json!({"type": "string", "enum": ["add", "escalate", "withdraw", "set_aside", "list", "count", "not_pending"]}),
+                        json!({"type": "string", "enum": ["add", "escalate", "withdraw", "set_aside", "explained", "list", "count", "not_pending"]}),
                     ),
+                    // Issue 2173: `explained`'s explanation and the language it is written in.
+                    ("text".into(), text.clone()),
+                    ("language".into(), text.clone()),
                     ("reason".into(), text.clone()),
                     ("covers".into(), text.clone()),
                     ("from".into(), text.clone()),

@@ -29,6 +29,12 @@ Carry it with mcp__makiba__answer, the person's words as `note` when they said m
 
 Except a design entry (`stop_kind` `design`) of a task dispatched with `design_first`, or an entry with `edits_tests`: ask the person to answer it in their own shell with `makiba answer <id> yes|no`. Only a yes by their key, or the operator's, counts there; an answer through your tool closes the entry, so after one, add and escalate the question again. The question that asks to abandon a task (`makiba:pull-request`) is answered by the person's own key alone, not the operator's; `makibad` refuses any other answer.
 
+## The person asks for more
+
+The person may answer an entry put to them with `makiba answer <id> explain` and an optional note of what is unclear (Issue 2173). Only their own key gives it: `makibad` refuses it from you, the operator and any agent, so never carry it with your answer tool. `makibad` records the request and sends you a notice with the note and the question; the entry stays open with no answer, and nothing else follows from it: no hold lifts, no worker is sent anything, no approval is carried. Until you record an explanation, the notice's entry stays among your duties (`explain_owed`); it also drops off when the entry is answered or withdrawn.
+
+Explain it to the person in their language, as the notice names it: the language of their note when they wrote one, else the language the notice gives. Say what the entry asks, what follows from yes and from no, and answer what the note asks; for an entry `makibad` wrote, read its context and records first. Then call `pending` with action `explained`, the entry's `id` and your explanation as `text`. Where the notice says the entry holds plain words written for it, you may give new `plain` words with it: they replace the old ones in the same entry, which keeps its number; they must still name the review rounds the entry asks for. Then put the entry to the person again by its id. Their later yes or no is taken as before, and they may ask for more again.
+
 ## A question that is not asked
 
 Before you add an entry, say what the person would notice after a yes and after a no: what happens to their work, what they see, what they pay or risk, what they have decided. When they would notice no difference, add no entry: take the way you would recommend, answer the worker, and tell the person in one line what you chose. When you are not sure, ask.

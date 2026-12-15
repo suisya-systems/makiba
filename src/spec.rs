@@ -155,6 +155,8 @@ pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
     "transfer_asked",
     "file_transferred",
     "triage_lane_held",
+    "pending_explain_asked",
+    "pending_explained",
 ];
 
 /// The kinds of a message (`messages.kind`, spec section 5).
@@ -1538,7 +1540,7 @@ pub const VERBS: &[VerbSpec] = &[
         verb: Verb::Answer,
         // Issue 1764: the empty form is the person's walk over what waits; the door never sees it.
         forms: &[
-            "<pending id> yes|no [--note <t>] [--typed] [--decided-by <who>]",
+            "<pending id> yes|no|explain [--note <t>] [--typed] [--decided-by <who>]",
             "",
         ],
         roles: ONLY_SECRETARY,

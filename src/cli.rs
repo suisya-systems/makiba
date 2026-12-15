@@ -581,11 +581,13 @@ pub enum Command {
         #[arg(long)]
         to: Option<String>,
     },
-    /// Answer a pending entry yes or no. With no arguments (Issue 1764): list what waits for the
-    /// person and go through it, answering or approving each in turn.
+    /// Answer a pending entry yes or no, or ask for more explanation of it with explain (Issue
+    /// 2173: the entry stays open and the secretary explains it; --note says what is unclear).
+    /// With no arguments (Issue 1764): list what waits for the person and go through it,
+    /// answering or approving each in turn.
     Answer {
         pending_id: Option<i64>,
-        #[arg(value_parser = ["yes", "no"])]
+        #[arg(value_parser = ["yes", "no", "explain"])]
         answer: Option<String>,
         #[arg(long)]
         note: Option<String>,
@@ -1082,7 +1084,7 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
             // Issue 1764: with no arguments it is the person's walk, which runs locally.
             let (Some(pending_id), Some(answer)) = (pending_id, answer) else {
                 return Err(
-                    "answer names a pending id and yes or no; with no arguments at all it lists what waits"
+                    "answer names a pending id and yes, no or explain; with no arguments at all it lists what waits"
                         .into(),
                 );
             };
