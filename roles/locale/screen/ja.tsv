@@ -416,7 +416,7 @@ own.shell_step.question	秘書との会話ではなく、ご自身のシェル�
 own.shell_step.if_yes	makibad が完了を確認すると、この一覧から外し、秘書に知らせます。
 own.shell_step.if_no	完了するか秘書が取り下げるまで、一覧に残ります。代わりに実行されることはありません。
 own.shell_step.recommend	都合のよいときに実行してください。
-own.shell_step.why	秘書の理由: {why}
+own.shell_step.why	{why}
 setup.approve	このリポジトリを承認
 setup.owner	窓口は {x} のすべてのリポジトリを登録して取得できるようになります
 setup.host.npm	{path} がここからパッケージを取得します({n}件)
