@@ -63,6 +63,8 @@ fn a_candidate_carries_its_judgment_and_the_secretary_audits_the_skills() {
         "Unknown use alone retires nothing",
         "`retire`:",
         "`merge into <skill>`:",
+        "one is kept as the destination",
+        "a destination is itself never to retire or to merge",
         "`keep`: neither",
         "Each judgment carries its reason on one line",
         "the skills to retire, then those to merge, each with its reason",
