@@ -60,6 +60,8 @@ fn a_candidate_carries_its_judgment_and_the_secretary_audits_the_skills() {
         "its latest line `landed: skill, <owner>/<name>#<n>, <date>` for that repository",
         "the curator's report gives counts over all time, not since a landing",
         "keep those dated after the landing",
+        "Keep only the records of that repository: those whose `Issue:` line names `<owner>/<name>`",
+        "another repository's records say nothing of this one's skill",
         "the use is unknown, not none",
         "Unknown use alone retires nothing",
         "`retire`:",
