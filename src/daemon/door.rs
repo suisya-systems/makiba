@@ -5808,7 +5808,7 @@ fn report_saving(
     }
     // A code task's done report carries the state of its review, recorded by the door (Issue 135).
     let review = if state == "done" && role == Role::Worker {
-        last_review_clear(w, actor)?;
+        last_review_clear(w, actor, task, text)?;
         review_state(w, actor, task)?
     } else {
         None
@@ -15449,21 +15449,34 @@ fn review_allowance(w: &StateWriter, actor: &str, args: &Value) -> Response {
     }))
 }
 
-/// `report done` is refused while the worker's last diff review found a blocker (Issue 135).
-fn last_review_clear(w: &StateWriter, actor: &str) -> Result<(), DoorError> {
-    let blockers: Option<i64> = w
+/// `report done` is refused while the worker's last diff review found a blocker (Issue 135),
+/// unless that review read a head no longer on the branch (Issue 2171).
+fn last_review_clear(
+    w: &StateWriter,
+    actor: &str,
+    task: &str,
+    text: &str,
+) -> Result<(), DoorError> {
+    let last: Option<(Option<i64>, Option<String>)> = w
         .conn()
         .query_row(
-            "SELECT json_extract(result_json, '$.result.findings.blocker') FROM commands
+            "SELECT json_extract(result_json, '$.result.findings.blocker'),
+                    json_extract(result_json, '$.result.head') FROM commands
              WHERE verb = 'review' AND actor = ?1 AND status = 'done'
                AND json_extract(result_json, '$.result.kind') = 'diff'
              ORDER BY id DESC LIMIT 1",
             [actor],
-            |r| r.get::<_, Option<i64>>(0),
+            |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<String>>(1)?)),
         )
         .optional()
-        .map_err(internal)?
-        .flatten();
+        .map_err(internal)?;
+    let (blockers, reviewed) = last.unwrap_or_default();
+    if let Some(reviewed) = reviewed
+        && blockers.is_some_and(|n| n > 0)
+        && reviewed_off_branch(w, task, text, &reviewed)
+    {
+        return Ok(());
+    }
     match blockers {
         Some(n) if n > 0 => Err(refuse(
             ErrorKind::Conflict,
@@ -15472,6 +15485,44 @@ fn last_review_clear(w: &StateWriter, actor: &str) -> Result<(), DoorError> {
         )),
         _ => Ok(()),
     }
+}
+
+/// Issue 2171: whether the commit `reviewed` is off the task's branch: an ancestor of neither the
+/// worktree's HEAD nor the head the report names. Only git's own "not an ancestor" (exit 1) counts
+/// as off; a run with no repository of its own, an unreadable HEAD or any other failure of git
+/// answers false, so the findings still refuse the report.
+fn reviewed_off_branch(w: &StateWriter, task: &str, text: &str, reviewed: &str) -> bool {
+    let full_id =
+        |s: &str| s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !full_id(reviewed) {
+        return false;
+    }
+    let Ok(run) = review_run(w, task) else {
+        return false;
+    };
+    let Some(state) = w.conn().path().and_then(|p| Path::new(p).parent()) else {
+        return false;
+    };
+    let gitdir = super::run_repo::dir(&super::prepare::Places::from_env(state).settings, task);
+    if run.kind != "code" || !super::run_repo::is_run(&gitdir, &run.workplace) {
+        return false;
+    }
+    let Some(head) = super::run_repo::commit(&gitdir, &run.workplace, "HEAD") else {
+        return false;
+    };
+    let mut tips = vec![head];
+    if let Some((named, _)) = reported_head(w, task, text)
+        && !tips.iter().any(|t| t == named)
+    {
+        tips.push(named.to_string());
+    }
+    tips.iter().all(|tip| {
+        let mut c = super::run_repo::git(&gitdir, &run.workplace);
+        c.args(["merge-base", "--is-ancestor", reviewed, tip])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        matches!(c.status(), Ok(s) if s.code() == Some(1))
+    })
 }
 
 /// The review state of a code task's reported head: `passed`, `not-established`, `none` (no diff
