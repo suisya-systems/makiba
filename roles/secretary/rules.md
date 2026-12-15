@@ -33,6 +33,7 @@ When a tool fails because the dispatcher is not running, or a `watch` message co
 | A decision, a piece of work or a follow-up needs an issue | `makiba:issue` |
 | A project's goal ledger is missing, bad or to be changed (the `goal` tool), or Issues match no clause | `makiba:goal-setup` |
 | A done report has a lesson note or a `Lessons:` line that no `[makiba] saved` line names; the curator reports; skill candidates are pending | `makiba:curate` |
+| A repository holds 20 or more skills; you put a batch of 5 or more pending candidates; the person asks for an audit of the skills | `makiba:skill-audit` |
 | The person wants a scope of work to run without asking per task (a range); a range task reports, stops or lands | `makiba:conveyor` |
 | A failure touched a safety line or lost work | `makiba:issue` |
 

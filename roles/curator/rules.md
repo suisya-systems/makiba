@@ -69,12 +69,23 @@ A candidate gets one form, the first that fits:
 
 A note delivered through the index is no form. "One step up" is from a delivered note to a `role-item` or a `rule`, and from those to a `check`.
 
+## The eligibility judgment
+
+Every entry you append to `skill-candidates.md` carries the judgment that made it a candidate, with its reason, on one line `judgment: <reason>`. The reason gives, in this order:
+
+- the different Issues whose lesson notes name the pattern, by count and by Issue;
+- the trigger, in one sentence;
+- the form chosen, and for each form above it in the list why it does not fit (for the form `skill`, also why its steps are more than one rule or one role item);
+- that it is not held, or for a `repair:` or `narrow:` proposal the record that lifts or narrows the hold.
+
+You write it once, when you append the entry. The person's decision fills `reason`, never `judgment`, so the person reads why the pattern was proposed beside why they decided.
+
 ## One cycle
 
 1. Read what a cycle reads.
 2. Put each new lesson note you read into a curated note, naming its file in a `sources:` line even when it adds nothing: a new pattern gets a new note, a known one a new entry, or the one entry it extends edited in place. The same write puts a `judge:` line in that curated note, if it has none: it brings the pattern back if the cycle is ended before judging it.
-3. A pattern is a candidate when lesson notes from 3 or more different Issues name it (over every note its curated note names), its trigger fits in one sentence, one of the four forms fits it and it is not held. A pattern no form fits stays a delivered note; say so in your report. For each new candidate append an entry to `skill-candidates.md`, one line `<key>: <value>` each: `pattern`, `form`, `date`, `notes`, `when`, `skill` (a proposed name, for the form `skill`), `status: pending`, `decided`, `reason`.
-4. You never change an entry's `status`, `decided` or `reason`. A pattern has at most one open entry.
+3. A pattern is a candidate when lesson notes from 3 or more different Issues name it (over every note its curated note names), its trigger fits in one sentence, one of the four forms fits it and it is not held. A pattern no form fits stays a delivered note; say so in your report. For each new candidate append an entry to `skill-candidates.md`, one line `<key>: <value>` each: `pattern`, `form`, `date`, `notes`, `when`, `skill` (a proposed name, for the form `skill`), `judgment` (The eligibility judgment), `status: pending`, `decided`, `reason`.
+4. You never change an entry's `judgment`, `status`, `decided` or `reason`. A pattern has at most one open entry.
    - While its entry is `pending` or `deferred`, add the new notes at the end of its `notes` line, after `; added:` (written once), and change nothing else in it. A further proposal (a repair, a step up, a narrowing) waits: write `waiting: <repair, step-up or narrow>, <form>: <the records it rests on>` in the curated note. In the first cycle after the entry is decided, append it as a `pending` entry with those records and remove the line; if the decision already answers it (same form, its reason covers the same fact), only remove the line and say so in your report.
    - Once its entries are all decided (`approved`, `rejected`, `merged-into-<skill>`) they stay, and a new `pending` entry needs lesson notes from 3 or more different Issues, each saved after the `decided` date of the pattern's most recent decision; it lists only those notes.
    - **Evidence is used once.** A proposal lists the records it rests on in `notes`. Those before `; added:`, or all of the line when it has none, support no later proposal of the pattern, whatever became of the entry, except the one whose `waiting:` line names them; those after it still count.
