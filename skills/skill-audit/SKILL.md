@@ -1,6 +1,6 @@
 ---
 name: skill-audit
-description: Audit the skills of a repository: judge each skill under `skills/` as kept, to retire or to merge into another, with its reason, put the list to the person, and file what they approve as Issues. The audit itself changes no file.
+description: Audit the skills of a repository. Judge each skill under `skills/` as kept, to retire or to merge into another, with its reason, put the list to the person, and file what they approve as Issues. The audit itself changes no file.
 when_to_use: A repository holds 20 or more skills under `skills/`; you put a batch of 5 or more pending candidates to the person (`makiba:curate`); the person asks for an audit of the skills.
 ---
 
@@ -9,9 +9,9 @@ when_to_use: A repository holds 20 or more skills under `skills/`; you put a bat
 Skills are made from approved candidates and by hand, and nothing removes one by itself. When there are many, the audit finds those no work needs any more and those that say the same thing twice. You judge and list; the person decides; a worker makes the change.
 
 1. **The skills.** Name the repository as `<owner>/<name>`; never guess it, ask. Read each `skills/<skill>/SKILL.md` of its default branch with `gh`, never from a worker's worktree: its `name`, `description` and `when_to_use`, and its steps where two triggers look alike.
-2. **Their use.** For a skill made from a candidate, find the curated note of its pattern in the knowledge folder (its line `landed: skill, <owner>/<name>#<n>, <date>`) and the curator's last report: the counts of use (`used`, `not applicable`, `wrong`, by different Issues) and the recurrence after its landing. A skill with no `landed:` line was written by hand and has no counts: say so, and judge it by its trigger alone.
+2. **Their use.** For a skill made from a candidate, find the curated note of its pattern in the knowledge folder (its line `landed: skill, <owner>/<name>#<n>, <date>`). Count its use since that date yourself: the curator's report gives counts over all time, not since a landing. The use records are the files `<date>-lesson-use*.md` in `raw/` and `raw/archive/` of the knowledge folder, dated by their name; search them for the pattern's name (`grep -l`) and keep those dated after the landing. Count `used`, `not applicable` and `wrong` for the pattern by different Issues (a record without an `Issue:` line counts by its `Task:` line). No record since the landing is no evidence either way: the use is unknown, not none. A skill with no `landed:` line was written by hand and has no counts: say so, and judge it by its trigger alone.
 3. **The judgment.** Each skill gets one of:
-   - `retire`: since its landing, `not applicable` or `wrong` in 3 or more different Issues and `used` in none; or its curated note is `held:` by a check or a rule that does what the skill does; or its trigger or its steps name a verb, tool or file the repository no longer has.
+   - `retire`: use records since its landing give `not applicable` or `wrong` in 3 or more different Issues and `used` in none; or its curated note is `held:` by a check or a rule that does what the skill does; or its trigger or its steps name a verb, tool or file the repository no longer has. Unknown use alone retires nothing.
    - `merge into <skill>`: its trigger and another skill's describe the same situation in other words, or all of its steps are steps of the other.
    - `keep`: neither.
    Each judgment carries its reason on one line: the counts, the hold, the missing name, or the two triggers side by side.

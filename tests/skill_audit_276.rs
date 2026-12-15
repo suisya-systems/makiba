@@ -55,6 +55,10 @@ fn a_candidate_carries_its_judgment_and_the_secretary_audits_the_skills() {
         "name: skill-audit",
         "A repository holds 20 or more skills under `skills/`",
         "a batch of 5 or more pending candidates",
+        "the curator's report gives counts over all time, not since a landing",
+        "keep those dated after the landing",
+        "the use is unknown, not none",
+        "Unknown use alone retires nothing",
         "`retire`:",
         "`merge into <skill>`:",
         "`keep`: neither",
@@ -65,6 +69,28 @@ fn a_candidate_carries_its_judgment_and_the_secretary_audits_the_skills() {
     ] {
         assert!(audit.contains(part), "the skill-audit skill lacks {part:?}");
     }
+    // Its frontmatter is plain YAML scalars: a ": " inside a value would make the line a nested
+    // mapping, which YAML refuses, and the skill would not load.
+    let placed = std::fs::read_to_string(plugin_dir().join("skills/skill-audit/SKILL.md")).unwrap();
+    let front = placed
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---\n"))
+        .map(|(front, _)| front)
+        .expect("the skill-audit skill has no frontmatter");
+    for line in front.lines() {
+        let (key, value) = line
+            .split_once(": ")
+            .unwrap_or_else(|| panic!("frontmatter line without a key: {line:?}"));
+        assert!(
+            ["name", "description", "when_to_use"].contains(&key),
+            "unexpected frontmatter key {key:?}"
+        );
+        assert!(
+            !value.contains(": ") && !value.ends_with(':') && !value.contains(" #"),
+            "the frontmatter value of {key} is not a plain YAML scalar: {value:?}"
+        );
+    }
+
     let secretary = words(rules_path(Role::Secretary));
     assert!(
         secretary.contains(
