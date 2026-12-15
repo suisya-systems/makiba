@@ -136,6 +136,20 @@ fn hand_link(status: &Value, id: i64) -> Option<String> {
     Some(format!("https://github.com/{repo}/pull/{pr}"))
 }
 
+/// The `explain` object (Issue 2174) of the pending entry `id` in the read, when the entry takes
+/// the person's explain; null for an entry with the secretary and for what is not an entry.
+fn explain_of(status: &Value, id: i64, kind: Kind) -> Option<&Value> {
+    if kind == Kind::Range {
+        return None;
+    }
+    status["pending"]
+        .as_array()?
+        .iter()
+        .find(|p| p["id"].as_i64() == Some(id))
+        .map(|p| &p["explain"])
+        .filter(|e| e.is_object())
+}
+
 /// The Command clap parses from the person's own line `makiba <args>`.
 fn parsed(args: &[&str]) -> Option<Command> {
     Makiba::try_parse_from(std::iter::once("makiba").chain(args.iter().copied()))
@@ -186,15 +200,47 @@ pub fn walk(
             _ => {}
         }
         say(out, escape(&lines));
+        // Issue 2179: what was explained and what is still awaited, before the keys.
+        let explain = explain_of(status, w.id, w.kind);
+        if let Some(e) = explain {
+            if let Some(text) = e["explained"]["text"].as_str() {
+                let at = e["explained"]["at"].as_str().unwrap_or("-");
+                say(
+                    out,
+                    escape(&format!(
+                        "  {}\n",
+                        own.fill("explained", &[("at", at.into())])
+                    )),
+                );
+                for l in text.lines() {
+                    say(out, escape(&format!("    {l}\n")));
+                }
+            }
+            if e["waiting"] == true {
+                let at = e["asked"]["at"].as_str().unwrap_or("-");
+                say(
+                    out,
+                    escape(&format!(
+                        "  {}\n",
+                        own.fill("explain_waiting", &[("at", at.into())])
+                    )),
+                );
+            }
+        }
+        let more = if explain.is_some() {
+            format!("[e] {}  ", screen.get("answer.explain.control"))
+        } else {
+            String::new()
+        };
         let keys = match w.kind {
             Kind::Question => format!(
-                "[y] {}  [n] {}  {later}",
+                "[y] {}  [n] {}  {more}{later}",
                 screen.get("answer.yes"),
                 screen.get("answer.no")
             ),
-            Kind::Landing => format!("[y] {}  {later}", screen.get("merge.approve")),
+            Kind::Landing => format!("[y] {}  {more}{later}", screen.get("merge.approve")),
             Kind::Range => format!("[y] {}  {later}", screen.get("range.approve")),
-            Kind::Hand => format!("[Enter] {}  [q] {}", own.get("next"), own.get("quit")),
+            Kind::Hand => format!("{more}[Enter] {}  [q] {}", own.get("next"), own.get("quit")),
         };
         loop {
             say(out, format!("{keys}\n> "));
@@ -218,6 +264,21 @@ pub fn walk(
                     act(Command::Answer {
                         pending_id: Some(w.id),
                         answer: Some(if key == "y" { "yes" } else { "no" }.to_string()),
+                        note: (!note.is_empty()).then(|| note.to_string()),
+                        typed: false,
+                        decided_by: None,
+                    });
+                    break;
+                }
+                ("e", Kind::Question | Kind::Landing | Kind::Hand) if explain.is_some() => {
+                    say(out, format!("{}: ", screen.get("answer.confirm.note")));
+                    let Some(note) = read_line() else {
+                        return;
+                    };
+                    let note = note.trim();
+                    act(Command::Answer {
+                        pending_id: Some(w.id),
+                        answer: Some("explain".to_string()),
                         note: (!note.is_empty()).then(|| note.to_string()),
                         typed: false,
                         decided_by: None,

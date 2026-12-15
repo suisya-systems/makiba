@@ -7,4 +7,6 @@ later	later
 quit	quit
 next	next
 refused.person	makiba answer with no arguments runs only in your own shell, with your person key.
+explained	Explanation recorded {at}:
+explain_waiting	More explanation asked {at}; waiting for it.
 end	Done. What you left still waits; makiba status lists it.
