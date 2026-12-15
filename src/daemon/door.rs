@@ -6695,6 +6695,49 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
              merged run with a limit the person accepted closes with --limit",
         ));
     }
+    // Issue 2177: a pull request closed without a merge landed nothing of the task, so its close
+    // is no completion. A retry of a failed teardown keeps the outcome the first close recorded.
+    if !abandon && !closed && limit.is_none() {
+        let dropped: bool = w
+            .conn()
+            .query_row(
+                // The close of the run's current pull request, read from any run (Issue 491): not
+                // when it merged, nor when any run registered or reopened it after its newest close.
+                &format!(
+                    "SELECT ({own} OR EXISTS (SELECT 1 FROM events x
+                       WHERE x.kind = 'pr_closed' AND x.run_id != r.id
+                         AND lower(json_extract(x.payload_json, '$.repo'))
+                             = lower({repo})
+                         AND json_extract(x.payload_json, '$.pr') = {pr}))
+                       AND NOT EXISTS (SELECT 1 FROM events m WHERE m.kind = 'pr_merged'
+                         AND lower(json_extract(m.payload_json, '$.repo')) = lower({repo})
+                         AND json_extract(m.payload_json, '$.pr') = {pr})
+                       AND NOT EXISTS (SELECT 1 FROM events y
+                         WHERE y.kind IN ('pr_opened', 'fix_pushed', 'pr_reopened')
+                           AND lower(json_extract(y.payload_json, '$.repo')) = lower({repo})
+                           AND json_extract(y.payload_json, '$.pr') = {pr}
+                           AND y.id > coalesce((SELECT max(c.id) FROM events c
+                             WHERE c.kind = 'pr_closed'
+                               AND lower(json_extract(c.payload_json, '$.repo')) = lower({repo})
+                               AND json_extract(c.payload_json, '$.pr') = {pr}), 0))
+                     FROM runs r WHERE r.id = ?1",
+                    own = super::belt::pr_closed_sql("r"),
+                    repo = super::belt::current_pr_sql("r", "repo"),
+                    pr = super::belt::current_pr_sql("r", "pr"),
+                ),
+                [run],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if dropped {
+            return Err(refuse(
+                ErrorKind::Conflict,
+                format!("the pull request of task {task:?} was closed without a merge"),
+                "nothing of the task landed: close with --abandon and a --reason, or register the \
+                 pull request that replaces it",
+            ));
+        }
+    }
     if !abandon {
         unsaved_work(w, run)?;
     }
