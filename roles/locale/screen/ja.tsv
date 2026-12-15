@@ -94,7 +94,7 @@ answer.card.background	背景: {text}
 answer.card.why	理由: {text}
 answer.card.more	背景と理由
 answer.card.copy	コピー
-answer.card.after_entry	項目 {n} の後に行います
+answer.card.after_entry	「{n}」の後に行います
 hand.title	GitHub でマージ
 hand.no_test	受け入れテストの宣言がないため、makiba ではマージできません。
 hand.tests_edited	既存のテストを変更しているため、makiba ではマージできません。
@@ -416,7 +416,7 @@ own.shell_step.question	秘書との会話ではなく、ご自身のシェル�
 own.shell_step.if_yes	makibad が完了を確認すると、この一覧から外し、秘書に知らせます。
 own.shell_step.if_no	完了するか秘書が取り下げるまで、一覧に残ります。代わりに実行されることはありません。
 own.shell_step.recommend	都合のよいときに実行してください。
-own.shell_step.why	秘書の理由: {why}
+own.shell_step.why	{why}
 setup.approve	このリポジトリを承認
 setup.owner	窓口は {x} のすべてのリポジトリを登録して取得できるようになります
 setup.host.npm	{path} がここからパッケージを取得します({n}件)
