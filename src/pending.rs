@@ -74,7 +74,8 @@ impl PendingContext {
     ];
 
     /// What a transfer's entry asks to copy (Issue 2139): `task`, `name`, `size`, `sha256`,
-    /// `reason`, `launch`, `worktree`, as `daemon::transfer::ask` wrote them.
+    /// `reason`, `launch`, `worktree`, and since Issue 2187 `blob` (the git blob id the push then
+    /// lets through), as `daemon::transfer::ask` wrote them.
     pub fn transfer(&self) -> Option<&Value> {
         Some(&self.0["transfer"]).filter(|t| t.is_object())
     }
@@ -230,7 +231,7 @@ impl PendingContext {
             fixed["project"] = self.str("project")?.into();
         }
         // Issue 2139: what a transfer copies, and to which task.
-        if case == "transfer" {
+        if matches!(case, "transfer" | "transfer_push") {
             let t = self.transfer()?;
             fixed["task"] = serde_json::json!(t["task"].as_str()?);
             fixed["name"] = serde_json::json!(t["name"].as_str()?);
@@ -305,6 +306,17 @@ impl PendingContext {
             "tests" => "tests",
             "decision" if self.0["ahead_issue"].is_i64() => "ahead",
             // Issue 2139: a file the secretary asks makibad to copy into a run's kept folder.
+            // Issue 2187: one whose blob the entry keeps, which the push then sends; an entry
+            // asked before the blob was kept says only that the file is copied.
+            "transfer"
+                if self.transfer().is_some_and(|t| {
+                    t["blob"]
+                        .as_str()
+                        .is_some_and(|b| b.len() == 40 && b.bytes().all(|c| c.is_ascii_hexdigit()))
+                }) =>
+            {
+                "transfer_push"
+            }
             "transfer" => "transfer",
             // Issue 2185: files the push refused, which the secretary asks to let through.
             "admit" => "admit",

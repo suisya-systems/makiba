@@ -402,6 +402,11 @@ own.transfer.if_yes	makibad がタスク {task} のワークツリーの .makiba
 own.transfer.if_no	何もコピーしません。makibad が預かっていた写しも消します。
 own.transfer.recommend	推奨はありません。
 own.transfer.why	このファイルが何のためのものかは、秘書だけが知っています。
+own.transfer_push.question	秘書が、自分のフォルダにある {name}（{size} バイト）を、タスクのプッシュで送るために、タスク {task} の保管フォルダへコピーするよう makibad に求めています。コピーしますか?
+own.transfer_push.if_yes	makibad がタスク {task} のワークツリーの .makiba-keep/transferred/{name} にコピーし、作業者に知らせます。読み取りの一覧は変わりません。タスク {task} のプッシュは、これとまったく同じ内容のファイルを、作業者がどこに置いても送ります。1 バイトでも変わったファイルは拒まれます。
+own.transfer_push.if_no	何もコピーしません。makibad が預かっていた写しも消します。
+own.transfer_push.recommend	推奨はありません。
+own.transfer_push.why	このファイルが何のためのものかは、秘書だけが知っています。
 own.admit.question	ファイル用のツールで書かれていないため、プッシュがタスク {task} の {n} 個のファイルを拒みました（サイズと ID、秘書の理由は下にあります）。これらのファイルをこのままプッシュしますか?
 own.admit.if_yes	タスク {task} のプッシュで、これとまったく同じ内容のファイルを、どのパスに置かれていても送ります。作業者には、もう一度完了を報告するよう知らせます。1 バイトでも変わったファイルは、再び拒まれます。
 own.admit.if_no	何も記録しません。プッシュはこれらのファイルを拒み続けます。

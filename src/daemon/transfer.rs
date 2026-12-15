@@ -11,8 +11,9 @@
 //!   most `MAX_BYTES`, and no more than that is read even if it grows. Its bytes are staged in
 //!   `<state>/transfers/<entry>/<name>`, which no worker's settings reopen (the state folder lies
 //!   under the home folder they deny), and one pending entry is put to the person: an escalated
-//!   question, or a belt stop for a run of a range. The entry keeps the staged bytes' sha256, the
-//!   asked launch and its worktree (`transfer`), so the yes is to those bytes and that launch.
+//!   question, or a belt stop for a run of a range. The entry keeps the staged bytes' sha256 and
+//!   git blob id (Issue 2187), the asked launch and its worktree (`transfer`), so the yes is to
+//!   those bytes and that launch.
 //! - only the person answers it, never typed (the door's `transfer_refusal`);
 //! - `granted` (the person's yes, from the door's `answer`): the run is open and its newest launch
 //!   is still the one asked for; the staged bytes still have the kept sha256; they are written
@@ -21,7 +22,10 @@
 //!   failed write leaves nothing under either name and keeps the staged copy. A file already
 //!   there with the kept sha256 is a yes given again after a commit that failed: it is recorded,
 //!   nothing is copied. makibad tells the worker itself and wakes it if parked, since the answer of
-//!   a belt stop goes to the secretary.
+//!   a belt stop goes to the secretary, and a run in review is in use again. Issue 2187:
+//!   `file_transferred` records the entry's blob id, and the push then lets exactly those bytes
+//!   through for the task, at any path (`tracked_files::Ledger::approved`); an entry asked before
+//!   the blob was kept records none and approves nothing for the push.
 //! - `dropped`: a no, or a withdrawal, removes the staged copy.
 //!
 //! Known limits: the file is written inside the answer's transaction, so a commit that then fails
@@ -312,6 +316,8 @@ pub fn ask(
     }
     let size = bytes.len() as u64;
     let sha = sha256_hex(&bytes);
+    // Issue 2187: the push lets these bytes through on the yes, by their blob id.
+    let blob = crate::hooks::tracked_files::blob_id(&bytes);
     let project: String = w.conn().query_row(
         "SELECT coalesce(p.slug, '') FROM runs r LEFT JOIN projects p ON p.id = r.project_id
          WHERE r.task_id = ?1",
@@ -327,13 +333,13 @@ pub fn ask(
         "The secretary prepared the file for task {task} of project {project}. Its sandbox cannot write into a worker's worktree; makibad holds a copy of the file as it is now, and copies those bytes only on your yes."
     );
     let if_yes = format!(
-        "makibad copies it to {to} in task {task}'s worktree and tells the worker; no read list changes."
+        "makibad copies it to {to} in task {task}'s worktree and tells the worker; no read list changes. The push of task {task} then sends these exact bytes wherever the worker puts them; a changed byte is refused."
     );
     let if_no = "Nothing is copied, and makibad removes the copy it was holding.".to_string();
     let recommend = "None: makiba cannot tell whether the task needs the file.";
     let why = "Only the secretary knows what the file is for.";
     let object = json!({
-        "task": task, "name": name, "size": size, "sha256": sha, "reason": reason,
+        "task": task, "name": name, "size": size, "sha256": sha, "blob": blob, "reason": reason,
         "launch": launch, "worktree": worktree,
     });
     let id = match range {
@@ -397,6 +403,7 @@ pub fn ask(
         actor: Some("makibad"),
         payload: Some(&json!({
             "task_id": task, "pending_id": id, "name": name, "size": size, "sha256": sha,
+            "blob": blob,
         })),
         run_task_id: Some(task),
         ..Default::default()
@@ -593,12 +600,18 @@ pub fn granted(w: &StateWriter, id: i64) -> Result<std::result::Result<(), Strin
         Err(why) => return Ok(Err(why)),
     };
     let to = format!("{}/{FOLDER}/{name}", super::run_repo::KEEP);
+    // Issue 2187: the blob id the entry kept of the bytes it asked about (the bytes in place have
+    // its sha256), which the push then lets through; none for an entry asked before it was kept,
+    // whose words did not say the push sends them.
+    let blob = t["blob"]
+        .as_str()
+        .filter(|b| b.len() == 40 && b.bytes().all(|c| c.is_ascii_hexdigit()));
     w.append_event(&NewEvent {
         kind: "file_transferred",
         actor: Some("makibad"),
         payload: Some(&json!({
             "task_id": task, "pending_id": id, "name": name, "size": size, "sha256": sha,
-            "to": to, "recovered": placed == Placed::Recovered,
+            "blob": blob, "to": to, "recovered": placed == Placed::Recovered,
         })),
         run_task_id: Some(&task),
         ..Default::default()
@@ -606,14 +619,18 @@ pub fn granted(w: &StateWriter, id: i64) -> Result<std::result::Result<(), Strin
     // The staged copy is removed by `sweep`, once this record is committed.
     // Woken first, so that the wake names the transfer; the notice then waits in its box.
     super::park::unpark(w, &task, "transfer", json!(id))?;
+    let agent = crate::spec::worker_agent_id(&task);
     super::door::notice(
         w,
-        &crate::spec::worker_agent_id(&task),
+        &agent,
         &task,
         &format!(
             "makibad copied {name} ({size} bytes) to {to} in your worktree, on the person's yes to pending entry {id}."
         ),
     )?;
+    // Issue 2187: the work goes back to the worker: a run in review is in use again, also when
+    // the answer itself goes to the secretary (a belt stop of a range's task).
+    super::door::sent_back(w, &agent)?;
     Ok(Ok(()))
 }
 

@@ -404,6 +404,11 @@ own.transfer.if_yes	makibad copies it to .makiba-keep/transferred/{name} in task
 own.transfer.if_no	Nothing is copied, and makibad removes the copy it was holding.
 own.transfer.recommend	No recommendation.
 own.transfer.why	Only the secretary knows what the file is for.
+own.transfer_push.question	The secretary asks makibad to copy {name} ({size} bytes) from its folder into task {task}'s kept folder, for the task's push to send. Should it be copied?
+own.transfer_push.if_yes	makibad copies it to .makiba-keep/transferred/{name} in task {task}'s worktree and tells the worker. No read list changes. The push of task {task} then sends these exact bytes wherever the worker puts them; a changed byte is refused.
+own.transfer_push.if_no	Nothing is copied, and makibad removes the copy it was holding.
+own.transfer_push.recommend	No recommendation.
+own.transfer_push.why	Only the secretary knows what the file is for.
 own.admit.question	The push refused {n} files of task {task} because no file tool wrote them (each is shown below with its size and id, and the secretary's reason). Should the push send exactly these files?
 own.admit.if_yes	The push sends these exact bytes for task {task}, at any path, and the worker is told to report done again. A changed byte is refused again.
 own.admit.if_no	Nothing is recorded, and the push keeps refusing these files.
