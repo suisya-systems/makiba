@@ -7079,7 +7079,9 @@ fn limit_question(task: &str, finding: &str) -> String {
 /// own yes to `abandon_question` with `reason` as its `why` (the record an accepted limit is read
 /// from), else the refusal: an abandon that is not the person's own close needs it. It counts
 /// only as the newest answer to that question for the run (`newest_answered_sql`): the person's
-/// later no decides over it.
+/// later no decides over it. Issue 2201: the entry makibad made for a task's own stop (its
+/// `by` and `stop_line` say so) counts with any reason: its `why` is makibad's long text, and
+/// its `if_yes` promises the close.
 fn abandon_yes(
     w: &StateWriter,
     task: &str,
@@ -7097,11 +7099,21 @@ fn abandon_yes(
                     "SELECT EXISTS (SELECT 1 FROM pending
                        WHERE id = ?1 AND run_id = ?2 AND kind = 'question' AND status = 'answered'
                          AND answer = 'yes' AND answered_by = ?3 AND question = ?4
-                         AND json_extract(context_json, '$.why') = ?5 AND answered_at IS NOT NULL
+                         AND (json_extract(context_json, '$.why') = ?5
+                              OR (json_extract(context_json, '$.by') = 'makibad'
+                                  AND json_extract(context_json, '$.stop_line') = ?6))
+                         AND answered_at IS NOT NULL
                          AND id = {})",
                     newest_answered_sql("?2", "?4")
                 ),
-                params![id, run, crate::spec::AGENT_PERSON, question, reason],
+                params![
+                    id,
+                    run,
+                    crate::spec::AGENT_PERSON,
+                    question,
+                    reason,
+                    super::tracked_files::LINE
+                ],
                 |r| r.get(0),
             )
             .map_err(internal)?,
