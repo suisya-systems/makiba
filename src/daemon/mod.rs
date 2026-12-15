@@ -4,6 +4,7 @@
 //! every pass and the heartbeat, and a tick longer than `tick::SLOW_TICK` is said in one line and
 //! recorded as `tick_slow` (Issue 624).
 
+pub mod admit;
 pub mod ahead;
 pub mod anomalies;
 pub mod approval_key_log;

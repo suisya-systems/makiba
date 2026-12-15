@@ -30,7 +30,8 @@ const NOW_MS: i64 = 1_797_206_400_000;
 /// `src/daemon/door.rs` has two whose words are an agent's (`pending add` and a merge hold, which
 /// refuse to escalate without them), two of `makibad`'s own (`makiba up`, a merge), and the step
 /// for the person's own shell (Issue 2176), whose words are built from its parts.
-const INSERTS: [(&str, usize); 7] = [
+const INSERTS: [(&str, usize); 8] = [
+    ("daemon/admit.rs", 1),
     ("daemon/auto_refused.rs", 1),
     ("daemon/belt.rs", 2),
     ("daemon/door.rs", 5),
@@ -41,7 +42,8 @@ const INSERTS: [(&str, usize); 7] = [
 ];
 
 /// The lines of the stops (`belt::Stop`) each file writes, as its source names them.
-const STOP_LINES: [(&str, &str); 9] = [
+const STOP_LINES: [(&str, &str); 10] = [
+    ("daemon/admit.rs", "LINE"),
     ("daemon/ahead.rs", "\"decision\""),
     ("daemon/auto_refused.rs", "LINE"),
     ("daemon/belt.rs", "\"budget\""),
@@ -192,6 +194,19 @@ fn samples() -> Vec<(&'static str, &'static str, &'static str, Value)> {
                 "transfer",
                 "transfer:t:1",
                 json!({"transfer": {"task": "t", "name": "a.json", "size": 3}}),
+            ),
+        ),
+        // Issue 2185: files the push refused, which the secretary asks to let through.
+        (
+            "admit",
+            "question",
+            q,
+            stop(
+                "admit",
+                "admit:t:1",
+                json!({"admit": {"task": "t", "refusal": 1, "head": "h", "reason": "a reason",
+                                 "files": [{"path": "out/a.stl", "blob": "b", "size": 3,
+                                            "commit": "c"}]}}),
             ),
         ),
         (

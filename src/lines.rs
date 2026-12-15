@@ -1900,7 +1900,7 @@ pub const ENTRIES: &[Entry] = &[
     },
     Entry {
         id: S_27,
-        statement: "A worker changes a tracked file only with the Edit or Write tool, and never makes its keep folder where it is missing.",
+        statement: "A worker changes a tracked file only with the Edit or Write tool, and never makes its keep folder where it is missing; the push sends only content a file tool wrote, content already trusted, or bytes the person approved for the task.",
         holders: &[
             Holder::Hook("worker-boundary"),
             Holder::Settings {
@@ -1920,6 +1920,12 @@ pub const ENTRIES: &[Entry] = &[
             },
             Holder::Test {
                 file: "tests/tracked_files_after_2006.rs",
+                func: None,
+            },
+            // Issue 2185: the push records what it refused; only the person's own yes to the
+            // secretary's admit lets those blob ids through for the task.
+            Holder::Test {
+                file: "tests/push_admitted_files_2185.rs",
                 func: None,
             },
         ],

@@ -643,6 +643,13 @@ pub enum Command {
         #[arg(long)]
         reason: String,
     },
+    /// Ask the person to let the push send the files it refused for one task, by their bytes.
+    Admit {
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        reason: String,
+    },
     /// Store a handover without replacing the secretary: the one `makiba up` launches next
     /// resumes from it.
     Handover {
@@ -1109,6 +1116,7 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
             "transfer",
             json!({"task": task, "file": file, "reason": reason}),
         ),
+        Command::Admit { task, reason } => ("admit", json!({"task": task, "reason": reason})),
         Command::Push { task, head: None } => ("push", json!({"task": task})),
         Command::Push {
             task,
