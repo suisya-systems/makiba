@@ -252,6 +252,84 @@ impl Run {
         std::fs::write(&f, v.to_string()).unwrap();
     }
 
+    /// The records in `inflight/` and `done/`: each file with its JSON.
+    fn records(&self) -> Vec<(PathBuf, Value)> {
+        let mut out = Vec::new();
+        for sub in ["inflight", "done"] {
+            for f in std::fs::read_dir(self.dir.join(sub)).into_iter().flatten() {
+                let f = f.unwrap().path();
+                if f.extension().is_some_and(|x| x == "json") {
+                    let v = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+                    out.push((f, v));
+                }
+            }
+        }
+        out
+    }
+
+    /// Issue 2209: the records as the hook wrote them when the wall clock stepped back before the
+    /// call numbered `from`, far enough that every time of that call and the later ones reads
+    /// earlier than every time of the calls before it.
+    fn clock_back(&self, from: u64) {
+        let number = |v: &Value| -> u64 {
+            v["id"]
+                .as_str()
+                .and_then(|id| id.strip_prefix("toolu_"))
+                .and_then(|n| n.parse().ok())
+                .unwrap()
+        };
+        let times = |v: &Value| -> Vec<u64> {
+            ["at_ms", "posted_ms"]
+                .iter()
+                .filter_map(|k| v[*k].as_u64())
+                .collect()
+        };
+        let records = self.records();
+        let (later, earlier): (Vec<_>, Vec<_>) =
+            records.into_iter().partition(|(_, v)| number(v) >= from);
+        assert!(
+            !later.is_empty() && !earlier.is_empty(),
+            "calls on both sides of {from}"
+        );
+        let first = earlier.iter().flat_map(|(_, v)| times(v)).min().unwrap();
+        let last = later.iter().flat_map(|(_, v)| times(v)).max().unwrap();
+        let step = last - first + 1_000;
+        for (f, mut v) in later {
+            for k in ["at_ms", "posted_ms"] {
+                if let Some(t) = v[k].as_u64() {
+                    v[k] = json!(t - step);
+                }
+            }
+            std::fs::write(&f, v.to_string()).unwrap();
+        }
+        let records = self.records();
+        let latest_later = records
+            .iter()
+            .filter(|(_, v)| number(v) >= from)
+            .flat_map(|(_, v)| times(v))
+            .max();
+        let earliest_earlier = records
+            .iter()
+            .filter(|(_, v)| number(v) < from)
+            .flat_map(|(_, v)| times(v))
+            .min();
+        assert!(
+            latest_later < earliest_earlier,
+            "the times of call {from} on read before the earlier calls'"
+        );
+    }
+
+    /// Issue 2209: the records as a hook before the call counter wrote them: no `at_seq` and no
+    /// `posted_seq`.
+    fn as_older_binary(&self) {
+        for (f, mut v) in self.records() {
+            let o = v.as_object_mut().unwrap();
+            o.remove("at_seq");
+            o.remove("posted_seq");
+            std::fs::write(&f, v.to_string()).unwrap();
+        }
+    }
+
     /// The pre-hook of a harmless next call: where the held batch is judged.
     fn next_pre(&self) -> Out {
         let id = self.next_id();
@@ -519,6 +597,54 @@ fn a_rebuild_of_overlapping_files_only() {
     assert!(out.passed(), "the held batch is judged: {out:?}");
     r.no_stop();
     r.finish("README.md", "tests/t.py");
+}
+
+/// Issue 2209: the wall clock steps back between the rebuild and the change made again, so the
+/// rebuild's `git switch` reads as later than the Edit by its times. The held batch is judged in
+/// the order the calls ran, and no stop stands.
+#[test]
+fn a_rebuild_survives_a_step_back_of_the_clock() {
+    let repo = project("p9", &[("README.md", README)]);
+    let r = run(&repo, "t9");
+    r.edit("README.md", "readme\n", "readme branch\n");
+    r.bash("git add README.md");
+    r.bash("git commit -qm work");
+    main_moves(&repo, &[("README.md", Some("readme main\n"))]);
+    r.bash("git fetch -q origin");
+    let held = r.refused("git reset --hard origin/main");
+
+    let (_, listed) = r.rebuild();
+    assert_eq!(listed, ["README.md"]);
+    let after_rebuild = r.ids.load(Ordering::SeqCst);
+    r.edit("README.md", "readme main\n", "readme branch and main\n");
+    r.write("tests/t.py", "def test(): pass\n");
+    r.test_commit("README.md", "", "tests/t.py");
+
+    r.clock_back(after_rebuild);
+    r.age(&held);
+    let out = r.next_pre();
+    assert!(out.passed(), "the held batch is judged: {out:?}");
+    r.no_stop();
+    r.finish("README.md", "tests/t.py");
+}
+
+/// Issue 2209: records a hook before the call counter wrote are still read in their times'
+/// order: the Edit stays the last file-tool call of its path, and a Bash write after the git step
+/// is still undone.
+#[test]
+fn a_batch_of_an_older_binary_still_restores_a_bash_write() {
+    let repo = project("p10", &[("a.txt", "alpha\n")]);
+    let r = run(&repo, "t10");
+    let held = r.refused("git reset --hard origin/main");
+    r.edit("a.txt", "alpha", "alpha edited");
+    r.bash("git reset -q -- a.txt");
+    r.bash("printf 'alpha\\n' > a.txt");
+    r.as_older_binary();
+    r.age(&held);
+    let out = r.next_pre();
+    assert!(out.refused(), "{out:?}");
+    assert!(out.err.contains("a.txt"), "{}", out.err);
+    assert_eq!(r.read("a.txt"), "alpha edited\n");
 }
 
 /// The base renamed a file the branch changed: both names are listed and left out of the patch,
