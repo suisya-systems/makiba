@@ -502,7 +502,7 @@ fn the_count_splits_the_answers_of_a_period() {
             row(None, "operator", [1, 0, 1, 0, 0]),
             row(None, "person", [1, 1, 0, 0, 0]),
             row(None, "secretary", [1, 0, 0, 0, 1]),
-        ]})
+        ], "explain_asked": 0})
     );
     // One pair: each comparison with the recommendation, on its own day.
     let says = |rec: &str| json!({"decided_by": "person", "recommend_answer": rec});
