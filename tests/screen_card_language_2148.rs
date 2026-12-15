@@ -175,7 +175,7 @@ fn the_cards_labels_are_sent_in_the_models_language() {
                    "why": "\u{7406}\u{7531}: {text}",
                    "more": "\u{80cc}\u{666f}\u{3068}\u{7406}\u{7531}",
                    "copy": "\u{30b3}\u{30d4}\u{30fc}",
-                   "after_entry": "\u{9805}\u{76ee} {n} \u{306e}\u{5f8c}\u{306b}\u{884c}\u{3044}\u{307e}\u{3059}"}),
+                   "after_entry": "\u{300c}{n}\u{300d}\u{306e}\u{5f8c}\u{306b}\u{884c}\u{3044}\u{307e}\u{3059}"}),
         ),
     ] {
         let m = screen::model(&status, NOW_MS, &Words::new(lang));

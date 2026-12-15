@@ -32,7 +32,7 @@ fn the_copy_button_and_the_after_entry_line_have_japanese_words() {
     assert_eq!(w["copy"], json!("\u{30b3}\u{30d4}\u{30fc}"), "{w}");
     assert_eq!(
         w["after_entry"],
-        json!("\u{9805}\u{76ee} {n} \u{306e}\u{5f8c}\u{306b}\u{884c}\u{3044}\u{307e}\u{3059}"),
+        json!("\u{300c}{n}\u{300d}\u{306e}\u{5f8c}\u{306b}\u{884c}\u{3044}\u{307e}\u{3059}"),
         "{w}"
     );
 }
