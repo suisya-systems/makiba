@@ -1,7 +1,9 @@
 //! Issue 701: the acts of `makiba approval-key --make` that were recorded only in
 //! `approval-key.log` beside the ledger (the ledger could not be written then) are taken into the
 //! ledger at makibad's start, and by `makiba up` beside a running makibad (Issue 1034), each as an
-//! `approval_key_made` event with `from_log` {file, line}.
+//! `approval_key_made` event with `from_log` {file, line}. Issue 1051: the secretary is told of
+//! each, in the same transaction, with the notice `approval-key --make` itself sends (Issue 702),
+//! so what the secretary learns does not depend on where the act was first recorded.
 //! The file is only read: it keeps its lines, and a line whose exact text an event already holds
 //! is not taken again.
 
@@ -11,6 +13,23 @@ use std::path::Path;
 
 /// The file beside the ledger that `approval-key --make` appends to.
 pub const LOG: &str = "approval-key.log";
+
+/// The notice to the secretary of the key `approval-key --make` made at `path`, recorded as event
+/// `id` with `payload` (Issue 702): its path and its line for `.github/acceptance-approvers`, or
+/// why that line could not be read.
+pub(crate) fn made_notice(path: &str, id: i64, payload: &Value) -> String {
+    let line = match payload["public"].as_str() {
+        Some(line) => format!("Its line for .github/acceptance-approvers: {line}"),
+        None => format!(
+            "Its line for .github/acceptance-approvers could not be read: {}",
+            payload["public_error"].as_str().unwrap_or("-")
+        ),
+    };
+    format!(
+        "The person made the approval key at {path} with makiba approval-key --make (event {id}, \
+         approval_key_made). {line}"
+    )
+}
 
 /// Take every complete line of `<dir>/approval-key.log` that no `approval_key_made` event holds
 /// into the ledger, in one transaction. The number taken; no file is 0. A link at the file's
@@ -67,12 +86,14 @@ pub fn take_in(w: &StateWriter, dir: &Path) -> Result<usize, String> {
                 _ => json!({}),
             };
             payload["from_log"] = json!({"file": file, "line": line});
-            w.append_event(&NewEvent {
+            let id = w.append_event(&NewEvent {
                 kind: "approval_key_made",
                 actor: Some("person"),
                 payload: Some(&payload),
                 ..Default::default()
             })?;
+            let path = payload["path"].as_str().unwrap_or("-");
+            crate::daemon::door::person_act(w, None, &made_notice(path, id, &payload))?;
             taken.insert((*line).to_string());
             n += 1;
         }
