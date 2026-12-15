@@ -65,12 +65,24 @@ impl Run {
 
     /// The tracked-files hook on one event of the call `id`: its exit code and standard error.
     fn hook(&self, event: &str, tool: &str, input: &Value, id: &str) -> (i32, String) {
+        self.run_hook("tracked-files", event, tool, input, id)
+    }
+
+    /// The built `makiba hook <name>` on one event of the call `id`, with the run's variables.
+    fn run_hook(
+        &self,
+        name: &str,
+        event: &str,
+        tool: &str,
+        input: &Value,
+        id: &str,
+    ) -> (i32, String) {
         let payload = json!({
             "hook_event_name": event, "tool_name": tool, "tool_input": input,
             "tool_use_id": id, "cwd": self.tree, "session_id": "s",
         });
         let mut child = Command::new(env!("CARGO_BIN_EXE_makiba"))
-            .args(["hook", "tracked-files"])
+            .args(["hook", name])
             .env("MAKIBA_TRACKED_DIR", &self.dir)
             .env("MAKIBA_RUN_GIT", &self.gitdir)
             .env("MAKIBA_RUN_TREE", &self.tree)
@@ -120,6 +132,126 @@ impl Run {
     fn read(&self) -> String {
         std::fs::read_to_string(self.tree.join("a.txt")).unwrap()
     }
+
+    /// The record of the call `id` made older than the stale limit.
+    fn age(&self, id: &str) {
+        let f = self.dir.join("inflight").join(format!("{id}.json"));
+        let mut v: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+        v["at_ms"] = json!(v["at_ms"].as_u64().unwrap() - 120_000);
+        std::fs::write(&f, v.to_string()).unwrap();
+    }
+
+    /// The pre-hook of a harmless next call, where a held batch is judged.
+    fn next(&self) -> (i32, String) {
+        self.hook(
+            "PreToolUse",
+            "Bash",
+            &json!({"command": "git status"}),
+            "toolu_next",
+        )
+    }
+
+    /// An Edit of a.txt from `old` to `new`, whole.
+    fn edit(&self, old: &str, new: &str) {
+        let edit = json!({"file_path": self.tree.join("a.txt"), "old_string": old,
+                          "new_string": new});
+        self.passes("PreToolUse", "Edit", &edit, "toolu_edit");
+        let text = self.read().replacen(old, new, 1);
+        std::fs::write(self.tree.join("a.txt"), text).unwrap();
+        self.passes("PostToolUse", "Edit", &edit, "toolu_edit");
+    }
+
+    /// A whole Bash call of `command`, run in the worktree.
+    fn bash(&self, command: &str, id: &str) {
+        let input = json!({"command": command});
+        self.passes("PreToolUse", "Bash", &input, id);
+        self.sh(command);
+        self.passes("PostToolUse", "Bash", &input, id);
+    }
+}
+
+/// Diff review round 2: a call that started before the git step and has not posted, with no mark
+/// that a hook refused it, may still be running and writing; the git step is not credited.
+#[test]
+fn an_unfinished_call_from_before_the_git_step_is_not_credited() {
+    let r = Run::new();
+    // A call still running: its pre-hook ran, it is not marked refused, and it has not posted.
+    let running = json!({"command": "sleep 600"});
+    r.passes("PreToolUse", "Bash", &running, "toolu_running");
+    r.edit("alpha", "alpha edited");
+    // The running call writes HEAD's bytes while the git step runs.
+    let reset = json!({"command": "git reset -q -- a.txt"});
+    r.passes("PreToolUse", "Bash", &reset, "toolu_reset");
+    std::fs::write(r.tree.join("a.txt"), "alpha\n").unwrap();
+    r.sh("git reset -q -- a.txt");
+    r.passes("PostToolUse", "Bash", &reset, "toolu_reset");
+    r.age("toolu_running");
+    let (code, err) = r.next();
+    assert_eq!(code, 2, "the write is refused: {err}");
+    assert!(err.contains("a.txt"), "{err}");
+    assert_eq!(r.read(), "alpha edited\n", "the Edit's bytes are put back");
+}
+
+/// A call another hook refused is marked by that hook's refusal, and its record is then no call
+/// that may have written: a git step after it is credited, and the batch it held ends with no
+/// refusal.
+#[test]
+fn a_call_a_hook_refused_is_marked_and_not_counted() {
+    let r = Run::new();
+    std::fs::write(
+        r.tree.join(".makiba-keep/p.patch"),
+        "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-alpha\n+alpha edited\n",
+    )
+    .unwrap();
+    let refused = json!({"command": "git reset --hard origin/main"});
+    let (code, _) = r.run_hook(
+        "deny-dangerous-git",
+        "PreToolUse",
+        "Bash",
+        &refused,
+        "toolu_refused",
+    );
+    assert_eq!(code, 2, "deny-dangerous-git refuses the call");
+    assert!(
+        r.dir.join("refused/toolu_refused").exists(),
+        "the refusal marks the call"
+    );
+    r.passes("PreToolUse", "Bash", &refused, "toolu_refused");
+    r.edit("alpha", "alpha edited");
+    r.bash("git apply -R .makiba-keep/p.patch", "toolu_apply");
+    assert_eq!(r.read(), "alpha\n");
+    r.age("toolu_refused");
+    let (code, err) = r.next();
+    assert_eq!(code, 0, "the held batch passes: {err}");
+    assert_eq!(r.read(), "alpha\n");
+}
+
+/// A call auto mode refused is marked by the worker's PermissionDenied hook.
+#[test]
+fn a_call_auto_mode_refused_is_marked() {
+    let r = Run::new();
+    let (code, _) = r.run_hook(
+        "auto-refused",
+        "PermissionDenied",
+        "Bash",
+        &json!({"command": "git status"}),
+        "toolu_auto",
+    );
+    assert_eq!(code, 0);
+    assert!(r.dir.join("refused/toolu_auto").exists());
+}
+
+/// A refusal after a call ran (a post-hook's) marks nothing: the call did run.
+#[test]
+fn a_refusal_after_the_call_marks_nothing() {
+    let r = Run::new();
+    let write = json!({"command": "printf 'x\\n' > a.txt"});
+    r.passes("PreToolUse", "Bash", &write, "toolu_write");
+    r.sh("printf 'x\\n' > a.txt");
+    let (code, _) = r.hook("PostToolUse", "Bash", &write, "toolu_write");
+    assert_eq!(code, 2, "the write is refused");
+    assert!(!r.dir.join("refused/toolu_write").exists());
+    assert_eq!(r.read(), "alpha\n");
 }
 
 #[test]

@@ -1537,6 +1537,35 @@ fn busy(dir: &Path) -> bool {
     read_recs(dir, INFLIGHT).iter().any(|r| !r.b("stale"))
 }
 
+/// Issue 2200: the folder of the marks of calls a hook or auto mode refused before they ran.
+pub const REFUSED: &str = "refused";
+
+/// Issue 2200: marks the call `id` as refused before it ran, in the tracked-files folder of the
+/// run whose launch names one; nothing when none is named. A mark is never a grant: it only says
+/// that the call's record stands for nothing that ran, so that judging does not take it for a
+/// call that may have written beside a git step. The record still holds judging until it is
+/// stale, as before.
+pub fn mark_refused(id: &str) {
+    if id.is_empty() || std::env::var("MAKIBA_TRACKED").is_ok_and(|v| v == "off") {
+        return;
+    }
+    let Some(dir) = std::env::var_os("MAKIBA_TRACKED_DIR")
+        .map(PathBuf::from)
+        .filter(|d| d.is_absolute())
+    else {
+        return;
+    };
+    let marks = dir.join(REFUSED);
+    if std::fs::create_dir_all(&marks).is_ok() {
+        let _ = std::fs::write(marks.join(rec_name(id)), b"");
+    }
+}
+
+/// Whether the call whose record is `name` was marked refused.
+fn refused(dir: &Path, name: &str) -> bool {
+    dir.join(REFUSED).join(name).exists()
+}
+
 /// Records of another generation are of a state the no answer removed: discarded.
 fn discard_other_generations(dir: &Path, generation: &str) {
     for sub in [INFLIGHT, DONE] {
@@ -1691,9 +1720,8 @@ fn git_chain<'a>(
 
 /// Issue 2200: whether another Bash call of the batch may have run while the git step `g` ran,
 /// so that what `g` left may be that call's write: one that started before `g` ended and ended
-/// after `g` started, or, never posted, started after `g` did. A call that never posted and
-/// started before `g` is one another hook refused, or one still running from before; the batch's
-/// stale records are judged as such.
+/// after `g` started, or one that started before `g` ended and never posted (a call marked
+/// refused is not in the batch).
 fn overlapped(g: &Rec, bash: &[&Rec]) -> bool {
     let (Some(start), Some(end)) = (g.v["at_ms"].as_u64(), g.v["posted_ms"].as_u64()) else {
         return true;
@@ -1702,7 +1730,7 @@ fn overlapped(g: &Rec, bash: &[&Rec]) -> bool {
         let at = o.v["at_ms"].as_u64().unwrap_or(0);
         match o.v["posted_ms"].as_u64() {
             Some(posted) => at < end && posted > start,
-            None => at > start && at < end,
+            None => at < end,
         }
     })
 }
@@ -1765,7 +1793,7 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
     let done = read_recs(&p.dir, DONE);
     let stale: Vec<Rec> = read_recs(&p.dir, INFLIGHT)
         .into_iter()
-        .filter(|r| r.b("stale") && !r.b("judged"))
+        .filter(|r| r.b("stale") && !r.b("judged") && !refused(&p.dir, &r.name))
         .collect();
     let batch: Vec<&Rec> = done.iter().chain(stale.iter()).collect();
     let e_paths: Vec<String> = e.files.keys().cloned().collect();
