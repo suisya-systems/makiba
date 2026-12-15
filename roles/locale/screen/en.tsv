@@ -98,6 +98,8 @@ answer.card.if_no	If no: {text}
 answer.card.background	Background: {text}
 answer.card.why	Why: {text}
 answer.card.more	Background and why
+answer.card.copy	Copy
+answer.card.after_entry	Comes after entry {n}
 hand.title	Merge on GitHub
 hand.no_test	It declares no acceptance test, so makiba cannot land it.
 hand.tests_edited	It edits existing tests, so makiba cannot land it.
