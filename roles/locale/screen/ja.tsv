@@ -472,6 +472,15 @@ answer.confirm.running	判断待ち {id} に回答しています…
 answer.confirm.ok_yes	判断待ち {id} に「はい」と回答しました。
 answer.confirm.ok_no	判断待ち {id} に「いいえ」と回答しました。
 answer.confirm.failed	回答できませんでした: {text}
+# Issue 2174: "explain more" on an entry, its confirmation and outcome, and its waiting mark.
+answer.explain.control	もっと詳しく
+answer.explain.confirm	判断待ち {id} について、もっと詳しい説明を求める
+answer.explain.send	説明を求める
+answer.explain.running	判断待ち {id} の説明を求めています…
+answer.explain.ok	判断待ち {id} の説明を求めました。回答するまで残ります。
+answer.explain.waiting	説明を待っています
+answer.explain.asked	あなたの質問: {text}
+answer.explain.explained	詳しい説明: {text}
 # Issue 1678: the button that dismisses an outcome line.
 outcome.dismiss	閉じる
 phase.early	段階: 初期

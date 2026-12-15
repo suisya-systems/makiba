@@ -212,11 +212,12 @@ fn a_paused_ranges_card_offers_the_resume_behind_the_typed_range_id() {
         let changed = json!({"confirm": {"act": "resume", "id": id}});
         assert_eq!(screen::confirmed(&changed, id), Value::Null, "{id}");
     }
-    // Yes and no stay on the card.
+    // Yes and no stay on the card, beside explain (Issue 2174).
     assert_eq!(
         e["lines"],
         json!({"yes": format!("makiba answer {paused} yes"),
-               "no": format!("makiba answer {paused} no")})
+               "no": format!("makiba answer {paused} no"),
+               "explain": format!("makiba answer {paused} explain")})
     );
     // A range that is not paused has nothing to resume.
     let e = card(&status, active, "en");
