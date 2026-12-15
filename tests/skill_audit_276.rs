@@ -57,6 +57,7 @@ fn a_candidate_carries_its_judgment_and_the_secretary_audits_the_skills() {
         "a batch of 5 or more pending candidates",
         "all of its steps, with each verb, tool and file they name checked against that branch",
         "judge it by its trigger and its steps without them",
+        "its latest line `landed: skill, <owner>/<name>#<n>, <date>` for that repository",
         "the curator's report gives counts over all time, not since a landing",
         "keep those dated after the landing",
         "the use is unknown, not none",
