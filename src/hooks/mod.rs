@@ -297,6 +297,7 @@ pub fn main(args: &[String]) -> ExitCode {
         std::panic::set_hook(Box::new(|_| {}));
     }
     let mut raw = Vec::new();
+    let mut refused_before: Option<String> = None;
     let verdict = match std::io::stdin().read_to_end(&mut raw) {
         Err(e) => Err(Stop::Frame(payload_refused(format!(
             "cannot read the hook payload: {e}"
@@ -308,6 +309,12 @@ pub fn main(args: &[String]) -> ExitCode {
                 .ok()
                 .filter(|c| !c.is_empty())
                 .unwrap_or_else(|| "the hook payload".into());
+            // Issue 2200: a call refused before it runs, whose record the tracked-files check
+            // then takes for one that never ran.
+            refused_before = read_payload(&raw)
+                .ok()
+                .filter(|p| field(p, "/hook_event_name") == "PreToolUse")
+                .map(|p| field(&p, "/tool_use_id"));
             let (tx, rx) = std::sync::mpsc::channel();
             let started = std::thread::Builder::new()
                 .stack_size(CHECK_STACK)
@@ -366,6 +373,9 @@ pub fn main(args: &[String]) -> ExitCode {
     // After the refusal is said (Issue 274): the record changes nothing of it.
     if let Some(refusal) = refused {
         refusal_record::keep(name, &refusal);
+        if let Some(id) = &refused_before {
+            tracked_files::mark_refused(id);
+        }
     }
     exit
 }

@@ -45,6 +45,10 @@ fn keep(payload: &Value, who: Option<&str>) -> Result<(), String> {
     if id.is_empty() || tool.is_empty() {
         return Err("no tool call is named".into());
     }
+    // Issue 2200: the call never ran; the tracked-files check takes its record for no call.
+    if who.is_none() {
+        super::tracked_files::mark_refused(&id);
+    }
     // The whole step (Issue 1496): a Bash command, to its last character (Issue 1855: a final
     // newline is kept), else the tool's input.
     let mut step = String::new();
