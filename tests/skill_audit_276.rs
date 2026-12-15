@@ -55,6 +55,8 @@ fn a_candidate_carries_its_judgment_and_the_secretary_audits_the_skills() {
         "name: skill-audit",
         "A repository holds 20 or more skills under `skills/`",
         "a batch of 5 or more pending candidates",
+        "all of its steps, with each verb, tool and file they name checked against that branch",
+        "judge it by its trigger and its steps without them",
         "the curator's report gives counts over all time, not since a landing",
         "keep those dated after the landing",
         "the use is unknown, not none",
