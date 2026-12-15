@@ -757,16 +757,16 @@ fn a_parallel_edit_and_bash_are_judged_as_one_batch() {
 }
 
 /// An Edit whose bytes are not its input's result, with no Bash call in its span, is accepted
-/// and not certified; a failed Edit certifies nothing.
+/// and certified with its source; a failed Edit certifies nothing.
 #[test]
-fn edits_whose_bytes_are_not_their_inputs_are_not_certified() {
+fn edits_whose_bytes_are_not_their_inputs_are_certified_with_no_bash_call() {
     let r = run("t14");
     let edit = r.edit_input("a.txt", "alpha", "alpha x");
     let (e, _) = r.pre("Edit", &edit);
     std::fs::write(r.path("a.txt"), "alpha y\n").unwrap();
     assert!(r.post(&e, "Edit", &edit).passed());
     assert_eq!(r.read("a.txt"), "alpha y\n");
-    assert!(r.certified_raw().is_empty());
+    assert_eq!(r.certified_raw(), vec![blob_id(b"alpha y\n")]);
 
     // A file Bash made (untracked), then an Edit that fails.
     assert!(r.bash("printf 'made\\n' > made.txt").passed());
@@ -774,12 +774,12 @@ fn edits_whose_bytes_are_not_their_inputs_are_not_certified() {
     let (e, _) = r.pre("Edit", &edit);
     r.apply_edit("made.txt", "made", "made e");
     assert!(r.failed(&e, "Edit", &edit).passed());
-    assert!(r.certified_raw().is_empty());
+    assert_eq!(r.certified_raw(), vec![blob_id(b"alpha y\n")]);
     // The same Edit's success certifies only with its source, which no trusted tree holds.
     assert!(r.edit("made.txt", "made e", "made f").passed());
     let certs = certified(&r.dir);
-    assert_eq!(certs.len(), 1);
-    assert!(certs[0].source.is_some());
+    assert_eq!(certs.len(), 2);
+    assert!(certs[0].source.is_some() && certs[1].source.is_some());
 }
 
 /// An expired ghost registration does not get a newer Edit's bytes restored while it is in flight.
