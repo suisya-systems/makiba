@@ -6695,6 +6695,29 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
              merged run with a limit the person accepted closes with --limit",
         ));
     }
+    // Issue 2177: a pull request closed without a merge landed nothing of the task, so its close
+    // is no completion. A retry of a failed teardown keeps the outcome the first close recorded.
+    if !abandon && !closed && limit.is_none() {
+        let dropped: bool = w
+            .conn()
+            .query_row(
+                &format!(
+                    "SELECT {} FROM runs r WHERE r.id = ?1",
+                    super::belt::pr_closed_sql("r")
+                ),
+                [run],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if dropped {
+            return Err(refuse(
+                ErrorKind::Conflict,
+                format!("the pull request of task {task:?} was closed without a merge"),
+                "nothing of the task landed: close with --abandon and a --reason, or register the \
+                 pull request that replaces it",
+            ));
+        }
+    }
     if !abandon {
         unsaved_work(w, run)?;
     }
