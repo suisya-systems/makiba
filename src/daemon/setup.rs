@@ -532,7 +532,8 @@ fn read_github(
     let unavailable = |e: String| (ErrorKind::Unavailable, e);
     let path = format!("repos/{repo}");
     let info: Value = serde_json::from_str(
-        &api(&["api", &path]).map_err(|e| unavailable(format!("reading {path}: {e}")))?,
+        &api(&["api", "--hostname", "github.com", &path])
+            .map_err(|e| unavailable(format!("reading {path}: {e}")))?,
     )
     .map_err(|e| unavailable(format!("{path}: the answer is not JSON: {e}")))?;
     let branch = info["default_branch"]
@@ -543,7 +544,8 @@ fn read_github(
     let mut hosts = Hosts::default();
     let path = format!("repos/{repo}/git/trees/{}?recursive=1", path_part(&branch));
     let tree: Value = serde_json::from_str(
-        &api(&["api", &path]).map_err(|e| unavailable(format!("reading {path}: {e}")))?,
+        &api(&["api", "--hostname", "github.com", &path])
+            .map_err(|e| unavailable(format!("reading {path}: {e}")))?,
     )
     .map_err(|e| unavailable(format!("{path}: the answer is not JSON: {e}")))?;
     if tree["truncated"] == json!(true) {
@@ -572,7 +574,14 @@ fn read_github(
             "repos/{repo}/contents/{ACCEPTANCE_CHECK}?ref={}",
             path_part(&branch)
         );
-        api(&["api", "-H", "Accept: application/vnd.github.raw", &path])
+        api(&[
+            "api",
+            "--hostname",
+            "github.com",
+            "-H",
+            "Accept: application/vnd.github.raw",
+            &path,
+        ])
     });
     let protected = readiness(gh, repo, &branch, cancel);
     // A required check, as another CI service's file, keeps the rules for CI: nothing to read.
@@ -582,6 +591,8 @@ fn read_github(
             let path = format!("repos/{repo}/git/blobs/{}", path_part(sha));
             api(&[
                 "api",
+                "--hostname",
+                "github.com",
                 "-H",
                 "Accept: application/vnd.github.raw+json",
                 &path,
@@ -633,7 +644,14 @@ fn read_github(
             path_part(p),
             path_part(&branch)
         );
-        let text = match api(&["api", "-H", "Accept: application/vnd.github.raw", &content]) {
+        let text = match api(&[
+            "api",
+            "--hostname",
+            "github.com",
+            "-H",
+            "Accept: application/vnd.github.raw",
+            &content,
+        ]) {
             Ok(t) => t,
             Err(e) => {
                 hosts.ask_of(
@@ -1389,7 +1407,8 @@ fn apply_after(
         _ => format!("{first} to {}", first + count - 1),
     };
     let path = format!("repos/{repo}");
-    let now = run_gh(gh, &["api", &path], &AtomicBool::new(false))
+    let args = ["api", "--hostname", "github.com", &path];
+    let now = run_gh(gh, &args, &AtomicBool::new(false))
         .map_err(gh_error)
         .and_then(|t| {
             serde_json::from_str::<Value>(&t).map_err(|e| format!("the answer is not JSON: {e}"))
@@ -1485,7 +1504,8 @@ fn kept_pull_files(gh: &str, record: &Value, offer: &Offer) -> Result<Vec<PullFi
                 "repos/{repo}/contents/{SIGNERS_FILE}?ref={}",
                 path_part(commit)
             );
-            let file = run_gh(gh, &["api", &path], &AtomicBool::new(false))
+            let args = ["api", "--hostname", "github.com", &path];
+            let file = run_gh(gh, &args, &AtomicBool::new(false))
                 .map_err(gh_error)
                 .and_then(|t| {
                     serde_json::from_str::<Value>(&t)
@@ -1512,7 +1532,14 @@ fn kept_pull_files(gh: &str, record: &Value, offer: &Offer) -> Result<Vec<PullFi
             let bytes = if text(&file, "encoding") == "base64" {
                 unbase64(text(&file, "content")).ok_or_else(not_whole)?
             } else {
-                let raw = ["api", "-H", "Accept: application/vnd.github.raw", &path];
+                let raw = [
+                    "api",
+                    "--hostname",
+                    "github.com",
+                    "-H",
+                    "Accept: application/vnd.github.raw",
+                    &path,
+                ];
                 run_gh(gh, &raw, &AtomicBool::new(false))
                     .map_err(|e| {
                         format!(
@@ -1706,7 +1733,7 @@ fn branch_commit(
     cancel: &AtomicBool,
 ) -> Result<String, String> {
     let path = format!("repos/{repo}/git/ref/heads/{}", path_part(branch));
-    run_gh(gh, &["api", &path], cancel)
+    run_gh(gh, &["api", "--hostname", "github.com", &path], cancel)
         .map_err(gh_error)
         .and_then(|t| {
             serde_json::from_str::<Value>(&t).map_err(|e| format!("the answer is not JSON: {e}"))
@@ -1748,8 +1775,15 @@ fn missing_files(
                         "repos/{repo}/contents/{SIGNERS_FILE}?ref={}",
                         path_part(branch)
                     );
-                    api(&["api", "-H", "Accept: application/vnd.github.raw", &path])
-                        .map(|t| Some((t, sha.to_string())))
+                    api(&[
+                        "api",
+                        "--hostname",
+                        "github.com",
+                        "-H",
+                        "Accept: application/vnd.github.raw",
+                        &path,
+                    ])
+                    .map(|t| Some((t, sha.to_string())))
                 }
             };
             match had {
@@ -1831,7 +1865,8 @@ fn trust_file(list: &[String]) -> PullFile {
 fn open_from_setup(gh: &str, repo: &str) -> Result<Option<String>, String> {
     let owner = repo.split('/').next().unwrap_or_default();
     let path = format!("repos/{repo}/pulls?head={owner}:{SETUP_BRANCH}&state=open");
-    let v = run_gh(gh, &["api", &path], &AtomicBool::new(false))
+    let args = ["api", "--hostname", "github.com", &path];
+    let v = run_gh(gh, &args, &AtomicBool::new(false))
         .map_err(gh_error)
         .and_then(|t| {
             serde_json::from_str::<Value>(&t).map_err(|e| format!("the answer is not JSON: {e}"))
@@ -1865,6 +1900,8 @@ fn open_pull(
         &format!("ref=refs/heads/{SETUP_BRANCH}"),
         "-f",
         &format!("sha={sha}"),
+        "--hostname",
+        "github.com",
         &format!("repos/{repo}/git/refs"),
     ])
     .map_err(|e| {
@@ -1876,7 +1913,7 @@ fn open_pull(
     // moved between the reads) removes the branch again, so the next setup can make it.
     let written = write_and_open(gh, repo, branch, files).map_err(|e| {
         let path = format!("repos/{repo}/git/refs/heads/{SETUP_BRANCH}");
-        match api(&["api", "-X", "DELETE", &path]) {
+        match api(&["api", "-X", "DELETE", "--hostname", "github.com", &path]) {
             Ok(_) => format!(
                 "{e}. The branch {SETUP_BRANCH} is removed again: run makiba setup again"
             ),
@@ -1910,6 +1947,8 @@ fn write_and_open(
             format!("content={}", base64(f.content.as_bytes())),
             "-f".into(),
             format!("branch={SETUP_BRANCH}"),
+            "--hostname".into(),
+            "github.com".into(),
         ];
         if let Some(sha) = &f.sha {
             args.extend(["-f".into(), format!("sha={sha}")]);
@@ -1939,6 +1978,8 @@ fn write_and_open(
         &format!("base={branch}"),
         "-f",
         &format!("body={body}"),
+        "--hostname",
+        "github.com",
         &format!("repos/{repo}/pulls"),
     ])
     .map_err(|e| format!("opening the pull request: {e}"))
@@ -2305,7 +2346,16 @@ fn create_ruleset(gh: &str, repo: &str) -> Result<(), (bool, String)> {
     }
     let file = path.to_string_lossy().into_owned();
     let path_api = format!("repos/{repo}/rulesets");
-    let args = ["api", "-X", "POST", &path_api, "--input", &file];
+    let args = [
+        "api",
+        "-X",
+        "POST",
+        &path_api,
+        "--input",
+        &file,
+        "--hostname",
+        "github.com",
+    ];
     let sent = run_gh(gh, &args, &AtomicBool::new(false));
     let _ = std::fs::remove_file(&path);
     match sent {

@@ -528,6 +528,8 @@ fn land(program: &str, a: &Attempt) -> Outcome {
             &format!("sha={}", a.head),
             "-f",
             &format!("merge_method={}", a.method),
+            "--hostname",
+            "github.com",
         ],
     );
     match answer {

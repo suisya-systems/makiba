@@ -374,7 +374,7 @@ fn a_stop_is_not_held_by_a_descendant_that_keeps_the_output_open() {
         })
     };
     let started = Instant::now();
-    let r = run_gh(&gh, &["api"], &cancel);
+    let r = run_gh(&gh, &["api", "--hostname", "github.com"], &cancel);
     assert!(matches!(r, Err(GhError::Cancelled)));
     assert!(started.elapsed() < Duration::from_secs(10));
     stopper.join().unwrap();
