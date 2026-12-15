@@ -261,7 +261,7 @@ pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
 pub const LAUNCH_KINDS: &[&str] = &["code", "document"];
 
 /// Every path of an event's payload (`events.payload_json`) that SQL in `src/` reads or writes,
-/// as the query writes it (Issue 698). `tests/sql_names_spec.rs` fails on a path SQL names that
+/// as the query writes it (Issue 698). `tests/sql_names_close.rs` fails on a path SQL names that
 /// this list does not hold.
 pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.acceptance_check",
