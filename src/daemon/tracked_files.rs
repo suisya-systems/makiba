@@ -15,7 +15,8 @@
 //!   by `certified`. The refusal names the first commit and path that hold each such blob.
 //!   Issue 2185: `push_check` gives the same judgement with the refused list (path, blob id,
 //!   size, first commit), which the push records; a blob the person let through for the task
-//!   (`files_admitted`, `daemon::admit`) passes as a file tool's would.
+//!   (`files_admitted`, `daemon::admit`; Issue 2187: `file_transferred`, `daemon::transfer`)
+//!   passes as a file tool's would.
 //! - `remove` ends the folder with the run's close.
 
 use crate::db::Result;
@@ -283,7 +284,8 @@ pub struct Ledger {
     pub heads: Vec<String>,
     /// An entry of the task's stops is waiting for the person.
     pub open_entry: bool,
-    /// Issue 2185: every blob id the person let through for the task (`files_admitted`).
+    /// Issue 2185: every blob id the person let through for the task (`files_admitted`); Issue
+    /// 2187: and every blob of a file the person had handed over to it (`file_transferred`).
     pub approved: BTreeSet<String>,
 }
 
@@ -316,7 +318,11 @@ impl Ledger {
                 "SELECT DISTINCT json_extract(f.value, '$.blob')
                    FROM events e, json_each(e.payload_json, '$.files') f
                   WHERE e.kind = 'files_admitted' AND json_valid(e.payload_json)
-                    AND json_extract(e.payload_json, '$.task_id') = ?1",
+                    AND json_extract(e.payload_json, '$.task_id') = ?1
+                 UNION
+                 SELECT json_extract(payload_json, '$.blob') FROM events
+                  WHERE kind = 'file_transferred' AND json_valid(payload_json)
+                    AND json_extract(payload_json, '$.task_id') = ?1",
             )?
             .query_map([task], |r| r.get::<_, Option<String>>(0))?
             .collect::<rusqlite::Result<Vec<Option<String>>>>()?
@@ -660,8 +666,10 @@ pub fn push_check(
         why: format!(
             "the unpushed commits hold content no file tool wrote in this run and that was not in \
              the base or already pushed: {named}{more}; a later commit that removes or rewrites it \
-             does not take it out of the pushed history. A binary or generated file the project \
-             keeps (an image, a build output) passes on the person's yes to its bytes: report \
+             does not take it out of the pushed history. A file the secretary handed over with \
+             transfer passes as it was copied, at any path; a copy changed since does not. A \
+             binary or generated file the project keeps (an image, a build output) passes on \
+             the person's yes to its bytes: report \
              blocked naming these files, and the secretary puts them to the person with admit. \
              Anything else: rebuild the unpushed commits so that none holds it: for example `git \
              reset --soft` to {back}, write each named file you keep with the Write tool (or \

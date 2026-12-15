@@ -1900,7 +1900,7 @@ pub const ENTRIES: &[Entry] = &[
     },
     Entry {
         id: S_27,
-        statement: "A worker changes a tracked file only with the Edit or Write tool, and never makes its keep folder where it is missing; the push sends only content a file tool wrote, content already trusted, or bytes the person approved for the task.",
+        statement: "A worker changes a tracked file only with the Edit or Write tool, and never makes its keep folder where it is missing; the push sends only content a file tool wrote, content already trusted, or bytes the person approved for the task (with admit, or a file handed over with transfer).",
         holders: &[
             Holder::Hook("worker-boundary"),
             Holder::Settings {
@@ -1926,6 +1926,12 @@ pub const ENTRIES: &[Entry] = &[
             // secretary's admit lets those blob ids through for the task.
             Holder::Test {
                 file: "tests/push_admitted_files_2185.rs",
+                func: None,
+            },
+            // Issue 2187: the person's yes to the secretary's transfer lets that file's blob id
+            // through for the task.
+            Holder::Test {
+                file: "tests/push_transferred_files_2187.rs",
                 func: None,
             },
         ],

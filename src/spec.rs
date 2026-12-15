@@ -287,6 +287,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.base_merge",
     "$.base_session",
     "$.base_tip",
+    "$.blob",
     "$.branch",
     "$.build_commit",
     "$.can_upgrade",
