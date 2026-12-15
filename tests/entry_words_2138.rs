@@ -28,11 +28,12 @@ const NOW_MS: i64 = 1_797_206_400_000;
 
 /// The places that write a row of `pending` outside test modules, and how many each file has.
 /// `src/daemon/door.rs` has two whose words are an agent's (`pending add` and a merge hold, which
-/// refuse to escalate without them), and two of `makibad`'s own (`makiba up`, a merge).
+/// refuse to escalate without them), two of `makibad`'s own (`makiba up`, a merge), and the step
+/// for the person's own shell (Issue 2176), whose words are built from its parts.
 const INSERTS: [(&str, usize); 7] = [
     ("daemon/auto_refused.rs", 1),
     ("daemon/belt.rs", 2),
-    ("daemon/door.rs", 4),
+    ("daemon/door.rs", 5),
     ("daemon/prompts.rs", 1),
     ("daemon/read_extend.rs", 1),
     ("daemon/tracked_files.rs", 1),
@@ -204,6 +205,16 @@ fn samples() -> Vec<(&'static str, &'static str, &'static str, Value)> {
             "merge",
             q,
             json!({"repo": "o/p", "pr": 7, "text": "the text", "approval": "the approval text"}),
+        ),
+        // Issue 2176: a step for the person's own shell, written by `pending shell_step`.
+        (
+            "shell_step",
+            "question",
+            q,
+            json!({"by": "shell_step", "why": "the worker needs it",
+                   "shell": {"step": "setting", "key": "network_hosts", "project": "p",
+                             "value": "a.example", "how": null, "after": null, "task": null,
+                             "command": "makiba config set network_hosts a.example --project p"}}),
         ),
     ];
     for cause in [
