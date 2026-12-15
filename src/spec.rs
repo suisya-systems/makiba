@@ -155,6 +155,8 @@ pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
     "transfer_asked",
     "file_transferred",
     "triage_lane_held",
+    "pending_explain_asked",
+    "pending_explained",
 ];
 
 /// The kinds of a message (`messages.kind`, spec section 5).

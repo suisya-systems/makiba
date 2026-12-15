@@ -29,6 +29,10 @@
 //!   report whose refused read makibad put to the person or relaunches the worker for (Issue 2043,
 //!   `worker_reported.read_outcome` `asked` or `stale`; Issue 2080, `added`: makibad added its
 //!   tool place itself) owes nothing.
+//! - `explain_owed` (Issue 2173), read over the pending entries and not over the open runs (a
+//!   parked run's entry, and one of no task, shown as `-`, count too): the person asked for more
+//!   explanation of an entry still put to them (`door::takes_explain_sql`), and no
+//!   `pending_explained` of it follows the newest `pending_explain_asked`.
 
 use rusqlite::{Connection, params};
 
@@ -270,7 +274,51 @@ pub fn read(conn: &Connection) -> rusqlite::Result<Vec<Duty>> {
             });
         }
     }
+    out.extend(explain_owed(conn)?);
+    // By task, each task's kinds in the order they are read (a stable sort).
+    out.sort_by(|a, b| a.task.cmp(&b.task));
     Ok(out)
+}
+
+/// Issue 2173: `explain_owed`, read over the entries and not over the open runs, so that a parked
+/// run's entry and an entry of no task (shown as `-`) count too: an entry that still takes the
+/// person's explain (`door::takes_explain_sql`) whose newest `pending_explain_asked` has no later
+/// `pending_explained`. It drops off when the secretary records `pending explained`, or when the
+/// entry is answered or withdrawn.
+fn explain_owed(conn: &Connection) -> rusqlite::Result<Vec<Duty>> {
+    let sql = format!(
+        "SELECT p.id, coalesce(r.task_id, '-'), a.occurred_at
+         FROM pending p LEFT JOIN runs r ON r.id = p.run_id
+         JOIN events a ON a.id = (SELECT max(e.id) FROM events e
+                                   WHERE e.kind = 'pending_explain_asked'
+                                     AND json_extract(e.payload_json, '$.pending_id') = p.id)
+         WHERE {}
+           AND NOT EXISTS (SELECT 1 FROM events x WHERE x.kind = 'pending_explained' AND x.id > a.id
+                             AND json_extract(x.payload_json, '$.pending_id') = p.id)
+         ORDER BY p.id",
+        super::door::takes_explain_sql("p")
+    );
+    let mut st = conn.prepare(&sql)?;
+    let rows = st.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (id, task, at) = row?;
+        Ok(Duty {
+            task,
+            kind: "explain_owed",
+            record: format!(
+                "the person asked for more explanation of pending entry {id} at {at}, with none recorded since"
+            ),
+            ends: "explain it to the person and record it with pending, action explained",
+            judgment: true,
+        })
+    })
+    .collect()
 }
 
 /// `read` as `status` prints it.
