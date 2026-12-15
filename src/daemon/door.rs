@@ -6701,21 +6701,25 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
         let dropped: bool = w
             .conn()
             .query_row(
-                // Also a close another run recorded of the same pull request (Issue 491), when
-                // nothing registered or reopened it since.
+                // The close of the run's current pull request, read from any run (Issue 491): not
+                // when it merged, nor when any run registered or reopened it after its newest close.
                 &format!(
-                    "SELECT {own} OR EXISTS (SELECT 1 FROM events x
+                    "SELECT ({own} OR EXISTS (SELECT 1 FROM events x
                        WHERE x.kind = 'pr_closed' AND x.run_id != r.id
                          AND lower(json_extract(x.payload_json, '$.repo'))
                              = lower({repo})
-                         AND json_extract(x.payload_json, '$.pr') = {pr}
-                         AND NOT EXISTS (SELECT 1 FROM events y
-                             WHERE y.kind IN ('pr_opened', 'fix_pushed', 'pr_reopened')
-                               AND lower(json_extract(y.payload_json, '$.repo'))
-                                   = lower(json_extract(x.payload_json, '$.repo'))
-                               AND json_extract(y.payload_json, '$.pr')
-                                   = json_extract(x.payload_json, '$.pr')
-                               AND y.id > x.id))
+                         AND json_extract(x.payload_json, '$.pr') = {pr}))
+                       AND NOT EXISTS (SELECT 1 FROM events m WHERE m.kind = 'pr_merged'
+                         AND lower(json_extract(m.payload_json, '$.repo')) = lower({repo})
+                         AND json_extract(m.payload_json, '$.pr') = {pr})
+                       AND NOT EXISTS (SELECT 1 FROM events y
+                         WHERE y.kind IN ('pr_opened', 'fix_pushed', 'pr_reopened')
+                           AND lower(json_extract(y.payload_json, '$.repo')) = lower({repo})
+                           AND json_extract(y.payload_json, '$.pr') = {pr}
+                           AND y.id > coalesce((SELECT max(c.id) FROM events c
+                             WHERE c.kind = 'pr_closed'
+                               AND lower(json_extract(c.payload_json, '$.repo')) = lower({repo})
+                               AND json_extract(c.payload_json, '$.pr') = {pr}), 0))
                      FROM runs r WHERE r.id = ?1",
                     own = super::belt::pr_closed_sql("r"),
                     repo = super::belt::current_pr_sql("r", "repo"),
