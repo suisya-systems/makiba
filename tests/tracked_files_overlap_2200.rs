@@ -293,3 +293,89 @@ fn a_write_while_the_git_step_runs_is_still_restored() {
     assert!(err.contains("a.txt"), "{err}");
     assert_eq!(r.read(), "alpha edited\n", "the Edit's bytes are put back");
 }
+
+/// Diff review round 3: a call still running, whose stale record an earlier batch already
+/// judged, still counts beside a git step of a later batch.
+#[test]
+fn a_call_still_running_from_an_earlier_batch_is_not_credited() {
+    let r = Run::new();
+    let running = json!({"command": "sleep 600"});
+    r.passes("PreToolUse", "Bash", &running, "toolu_running");
+    r.age("toolu_running");
+    // A batch is judged with the running call stale in it.
+    let (code, err) = r.next();
+    assert_eq!(code, 0, "{err}");
+    r.passes(
+        "PostToolUse",
+        "Bash",
+        &json!({"command": "git status"}),
+        "toolu_next",
+    );
+    let judged: Value =
+        serde_json::from_slice(&std::fs::read(r.dir.join("inflight/toolu_running.json")).unwrap())
+            .unwrap();
+    assert_eq!(judged["judged"], json!(true), "an earlier batch judged it");
+    // A call deny-dangerous-git refused holds the next batch.
+    let refused = json!({"command": "git reset --hard origin/main"});
+    let (code, _) = r.run_hook(
+        "deny-dangerous-git",
+        "PreToolUse",
+        "Bash",
+        &refused,
+        "toolu_refused",
+    );
+    assert_eq!(code, 2);
+    r.passes("PreToolUse", "Bash", &refused, "toolu_refused");
+    r.edit("alpha", "alpha edited");
+    let reset = json!({"command": "git reset -q -- a.txt"});
+    r.passes("PreToolUse", "Bash", &reset, "toolu_reset");
+    std::fs::write(r.tree.join("a.txt"), "alpha\n").unwrap();
+    r.sh("git reset -q -- a.txt");
+    r.passes("PostToolUse", "Bash", &reset, "toolu_reset");
+    r.age("toolu_refused");
+    let (code, err) = r.hook(
+        "PreToolUse",
+        "Bash",
+        &json!({"command": "git status"}),
+        "toolu_last",
+    );
+    assert_eq!(code, 2, "the write is refused: {err}");
+    assert!(err.contains("a.txt"), "{err}");
+    assert_eq!(r.read(), "alpha edited\n", "the Edit's bytes are put back");
+}
+
+/// Diff review round 3: an exec bit alone set between the Edit and a git step, or after it, does
+/// not break the chain: the kept patch's bytes stand.
+#[test]
+fn an_exec_bit_beside_the_git_step_keeps_the_chain() {
+    for chmod_first in [true, false] {
+        let r = Run::new();
+        std::fs::write(
+            r.tree.join(".makiba-keep/p.patch"),
+            "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-alpha\n+alpha edited\n",
+        )
+        .unwrap();
+        let refused = json!({"command": "git reset --hard origin/main"});
+        let (code, _) = r.run_hook(
+            "deny-dangerous-git",
+            "PreToolUse",
+            "Bash",
+            &refused,
+            "toolu_refused",
+        );
+        assert_eq!(code, 2);
+        r.passes("PreToolUse", "Bash", &refused, "toolu_refused");
+        r.edit("alpha", "alpha edited");
+        if chmod_first {
+            r.bash("chmod +x a.txt", "toolu_chmod");
+        }
+        r.bash("git apply -R .makiba-keep/p.patch", "toolu_apply");
+        if !chmod_first {
+            r.bash("chmod +x a.txt", "toolu_chmod");
+        }
+        r.age("toolu_refused");
+        let (code, err) = r.next();
+        assert_eq!(code, 0, "chmod first {chmod_first}: {err}");
+        assert_eq!(r.read(), "alpha\n", "chmod first {chmod_first}");
+    }
+}

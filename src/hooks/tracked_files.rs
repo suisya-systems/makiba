@@ -1691,7 +1691,15 @@ fn git_chain<'a>(
     bash: &[&Rec],
     rel: &str,
     now: &Info,
-) -> Option<&'a Rec> {
+) -> Option<(&'a Rec, Info)> {
+    // A regular file's bytes carry the chain; an exec bit alone does not break it, as judging
+    // accepts an exec bit alone.
+    let same = |a: &Info, b: &Info| {
+        a.same(b)
+            || matches!(a.kind, Kind::File | Kind::Exec)
+                && matches!(b.kind, Kind::File | Kind::Exec)
+                && a.raw == b.raw
+    };
     let posted = r.v["posted_ms"].as_u64()?;
     let mut prev = Info {
         kind: Kind::from(r.s("after_kind")),
@@ -1707,15 +1715,15 @@ fn git_chain<'a>(
     for g in later {
         let found = Info::from_json(g.v["found"].get(rel)?);
         let left = Info::from_json(g.v["left"].get(rel)?);
-        if !found.same(&prev) || overlapped(g, bash) {
+        if !same(&found, &prev) || overlapped(g, bash) {
             return None;
         }
-        if !left.same(&found) {
-            changed = Some(*g);
+        if !same(&left, &found) {
+            changed = Some((*g, left.clone()));
         }
         prev = left;
     }
-    if prev.same(now) { changed } else { None }
+    if same(&prev, now) { changed } else { None }
 }
 
 /// Issue 2200: whether another Bash call of the batch may have run while the git step `g` ran,
@@ -1816,10 +1824,18 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
     }
     let git_recs: Vec<&&Rec> = batch.iter().filter(|r| r.b("git_only")).collect();
     let git_recs_flat: Vec<&Rec> = git_recs.iter().map(|r| **r).collect();
+    // Every Bash call that may still run counts beside a git step too: an unposted record an
+    // earlier batch already judged stale, unless a hook refused the call.
+    let running: Vec<Rec> = read_recs(&p.dir, INFLIGHT)
+        .into_iter()
+        .filter(|r| r.tool() == "Bash" && !refused(&p.dir, &r.name))
+        .filter(|r| !batch.iter().any(|b| b.name == r.name))
+        .collect();
     let bash_recs: Vec<&Rec> = batch
         .iter()
         .filter(|r| r.tool() == "Bash")
         .copied()
+        .chain(running.iter())
         .collect();
     let mut head_tree: Option<BTreeMap<String, (String, String)>> = None;
     let mut forbidden: Vec<(String, Target)> = Vec::new();
@@ -1848,8 +1864,9 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
             };
             // Issue 2200: git-only steps after the file tool's call that alone carried the path
             // to what it is now; the last that changed it is asked as in a batch of its own.
+            // Asked of what the step left, with the exec bit it left.
             let accepted = match git_chain(r, &git_recs_flat, &bash_recs, rel, &cf) {
-                Some(g) => git_accepts(p, &root, g, rel, &cf, &c, &mut head_tree)?,
+                Some((g, left)) => git_accepts(p, &root, g, rel, &left, &c, &mut head_tree)?,
                 None => false,
             };
             if !accepted {
