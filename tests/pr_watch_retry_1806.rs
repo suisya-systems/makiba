@@ -293,13 +293,27 @@ fn a_new_head_replaces_the_watch_and_the_old_head_is_not_watched_again() {
     org.pr("opened", 6, A);
     wait("the end of A", || org.status_of(A) == "failed");
     org.pr("pushed", 6, B);
-    wait("B's tries", || org.events("ci_watch_failed").len() >= 4);
+    // The push is told apart by its place in the ledger, not by the pace of this test: on a slow
+    // runner A's own first retry (its delay is 400 ms) may run before B is pushed, and that is
+    // right. What must not happen is a watch of A again after the push.
+    let pushed = org.count("SELECT MAX(id) FROM events WHERE kind = 'fix_pushed'");
+    wait("B's tries", || {
+        org.events("ci_watch_failed")
+            .iter()
+            .filter(|e| e["head_oid"] == json!(B))
+            .count()
+            >= 3
+    });
     std::thread::sleep(Duration::from_millis(800));
+    let after = org.count(&format!(
+        "SELECT COUNT(*) FROM events WHERE kind = 'ci_watch_retried' AND id > {pushed}
+           AND json_extract(payload_json, '$.head_oid') = '{A}'"
+    ));
+    // A's row stays as it ended: nothing watched it again after the push.
+    assert_eq!(after, 0, "{:?}", org.events("ci_watch_retried"));
     let retried = org.events("ci_watch_retried");
-    assert!(
-        retried.iter().all(|r| r["head_oid"] == json!(B)),
-        "{retried:?}"
-    );
-    // A's row stays as it ended: nothing watched it again.
-    assert_eq!(org.events("ci_watch_retried").len(), 2);
+    let of_b = retried.iter().filter(|r| r["head_oid"] == json!(B)).count();
+    assert_eq!(of_b, 2, "{retried:?}");
+    // The bound holds for A too.
+    assert!(retried.len() <= 4, "{retried:?}");
 }
