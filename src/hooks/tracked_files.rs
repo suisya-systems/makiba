@@ -17,6 +17,8 @@
 //! - `state.json`: E, with `blobs/<raw id>` holding the bytes git's objects cannot give back;
 //! - `inflight/` and `done/`: one record per call between its `PreToolUse` and the batch that
 //!   judges it; a record older than `STALE_MS` is marked stale and no longer holds judging back;
+//!   its `at_seq` and `posted_seq` order the records as the hook ran (Issue 2209: the wall clock
+//!   can step back, so its times order nothing);
 //! - `certified`: one line per byte string a file tool demonstrably wrote (`raw clean`, and for an
 //!   Edit `raw clean source-raw source-clean`), appended only, read by the push;
 //! - `stops/<stop id>.json`: one file per stop, written without the lock; while one stands every
@@ -1053,6 +1055,41 @@ impl Rec {
     fn is_file_tool(&self) -> bool {
         FILE_TOOLS.contains(&self.tool())
     }
+    /// Issue 2209: when the call was registered, in the order the hook ran.
+    fn at_order(&self) -> Option<(u64, u64)> {
+        order(&self.v, "at_seq", "at_ms")
+    }
+    /// Issue 2209: when the call was posted, in the order the hook ran; `None` when it was not.
+    fn posted_order(&self) -> Option<(u64, u64)> {
+        order(&self.v, "posted_seq", "posted_ms")
+    }
+}
+
+/// Issue 2209: a record's place in the order the hook ran, `(seq, ms)`, `None` when it has
+/// neither. The wall clock can step back, so among records of this hook the counter decides
+/// (each value is given once); a record with no counter, written before the counter was, sorts
+/// before every record with one, which is when it was written, and among such records its ms.
+fn order(v: &Value, seq: &str, ms: &str) -> Option<(u64, u64)> {
+    let (s, m) = (v[seq].as_u64(), v[ms].as_u64());
+    if s.is_none() && m.is_none() {
+        return None;
+    }
+    Some((s.unwrap_or(0), m.unwrap_or(0)))
+}
+
+/// Issue 2209: the next value of the call order, one more than any record in `inflight/` or
+/// `done/` holds. Only `pre` and `post` take one, and they hold the lock, so the values grow in the
+/// order they ran; only records that are there together are ever compared, so a value need not
+/// outlive the records that hold it.
+fn next_seq(dir: &Path) -> u64 {
+    [INFLIGHT, DONE]
+        .iter()
+        .flat_map(|sub| read_recs(dir, sub))
+        .flat_map(|r| [r.v["at_seq"].as_u64(), r.v["posted_seq"].as_u64()])
+        .flatten()
+        .max()
+        .unwrap_or(0)
+        + 1
 }
 
 fn read_recs(dir: &Path, sub: &str) -> Vec<Rec> {
@@ -1073,7 +1110,7 @@ fn read_recs(dir: &Path, sub: &str) -> Vec<Rec> {
             Some(Rec { name: id, v })
         })
         .collect();
-    out.sort_by_key(|r| (r.v["at_ms"].as_u64().unwrap_or(0), r.name.clone()));
+    out.sort_by_key(|r| (r.at_order().unwrap_or((0, 0)), r.name.clone()));
     out
 }
 
@@ -1531,6 +1568,7 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
             v["source"] = json!({"raw": raw, "clean": clean});
         }
     }
+    v["at_seq"] = json!(next_seq(&p.dir));
     write_rec(&p.dir, INFLIGHT, &Rec { name, v })?;
     Ok(())
 }
@@ -1657,6 +1695,11 @@ fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
     if rec.b("git_only") && !rec.b("synthetic") {
         rec.v["left"] = Value::Object(pending_files(p, &e.generation)?);
     }
+    let posted = next_seq(&p.dir);
+    if rec.b("synthetic") {
+        rec.v["at_seq"] = json!(posted);
+    }
+    rec.v["posted_seq"] = json!(posted);
     rec.v["posted_ms"] = json!(now_ms());
     rec.v["judged"] = json!(false);
     write_rec(&p.dir, DONE, &rec)?;
@@ -1708,7 +1751,7 @@ fn git_chain<'a>(
                 && matches!(b.kind, Kind::File | Kind::Exec)
                 && a.raw == b.raw
     };
-    let posted = r.v["posted_ms"].as_u64()?;
+    let posted = r.posted_order()?;
     let mut prev = Info {
         kind: Kind::from(r.s("after_kind")),
         raw: Some(r.v["after"].as_str()?.to_string()),
@@ -1716,9 +1759,9 @@ fn git_chain<'a>(
     };
     let mut later: Vec<&&Rec> = git_recs
         .iter()
-        .filter(|g| g.v["posted_ms"].as_u64().is_some_and(|t| t > posted))
+        .filter(|g| g.posted_order().is_some_and(|t| t > posted))
         .collect();
-    later.sort_by_key(|g| g.v["posted_ms"].as_u64().unwrap_or(0));
+    later.sort_by_key(|g| g.posted_order().unwrap_or((0, 0)));
     let mut changed = None;
     for g in later {
         let found = Info::from_json(g.v["found"].get(rel)?);
@@ -1739,12 +1782,12 @@ fn git_chain<'a>(
 /// after `g` started, or one that started before `g` ended and never posted (a call marked
 /// refused is not in the batch).
 fn overlapped(g: &Rec, bash: &[&Rec]) -> bool {
-    let (Some(start), Some(end)) = (g.v["at_ms"].as_u64(), g.v["posted_ms"].as_u64()) else {
+    let (Some(start), Some(end)) = (g.at_order(), g.posted_order()) else {
         return true;
     };
     bash.iter().filter(|o| o.name != g.name).any(|o| {
-        let at = o.v["at_ms"].as_u64().unwrap_or(0);
-        match o.v["posted_ms"].as_u64() {
+        let at = o.at_order().unwrap_or((0, 0));
+        match o.posted_order() {
             Some(posted) => at < end && posted > start,
             None => at < end,
         }
@@ -1819,11 +1862,11 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
     let mut last: BTreeMap<String, &Rec> = BTreeMap::new();
     for r in batch
         .iter()
-        .filter(|r| r.is_file_tool() && r.v.get("posted_ms").is_some())
+        .filter(|r| r.is_file_tool() && r.posted_order().is_some())
     {
         if let Some(rel) = r.v["file"].as_str() {
             let newer = last.get(rel).is_none_or(|o| {
-                o.v["posted_ms"].as_u64().unwrap_or(0) <= r.v["posted_ms"].as_u64().unwrap_or(0)
+                o.posted_order().unwrap_or((0, 0)) <= r.posted_order().unwrap_or((0, 0))
             });
             if newer {
                 last.insert(rel.to_string(), r);
