@@ -1519,6 +1519,9 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
                 .iter()
                 .any(|r| r.tool() == "Bash" && !r.b("judged"))
         );
+        // Issue 2204: a Bash call whose registration went stale and was judged may still be
+        // running; it keeps a mismatching result of this call from being certified.
+        v["bash_open"] = json!(inflight.iter().any(|r| r.tool() == "Bash"));
         if let (Some(rel), true) = (&rel, tool == "Edit" || tool == "MultiEdit")
             && let Some((_, bytes)) = regular_bytes(p, rel)?
         {
@@ -1622,7 +1625,12 @@ fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
                     keep_blob(&p.dir, &raw, bytes)?;
                     rec.v["after"] = json!(raw);
                     rec.v["after_kind"] = json!(kind.name());
-                    if succeeded && matches && tool != "NotebookEdit" {
+                    // Issue 2204: bytes other than the input determines are a file tool's all the
+                    // same when no Bash call was in flight in the call's span (the rule `judge`
+                    // applies, [r6-1]); certified, or every later Edit of the path would start
+                    // from content the push does not let through.
+                    let bash_near = rec.b("bash_seen") || rec.b("bash_open");
+                    if succeeded && (matches || !bash_near) && tool != "NotebookEdit" {
                         let clean = clean_id(p, &rel, bytes)?;
                         let source = (tool == "Edit" || tool == "MultiEdit")
                             .then(|| {
