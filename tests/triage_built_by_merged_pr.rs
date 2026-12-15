@@ -4,7 +4,8 @@
 //! title, or with a closing keyword) is not a candidate: it is listed under `left_out` with that
 //! pull request's number, so the secretary closes the Issue instead of dispatching it. Range 40
 //! dispatched Issue 573 although #611 had built it some forty merges earlier, so the merge here
-//! sits behind more merges than the scan's ten recent ones.
+//! sits behind more merges than the scan's ten recent ones. A title alone does not count when
+//! the pull request's body says it is only `Part of` the Issue (Issue 2169).
 //!
 //! `makibad` runs in this process on the stand-in base, as in `tests/goal_clause_form.rs`: a close
 //! is a `run_closed` appended here, and `gh` is a stand-in script (`MAKIBA_GH`) that answers
@@ -174,6 +175,7 @@ fn next_work() -> &'static Value {
             issue(93, "Named by nobody", "Do it.\n", early),
             issue(94, "Named only in another repository", "Do it.\n", early),
             issue(95, "Waits on the built one", "Depends on #91\n", early),
+            issue(96, "Only partly built", "Do it.\n", early),
             issue(
                 98,
                 "Opened after the merge naming it",
@@ -207,6 +209,12 @@ fn next_work() -> &'static Value {
             ),
             merged(202, "Port it (o/other#94)", "", "2026-10-03T10:00:00Z"),
             merged(203, "Older work (#98)", "", "2026-10-02T10:00:00Z"),
+            merged(
+                204,
+                "One site of the sweep (#96)",
+                "Part of #96 (the Issue stays open; the other sites are left).\n",
+                "2026-10-01T10:00:00Z",
+            ),
         ]);
         let answers = home.join("answers").join("o_built");
         std::fs::create_dir_all(&answers).unwrap();
@@ -307,6 +315,15 @@ fn an_issue_not_built_here_stays_a_candidate() {
         assert_eq!(with_issue(v, "candidates", n).len(), 1, "#{n}: {v}");
         assert!(with_issue(v, "left_out", n).is_empty(), "#{n}: {v}");
     }
+}
+
+/// Issue 2169: a merged pull request that names an Issue in its title and says in its body that
+/// it is only part of it does not build the Issue.
+#[test]
+fn an_issue_a_merged_pr_is_only_part_of_stays_a_candidate() {
+    let v = next_work();
+    assert_eq!(with_issue(v, "candidates", 96).len(), 1, "{v}");
+    assert!(with_issue(v, "left_out", 96).is_empty(), "{v}");
 }
 
 /// An Issue that waits on the built one is no longer held by it.

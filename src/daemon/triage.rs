@@ -548,15 +548,19 @@ pub(crate) const BUILT_MERGES: usize = 100;
 
 /// How `pr` names Issue `n` of `repo` as built, if it does: a home `#N` of its title or a ref of
 /// `repo` itself there (the refs reader's: `owner/repo-#N` is another repository's), or a
-/// closing keyword in its title or body, home or naming `repo`.
+/// closing keyword in its title or body, home or naming `repo`. The title alone does not count
+/// when a line of the body says the pull request is `Part of` the Issue (Issue 2169); a closing
+/// keyword still does, as GitHub closes from it.
 fn built_how(pr: &Value, n: i64, repo: &str) -> Option<&'static str> {
     let text = |k: &str| pr.get(k).and_then(Value::as_str).unwrap_or("");
     let ours = |r: &str| r.eq_ignore_ascii_case(repo);
     let title = text("title");
-    if wd::refs::home_refs(title).contains(&n)
+    let part = || super::belt::local_refs_on_lines(text("body"), "part of", repo).contains(&n);
+    if (wd::refs::home_refs(title).contains(&n)
         || wd::refs::cross_tokens(title)
             .iter()
-            .any(|(r, m)| *m == n && ours(r))
+            .any(|(r, m)| *m == n && ours(r)))
+        && !part()
     {
         return Some("it names the Issue in its title");
     }
