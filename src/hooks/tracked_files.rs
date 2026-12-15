@@ -1656,7 +1656,13 @@ fn pending_files(p: &Places, generation: &str) -> Result<serde_json::Map<String,
 /// Issue 2200: whether the git-only records of the batch posted after the file-tool record `r`
 /// carry `rel` from `r`'s after-bytes to `now` with no write between them, each finding what the
 /// one before left; the record that last changed it, which must accept it.
-fn git_chain<'a>(r: &Rec, git_recs: &[&'a Rec], rel: &str, now: &Info) -> Option<&'a Rec> {
+fn git_chain<'a>(
+    r: &Rec,
+    git_recs: &[&'a Rec],
+    bash: &[&Rec],
+    rel: &str,
+    now: &Info,
+) -> Option<&'a Rec> {
     let posted = r.v["posted_ms"].as_u64()?;
     let mut prev = Info {
         kind: Kind::from(r.s("after_kind")),
@@ -1672,7 +1678,7 @@ fn git_chain<'a>(r: &Rec, git_recs: &[&'a Rec], rel: &str, now: &Info) -> Option
     for g in later {
         let found = Info::from_json(g.v["found"].get(rel)?);
         let left = Info::from_json(g.v["left"].get(rel)?);
-        if !found.same(&prev) {
+        if !found.same(&prev) || overlapped(g, bash) {
             return None;
         }
         if !left.same(&found) {
@@ -1681,6 +1687,24 @@ fn git_chain<'a>(r: &Rec, git_recs: &[&'a Rec], rel: &str, now: &Info) -> Option
         prev = left;
     }
     if prev.same(now) { changed } else { None }
+}
+
+/// Issue 2200: whether another Bash call of the batch may have run while the git step `g` ran,
+/// so that what `g` left may be that call's write: one that started before `g` ended and ended
+/// after `g` started, or, never posted, started after `g` did. A call that never posted and
+/// started before `g` is one another hook refused, or one still running from before; the batch's
+/// stale records are judged as such.
+fn overlapped(g: &Rec, bash: &[&Rec]) -> bool {
+    let (Some(start), Some(end)) = (g.v["at_ms"].as_u64(), g.v["posted_ms"].as_u64()) else {
+        return true;
+    };
+    bash.iter().filter(|o| o.name != g.name).any(|o| {
+        let at = o.v["at_ms"].as_u64().unwrap_or(0);
+        match o.v["posted_ms"].as_u64() {
+            Some(posted) => at < end && posted > start,
+            None => at > start && at < end,
+        }
+    })
 }
 
 /// The bytes the file-tool call's own input determines, if they can be told.
@@ -1764,6 +1788,11 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
     }
     let git_recs: Vec<&&Rec> = batch.iter().filter(|r| r.b("git_only")).collect();
     let git_recs_flat: Vec<&Rec> = git_recs.iter().map(|r| **r).collect();
+    let bash_recs: Vec<&Rec> = batch
+        .iter()
+        .filter(|r| r.tool() == "Bash")
+        .copied()
+        .collect();
     let mut head_tree: Option<BTreeMap<String, (String, String)>> = None;
     let mut forbidden: Vec<(String, Target)> = Vec::new();
     for (rel, ef) in &e.files {
@@ -1791,7 +1820,7 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
             };
             // Issue 2200: git-only steps after the file tool's call that alone carried the path
             // to what it is now; the last that changed it is asked as in a batch of its own.
-            let accepted = match git_chain(r, &git_recs_flat, rel, &cf) {
+            let accepted = match git_chain(r, &git_recs_flat, &bash_recs, rel, &cf) {
                 Some(g) => git_accepts(p, &root, g, rel, &cf, &c, &mut head_tree)?,
                 None => false,
             };
