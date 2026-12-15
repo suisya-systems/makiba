@@ -40,11 +40,19 @@ const DEFAULT_STALLED_RUN_MS: i64 = 24 * 60 * 60 * 1000;
 /// At most this many stalls are told in one notice (Issue 1454); the rest wait for a later scan.
 const STALLS_TOLD_MAX: usize = 10;
 
-/// How long an Issue goes without an update, and a run without an event, before it is stalled.
+/// The default of `$MAKIBA_TRIAGE_BACKLOG_RECHECK_MS` (Issue 851): 7 days.
+const DEFAULT_BACKLOG_RECHECK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// At most this many backlog Issues are told in one notice (Issue 851); the rest wait.
+const BACKLOG_TOLD_MAX: usize = 10;
+
+/// How long an Issue goes without an update, and a run without an event, before it is stalled;
+/// and how long after a backlog Issue was told it is told again (Issue 851).
 #[derive(Clone, Copy)]
 struct StallAfter {
     issue_ms: i64,
     run_ms: i64,
+    backlog_ms: i64,
 }
 
 /// The default of `$MAKIBA_TRIAGE_EVERY_MS` (Issue 1451): 30 minutes.
@@ -94,6 +102,8 @@ struct OpenIssue {
     aside: bool,
     /// `Triage: backlog` or the label: makibad adds it to no successor draft (Issue 1858).
     backlog: bool,
+    /// Its `Taken up when:` condition as written (Issue 851), none when there is no such line.
+    taken_up_when: Option<String>,
 }
 
 /// An open Issue a merged pull request of its repository names as built (Issue 745).
@@ -140,7 +150,7 @@ pub struct Triage {
 impl Triage {
     /// `$MAKIBA_GH`, `$MAKIBA_GOALS_DIR`, `$MAKIBA_TRIAGE_INTERVAL_MS`,
     /// `$MAKIBA_TRIAGE_EVERY_MS`, `$MAKIBA_TRIAGE_STALLED_ISSUE_MS`,
-    /// `$MAKIBA_TRIAGE_STALLED_RUN_MS`; `repos_dir` is where a project's clone is (its `origin`
+    /// `$MAKIBA_TRIAGE_STALLED_RUN_MS`, `$MAKIBA_TRIAGE_BACKLOG_RECHECK_MS`; `repos_dir` is where a project's clone is (its `origin`
     /// names the repository when the project has no URL).
     pub fn from_env(repos_dir: PathBuf, capacity: usize) -> Triage {
         let ms = |name: &str, default: i64| {
@@ -158,6 +168,10 @@ impl Triage {
             stall_after: StallAfter {
                 issue_ms: ms("MAKIBA_TRIAGE_STALLED_ISSUE_MS", DEFAULT_STALLED_ISSUE_MS),
                 run_ms: ms("MAKIBA_TRIAGE_STALLED_RUN_MS", DEFAULT_STALLED_RUN_MS),
+                backlog_ms: ms(
+                    "MAKIBA_TRIAGE_BACKLOG_RECHECK_MS",
+                    DEFAULT_BACKLOG_RECHECK_MS,
+                ),
             },
             capacity,
             job: None,
@@ -831,7 +845,22 @@ fn open_issue(repo: &str, of: &[(String, String)], issue: &Value) -> Option<Open
                 .any(|l| l == "backlog" || l == "triage"),
         backlog: wd::triage_tier(body) == 2
             || wd::refs::label_names(issue).iter().any(|l| l == "backlog"),
+        taken_up_when: taken_up_when(body),
     })
+}
+
+/// The value of the first line of `body` that starts with `Taken up when:` (any case, after
+/// leading space), trimmed and whole; none when there is none or it is empty (Issue 851).
+fn taken_up_when(body: &str) -> Option<String> {
+    const KEY: &str = "taken up when:";
+    body.lines()
+        .map(str::trim_start)
+        .find(|l| {
+            l.get(..KEY.len())
+                .is_some_and(|k| k.eq_ignore_ascii_case(KEY))
+        })
+        .map(|l| l[KEY.len()..].trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 // ---- the loop's side: the event and the notice ---------------------------------------------------
@@ -1037,6 +1066,137 @@ fn stall_notice(stalls: &mut [Value]) -> Option<String> {
     Some(out.join("\n"))
 }
 
+// ---- the backlog Issues whose condition the secretary checks (Issue 851) -------------------------
+
+/// The scan's `backlog_checks`: an entry `{ref, title, condition, told_at}` for each open backlog
+/// Issue read that no open run names, its `told_at` carried from the previous list's entry of the
+/// same ref and condition; then the previous entries of a repository not read whole whose Issue
+/// was not read again, or the whole previous list after a failed scan, as they were. Also the
+/// positions of the entries due: read in this scan, never told or told at least `recheck_ms`
+/// ago. A carried entry is never due.
+fn backlog_checks(
+    w: &StateWriter,
+    o: &Outcome,
+    recheck_ms: i64,
+) -> Result<(Vec<Value>, Vec<usize>)> {
+    let last: Option<String> = w
+        .conn()
+        .query_row(
+            "SELECT payload_json FROM events WHERE kind = 'work_discovery_scanned'
+             ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let last: Value = last
+        .and_then(|p| serde_json::from_str(&p).ok())
+        .unwrap_or_default();
+    let before = last["backlog_checks"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if o.scan.is_err() {
+        return Ok((before, Vec::new()));
+    }
+    let mut named = w.conn().prepare(
+        "SELECT EXISTS (SELECT 1 FROM runs r
+            JOIN json_each(CASE WHEN json_valid(r.issue_refs) THEN r.issue_refs
+                                ELSE '[]' END) j
+            JOIN json_each(?1) n ON n.value = j.value
+            WHERE r.status NOT IN ('completed', 'abandoned'))",
+    )?;
+    let mut old = w
+        .conn()
+        .prepare("SELECT (julianday('now') - julianday(?1)) * 86400000.0 >= ?2")?;
+    let (mut out, mut due) = (Vec::new(), Vec::new());
+    for i in o.issues.iter().filter(|i| i.backlog) {
+        let in_runs = json!(i.in_runs).to_string();
+        if named.query_row([in_runs], |r| r.get::<_, bool>(0))? {
+            continue;
+        }
+        let condition = json!(i.taken_up_when);
+        let told_at = before
+            .iter()
+            .find(|b| b["ref"] == json!(i.reference) && b["condition"] == condition)
+            .map(|b| b["told_at"].clone())
+            .unwrap_or(Value::Null);
+        // A time that cannot be read is due, as one never told.
+        let is_due = match told_at.as_str() {
+            None => true,
+            Some(at) => old
+                .query_row(rusqlite::params![at, recheck_ms], |r| {
+                    r.get::<_, Option<bool>>(0)
+                })?
+                .unwrap_or(true),
+        };
+        if is_due {
+            due.push(out.len());
+        }
+        out.push(
+            json!({"ref": i.reference, "title": i.title, "condition": condition,
+                        "told_at": told_at}),
+        );
+    }
+    out.extend(before.into_iter().filter(|b| {
+        let r = b["ref"].as_str().unwrap_or("");
+        let repo = r.rsplit_once('#').map_or(r, |(repo, _)| repo);
+        o.unread.contains(repo) && !o.issues.iter().any(|i| i.reference == r)
+    }));
+    Ok((out, due))
+}
+
+/// The notice of the backlog Issues due, if any: never told first, then the longest untold, then
+/// by repository and number; at most `BACKLOG_TOLD_MAX`, each marked told now.
+fn backlog_notice(
+    w: &StateWriter,
+    checks: &mut [Value],
+    mut due: Vec<usize>,
+    recheck_ms: i64,
+) -> Result<Option<String>> {
+    let n = due.len();
+    if n == 0 {
+        return Ok(None);
+    }
+    let s = |v: &Value| v.as_str().unwrap_or("").to_string();
+    let key = |e: &Value| {
+        let r = s(&e["ref"]);
+        let (repo, num) = r.rsplit_once('#').unwrap_or((r.as_str(), ""));
+        (
+            !e["told_at"].is_null(),
+            s(&e["told_at"]),
+            repo.to_string(),
+            num.parse::<i64>().unwrap_or(i64::MAX),
+        )
+    };
+    due.sort_by_key(|&i| key(&checks[i]));
+    let now: String =
+        w.conn()
+            .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
+                r.get(0)
+            })?;
+    let mut out = vec![format!(
+        "Triage found backlog Issues whose condition to check: {n}."
+    )];
+    for &i in due.iter().take(BACKLOG_TOLD_MAX) {
+        let e = &mut checks[i];
+        e["told_at"] = json!(now);
+        let what = match e["condition"].as_str() {
+            Some(c) => format!("taken up when {c}."),
+            None => "no `Taken up when:` line.".into(),
+        };
+        out.push(format!("Issue {} {}: {what}", s(&e["ref"]), s(&e["title"])));
+    }
+    if n > BACKLOG_TOLD_MAX {
+        out.push(format!("+{} more at a later scan.", n - BACKLOG_TOLD_MAX));
+    }
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+    let days = ((recheck_ms + DAY_MS - 1) / DAY_MS).max(1);
+    out.push(format!(
+        "Check each condition against the record. Where one holds and no range takes the Issue, bring the person the lift (the line `Triage: now` in place of `Triage: backlog`, and the label backlog removed), with the evidence; the next range then takes it like any other Issue. An Issue left backlog is told again after {days} days."
+    ));
+    Ok(Some(out.join("\n")))
+}
+
 // ---- the heads whose CI failed, then passed after a rerun (Issue 1453) ---------------------------
 
 /// What the key of such a head starts with in the scan's diagnostics.
@@ -1227,6 +1387,9 @@ fn record(
         let mut stalled = stalls(w, o, stall_after)?;
         let stall_body = stall_notice(&mut stalled);
         payload["stalled"] = json!(stalled);
+        let (mut checks, to_tell) = backlog_checks(w, o, stall_after.backlog_ms)?;
+        let backlog_body = backlog_notice(w, &mut checks, to_tell, stall_after.backlog_ms)?;
+        payload["backlog_checks"] = json!(checks);
         let backlog = o.issues.iter().filter(|i| i.backlog);
         payload["backlog_refs"] = json!(backlog.map(|i| &i.reference).collect::<Vec<_>>());
         payload["project_repos"] = json!(o.projects);
@@ -1252,6 +1415,9 @@ fn record(
         }
         // Tied to no task: a notice tied to a silent run would be an event of it (Issue 1454).
         if let Some(body) = stall_body {
+            super::door::notice_untasked(w, AGENT_SECRETARY, &body)?;
+        }
+        if let Some(body) = backlog_body {
             super::door::notice_untasked(w, AGENT_SECRETARY, &body)?;
         }
         Ok(())
