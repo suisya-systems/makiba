@@ -619,6 +619,14 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
     ),
     ("pending[].created_at", "when the entry was made"),
     (
+        "pending[].explain",
+        "the person's request for more explanation of the entry (Issue 2174), null when the \
+         entry takes none (a question or merge put to the person takes it): `asked` (`at`, \
+         `note`) of the newest request and `explained` (`at`, `text`, `language`) of the newest \
+         explanation, each null when none is recorded, and `waiting`, true when the person asked \
+         and no explanation was recorded after it",
+    ),
+    (
         "pending[].hold",
         "the hold whose question for the person this entry is, null for any other entry",
     ),
