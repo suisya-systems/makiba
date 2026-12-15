@@ -474,6 +474,15 @@ answer.confirm.running	Answering entry {id}…
 answer.confirm.ok_yes	Answered entry {id}: yes.
 answer.confirm.ok_no	Answered entry {id}: no.
 answer.confirm.failed	Answer failed: {text}
+# Issue 2174: "explain more" on an entry, its confirmation and outcome, and its waiting mark.
+answer.explain.control	Explain more
+answer.explain.confirm	Ask for more explanation of entry {id}
+answer.explain.send	Ask for more
+answer.explain.running	Asking for more explanation of entry {id}…
+answer.explain.ok	Asked for more explanation of entry {id}. It stays open until you answer.
+answer.explain.waiting	Waiting for more explanation
+answer.explain.asked	You asked: {text}
+answer.explain.explained	More explanation: {text}
 # Issue 1678: the button that dismisses an outcome line.
 outcome.dismiss	Dismiss
 phase.early	Phase: early

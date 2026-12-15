@@ -39,6 +39,8 @@ use std::collections::{BTreeMap, HashSet};
 /// 2, added (Issue 1729): `settings`.
 /// 2, added (Issue 1991): `behind_words`.
 /// 2, added (Issue 2148): `answers.card_words` and each answer entry's `plain`.
+/// 2, added (Issue 2174): `answers.explain_words`, and of each answer and merge entry `explain`
+/// and, where it takes the person's explain, `lines.explain`.
 /// 2, filled (Issue 1272): `row.age_words` and `top.updated_words`, null before.
 pub const INTERFACE: i64 = 2;
 
@@ -1186,6 +1188,7 @@ fn answers(c: &Ctx) -> Value {
             plain_words(c.w, &mut entry, p);
             offer_resume(c, &mut entry, p);
             add_issue(c, &mut entry, p);
+            offer_explain(c, &mut entry, p);
             entry
         })
         .collect();
@@ -1212,11 +1215,60 @@ fn answers(c: &Ctx) -> Value {
         .iter()
         .map(|k| (k.to_string(), json!(c.w.get(&format!("answer.card.{k}")))))
         .collect();
+    // Issue 2174: the words of "explain more", its confirmation, its outcome and its waiting mark.
+    let explain_words: Map<String, Value> = ANSWER_EXPLAIN
+        .iter()
+        .map(|k| {
+            (
+                k.to_string(),
+                json!(c.w.get(&format!("answer.explain.{k}"))),
+            )
+        })
+        .collect();
     json!({"entries": rows, "with_secretary": open,
            "words": {"discuss": c.w.get("answer.discuss"),
                      "discussing": c.w.get("answer.discussing")},
            "card_words": card_words,
-           "confirm_words": confirm_words})
+           "confirm_words": confirm_words,
+           "explain_words": explain_words})
+}
+
+/// The keys of `answers.explain_words` (Issue 2174), each from the row `answer.explain.<key>`;
+/// the screen puts the entry's id where `{id}` stands and the note or the explanation where
+/// `{text}` stands.
+const ANSWER_EXPLAIN: [&str; 8] = [
+    "control",
+    "confirm",
+    "send",
+    "running",
+    "ok",
+    "waiting",
+    "asked",
+    "explained",
+];
+
+/// Issue 2174: an entry of the person that takes their explain (the status read's
+/// `pending[].explain` is an object) offers it as `lines.explain`, built from its id alone; an
+/// entry that takes none has no such key. Each entry carries `explain` as the read has it, null
+/// for one that takes none, with the age of each record beside its time.
+fn offer_explain(c: &Ctx, entry: &mut Value, p: &Value) {
+    let mut explain = p["explain"].clone();
+    if !explain.is_object() {
+        entry["explain"] = Value::Null;
+        return;
+    }
+    for part in ["asked", "explained"] {
+        if explain[part].is_object() {
+            explain[part]["age_s"] = c.age_s(&explain[part]["at"]);
+        }
+    }
+    entry["explain"] = explain;
+    if let Some(id) = p["id"].as_i64() {
+        if !entry["lines"].is_object() {
+            entry["lines"] = json!({});
+        }
+        entry["lines"]["explain"] = json!(format!("makiba answer {id} explain"));
+    }
 }
 
 /// Issue 2176: an answer entry's `shell`, the step to run in the person's own shell, null for
@@ -1409,6 +1461,7 @@ fn merges(c: &Ctx) -> Value {
                 ));
             }
             add_issue(c, &mut entry, p);
+            offer_explain(c, &mut entry, p);
             entry
         })
         .collect();

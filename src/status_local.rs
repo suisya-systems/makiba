@@ -1039,9 +1039,13 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
     // Issue 1414: the payload of the `acceptance_gate` event a merge entry's context names
     // (`gate_event`); `context_json` has no CHECK, so it is read only when it is valid JSON.
     let held = json!(crate::daemon::door::with_github(conn)?).to_string();
+    // Issue 2174: whether the entry takes the person's explain, as the door decides it
+    // (`door::takes_explain_sql`), and the newest request for more explanation of it and the
+    // newest explanation recorded, as `door::explain` and `door::explained` write them.
     let mut out = rows(
         conn,
-        "SELECT p.id, r.task_id, p.kind, p.question, p.status, p.created_at,
+        &format!(
+            "SELECT p.id, r.task_id, p.kind, p.question, p.status, p.created_at,
                 p.prompt_text IS NOT NULL AS screen, p.context_json,
                 CASE WHEN p.kind = 'merge' AND json_valid(p.context_json) THEN
                   (SELECT e.payload_json FROM events e
@@ -1051,12 +1055,23 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
                 CASE WHEN r.range_id IS NOT NULL THEN r.title ELSE
                   (SELECT json_extract(e.payload_json, '$.issue_title') FROM events e
                    WHERE e.run_id = r.id AND e.kind = 'delegate_sent' ORDER BY e.id LIMIT 1)
-                END AS issue_title
+                END AS issue_title,
+                {takes} AS takes_explain,
+                (SELECT json_object('id', e.id, 'at', e.occurred_at, 'payload', e.payload_json)
+                 FROM events e WHERE e.kind = 'pending_explain_asked'
+                   AND json_extract(e.payload_json, '$.pending_id') = p.id
+                 ORDER BY e.id DESC LIMIT 1) AS explain_asked,
+                (SELECT json_object('id', e.id, 'at', e.occurred_at, 'payload', e.payload_json)
+                 FROM events e WHERE e.kind = 'pending_explained'
+                   AND json_extract(e.payload_json, '$.pending_id') = p.id
+                 ORDER BY e.id DESC LIMIT 1) AS explained
          FROM pending p LEFT JOIN runs r ON r.id = p.run_id
          LEFT JOIN projects j ON j.id = r.project_id
          WHERE p.status IN ('open', 'escalated')
            AND p.id NOT IN (SELECT value FROM json_each(?1))
          ORDER BY p.id",
+            takes = crate::daemon::door::takes_explain_sql("p")
+        ),
         [held],
     )?;
     // Issue 1533: the words of the questions makibad wrote itself, in the person's language.
@@ -1071,6 +1086,12 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         }
         let stored = m.remove("context_json").unwrap_or_default();
         let gate = m.remove("gate").unwrap_or_default();
+        let explain = explain_state(
+            m.remove("takes_explain") == Some(json!(1)),
+            m.remove("explain_asked").unwrap_or_default(),
+            m.remove("explained").unwrap_or_default(),
+        );
+        m.insert("explain".into(), explain);
         // Issue 1437: the Issue of the entry's task. Its title is a range's task's own (the belt
         // dispatches under it), else the one the dispatch read.
         let [project, origin, refs, title] =
@@ -1185,6 +1206,45 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         );
     }
     Ok(out)
+}
+
+/// Issue 2174: an entry's `explain`, null when the entry takes no explain from the person (only
+/// a question or merge put to the person does, `door::takes_explain_sql`). Else `asked` (`at`,
+/// `note`) of the newest `pending_explain_asked` and `explained` (`at`, `text`, `language`) of
+/// the newest `pending_explained`, each null when none is recorded, and `waiting`: the person
+/// asked and no explanation is recorded after that request. `asked_json` and `explained_json` are
+/// the objects the read's query built (the event's `id`, `at` and `payload`, as text).
+fn explain_state(takes: bool, asked_json: Value, explained_json: Value) -> Value {
+    if !takes {
+        return Value::Null;
+    }
+    let parse = |v: &Value| -> Value {
+        v.as_str()
+            .and_then(|t| serde_json::from_str(t).ok())
+            .unwrap_or(Value::Null)
+    };
+    let (asked, explained) = (parse(&asked_json), parse(&explained_json));
+    let waiting = match (asked["id"].as_i64(), explained["id"].as_i64()) {
+        (Some(a), Some(e)) => a > e,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let asked = match asked.is_object() {
+        true => {
+            let payload = parse(&asked["payload"]);
+            json!({"at": asked["at"], "note": payload["note"]})
+        }
+        false => Value::Null,
+    };
+    let explained = match explained.is_object() {
+        true => {
+            let payload = parse(&explained["payload"]);
+            json!({"at": explained["at"], "text": payload["text"],
+                   "language": payload["language"]})
+        }
+        false => Value::Null,
+    };
+    json!({"asked": asked, "explained": explained, "waiting": waiting})
 }
 
 /// What has to go before the pull request of a hand-merge request, each once, with the screen's
