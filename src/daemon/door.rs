@@ -6701,9 +6701,25 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
         let dropped: bool = w
             .conn()
             .query_row(
+                // Also a close another run recorded of the same pull request (Issue 491), when
+                // nothing registered or reopened it since.
                 &format!(
-                    "SELECT {} FROM runs r WHERE r.id = ?1",
-                    super::belt::pr_closed_sql("r")
+                    "SELECT {own} OR EXISTS (SELECT 1 FROM events x
+                       WHERE x.kind = 'pr_closed' AND x.run_id != r.id
+                         AND lower(json_extract(x.payload_json, '$.repo'))
+                             = lower({repo})
+                         AND json_extract(x.payload_json, '$.pr') = {pr}
+                         AND NOT EXISTS (SELECT 1 FROM events y
+                             WHERE y.kind IN ('pr_opened', 'fix_pushed', 'pr_reopened')
+                               AND lower(json_extract(y.payload_json, '$.repo'))
+                                   = lower(json_extract(x.payload_json, '$.repo'))
+                               AND json_extract(y.payload_json, '$.pr')
+                                   = json_extract(x.payload_json, '$.pr')
+                               AND y.id > x.id))
+                     FROM runs r WHERE r.id = ?1",
+                    own = super::belt::pr_closed_sql("r"),
+                    repo = super::belt::current_pr_sql("r", "repo"),
+                    pr = super::belt::current_pr_sql("r", "pr"),
                 ),
                 [run],
                 |r| r.get(0),
