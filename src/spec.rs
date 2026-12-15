@@ -1540,7 +1540,7 @@ pub const VERBS: &[VerbSpec] = &[
         verb: Verb::Answer,
         // Issue 1764: the empty form is the person's walk over what waits; the door never sees it.
         forms: &[
-            "<pending id> yes|no [--note <t>] [--typed] [--decided-by <who>]",
+            "<pending id> yes|no|explain [--note <t>] [--typed] [--decided-by <who>]",
             "",
         ],
         roles: ONLY_SECRETARY,
