@@ -381,6 +381,15 @@ impl<'a> Ctx<'a> {
     /// task's title only where the status names no such title.
     fn words_of_task(&self, task: &str) -> Option<&'a Value> {
         let project = self.project_of_task(task)?;
+        // Issue 2181: a task with no Issue has words of its own, for the title it is shown with.
+        if self.issue_of_task(task).is_null() {
+            return language::task_words(
+                arr(&self.st["issue_words"]),
+                &self.w.lang,
+                task,
+                self.title_of_task(task).as_str()?,
+            );
+        }
         let named = self.run(task).map(|r| &r["issue_title"]);
         let title = match named.filter(|t| t.is_string()) {
             Some(t) => t.clone(),

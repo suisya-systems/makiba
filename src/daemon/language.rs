@@ -264,9 +264,28 @@ pub fn all_issue_words(c: &Connection) -> rusqlite::Result<Vec<Value>> {
         ) else {
             continue;
         };
-        newest.insert((repo.to_lowercase(), issue, language.to_string()), p);
+        // Issue 2181: the words of a task with no Issue are the task's own, with the Issue 0.
+        let task = p["task_id"].as_str().unwrap_or_default().to_string();
+        newest.insert((repo.to_lowercase(), issue, language.to_string(), task), p);
     }
     Ok(newest.into_values().collect())
+}
+
+/// Issue 2181: the words of `all` to show in `language` for the task `task` with no Issue, where
+/// its title reads `title`; none when they were written for another title.
+pub fn task_words<'a>(
+    all: &'a [Value],
+    language: &str,
+    task: &str,
+    title: &str,
+) -> Option<&'a Value> {
+    all.iter().find(|w| {
+        w["task_id"] == task
+            && w["language"] == language
+            && w["for_title"]
+                .as_str()
+                .is_some_and(|t| t.trim() == title.trim())
+    })
 }
 
 /// The words of `all` to show in `language` for the Issue `repo`#`issue` where its title reads
@@ -279,7 +298,8 @@ pub fn issue_words<'a>(
     title: &str,
 ) -> Option<&'a Value> {
     all.iter().find(|w| {
-        w["language"] == language
+        w["task_id"].is_null()
+            && w["language"] == language
             && w["issue"] == issue
             && w["repo"]
                 .as_str()
