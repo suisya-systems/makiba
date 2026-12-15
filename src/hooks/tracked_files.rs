@@ -1590,7 +1590,11 @@ fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
                     keep_blob(&p.dir, &raw, bytes)?;
                     rec.v["after"] = json!(raw);
                     rec.v["after_kind"] = json!(kind.name());
-                    if succeeded && matches && tool != "NotebookEdit" {
+                    // Issue 2204: bytes other than the input determines are a file tool's all the
+                    // same when no Bash call was in flight in the call's span (the rule `judge`
+                    // applies, [r6-1]); certified, or every later Edit of the path would start
+                    // from content the push does not let through.
+                    if succeeded && (matches || !rec.b("bash_seen")) && tool != "NotebookEdit" {
                         let clean = clean_id(p, &rel, bytes)?;
                         let source = (tool == "Edit" || tool == "MultiEdit")
                             .then(|| {
