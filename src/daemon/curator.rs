@@ -382,16 +382,46 @@ fn account_of(w: &StateWriter, run: i64, task: &str, out: &mut String) -> Result
                     quoted(p["reason"].as_str().unwrap_or_default(), 600)
                 ));
             }
-            "merge_failed" | "merge_dequeued" => {
+            "merge_failed" => {
                 out.push_str(&format!(
                     "- {kind}\n{}",
                     quoted(p["why"].as_str().unwrap_or("not recorded"), 600)
                 ));
             }
+            "merge_dequeued" => {
+                out.push_str(&format!("- {kind}\n{}", quoted(&exit_cause(p), 600)));
+            }
             _ => {}
         }
     }
     Ok(())
+}
+
+/// The `why` of a `merge_dequeued` and, for an exit from the merge queue, its cause (Issue 1834):
+/// GitHub's reason for the removal, or the mark makibad took the entry out for.
+fn exit_cause(p: &Value) -> String {
+    let why = p["why"].as_str().unwrap_or("not recorded");
+    match why {
+        "left the queue" => format!(
+            "{why}: {}",
+            p["reason"].as_str().unwrap_or("no cause given")
+        ),
+        "unmergeable" => {
+            let ahead: Vec<String> = p["ahead"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|n| format!("#{n}"))
+                .collect();
+            let behind = if ahead.is_empty() {
+                String::new()
+            } else {
+                format!(", behind {}", ahead.join(", "))
+            };
+            format!("{why}: GitHub marked its queue entry UNMERGEABLE{behind}")
+        }
+        _ => why.to_string(),
+    }
 }
 
 /// Replace the account whole: written under a new random dot name, then renamed over it, so a
