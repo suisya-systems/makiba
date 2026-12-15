@@ -223,12 +223,13 @@ fn observe(
             "--paginate",
             &format!("repos/{repo}/commits/{head}/check-runs?per_page=100"),
             "--jq",
-            ".check_runs[] | {name, status, conclusion, id, app: .app.slug, url: .html_url}",
+            ".check_runs[] | {name, status, conclusion, id, app: .app.slug, url: .html_url, suite: .check_suite.id}",
             "--hostname",
             "github.com",
         ],
         cancel,
     )?;
+    let by_hand = dispatched_suites(gh, repo, head, cancel)?;
     let statuses = run_gh(
         gh,
         &[
@@ -243,8 +244,47 @@ fn observe(
         cancel,
     )?;
     let mut all = json_lines(&runs)?;
+    // Issue 2211: a job of a run started by hand is no check of the pull request.
+    all.retain(|e| e["suite"].as_i64().is_none_or(|s| !by_hand.contains(&s)));
     all.extend(json_lines(&statuses)?);
     Ok(all)
+}
+
+/// Issue 2211: the check suites of the runs of `head` that its pull request's own events did not
+/// start (`workflow_dispatch`, such as a release rehearsal started by hand on the branch). An
+/// answer that is not a list of run objects names none: the checks stay as read.
+fn dispatched_suites(
+    gh: &str,
+    repo: &str,
+    head: &str,
+    cancel: &AtomicBool,
+) -> std::result::Result<Vec<i64>, GhError> {
+    let text = match run_gh(
+        gh,
+        &[
+            "api",
+            "--paginate",
+            &format!(
+                "repos/{repo}/actions/runs?head_sha={head}&event=workflow_dispatch&per_page=100"
+            ),
+            "--jq",
+            ".workflow_runs[] | {check_suite_id}",
+            "--hostname",
+            "github.com",
+        ],
+        cancel,
+    ) {
+        Err(GhError::Cancelled) => return Err(GhError::Cancelled),
+        Err(GhError::Missing) => return Err(GhError::Missing),
+        // Unreadable: the checks are judged as before, never held or failed by this read.
+        Err(GhError::Failed(_)) => return Ok(Vec::new()),
+        Ok(t) => t,
+    };
+    Ok(text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|v| v["check_suite_id"].as_i64())
+        .collect())
 }
 
 /// Whether a workflow run of `head` has not finished. Unreadable counts as finished: a hiccup
@@ -268,7 +308,7 @@ fn runs_going(
             "--paginate",
             &format!("repos/{repo}/actions/runs?head_sha={head}&per_page=100"),
             "--jq",
-            ".workflow_runs[].status",
+            ".workflow_runs[] | select(.event != \"workflow_dispatch\") | .status",
             "--hostname",
             "github.com",
         ],
@@ -291,7 +331,7 @@ fn run_attempts(
             "--paginate",
             &format!("repos/{repo}/actions/runs?head_sha={head}&per_page=100"),
             "--jq",
-            ".workflow_runs[] | {id, run_attempt, status}",
+            ".workflow_runs[] | select(.event != \"workflow_dispatch\") | {id, run_attempt, status}",
             "--hostname",
             "github.com",
         ],
