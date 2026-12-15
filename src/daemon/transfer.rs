@@ -18,7 +18,7 @@
 //! - `granted` (the person's yes, from the door's `answer`): the run is open and its newest launch
 //!   is still the one asked for; the staged bytes still have the kept sha256; they are written
 //!   into `<worktree>/<KEEP>/transferred/<name>` through no link the worker may have planted, to a
-//!   temporary name first and then renamed without replacing anything (`RENAME_NOREPLACE`); a
+//!   temporary name first and then renamed without replacing anything (`RENAME_NOREPLACE` on Linux, `RENAME_EXCL` on macOS); a
 //!   failed write leaves nothing under either name and keeps the staged copy. A file already
 //!   there with the kept sha256 is a yes given again after a commit that failed: it is recorded,
 //!   nothing is copied. makibad tells the worker itself and wakes it if parked, since the answer of
@@ -38,10 +38,10 @@ use crate::db::writer::{NewEvent, StateWriter};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -430,6 +430,20 @@ pub enum Placed {
     Recovered,
 }
 
+/// Rename `old` to `new` inside the open folder `dir`, failing with `EEXIST` where `new` exists.
+#[cfg(target_os = "linux")]
+fn rename_noreplace(dir: RawFd, old: &CStr, new: &CStr) -> libc::c_int {
+    // SAFETY: both names are valid C strings and `dir` is an open folder descriptor.
+    unsafe { libc::renameat2(dir, old.as_ptr(), dir, new.as_ptr(), libc::RENAME_NOREPLACE) }
+}
+
+/// The same on macOS, where `renameat2` does not exist: `renameatx_np` with `RENAME_EXCL`.
+#[cfg(target_os = "macos")]
+fn rename_noreplace(dir: RawFd, old: &CStr, new: &CStr) -> libc::c_int {
+    // SAFETY: both names are valid C strings and `dir` is an open folder descriptor.
+    unsafe { libc::renameatx_np(dir, old.as_ptr(), dir, new.as_ptr(), libc::RENAME_EXCL) }
+}
+
 /// Write `bytes` as `name` into the folder `dir`: to the temporary name `tmp` first, through
 /// `write`, then renamed without replacing anything. On a failure after the temporary file is
 /// made, it is removed; nothing is then under either name.
@@ -466,16 +480,7 @@ pub fn place_in(
             return Err("a name holds a NUL".into());
         }
     };
-    // SAFETY: both names are valid C strings and `dir` is an open folder descriptor.
-    let r = unsafe {
-        libc::renameat2(
-            dir.as_raw_fd(),
-            old.as_ptr(),
-            dir.as_raw_fd(),
-            new.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
+    let r = rename_noreplace(dir.as_raw_fd(), &old, &new);
     if r != 0 {
         let e = io::Error::last_os_error();
         unlink();
