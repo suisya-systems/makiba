@@ -321,11 +321,12 @@ fn shell_step(w: &StateWriter, role: Role, args: &Value) -> Response {
             let value = step::normalized(key, str_arg(args, "value")?).map_err(usage)?;
             let Some(line) = step::setting_line(key, &value, project) else {
                 return Err(usage(format!(
-                    "the value of {key} is not empty, does not start with '-' and holds no control character: {value:?}"
+                    "the value of {key} does not start with '-' and holds no control character: {value:?}"
                 )));
             };
+            // A setting never set reads as empty: clearing it asks nothing of the person.
             let now = super::language::get(c, project.unwrap_or(""), key).map_err(internal)?;
-            if now.as_deref() == Some(value.as_str()) {
+            if now.as_deref().unwrap_or("") == value {
                 return Err(refuse(
                     ErrorKind::Conflict,
                     format!("{key} already reads {value:?}: nothing for the person to run"),

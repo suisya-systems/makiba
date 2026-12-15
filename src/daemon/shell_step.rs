@@ -88,14 +88,15 @@ fn plain(s: &str) -> bool {
 /// The command that sets `key` to `value`: `makiba config set <key> <value> [--project <p>]`,
 /// the value one shell word (`shell::word`). `None` for a key no step sets, a project given to an
 /// organization's key or missing from a project's, a project that is not a plain name, and a value
-/// that is empty, starts with `-` or holds a control character.
+/// that starts with `-` or holds a control character. An empty value (a list cleared, where
+/// [`normalized`] takes it) is the word `''`.
 pub fn setting_line(key: &str, value: &str, project: Option<&str>) -> Option<String> {
     let scoped = match (per_project(key)?, project) {
         (true, Some(p)) => plain(p),
         (false, None) => true,
         _ => false,
     };
-    let word = !value.is_empty() && !value.starts_with('-') && !value.chars().any(char::is_control);
+    let word = !value.starts_with('-') && !value.chars().any(char::is_control);
     if !scoped || !word {
         return None;
     }
