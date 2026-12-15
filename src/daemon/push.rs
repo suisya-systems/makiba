@@ -728,6 +728,14 @@ enum Done {
         side: &'static str,
         lines: Vec<String>,
     },
+    /// Issue 2185: the push's check of the content leaving the run (S-27) refused `files` at
+    /// `head` against `base`, as it judged them; nothing was pushed. `why` is the refusal's words.
+    ContentRefused {
+        head: String,
+        base: String,
+        why: String,
+        files: Vec<super::tracked_files::Refused>,
+    },
 }
 
 type Outcome = std::result::Result<Done, String>;
@@ -1248,7 +1256,9 @@ fn work(places: &Places, j: &Job) -> Outcome {
                 .flatten()
                 .is_some_and(|(t, _)| t == sent);
             // Issue 2006: the content leaving the run is content a file tool wrote, or trusted.
-            tracked_check(places, &repo, j, &base, &sent)?;
+            if let Some(refused) = tracked_check(places, &repo, j, &base, &sent)? {
+                return Ok(refused);
+            }
             push_head(&repo, &sent, &j.branch, &private)?;
             let check = j
                 .before
@@ -2410,16 +2420,19 @@ fn first_match(dir: &Path, objects: &str) -> std::result::Result<Option<Match>, 
     found
 }
 
-/// Issue 2006: `Err` with why `head` may not leave the run (`tracked_files::push_refusal`).
+/// Issue 2006: `Err` with why `head` may not leave the run while a stop holds it
+/// (`tracked_files::push_check`). Issue 2185: content no one wrote, read or approved is
+/// `Some(Done::ContentRefused)`, with the head and base judged, so that its record names them.
 fn tracked_check(
     places: &Places,
     repo: &Path,
     j: &Job,
     base: &str,
     head: &str,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<Option<Done>, String> {
+    use super::tracked_files::Check;
     let hooks = places.settings.with_file_name("git-hooks");
-    let why = super::tracked_files::push_refusal(
+    match super::tracked_files::push_check(
         &hooks,
         repo,
         &j.task,
@@ -2427,10 +2440,15 @@ fn tracked_check(
         base,
         head,
         &j.before.tracked,
-    )?;
-    match why {
-        None => Ok(()),
-        Some(why) => Err(format!("{why}; nothing was pushed")),
+    )? {
+        Check::Pass => Ok(None),
+        Check::Stopped(why) => Err(format!("{why}; nothing was pushed")),
+        Check::Content { why, files } => Ok(Some(Done::ContentRefused {
+            head: head.to_string(),
+            base: base.to_string(),
+            why: format!("{why}; nothing was pushed"),
+            files,
+        })),
     }
 }
 
@@ -2463,8 +2481,10 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
     let old = id(own)?;
     let head = &judged_head(j, head, |judged| is_ancestor(dir, head, judged))?;
     // Issue 2006: the worker's head is judged before makibad merges the base into it.
-    if let Some(places) = &j.before.local {
-        tracked_check(places, dir, j, &base_id, head)?;
+    if let Some(places) = &j.before.local
+        && let Some(refused) = tracked_check(places, dir, j, &base_id, head)?
+    {
+        return Ok(refused);
     }
     if !is_ancestor(dir, &old, head)? {
         // A restart after the merge was pushed and before it was recorded: origin holds the
@@ -3198,7 +3218,9 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
     }
     w.transaction(|w| {
         let (status, kind) = match outcome {
-            Err(_) | Ok(Done::Conflict { .. }) => ("failed", Some("conflict")),
+            Err(_) | Ok(Done::Conflict { .. } | Done::ContentRefused { .. }) => {
+                ("failed", Some("conflict"))
+            }
             Ok(Done::AcceptanceRefused { .. }) => ("failed", None),
             Ok(Done::NotPushed { .. }) => ("rejected", None),
             Ok(_) => ("done", None),
@@ -3502,6 +3524,46 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
                     "makibad did not push {head} of {}: the acceptance check's judgement of its \
                      {side} side fails ({first}). Nothing was pushed. {next}",
                     j.task
+                )
+            }
+            // Issue 2185: what was refused is recorded as judged, for the secretary's admit; the
+            // worker is told, as for an acceptance refusal.
+            Ok(Done::ContentRefused {
+                head,
+                base,
+                why,
+                files,
+            }) => {
+                w.append_event(&NewEvent {
+                    kind: "push_content_refused",
+                    actor: Some("makibad"),
+                    payload: Some(&json!({
+                        "task_id": j.task, "command_id": j.command, "head": head, "base": base,
+                        "files": files.iter().map(super::tracked_files::Refused::json)
+                            .collect::<Vec<_>>(),
+                    })),
+                    run_task_id: Some(&j.task),
+                    ..Default::default()
+                })?;
+                let told =
+                    tell_worker(w, &j.task, &format!("makibad did not push {head}: {why}."))?;
+                let next = if told {
+                    format!(
+                        "The worker is told. If it says the files are meant to be kept (an image, \
+                         a build output), put them to the person with admit (task {}); the \
+                         person's yes lets exactly these bytes through.",
+                        j.task
+                    )
+                } else {
+                    "The worker could not be told now (its run is parked, closed or held): give \
+                     it this refusal when it can."
+                        .to_string()
+                };
+                format!(
+                    "The {} of {} was not done: {why}. {} files were refused at {head}. {next}",
+                    j.verb,
+                    j.task,
+                    files.len()
                 )
             }
             // Returned above: a waiting command has not ended.

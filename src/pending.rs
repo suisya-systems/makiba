@@ -30,6 +30,7 @@ pub struct PendingContext(Value);
 impl PendingContext {
     /// The fields the getters read.
     pub const FIELDS: &'static [&'static str] = &[
+        "admit",
         "after_prs",
         "again",
         "ahead_issue",
@@ -76,6 +77,13 @@ impl PendingContext {
     /// `reason`, `launch`, `worktree`, as `daemon::transfer::ask` wrote them.
     pub fn transfer(&self) -> Option<&Value> {
         Some(&self.0["transfer"]).filter(|t| t.is_object())
+    }
+
+    /// What an admit's entry lets through (Issue 2185): `task`, `refusal` (the
+    /// `push_content_refused` event), `head`, `files` (each `path`, `blob`, `size`, `commit`)
+    /// and `reason`, as `daemon::admit::ask` wrote them.
+    pub fn admit(&self) -> Option<&Value> {
+        Some(&self.0["admit"]).filter(|t| t.is_object())
     }
 
     /// The step a shell step's entry asks the person to run in their own shell (Issue 2176):
@@ -209,6 +217,11 @@ impl PendingContext {
             | "auto_secretary_again" => question.lines().map(String::from).collect(),
             // Issue 2138: what changed, which the question does not name.
             "tracked_write" => vec![self.str("why")?.to_string()],
+            // Issue 2185: every file the yes lets through, and the secretary's reason.
+            "admit" => {
+                let a = self.admit()?;
+                crate::daemon::admit::shown(a["files"].as_array()?, a["reason"].as_str()?)
+            }
             _ => Vec::new(),
         };
         let mut fixed = serde_json::json!({"case": case, "n": n, "pr": pr, "id": id});
@@ -222,6 +235,12 @@ impl PendingContext {
             fixed["task"] = serde_json::json!(t["task"].as_str()?);
             fixed["name"] = serde_json::json!(t["name"].as_str()?);
             fixed["size"] = serde_json::json!(t["size"].as_u64()?);
+        }
+        // Issue 2185: whose files, and how many.
+        if case == "admit" {
+            let a = self.admit()?;
+            fixed["task"] = serde_json::json!(a["task"].as_str()?);
+            fixed["n"] = serde_json::json!(a["files"].as_array()?.len());
         }
         // Issue 2176: the parts the command is built from again (`shell_step::line_of`).
         if case == "shell_step" {
@@ -287,6 +306,8 @@ impl PendingContext {
             "decision" if self.0["ahead_issue"].is_i64() => "ahead",
             // Issue 2139: a file the secretary asks makibad to copy into a run's kept folder.
             "transfer" => "transfer",
+            // Issue 2185: files the push refused, which the secretary asks to let through.
+            "admit" => "admit",
             // Issue 1586: of the secretary, which has no task to hold or end.
             AUTO if self.str("subject") == Some("secretary") && self.0["again"] == true => {
                 "auto_secretary_again"

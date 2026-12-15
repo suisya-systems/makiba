@@ -400,6 +400,11 @@ own.transfer.if_yes	makibad がタスク {task} のワークツリーの .makiba
 own.transfer.if_no	何もコピーしません。makibad が預かっていた写しも消します。
 own.transfer.recommend	推奨はありません。
 own.transfer.why	このファイルが何のためのものかは、秘書だけが知っています。
+own.admit.question	ファイル用のツールで書かれていないため、プッシュがタスク {task} の {n} 個のファイルを拒みました（サイズと ID、秘書の理由は下にあります）。これらのファイルをこのままプッシュしますか?
+own.admit.if_yes	タスク {task} のプッシュで、これとまったく同じ内容のファイルを、どのパスに置かれていても送ります。作業者には、もう一度完了を報告するよう知らせます。1 バイトでも変わったファイルは、再び拒まれます。
+own.admit.if_no	何も記録しません。プッシュはこれらのファイルを拒み続けます。
+own.admit.recommend	推奨はありません。
+own.admit.why	どの内容をタスクの外に出すかは、あなただけが決めます。
 own.shell_step.question	秘書との会話ではなく、ご自身のシェルで実行してください: {cmd}
 own.shell_step.if_yes	makibad が完了を確認すると、この一覧から外し、秘書に知らせます。
 own.shell_step.if_no	完了するか秘書が取り下げるまで、一覧に残ります。代わりに実行されることはありません。

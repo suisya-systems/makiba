@@ -13,6 +13,9 @@
 //!   send (Issue 2132: reachable from the head and from no trusted commit: the base, the branch
 //!   at origin, a head the ledger records for the task) must be in a trusted tree or let through
 //!   by `certified`. The refusal names the first commit and path that hold each such blob.
+//!   Issue 2185: `push_check` gives the same judgement with the refused list (path, blob id,
+//!   size, first commit), which the push records; a blob the person let through for the task
+//!   (`files_admitted`, `daemon::admit`) passes as a file tool's would.
 //! - `remove` ends the folder with the run's close.
 
 use crate::db::Result;
@@ -280,6 +283,8 @@ pub struct Ledger {
     pub heads: Vec<String>,
     /// An entry of the task's stops is waiting for the person.
     pub open_entry: bool,
+    /// Issue 2185: every blob id the person let through for the task (`files_admitted`).
+    pub approved: BTreeSet<String>,
 }
 
 impl Ledger {
@@ -306,8 +311,50 @@ impl Ledger {
             params![task, LINE],
             |r| r.get(0),
         )?;
-        Ok(Ledger { heads, open_entry })
+        let approved = c
+            .prepare(
+                "SELECT DISTINCT json_extract(f.value, '$.blob')
+                   FROM events e, json_each(e.payload_json, '$.files') f
+                  WHERE e.kind = 'files_admitted' AND json_valid(e.payload_json)
+                    AND json_extract(e.payload_json, '$.task_id') = ?1",
+            )?
+            .query_map([task], |r| r.get::<_, Option<String>>(0))?
+            .collect::<rusqlite::Result<Vec<Option<String>>>>()?
+            .into_iter()
+            .flatten()
+            .filter(|b| b.len() == 40 && b.bytes().all(|c| c.is_ascii_hexdigit()))
+            .collect();
+        Ok(Ledger {
+            heads,
+            open_entry,
+            approved,
+        })
     }
+}
+
+/// Issue 2185: one blob the push refused, at the first commit and path that hold it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub path: String,
+    pub blob: String,
+    pub size: u64,
+    pub commit: String,
+}
+
+impl Refused {
+    /// As `push_content_refused` and `files_admitted` keep it.
+    pub fn json(&self) -> Value {
+        json!({"path": self.path, "blob": self.blob, "size": self.size, "commit": self.commit})
+    }
+}
+
+/// What the push check found (Issue 2185): nothing to refuse, a stop that holds the run, or
+/// content no one wrote, read or approved, with its words and its list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Check {
+    Pass,
+    Stopped(String),
+    Content { why: String, files: Vec<Refused> },
 }
 
 /// git in the project's clone: its output, or why not.
@@ -454,9 +501,7 @@ fn with_merges(
     }
 }
 
-/// Why `head` may not leave the run of `task` (Issue 2006), or `None`. `hooks` is
-/// `<state>/git-hooks`; `repo` the project's clone, where `base` and `head` are; `branch` the
-/// run's branch. A task with no folder is not checked (a launch before this check).
+/// Why `head` may not leave the run of `task` (Issue 2006), or `None`: `push_check` in words.
 pub fn push_refusal(
     hooks: &Path,
     repo: &Path,
@@ -466,21 +511,48 @@ pub fn push_refusal(
     head: &str,
     ledger: &Ledger,
 ) -> std::result::Result<Option<String>, String> {
+    Ok(
+        match push_check(hooks, repo, task, branch, base, head, ledger)? {
+            Check::Pass => None,
+            Check::Stopped(why) | Check::Content { why, .. } => Some(why),
+        },
+    )
+}
+
+/// Whether `head` may leave the run of `task` (Issue 2006). `hooks` is `<state>/git-hooks`;
+/// `repo` the project's clone, where `base` and `head` are; `branch` the run's branch. A task with
+/// no folder is not checked (a launch before this check). Issue 2185: a blob the person let
+/// through for the task (`ledger.approved`) passes as a file tool's would, and refused content
+/// comes with its list.
+pub fn push_check(
+    hooks: &Path,
+    repo: &Path,
+    task: &str,
+    branch: &str,
+    base: &str,
+    head: &str,
+    ledger: &Ledger,
+) -> std::result::Result<Check, String> {
     if !plain(task) {
         return Err(format!("task id {task:?} is not a plain name"));
     }
     let d = dir(hooks, task);
     if !d.is_dir() {
-        return Ok(None);
+        return Ok(Check::Pass);
     }
-    let (stops, certs) = {
+    let (stops, mut certs) = {
         let _lock = hook::lock(&d, hook::LOCK_WAIT).map_err(|e| {
             format!("the check of the content a worker's calls wrote cannot be read: {e}")
         })?;
         (hook::stops(&d), hook::certified(&d))
     };
+    certs.extend(ledger.approved.iter().map(|b| hook::Cert {
+        raw: b.clone(),
+        clean: b.clone(),
+        source: None,
+    }));
     if !stops.is_empty() || ledger.open_entry {
-        return Ok(Some(format!(
+        return Ok(Check::Stopped(format!(
             "the run is stopped by the check after its calls (a Bash call changed what git tracks \
              past the worktree): nothing is pushed until the person answers its pending entry{}",
             stops
@@ -538,20 +610,29 @@ pub fn push_refusal(
     let ok = with_merges(repo, &certs, trusted, &commits, &new)?;
     // Each refused blob once: the first commit and path that hold it.
     let mut seen = BTreeSet::new();
-    let mut bad: Vec<(String, String)> = Vec::new();
+    let mut bad: Vec<Refused> = Vec::new();
     for c in commits.lines().filter(|c| !c.is_empty()) {
         for (mode, b, p) in blobs(repo, c)? {
             if (mode == "100644" || mode == "100755")
                 && new.contains(&b)
                 && !ok.contains(&b)
-                && seen.insert(b)
+                && seen.insert(b.clone())
             {
-                bad.push((c.to_string(), p));
+                let size = String::from_utf8_lossy(&git(repo, &["cat-file", "-s", &b])?)
+                    .trim()
+                    .parse()
+                    .map_err(|e| format!("the size of blob {b} cannot be read: {e}"))?;
+                bad.push(Refused {
+                    path: p,
+                    blob: b,
+                    size,
+                    commit: c.to_string(),
+                });
             }
         }
     }
     if bad.is_empty() {
-        return Ok(None);
+        return Ok(Check::Pass);
     }
     let more = if bad.len() > 20 {
         format!(" and {} more", bad.len() - 20)
@@ -561,7 +642,13 @@ pub fn push_refusal(
     let named = bad
         .iter()
         .take(20)
-        .map(|(c, p)| format!("{p} in commit {}", &c[..c.len().min(12)]))
+        .map(|r| {
+            format!(
+                "{} in commit {}",
+                r.path,
+                &r.commit[..r.commit.len().min(12)]
+            )
+        })
         .collect::<Vec<_>>()
         .join(", ");
     let back = if pushed {
@@ -569,11 +656,17 @@ pub fn push_refusal(
     } else {
         format!("the base ({base})")
     };
-    Ok(Some(format!(
-        "the unpushed commits hold content no file tool wrote in this run and that was not in the \
-         base or already pushed: {named}{more}; a later commit that removes or rewrites it does \
-         not take it out of the pushed history. Rebuild the unpushed commits so that none holds \
-         it: for example `git reset --soft` to {back}, write each named file you keep with the \
-         Write tool (or remove it), commit again, and push again"
-    )))
+    Ok(Check::Content {
+        why: format!(
+            "the unpushed commits hold content no file tool wrote in this run and that was not in \
+             the base or already pushed: {named}{more}; a later commit that removes or rewrites it \
+             does not take it out of the pushed history. A binary or generated file the project \
+             keeps (an image, a build output) passes on the person's yes to its bytes: report \
+             blocked naming these files, and the secretary puts them to the person with admit. \
+             Anything else: rebuild the unpushed commits so that none holds it: for example `git \
+             reset --soft` to {back}, write each named file you keep with the Write tool (or \
+             remove it), commit again, and push again"
+        ),
+        files: bad,
+    })
 }

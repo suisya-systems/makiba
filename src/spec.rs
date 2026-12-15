@@ -154,6 +154,8 @@ pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
     "tracked_write_answered",
     "transfer_asked",
     "file_transferred",
+    "push_content_refused",
+    "files_admitted",
     "triage_lane_held",
     "pending_explain_asked",
     "pending_explained",
@@ -204,6 +206,7 @@ pub const PENDING_STATES: &[&str] = &[
 /// Every top-level field of a pending entry's `context_json` that SQL in `src/` names or
 /// `PendingContext` (src/pending.rs) reads.
 pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
+    "admit",
     "after_prs",
     "again",
     "ahead_issue",
@@ -300,6 +303,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.event_id",
     "$.fast_forward_only",
     "$.file",
+    "$.files",
     "$.follow_up",
     "$.follow_ups",
     "$.form",
@@ -1351,6 +1355,7 @@ pub enum Verb {
     Upgrade,
     Doctor,
     Transfer,
+    Admit,
 }
 
 impl Verb {
@@ -1394,6 +1399,7 @@ impl Verb {
         Verb::Upgrade,
         Verb::Doctor,
         Verb::Transfer,
+        Verb::Admit,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -1437,6 +1443,7 @@ impl Verb {
             Verb::Upgrade => "upgrade",
             Verb::Doctor => "doctor",
             Verb::Transfer => "transfer",
+            Verb::Admit => "admit",
         }
     }
 }
@@ -1752,6 +1759,13 @@ pub const VERBS: &[VerbSpec] = &[
         roles: ONLY_SECRETARY,
         tool: true,
         meaning: "Ask the person to let makibad copy a file of the secretary's folder into one run's kept folder.",
+    },
+    VerbSpec {
+        verb: Verb::Admit,
+        forms: &["--task <t> --reason <r>"],
+        roles: ONLY_SECRETARY,
+        tool: true,
+        meaning: "Ask the person to let the push send the files it refused for one task, by their bytes.",
     },
 ];
 

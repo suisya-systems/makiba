@@ -1,0 +1,248 @@
+//! Files the push refused, let through on the person's own yes (Issue 2185, line S-27).
+//!
+//! The push's check of the content leaving a run (`tracked_files::push_check`) refuses a blob no
+//! file tool wrote; a screenshot or a build output a project keeps (an STL, a PNG) is such a
+//! blob. When it refuses, the push records what it refused, exactly as it judged it
+//! (`push_content_refused`: the head and base it judged, and each file's path, blob id, size and
+//! first commit).
+//!
+//! - `ask` (the secretary's `admit`, in the door's transaction): the run is open; the task's
+//!   newest `push_content_refused` is put to the person as one entry (an escalated question, or a
+//!   belt stop for a run of a range), whose context keeps that list (`admit`). No git runs here:
+//!   the list is the push's own. An entry of the task that still waits is answered again.
+//! - only the person answers it, never typed (the door's `transfer_refusal`);
+//! - `granted` (the person's yes, from the door's `answer`): `files_admitted` is recorded from the
+//!   entry's own list, the worker is told and woken. The push then lets those blob ids through for
+//!   the task (`tracked_files::Ledger::approved`), at any path; a changed byte is a new blob and
+//!   is refused again. A no or a withdrawal records nothing.
+
+use crate::db::Result;
+use crate::db::writer::{NewEvent, StateWriter};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+
+/// The line of an admit's pending entry (`context_json` `stop_line`), and its context key.
+pub const LINE: &str = "admit";
+
+/// The most files one entry puts to the person.
+pub const MAX_FILES: usize = 200;
+
+/// One line of the card per file, and the secretary's reason last (`PendingContext::own`).
+pub fn shown(files: &[Value], reason: &str) -> Vec<String> {
+    let short = |v: &Value| {
+        let s = v.as_str().unwrap_or_default();
+        s[..s.len().min(12)].to_string()
+    };
+    let mut lines: Vec<String> = files
+        .iter()
+        .map(|f| {
+            format!(
+                "{}: {} bytes, blob {}, commit {}",
+                f["path"].as_str().unwrap_or_default(),
+                f["size"].as_u64().unwrap_or_default(),
+                short(&f["blob"]),
+                short(&f["commit"]),
+            )
+        })
+        .collect();
+    lines.push(format!("The secretary says: {reason}"));
+    lines
+}
+
+/// Whether pending entry `id` is an admit's.
+pub fn is_entry(c: &Connection, id: i64) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pending WHERE id = ?1 AND json_valid(context_json)
+                          AND json_extract(context_json, '$.stop_line') = 'admit')",
+        [id],
+        |r| r.get(0),
+    )
+}
+
+/// The secretary's `admit` of `task` for `reason`, in the door's transaction: `Err` with why when
+/// it is refused, else the pending entry put to the person.
+pub fn ask(
+    w: &StateWriter,
+    task: &str,
+    reason: &str,
+) -> Result<std::result::Result<Value, String>> {
+    let c = w.conn();
+    let run: Option<(String, Option<i64>)> = c
+        .query_row(
+            "SELECT status, range_id FROM runs WHERE task_id = ?1",
+            [task],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let range = match run {
+        None => return Ok(Err(format!("no task {task:?}"))),
+        Some((status, _)) if ["completed", "abandoned"].contains(&status.as_str()) => {
+            return Ok(Err(format!("the run of {task} is closed")));
+        }
+        Some((_, range)) => range,
+    };
+    let waiting: Option<i64> = c
+        .query_row(
+            "SELECT p.id FROM pending p JOIN runs r ON r.id = p.run_id
+             WHERE r.task_id = ?1 AND p.status IN ('open', 'escalated') AND json_valid(p.context_json)
+               AND json_extract(p.context_json, '$.stop_line') = 'admit'
+             ORDER BY p.id DESC LIMIT 1",
+            [task],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(id) = waiting {
+        return Ok(Ok(json!({"pending_id": id, "waiting": true})));
+    }
+    let refusal: Option<(i64, String)> = c
+        .query_row(
+            "SELECT id, payload_json FROM events WHERE kind = 'push_content_refused'
+               AND json_extract(payload_json, '$.task_id') = ?1 ORDER BY id DESC LIMIT 1",
+            [task],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((refusal, payload)) = refusal else {
+        return Ok(Err(format!(
+            "no push of {task} was refused for content no file tool wrote; there is nothing to put to the person"
+        )));
+    };
+    let payload: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+    let files: Vec<Value> = payload["files"].as_array().cloned().unwrap_or_default();
+    let head = payload["head"].as_str().unwrap_or_default().to_string();
+    if files.is_empty() {
+        return Ok(Err(format!(
+            "the refusal {refusal} of {task} names no file"
+        )));
+    }
+    if files.len() > MAX_FILES {
+        return Ok(Err(format!(
+            "the refusal {refusal} of {task} names {} files, more than the {MAX_FILES} one entry puts to the person; the worker rebuilds its commits so that fewer are left",
+            files.len()
+        )));
+    }
+    let n = files.len();
+    let question = format!(
+        "Should the push send {n} files of task {task} that no file tool wrote (refusal {refusal})? The secretary says: {reason}"
+    );
+    let background = format!(
+        "makibad's push of task {task} refused these files, because no file tool of the run wrote them (an image, a build output). Each is named by its git blob id: your yes lets exactly these bytes leave with the task's pushes, at any path; a changed byte is refused again.\n{}",
+        shown(&files, reason).join("\n")
+    );
+    let if_yes = format!(
+        "makibad records these {n} blob ids for task {task}; the push then sends them, and the worker is told to report done again."
+    );
+    let if_no = "Nothing is recorded; the push keeps refusing these files.".to_string();
+    let recommend = "None: makiba cannot tell whether the project keeps these files.";
+    let why = "Only the person decides which content leaves the run.";
+    let object = json!({
+        "task": task, "refusal": refusal, "head": head, "files": files, "reason": reason,
+    });
+    let id = match range {
+        Some(range) => {
+            let k: i64 = c.query_row(
+                "SELECT count(*) FROM pending p JOIN runs r ON r.id = p.run_id
+                  WHERE r.task_id = ?1 AND json_valid(p.context_json)
+                    AND json_extract(p.context_json, '$.stop_line') = 'admit'",
+                [task],
+                |r| r.get(0),
+            )?;
+            let (id, _) = super::belt::stop(
+                w,
+                &super::belt::Stop {
+                    range,
+                    task: Some(task),
+                    line: LINE,
+                    key: format!("{LINE}:{task}:{}", k + 1),
+                    question: question.clone(),
+                    background,
+                    if_yes,
+                    if_no,
+                    recommend,
+                    why,
+                    recommend_answer: "none",
+                    more: json!({"owner": true, "admit": object}),
+                },
+            )?;
+            id
+        }
+        None => {
+            let context = json!({
+                "stop_line": LINE, "by": "makibad", "to": crate::spec::AGENT_PERSON,
+                "owner": true, "background": background, "if_yes": if_yes, "if_no": if_no,
+                "recommend": recommend, "why": why, "recommend_answer": "none",
+                "admit": object,
+            });
+            c.execute(
+                "INSERT INTO pending (run_id, kind, question, context_json, status)
+                 VALUES ((SELECT id FROM runs WHERE task_id = ?1), 'question', ?2, ?3, 'escalated')",
+                params![task, question, context.to_string()],
+            )?;
+            let id = c.last_insert_rowid();
+            super::door::notice(
+                w,
+                crate::spec::AGENT_SECRETARY,
+                task,
+                &format!(
+                    "Pending entry {id} is escalated for the person: {question} Put it to the person; only the person answers it, never typed."
+                ),
+            )?;
+            id
+        }
+    };
+    Ok(Ok(
+        json!({"pending_id": id, "files": n, "refusal": refusal}),
+    ))
+}
+
+/// The person's yes to admit entry `id`, in the answer's transaction: `Err` with why when it is
+/// refused (nothing is recorded), else `files_admitted` from the entry's own list, and the worker
+/// is told and woken.
+pub fn granted(w: &StateWriter, id: i64) -> Result<std::result::Result<(), String>> {
+    let row: Option<(Option<String>, String)> = w
+        .conn()
+        .query_row(
+            "SELECT r.task_id, p.context_json FROM pending p LEFT JOIN runs r ON r.id = p.run_id
+             WHERE p.id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((Some(task), context)) = row else {
+        return Ok(Err(format!("pending entry {id} belongs to no run")));
+    };
+    let context = crate::pending::PendingContext::lossy(&context);
+    let a = context.admit().cloned().unwrap_or(Value::Null);
+    let (Some(refusal), Some(head), Some(files)) = (
+        a["refusal"].as_i64(),
+        a["head"].as_str(),
+        a["files"].as_array(),
+    ) else {
+        return Ok(Err(format!(
+            "pending entry {id} does not hold what an admit needs"
+        )));
+    };
+    if a["task"].as_str() != Some(task.as_str()) {
+        return Ok(Err(format!("pending entry {id} names another task")));
+    }
+    w.append_event(&NewEvent {
+        kind: "files_admitted",
+        actor: Some("makibad"),
+        payload: Some(&json!({
+            "task_id": task, "pending_id": id, "refusal": refusal, "head": head, "files": files,
+        })),
+        run_task_id: Some(&task),
+        ..Default::default()
+    })?;
+    super::park::unpark(w, &task, "admit", json!(id))?;
+    super::door::notice(
+        w,
+        &crate::spec::worker_agent_id(&task),
+        &task,
+        &format!(
+            "On the person's yes to pending entry {id}, the push lets through the {} files it refused at {head} (by their bytes). Report done again for makibad to push.",
+            files.len()
+        ),
+    )?;
+    Ok(Ok(()))
+}

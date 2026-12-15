@@ -402,6 +402,11 @@ own.transfer.if_yes	makibad copies it to .makiba-keep/transferred/{name} in task
 own.transfer.if_no	Nothing is copied, and makibad removes the copy it was holding.
 own.transfer.recommend	No recommendation.
 own.transfer.why	Only the secretary knows what the file is for.
+own.admit.question	The push refused {n} files of task {task} because no file tool wrote them (each is shown below with its size and id, and the secretary's reason). Should the push send exactly these files?
+own.admit.if_yes	The push sends these exact bytes for task {task}, at any path, and the worker is told to report done again. A changed byte is refused again.
+own.admit.if_no	Nothing is recorded, and the push keeps refusing these files.
+own.admit.recommend	No recommendation.
+own.admit.why	Only you decide which content leaves the task.
 own.shell_step.question	Type this in your own shell, not in the secretary's conversation: {cmd}
 own.shell_step.if_yes	When makibad sees it done, it takes this off your list and tells the secretary.
 own.shell_step.if_no	It stays on your list until it is done or the secretary withdraws it. Nothing is done for you.

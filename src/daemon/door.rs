@@ -211,7 +211,8 @@ fn read_path_refusal(
 
 /// Issue 2139: why `role` may not answer the entry `args` names, a transfer of a file of the
 /// secretary's (`transfer`), or `None`: only the person does, and never typed. Its withdrawal is
-/// not refused: it copies nothing.
+/// not refused: it copies nothing. Issue 2185: an admit's entry (`admit`), whose yes lets refused
+/// files leave the run, alike.
 fn transfer_refusal(
     w: &StateWriter,
     v: Verb,
@@ -224,16 +225,20 @@ fn transfer_refusal(
     let Some(id) = args["id"].as_i64() else {
         return Ok(None);
     };
-    if !super::transfer::is_entry(w.conn(), id)? {
+    let asks = if super::transfer::is_entry(w.conn(), id)? {
+        "whether makibad copies a file into a task's kept folder"
+    } else if super::admit::is_entry(w.conn(), id)? {
+        "whether the push sends files no file tool wrote"
+    } else {
         return Ok(None);
-    }
+    };
     Ok(if role != Role::Person {
         Some(format!(
-            "pending entry {id} asks whether makibad copies a file into a task's kept folder: only the person answers it"
+            "pending entry {id} asks {asks}: only the person answers it"
         ))
     } else if args["typed"] == json!(true) {
         Some(format!(
-            "pending entry {id} asks whether makibad copies a file into a task's kept folder: its answer is never typed"
+            "pending entry {id} asks {asks}: its answer is never typed"
         ))
     } else {
         None
@@ -426,6 +431,23 @@ fn transfer(w: &StateWriter, args: &Value, undo: &mut Vec<(PathBuf, Option<Vec<u
         Err(why) => Err(refuse(
             ErrorKind::Conflict,
             format!("the transfer is refused: {why}; nothing was asked"),
+            "",
+        )),
+    }
+}
+
+/// `admit` (Issue 2185), the secretary's: `admit::ask`, in the door's transaction.
+fn admit(w: &StateWriter, args: &Value) -> Response {
+    let task = str_arg(args, "task")?;
+    let reason = str_arg(args, "reason")?;
+    if reason.trim().is_empty() {
+        return Err(usage("the reason is not empty: the person reads it"));
+    }
+    match super::admit::ask(w, task, reason).map_err(internal)? {
+        Ok(v) => Ok(v),
+        Err(why) => Err(refuse(
+            ErrorKind::Conflict,
+            format!("the admit is refused: {why}; nothing was asked"),
             "",
         )),
     }
@@ -1157,7 +1179,7 @@ impl Door {
             return r;
         }
         // Issue 2139: whether makibad copies a file into a task's kept folder is the person's
-        // alone, never typed.
+        // alone, never typed. Issue 2185: so is whether the push sends files it refused.
         if let Some(message) = transfer_refusal(&w, v, role, &args).map_err(internal)? {
             let r = Err(refuse(
                 ErrorKind::Denied,
@@ -1819,6 +1841,7 @@ fn run(
         Verb::Report => report_saving(w, actor, role, args, undo),
         Verb::Suite => suite(w, actor, role, args),
         Verb::Transfer => transfer(w, args, undo),
+        Verb::Admit => admit(w, args),
         Verb::Close => close(w, actor, role, args),
         Verb::Show => show(w, actor, args),
         Verb::Inbox => {
@@ -3821,6 +3844,17 @@ fn answer(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
         return Err(refuse(
             ErrorKind::Conflict,
             format!("the file is not copied: {why}; nothing was recorded"),
+            "withdraw the entry (pending, action withdraw)",
+        ));
+    }
+    // Issue 2185: the person's yes to an admit lets those blobs through for the task.
+    if q.answer == "yes"
+        && super::admit::is_entry(w.conn(), q.id).map_err(internal)?
+        && let Err(why) = super::admit::granted(w, q.id).map_err(internal)?
+    {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!("the files are not let through: {why}; nothing was recorded"),
             "withdraw the entry (pending, action withdraw)",
         ));
     }
@@ -17225,6 +17259,14 @@ fn tool(v: Verb) -> Value {
                 ("reason".into(), text.clone()),
             ]),
             &["task", "file", "reason"],
+        ),
+        Verb::Admit => (
+            "The secretary: ask the person to let the push send the files it refused for one task because no file tool of the run wrote them (an image, a build output the project keeps), instead of the worker rebuilding its commits. Call it when the push's notice names refused files and the worker says they are meant to be kept; reason says what they are and how they were made, for the person. makibad puts the files of the task's newest such refusal (path, size, blob id, first commit) to the person as one pending entry (a belt stop for a task of a range); only the person answers it, never typed. On the person's yes the push lets exactly those bytes through for the task, at any path, and makibad tells the worker to report done again; a changed byte is refused again. A no or a withdrawal records nothing. Refused when no push of the task was refused for such content, or for more than 200 files; an entry of the task that still waits is answered again.",
+            Map::from_iter([
+                ("task".into(), text.clone()),
+                ("reason".into(), text.clone()),
+            ]),
+            &["task", "reason"],
         ),
         Verb::Merge => (
             "Ask makibad to merge a pull request: action request with repo (owner/name), pr, head (the full 40-character head of the CI notice) and method (squash, merge or rebase; default squash). makibad runs the acceptance gate at that head; refused: the verdict, nothing runs. Allowed under merge_approval_mode acceptance with no warning: accepted with the attempt's number, and makibad itself lands the pull request bound to that head (or adds it to the merge queue where the branch requires one); a notice says merged, enqueued, refused by GitHub or not known. Under merge_approval_mode human, or when the gate warns, the answer is pending with a pending_id: tell the person the pull request, the warnings and that they approve it in their shell with makiba merge approve <id>; only their key lets it land, a word in the conversation does not, and answer cannot. A new head, a replacement pull request or a landing withdraws the entry. The person's approval of a landing carries to a later head when every commit since is a merge of the base and the branch's own diff to the base is the same patch, by the same method, with no warning they were not shown and no hold for their answer: the answer is then accepted with approval_carried naming the approved head and entry, and no entry is made. A head whose only failed check is acceptance, failed by construction, gives a pending entry too, whose approval the person signs; makibad then posts the signed comment and reruns the failed jobs itself, and the next request at that head and method, once CI passed there, lands on that approval. makibad itself asks for such a head, at once, when its CI failed in acceptance alone and every acceptance-check line of that job's log is approvable (not when one says not approvable, another check failed or a hold stands): do not call merge for it, and its notice gives the answer. action withdraw with id (and an optional reason) withdraws a pending merge. Refused (conflict) for a pull request makibad does not follow, or one with an act awaiting its landing. Refused (conflict), nothing judged, at a head whose newest queue readiness is not ready (no can-be-queued notice), but for: a head makibad cannot judge (readiness unknown), with your finding by the readiness rule as found_ready; the request for a head with no checks (its CI watch ended no_checks:); and a head makibad itself asked for by construction. Such a refusal does not count as the head's request, so makibad asks once the head is told ready; the person's own request is not refused for this. action order records a merge order the person decided: repo, pr (the pull request that waits), exactly one of after_pr or after_issue (what must land first, in the same repository) and reason (the person's decision); the gate then refuses that pull request under either mode until the other has landed. The same order again is the first one; no action lifts it. A head makibad told you can be queued and that no merge request named is asked for by makibad itself, at once (after the set time MAKIBA_AUTO_MERGE_AFTER_MS when one is set), through the same gate, and you get a notice afterwards: do not call merge on that notice, and when a pull request must wait, hold it before the head you push can be ready. makibad asks for a head once; once a merge request that names the head is recorded, yours or its own, it asks again only after a request that could not be run. When its notice says the gate allowed its request, do not call merge for that head. When a merge request at a head (yours or makibad's) ends unavailable with no pending entry, or its merge act ends not known with the pull request open, makibad asks again for that head itself, by the same method, at most 3 times, while the head is the one it told you can be queued and no hold stands, and a notice tells you when it asks no more: do not call merge for that head meanwhile. Every other outcome is yours to act on, as the same answer to your own request would be: pending, unavailable naming a pending entry (the person's, as pending is), refused, refused by GitHub, not known for a pull request that could not be read, any outcome of the person's merge approve, or a head never told ready: deal with the cause and call merge again; a head under a hold waits for the hold's end. action hold with reason and either task (the task id, also before any pull request is recorded) or repo and pr keeps that task's pull request from being merged (for example, to land another one first); the hold stays across new heads and ends only at action lift (task, or repo and pr; optional reason), a landing or the run's close. A hold until another change lands names it with at most one of after_pr or after_issue (of the same repository, as an order does; refused when it has landed already). A hold for the person's answer takes for_person true and its question: reason is the question, with background, if_yes, if_no, recommend and why (plain once a conversation language is set; stop_kind and recommend_answer for a range task; owner as pending takes it); makibad makes the task's escalated pending entry from them in the same call (pending_id in the answer), and refuses the hold without them. Only the person's yes to that entry, its withdrawal, a landing or the run's close ends such a hold; its no keeps it; lift ends only the ordinary hold beside it. A hold refuses every merge request while it stands (yours, the person's and makibad's own) and the person's merge approve, saying what ends it; a request refused for a hold does not count as the head's request, so makibad asks after the lift. A hold is refused while a merge act of makibad awaits its landing. A refusal only the person's own merge on GitHub passes (no declared test, an edited existing test outside a range, a protected path changed) at a head whose CI and review passed makes a hand-merge request for the person, which the merge closes; tell the person its link. action hand with repo, pr and reason (one line) makes one in any other case the person must merge by hand, at the newest recorded head, with a hold; action withdraw with its id withdraws it.",
