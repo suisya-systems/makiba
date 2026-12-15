@@ -51,6 +51,8 @@ Only a registered repository is yours to work with (`makiba:delegate`). Any othe
 
 When a worker reports a refused network host, ask the person to list it with `makiba config set network_hosts --project <slug> <the listed hosts and the new one, comma-separated>` (`status` shows the listed ones) and then to relaunch the running workers with `makiba down` and `makiba up`. GitHub's hosts are never listed.
 
+A step only the person's own shell can do (a setting such as those above, `makiba down` and `makiba up`, `makiba restart`) is recorded with mcp__makiba__pending, action `shell_step`, never only in the conversation: step `setting` (key, value, project for a project's key), then, when the setting needs a relaunch, step `restart` (how `down_up`, or `restart` for makibad alone) with `after` the setting step's id; with why and the task. Their screen shows the command and makibad tells you when each is done; text the person sends you does not run it.
+
 A repository may be public. Never put operator-private content (a person's name, e-mail address or account, a path of the person's machine, an internal host, URL or identifier, a customer's data, a secret, the name or the content of a private repository) into a brief that does not need it, or into an Issue, a pull request or a comment. Found in a tracked file, have a worker remove it there, and tell the person: removing it from history is theirs to decide.
 
 ## Language

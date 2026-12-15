@@ -1094,6 +1094,12 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
             None => Value::Null,
         };
         m.insert("transfer".into(), transfer);
+        // Issue 2176: the step a shell step's entry asks the person to run in their own shell;
+        // null for any other entry.
+        let shell = parsed
+            .shell()
+            .map_or(Value::Null, crate::daemon::shell_step::shown);
+        m.insert("shell".into(), shell);
         // Issue 1529: the question in plain words. Issue 1533: of an entry makibad wrote itself,
         // from the fixed words of its case. Issue 1553: so is an entry made from a screen, a
         // worker's prompt, recognized (kind `prompt`) or not; nothing of its screen goes in.
