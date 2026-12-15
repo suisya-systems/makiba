@@ -316,7 +316,7 @@ fn two_scans_with_the_same_candidates_queue_one_notice() {
         "{second}"
     );
     assert_eq!(second["notified"], json!(false), "{second}");
-    std::thread::sleep(Duration::from_millis(300));
+    // The scan's event and its notice are written in one transaction: nothing to wait for.
     assert_eq!(org.notices().len(), 1, "{:?}", org.notices());
 }
 
@@ -348,7 +348,7 @@ fn a_project_with_no_goal_ledger_is_reported_once() {
     org.close();
     wait("the second scan", || org.scans().len() == 2);
     assert_eq!(org.scans()[1]["notified"], json!(false));
-    std::thread::sleep(Duration::from_millis(300));
+    // The scan's event and its notice are written in one transaction: nothing to wait for.
     let notices = org.notices();
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert_eq!(

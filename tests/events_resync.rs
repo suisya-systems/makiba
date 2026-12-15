@@ -36,6 +36,8 @@ struct Shared {
     seq: u64,
     conns: Vec<TcpStream>,
     down: bool,
+    /// Subscribe requests closed unanswered while the core was down.
+    refused: usize,
 }
 
 struct Core {
@@ -77,6 +79,7 @@ impl Core {
                     {
                         let mut s = sh.lock().unwrap();
                         if s.down {
+                            s.refused += 1;
                             return; // the base is restarting: the connection just closes
                         }
                         count.fetch_add(1, Ordering::SeqCst);
@@ -323,7 +326,15 @@ fn a_base_that_stays_down_for_a_while_is_waited_for() {
     resync(&rx);
     core.shared.lock().unwrap().down = true;
     core.drop_connections();
-    thread::sleep(Duration::from_millis(2500)); // two refused attempts: 1 s, then 2 s
+    // The base stays down until the client has been refused twice (backoff 1 s, then 2 s).
+    let until = std::time::Instant::now() + WAIT;
+    while core.shared.lock().unwrap().refused < 2 {
+        assert!(
+            std::time::Instant::now() < until,
+            "two refused reconnects within the limit"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
     core.shared.lock().unwrap().down = false;
     assert_eq!(resync(&rx).len(), 1);
 }
