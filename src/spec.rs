@@ -667,6 +667,14 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
         "pending[].recommend_answer",
         "yes, no or none; null when not set or another value",
     ),
+    (
+        "pending[].shell",
+        "a step for the person's own shell (Issue 2176), null for another entry: `step` \
+         (setting or restart), `key`, `project` and `value` of a setting, `how` (down_up or \
+         restart) and `after` (the setting step it follows) of a restart, `task`, and `command`, \
+         as the secretary's call built it (the screen builds it again from the parts); makibad \
+         runs none of it",
+    ),
     ("pending[].status", "the state of the entry"),
     (
         "pending[].stop_line",
