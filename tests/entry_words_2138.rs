@@ -368,6 +368,14 @@ fn every_case_of_an_entry_of_makibads_own_has_words_in_japanese() {
             }
             let key = format!("own.{case}.{part}");
             let (e, j) = (en.get(&key), ja.get(&key));
+            // Issue 2196: a shell step's reason is the secretary's text alone, so both
+            // languages are exactly the value.
+            if key == "own.shell_step.why" {
+                if e != "{why}" || j != "{why}" {
+                    missing.push(key);
+                }
+                continue;
+            }
             if e == key || j == key || e == j {
                 missing.push(key);
             }
