@@ -478,7 +478,15 @@ fn shown_issue_words(mut words: Vec<Value>, read: &Value) -> Vec<Value> {
     for p in list(&read["pending"]) {
         name(&p["issue"]["repo"], &p["issue"]["number"]);
     }
+    // Issue 2181: the words of a task with no Issue, for the runs not closed.
+    let tasks: std::collections::HashSet<String> = list(&read["runs"])
+        .iter()
+        .filter_map(|r| r["task_id"].as_str().map(String::from))
+        .collect();
     words.retain(|w| {
+        if let Some(task) = w["task_id"].as_str() {
+            return tasks.contains(task);
+        }
         let repo = w["repo"].as_str().unwrap_or_default().to_lowercase();
         named.contains(&(repo, w["issue"].as_i64().unwrap_or_default()))
     });
@@ -923,7 +931,7 @@ fn secretary_act(conn: &Connection, task: &str) -> rusqlite::Result<(Value, Valu
 /// The Issue a run works on: the number of the first `<project>#<N>` of its `issue_refs`, as
 /// `belt::issue_ref` writes it. None when the refs are not a JSON array of strings, or name no
 /// Issue of the run's own project.
-fn own_issue(project: &str, refs: &Value) -> Option<i64> {
+pub(crate) fn own_issue(project: &str, refs: &Value) -> Option<i64> {
     let refs: Value = serde_json::from_str(refs.as_str()?).ok()?;
     refs.as_array()?.iter().find_map(|r| {
         let (slug, n) = r.as_str()?.rsplit_once('#')?;
