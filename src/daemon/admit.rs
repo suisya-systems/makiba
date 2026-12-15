@@ -235,14 +235,18 @@ pub fn granted(w: &StateWriter, id: i64) -> Result<std::result::Result<(), Strin
         ..Default::default()
     })?;
     super::park::unpark(w, &task, "admit", json!(id))?;
+    let agent = crate::spec::worker_agent_id(&task);
     super::door::notice(
         w,
-        &crate::spec::worker_agent_id(&task),
+        &agent,
         &task,
         &format!(
             "On the person's yes to pending entry {id}, the push lets through the {} files it refused at {head} (by their bytes). Report done again for makibad to push.",
             files.len()
         ),
     )?;
+    // The work goes back to the worker: a run in review is in use again, also when the answer
+    // itself goes to the secretary (a belt stop of a range's task).
+    super::door::sent_back(w, &agent)?;
     Ok(Ok(()))
 }
