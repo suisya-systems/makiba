@@ -36,9 +36,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// The verification timeout of this test (`MAKIBA_VERIFY_TIMEOUT_MS`), in milliseconds.
-const TIMEOUT_MS: u64 = 400;
+///
+/// The working record must reach the subscription thread before the launch's deadline, counted
+/// from the `worker_spawned` stamp the test takes before it launches the stand-in terminal; that
+/// leaves `TIMEOUT_MS` for two statements, a stub launch and a thread hand-over. A starved CI runner
+/// took 780 ms for them (Issue 2189); 1.5 s leaves twice that, and `TIMEOUT_MS + PAST_MS` stays
+/// well under the stall (3 s).
+const TIMEOUT_MS: u64 = 1500;
 /// How far past the launch's deadline the held pass is let go, in milliseconds.
-const PAST_MS: u64 = 300;
+const PAST_MS: u64 = 200;
 const SPAWN: &str = "sec1";
 
 /// The stand-in, shared between the test and the daemon.
