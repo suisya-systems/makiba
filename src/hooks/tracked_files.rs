@@ -1503,6 +1503,9 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
         v["git_only"] = json!(only);
         v["patches"] = json!(patches);
         v["command"] = json!(super::command(payload));
+        if only {
+            v["found"] = Value::Object(pending_files(p, &e.generation)?);
+        }
         // [r6-1] Every file-tool call in flight has a Bash call in its span now.
         for mut r in inflight.into_iter().filter(Rec::is_file_tool) {
             r.v["bash_seen"] = json!(true);
@@ -1612,6 +1615,11 @@ fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
             rec.v["matches"] = json!(matches);
         }
     }
+    // Issue 2200: a git-only step records what it left at each path a file-tool call of the
+    // batch wrote, as it recorded at its start what it found there.
+    if rec.b("git_only") && !rec.b("synthetic") {
+        rec.v["left"] = Value::Object(pending_files(p, &e.generation)?);
+    }
     rec.v["posted_ms"] = json!(now_ms());
     rec.v["judged"] = json!(false);
     write_rec(&p.dir, DONE, &rec)?;
@@ -1620,6 +1628,59 @@ fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
         return Ok(());
     }
     judge(p, &e)
+}
+
+/// Issue 2200: what is now at each path a posted file-tool record of `generation`, not judged
+/// yet, names (`Info` as JSON), for a git-only step's `found` and `left`.
+fn pending_files(p: &Places, generation: &str) -> Result<serde_json::Map<String, Value>, String> {
+    let mut out = serde_json::Map::new();
+    let recs: Vec<Rec> = read_recs(&p.dir, DONE)
+        .into_iter()
+        .filter(|f| f.is_file_tool() && f.s("gen") == generation)
+        .collect();
+    if recs.is_empty() {
+        return Ok(out);
+    }
+    let root = Dir::open_root(&p.tree)?;
+    for f in &recs {
+        if let Some(rel) = f.v["file"].as_str()
+            && !out.contains_key(rel)
+        {
+            let (info, _) = probe(&root, rel, None)?;
+            out.insert(rel.to_string(), info.json());
+        }
+    }
+    Ok(out)
+}
+
+/// Issue 2200: whether the git-only records of the batch posted after the file-tool record `r`
+/// carry `rel` from `r`'s after-bytes to `now` with no write between them, each finding what the
+/// one before left; the record that last changed it, which must accept it.
+fn git_chain<'a>(r: &Rec, git_recs: &[&'a Rec], rel: &str, now: &Info) -> Option<&'a Rec> {
+    let posted = r.v["posted_ms"].as_u64()?;
+    let mut prev = Info {
+        kind: Kind::from(r.s("after_kind")),
+        raw: Some(r.v["after"].as_str()?.to_string()),
+        tuple: None,
+    };
+    let mut later: Vec<&&Rec> = git_recs
+        .iter()
+        .filter(|g| g.v["posted_ms"].as_u64().is_some_and(|t| t > posted))
+        .collect();
+    later.sort_by_key(|g| g.v["posted_ms"].as_u64().unwrap_or(0));
+    let mut changed = None;
+    for g in later {
+        let found = Info::from_json(g.v["found"].get(rel)?);
+        let left = Info::from_json(g.v["left"].get(rel)?);
+        if !found.same(&prev) {
+            return None;
+        }
+        if !left.same(&found) {
+            changed = Some(*g);
+        }
+        prev = left;
+    }
+    if prev.same(now) { changed } else { None }
 }
 
 /// The bytes the file-tool call's own input determines, if they can be told.
@@ -1702,6 +1763,7 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
         }
     }
     let git_recs: Vec<&&Rec> = batch.iter().filter(|r| r.b("git_only")).collect();
+    let git_recs_flat: Vec<&Rec> = git_recs.iter().map(|r| **r).collect();
     let mut head_tree: Option<BTreeMap<String, (String, String)>> = None;
     let mut forbidden: Vec<(String, Target)> = Vec::new();
     for (rel, ef) in &e.files {
@@ -1716,16 +1778,25 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
             if cf.kind == Kind::Absent {
                 continue;
             }
-            match r.v["after"].as_str() {
+            let target = match r.v["after"].as_str() {
                 Some(after)
                     if cf.raw.as_deref() == Some(after)
-                        && matches!(cf.kind, Kind::File | Kind::Exec) => {}
-                Some(after) => {
-                    let kind = Kind::from(r.s("after_kind"));
-                    forbidden.push((rel.clone(), Target::After(after.to_string(), kind)));
+                        && matches!(cf.kind, Kind::File | Kind::Exec) =>
+                {
+                    continue;
                 }
-                None if cf.same(ef) => {}
-                None => forbidden.push((rel.clone(), Target::E(ef.clone()))),
+                Some(after) => Target::After(after.to_string(), Kind::from(r.s("after_kind"))),
+                None if cf.same(ef) => continue,
+                None => Target::E(ef.clone()),
+            };
+            // Issue 2200: git-only steps after the file tool's call that alone carried the path
+            // to what it is now; the last that changed it is asked as in a batch of its own.
+            let accepted = match git_chain(r, &git_recs_flat, rel, &cf) {
+                Some(g) => git_accepts(p, &root, g, rel, &cf, &c, &mut head_tree)?,
+                None => false,
+            };
+            if !accepted {
+                forbidden.push((rel.clone(), target));
             }
             continue;
         }
