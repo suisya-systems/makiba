@@ -59,6 +59,7 @@ pub mod secretary;
 mod serial;
 pub mod settings;
 pub mod setup;
+pub mod shell_step;
 pub mod snapshot;
 pub mod suite;
 mod tick;
@@ -968,6 +969,13 @@ fn serve_until(
             clock.time("triage", || {
                 if let Err(e) = triage.pass(&w) {
                     eprintln!("makibad: triage: {e}");
+                }
+            });
+            // Issue 2176: the steps for the person's own shell that are done leave the person's
+            // list; before the delivery, which takes their notices on the same tick.
+            clock.time("shell_steps", || {
+                if let Err(e) = shell_step::settle(&w) {
+                    eprintln!("makibad: shell steps: {e}");
                 }
             });
             clock.time("delivery", || {

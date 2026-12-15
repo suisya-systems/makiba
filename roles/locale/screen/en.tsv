@@ -80,6 +80,7 @@ answer.title	Needs your answer
 answer.kind_decision	A decision
 answer.kind_question	A question
 answer.kind_permission	A permission request
+answer.kind_shell	A step in your own shell
 answer.background	Show the background
 answer.if_yes	If yes
 answer.if_no	If no
@@ -401,6 +402,11 @@ own.transfer.if_yes	makibad copies it to .makiba-keep/transferred/{name} in task
 own.transfer.if_no	Nothing is copied, and makibad removes the copy it was holding.
 own.transfer.recommend	No recommendation.
 own.transfer.why	Only the secretary knows what the file is for.
+own.shell_step.question	Type this in your own shell, not in the secretary's conversation: {cmd}
+own.shell_step.if_yes	When makibad sees it done, it takes this off your list and tells the secretary.
+own.shell_step.if_no	It stays on your list until it is done or the secretary withdraws it. Nothing is done for you.
+own.shell_step.recommend	Type it when you can.
+own.shell_step.why	{why}
 setup.approve	Approve this repository
 setup.owner	The secretary may then register and fetch every repository of {x}
 setup.host.npm	{path} downloads packages from it ({n})

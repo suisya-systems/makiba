@@ -240,6 +240,179 @@ fn transfer_refusal(
     })
 }
 
+/// Issue 2176: why no one may answer the entry `args` names yes or no, a step for the person's
+/// own shell (`shell_step`), or `None`. It leaves the list when makibad sees it done, or when the
+/// secretary withdraws it; an explain (Issue 2173) leaves it open and is not refused.
+fn shell_step_refusal(w: &StateWriter, v: Verb, args: &Value) -> rusqlite::Result<Option<String>> {
+    if v != Verb::Answer || !matches!(args["answer"].as_str(), Some("yes" | "no")) {
+        return Ok(None);
+    }
+    let Some(id) = args["id"].as_i64() else {
+        return Ok(None);
+    };
+    let shell: bool = w.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM pending WHERE id = ?1 AND json_valid(context_json)
+           AND json_extract(context_json, '$.by') = ?2)",
+        params![id, super::shell_step::BY],
+        |r| r.get(0),
+    )?;
+    Ok(shell.then(|| {
+        format!(
+            "pending entry {id} is a step in the person's own shell: it leaves the list when makibad sees it done; the secretary withdraws it with pending withdraw"
+        )
+    }))
+}
+
+/// `pending` action `shell_step` (Issue 2176), the secretary's: one escalated entry with no run
+/// for a step only the person's own shell can do, a setting (`key`, `value`, `project`) or a
+/// restart (`how`, and `after`, the setting step it follows), with `why` and maybe `task`.
+/// makibad builds the command from the checked parts (`shell_step::setting_line`,
+/// `restart_line`); nothing is run and no setting changes. The same command (and `after`) still
+/// escalated is that entry.
+fn shell_step(w: &StateWriter, role: Role, args: &Value) -> Response {
+    use super::shell_step as step;
+    if role != Role::Secretary {
+        return Err(refuse(
+            ErrorKind::Denied,
+            "only the secretary records a step in the person's own shell",
+            "",
+        ));
+    }
+    let c = w.conn();
+    let why = str_arg(args, "why")?.trim();
+    if why.is_empty() || why.chars().any(char::is_control) {
+        return Err(usage(
+            "why is one line saying why the person must run it, in the conversation language",
+        ));
+    }
+    let task = match args.get("task") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(t)) => {
+            if !run_exists(w, t)? {
+                return Err(refuse(ErrorKind::NotFound, format!("no task {t:?}"), ""));
+            }
+            Some(t.as_str())
+        }
+        Some(_) => return Err(usage("the argument task is a task id")),
+    };
+    let text = |name: &str| args.get(name).and_then(Value::as_str);
+    let shell = match str_arg(args, "step")? {
+        "setting" => {
+            let key = str_arg(args, "key")?;
+            let Some(per_project) = step::per_project(key) else {
+                return Err(usage(format!(
+                    "a shell step sets one of network_hosts, secretary_read_paths, conversation_language, artifact_language, allowed_repo_owners, required_checks, max_concurrent_workers, renew_idle_minutes, not {key:?}"
+                )));
+            };
+            let project = text("project").filter(|p| !p.is_empty());
+            match (per_project, project) {
+                (true, Some(p)) => {
+                    plain_name("project", p)?;
+                    active_project(w, p)?;
+                }
+                (true, None) => {
+                    return Err(usage(format!("{key} is a project's: name it with project")));
+                }
+                (false, Some(_)) => {
+                    return Err(usage(format!("{key} is the organization's: no project")));
+                }
+                (false, None) => {}
+            }
+            let value = step::normalized(key, str_arg(args, "value")?).map_err(usage)?;
+            let Some(line) = step::setting_line(key, &value, project) else {
+                return Err(usage(format!(
+                    "the value of {key} does not start with '-' and holds no control character: {value:?}"
+                )));
+            };
+            // A setting never set reads as empty: clearing it asks nothing of the person.
+            let now = super::language::get(c, project.unwrap_or(""), key).map_err(internal)?;
+            if now.as_deref().unwrap_or("") == value {
+                return Err(refuse(
+                    ErrorKind::Conflict,
+                    format!("{key} already reads {value:?}: nothing for the person to run"),
+                    "",
+                ));
+            }
+            json!({"step": "setting", "key": key, "project": project, "value": value,
+                   "how": null, "after": null, "task": task, "command": line})
+        }
+        "restart" => {
+            let how = str_arg(args, "how")?;
+            let Some(line) = step::restart_line(how) else {
+                return Err(usage(format!("how is down_up or restart, not {how:?}")));
+            };
+            let after = match args.get("after") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_i64()
+                        .ok_or_else(|| usage("after is the id of a shell step of a setting"))?,
+                ),
+            };
+            if let Some(id) = after {
+                let before: Option<(String, String)> = c
+                    .query_row(
+                        "SELECT status, context_json FROM pending WHERE id = ?1",
+                        [id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(internal)?;
+                let setting = before.as_ref().is_some_and(|(status, context)| {
+                    let context = PendingContext::lossy(context);
+                    let done = status == "escalated" || context.done_at().is_some();
+                    done && context.shell().is_some_and(|s| s["step"] == "setting")
+                });
+                if !setting {
+                    return Err(usage(format!(
+                        "after is the id of a shell step of a setting, still escalated or done: {id} is not"
+                    )));
+                }
+            }
+            json!({"step": "restart", "key": null, "project": null, "value": null,
+                   "how": how, "after": after, "task": task, "command": line})
+        }
+        other => return Err(usage(format!("step is setting or restart, not {other:?}"))),
+    };
+    let command = shell["command"].as_str().unwrap_or_default().to_string();
+    // One open step per command and `after`.
+    let open: Vec<(i64, String)> = c
+        .prepare(
+            "SELECT id, context_json FROM pending
+             WHERE status = 'escalated' AND run_id IS NULL AND json_valid(context_json)
+               AND json_extract(context_json, '$.by') = ?1 ORDER BY id",
+        )
+        .and_then(|mut q| {
+            q.query_map([step::BY], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+        .map_err(internal)?;
+    for (id, context) in open {
+        let context = PendingContext::lossy(&context);
+        if let Some(s) = context.shell()
+            && s["command"] == json!(command)
+            && s["after"] == shell["after"]
+        {
+            return Ok(json!({"id": id, "status": "escalated", "command": command}));
+        }
+    }
+    let context = json!({
+        "by": step::BY, "shell": shell, "why": why,
+        "if_yes": "makibad sees it done, takes it off the person's list and tells you.",
+        "if_no": "It stays on the person's list until it is done or you withdraw it.",
+        "recommend": "Run it.",
+    });
+    c.execute(
+        "INSERT INTO pending (run_id, kind, question, context_json, status)
+         VALUES (NULL, 'question', ?1, ?2, 'escalated')",
+        params![
+            format!("Run in your own shell: {command}"),
+            context.to_string()
+        ],
+    )
+    .map_err(internal)?;
+    Ok(json!({"id": c.last_insert_rowid(), "status": "escalated", "command": command}))
+}
+
 /// `transfer` (Issue 2139), the secretary's: `transfer::ask`, in the door's transaction.
 fn transfer(w: &StateWriter, args: &Value, undo: &mut Vec<(PathBuf, Option<Vec<u8>>)>) -> Response {
     let task = str_arg(args, "task")?;
@@ -990,6 +1163,16 @@ impl Door {
                 ErrorKind::Denied,
                 message,
                 "the person answers it with makiba answer in their own shell",
+            ));
+            let _ = record(&w, &actor, verb, &args, idem, &r);
+            return r;
+        }
+        // Issue 2176: a step for the person's own shell is run, not answered yes or no.
+        if let Some(message) = shell_step_refusal(&w, v, &args).map_err(internal)? {
+            let r = Err(refuse(
+                ErrorKind::Denied,
+                message,
+                "the person runs its command in their own shell",
             ));
             let _ = record(&w, &actor, verb, &args, idem, &r);
             return r;
@@ -2359,6 +2542,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
     match str_arg(args, "action")? {
         "set_aside" => set_aside(w, role, args),
         "explained" => explained(w, role, args),
+        "shell_step" => shell_step(w, role, args),
         "not_pending" => {
             if role != Role::Secretary {
                 return Err(refuse(
@@ -16833,13 +17017,26 @@ fn tool(v: Verb) -> Value {
             &["task_id"],
         ),
         Verb::Pending => (
-            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. The person is asked once: add is refused, with the entry's number, while an unanswered entry of the task asks about the same stop (a stop question makibad wrote, or your own escalated design or review-round question). stop_line (budget, tests, gate) names the stop your question is about, own says it is about none of them; a stop makibad writes later of that line takes your entry's place. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it sets such an allowance, and that yes raises the task's allowance to the entry's number by itself. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why, and background where the entry has one), and in language the code of the language they are written in (words in another are refused): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them, and apart from them explain_asked, the person's requests for more explanation. explained (id, text, and optionally language and plain) records your explanation after the person asked for more explanation of an entry (makibad's notice says so): the entry stayed open with no answer; with plain it rewrites the plain words the entry holds, only where they were written for it, and the entry keeps its number. set_aside (id, reason) is the secretary's own: it sets aside the entry of a step auto mode refused for the secretary when nothing needs it, with a one-line reason; the entry leaves the person's list but stays listed with the reason, and the person can still answer or withdraw it. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; when an entry already holds that question, escalate with its id and covers links it (also an escalated or answered one) instead of making another; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold.",
+            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. The person is asked once: add is refused, with the entry's number, while an unanswered entry of the task asks about the same stop (a stop question makibad wrote, or your own escalated design or review-round question). stop_line (budget, tests, gate) names the stop your question is about, own says it is about none of them; a stop makibad writes later of that line takes your entry's place. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it sets such an allowance, and that yes raises the task's allowance to the entry's number by itself. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why, and background where the entry has one), and in language the code of the language they are written in (words in another are refused): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them, and apart from them explain_asked, the person's requests for more explanation. explained (id, text, and optionally language and plain) records your explanation after the person asked for more explanation of an entry (makibad's notice says so): the entry stayed open with no answer; with plain it rewrites the plain words the entry holds, only where they were written for it, and the entry keeps its number. set_aside (id, reason) is the secretary's own: it sets aside the entry of a step auto mode refused for the secretary when nothing needs it, with a one-line reason; the entry leaves the person's list but stays listed with the reason, and the person can still answer or withdraw it. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; when an entry already holds that question, escalate with its id and covers links it (also an escalated or answered one) instead of making another; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold. shell_step records a step only the person's own shell can do, never only in the conversation: step setting (key, value, and project for a project's key) or step restart (how: down_up for makiba down && makiba up, which relaunches the workers, restart for makiba restart; after, the id of the setting step it must follow), why (one line, in the conversation language) and optionally task. makibad builds the command, puts it on the person's screen, runs nothing and changes no setting; nobody answers it yes or no. makibad withdraws it and tells you when it sees it done: the setting reads the value back, or makibad started again (for down_up, after a makiba down and the makiba up that relaunched the runs); after an after, only once that setting took effect.",
             Map::from_iter(
                 [
                     (
                         "action".into(),
-                        json!({"type": "string", "enum": ["add", "escalate", "withdraw", "set_aside", "explained", "list", "count", "not_pending"]}),
+                        json!({"type": "string", "enum": ["add", "escalate", "withdraw", "set_aside", "explained", "shell_step", "list", "count", "not_pending"]}),
                     ),
+                    // Issue 2176: `shell_step`'s parts.
+                    (
+                        "step".into(),
+                        json!({"type": "string", "enum": ["setting", "restart"]}),
+                    ),
+                    ("key".into(), text.clone()),
+                    ("value".into(), text.clone()),
+                    ("project".into(), text.clone()),
+                    (
+                        "how".into(),
+                        json!({"type": "string", "enum": ["down_up", "restart"]}),
+                    ),
+                    ("after".into(), json!({"type": "integer"})),
                     // Issue 2173: `explained`'s explanation and the language it is written in.
                     ("text".into(), text.clone()),
                     ("language".into(), text.clone()),

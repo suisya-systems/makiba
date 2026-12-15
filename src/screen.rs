@@ -975,16 +975,17 @@ fn top(c: &Ctx, rows: &[Value]) -> Value {
 pub(crate) fn own_words(w: &Words, plain: &mut Value) {
     let fixed = plain["fixed"].clone();
     let case = fixed["case"].as_str().unwrap_or_default();
-    // Issue 2139: a transfer's file name and size.
-    let mut values: Vec<(&str, String)> =
-        ["n", "pr", "id", "task", "path", "project", "name", "size"]
-            .into_iter()
-            .filter_map(|name| match &fixed[name] {
-                Value::Null => None,
-                Value::String(s) => Some((name, s.clone())),
-                v => Some((name, v.to_string())),
-            })
-            .collect();
+    // Issue 2139: a transfer's file name and size. Issue 2176: a shell step's reason.
+    let mut values: Vec<(&str, String)> = [
+        "n", "pr", "id", "task", "path", "project", "name", "size", "why",
+    ]
+    .into_iter()
+    .filter_map(|name| match &fixed[name] {
+        Value::Null => None,
+        Value::String(s) => Some((name, s.clone())),
+        v => Some((name, v.to_string())),
+    })
+    .collect();
     // A command to type is not a word of the screen: it is built here, as the controls' lines are.
     match case {
         "pause_gate" | "pause_launch" => {
@@ -992,6 +993,12 @@ pub(crate) fn own_words(w: &Words, plain: &mut Value) {
         }
         "merge" | "merge_sign" => {
             values.push(("cmd", format!("makiba merge refuse {}", fixed["id"])));
+        }
+        // Issue 2176: the step's command, built again from its checked parts.
+        "shell_step" => {
+            if let Some(line) = crate::daemon::shell_step::line_of(&fixed) {
+                values.push(("cmd", line));
+            }
         }
         _ => {}
     }
@@ -1113,7 +1120,11 @@ fn answers(c: &Ctx) -> Value {
                 .iter()
                 .flat_map(|r| arr(&r["stops"]))
                 .find(|s| s["id"] == p["id"]);
-            let kind = if stop.is_some() {
+            // Issue 2176: a step for the person's own shell, which is run, not answered.
+            let shell = p["shell"].is_object();
+            let kind = if shell {
+                "answer.kind_shell"
+            } else if stop.is_some() {
                 "answer.kind_decision"
             } else if p["kind"] == "prompt" || p["plain"]["fixed"]["case"] == "permission_unknown" {
                 "answer.kind_permission"
@@ -1134,7 +1145,7 @@ fn answers(c: &Ctx) -> Value {
                 .filter(|a| *a == "yes" || *a == "no")
                 .map_or(Value::Null, |a| json!(a));
             // Issue 1562: the door takes no answer to a prompt that was not recognized.
-            let answerable = p["plain"]["fixed"]["case"] != "permission_unknown";
+            let answerable = p["plain"]["fixed"]["case"] != "permission_unknown" && !shell;
             let lines = match p["id"].as_i64().filter(|_| answerable) {
                 Some(id) => json!({"yes": format!("makiba answer {id} yes"),
                                    "no": format!("makiba answer {id} no")}),
@@ -1169,6 +1180,7 @@ fn answers(c: &Ctx) -> Value {
                 "range_id": p["range_id"], "stop_line": p["stop_line"],
                 "stop_kind": stop.map_or(Value::Null, |s| s["kind"].clone()),
                 "lines": lines,
+                "shell": shell_part(&p["shell"]),
             });
             add_words(&mut entry, words, &original);
             plain_words(c.w, &mut entry, p);
@@ -1205,6 +1217,20 @@ fn answers(c: &Ctx) -> Value {
                      "discussing": c.w.get("answer.discussing")},
            "card_words": card_words,
            "confirm_words": confirm_words})
+}
+
+/// Issue 2176: an answer entry's `shell`, the step to run in the person's own shell, null for
+/// any other entry. Its `command` is built again here from the parts and their checks
+/// (`shell_step::line_of`), never taken from the record: null when a part fails them.
+fn shell_part(s: &Value) -> Value {
+    if !s.is_object() {
+        return Value::Null;
+    }
+    json!({
+        "step": s["step"], "command": crate::daemon::shell_step::line_of(s),
+        "key": s["key"], "project": s["project"], "value": s["value"], "how": s["how"],
+        "after": s["after"], "task": s["task"],
+    })
 }
 
 /// The keys of `answers.card_words` (Issue 2148), each from the row `answer.card.<key>`; the

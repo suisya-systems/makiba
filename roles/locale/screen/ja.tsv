@@ -77,6 +77,7 @@ answer.title	判断待ち
 answer.kind_decision	判断
 answer.kind_question	質問
 answer.kind_permission	許可の依頼
+answer.kind_shell	ご自身のシェルで実行
 answer.background	背景を表示
 answer.if_yes	はいの場合
 answer.if_no	いいえの場合
@@ -399,6 +400,11 @@ own.transfer.if_yes	makibad がタスク {task} のワークツリーの .makiba
 own.transfer.if_no	何もコピーしません。makibad が預かっていた写しも消します。
 own.transfer.recommend	推奨はありません。
 own.transfer.why	このファイルが何のためのものかは、秘書だけが知っています。
+own.shell_step.question	秘書との会話ではなく、ご自身のシェルで実行してください: {cmd}
+own.shell_step.if_yes	makibad が完了を確認すると、この一覧から外し、秘書に知らせます。
+own.shell_step.if_no	完了するか秘書が取り下げるまで、一覧に残ります。代わりに実行されることはありません。
+own.shell_step.recommend	都合のよいときに実行してください。
+own.shell_step.why	秘書の理由: {why}
 setup.approve	このリポジトリを承認
 setup.owner	窓口は {x} のすべてのリポジトリを登録して取得できるようになります
 setup.host.npm	{path} がここからパッケージを取得します({n}件)

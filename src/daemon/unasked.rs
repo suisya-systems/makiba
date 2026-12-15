@@ -231,7 +231,8 @@ fn db_time(w: &StateWriter, ms: i64) -> Result<String> {
     )?)
 }
 
-/// Whether the secretary added or escalated a pending entry from `start` to `end` (milliseconds):
+/// Whether the secretary added or escalated a pending entry, or recorded a step for the person's
+/// own shell (Issue 2176), from `start` to `end` (milliseconds):
 /// a done `pending` call of its own, received in that span. By the time of its
 /// `command_received` event, through the time index; a row whose arguments are not JSON counts as
 /// no call.
@@ -243,7 +244,8 @@ fn pending_in_turn(w: &StateWriter, start: i64, end: i64) -> Result<bool> {
            WHERE +e.kind = 'command_received' AND e.occurred_at >= ?1 AND e.occurred_at <= ?2
              AND c.actor = ?3 AND c.verb = 'pending' AND c.status = 'done'
              AND CASE WHEN json_valid(c.args_json)
-                   THEN COALESCE(json_extract(c.args_json, '$.action') IN ('add', 'escalate'), 0)
+                   THEN COALESCE(json_extract(c.args_json, '$.action')
+                                 IN ('add', 'escalate', 'shell_step'), 0)
                    ELSE 0 END)
          -- Issue 1789: makibad escalates a permission prompt itself, so the secretary relays it
          -- with no pending call of its own.

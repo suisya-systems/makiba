@@ -18,6 +18,9 @@ pub(crate) const PAUSED_BY_REFUSALS: &str =
     "the merge gate refused two pull requests of the range in a row";
 pub(crate) const PAUSED_BY_LAUNCHES: &str = "two launches of the range failed in a row";
 
+/// The `by` of a shell step's entry (`daemon::shell_step::BY`).
+const BY_SHELL: &str = crate::daemon::shell_step::BY;
+
 /// The parsed `context_json` of a pending entry. What it holds is what `serde_json` read; an
 /// unreadable text read with [`PendingContext::lossy`] holds `null`, and every getter of a field
 /// it does not hold, or holds with another type, gives `None`.
@@ -34,6 +37,7 @@ impl PendingContext {
         "background",
         "by",
         "cause",
+        "done_at",
         "edits_tests",
         "hand",
         "head",
@@ -54,6 +58,7 @@ impl PendingContext {
         "repo",
         "requested_by",
         "set_aside",
+        "shell",
         "stop_line",
         "subject",
         "tests",
@@ -71,6 +76,18 @@ impl PendingContext {
     /// `reason`, `launch`, `worktree`, as `daemon::transfer::ask` wrote them.
     pub fn transfer(&self) -> Option<&Value> {
         Some(&self.0["transfer"]).filter(|t| t.is_object())
+    }
+
+    /// The step a shell step's entry asks the person to run in their own shell (Issue 2176):
+    /// `step`, `key`, `project`, `value`, `how`, `after`, `task` and `command`, as
+    /// `door::shell_step` wrote them; `None` for any other entry.
+    pub fn shell(&self) -> Option<&Value> {
+        Some(&self.0["shell"]).filter(|s| s.is_object() && self.str("by") == Some(BY_SHELL))
+    }
+
+    /// When makibad saw a shell step done (Issue 2176): the time of what showed it.
+    pub fn done_at(&self) -> Option<&str> {
+        self.str("done_at")
     }
 
     /// `text` parsed, or the error of an unreadable text.
@@ -157,6 +174,8 @@ impl PendingContext {
                 _ => return None,
             },
             "makibad" => self.stop_case(question)?,
+            // Issue 2176: a step for the person's own shell, which the secretary recorded.
+            BY_SHELL => "shell_step",
             _ => return None,
         };
         let n = match case {
@@ -203,6 +222,16 @@ impl PendingContext {
             fixed["task"] = serde_json::json!(t["task"].as_str()?);
             fixed["name"] = serde_json::json!(t["name"].as_str()?);
             fixed["size"] = serde_json::json!(t["size"].as_u64()?);
+        }
+        // Issue 2176: the parts the command is built from again (`shell_step::line_of`).
+        if case == "shell_step" {
+            let s = self.shell()?;
+            crate::daemon::shell_step::line_of(s)?;
+            for part in ["step", "key", "project", "value", "how", "after", "task"] {
+                fixed[part] = s[part].clone();
+            }
+            // Why the person runs it, in the secretary's words (the conversation language).
+            fixed["why"] = self.str("why")?.into();
         }
         Some(serde_json::json!({
             "fixed": fixed,
