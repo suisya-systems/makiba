@@ -1235,7 +1235,16 @@ fn shell_part(s: &Value) -> Value {
 
 /// The keys of `answers.card_words` (Issue 2148), each from the row `answer.card.<key>`; the
 /// screen puts the part where `{text}` stands.
-const ANSWER_CARD: [&str; 6] = ["recommend", "if_yes", "if_no", "background", "why", "more"];
+const ANSWER_CARD: [&str; 8] = [
+    "recommend",
+    "if_yes",
+    "if_no",
+    "background",
+    "why",
+    "more",
+    "copy",
+    "after_entry",
+];
 
 /// The keys of `answers.confirm_words` (Issue 1673), each from the row `answer.confirm.<key>`.
 const ANSWER_CONFIRM: [&str; 16] = [
