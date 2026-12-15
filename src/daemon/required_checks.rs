@@ -444,7 +444,8 @@ fn read_protection(
     cancel: &AtomicBool,
 ) -> std::result::Result<Protection, String> {
     let path = format!("repos/{repo}/branches/{branch}/protection/required_status_checks");
-    Ok(match run_gh(gh, &["api", &path], cancel) {
+    let args = ["api", "--hostname", "github.com", &path];
+    Ok(match run_gh(gh, &args, cancel) {
         Ok(out) => {
             let v: Value = serde_json::from_str(&out)
                 .map_err(|e| format!("the protection's answer is not JSON: {e}"))?;
@@ -477,8 +478,8 @@ fn read_rules(
     cancel: &AtomicBool,
 ) -> std::result::Result<(Vec<String>, Vec<String>), String> {
     let path = format!("repos/{repo}/rules/branches/{branch}");
-    let out = run_gh(gh, &["api", "--paginate", &path], cancel)
-        .map_err(|e| format!("reading {path}: {}", failure(e)))?;
+    let args = ["api", "--paginate", "--hostname", "github.com", &path];
+    let out = run_gh(gh, &args, cancel).map_err(|e| format!("reading {path}: {}", failure(e)))?;
     let mut rulesets = Vec::new();
     let mut history = BTreeSet::new();
     // `--paginate` writes one JSON array per page.

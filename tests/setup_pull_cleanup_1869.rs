@@ -91,9 +91,8 @@ fn a_failed_write_removes_the_branch_it_made() {
     );
     let calls = std::fs::read_to_string(&calls).unwrap();
     assert!(
-        calls
-            .lines()
-            .any(|l| l == "api -X DELETE repos/acme/shop/git/refs/heads/makiba-setup"),
+        calls.lines().any(|l| l
+            == "api -X DELETE --hostname github.com repos/acme/shop/git/refs/heads/makiba-setup"),
         "{calls}"
     );
 }

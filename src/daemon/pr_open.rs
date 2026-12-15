@@ -65,7 +65,7 @@ pub(super) fn list(repo: &str, branch: &str) -> Result<Vec<Found>, String> {
         query(owner),
         query(branch)
     );
-    let out = gh(&["api", &path])?;
+    let out = gh(&["api", &path, "--hostname", "github.com"])?;
     let rows: Vec<Value> = serde_json::from_str(&out)
         .map_err(|e| format!("the list of pull requests cannot be read: {e}"))?;
     if rows.len() >= PAGE {
@@ -122,6 +122,8 @@ pub(super) fn create(
         &format!("base={base}"),
         "-f",
         &format!("body={body}"),
+        "--hostname",
+        "github.com",
     ])?;
     let v: Value = serde_json::from_str(&out).unwrap_or(json!(null));
     let number = v["number"]

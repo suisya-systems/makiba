@@ -1554,7 +1554,16 @@ fn blob(repo: &Path, id: &str) -> Result<Vec<u8>, Reject> {
 /// `Fault::Refused`.
 pub fn gh_lines_read(program: &str, path: &str, jq: &str) -> Result<Vec<Value>, Fault> {
     let what = format!("cannot read {path} from GitHub");
-    let out = with_tries(|| gh_try(program, &["api", "--paginate", path, "--jq", jq], &what))?;
+    let args = [
+        "api",
+        "--paginate",
+        path,
+        "--jq",
+        jq,
+        "--hostname",
+        "github.com",
+    ];
+    let out = with_tries(|| gh_try(program, &args, &what))?;
     out.lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).map_err(|e| Fault::Refused(format!("{what}: {e}"))))
@@ -1717,7 +1726,8 @@ impl Ci {
         let program = self.program.clone();
         let read = with_tries(|| {
             let never = AtomicBool::new(false);
-            match gh::run_gh_tail(&program, &["api", &path], &never, LOG_KEEP) {
+            let args = ["api", &path, "--hostname", "github.com"];
+            match gh::run_gh_tail(&program, &args, &never, LOG_KEEP) {
                 Ok(r) => Try::Done(Ok(r)),
                 Err(e) => match gh_failure(&program, e) {
                     (why, true) => Try::Again(format!("{what}: {why}")),

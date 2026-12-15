@@ -523,7 +523,11 @@ impl ApprovedSteps {
         self.spawn(a.id, move || {
             Answer::Rerun(
                 run,
-                call(&gh, &["api", "--method", "POST", &ep]).map(|_| ()),
+                call(
+                    &gh,
+                    &["api", "--method", "POST", &ep, "--hostname", "github.com"],
+                )
+                .map(|_| ()),
             )
         });
     }
@@ -560,7 +564,15 @@ fn call(gh: &Gh, args: &[&str]) -> std::result::Result<String, String> {
 fn read_comments(gh: &Gh, ep: &str) -> std::result::Result<Vec<String>, String> {
     let out = call(
         gh,
-        &["api", "--paginate", ep, "--jq", ".[] | .body | tojson"],
+        &[
+            "api",
+            "--paginate",
+            ep,
+            "--jq",
+            ".[] | .body | tojson",
+            "--hostname",
+            "github.com",
+        ],
     )?;
     out.lines()
         .filter(|l| !l.trim().is_empty())
@@ -575,7 +587,16 @@ fn read_comments(gh: &Gh, ep: &str) -> std::result::Result<Vec<String>, String> 
 fn post(gh: &Gh, ep: &str, body: &str) -> std::result::Result<(), String> {
     call(
         gh,
-        &["api", "--method", "POST", ep, "-f", &format!("body={body}")],
+        &[
+            "api",
+            "--method",
+            "POST",
+            ep,
+            "-f",
+            &format!("body={body}"),
+            "--hostname",
+            "github.com",
+        ],
     )
     .map(|_| ())
 }
@@ -589,6 +610,8 @@ fn read_runs(gh: &Gh, ep: &str) -> std::result::Result<Vec<Run>, String> {
             ep,
             "--jq",
             ".workflow_runs[] | {id, run_attempt, status, conclusion}",
+            "--hostname",
+            "github.com",
         ],
     )?;
     out.lines()

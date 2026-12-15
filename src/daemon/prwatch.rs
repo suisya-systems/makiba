@@ -224,6 +224,8 @@ fn observe(
             &format!("repos/{repo}/commits/{head}/check-runs?per_page=100"),
             "--jq",
             ".check_runs[] | {name, status, conclusion, id, app: .app.slug, url: .html_url}",
+            "--hostname",
+            "github.com",
         ],
         cancel,
     )?;
@@ -235,6 +237,8 @@ fn observe(
             &format!("repos/{repo}/commits/{head}/status?per_page=100"),
             "--jq",
             ".statuses[] | {context, state}",
+            "--hostname",
+            "github.com",
         ],
         cancel,
     )?;
@@ -265,6 +269,8 @@ fn runs_going(
             &format!("repos/{repo}/actions/runs?head_sha={head}&per_page=100"),
             "--jq",
             ".workflow_runs[].status",
+            "--hostname",
+            "github.com",
         ],
         cancel,
     )
@@ -286,6 +292,8 @@ fn run_attempts(
             &format!("repos/{repo}/actions/runs?head_sha={head}&per_page=100"),
             "--jq",
             ".workflow_runs[] | {id, run_attempt, status}",
+            "--hostname",
+            "github.com",
         ],
         cancel,
     )?;
@@ -803,7 +811,12 @@ pub fn only_approvable_acceptance(
             }
             match super::gh::run_gh_tail(
                 gh,
-                &["api", &format!("repos/{repo}/actions/jobs/{id}/logs")],
+                &[
+                    "api",
+                    &format!("repos/{repo}/actions/jobs/{id}/logs"),
+                    "--hostname",
+                    "github.com",
+                ],
                 cancel,
                 LOG_KEEP,
             ) {
@@ -869,7 +882,12 @@ pub fn not_approvable_lines(
         .find_map(|id| {
             let (raw, cut) = super::gh::run_gh_tail(
                 gh,
-                &["api", &format!("repos/{repo}/actions/jobs/{id}/logs")],
+                &[
+                    "api",
+                    &format!("repos/{repo}/actions/jobs/{id}/logs"),
+                    "--hostname",
+                    "github.com",
+                ],
                 cancel,
                 LOG_KEEP,
             )
@@ -979,6 +997,8 @@ fn job_part(
             &format!("repos/{repo}/actions/jobs/{id}"),
             "--jq",
             "{steps: [.steps[] | {name, number, conclusion, started_at, completed_at}]}",
+            "--hostname",
+            "github.com",
         ],
         cancel,
     ) {
@@ -994,7 +1014,12 @@ fn job_part(
     };
     let (raw, cut) = match super::gh::run_gh_tail(
         gh,
-        &["api", &format!("repos/{repo}/actions/jobs/{id}/logs")],
+        &[
+            "api",
+            &format!("repos/{repo}/actions/jobs/{id}/logs"),
+            "--hostname",
+            "github.com",
+        ],
         cancel,
         LOG_KEEP,
     ) {
