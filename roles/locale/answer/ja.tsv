@@ -7,4 +7,6 @@ later	あとで
 quit	終了
 next	次へ
 refused.person	引数なしの makiba answer は、あなた自身のシェルで person key があるときだけ動きます。
+explained	{at} に記録された説明:
+explain_waiting	{at} に説明を求めました。返事を待っています。
 end	終わりました。あとにしたものは残っています。makiba status で確認できます。
