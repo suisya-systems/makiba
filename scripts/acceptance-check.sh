@@ -67,8 +67,12 @@
 # environment's, not the test's (a Cargo run that exited non-zero with no "running N tests" line and
 # no "error: could not compile", a pytest run that exited 3 or 4, a work folder, worktree or pytest
 # question that fails) is printed as the main mode prints it and makes the last line
-# "ACCEPTANCE: unjudged", exit 3, unless another failure was found. makibad runs this mode before it
-# pushes a head of a branch with a test commit; the main mode is unchanged.
+# "ACCEPTANCE: unjudged", exit 3, unless another failure was found. So does a declared or kept path
+# in a place this checker cannot classify (Issue 2272): not a Cargo or pytest target, or a file under
+# tests/ outside tests/common/ and tests/fixtures/ that is no target (a Go pkg/a_test.go or
+# tests/e2e_test.go), left to CI and named on the line before the last; helpers by place alone are
+# still refused. makibad runs this mode before it pushes a head of a branch with a test commit; the
+# main mode is unchanged.
 set -u
 # The declared paths, each trimmed and with empty and "." segments dropped, as the merge gate reads
 # them (src/daemon/gate.rs, find_manifest): "./tests/a.rs" and "tests//a.rs" declare tests/a.rs.
@@ -378,6 +382,26 @@ no() { echo "acceptance-check: $*"; bad=1; other=1; }
 # In the main mode it is no().
 unjudged=0
 envfail() { if [ -n "$side" ]; then echo "acceptance-check: $*"; unjudged=1; else no "$@"; fi; }
+# Issue 2272: under --side, a declared or kept path in a place this checker cannot classify (not a
+# Cargo or pytest target, and not a test helper by place) is unjudged and left to CI, whatever its
+# language; finish names them all on the line before "ACCEPTANCE: unjudged". In the main mode
+# nothing is gathered here and such a path fails as before.
+unclassified=()
+WHERE='a test place this checker knows (Cargo tests/<name>.rs or tests/<name>/main.rs, Python tests/**/test_*.py); CI judges it'
+left_to_ci() { # left_to_ci <what> <path>: under --side only
+  unclassified+=("$2"); envfail "$1 $2 is not $WHERE"
+}
+# by_place <path>: the path is a test helper by place, or a folder at the test commit ($work/t)
+# whose every file is one (tests/common, or tests holding only tests/fixtures/...): such a path is
+# never left to CI, so a declaration of helpers alone is still refused.
+by_place() {
+  local f
+  if [ -d "$work/t/$1" ] && [ ! -L "$work/t/$1" ]; then
+    while IFS= read -r -d '' f; do is_helper "$f" || return 1; done < <(cd "$work/t" && find "$1" -type f -print0)
+    return 0
+  fi
+  is_helper "$1"
+}
 # env_failed <kind> <rc>: under --side, whether the run whose output is in $work/out stopped for
 # the environment: Cargo exited non-zero with no "running N tests" line and no "error: could not
 # compile"; pytest exited 3 (internal error) or 4 (usage error). Never in the main mode.
@@ -468,7 +492,11 @@ approved() {
 }
 # finish: the canonical lines (4.1), the approval when asked (4.3), and the last line.
 finish() {
-  if [ "$bad" -eq 0 ] && [ "$unjudged" -ne 0 ]; then echo "ACCEPTANCE: unjudged"; exit 3; fi
+  if [ "$bad" -eq 0 ] && [ "$unjudged" -ne 0 ]; then
+    [ "${#unclassified[@]}" -eq 0 ] ||
+      echo "acceptance-check: not a test place this checker knows, left to CI: ${unclassified[*]}"
+    echo "ACCEPTANCE: unjudged"; exit 3
+  fi
   [ "$bad" -ne 0 ] || { echo "ACCEPTANCE: pass"; exit 0; }
   local r
   if [ "${#records[@]}" -gt 0 ]; then
@@ -586,12 +614,28 @@ while IFS= read -r line; do
   kind=${line%% *} rest=${line#* }
   case $kind in
     rs | py) tests+="$line"$'\n' ;;
-    helper) echo "acceptance-check: $rest is a declared test helper (protected, not run)" ;;
-    bad) no "$rest" ;;
+    helper)
+      # Issue 2272: under --side, a file under tests/ that is no target and not a helper by place
+      # (a Go tests/e2e_test.go) is a test this checker cannot run.
+      if [ -n "$side" ] && ! by_place "$rest"; then left_to_ci "declared path" "$rest"
+      else echo "acceptance-check: $rest is a declared test helper (protected, not run)"
+      fi ;;
+    bad)
+      case $rest in
+        "declared path "*" is not a test target")
+          dp=${rest#declared path }; dp=${dp% is not a test target}
+          if [ -n "$side" ] && ! by_place "$dp"; then left_to_ci "declared path" "$dp"
+          else no "$rest"
+          fi ;;
+        *) no "$rest" ;;
+      esac ;;
   esac
 done < <(classify "$work/t")
 tests=$(printf '%s' "$tests" | sed '/^$/d')
-[ -n "$tests" ] || no "no declared path is a test target; declare at least one that fails at the test commit"
+# Under --side a declaration whose paths include one left to CI is unjudged, not refused, for
+# lacking a target; helpers by place alone are still refused.
+[ -n "$tests" ] || [ "${#unclassified[@]}" -gt 0 ] ||
+  no "no declared path is a test target; declare at least one that fails at the test commit"
 # The kept tests (Issue 1794), classified after the guard above, so a kept target never stands in
 # for the proof: each an existing test file (the test commit's parent holds it) that is a test
 # target at the test commit, and not also declared Acceptance-Test. Lines as in $tests.
@@ -606,7 +650,23 @@ while IFS= read -r p; do
   paths=$p
   line=$(classify "$work/t")
   kind=${line%% *} rest=${line#* }
-  if [ "$kind" = bad ]; then
+  # Issue 2272: under --side, a kept path this checker cannot classify is left to CI, once it is
+  # an existing regular file, as any kept path must be.
+  other_place=
+  if [ -n "$side" ]; then
+    case $line in
+      "bad declared path $p is not a test target" | "helper $p") by_place "$p" || other_place=1 ;;
+    esac
+  fi
+  if [ -n "$other_place" ]; then
+    if [ ! -f "$work/t/$p" ] || [ -L "$work/t/$p" ]; then
+      no "kept path $p is not a test target file at the test commit $first"
+    elif ! git cat-file -e "$first^:$p" 2>/dev/null; then
+      no "kept path $p is not an existing test: the parent of the test commit $first does not hold it"
+    else
+      left_to_ci "kept path" "$p"
+    fi
+  elif [ "$kind" = bad ]; then
     no "kept $rest"
   elif { [ "$kind" != rs ] && [ "$kind" != py ]; } || [ "$(printf '%s\n' "$line" | wc -l)" -ne 1 ] ||
     [ ! -f "$work/t/$p" ] || [ -L "$work/t/$p" ]; then
