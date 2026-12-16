@@ -118,7 +118,7 @@ fn non_english_projects(c: &Connection) -> rusqlite::Result<BTreeMap<String, Str
          ORDER BY id",
     )?;
     let mut all = BTreeMap::new();
-    for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+    for row in st.query_map([], |r| <(String, String)>::try_from(r))? {
         let (p, v) = row?;
         all.insert(p, v);
     }
@@ -358,7 +358,7 @@ pub(super) fn set_issue_words(w: &StateWriter, actor: &str, args: &Value) -> Res
         .query_row(
             "SELECT id, origin_url FROM projects WHERE slug = ?1 AND status = 'active'",
             [slug],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()
         .map_err(internal)?
@@ -447,7 +447,7 @@ pub(crate) fn named_titles(
          WHERE r.project_id = ?1 AND r.status NOT IN ('completed', 'abandoned') ORDER BY r.id",
     )?;
     let runs: Vec<(Option<String>, Option<String>)> = st
-        .query_map([project], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map([project], |r| r.try_into())?
         .collect::<rusqlite::Result<_>>()?;
     let mut all = BTreeMap::new();
     for (title, refs) in runs {
@@ -483,14 +483,14 @@ fn read_titles(
          WHERE g.project_id = ?1 AND g.status <> 'ended'",
     )?;
     let mut read: Vec<(i64, i64, String)> = st
-        .query_map([project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map([project], |r| r.try_into())?
         .collect::<rusqlite::Result<_>>()?;
     let scan: Option<(i64, String)> = c
         .query_row(
             "SELECT id, payload_json FROM events WHERE kind = 'work_discovery_scanned'
              ORDER BY id DESC LIMIT 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     if let Some((id, payload)) = scan {

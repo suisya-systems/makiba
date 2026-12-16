@@ -134,9 +134,7 @@ impl TrackedFiles {
                            AND json_extract(e.payload_json, '$.pending_id') = p.id)
                   ORDER BY p.id",
             )?
-            .query_map(params![LINE, crate::spec::AGENT_PERSON], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?
+            .query_map(params![LINE, crate::spec::AGENT_PERSON], |r| r.try_into())?
             .collect::<std::result::Result<_, _>>()?;
         for (id, task, answer, stop) in rows {
             if !plain(&task) || !plain(&stop) {

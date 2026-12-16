@@ -457,9 +457,7 @@ impl Anomalies {
                 "SELECT id, payload_json FROM events
                  WHERE kind = 'secretary_turn_read' AND id > ?1 ORDER BY id",
             )?
-            .query_map([self.read_mark.unwrap_or(0)], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?
+            .query_map([self.read_mark.unwrap_or(0)], |r| r.try_into())?
             .collect::<std::result::Result<_, _>>()?;
         let mut mark = self.read_mark;
         for (id, payload) in reads {
@@ -525,7 +523,7 @@ fn load_open(w: &StateWriter) -> Result<HashSet<Subject>> {
         "SELECT kind, payload_json FROM events
          WHERE kind IN ('anomaly_raised', 'anomaly_cleared') ORDER BY id",
     )?;
-    let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let rows = q.query_map([], |r| <(String, String)>::try_from(r))?;
     let mut open = HashSet::new();
     for row in rows {
         let (kind, payload) = row?;
@@ -624,7 +622,7 @@ fn evaluate(w: &StateWriter, open: &HashSet<Subject>, now: i64) -> Result<Vec<Su
                 ms("created_at")
             ),
             [AGENT_SECRETARY],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     if let Some((generation, launched, spawn)) = latest {
@@ -680,7 +678,7 @@ fn unpushed_heads(w: &StateWriter, now: i64) -> Result<Vec<Subject>> {
         at = ms("e.occurred_at")
     ))?;
     let rows = q.query_map(params![now, UNPUSHED_HEAD_MS], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        <(String, String)>::try_from(r)
     })?;
     let mut out = Vec::new();
     for row in rows {
@@ -719,7 +717,7 @@ fn run_scene(w: &StateWriter, run: i64) -> Result<RunScene> {
                  ORDER BY occurred_at DESC, id DESC LIMIT 1"
             ),
             params![run, since],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            |r| <(i64, String)>::try_from(r),
         )
         .optional()?
         .map(|(at, payload)| {
@@ -757,7 +755,7 @@ fn run_scene(w: &StateWriter, run: i64) -> Result<RunScene> {
              WHERE run_id = ?1 AND kind = 'terminal_turn' AND {at} >= ?2
              ORDER BY id DESC LIMIT 2"
         ))?
-        .query_map(params![run, since], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map(params![run, since], |r| r.try_into())?
         .collect::<std::result::Result<_, _>>()?;
     // A turn whose start is not recorded (the counter jumped, as after a resync) counts only the
     // reports after its end, as before. `None`: every report since the launch counts.

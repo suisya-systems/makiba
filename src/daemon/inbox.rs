@@ -38,13 +38,7 @@ pub fn inbox(w: &StateWriter, caller: &str) -> crate::db::Result<Inbox> {
         )?;
         let rows = q
             .query_map(params![caller, INBOX_LIMIT as i64 + 1], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
+                <(i64, i64, String, String, String)>::try_from(r)
             })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(q);

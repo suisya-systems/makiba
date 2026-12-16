@@ -145,10 +145,8 @@ impl Dispatch {
                 super::belt::WAITING,
                 lane = super::belt::lane_run_sql("r")
             ))?;
-            st.query_map([lanes_only], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?
+            st.query_map([lanes_only], |r| r.try_into())?
+                .collect::<rusqlite::Result<_>>()?
         };
         let mut next = None;
         for (id, task, spawn, lane) in rows {

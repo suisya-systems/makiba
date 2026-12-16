@@ -121,7 +121,7 @@ fn may_wait(c: &Connection, task: &str) -> rusqlite::Result<bool> {
                   = COALESCE(r.branch, 'makiba/' || r.task_id)
          WHERE me.task_id = ?1 AND m.verb IN ('push', 'update') AND m.status = 'accepted'",
         [task],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| r.try_into(),
     )?;
     let (Some(newest), Some(since)) = (newest, since) else {
         return Ok(false);
@@ -218,7 +218,7 @@ pub(crate) fn holder(c: &Connection, task: &str) -> rusqlite::Result<Option<Stri
             "SELECT project_id, COALESCE(branch, 'makiba/' || task_id) FROM runs
              WHERE task_id = ?1",
             [task],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     let Some((project, mine)) = mine else {

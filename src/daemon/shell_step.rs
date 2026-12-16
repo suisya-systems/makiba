@@ -205,7 +205,7 @@ fn setting_done(w: &StateWriter, shell: &Value) -> Result<Option<String>> {
                AND json_extract(payload_json, '$.key') = ?2
              ORDER BY id DESC LIMIT 1",
             params![project, key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     Ok(newest.and_then(|(v, at)| (v.as_deref() == Some(value)).then_some(at)))
@@ -221,7 +221,7 @@ fn restart_from(w: &StateWriter, step: &Open, shell: &Value) -> Result<Option<St
         .query_row(
             "SELECT status, context_json FROM pending WHERE id = ?1",
             [after],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     let Some((status, context)) = before else {
@@ -379,7 +379,7 @@ fn restart_done(
                 .query_row(
                     "SELECT suspended_at, resumed_at, status FROM org_sessions WHERE id = 1",
                     [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| r.try_into(),
                 )
                 .optional()?;
             let Some((Some(suspended), Some(resumed), status)) = session else {

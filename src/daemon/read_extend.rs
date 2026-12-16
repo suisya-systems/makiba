@@ -401,7 +401,7 @@ fn ask(w: &StateWriter, task: &str, message: i64, path: &str) -> Result<i64> {
         "SELECT r.range_id, p.slug FROM runs r LEFT JOIN projects p ON p.id = r.project_id
          WHERE r.task_id = ?1",
         [task],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| r.try_into(),
     )?;
     let project = project.unwrap_or_default();
     let question = format!(

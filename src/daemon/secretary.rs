@@ -161,7 +161,7 @@ impl Secretary {
                 "SELECT spawn_id, stage FROM run_launch WHERE role = 'secretary'
                  ORDER BY id DESC LIMIT 1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.try_into(),
             )
             .optional()?;
         let Some((spawn, stage)) = newest else {
@@ -323,7 +323,7 @@ impl Secretary {
                 .query_row(
                     "SELECT stage, failed_reason FROM run_launch WHERE spawn_id = ?1",
                     [new],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| r.try_into(),
                 )
                 .optional()?;
             match stage {
@@ -574,7 +574,7 @@ fn renewal(w: &StateWriter) -> Result<Option<Renewal>> {
             "SELECT id, actor, args_json, result_json
              FROM commands WHERE verb = 'renew' AND status = 'accepted' ORDER BY id LIMIT 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     Ok(row.map(|(id, actor, args, result)| {
@@ -618,7 +618,7 @@ pub(crate) fn renew_for_revocation(w: &StateWriter) -> Result<()> {
                  WHERE verb = 'renew' AND status = 'accepted'
                  ORDER BY id LIMIT 1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| r.try_into(),
             )
             .optional()?;
         w.conn().execute(
@@ -842,7 +842,7 @@ fn last_handover(w: &StateWriter) -> Result<Option<(i64, String)>> {
                     AND json_extract(result_json, '$.result.new') IS NOT NULL)
              ORDER BY id DESC LIMIT 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     Ok(row.and_then(|(id, h)| h.map(|h| (id, h))))
@@ -873,7 +873,7 @@ fn unused_handover(w: &StateWriter) -> Result<Option<(i64, String)>> {
                     AND json_extract(c.result_json, '$.result.new') IS NOT NULL)
              ORDER BY c.id DESC LIMIT 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     Ok(match row {

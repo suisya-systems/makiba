@@ -302,9 +302,7 @@ pub fn clear_at_start(w: &StateWriter) -> Result<()> {
          WHERE kind IN ('anomaly_raised', 'anomaly_cleared')
            AND json_extract(payload_json, '$.rule') = ?1 ORDER BY id",
     )?;
-    let rows = q.query_map([RULE], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    })?;
+    let rows = q.query_map([RULE], |r| <(String, String)>::try_from(r))?;
     let mut open: Vec<Value> = Vec::new();
     for row in rows {
         let (kind, payload) = row?;

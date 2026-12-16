@@ -341,7 +341,7 @@ impl Delivery {
         ))?;
         let rows = q
             .query_map([now - HOLD_FOR.as_secs_f64()], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                <(String, i64)>::try_from(r)
             })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(q);
@@ -499,7 +499,7 @@ fn last_record(
                  ORDER BY id DESC LIMIT 1"
             ),
             params![role, task, upto],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .map(Some)
         .or_else(|e| match e {

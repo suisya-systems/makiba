@@ -180,7 +180,7 @@ pub fn holders(conn: &Connection) -> rusqlite::Result<Vec<Holder>> {
           ORDER BY r.id",
     )?;
     let rows: Vec<(String, Option<i64>, Option<String>)> = q
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map([], |r| r.try_into())?
         .collect::<rusqlite::Result<_>>()?;
     for (task, event, worktree) in rows {
         if all.iter().any(|h| h.task == task) {

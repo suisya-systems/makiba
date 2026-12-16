@@ -88,7 +88,7 @@ pub fn statement(
          ORDER BY position",
     )?;
     let rows: Vec<(i64, String)> = q
-        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map([id], |r| r.try_into())?
         .collect::<rusqlite::Result<_>>()?;
     if rows.is_empty() {
         return Ok(Value::Null);
@@ -114,7 +114,7 @@ pub fn report(c: &Connection, id: i64, status: &str) -> rusqlite::Result<Value> 
             "SELECT occurred_at, payload_json FROM events WHERE kind = 'range_reported'
                AND json_extract(payload_json, '$.range_id') = ?1 ORDER BY id DESC LIMIT 1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .ok();
     let Some((at, payload)) = row else {

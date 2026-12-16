@@ -76,7 +76,7 @@ pub fn pass(w: &StateWriter, base: &dyn Base) -> Result<bool> {
              FROM run_launch l LEFT JOIN runs r ON r.id = l.run_id
              WHERE l.stage IN ('launched', 'dialog_passed') ORDER BY l.id",
         )?;
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        st.query_map([], |r| r.try_into())?
             .collect::<std::result::Result<_, _>>()?
     };
     if rows.is_empty() {

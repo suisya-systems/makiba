@@ -224,7 +224,7 @@ impl AutoRefused {
                  JOIN runs r ON r.id = e.run_id WHERE e.kind = 'auto_mode_refused'
                    AND r.status NOT IN ('completed', 'abandoned', 'failed') ORDER BY r.id",
             )?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map([], |r| r.try_into())?
             .collect::<std::result::Result<_, _>>()?;
         for (run, task, range) in runs {
             w.transaction_read_first(|w| stops(w, run, &task, range, newest))?;
@@ -328,7 +328,7 @@ fn take_secretary(w: &StateWriter, v: &Value) -> Result<()> {
                 coalesce(max(status = 'answered' AND answer = 'yes'), 0)
          FROM pending WHERE run_id IS NULL AND json_extract(context_json, '$.key') = ?1",
         params![key, r.at],
-        |q| Ok((q.get(0)?, q.get(1)?, q.get(2)?)),
+        |q| q.try_into(),
     )?;
     if waits || covered {
         return Ok(());
@@ -387,7 +387,7 @@ fn refusals(w: &StateWriter, run: i64) -> Result<Vec<Refusal>> {
             "SELECT occurred_at, payload_json FROM events
              WHERE run_id = ?1 AND kind = 'auto_mode_refused' ORDER BY occurred_at, id",
         )?
-        .query_map([run], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map([run], |r| r.try_into())?
         .collect::<std::result::Result<_, _>>()?;
     Ok(rows
         .into_iter()
@@ -458,7 +458,7 @@ fn stops(w: &StateWriter, run: i64, task: &str, range: Option<i64>, newest: i64)
                 last.unwrap_or(0),
                 newest
             ],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| r.try_into(),
         )?
         .collect::<std::result::Result<_, _>>()?;
     let home: Option<String> = w
