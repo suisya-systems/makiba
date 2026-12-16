@@ -4,8 +4,9 @@
 //!
 //! The door is started in this process on 127.0.0.1 with the stand-in base, and one key is made
 //! for each role. For each role the Inspector lists the tools (they must be the role's tools,
-//! `door::tools_of`), makes one allowed call (`inbox`) and one refused call, and the refusal is
-//! read back from the door's ledger, so a refusal the client made by itself does not count. The
+//! `door::tools_of`), makes one allowed call (`inbox`) and one refused call. The Inspector
+//! refuses by itself a tool the server did not list, so the same call is also sent straight to
+//! the door, which must refuse it and record the refusal in its ledger. The
 //! channel (`makiba channel`, MCP on standard input and output) is driven by the Inspector too:
 //! it lists no tools and refuses a call. The Conformance suite runs against the door at the
 //! protocol versions both sides know, through a forwarder that adds the secretary's key, since
@@ -43,9 +44,10 @@ const ALLOWED: &str = "inbox";
 /// 2024-11-05, which the door also answers, is not one of the suite's versions.
 const SPEC_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26"];
 /// The Conformance scenarios that apply to a server whose only capability is `tools` with tools
-/// of its own. The suite's other scenarios need the tools, resources and prompts of its
-/// reference server, or capabilities the door does not claim (docs/mcp-official-clients.md).
-const SCENARIOS: &[&str] = &["server-initialize", "tools-list"];
+/// of its own (`conformance list --server` of 0.1.16). The suite's other scenarios need the tools,
+/// resources and prompts of its reference server, or capabilities the door does not claim
+/// (docs/mcp-official-clients.md).
+const SCENARIOS: &[&str] = &["server-initialize", "ping", "tools-list"];
 
 struct Org {
     _tmp: tempfile::TempDir,
@@ -235,7 +237,9 @@ fn the_inspector_lists_each_roles_tools_and_makes_an_allowed_and_a_refused_call(
                 "{}",
             ],
         );
-        // Exit 5: a tool result with isError, or a server error (the Inspector's exit codes).
+        // The Inspector calls only a tool the server listed: for one the role is not listed it
+        // answers tool_not_found itself and exits 5 (measured with inspector 2.19.0), and the
+        // call does not reach the door.
         assert_eq!(
             refused.status.code(),
             Some(5),
@@ -243,12 +247,23 @@ fn the_inspector_lists_each_roles_tools_and_makes_an_allowed_and_a_refused_call(
             role.as_str(),
             shown(&refused)
         );
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("\"tool_not_found\""),
+            "{}'s {verb} call was refused for another reason:\n{}",
+            role.as_str(),
+            shown(&refused)
+        );
+        // The same call sent past the client: the door refuses it and records the refusal.
+        let call = format!(
+            r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"{verb}","arguments":{{}}}}}}"#
+        );
+        let r = post(org.addr, Some(org.key(role)), &call);
+        assert_eq!(r["result"]["isError"], Value::Bool(true), "{r}");
         assert_eq!(
             org.denied(org.agent(role), verb),
             before + 1,
-            "the door recorded no refusal of {}'s {verb} call:\n{}",
-            role.as_str(),
-            shown(&refused)
+            "the door recorded no refusal of {}'s {verb} call: {r}",
+            role.as_str()
         );
     }
 }
@@ -288,7 +303,37 @@ fn the_inspector_reaches_the_channel_which_lists_no_tools_and_refuses_a_call() {
         "--tool-args-json",
         "{}",
     ]);
+    // The channel lists no tool, so the Inspector refuses the call by itself (tool_not_found).
     assert_eq!(refused.status.code(), Some(5), "{}", shown(&refused));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("\"tool_not_found\""),
+        "{}",
+        shown(&refused)
+    );
+    // The same call sent past the client: the channel answers it with -32601.
+    let mut child = Command::new(MAKIBA)
+        .args(["channel", "--door", &org.addr.to_string(), "--token"])
+        .arg(org.key(Role::Secretary))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inbox","arguments":{}}}"#,
+    ];
+    let mut stdin = child.stdin.take().unwrap();
+    for l in lines {
+        writeln!(stdin, "{l}").unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let answers: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let call = answers.iter().find(|a| a["id"] == 2).unwrap();
+    assert_eq!(call["error"]["code"], -32601, "{answers:?}");
 }
 
 /// A forwarder in front of the door that adds `Authorization: Bearer <key>` to each request.
@@ -466,7 +511,17 @@ fn the_conformance_suite_passes_at_the_versions_and_scenarios_the_door_claims() 
                 .args(["--spec-version", version])
                 .output()
                 .unwrap();
-            if !o.status.success() {
+            // A scenario that does not apply to the version is skipped with exit 0, so a pass
+            // needs the suite's own count of checks run: "Passed: n/n, 0 failed" with n > 0.
+            let out = String::from_utf8_lossy(&o.stdout);
+            let ran = out.lines().any(|l| {
+                l.trim()
+                    .strip_prefix("Passed: ")
+                    .and_then(|r| r.split_once(", 0 failed"))
+                    .and_then(|(n, _)| n.split_once('/'))
+                    .is_some_and(|(a, b)| a == b && a.parse::<u32>().is_ok_and(|n| n > 0))
+            });
+            if !o.status.success() || !ran {
                 failed.push(format!("{scenario} at {version}:\n{}", shown(&o)));
             }
         }
