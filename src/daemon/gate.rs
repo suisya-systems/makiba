@@ -36,9 +36,11 @@
 //! inside a test item of the file at the merge base (Issue 928: a `#[cfg(test)]` module or item,
 //! or an item under `#[test]`; Issue 965: or under an attribute whose path ends in `test`, such as
 //! `#[tokio::test]`, or a `cfg` or `cfg_attr` whose condition holds `test` outside `not(..)`);
-//! production lines alone, and added lines alone, are not. Not seen: a test module in a file of
-//! its own, an inner `#![cfg(test)]`, and a test of another language kept outside a folder
-//! `tests`.
+//! production lines alone, and added lines alone, are not. Issue 2259: a test kept where its own
+//! language keeps it (`*_test.go`, `*.test.ts` and the like, a folder `__tests__`, `test_*.py`:
+//! `is_test`) is a test as a whole file, wherever it lies. Not seen: a test module in a file of
+//! its own, an inner `#![cfg(test)]`, and a test of another language whose name `is_test` does
+//! not read.
 //!
 //! Test helpers (Issue 513, docs/design/helper-fix.md option D): no rule tells a helper repaired
 //! from a helper weakened, so two lists ask the person's key under either mode, each path with
@@ -924,7 +926,8 @@ pub fn own_paths(repo: &Path, base: &str, head: &str) -> Result<Vec<String>, Rej
 }
 
 /// Issue 1103: the pull request changes only tests. Its own change is not empty, touches at least
-/// one path under `tests/`, and every path is under `tests/` and not test infrastructure, or is
+/// one test file (`is_test`, Issue 2259: under a folder `tests`, or a test by its language's own
+/// name, anywhere) that is not test infrastructure, and every path is such a file, or is
 /// Markdown or under `docs/` (the `docs_only` set). Any other path (code, a manifest, `scripts/`,
 /// `tools/`, `.github/`, a root `pytest.ini`) is a change that is not test-only. A failed git is
 /// not test-only. An existing test it changes or deletes is still an edited test.
@@ -932,7 +935,7 @@ pub fn test_only(repo: &Path, base: &str, head: &str) -> bool {
     let Ok(paths) = own_paths(repo, base, head) else {
         return false;
     };
-    let test = |p: &str| p.starts_with("tests/") && !is_infra(p);
+    let test = |p: &str| is_test(p) && !is_infra(p);
     let doc = |p: &str| p.ends_with(".md") || p.starts_with("docs/");
     paths.iter().any(|p| test(p)) && paths.iter().all(|p| test(p) || doc(p))
 }
@@ -1992,10 +1995,31 @@ pub(super) fn holds_tests(text: &str) -> bool {
     !test_items(text).is_empty()
 }
 
-/// A file under a folder `tests`: what the gate reports when a pull request edits it without
-/// declaring it. Unit tests in a Rust source file are read by `unit_tests_edited` (Issue 694).
+/// The extensions of a JavaScript or TypeScript test named `<stem>.test.<ext>` or
+/// `<stem>.spec.<ext>` (Issue 2259).
+const NATIVE_TEST_EXTS: &[&str] = &["js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts"];
+
+/// Whether `path` is a test file: what the gate reports when a pull request edits it without
+/// declaring it, what a test-only change touches (`test_only`), and what design approval
+/// (`existing_test`, `held_test`) and the review's held mark count as a test. The one rule, with
+/// no copy elsewhere: a file under a folder `tests`, or (Issue 2259) one kept where its language
+/// keeps tests, anywhere in the tree: under a folder `__tests__`, or named `*_test.go`,
+/// `<stem>.test.<ext>` or `<stem>.spec.<ext>` (`ext` one of `NATIVE_TEST_EXTS`, the name's last
+/// `.` part), `test_*.py` or `*_test.py`. Case is matched exactly. Unit tests in a Rust source
+/// file are read by `unit_tests_edited` (Issue 694).
 pub(crate) fn is_test(path: &str) -> bool {
-    path.starts_with("tests/") || path.contains("/tests/")
+    if path.starts_with("tests/") || path.contains("/tests/") {
+        return true;
+    }
+    if path.starts_with("__tests__/") || path.contains("/__tests__/") {
+        return true;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let js = name.rsplit_once('.').is_some_and(|(stem, ext)| {
+        NATIVE_TEST_EXTS.contains(&ext) && (stem.ends_with(".test") || stem.ends_with(".spec"))
+    });
+    let py = name.ends_with(".py") && (name.starts_with("test_") || name.ends_with("_test.py"));
+    js || py || name.ends_with("_test.go")
 }
 
 /// Issue 694, Issue 928: the pull request's own diff of the Rust source file `path` (from `mb`,
@@ -2822,7 +2846,7 @@ fn lex_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
 }
 
 /// The tests a pull request edited after its test commit (Issue 282, belt.md section 5 line 5):
-/// every file under a folder `tests` that exists at `P` and is changed or gone at `head`, where
+/// every test file `is_test` names that exists at `P` and is changed or gone at `head`, where
 /// `P` is the parent of the test commit `msha`, or the merge base of `base` and `head` when no
 /// test is declared. Issue 1622: also every such file a merge base of `base` and `head` holds and
 /// `head` changed or lost, so that one put back to `P`'s content over the base's newer one, and
