@@ -1,5 +1,3 @@
 /target/
 __pycache__/
 .runbook-results/
-# The pinned MCP clients npm ci installs (Issue 2295, docs/mcp-official-clients.md).
-/tests/mcp-official/node_modules/
