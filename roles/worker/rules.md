@@ -91,6 +91,7 @@ A second reader reads a code task through the tool `review`.
 - A finding is a claim to measure: reproduce it before you change code. One that does not reproduce is not obeyed: report what you ran and what it showed. One that does is searched for through the whole change, and every instance is fixed in the same commit.
 - `REVIEW_ROUND_DENIED`: `report` `blocked` with the remaining findings and your judgment: a design problem, or separate issues surfacing one after another.
 - `not-established`: do not call it again at once. Report its `reason` and wait for the secretary.
+- `unavailable`: the reader's model could not be reached after its retries, and the round was not counted: it spent none of your rounds. Do not stop to ask; call `review` again once, later in the turn (after any other work you have left), and only if that call is also `unavailable`, `report` `blocked` with its `reason`.
 - The same finding through three rounds, or a finding that would undo the previous round's fix: stop and `report` `blocked`, naming the pull in each direction.
 
 ## Blocked
