@@ -929,8 +929,12 @@ fn command_opens(command: &str, t: &Targets) -> bool {
 }
 
 /// `codex exec --json`: completed command executions and the agent messages of the last turn.
+/// Issue 2219: an `error` event is a notice of the program (a reconnect, say) that a later
+/// `turn.completed` shows it got past: it is then no error of the stream. `turn.failed` always is.
 fn read_other(out: &str, t: &Targets) -> Stream {
     let mut r = Stream::default();
+    // Whether `r.error` is an `error` event's, not a failed turn's.
+    let mut notice = false;
     for v in out
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
@@ -954,10 +958,17 @@ fn read_other(out: &str, t: &Targets) -> Stream {
             (Some("turn.failed"), _) => {
                 r.error = v["error"]["message"].as_str().map(String::from);
                 r.diagnostics.extend(r.error.clone());
+                notice = false;
             }
             (Some("error"), _) => {
+                // A failed turn before it stays one, whatever completes after.
+                notice = r.error.is_none() || notice;
                 r.error = v["message"].as_str().map(String::from);
                 r.diagnostics.extend(r.error.clone());
+            }
+            (Some("turn.completed"), _) if notice => {
+                r.error = None;
+                notice = false;
             }
             _ => {}
         }
