@@ -63,6 +63,13 @@ pub fn cap_of(mode: &str) -> i64 {
 /// A reader still running after this is stopped; the round is not established. The tool call's
 /// own timeout (`agents::mcp_config`) is above it.
 pub const BOUND: Duration = Duration::from_secs(20 * 60);
+/// Issue 2214: the waits before each new pass over the readers when the last pass found them
+/// unavailable (at capacity, reconnecting, overloaded), all inside the round's `BOUND`.
+pub const RETRY_WAITS: [Duration; 3] = [
+    Duration::from_secs(30),
+    Duration::from_secs(90),
+    Duration::from_secs(270),
+];
 /// The name of the fallback reader in an answer.
 pub const FRESH: &str = "fresh-session";
 /// Issue 1694: the mark, in a round's folder, that the change touches a file that held tests.
@@ -734,6 +741,11 @@ pub struct Answer {
     /// Issue 1758: whether the reader found that the design adds a word the person reads
     /// (`PERSON-WORDS:`): of an established design round asked for it.
     pub adds_words: Option<bool>,
+    /// Issue 2214: the reader program itself said its model was unavailable (`unavailable`), and
+    /// the retries did not get past it. Never set on an established round.
+    pub unavailable: bool,
+    /// Issue 2214: how many passes over the readers the round ran.
+    pub attempts: u32,
 }
 
 /// What a reader's event stream showed.
@@ -749,6 +761,10 @@ struct Stream {
     /// The messages of the reader's final turn, in order (Issue 743).
     messages: Vec<String>,
     error: Option<String>,
+    /// Issue 2214: what the reader program itself said of an error, in order: codex's `error` and
+    /// `turn.failed` messages, the text and subtype of the fresh session's error result. Never a
+    /// message of the model.
+    diagnostics: Vec<String>,
 }
 
 /// The files whose opening proves a read: the canonical tree and the canonical files in it that
@@ -935,8 +951,14 @@ fn read_other(out: &str, t: &Targets) -> Stream {
             (Some("item.completed"), Some("agent_message")) => r
                 .messages
                 .push(item["text"].as_str().unwrap_or_default().to_string()),
-            (Some("turn.failed"), _) => r.error = v["error"]["message"].as_str().map(String::from),
-            (Some("error"), _) => r.error = v["message"].as_str().map(String::from),
+            (Some("turn.failed"), _) => {
+                r.error = v["error"]["message"].as_str().map(String::from);
+                r.diagnostics.extend(r.error.clone());
+            }
+            (Some("error"), _) => {
+                r.error = v["message"].as_str().map(String::from);
+                r.diagnostics.extend(r.error.clone());
+            }
             _ => {}
         }
     }
@@ -996,6 +1018,13 @@ fn read_same(out: &str, t: &Targets) -> Stream {
                         "the session ended in error: {}",
                         v["subtype"].as_str().unwrap_or("?")
                     ));
+                    r.diagnostics.extend(
+                        [v["result"].as_str(), v["subtype"].as_str()]
+                            .into_iter()
+                            .flatten()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(String::from),
+                    );
                 }
             }
             _ => {}
@@ -1884,14 +1913,32 @@ pub(super) fn bounded_reader(
     places: &Places,
     snap: &Snapshot,
 ) -> Result<Command, String> {
+    bounded_reader_at(boundary, program, reader, places, snap, 1)
+}
+
+/// `bounded_reader` for the round's pass `attempt` (Issue 2214): each attempt of each reader gets
+/// a home of its own.
+fn bounded_reader_at(
+    boundary: &Path,
+    program: &Path,
+    reader: Reader,
+    places: &Places,
+    snap: &Snapshot,
+    attempt: u32,
+) -> Result<Command, String> {
     let home = person_home();
     let deny = denied(places, home.as_deref());
     let scratch = snap.dir.join("scratch");
     // Each reader gets a home of its own, made new here: what a first reader left in its home
-    // (a link, a pipe) is never opened by makibad for the fallback.
-    let round_home = snap.dir.join(match reader {
+    // (a link, a pipe) is never opened by makibad for the fallback, nor for a later attempt.
+    let first = match reader {
         Reader::Other => "home",
         Reader::Same => "home-fallback",
+    };
+    let round_home = snap.dir.join(if attempt <= 1 {
+        first.to_string()
+    } else {
+        format!("{first}-{attempt}")
     });
     let mkdir = |d: &Path| std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()));
     mkdir(&scratch)?;
@@ -1975,6 +2022,7 @@ pub(super) fn bounded_reader(
     Ok(c)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_other(
     boundary: &Path,
     program: &Path,
@@ -1983,8 +2031,9 @@ fn run_other(
     design: bool,
     question: Option<&str>,
     until: Instant,
+    attempt: u32,
 ) -> Result<(Ran, Stream), String> {
-    let mut c = bounded_reader(boundary, program, Reader::Other, places, snap)?;
+    let mut c = bounded_reader_at(boundary, program, Reader::Other, places, snap, attempt)?;
     c.args([
         "exec",
         "--json",
@@ -2009,6 +2058,7 @@ fn run_other(
     Ok((ran, read))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_same(
     boundary: &Path,
     program: &Path,
@@ -2017,9 +2067,10 @@ fn run_same(
     design: bool,
     question: Option<&str>,
     until: Instant,
+    attempt: u32,
 ) -> Result<(Ran, Stream), String> {
     let settings = same_settings(places, snap)?;
-    let mut c = bounded_reader(boundary, program, Reader::Same, places, snap)?;
+    let mut c = bounded_reader_at(boundary, program, Reader::Same, places, snap, attempt)?;
     c.env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
         .args([
             "-p",
@@ -2054,24 +2105,47 @@ fn run_same(
     Ok((ran, read))
 }
 
+/// Issue 2214: whether a reader program's own error says its model cannot be reached for now:
+/// at capacity, reconnecting or overloaded.
+fn unavailable(why: &str) -> bool {
+    let why = why.to_lowercase();
+    ["at capacity", "reconnecting", "overloaded"]
+        .iter()
+        .any(|m| why.contains(m))
+}
+
 /// Judge one reader's run.
 fn judge(reader: String, ran: &Ran, read: Stream) -> Answer {
     // The findings are the final message's: an earlier message's line does not stand for it.
     let found = read.messages.last().and_then(|m| findings(m));
+    // Issue 2214: only the reader program's own error output says it was unavailable: its error
+    // events or error result, and its stderr; never the model's messages or its commands.
+    let unavailable_said = || {
+        read.diagnostics
+            .iter()
+            .map(|d| d.trim())
+            .chain(ran.err.lines().map(str::trim))
+            .find(|l| unavailable(l))
+            .map(String::from)
+    };
+    let mut unavailable_at = None;
     let reason = if ran.timed_out {
         Some(format!(
             "stopped at the round's bound of {} minutes",
             BOUND.as_secs() / 60
         ))
     } else if !ran.ok {
+        unavailable_at = unavailable_said();
         Some(
-            read.error
+            unavailable_at
                 .clone()
+                .or_else(|| read.error.clone())
                 .or_else(|| first_line(&ran.err).map(String::from))
                 .unwrap_or_else(|| "the reader exited with a failure".into()),
         )
     } else if let Some(e) = &read.error {
-        Some(e.clone())
+        unavailable_at = unavailable_said();
+        Some(unavailable_at.clone().unwrap_or_else(|| e.clone()))
     } else if read.reads == 0 {
         Some(format!(
             "the reader opened no file of the change under review (an empty pass); {}",
@@ -2095,6 +2169,8 @@ fn judge(reader: String, ran: &Ran, read: Stream) -> Answer {
             .is_none()
             .then(|| !read.messages.last().is_some_and(|m| said_no_words(m))),
         text: read.messages.join("\n\n"),
+        unavailable: reason.is_some() && unavailable_at.is_some(),
+        attempts: 1,
         reason,
     }
 }
@@ -2113,15 +2189,42 @@ fn asked_only(mut a: Answer, asks: bool, design: bool) -> Answer {
 
 /// Run one round with the readers of `plan` on `snap`; `question` is a diff round's note.
 /// Both readers share one deadline: the round never runs past `BOUND`, which the tool call's own
-/// timeout is above.
+/// timeout is above. Issue 2214: while a pass finds its reader unavailable, the round waits the
+/// next of `waits` and runs another pass, when that wait still ends before the deadline.
 pub fn run(
     plan: &Plan,
     places: &Places,
     snap: &Snapshot,
     design: bool,
     question: Option<&str>,
+    waits: &[Duration],
 ) -> Answer {
     let until = Instant::now() + BOUND;
+    let mut attempt: u32 = 1;
+    loop {
+        let mut a = pass(plan, places, snap, design, question, until, attempt);
+        a.attempts = attempt;
+        match waits.get(attempt as usize - 1) {
+            Some(wait) if a.unavailable && Instant::now() + *wait < until => {
+                std::thread::sleep(*wait);
+                attempt += 1;
+            }
+            _ => return a,
+        }
+    }
+}
+
+/// One pass over the readers of `plan`: the other model's program, then, when it was not usable,
+/// the fresh session. `attempt` is the pass's number in its round.
+fn pass(
+    plan: &Plan,
+    places: &Places,
+    snap: &Snapshot,
+    design: bool,
+    question: Option<&str>,
+    until: Instant,
+    attempt: u32,
+) -> Answer {
     let asks = snap.asks_same_checks(design, question);
     let boundary = match &plan.boundary {
         Ok(b) => b.clone(),
@@ -2136,22 +2239,32 @@ pub fn run(
                 tests: None,
                 same_checks: None,
                 adds_words: None,
+                unavailable: false,
+                attempts: 1,
             });
         }
     };
     let fallback_reason = match &plan.other {
-        Ok(program) => match run_other(&boundary, program, places, snap, design, question, until) {
+        Ok(program) => match run_other(
+            &boundary, program, places, snap, design, question, until, attempt,
+        ) {
             Ok((ran, read)) => {
-                // A failure before anything was read is the program not usable: fall back once.
-                if ran.ok || read.reads > 0 || plan.same.is_none() {
-                    let a = judge(name(program), &ran, read);
-                    return withheld(asked_only(a, asks, design));
-                }
+                let before_reading = !ran.ok && read.reads == 0;
                 let why = read
                     .error
                     .clone()
                     .or_else(|| first_line(&ran.err).map(String::from))
                     .unwrap_or_else(|| "it exited with a failure before reading".into());
+                let a = judge(name(program), &ran, read);
+                // A failure before anything was read is the program not usable, and so is its
+                // model being unavailable (Issue 2214): fall back once.
+                if plan.same.is_none() || !(before_reading || a.unavailable) {
+                    return withheld(asked_only(a, asks, design));
+                }
+                let why = match (a.unavailable, a.reason) {
+                    (true, Some(r)) => r,
+                    _ => why,
+                };
                 format!("{} failed: {why}", name(program))
             }
             Err(e) => format!("{} could not start: {e}", name(program)),
@@ -2169,9 +2282,13 @@ pub fn run(
             tests: None,
             same_checks: None,
             adds_words: None,
+            unavailable: false,
+            attempts: 1,
         });
     };
-    let mut a = match run_same(&boundary, same, places, snap, design, question, until) {
+    let mut a = match run_same(
+        &boundary, same, places, snap, design, question, until, attempt,
+    ) {
         Ok((ran, read)) => judge(FRESH.into(), &ran, read),
         Err(e) => Answer {
             established: false,
@@ -2183,6 +2300,8 @@ pub fn run(
             tests: None,
             same_checks: None,
             adds_words: None,
+            unavailable: false,
+            attempts: 1,
         },
     };
     a.fallback_reason = Some(fallback_reason);
@@ -2225,6 +2344,7 @@ fn withheld(mut a: Answer) -> Answer {
     a.reason = a.reason.map(scrub);
     if let Some(shape) = secret_in(&a.text) {
         a.established = false;
+        a.unavailable = false;
         a.reason = Some(format!("the answer was withheld: it carried {shape}"));
         a.findings = None;
         a.tests = None;

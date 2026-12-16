@@ -436,11 +436,14 @@ pub fn extra_round(
     if used != cap || allowed != Some(cap) {
         return Ok(None);
     }
+    // Issue 2214: a round whose reader was unavailable was not counted; the round before it is
+    // the one judged.
     let round: Option<(i64, String)> = c
         .query_row(
             "SELECT id, result_json FROM commands
              WHERE verb = 'review' AND actor = ?1 AND status = 'done'
                AND json_extract(result_json, '$.result.kind') = 'design'
+               AND COALESCE(json_extract(result_json, '$.result.verdict'), '') != 'unavailable'
              ORDER BY id DESC LIMIT 1",
             [crate::spec::worker_agent_id(task)],
             |r| Ok((r.get(0)?, r.get(1)?)),
