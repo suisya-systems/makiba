@@ -2,6 +2,8 @@
 
 Released after 0.5.6 (2026-12-11). About 130 changes landed since. The ones you notice are below. Nothing in your stored data, your settings or your base has to be migrated by hand.
 
+The release on GitHub: <https://github.com/suisya-systems/makiba/releases/tag/v0.6.0>
+
 Install and update: see [installing.md](../installing.md). The steps for updating from 0.5.6 are at the end of this page.
 
 ## What you notice
@@ -48,7 +50,6 @@ Install and update: see [installing.md](../installing.md). The steps for updatin
 - No change to the pinned base: herdr-core stays at 0.1.22.
 - The screen's setting row for `secretary_read_paths` is not there yet; set it with `makiba config set` in your shell.
 - The install steps of the screen for Linux and macOS are still untried on a real host (the Windows plus WSL steps are tried).
-- The install examples in the documents still name 0.5.6; they change after the tag.
 
 ## Updating from 0.5.6
 
