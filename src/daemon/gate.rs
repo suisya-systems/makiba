@@ -1891,10 +1891,20 @@ fn entry_id(e: Option<&(String, String)>) -> String {
     }
 }
 
-/// A test helper by the acceptance checker's classification (`is_helper` of
-/// `scripts/acceptance-check.sh`): under `tests/`, neither `tests/<name>.rs`,
-/// `tests/<name>/main.rs` nor a `test_*.py`.
+/// A test helper by the acceptance checker's classification (`is_test_file` of
+/// `scripts/acceptance-check.sh`, less its `is_native`): under `tests/`, neither
+/// `tests/<name>.rs`, `tests/<name>/main.rs` nor (Issue 2273) a file whose name is a
+/// language-native test name (`is_native_test_name`, which holds `test_*.py`): `tests/b.test.ts`
+/// and `tests/a_test.go` are tests, not helpers.
 pub fn is_helper(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    not_run_test_file(path) && !is_native_test_name(name)
+}
+
+/// A file under `tests/` the acceptance checker runs as no test (its `is_test_file`): neither
+/// `tests/<name>.rs`, `tests/<name>/main.rs` nor a `test_*.py`. A test of another language
+/// (`tests/b.test.ts`) is one; so is every helper.
+fn not_run_test_file(path: &str) -> bool {
     let Some(r) = path.strip_prefix("tests/") else {
         return false;
     };
@@ -1914,8 +1924,11 @@ fn route_helper(path: &str) -> bool {
 }
 
 /// Issue 513: the helpers the pull request changed after its test commit `msha`
-/// (`helpers_changed`) and those the base changed after the test commit's parent
-/// (`base_helpers`). Left out: infrastructure and paths the test commit changed; for
+/// (`helpers_changed`) and the test files the base changed after the test commit's parent
+/// (`base_helpers`). `base_helpers` counts every file under `tests/` that the checker runs as no
+/// test (`not_run_test_file`): the declared test may load a test of another language
+/// (`tests/a.test.js`) as it loads a helper, so Issue 2273, which makes such a file a test and
+/// not a helper, leaves it in. Left out: infrastructure and paths the test commit changed; for
 /// `helpers_changed` also declared paths, a helper head holds as the base does and (Issue 1609)
 /// one the pull request's own change leaves alone (`left_by_pr`). Issue 1674: `helpers_changed`
 /// reads the merge bases too, so a helper put back to the test commit's content over the base's
@@ -1959,7 +1972,12 @@ pub fn helper_changes(
     let keys: BTreeSet<&String> = tp.keys().chain(tb.keys()).collect();
     let based: Vec<Change> = keys
         .into_iter()
-        .filter(|p| mine(p) && tp.get(*p) != tb.get(*p))
+        .filter(|p| {
+            not_run_test_file(p)
+                && !is_infra(p)
+                && !touched.contains(*p)
+                && tp.get(*p) != tb.get(*p)
+        })
         .map(|p| Change {
             path: p.clone(),
             ids: vec![entry_id(tp.get(p)), entry_id(tb.get(p))],
@@ -2014,7 +2032,14 @@ pub(crate) fn is_test(path: &str) -> bool {
     if path.starts_with("__tests__/") || path.contains("/__tests__/") {
         return true;
     }
-    let name = path.rsplit('/').next().unwrap_or(path);
+    is_native_test_name(path.rsplit('/').next().unwrap_or(path))
+}
+
+/// Whether the file name `name` (no folder) is a language-native test name (Issue 2259): `*_test.go`,
+/// `<stem>.test.<ext>` or `<stem>.spec.<ext>` (`ext` one of `NATIVE_TEST_EXTS`, the name's last
+/// `.` part), `test_*.py` or `*_test.py`. Case is matched exactly. `is_test` and `is_helper` read
+/// it; `is_native` of `scripts/acceptance-check.sh` holds the same rule (Issue 2273).
+pub(crate) fn is_native_test_name(name: &str) -> bool {
     let js = name.rsplit_once('.').is_some_and(|(stem, ext)| {
         NATIVE_TEST_EXTS.contains(&ext) && (stem.ends_with(".test") || stem.ends_with(".spec"))
     });
