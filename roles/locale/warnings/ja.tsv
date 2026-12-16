@@ -9,7 +9,7 @@ warning.acceptance_ask	受け入れチェックは、この変更の性質上か
 warning.acceptance_approved	受け入れチェックが変更の性質上失敗することは、確認事項 {id} で承認済みです: {records}
 warning.no_ci	このリポジトリには CI がありません。この変更を動かしたのはワーカーだけです
 warning.no_ci_publish	取り込む前にこの変更を確かめたものはありません。動かしたのはワーカーだけです。承認すると、このリポジトリの自動処理は公開するだけだと認めることにもなります（{files}）
-warning.order	{pr} は {paths} を変えます（tests/ への検査を増やすか厳しくする可能性があります）。未マージのプルリクエストに、宣言したテストをもう変えられないテストコミットがあります
+warning.order	{pr} はプロジェクトの検査パス {paths} を変えます（テストへの検査を増やすか厳しくする可能性があります）。未マージのプルリクエストに、宣言したテストをもう変えられないテストコミットがあります
 warning.order.waits	#{n}（タスク {task}、テストコミット {commit}: {files}）
 warning.order.unread	#{n}（タスク {task}: {why}）
 warning.order.unread_lead	読めなかったので、待っているものとして扱います

@@ -1230,7 +1230,7 @@ fn merge_order_line(repo: &str, pr: i64, m: &super::gate::MergeOrder) -> String 
         m.paths.join(", ")
     };
     let mut line = format!(
-        "{repo}#{pr} changes {paths} (it may add or tighten a check over tests/); open pull requests have test commits whose declared tests cannot change"
+        "{repo}#{pr} changes {paths}, the project's check paths (it may add or tighten a check over its tests); open pull requests have test commits whose declared tests cannot change"
     );
     let waiting: Vec<String> = m
         .waits_for

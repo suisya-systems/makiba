@@ -431,7 +431,7 @@ impl PrWatch {
                     // count, for a head that changes a check (Issue 567).
                     let checks = landings
                         .iter()
-                        .any(|l| l.paths.iter().any(|p| super::ready::checked(p)));
+                        .any(|l| l.paths.iter().any(|p| super::ready::counted_as_check(p)));
                     Decision::Update {
                         reason: if checks {
                             "checks_changed"
@@ -469,7 +469,7 @@ impl PrWatch {
                     // As for `Read` (Issue 567).
                     let checks = landings
                         .iter()
-                        .any(|l| l.paths.iter().any(|p| super::ready::checked(p)));
+                        .any(|l| l.paths.iter().any(|p| super::ready::counted_as_check(p)));
                     Decision::Update {
                         reason: if checks {
                             "checks_changed"

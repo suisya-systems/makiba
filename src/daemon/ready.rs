@@ -5,13 +5,15 @@
 //!
 //! A head is ready when its CI passed, it does not conflict with its base, and no landing since
 //! the base it holds (`git merge-base`, a conservative stand-in for the base its CI ran on) changed
-//! a check (`landing::is_check_path`: a file under `tools/`, `.github/` or `tests/common/`, or the
-//! acceptance checker `scripts/acceptance-check.sh`, Issue 585). Every change under `.github/` counts: the person chose it
+//! a check path of the project at the base tip (`landing::CheckPaths`, Issue 2275: a file under
+//! `.github/` or `tests/common/`, the acceptance checker `scripts/acceptance-check.sh` (Issue 585),
+//! test setup by name, or an entry of the project's `.github/check-paths`, where makiba lists
+//! `tools/`). Every change under `.github/` counts: the person chose it
 //! on 2026-11-25 over a line reader of the workflows (the design's Q2), which kept letting YAML
 //! edges through review after review; telling scheduling changes apart waits for a YAML parser.
 //!
 //! The other direction (Issue 567): a head whose own changes since that base touch a check
-//! (`landing::is_check_path`, the list the merge order of Issue 331 uses) is also not ready while
+//! (`landing::CheckPaths`, the list the merge order of Issue 331 uses) is also not ready while
 //! a landing since added or changed a test (`gate::is_test`, Issue 2274: any file under a folder
 //! `tests`, of any language, fixtures included, or a test by its language's own name anywhere;
 //! the one that failed PR 534 reached the checker through `include_str!` without naming it).
@@ -35,14 +37,18 @@ use std::time::{Duration, Instant};
 /// read whole once (Issue 585).
 /// Version 2 (Issue 2274): a landed test is any file `gate::is_test` takes, not only one under
 /// `tests/`.
-pub const RULE: i64 = 2;
+/// Version 3 (Issue 2275): the check paths are the project's (`landing::CheckPaths` at the base
+/// tip), no longer makiba's `tools/` for every project, and test setup by name counts.
+pub const RULE: i64 = 3;
 
 /// The readiness rule in one sentence (Issue 1132), for the notice that asks for a judgement by
 /// hand. It states what `RULE` versions: a change of one changes the other.
 pub const RULE_TEXT: &str = "a head is ready when its CI passed, it does not conflict with its \
-base, and no landing since the newest base commit it holds changed a file under tools/, .github/ \
-or tests/common/ or the file scripts/acceptance-check.sh, or, where the head itself changes one of \
-these, added or changed a file under tests/ or another test file: one under a folder tests or \
+base, and no landing since the newest base commit it holds changed one of the project's check \
+paths (a file under .github/ or tests/common/, the file scripts/acceptance-check.sh, a test setup \
+file such as conftest.py, pyproject.toml, package.json or vitest.config.*, or a path the base's \
+.github/check-paths lists), or, where the head itself changes one of these, added or changed a \
+file under tests/ or another test file: one under a folder tests or \
 __tests__, or named *_test.go, test_*.py, *_test.py, or <name>.test.<ext> or <name>.spec.<ext> in \
 JavaScript or TypeScript";
 
@@ -344,6 +350,9 @@ pub fn read_with_peers(
         return Ok(Reading::Unchanged);
     }
     let ci_base = g.run(&["merge-base", head, &base_tip])?;
+    // The project's check paths at the base tip (Issue 2275): for the head's own changes and for
+    // the landings alike.
+    let check_list = super::landing::CheckPaths::at(repo, &base_tip);
     let own_checks: Vec<String> = g
         .run(&[
             "diff-tree",
@@ -356,7 +365,7 @@ pub fn read_with_peers(
             head,
         ])?
         .split('\0')
-        .filter(|p| !p.is_empty() && super::landing::is_check_path(p))
+        .filter(|p| !p.is_empty() && check_list.covers(p))
         .map(String::from)
         .collect();
     let mut landings = Vec::new();
@@ -367,7 +376,7 @@ pub fn read_with_peers(
         &format!("{ci_base}..{base_tip}"),
     ])?;
     for sha in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let paths = landing_paths(&g, sha, !own_checks.is_empty())?;
+        let paths = landing_paths(&g, &check_list, sha, !own_checks.is_empty())?;
         if !paths.is_empty() {
             landings.push(Landing {
                 sha: sha.to_string(),
@@ -439,7 +448,12 @@ fn conflict_files(code: i32, out: &str) -> Option<Option<Vec<String>>> {
 /// The paths of the landing `sha` (against its first parent) that count: a check (`checked`),
 /// and, with `tests_count` (the head changes a check, Issue 567), a test added or changed
 /// (`gate::is_test`, Issue 2274; a deletion cannot fail, so it does not count).
-fn landing_paths(g: &Git, sha: &str, tests_count: bool) -> Result<Vec<String>, String> {
+fn landing_paths(
+    g: &Git,
+    list: &super::landing::CheckPaths,
+    sha: &str,
+    tests_count: bool,
+) -> Result<Vec<String>, String> {
     let parents = g.run(&["rev-list", "--parents", "-n", "1", sha])?;
     // (status, path) of each change.
     let changed: Vec<(String, String)> = match parents.split_whitespace().nth(1) {
@@ -475,18 +489,28 @@ fn landing_paths(g: &Git, sha: &str, tests_count: bool) -> Result<Vec<String>, S
     Ok(changed
         .into_iter()
         .filter(|(status, p)| {
-            checked(p) || (tests_count && super::gate::is_test(p) && !status.starts_with('D'))
+            checked(list, p) || (tests_count && super::gate::is_test(p) && !status.starts_with('D'))
         })
         .map(|(_, p)| p)
         .collect())
 }
 
 /// Whether a change of `path` by a landing counts for every head (docs/design/queue-ready.md
-/// section 1): it is a check of `landing::CHECKS`, the acceptance checker included (Issue 585);
-/// every change under `.github/` counts. For a head that itself changes a check, a test added or
-/// changed (`gate::is_test`) counts too (Issue 567, Issue 2274).
-pub(super) fn checked(path: &str) -> bool {
-    super::landing::is_check_path(path)
+/// section 1): it is one of the project's check paths `list` (`landing::CheckPaths`, Issue 2275),
+/// the acceptance checker included (Issue 585); every change under `.github/` counts. For a head
+/// that itself changes a check, a test added or changed (`gate::is_test`) counts too (Issue 567,
+/// Issue 2274).
+pub(super) fn checked(list: &super::landing::CheckPaths, path: &str) -> bool {
+    list.covers(path)
+}
+
+/// Whether a path a reading counted in a landing names a check change rather than a landed test
+/// alone (the reason `checks_changed` or `tests_landed` of an update), once the reading's list is
+/// gone: a counted path that is no test was counted as a check path; a test is one when the
+/// built-in list covers it (`tests/common/`, test setup by name). A test file only the project's
+/// own list names is told as a landed test: the update is the same.
+pub(super) fn counted_as_check(path: &str) -> bool {
+    !super::gate::is_test(path) || super::landing::CheckPaths::built_in().covers(path)
 }
 
 #[cfg(test)]
@@ -537,12 +561,14 @@ jobs:
 
     #[test]
     fn the_paths_are_one_list() {
-        assert!(checked("tests/common/mod.rs"));
-        assert!(checked("tools/check_language.py"));
-        assert!(checked(".github/workflows/ci.yml"));
-        assert!(!checked("tests/other.rs"));
-        assert!(!checked("src/daemon/prwatch.rs"));
-        assert!(!checked("tests/commonplace.rs"));
+        // makiba's own list (Issue 2275): `tools/` in its `.github/check-paths`.
+        let list = crate::daemon::landing::CheckPaths::parse(b"tools/\n");
+        assert!(checked(&list, "tests/common/mod.rs"));
+        assert!(checked(&list, "tools/check_language.py"));
+        assert!(checked(&list, ".github/workflows/ci.yml"));
+        assert!(!checked(&list, "tests/other.rs"));
+        assert!(!checked(&list, "src/daemon/prwatch.rs"));
+        assert!(!checked(&list, "tests/commonplace.rs"));
     }
 
     /// Every change under `.github/` counts, PR 473's scheduling and caching change included
@@ -567,12 +593,13 @@ jobs:
         let sha = git_t(d, &["rev-parse", "HEAD"]);
         let cancel = AtomicBool::new(false);
         let g = Git::new(d, &cancel);
+        let list = crate::daemon::landing::CheckPaths::built_in();
         assert_eq!(
-            landing_paths(&g, &sha, false).unwrap(),
+            landing_paths(&g, &list, &sha, false).unwrap(),
             vec![path.to_string()]
         );
         assert_eq!(
-            landing_paths(&g, &root, false).unwrap(),
+            landing_paths(&g, &list, &root, false).unwrap(),
             vec![path.to_string()]
         );
     }
@@ -599,19 +626,24 @@ jobs:
         let sha = git_t(d, &["rev-parse", "HEAD"]);
         let cancel = AtomicBool::new(false);
         let g = Git::new(d, &cancel);
+        let list = crate::daemon::landing::CheckPaths::built_in();
         assert_eq!(
-            landing_paths(&g, &sha, true).unwrap(),
+            landing_paths(&g, &list, &sha, true).unwrap(),
             vec![
                 "tests/fixtures/conftest.py".to_string(),
                 "tests/kept.py".to_string()
             ]
         );
-        assert!(landing_paths(&g, &sha, false).unwrap().is_empty());
+        // Test setup by name is a check path of every project (Issue 2275).
         assert_eq!(
-            landing_paths(&g, &root, true).unwrap(),
+            landing_paths(&g, &list, &sha, false).unwrap(),
+            vec!["tests/fixtures/conftest.py".to_string()]
+        );
+        assert_eq!(
+            landing_paths(&g, &list, &root, true).unwrap(),
             vec!["tests/kept.py".to_string(), "tests/old.rs".to_string()]
         );
-        assert!(landing_paths(&g, &root, false).unwrap().is_empty());
+        assert!(landing_paths(&g, &list, &root, false).unwrap().is_empty());
     }
 
     /// Issue 567: a head's own checks are its changes since the base it holds under
@@ -624,6 +656,9 @@ jobs:
         std::fs::create_dir_all(origin.join("tools")).unwrap();
         git_t(&origin, &["init", "-q", "-b", "main"]);
         std::fs::write(origin.join("tools/a.py"), "a").unwrap();
+        // makiba's own list (Issue 2275): `tools/` in its `.github/check-paths`.
+        std::fs::create_dir_all(origin.join(".github")).unwrap();
+        std::fs::write(origin.join(".github/check-paths"), "tools/\n").unwrap();
         git_t(&origin, &["add", "-A"]);
         git_t(&origin, &["commit", "-q", "-m", "a"]);
         git_t(&origin, &["checkout", "-q", "-b", "b"]);

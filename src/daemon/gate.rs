@@ -53,7 +53,8 @@
 //! (Issues 1445, 1510). A helper is no edited test; test infrastructure stays under condition (a).
 //!
 //! Merge order (Issue 331, docs/design/merge-order.md): a pull request whose own changes touch
-//! `landing::CHECKS` may add or tighten a check over `tests/`; `merge_order` reads, git only,
+//! the project's check paths at the base (`landing::CheckPaths`, Issue 2275) may add or tighten a
+//! check over its tests; `merge_order` reads, git only,
 //! which other open pull requests have a test commit (whose declared tests cannot change), and the
 //! door holds it while there are any. Issue 1419: a pull request whose only such path is the
 //! acceptance checker is not held (`landing::holds_open_tests`).
@@ -333,7 +334,7 @@ fn git_ok(repo: &Path, args: &[&str]) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-fn is_infra(path: &str) -> bool {
+pub(crate) fn is_infra(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     INFRA_NAMES.contains(&name)
         || INFRA_PREFIXES.iter().any(|p| name.starts_with(p))
@@ -3306,10 +3307,13 @@ pub fn language_change(repo: &Path, base: &str, head: &str) -> Result<Vec<Langua
 // ---- the merge order (Issue 331) ---------------------------------------------------------------
 
 /// The paths the PR's own changes (from the merge base of `base` and `head` to `head`) touch that
-/// may add or tighten a check over `tests/` (`landing::CHECKS`); empty: it is not check-adding.
-/// A deleted file adds no check (Issue 1663), unless it was under `tests/common/`: a helper taken
-/// away can fail an open declared test that uses it. A move is a deletion and an addition.
+/// may add or tighten a check over the tests: the project's check paths at `base`
+/// (`landing::CheckPaths`, Issue 2275; never the head's list, which the PR itself may change);
+/// empty: it is not check-adding. A deleted file adds no check (Issue 1663), unless it was under
+/// `tests/common/`: a helper taken away can fail an open declared test that uses it. A move is a
+/// deletion and an addition.
 pub fn check_paths(repo: &Path, base: &str, head: &str) -> Result<Vec<String>, Reject> {
+    let list = super::landing::CheckPaths::at(repo, base);
     let mb = git(repo, &["merge-base", base, head])?;
     let out = git(
         repo,
@@ -3325,9 +3329,7 @@ pub fn check_paths(repo: &Path, base: &str, head: &str) -> Result<Vec<String>, R
     let mut fields = out.split('\0');
     let mut paths = Vec::new();
     while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
-        if super::landing::is_check_path(path)
-            && (status != "D" || path.starts_with("tests/common/"))
-        {
+        if list.covers(path) && (status != "D" || path.starts_with("tests/common/")) {
             paths.push(path.to_string());
         }
     }
