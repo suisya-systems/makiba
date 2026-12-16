@@ -96,7 +96,7 @@ Choices 2 and 3 ask you less once the repository has the file `.github/trust-pat
 
 ## 5. CI: optional, and the stronger proof
 
-The review of a worker's change by a second reader runs in bubblewrap, so on macOS it cannot start at 0.6.0: under the merge approval mode `human` each such merge comes to you with a warning, and under `acceptance` you merge it in the GitHub web UI.
+The review of a worker's change by a second reader runs in bubblewrap, so on macOS it cannot start: under the merge approval mode `human` each such merge comes to you with a warning, and under `acceptance` you merge it in the GitHub web UI.
 
 With CI, `makibad` merges a pull request only when CI passed at its exact head, and its proof is a run apart from the worker.
 
