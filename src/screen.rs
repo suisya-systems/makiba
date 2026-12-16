@@ -1290,7 +1290,7 @@ fn shell_part(s: &Value) -> Value {
     json!({
         "step": s["step"], "command": crate::daemon::shell_step::line_of(s),
         "key": s["key"], "project": s["project"], "value": s["value"], "how": s["how"],
-        "after": s["after"], "task": s["task"],
+        "version": s["version"], "repo": s["repo"], "after": s["after"], "task": s["task"],
     })
 }
 

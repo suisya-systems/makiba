@@ -17,6 +17,12 @@
 //! - a restart counts from `from`: the entry's `created_at`, or, with `after` (a setting step it
 //!   must follow), the later of that and the setting step's `done_at`; while that step is still
 //!   escalated the restart is not done. A setting step the secretary withdrew holds it no longer;
+//! - `install` (Issue 2217; `cargo install` of a released `version`): the installed binary (the
+//!   file `makibad` was started from, `--version`) reads that version or a newer one; `done_at` is
+//!   when makibad saw it. With `after`, only once the step it follows is no longer escalated.
+//! - `setup` (`makiba setup <OWNER/NAME>`): a `setup_applied` of that repository (compared
+//!   ignoring case) later than `from`, counted as for a restart. A setup that finds nothing to
+//!   apply records nothing, so its step stays until the secretary withdraws it.
 //! - `restart` (`makiba restart`): a `dispatcher_started` later than `from`;
 //! - `down_up` (`makiba down && makiba up`): the `org_sessions` row was suspended after `from`
 //!   (`down::suspend`) and resumed whole after that (`up::resume`, which gives every suspended run
@@ -45,6 +51,9 @@ const SETTINGS: [(&str, bool); 8] = [
     ("max_concurrent_workers", false),
     ("renew_idle_minutes", false),
 ];
+
+/// The kinds of step (`context.shell.step`).
+pub const STEPS: [&str; 4] = ["setting", "install", "setup", "restart"];
 
 /// Whether a step may ask for `key`, and whether it is a project's.
 pub fn per_project(key: &str) -> Option<bool> {
@@ -116,6 +125,27 @@ pub fn restart_line(how: &str) -> Option<&'static str> {
     }
 }
 
+/// The command that installs the release `version` (`X.Y.Z`), one fixed form; `None` for any
+/// other text (Issue 2217).
+pub fn install_line(version: &str) -> Option<String> {
+    crate::upgrade::is_version(version).then(|| {
+        format!(
+            "cargo install --locked --force --git https://github.com/suisya-systems/makiba --tag v{version} --bin makiba --root ~/.local makiba"
+        )
+    })
+}
+
+/// The command `makiba setup <repo>` for `repo` as `OWNER/NAME`; `None` for any other text
+/// (Issue 2217): the owner is letters, digits and `-` and does not start with `-`, the name a
+/// plain name.
+pub fn setup_line(repo: &str) -> Option<String> {
+    let (owner, name) = repo.split_once('/')?;
+    let owner_ok = !owner.is_empty()
+        && !owner.starts_with('-')
+        && owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    (owner_ok && plain(name)).then(|| format!("makiba setup {repo}"))
+}
+
 /// The command of a step `shell` (its `step`, `key`, `value`, `project`, `how`), built again from
 /// its parts and their checks; `None` when a part fails them.
 pub fn line_of(shell: &Value) -> Option<String> {
@@ -129,6 +159,8 @@ pub fn line_of(shell: &Value) -> Option<String> {
             },
         ),
         "restart" => restart_line(shell["how"].as_str()?).map(String::from),
+        "install" => install_line(shell["version"].as_str()?),
+        "setup" => setup_line(shell["repo"].as_str()?),
         _ => None,
     }
 }
@@ -205,6 +237,61 @@ fn restart_from(w: &StateWriter, step: &Open, shell: &Value) -> Result<Option<St
     }))
 }
 
+/// The version the installed binary prints for `--version`: the file `makibad` was started from,
+/// run for at most three seconds. `None` when it cannot be run or prints no version.
+pub fn installed_version() -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let file = super::exe::started_path()?;
+    let mut child = Command::new(file)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let status = loop {
+        if let Some(s) = child.try_wait().ok()? {
+            break s;
+        }
+        if std::time::Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let mut out = String::new();
+    child
+        .stdout
+        .take()?
+        .take(256)
+        .read_to_string(&mut out)
+        .ok()?;
+    let out = out.trim();
+    (status.success() && crate::upgrade::is_version(out)).then(|| out.to_string())
+}
+
+/// When a setup step is done: the first `setup_applied` of `repo` later than `from`.
+fn setup_done(w: &StateWriter, repo: &str, from: &str) -> Result<Option<String>> {
+    Ok(w.conn().query_row(
+        "SELECT min(occurred_at) FROM events
+         WHERE kind = 'setup_applied' AND occurred_at > ?2
+           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)",
+        params![repo, from],
+        |r| r.get(0),
+    )?)
+}
+
+/// SQLite's now, the clock of every time here.
+fn now(w: &StateWriter) -> Result<String> {
+    Ok(w.conn()
+        .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
+            r.get(0)
+        })?)
+}
+
 /// When a restart step is done, counted from `from`.
 fn restart_done(w: &StateWriter, how: &str, from: &str) -> Result<Option<String>> {
     let started_since = |since: &str, strict: bool| -> Result<Option<String>> {
@@ -274,6 +361,14 @@ fn withdraw_done(
                     shell["value"].as_str().unwrap_or_default()
                 )
             }
+            Some("install") => format!(
+                "The installed makiba reads version {}",
+                shell["version"].as_str().unwrap_or_default()
+            ),
+            Some("setup") => format!(
+                "Setup of {} was applied",
+                shell["repo"].as_str().unwrap_or_default()
+            ),
             _ if shell["how"] == "down_up" => "makiba down and makiba up ran: the suspended runs \
                  were given relaunches and makibad started again"
                 .to_string(),
@@ -297,35 +392,54 @@ fn withdraw_done(
 /// Returns how many were withdrawn. Reads only the escalated steps; writes nothing when none is
 /// done.
 pub fn settle(w: &StateWriter) -> Result<usize> {
+    settle_with(w, &installed_version)
+}
+
+/// [`settle`] with `installed` as the reader of the installed binary's version, asked at most
+/// once per pass and only while an install step is open (Issue 2217). Steps are judged in the
+/// order setting, install, restart, setup, so a step that follows another sees it done in the
+/// same pass.
+pub fn settle_with(w: &StateWriter, installed: &dyn Fn() -> Option<String>) -> Result<usize> {
     let mut withdrawn = 0;
-    for step in open_steps(w)? {
-        let Some(shell) = step.context.shell().cloned() else {
-            continue;
-        };
-        if shell["step"] != "setting" {
-            continue;
-        }
-        if let Some(at) = setting_done(w, &shell)?
-            && withdraw_done(w, &step, &shell, "read_back", &at)?
-        {
-            withdrawn += 1;
-        }
-    }
-    for step in open_steps(w)? {
-        let Some(shell) = step.context.shell().cloned() else {
-            continue;
-        };
-        if shell["step"] != "restart" {
-            continue;
-        }
-        let Some(from) = restart_from(w, &step, &shell)? else {
-            continue;
-        };
-        let how = shell["how"].as_str().unwrap_or_default();
-        if let Some(at) = restart_done(w, how, &from)?
-            && withdraw_done(w, &step, &shell, "started", &at)?
-        {
-            withdrawn += 1;
+    let mut version: Option<Option<String>> = None;
+    for kind in ["setting", "install", "restart", "setup"] {
+        for step in open_steps(w)? {
+            let Some(shell) = step.context.shell().cloned() else {
+                continue;
+            };
+            if shell["step"] != kind {
+                continue;
+            }
+            let (done, at) = if kind == "setting" {
+                ("read_back", setting_done(w, &shell)?)
+            } else {
+                let Some(from) = restart_from(w, &step, &shell)? else {
+                    continue;
+                };
+                match kind {
+                    "install" => {
+                        let found = version.get_or_insert_with(installed);
+                        let want = shell["version"].as_str().unwrap_or_default();
+                        let reads = found
+                            .as_deref()
+                            .is_some_and(|f| crate::upgrade::not_newer(want, f));
+                        ("installed", if reads { Some(now(w)?) } else { None })
+                    }
+                    "setup" => (
+                        "setup_applied",
+                        setup_done(w, shell["repo"].as_str().unwrap_or_default(), &from)?,
+                    ),
+                    _ => (
+                        "started",
+                        restart_done(w, shell["how"].as_str().unwrap_or_default(), &from)?,
+                    ),
+                }
+            };
+            if let Some(at) = at
+                && withdraw_done(w, &step, &shell, done, &at)?
+            {
+                withdrawn += 1;
+            }
         }
     }
     Ok(withdrawn)
@@ -335,6 +449,7 @@ pub fn settle(w: &StateWriter) -> Result<usize> {
 pub fn shown(shell: &Value) -> Value {
     json!({
         "step": shell["step"], "key": shell["key"], "project": shell["project"],
+        "version": shell["version"], "repo": shell["repo"],
         "value": shell["value"], "how": shell["how"], "after": shell["after"],
         "task": shell["task"], "command": shell["command"],
     })
