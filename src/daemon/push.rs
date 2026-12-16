@@ -561,7 +561,8 @@ fn first_push(dir: &Path, j: &Job, base: &str, sent: &str) -> std::result::Resul
 
 /// Why the branch at `sent` lacks a test placed first: it declares one in a commit that is not its
 /// first (the merge gate refuses that under either mode); or, under `acceptance`, it declares none
-/// and changes a file a test could cover (not a document, a test, `.github/` or a manifest), and
+/// and changes a file a test could cover (not a document, a test by `gate::is_test`, `.github/` or
+/// a manifest), and
 /// is not a refactor-only change its diff review checked.
 fn untested(dir: &Path, j: &Job, base: &str, sent: &str) -> Option<String> {
     lacks_test(dir, j, base, sent, j.before.acceptance)
@@ -594,10 +595,11 @@ fn lacks_test(
         .into_iter()
         .find(|p| {
             let name = p.rsplit('/').next().unwrap_or(p);
+            // Issue 2274: a test is what the gate takes for one (`gate::is_test`), not a list
+            // of its own.
             !(p.ends_with(".md")
-                || ["docs/", "tests/", ".github/"]
-                    .iter()
-                    .any(|d| p.starts_with(d))
+                || gate::is_test(p)
+                || ["docs/", ".github/"].iter().any(|d| p.starts_with(d))
                 || MANIFESTS.contains(&name))
         })
     else {
