@@ -40,7 +40,7 @@ const INSERTS: [(&str, usize); 6] = [
 ];
 
 /// The lines of the stops (`belt::Stop`) each file writes, as its source names them.
-const STOP_LINES: [(&str, &str); 8] = [
+const STOP_LINES: [(&str, &str); 10] = [
     ("daemon/admit.rs", "LINE"),
     ("daemon/ahead.rs", "\"decision\""),
     ("daemon/auto_refused.rs", "LINE"),
@@ -49,6 +49,8 @@ const STOP_LINES: [(&str, &str); 8] = [
     ("daemon/belt.rs", "\"gate\""),
     ("daemon/belt.rs", "\"pause\""),
     ("daemon/belt.rs", "\"tests\""),
+    ("daemon/read_extend.rs", "LINE"),
+    ("daemon/transfer.rs", "LINE"),
 ];
 
 /// The subjects `makiba up` writes an entry for.
@@ -301,7 +303,8 @@ fn every_writer_of_a_pending_entry_is_listed() {
         if n > 0 {
             inserts.insert(name, n);
         }
-        if src.contains("Stop {") {
+        // `OwnerAsk {` is how admit, transfer and read_extend name the line of their stop.
+        if src.contains("Stop {") || src.contains("OwnerAsk {") {
             for l in src.lines() {
                 if let Some(v) = l
                     .trim()
