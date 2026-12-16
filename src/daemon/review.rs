@@ -435,7 +435,8 @@ pub fn snapshot(
         .filter(|n| !n.is_empty())
         .map(|n| String::from_utf8_lossy(n).into_owned())
         .collect();
-    // Issue 1694: a file under `tests/`, or a Rust file with a test item, that the base holds.
+    // Issue 1694: a test file `gate::is_test` names (Issue 2259: under `tests/`, or a test by its
+    // language's own name), or a Rust file with a test item, that the base holds.
     let held = |p: &str| {
         let at = format!("{}:{p}", snap.base);
         let read = |a: &str| run_repo::read(&gitdir, workplace, &["cat-file", a, &at]);
