@@ -4421,6 +4421,12 @@ impl Door {
                 payload["merge_order"]["waits"] = json!(true);
             }
         }
+        // Issue 2246: the open pull requests left out of the order because their own push's
+        // refusal sent this change first. A key of its own: `merge_order` stays absent when nothing
+        // holds, which other readers take for an order that is known.
+        if !order.sent_first.is_empty() {
+            payload["merge_order_sent_first"] = json!(order.sent_first);
+        }
         if let Some(t) = &now.task {
             payload["task"] = json!(t);
         }
