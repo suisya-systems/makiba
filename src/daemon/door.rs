@@ -7718,6 +7718,24 @@ fn merge_order_set(
     }
 }
 
+/// Issue 2266: `held`, a hold's answer, with `push_under_way` naming makibad's own push of a head
+/// the worker of `task` reported, while one is accepted (the oldest): its job may have started
+/// already, and a hold read at its start cannot stop it then.
+fn with_push_under_way(c: &Connection, task: &str, mut held: Value) -> rusqlite::Result<Value> {
+    let under_way: Option<i64> = c.query_row(
+        "SELECT min(id) FROM commands WHERE verb = 'push' AND actor = 'makibad'
+           AND status = 'accepted' AND json_valid(args_json)
+           AND json_extract(args_json, '$.task') = ?1
+           AND json_type(args_json, '$.reported') = 'text'",
+        [task],
+        |r| r.get(0),
+    )?;
+    if let Some(id) = under_way {
+        held["push_under_way"] = json!(id);
+    }
+    Ok(held)
+}
+
 /// What a `merge` hold or lift names.
 enum Held {
     Task(String),
@@ -7990,9 +8008,11 @@ fn merge_hold(
                 )?;
                 if ["open", "escalated"].contains(&status.as_str()) {
                     if asked == reason {
-                        return Ok(Ok(answer(
+                        return Ok(Ok(answer(with_push_under_way(
+                            w.conn(),
+                            &task,
                             json!({"status": "held", "hold": hold, "pending_id": id}),
-                        )));
+                        )?)));
                     }
                     return Ok(Err(refuse(
                         ErrorKind::Conflict,
@@ -8042,9 +8062,11 @@ fn merge_hold(
                 params![hold, id],
             )?;
             super::belt::stopped(w, "makibad", id)?;
-            return Ok(Ok(answer(
+            return Ok(Ok(answer(with_push_under_way(
+                w.conn(),
+                &task,
                 json!({"status": "held", "hold": hold, "pending_id": id}),
-            )));
+            )?)));
         }
         let kept = super::auto_merge::ordinary_hold(w.conn(), &task)?;
         // Issue 1810: what the hold waits for, in the held pull request's repository (before any
@@ -8205,7 +8227,8 @@ fn merge_hold(
                     json!({"status": "asked", "pending_id": id, "hold": hold}),
                 )));
             }
-            let mut held = json!({"status": "held", "hold": hold});
+            let mut held =
+                with_push_under_way(w.conn(), &task, json!({"status": "held", "hold": hold}))?;
             if let Some(until) = &until {
                 held["until"] = json!({"after": until["after"], "number": until["number"],
                                        "repo": until["repo"], "project": until["project"]});
