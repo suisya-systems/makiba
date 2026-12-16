@@ -299,9 +299,11 @@ fn every_writer_of_a_pending_entry_is_listed() {
     let mut lines = BTreeSet::new();
     let mut subjects = BTreeSet::new();
     for (name, src) in &all {
+        // A file of a module folder counts as its module root (Issue 2241).
+        let name = as_root(name);
         let n = src.matches("INTO pending (").count() + src.matches("INTO pending\n").count();
         if n > 0 {
-            inserts.insert(name, n);
+            *inserts.entry(name).or_default() += n;
         }
         // `OwnerAsk {` is how admit, transfer and read_extend name the line of their stop.
         if src.contains("Stop {") || src.contains("OwnerAsk {") {
@@ -312,7 +314,7 @@ fn every_writer_of_a_pending_entry_is_listed() {
                     .and_then(|v| v.strip_suffix(','))
                     && (v.starts_with('"') || v.chars().all(|c| c.is_ascii_uppercase()))
                 {
-                    lines.insert((name.as_str(), v));
+                    lines.insert((name, v));
                 }
             }
         }
@@ -342,6 +344,44 @@ fn every_writer_of_a_pending_entry_is_listed() {
         "a stop of a new line: give it plain words, add a sample and list it"
     );
     assert_eq!(subjects, UP_SUBJECTS.into_iter().collect());
+}
+
+/// The module roots whose folders the splits of Issues 2227-2229 move parts into, by path under
+/// `src/`.
+const MODULE_ROOTS: [&str; 3] = ["daemon/belt.rs", "daemon/door.rs", "daemon/prwatch.rs"];
+
+/// The name `name` (a path under `src/`) is counted as: the module root, for a `.rs` file at any
+/// depth under the folder of one of [`MODULE_ROOTS`] not named `tests.rs`; else `name` itself
+/// (Issue 2241).
+fn as_root(name: &str) -> &str {
+    let rust =
+        name.ends_with(".rs") && Path::new(name).file_name().is_some_and(|n| n != "tests.rs");
+    MODULE_ROOTS
+        .into_iter()
+        .find(|r| {
+            rust && name
+                .strip_prefix(r.strip_suffix(".rs").unwrap())
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .unwrap_or(name)
+}
+
+#[test]
+fn a_file_of_a_module_folder_counts_as_its_root() {
+    for (name, root) in [
+        ("daemon/door/a.rs", "daemon/door.rs"),
+        ("daemon/belt/x/y.rs", "daemon/belt.rs"),
+        ("daemon/prwatch/a.rs", "daemon/prwatch.rs"),
+        ("daemon/prwatch/tests.rs", "daemon/prwatch/tests.rs"),
+        ("daemon/door/x/tests.rs", "daemon/door/x/tests.rs"),
+        ("daemon/door/notes.md", "daemon/door/notes.md"),
+        ("daemon/belt/a.sql", "daemon/belt/a.sql"),
+        ("daemon/other/a.rs", "daemon/other/a.rs"),
+        ("daemon/doors/a.rs", "daemon/doors/a.rs"),
+        ("daemon/door.rs", "daemon/door.rs"),
+    ] {
+        assert_eq!(as_root(name), root, "{name}");
+    }
 }
 
 #[test]

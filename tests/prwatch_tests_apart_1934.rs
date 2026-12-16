@@ -2,8 +2,13 @@
 //! that the merge gate judges an edit of them apart from the production code. prwatch.rs holds
 //! one test attribute only, the one over `mod tests;`; an inline test module body, or a test-only
 //! wrapper among the production code, makes this check fail.
+//!
+//! Issue 2241: the files of the module folder src/daemon/prwatch/ (but tests.rs) hold no test
+//! attribute outside `mod tests;` either.
 
-use std::path::Path;
+// source-scan: yes
+
+use std::path::{Path, PathBuf};
 
 /// Whether the outer attribute that begins `line` (trimmed) holds the word `test`: `#[test]`,
 /// `#[cfg(test)]`, `#[cfg(all(test, ..))]`, `#[tokio::test]` and the like.
@@ -40,6 +45,32 @@ fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
 
+/// The `.rs` files under the folder of the module root `file` (`src/daemon/prwatch.rs`:
+/// `src/daemon/prwatch/`), at any depth, but those named `tests.rs`, in path order (Issue 2241).
+/// The root file must exist; a missing folder holds none.
+fn folder_files(root: &Path, file: &str) -> Vec<PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        if !dir.is_dir() {
+            return;
+        }
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs")
+                && p.file_name().is_some_and(|n| n != "tests.rs")
+            {
+                out.push(p);
+            }
+        }
+    }
+    assert!(root.join(file).is_file(), "{file} is not there");
+    let mut out = Vec::new();
+    walk(&root.join(file.strip_suffix(".rs").unwrap()), &mut out);
+    out.sort();
+    out
+}
+
 #[test]
 fn prwatch_keeps_its_unit_tests_in_a_file_of_their_own() {
     let text = std::fs::read_to_string(root().join("src/daemon/prwatch.rs")).unwrap();
@@ -61,6 +92,16 @@ fn prwatch_keeps_its_unit_tests_in_a_file_of_their_own() {
         root().join("src/daemon/prwatch/tests.rs").is_file(),
         "src/daemon/prwatch/tests.rs holds prwatch's unit tests"
     );
+    // The files the module root's parts moved into (Issue 2241).
+    for f in folder_files(root(), "src/daemon/prwatch.rs") {
+        let stray = stray_test_attributes(&std::fs::read_to_string(&f).unwrap());
+        assert!(
+            stray.is_empty(),
+            "{} holds test items outside `mod tests;` (Issue 1934), at lines {stray:?}: move \
+             them into src/daemon/prwatch/tests.rs",
+            f.display()
+        );
+    }
 }
 
 #[test]
