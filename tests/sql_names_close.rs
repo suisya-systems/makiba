@@ -742,7 +742,57 @@ fn a_kind_named_only_in_spec_rs_is_not_named_in_src() {
     assert!(named_outside_spec_rs("both", &texts));
 }
 
-/// The SQL text of `fn close` of src/daemon/door.rs and of src/daemon/close.rs.
+/// Each `fn close` that begins a line of `text` (bare or with a visibility), from its line to the
+/// line before its closing brace at the margin, labelled `<path> fn close`, in text order. The
+/// start of the text begins a line too.
+fn close_fns(path: &str, text: &str) -> Vec<(String, String)> {
+    let text = format!("\n{text}");
+    let mut found = Vec::new();
+    for head in [
+        "\nfn close(",
+        "\npub fn close(",
+        "\npub(crate) fn close(",
+        "\npub(super) fn close(",
+    ] {
+        for (start, _) in text.match_indices(head) {
+            let len = text[start + 1..]
+                .find("\n}\n")
+                .unwrap_or_else(|| panic!("fn close of {path} ends"));
+            found.push((start, text[start..start + 1 + len].to_string()));
+        }
+    }
+    found.sort();
+    found
+        .into_iter()
+        .map(|(_, body)| (format!("{path} fn close"), body))
+        .collect()
+}
+
+#[test]
+fn every_fn_close_that_begins_a_line_is_found() {
+    let first = "pub(super) fn close(c: &C) {\n    one();\n}\n";
+    let later = "use x;\n\nfn close(c: &C) {\n    two();\n}\n";
+    let inner = "fn f() {\n    fn close() {}\n}\nimpl X {\n    pub fn close(&self) {}\n}\n";
+    assert_eq!(
+        close_fns("a.rs", first),
+        [(
+            "a.rs fn close".to_string(),
+            "\npub(super) fn close(c: &C) {\n    one();".to_string()
+        )]
+    );
+    assert_eq!(
+        close_fns("b.rs", later),
+        [(
+            "b.rs fn close".to_string(),
+            "\nfn close(c: &C) {\n    two();".to_string()
+        )]
+    );
+    assert_eq!(close_fns("c.rs", &format!("{first}{later}")).len(), 2);
+    assert!(close_fns("d.rs", inner).is_empty());
+}
+
+/// The SQL text of `fn close` of src/daemon/door.rs and of the `.rs` files of its module folder
+/// src/daemon/door/ but tests.rs (Issue 2241), and of src/daemon/close.rs.
 fn close_texts() -> Vec<(String, String)> {
     let texts = src_texts();
     let get = |p: &str| {
@@ -753,23 +803,26 @@ fn close_texts() -> Vec<(String, String)> {
             .1
             .clone()
     };
-    let door = get("src/daemon/door.rs");
-    let start = door
-        .find("\nfn close(")
-        .expect("src/daemon/door.rs has fn close");
-    let len = door[start + 1..]
-        .find("\n}\n")
-        .expect("fn close of src/daemon/door.rs ends");
-    vec![
-        (
-            "src/daemon/door.rs fn close".to_string(),
-            door[start..start + 1 + len].to_string(),
-        ),
-        (
-            "src/daemon/close.rs".to_string(),
-            get("src/daemon/close.rs"),
-        ),
-    ]
+    let mut out = close_fns("src/daemon/door.rs", &get("src/daemon/door.rs"));
+    for (place, text) in &texts {
+        if place.starts_with("src/daemon/door/")
+            && place.ends_with(".rs")
+            && Path::new(place)
+                .file_name()
+                .is_some_and(|n| n != "tests.rs")
+        {
+            out.extend(close_fns(place, text));
+        }
+    }
+    assert!(
+        !out.is_empty(),
+        "src/daemon/door.rs or its folder src/daemon/door/ has fn close"
+    );
+    out.push((
+        "src/daemon/close.rs".to_string(),
+        get("src/daemon/close.rs"),
+    ));
+    out
 }
 
 /// A literal of a name that a run's close takes from `src/spec.rs`.
