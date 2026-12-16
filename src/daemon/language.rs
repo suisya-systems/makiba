@@ -190,7 +190,14 @@ pub(super) fn stale_entries(c: &Connection) -> rusqlite::Result<Vec<(i64, String
          ORDER BY p.id",
     )?;
     let rows: Vec<(i64, String, PendingContext, String)> = st
-        .query_map([], |r| r.try_into())?
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get::<_, PendingContext>(2)?,
+                r.get(3)?,
+            ))
+        })?
         .collect::<rusqlite::Result<_>>()?;
     let mut stale = Vec::new();
     for (id, task, context, created_at) in rows {
