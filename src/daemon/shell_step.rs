@@ -233,7 +233,7 @@ fn restart_from(w: &StateWriter, step: &Open, shell: &Value) -> Result<Option<St
     let context = PendingContext::lossy(&context);
     // After an install, the restart may come before makibad saw the install done: it counts from
     // its own recording, and only a start of that version or a newer one (`install_before`).
-    if shell["step"] == "restart" && context.shell().is_some_and(|s| s["step"] == "install") {
+    if shell["how"] == "restart" && context.shell().is_some_and(|s| s["step"] == "install") {
         return Ok(Some(step.created_at.clone()));
     }
     let done_at = context.done_at().map(String::from);
@@ -245,7 +245,10 @@ fn restart_from(w: &StateWriter, step: &Open, shell: &Value) -> Result<Option<St
 
 /// The version of the install step that `shell`'s `after` names, `None` when it follows none.
 fn install_before(w: &StateWriter, shell: &Value) -> Result<Option<String>> {
-    let Some(after) = shell["after"].as_i64() else {
+    // Only `makiba restart`: a down_up counts from the install's done time, as its cycle is
+    // its own evidence.
+    let (Some(after), "restart") = (shell["after"].as_i64(), shell["how"].as_str().unwrap_or(""))
+    else {
         return Ok(None);
     };
     let context: Option<String> = w
@@ -579,6 +582,33 @@ mod tests {
         };
         assert_eq!(status(install), "withdrawn");
         assert_eq!(status(restart), "withdrawn");
+    }
+
+    #[test]
+    fn a_down_up_after_an_install_is_not_done_by_a_plain_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&tmp.path().join("state.db")).unwrap();
+        let install = step(&w, json!({"step": "install", "version": "0.6.0"}));
+        let down_up = step(
+            &w,
+            json!({"step": "restart", "how": "down_up", "after": install}),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        w.append_event(&NewEvent {
+            kind: "dispatcher_started",
+            actor: Some("makibad"),
+            payload: Some(&json!({"version": "0.6.0"})),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(settle_with(&w, &|| Some("0.6.0".into())).unwrap(), 1);
+        let status: String = w
+            .conn()
+            .query_row("SELECT status FROM pending WHERE id = ?1", [down_up], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(status, "escalated");
     }
 
     #[test]
