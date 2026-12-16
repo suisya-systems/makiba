@@ -7,9 +7,10 @@
 # them (whose parent is then in BASE) may declare tests with "Acceptance-Test: <path>" trailers.
 # The base may be merged in after it (no force push). When it declares:
 #   - it is the only commit that declares, and it changes only declared paths and test helpers
-#     (files under tests/common/ or tests/fixtures/ that are not test targets: helpers by place,
-#     Issue 372; any other file under tests/, a test of another language included, is refused
-#     unless declared);
+#     (files under tests/common/ or tests/fixtures/ that are not test targets and have no
+#     language-native test name such as a.test.ts or a_test.go: helpers by place, Issues 372 and
+#     2273; any other file under tests/, a test of another language included, is refused unless
+#     declared);
 #   - every declared path is a test target or a declared test file (a file under tests/ that is
 #     not a target: protected, not run); at least one is a test target; every target fails at that commit and passes at HEAD. A Cargo
 #     target is tests/<name>.rs or tests/<name>/ holding main.rs (or that main.rs), run as
@@ -99,8 +100,20 @@ is_py() { case $1 in tests/*) case ${1##*/} in test_*.py) true ;; *) false ;; es
 # A file under tests/ that is not a test target: what rule 4 protects and what a declared path that
 # is not a target is ("helper": protected, not run).
 is_test_file() { case $1 in tests/*) ! is_py "$1" && ! rs_name "$1" >/dev/null ;; *) false ;; esac; }
-# A test helper by place (Issue 372), which a test commit may change without declaring it.
-is_helper() { case $1 in tests/common/* | tests/fixtures/*) is_test_file "$1" ;; *) false ;; esac; }
+# A language-native test name, by the file name alone (Issue 2273): the rule of gate.rs
+# is_native_test_name (Issue 2259), *_test.go, <stem>.test.<ext> or <stem>.spec.<ext> (ext one of
+# NATIVE_TEST_EXTS), test_*.py or *_test.py. Under tests/ such a file is a test, never a helper.
+is_native() {
+  case ${1##*/} in
+    *_test.go | test_*.py | *_test.py) true ;;
+    *.test.js | *.test.jsx | *.test.ts | *.test.tsx | *.test.mjs | *.test.cjs | *.test.mts | *.test.cts) true ;;
+    *.spec.js | *.spec.jsx | *.spec.ts | *.spec.tsx | *.spec.mjs | *.spec.cjs | *.spec.mts | *.spec.cts) true ;;
+    *) false ;;
+  esac
+}
+# A test helper by place (Issue 372), which a test commit may change without declaring it; a
+# language-native test there is none (Issue 2273).
+is_helper() { case $1 in tests/common/* | tests/fixtures/*) is_test_file "$1" && ! is_native "$1" ;; *) false ;; esac; }
 is_declared() { local p; while IFS= read -r p; do under "$1" "$p" && return 0; done <<<"$paths"; return 1; }
 # A path declared Acceptance-Kept ($kept, Issue 1794): rule 4 protects it whether or not the test
 # commit changed it.
@@ -302,8 +315,9 @@ read_in_test_commit() {
 # stdin and writes one NUL-delimited pair "<tag>\0<path>\0" for each path rule 4 names, every byte
 # of the name kept: tag no (never approvable), approvable or helper. The precedence of
 # docs/design/acceptance-approval.md section 5: a path under .github/ or test infrastructure is
-# never approvable; a declared path, a path the test commit changed or this script is; any other
-# protected file under tests/ is not.
+# never approvable; a declared path, a path the test commit changed or this script is, and so
+# (Issue 2273) is a file under tests/ with a language-native test name (is_native) that is no test
+# target, an existing test the person may accept; any other protected file under tests/ is not.
 rule4_records() {
   local f
   while IFS= read -r -d '' f; do
@@ -311,6 +325,10 @@ rule4_records() {
     if under "$f" .github || is_infra "$f"; then
       printf 'no\0%s\0' "$f"
     elif is_declared "$f" || is_kept "$f" || [ -n "${in_test_commit[$f]+x}" ] || [ "$f" = scripts/acceptance-check.sh ]; then
+      printf 'approvable\0%s\0' "$f"
+    elif is_test_file "$f" && is_native "$f"; then
+      # Issue 2273: an existing language-native test under tests/ (tests/b.test.ts) is an edited
+      # test the person may accept, not a protected non-target.
       printf 'approvable\0%s\0' "$f"
     elif is_test_file "$f" && ! is_helper "$f"; then
       printf 'no\0%s\0' "$f"

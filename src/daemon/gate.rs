@@ -1891,21 +1891,22 @@ fn entry_id(e: Option<&(String, String)>) -> String {
     }
 }
 
-/// A test helper by the acceptance checker's classification (`is_helper` of
-/// `scripts/acceptance-check.sh`): under `tests/`, neither `tests/<name>.rs`,
-/// `tests/<name>/main.rs` nor a `test_*.py`.
+/// A test helper by the acceptance checker's classification (`is_test_file` of
+/// `scripts/acceptance-check.sh`, less its `is_native`): under `tests/`, neither
+/// `tests/<name>.rs`, `tests/<name>/main.rs` nor (Issue 2273) a file whose name is a
+/// language-native test name (`is_native_test_name`, which holds `test_*.py`): `tests/b.test.ts`
+/// and `tests/a_test.go` are tests, not helpers.
 pub fn is_helper(path: &str) -> bool {
     let Some(r) = path.strip_prefix("tests/") else {
         return false;
     };
     let name = path.rsplit('/').next().unwrap_or(path);
-    let py = name.starts_with("test_") && name.ends_with(".py");
     let rs = match r.matches('/').count() {
         0 => r.ends_with(".rs"),
         1 => r.ends_with("/main.rs"),
         _ => false,
     };
-    !py && !rs
+    !rs && !is_native_test_name(name)
 }
 
 /// A test helper the route of Issue 513 covers: a helper that is not test infrastructure.
@@ -2014,7 +2015,14 @@ pub(crate) fn is_test(path: &str) -> bool {
     if path.starts_with("__tests__/") || path.contains("/__tests__/") {
         return true;
     }
-    let name = path.rsplit('/').next().unwrap_or(path);
+    is_native_test_name(path.rsplit('/').next().unwrap_or(path))
+}
+
+/// Whether the file name `name` (no folder) is a language-native test name (Issue 2259): `*_test.go`,
+/// `<stem>.test.<ext>` or `<stem>.spec.<ext>` (`ext` one of `NATIVE_TEST_EXTS`, the name's last
+/// `.` part), `test_*.py` or `*_test.py`. Case is matched exactly. `is_test` and `is_helper` read
+/// it; `is_native` of `scripts/acceptance-check.sh` holds the same rule (Issue 2273).
+pub(crate) fn is_native_test_name(name: &str) -> bool {
     let js = name.rsplit_once('.').is_some_and(|(stem, ext)| {
         NATIVE_TEST_EXTS.contains(&ext) && (stem.ends_with(".test") || stem.ends_with(".spec"))
     });
