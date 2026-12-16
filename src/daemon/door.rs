@@ -6733,8 +6733,11 @@ fn auto_still_waits(
             )),
         };
     }
+    // Issue 2252: after a `tests_edited` refusal a yes covers, read from that refusal's record.
+    let after_tests = args["auto"]["after_tests"].as_i64();
     let Some(wt) =
-        super::auto_merge::waiting(w.conn(), repo, pr, head, after_gate).map_err(internal)?
+        super::auto_merge::waiting_after(w.conn(), repo, pr, head, after_gate, after_tests)
+            .map_err(internal)?
     else {
         return Err(refuse(
             ErrorKind::Conflict,
@@ -6753,6 +6756,19 @@ fn auto_still_waits(
             ErrorKind::Conflict,
             format!(
                 "{repo}#{pr} at {head} no longer waits to be asked again after that request; nothing was recorded"
+            ),
+            "",
+        ));
+    }
+    // Issue 2252: asked again on the same yes that covers the same refusal.
+    let tests = wt.after_tests.as_ref();
+    if after_tests != tests.map(|t| t.gate)
+        || args["auto"]["tests_yes"].as_i64() != tests.map(|t| t.entry)
+    {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "{repo}#{pr} at {head} no longer waits to be asked again on that yes; nothing was recorded"
             ),
             "",
         ));
@@ -7188,9 +7204,14 @@ impl Door {
         let method = auto["method"].as_str().unwrap_or("squash").to_string();
         let args = json!({"action": "request", "repo": repo, "pr": pr, "head": head,
                           "method": method, "auto": auto});
-        let idem = match args["auto"]["again_of"].as_i64() {
-            Some(ended) => super::auto_merge::again_idem(repo, pr, head, ended),
-            None => super::auto_merge::idem(repo, pr, head, args["auto"]["after_gate"].as_i64()),
+        let idem = match (
+            args["auto"]["again_of"].as_i64(),
+            args["auto"]["tests_yes"].as_i64(),
+        ) {
+            (Some(ended), _) => super::auto_merge::again_idem(repo, pr, head, ended),
+            // Issue 2252.
+            (None, Some(entry)) => super::auto_merge::tests_idem(repo, pr, head, entry),
+            _ => super::auto_merge::idem(repo, pr, head, args["auto"]["after_gate"].as_i64()),
         };
         let w = self.writer();
         self.merge(w, "makibad", Role::Secretary, &args, Some(&idem), true)
