@@ -1237,37 +1237,51 @@ fn prompt(
             "The file {NOTE_FILE} in this folder is a design for a change to the repository whose tree is this folder. Verify it against the repository: check that every file, function, flag, path and behaviour it relies on exists and works as the design assumes, and that the design reaches its stated goal without gaps. {LEFT_OUT}{rules}{same} {CUT} {FORM}"
         )
     } else {
-        let asked = match question {
-            Some(q) => format!(
-                " The worker or the secretary who asked for this round puts the question below to you. Address it in your answer: answer it from the code under a line `QUESTION:` before the findings, and list as a finding any defect it leads you to.\n\n--- the question ---\n{q}\n--- end of the question ---\n\n"
-            ),
-            None => " ".into(),
-        };
-        let rules = if rules {
-            format!(
-                " The repository's path rules that apply to the files this change touches (the rules an agent reading or editing those files is given) are in {RULES_FILE} here: read it, and list as a finding any part of the change that breaks one."
-            )
-        } else {
-            String::new()
-        };
-        // Issue 1103: a change declared refactor-only lands without a failing test only on a
-        // passed round that was asked to check the claim.
-        let refactor = match refactor {
-            Some(r) => format!(
-                " The change declares itself refactor-only (trailer `{}: {r}`): it must change no behaviour that a user, a caller of a public item, a test or CI can observe. List every change of behaviour you find as a [Blocker], and say under a line `REFACTOR:` whether the claim holds.",
-                super::gate::REFACTOR
-            ),
-            None => String::new(),
-        };
-        let same = if same_checks {
-            format!("{SAME_CHECKS} ")
-        } else {
-            String::new()
-        };
-        format!(
-            "This folder is a repository's tree at the head of a change; the file {DIFF_FILE} here is the change (git diff from its base to its head). Read {DIFF_FILE} and the files it touches, and review the change for bugs, missing cases, broken contracts and missing tests. {LEFT_OUT}{rules}{refactor}{asked}{TESTS} {same}{FORM}"
-        )
+        diff_prompt(question, rules, refactor, same_checks)
     }
+}
+
+/// What a refactor-only diff round tells its reader counts as observable (Issue 2261), in words
+/// that hold for any repository.
+const REFACTOR_OBSERVABLE: &str = "A change that only moves where a log records its source location (file and line), such as a moved call site or calls routed through one function that reports its caller (Rust `#[track_caller]` and the like), is not observable behaviour by that alone; what the log line says besides the location still counts. In a repository whose own instructions (AGENTS.md or CLAUDE.md) state that nothing outside it builds against its code, a moved item's old internal path need not stay re-exported, as long as no file of the repository still names the old path; elsewhere a public path that is gone is a change a caller of a public item can observe.";
+
+/// The reader's prompt for a diff round: the text `prompt` gives when `design` is false.
+pub fn diff_prompt(
+    question: Option<&str>,
+    rules: bool,
+    refactor: Option<&str>,
+    same_checks: bool,
+) -> String {
+    let asked = match question {
+        Some(q) => format!(
+            " The worker or the secretary who asked for this round puts the question below to you. Address it in your answer: answer it from the code under a line `QUESTION:` before the findings, and list as a finding any defect it leads you to.\n\n--- the question ---\n{q}\n--- end of the question ---\n\n"
+        ),
+        None => " ".into(),
+    };
+    let rules = if rules {
+        format!(
+            " The repository's path rules that apply to the files this change touches (the rules an agent reading or editing those files is given) are in {RULES_FILE} here: read it, and list as a finding any part of the change that breaks one."
+        )
+    } else {
+        String::new()
+    };
+    // Issue 1103: a change declared refactor-only lands without a failing test only on a
+    // passed round that was asked to check the claim.
+    let refactor = match refactor {
+        Some(r) => format!(
+            " The change declares itself refactor-only (trailer `{}: {r}`): it must change no behaviour that a user, a caller of a public item, a test or CI can observe. {REFACTOR_OBSERVABLE} List every change of behaviour you find as a [Blocker], and say under a line `REFACTOR:` whether the claim holds.",
+            super::gate::REFACTOR
+        ),
+        None => String::new(),
+    };
+    let same = if same_checks {
+        format!("{SAME_CHECKS} ")
+    } else {
+        String::new()
+    };
+    format!(
+        "This folder is a repository's tree at the head of a change; the file {DIFF_FILE} here is the change (git diff from its base to its head). Read {DIFF_FILE} and the files it touches, and review the change for bugs, missing cases, broken contracts and missing tests. {LEFT_OUT}{rules}{refactor}{asked}{TESTS} {same}{FORM}"
+    )
 }
 
 /// The settings of the fresh session: the worker role's, a write surface of its own, no network

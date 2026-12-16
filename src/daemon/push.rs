@@ -121,6 +121,9 @@ struct Before {
     /// Issue 1780: for a fix, `fix_refusal` as read when the job starts. Issue 1640: for a
     /// reported first push, `first_refusal`.
     fix_judged: Option<std::result::Result<String, String>>,
+    /// Issue 2266: for a reported first push, the kept hold of the task that stands when the job
+    /// starts (`auto_merge::kept_hold`), which stops the push of a test commit alone too.
+    held: Option<i64>,
     /// Issue 1845: another task's branch holds a shared push back (`serial::holder`), and the
     /// design's files that tell a test commit of a shared task; read when the job starts.
     held_back: bool,
@@ -289,6 +292,7 @@ impl Before {
             last: None,
             fix: false,
             fix_judged: None,
+            held: None,
             held_back: serial::holder(c, task)?.is_some(),
             design_files: serial::design_files(c, task)?,
             overlap: super::overlap::others(c, task)?,
@@ -1260,6 +1264,20 @@ fn work(places: &Places, j: &Job) -> Outcome {
                             },
                         });
                     }
+                    // Issue 2266: a hold of the task stops the test commit alone too, but where
+                    // origin's branch is exactly that head already (a push replayed after a
+                    // restart), whose send is a no-op.
+                    if let Some(id) = j.before.held
+                        && !at_push_exactly(&repo, &j.branch, m)
+                    {
+                        return Ok(Done::NotPushed {
+                            head: m.clone(),
+                            why: format!(
+                                "a hold of the task stands (event {id}), and makibad pushes no \
+                                 head of a held task itself"
+                            ),
+                        });
+                    }
                     m.clone()
                 }
                 Some(m) => {
@@ -1316,7 +1334,17 @@ fn work(places: &Places, j: &Job) -> Outcome {
             if let Some(refused) = tracked_check(places, &repo, j, &base, &sent)? {
                 return Ok(refused);
             }
-            push_head(&repo, &sent, &j.branch, &private)?;
+            scan(&repo, &sent, &private)?;
+            super::crash::hold("push_sending");
+            // Issue 2266: a head a worker reported goes only while the worker's branch still holds
+            // it, read again last: the worker may have rebuilt it while the checks ran.
+            if j.before.reported.is_some()
+                && let Some(why) = no_longer_held(&gitdir, &real, &sent)
+                && !at_push_exactly(&repo, &j.branch, &sent)
+            {
+                return Ok(Done::NotPushed { head: sent, why });
+            }
+            destination::push(&repo, &sent, &j.branch)?;
             let check = j
                 .before
                 .open
@@ -1409,6 +1437,32 @@ fn held_at_push(
     let spec = format!("+refs/heads/{branch}:refs/makiba/held/{task}");
     destination::fetch(dir, &[spec]).map_err(cannot)?;
     is_ancestor(dir, sent, &there).map_err(cannot)
+}
+
+/// Issue 2266: whether `branch` at the push destination is exactly `sent`, so that sending it is a
+/// no-op. Exact, not `held_at_push`'s ancestry: the push sends `sent` itself, which over a
+/// descendant would be refused, not a no-op. A read that fails says no.
+fn at_push_exactly(dir: &Path, branch: &str, sent: &str) -> bool {
+    destination::head(dir, branch)
+        .ok()
+        .flatten()
+        .is_some_and(|there| there.eq_ignore_ascii_case(sent))
+}
+
+/// Issue 2266: why the worker's branch, its work tree's HEAD read now, no longer holds `sent`, or
+/// `None` when it does. A read that fails is a reason too.
+fn no_longer_held(gitdir: &Path, real: &Path, sent: &str) -> Option<String> {
+    let now = match run_repo::read(gitdir, real, &["rev-parse", "--verify", "HEAD^{commit}"]) {
+        Ok(now) => now,
+        Err(e) => {
+            return Some(format!(
+                "the worker's branch cannot be read again before the send ({e}), so whether it \
+                 still holds it cannot be told"
+            ));
+        }
+    };
+    let holds = run_repo::read(gitdir, real, &["merge-base", "--is-ancestor", sent, &now]).is_ok();
+    (!holds).then(|| format!("the worker's branch at {now} no longer holds it"))
 }
 
 /// Issue 2001: the acceptance check's own judgement of `sent`, before it goes: the test-commit side
@@ -2981,6 +3035,8 @@ impl Push {
                 // Issue 1640: a first head that is not the test commit alone is judged as a fix
                 // is, and a hold of the task stops it.
                 j.before.fix_judged = Some(first_refusal(w.conn(), &j.task)?);
+                // Issue 2266: and a hold stops the test commit alone too.
+                j.before.held = super::auto_merge::kept_hold(w.conn(), &j.task)?;
             }
             j.before.private = Some(self.private_strings(w, &j.project));
             self.running.insert(j.command);
@@ -2994,6 +3050,10 @@ impl Push {
             std::thread::spawn(move || {
                 let mut j = j;
                 j.before.local = Some(places.clone());
+                // Issue 2266: a test holds the job at `push_sending`.
+                if let Some(state) = places.state_db.parent() {
+                    super::crash::arm(state);
+                }
                 let outcome = work(&places, &j);
                 let _ = tx.send((j, outcome));
             });
