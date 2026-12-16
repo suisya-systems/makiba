@@ -30,19 +30,17 @@ const NOW_MS: i64 = 1_797_206_400_000;
 /// `src/daemon/door.rs` has two whose words are an agent's (`pending add` and a merge hold, which
 /// refuse to escalate without them), two of `makibad`'s own (`makiba up`, a merge), and the step
 /// for the person's own shell (Issue 2176), whose words are built from its parts.
-const INSERTS: [(&str, usize); 8] = [
+const INSERTS: [(&str, usize); 6] = [
     ("daemon/admit.rs", 1),
     ("daemon/auto_refused.rs", 1),
     ("daemon/belt.rs", 2),
     ("daemon/door.rs", 5),
     ("daemon/prompts.rs", 1),
-    ("daemon/read_extend.rs", 1),
     ("daemon/tracked_files.rs", 1),
-    ("daemon/transfer.rs", 1),
 ];
 
 /// The lines of the stops (`belt::Stop`) each file writes, as its source names them.
-const STOP_LINES: [(&str, &str); 10] = [
+const STOP_LINES: [(&str, &str); 8] = [
     ("daemon/admit.rs", "LINE"),
     ("daemon/ahead.rs", "\"decision\""),
     ("daemon/auto_refused.rs", "LINE"),
@@ -51,8 +49,6 @@ const STOP_LINES: [(&str, &str); 10] = [
     ("daemon/belt.rs", "\"gate\""),
     ("daemon/belt.rs", "\"pause\""),
     ("daemon/belt.rs", "\"tests\""),
-    ("daemon/read_extend.rs", "LINE"),
-    ("daemon/transfer.rs", "LINE"),
 ];
 
 /// The subjects `makiba up` writes an entry for.
