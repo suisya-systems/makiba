@@ -1252,22 +1252,11 @@ fn prompt(
         };
         // Issue 1103: a change declared refactor-only lands without a failing test only on a
         // passed round that was asked to check the claim.
-        // Issue 2269: the changes the person accepted in their own yes to the task's design, which
-        // makibad read from the ledger, are not counted against the claim.
         let refactor = match refactor {
-            Some(r) => {
-                let accepted = if accepted {
-                    format!(
-                        " The person accepted, in their own yes to this task's design, the behaviour changes written in {ACCEPTED_FILE} here (makibad read them from the ledger, not from the worker): read it. List a change of behaviour that matches one of them, and goes no further than it, as a [Minor] that names that acceptance (its pending entry), not as a [Blocker], and do not count it against the claim. A defect, or a change beyond the accepted difference, is a finding as before."
-                    )
-                } else {
-                    String::new()
-                };
-                format!(
-                    " The change declares itself refactor-only (trailer `{}: {r}`): it must change no behaviour that a user, a caller of a public item, a test or CI can observe. List every change of behaviour you find as a [Blocker], and say under a line `REFACTOR:` whether the claim holds.{accepted}",
-                    super::gate::REFACTOR
-                )
-            }
+            Some(r) => format!(
+                " The change declares itself refactor-only (trailer `{}: {r}`): it must change no behaviour that a user, a caller of a public item, a test or CI can observe. List every change of behaviour you find as a [Blocker], and say under a line `REFACTOR:` whether the claim holds.",
+                super::gate::REFACTOR
+            ),
             None => String::new(),
         };
         let same = if same_checks {

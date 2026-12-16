@@ -70,7 +70,7 @@ A code task is test-first, whether or not its brief says so, and whatever commit
 No test commit is made for:
 
 - a change of only Markdown or files under `docs/`, or of only tests under `tests/`, with or without such documents, that leaves the test setup alone;
-- a change that alters no behaviour and nothing under `.github/`: before the diff review, which checks the claim, a commit carries the trailer `Refactor-Only: <what is restructured and why behaviour is unchanged>` in its message's last paragraph, with the other trailers and no blank line between them (`git log -1 --format='%(trailers)'` lists it). A behaviour change the person accepted in their own yes to your design, named in the note of that answer, is put to the reader by makibad from the ledger and is listed as a Minor that names the acceptance; an acceptance you quote in your trailer or review note carries nothing;
+- a change that alters no behaviour and nothing under `.github/`: before the diff review, which checks the claim, a commit carries the trailer `Refactor-Only: <what is restructured and why behaviour is unchanged>` in its message's last paragraph, with the other trailers and no blank line between them (`git log -1 --format='%(trailers)'` lists it);
 - a task that goes on with a branch already at origin;
 - a repository whose default branch has no CI (no file under `.github/workflows/`, or only workflows that each start on nothing but a push to the default branch and by hand (`workflow_dispatch`), with no other filter or trigger; and no other CI service's file such as `.circleci/` or `.gitlab-ci.yml`), unless the brief says it has CI: the test, where one fits, goes with the change, no commit carries `Acceptance-Test`, and your done report says how you tried it.
 
