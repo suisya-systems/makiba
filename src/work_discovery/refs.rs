@@ -8,7 +8,7 @@
 //!
 //! Dependencies have one parser, `dependency_lines` (Issue 356): the triage's blockers, the
 //! guard that leaves out a dependency line it cannot read whole (Issue 299), and the range's
-//! read (`src/daemon/belt.rs`) all read through it, so a line either names readable
+//! read (`src/daemon/belt/read.rs`) all read through it, so a line either names readable
 //! dependencies or its Issue is left out as unreadable.
 
 use regex::Regex;

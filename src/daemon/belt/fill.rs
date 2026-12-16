@@ -1,0 +1,715 @@
+//! The helpers of the fill: free slots, pull-request SQL, the pick of the next candidate, the brief and the dispatch.
+
+use crate::db::Result;
+use crate::db::writer::{RunUpsert, StateWriter};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::path::Path;
+
+use crate::daemon::belt::admission::issue_model;
+use crate::daemon::belt::lane::lane_run_sql;
+use crate::daemon::belt::read::{CloneCheck, admitted_dependencies, read_repo};
+use crate::daemon::belt::{
+    CHAIN, FIX_DUE, NOT_TAKEN, WAITING, early_line, event, index_line, issue_ref,
+};
+
+// ---- the fill ------------------------------------------------------------------------------
+
+/// The newest read of a range, when it may be dispatched from: complete, and started after the
+/// range's newest approval or resume. Its event id.
+pub(super) fn fresh_read(w: &StateWriter, id: i64) -> Result<Option<i64>> {
+    Ok(fresh_read_in(w.conn(), id)?)
+}
+
+/// `fresh_read` on a connection, for the read surface (Issue 613).
+pub(super) fn fresh_read_in(c: &Connection, id: i64) -> rusqlite::Result<Option<i64>> {
+    c.query_row(
+        "SELECT e.id FROM events e WHERE e.kind = 'range_read'
+           AND json_extract(e.payload_json, '$.range_id') = ?1
+           AND json_extract(e.payload_json, '$.complete') = 1
+           AND json_extract(e.payload_json, '$.activation') IS (
+               SELECT max(a.id) FROM events a WHERE a.kind IN ('range_approved','range_resumed')
+                 AND json_extract(a.payload_json, '$.range_id') = ?1)
+           AND e.id = (SELECT max(n.id) FROM events n WHERE n.kind = 'range_read'
+                         AND json_extract(n.payload_json, '$.range_id') = ?1)",
+        [id],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+pub(super) fn count(w: &StateWriter, sql: &str, p: impl rusqlite::Params) -> Result<i64> {
+    Ok(w.conn().query_row(sql, p, |r| r.get(0))?)
+}
+
+/// The room left under `max_concurrent_workers`: its count (`dispatch::busy`), and the queued runs
+/// whose launch is not taken yet, which will count once it is.
+pub(super) fn global_free(w: &StateWriter, capacity: usize) -> Result<usize> {
+    Ok(capacity.saturating_sub(busy_in(w.conn())?))
+}
+
+/// The count `global_free` holds against `max_concurrent_workers`: `dispatch::busy`, and the
+/// queued runs whose launch is not taken yet. The read surface shows it (`ranges[].slots.busy`).
+pub(super) fn busy_in(c: &Connection) -> rusqlite::Result<usize> {
+    let waiting: i64 = c.query_row(
+        &format!(
+            "SELECT count(*) FROM runs r WHERE r.status = 'queued' AND NOT {WAITING}
+               AND NOT {lane}
+               AND NOT EXISTS (SELECT 1 FROM run_launch l WHERE l.run_id = r.id
+                   AND l.stage NOT IN ('verified', 'failed')
+                   AND EXISTS (SELECT 1 FROM events e WHERE e.kind = 'run_taken'
+                               AND json_extract(e.payload_json, '$.spawn_id') = l.spawn_id))",
+            lane = lane_run_sql("r")
+        ),
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(crate::daemon::dispatch::busy_in(c)? + waiting as usize)
+}
+
+/// The runs of a range (and of the ranges it replaced) that count against its `at_once`: queued,
+/// at work or suspended, less those waiting only for the person. A run whose launch failed holds
+/// no slot: two failures in a row pause the range instead (`launch_failed`).
+pub(super) fn range_count(w: &StateWriter, id: i64) -> Result<i64> {
+    Ok(range_count_in(w.conn(), id)?)
+}
+
+/// `range_count` on a connection, for the read surface (`ranges[].slots.in_range`).
+pub(super) fn range_count_in(c: &Connection, id: i64) -> rusqlite::Result<i64> {
+    c.query_row(
+        &format!(
+            "{CHAIN} SELECT count(*) FROM runs r WHERE r.range_id IN (SELECT id FROM chain)
+               AND {}",
+            counts_sql()
+        ),
+        [id],
+        |r| r.get(0),
+    )
+}
+
+/// A run `r` of a range that counts against its `at_once` (`range_count`, and `belt[].counts` of
+/// the read surface): queued, at work or suspended, or in review with its fix due (`FIX_DUE`),
+/// and not waiting (`WAITING`).
+pub(super) fn counts_sql() -> String {
+    format!("((r.status IN ('queued', 'in_use', 'suspended') OR {FIX_DUE}) AND NOT {WAITING})")
+}
+
+/// The runs of the range and its chain not closed.
+pub(super) fn open_runs(w: &StateWriter, id: i64) -> Result<i64> {
+    count(
+        w,
+        &format!(
+            "{CHAIN} SELECT count(*) FROM runs r WHERE r.range_id IN (SELECT id FROM chain)
+               AND r.status NOT IN ('completed', 'abandoned')"
+        ),
+        [id],
+    )
+}
+
+/// Whether the run `alias` has its pull request read closed unmerged (`pr_closed`, Issue 284)
+/// with nothing since: no pull request recorded again (`pr_opened`, `fix_pushed`) and no read of
+/// it open again (`pr_reopened`).
+pub(crate) fn pr_closed_sql(alias: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM events pc WHERE pc.run_id = {alias}.id AND pc.kind = 'pr_closed'
+           AND pc.id > coalesce((SELECT max(po.id) FROM events po WHERE po.run_id = {alias}.id
+                                 AND po.kind IN ('pr_opened', 'fix_pushed', 'pr_reopened')), 0))"
+    )
+}
+
+/// The current pull request of the run `alias` (Issue 345), its `field` (`repo` or `pr`): that of
+/// its newest registration (`pr_opened` or `fix_pushed`, which every `makiba pr` writes, also one
+/// that returns to a pull request registered before, whose watch row is then left older than
+/// another's). Without any such event (rows older than the events), its newest watch's. The one
+/// definition every reader of a run's current pull request uses.
+pub(crate) fn current_pr_sql(alias: &str, field: &str) -> String {
+    debug_assert!(field == "repo" || field == "pr");
+    format!(
+        "coalesce((SELECT json_extract(cp.payload_json, '$.{field}') FROM events cp
+                   WHERE cp.run_id = {alias}.id AND cp.kind IN ('pr_opened', 'fix_pushed')
+                   ORDER BY cp.id DESC LIMIT 1),
+                  (SELECT cw.{field} FROM pr_watches cw WHERE cw.run_id = {alias}.id
+                   ORDER BY cw.id DESC LIMIT 1))"
+    )
+}
+
+/// The newest registered head of the pull request `repo`, `pr` (SQL expressions; Issue 569): the
+/// `head_oid` of the newest `pr_opened` or `fix_pushed` of that repository (any case) and number,
+/// of any run, so that a run that replaced another on the same pull request gives its head to
+/// both. Null when none was registered.
+pub(crate) fn pr_head_sql(repo: &str, pr: &str) -> String {
+    format!(
+        "(SELECT json_extract(ph.payload_json, '$.head_oid') FROM events ph
+          WHERE ph.kind IN ('pr_opened', 'fix_pushed')
+            AND lower(json_extract(ph.payload_json, '$.repo')) = lower({repo})
+            AND json_extract(ph.payload_json, '$.pr') = {pr}
+          ORDER BY ph.id DESC LIMIT 1)"
+    )
+}
+
+/// The CI of `repo#pr` at `head` (Issue 405; one read for `pull_requests[].ci` and a review
+/// item's stage, Issue 569): `running` while a watch of it is `watching`; else the status of its
+/// newest `ci_completed` written after the newest `pr_closed` of the pull request (any, when the
+/// head was recorded again after that close); else None.
+pub(crate) fn pr_ci(
+    conn: &Connection,
+    repo: &str,
+    pr: i64,
+    head: &str,
+) -> rusqlite::Result<Option<String>> {
+    let running: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pr_watches WHERE status = 'watching'
+           AND lower(repo) = lower(?1) AND pr = ?2 AND lower(head_oid) = lower(?3))",
+        params![repo, pr, head],
+        |r| r.get(0),
+    )?;
+    if running {
+        return Ok(Some("running".into()));
+    }
+    let of = "lower(json_extract(payload_json, '$.repo')) = lower(?1)
+              AND json_extract(payload_json, '$.pr') = ?2";
+    let head_is = "lower(json_extract(payload_json, '$.head_oid')) = lower(?3)";
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT json_extract(payload_json, '$.status') FROM events
+                 WHERE kind = 'ci_completed' AND {of} AND {head_is}
+                   AND id > (SELECT CASE WHEN EXISTS (
+                                 SELECT 1 FROM events g WHERE g.kind IN ('pr_opened', 'fix_pushed')
+                                   AND lower(json_extract(g.payload_json, '$.repo')) = lower(?1)
+                                   AND json_extract(g.payload_json, '$.pr') = ?2
+                                   AND lower(json_extract(g.payload_json, '$.head_oid')) = lower(?3)
+                                   AND g.id > c.cut)
+                               THEN 0 ELSE c.cut END
+                             FROM (SELECT coalesce(max(id), 0) AS cut FROM events
+                                   WHERE kind = 'pr_closed' AND {of}) c)
+                 ORDER BY id DESC LIMIT 1"
+            ),
+            params![repo, pr, head],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// Whether the pull request `repo`, `pr` (SQL expressions) is the current pull request of the run
+/// `alias`: the same repository (any case, as GitHub reads it) and number.
+pub(in crate::daemon) fn is_current_pr_sql(alias: &str, repo: &str, pr: &str) -> String {
+    format!(
+        "(lower({repo}) = lower({}) AND {pr} = {})",
+        current_pr_sql(alias, "repo"),
+        current_pr_sql(alias, "pr")
+    )
+}
+
+/// The tasks open design-only runs wait for (Issue 284), and every other run that may land what
+/// they wait for (`ahead::LANDERS`, Issue 488): their landings and closures are read whatever
+/// their status.
+pub(in crate::daemon) const AWAITED: &str = crate::daemon::ahead::AWAITED;
+
+/// The task of the range `id` (or its chain) that a design-only candidate may wait for, for the
+/// Issue `issue` (belt.md 4.3): the run dispatched for it, not abandoned or failed, with a pull
+/// request recorded, no pull request read closed unmerged, and not waiting for the person (4.2: a
+/// candidate does not go in on an answer not given yet). `None` when there is no such task.
+pub(in crate::daemon) fn ahead_of(
+    c: &Connection,
+    id: i64,
+    issue: i64,
+) -> rusqlite::Result<Option<String>> {
+    c.query_row(
+        &format!(
+            "{CHAIN} SELECT r.task_id FROM runs r
+             WHERE r.range_id IN (SELECT id FROM chain)
+               AND r.task_id IN (SELECT json_extract(e.payload_json, '$.task_id') FROM events e
+                   WHERE e.kind = 'belt_dispatched'
+                     AND json_extract(e.payload_json, '$.range_id') IN (SELECT id FROM chain)
+                     AND json_extract(e.payload_json, '$.issue') = ?2)
+               AND r.status NOT IN ('abandoned', 'failed')
+               AND {current} IS NOT NULL
+               AND NOT {closed}
+               AND NOT EXISTS (SELECT 1 FROM pending q WHERE q.run_id = r.id
+                               AND q.status = 'escalated')
+             ORDER BY r.id LIMIT 1",
+            closed = pr_closed_sql("r"),
+            current = current_pr_sql("r", "pr")
+        ),
+        params![id, issue],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+pub(super) struct Next {
+    pub(super) issue: i64,
+    pub(super) title: String,
+    pub(super) body: String,
+    pub(super) comments: String,
+    /// A design-only candidate: the Issues it waits for and their tasks (belt.md 4.3).
+    pub(super) waits: Option<(Vec<i64>, Vec<String>)>,
+    /// A ready candidate: the landings of its dependencies its base must hold (Issue 490).
+    pub(super) landed: Vec<Landed>,
+    /// Taken only as a follow-up inside the range: its run does not count toward `budget_tasks`.
+    pub(super) follow_up: bool,
+}
+
+/// A dependency's merge seen in the project's clone, which a ready candidate's worktree starts
+/// on (Issue 490, belt.md 11.4).
+pub(super) struct Landed {
+    pub(super) issue: i64,
+    pub(super) task: String,
+    pub(super) merge: String,
+}
+
+/// A run of a project whose `issue_refs` names a dependency, with its current pull request
+/// recorded, and either not read closed unmerged or read merged since.
+pub(super) struct DepRun {
+    task: String,
+    repo: String,
+    pr: i64,
+    /// Its current pull request has a `pr_merged`.
+    merged: bool,
+    /// That merge's commit (none for a merge recorded before Issue 284).
+    merge: Option<String>,
+    /// The merge commit of a `landed_in_clone` of the run for that merge: by its commit, or, for
+    /// a merge recorded without one, by the pull request the clone check wrote (as `clone_checks`).
+    seen: Option<String>,
+}
+
+/// The runs of the project `slug` that name the Issue `d` (Issue 490): not abandoned or failed,
+/// with a current pull request (`current_pr_sql`) not read closed unmerged, or read merged after
+/// a closure (a merge read with no read of it open between).
+pub(super) fn dep_runs(c: &Connection, slug: &str, d: i64) -> Result<Vec<DepRun>> {
+    let mut q = c.prepare(&format!(
+        "SELECT r.task_id, {repo}, {pr}, m.run_id IS NOT NULL, m.merge,
+                CASE WHEN m.run_id IS NOT NULL THEN (
+                    SELECT json_extract(x.payload_json, '$.merge_commit') FROM events x
+                    WHERE x.run_id = r.id AND x.kind = 'landed_in_clone'
+                      AND (json_extract(x.payload_json, '$.merge_commit') = m.merge
+                           OR (m.merge IS NULL
+                               AND lower(json_extract(x.payload_json, '$.repo')) = lower(m.repo)
+                               AND json_extract(x.payload_json, '$.pr') = m.pr))
+                    ORDER BY x.id LIMIT 1) END
+         FROM runs r
+         JOIN projects p ON p.id = r.project_id
+         LEFT JOIN (SELECT run_id, json_extract(payload_json, '$.repo') AS repo,
+                           json_extract(payload_json, '$.pr') AS pr,
+                           json_extract(payload_json, '$.merge_commit') AS merge, min(id)
+                    FROM events WHERE kind = 'pr_merged'
+                    GROUP BY run_id, lower(json_extract(payload_json, '$.repo')), pr) m
+              ON m.run_id = r.id AND {merged}
+         WHERE p.slug = ?1 AND r.status NOT IN ('abandoned', 'failed')
+           AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(r.issue_refs)
+                                                    THEN r.issue_refs ELSE '[]' END) j
+                       WHERE j.value = ?2)
+           AND {repo} IS NOT NULL AND {pr} IS NOT NULL
+           AND (NOT {closed} OR m.run_id IS NOT NULL)
+         ORDER BY r.id",
+        repo = current_pr_sql("r", "repo"),
+        pr = current_pr_sql("r", "pr"),
+        merged = is_current_pr_sql("r", "m.repo", "m.pr"),
+        closed = pr_closed_sql("r"),
+    ))?;
+    let rows = q
+        .query_map(params![slug, issue_ref(slug, d)], |r| {
+            Ok(DepRun {
+                task: r.get(0)?,
+                repo: r.get(1)?,
+                pr: r.get(2)?,
+                merged: r.get(3)?,
+                merge: r.get(4)?,
+                seen: r.get(5)?,
+            })
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(rows)
+}
+
+/// The landings a ready candidate with the body `body` is dispatched on (Issue 490), or `None`
+/// while one of its `Depends on` Issues is held: a run naming it has a merge recorded that the
+/// project's clone has not been seen to hold (`landed_in_clone`), or has no merge recorded while
+/// the PR watch still reads its pull request (`prwatch::followed`). A dependency no such run
+/// names, or whose run the watch no longer reads, holds nothing.
+/// `repo` is the project's repository as the range's read recorded it (`read_repo`, Issue 1160).
+pub(super) fn landings(
+    c: &Connection,
+    slug: &str,
+    repo: Option<&str>,
+    body: &str,
+) -> Result<Option<Vec<Landed>>> {
+    Ok(landings_or_held(c, slug, repo, body)?.ok())
+}
+
+/// `landings`, or the dependency that holds the candidate, which the read names (Issue 613).
+pub(super) fn landings_or_held(
+    c: &Connection,
+    slug: &str,
+    repo: Option<&str>,
+    body: &str,
+) -> Result<std::result::Result<Vec<Landed>, i64>> {
+    let mut out = Vec::new();
+    for d in admitted_dependencies(body, repo) {
+        for r in dep_runs(c, slug, d)? {
+            if r.merged {
+                let Some(merge) = r.seen else {
+                    return Ok(Err(d));
+                };
+                out.push(Landed {
+                    issue: d,
+                    task: r.task,
+                    merge,
+                });
+            } else if !crate::daemon::prwatch::followed(c, Some(&r.task))?.is_empty() {
+                return Ok(Err(d));
+            }
+        }
+    }
+    Ok(Ok(out))
+}
+
+/// The clone checks of the held ready candidates of the active ranges (Issue 490): each run a
+/// dependency names whose merge is recorded and not yet seen in the project's clone. A merge
+/// recorded without its commit is checked by its pull request, read again (`check_clone`).
+pub(super) fn held_checks(w: &StateWriter) -> Result<Vec<CloneCheck>> {
+    let rows: Vec<(String, String, String, i64)> = w
+        .conn()
+        .prepare(
+            "SELECT p.slug, coalesce(p.default_branch, 'main'), c.body, c.range_id
+             FROM range_candidates c
+             JOIN ranges g ON g.id = c.range_id
+             JOIN projects p ON p.id = g.project_id
+             WHERE g.status = 'active' AND c.admitted = 1 AND c.waits_json IS NULL
+               AND NOT EXISTS (SELECT 1 FROM runs t WHERE t.task_id = 'r' || g.id || '-' || c.issue)
+             ORDER BY c.range_id, c.position",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    let mut out: Vec<CloneCheck> = Vec::new();
+    for (slug, branch, body, range) in rows {
+        let repo = read_repo(w.conn(), range)?;
+        for d in admitted_dependencies(&body, repo.as_deref()) {
+            for r in dep_runs(w.conn(), &slug, d)? {
+                if !r.merged || r.seen.is_some() {
+                    continue;
+                }
+                if out.iter().any(|c| c.task == r.task && c.merge == r.merge) {
+                    continue;
+                }
+                out.push(CloneCheck {
+                    task: r.task,
+                    slug: slug.clone(),
+                    branch: branch.clone(),
+                    merge: r.merge,
+                    pr: Some((r.repo, r.pr)),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The first admitted candidate of the range's newest read that the records still allow: not
+/// dispatched or skipped by the range or its chain, no run of this task id, no open run of any
+/// range or none naming the Issue. Ready candidates go before those admitted for their design
+/// only, and one of these goes in only while each Issue it waits for is still a task it may wait
+/// for (`ahead_of`, checked again here since the read). A ready candidate goes in only once the
+/// project's clone holds the landings of its dependencies (`landings`, Issue 490).
+pub(super) fn next_candidate(w: &StateWriter, id: i64, slug: &str) -> Result<Option<Next>> {
+    Ok(pick(w, id, slug)?.0)
+}
+
+/// `next_candidate`, and whether a ready candidate was passed over for a landing its base must
+/// hold (Issue 490): such a range is not used up.
+pub(super) fn pick(w: &StateWriter, id: i64, slug: &str) -> Result<(Option<Next>, bool)> {
+    let mut held = false;
+    let repo = read_repo(w.conn(), id)?;
+    let sql = format!(
+        "{CHAIN} SELECT c.issue, c.title, c.body, c.comments_json, c.waits_json,
+                coalesce((SELECT 1 FROM events rd JOIN json_each(rd.payload_json, '$.follow_ups') f
+                          WHERE rd.id = c.read_id AND rd.kind = 'range_read'
+                            AND f.value = c.issue), 0) = 1
+         FROM range_candidates c
+         WHERE c.range_id = ?1 AND c.admitted = 1
+           AND {NOT_TAKEN}
+           AND NOT EXISTS (SELECT 1 FROM runs t WHERE t.task_id = 'r' || ?1 || '-' || c.issue)
+           AND NOT EXISTS (SELECT 1 FROM runs o
+                 JOIN json_each(CASE WHEN json_valid(o.issue_refs) THEN o.issue_refs ELSE '[]' END) j
+                 WHERE o.status NOT IN ('completed', 'abandoned') AND j.value = ?2 || '#' || c.issue)
+         ORDER BY c.waits_json IS NOT NULL, c.position"
+    );
+    type Row = (i64, String, String, String, Option<String>, bool);
+    let rows: Vec<Row> = w
+        .conn()
+        .prepare(&sql)?
+        .query_map(params![id, slug], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    for (issue, title, body, comments, waits, follow_up) in rows {
+        let mut landed = Vec::new();
+        let waits = match waits {
+            None => {
+                match landings(w.conn(), slug, repo.as_deref(), &body)? {
+                    Some(l) => landed = l,
+                    None => {
+                        held = true;
+                        continue;
+                    }
+                }
+                None
+            }
+            Some(j) => {
+                let issues: Vec<i64> = serde_json::from_str(&j).unwrap_or_default();
+                let mut tasks = Vec::new();
+                for d in &issues {
+                    match ahead_of(w.conn(), id, *d)? {
+                        Some(t) => tasks.push(t),
+                        None => break,
+                    }
+                }
+                if issues.is_empty() || tasks.len() != issues.len() {
+                    continue;
+                }
+                Some((issues, tasks))
+            }
+        };
+        return Ok((
+            Some(Next {
+                issue,
+                title,
+                body,
+                comments,
+                waits,
+                landed,
+                follow_up,
+            }),
+            held,
+        ));
+    }
+    Ok((None, held))
+}
+
+/// The Issues a design-only task waits for, as the brief and the notices name them: `#1` or
+/// `#1, #3`.
+pub(in crate::daemon) fn named(issues: &[i64]) -> String {
+    issues
+        .iter()
+        .map(|n| format!("#{n}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The brief of a range task: the range's head, then the Issue's title, body and comments, then,
+/// for a task dispatched for its design only, what it waits for and what to do (belt.md 4.3), then
+/// `early` (`early_line`), then the line naming the curated index (`index_line`).
+pub(super) fn brief(head: &str, n: &Next, early: &str) -> String {
+    let comments: Vec<Value> = serde_json::from_str(&n.comments).unwrap_or_default();
+    let mut b = format!(
+        "{}{}",
+        head.trim_end(),
+        issue_text(n.issue, &n.title, &n.body, &comments)
+    );
+    if let Some((issues, _)) = &n.waits {
+        let (what, verb) = if issues.len() == 1 {
+            (named(issues), "has")
+        } else {
+            (named(issues), "have")
+        };
+        b.push_str(&format!(
+            "\nDesign only: {what} {verb} not landed. Write the design and have it read as the brief head says, then report blocked with the design, and stop: no code and no commit. When {what} {verb} landed you are woken on this conversation, told what landed, and you bring your branch up to the base and build.\n"
+        ));
+    }
+    b.push_str(early);
+    b.push_str(&index_line());
+    b
+}
+
+/// An Issue as a brief carries it after its head, a range's or a dispatch's own (Issue 317): its
+/// title, body and comments, each comment `{author, at, body}`.
+pub(in crate::daemon) fn issue_text(
+    issue: i64,
+    title: &str,
+    body: &str,
+    comments: &[Value],
+) -> String {
+    let mut b = format!("\n\nIssue #{issue}: {title}\n\n{}\n", body.trim_end());
+    if !comments.is_empty() {
+        b.push_str("\nComments:\n");
+        for c in comments {
+            b.push_str(&format!(
+                "- {} ({}):\n{}\n",
+                c["author"].as_str().unwrap_or("-"),
+                c["at"].as_str().unwrap_or("-"),
+                c["body"].as_str().unwrap_or_default().trim_end()
+            ));
+        }
+    }
+    b
+}
+
+pub(super) fn dispatch(
+    w: &StateWriter,
+    agent: &str,
+    id: i64,
+    slug: &str,
+    head: &str,
+    n: &Next,
+) -> Result<String> {
+    let task = format!("r{id}-{}", n.issue);
+    let spawn = crate::daemon::door::random_key()
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?[..32]
+        .to_string();
+    let worktree = crate::daemon::prepare::Places::from_env(Path::new(""))
+        .workplace("code", slug, &task)
+        .display()
+        .to_string();
+    let r = issue_ref(slug, n.issue);
+    let title = if n.title.trim().is_empty() {
+        format!("#{}", n.issue)
+    } else {
+        n.title.clone()
+    };
+    w.upsert_run(&RunUpsert {
+        task_id: &task,
+        project_slug: slug,
+        title: Some(&title),
+        status: Some("queued"),
+        issue_refs: Some(&[r.as_str()]),
+        ..Default::default()
+    })?;
+    w.conn().execute(
+        "UPDATE runs SET range_id = ?2 WHERE task_id = ?1",
+        params![task, id],
+    )?;
+    w.conn().execute(
+        "INSERT INTO run_launch (run_id, spawn_id, kind, agent, model, brief, worktree)
+         VALUES ((SELECT id FROM runs WHERE task_id = ?1), ?2, 'code', ?3, ?4, ?5, ?6)",
+        params![
+            task,
+            spawn,
+            agent,
+            // Issue 1513: the Issue's own line, else the range's model.
+            match issue_model(&n.body) {
+                Some(m) => Some(m.to_string()),
+                None => model(w.conn(), id)?,
+            },
+            brief(head, n, &early_line(w.conn(), slug)?),
+            worktree
+        ],
+    )?;
+    let mut sent = json!({"task_id": task, "spawn_id": spawn, "kind": "code"});
+    if design_first(w.conn(), id)? {
+        sent["design_first"] = json!(true);
+    }
+    event(w, "delegate_sent", "makibad", Some(&task), sent)?;
+    let mut payload = match &n.waits {
+        None if !n.landed.is_empty() => {
+            json!({"range_id": id, "issue": n.issue, "task_id": task,
+                       "design_only": false,
+                       "landed": n.landed.iter()
+                           .map(|l| json!({"issue": l.issue, "task_id": l.task,
+                                           "merge_commit": l.merge}))
+                           .collect::<Vec<_>>()})
+        }
+        None => json!({"range_id": id, "issue": n.issue, "task_id": task,
+                           "design_only": false}),
+        Some((issues, tasks)) => json!({"range_id": id, "issue": n.issue, "task_id": task,
+                                            "design_only": true, "waits_for": issues,
+                                            "waits_tasks": tasks}),
+    };
+    if n.follow_up {
+        payload["follow_up"] = json!(true);
+    }
+    event(w, "belt_dispatched", "makibad", Some(&task), payload)?;
+    Ok(task)
+}
+
+/// The model the range `id` was proposed with (Issue 1258): its `range_proposed`'s `model`, none
+/// when it names none.
+pub(super) fn model(c: &Connection, id: i64) -> rusqlite::Result<Option<String>> {
+    c.query_row(
+        "SELECT json_extract(payload_json, '$.model') FROM events WHERE kind = 'range_proposed'
+           AND json_extract(payload_json, '$.range_id') = ?1 ORDER BY id LIMIT 1",
+        [id],
+        |r| r.get(0),
+    )
+    .optional()
+    .map(Option::flatten)
+}
+
+/// Whether the range `id` was proposed `design_first` (Issue 337): its `range_proposed` says so.
+pub(super) fn design_first(c: &Connection, id: i64) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'range_proposed'
+                        AND json_extract(payload_json, '$.range_id') = ?1
+                        AND json_extract(payload_json, '$.design_first') = 1)",
+        [id],
+        |r| r.get(0),
+    )
+}
+
+/// Issue 1856: how many candidates of range `id` its newest read left out as `waits_for` only for
+/// Issues its chain already built, which hold the range open no more. A `#d` is built when it was
+/// dispatched in the chain and the run of that dispatch closed with its pull request merged
+/// (`pr_merged`), and the newest complete read began after that close (its `through`, which a
+/// chain run's `run_closed` makes due): GitHub closes an Issue at the merge of a pull request that
+/// closes it, so one such a read still finds open will not close by itself. A wait that names an
+/// Issue of another repository, or any `#d` not built so, still holds the range open.
+pub(super) fn built_waits(w: &StateWriter, id: i64) -> Result<i64> {
+    let Some(read) = fresh_read(w, id)? else {
+        return Ok(0);
+    };
+    let through: Option<i64> = w.conn().query_row(
+        "SELECT json_extract(payload_json, '$.through') FROM events WHERE id = ?1",
+        [read],
+        |r| r.get(0),
+    )?;
+    let Some(through) = through else {
+        return Ok(0);
+    };
+    let waits: Vec<String> = w
+        .conn()
+        .prepare(
+            "SELECT left_out_why FROM range_candidates
+             WHERE range_id = ?1 AND left_out_why LIKE 'waits_for%'",
+        )?
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let built = |d: i64| -> Result<bool> {
+        Ok(count(
+            w,
+            &format!(
+                "{CHAIN} SELECT count(*) FROM events e JOIN runs r ON r.id = e.run_id
+                 WHERE e.kind = 'belt_dispatched'
+                   AND json_extract(e.payload_json, '$.range_id') IN (SELECT id FROM chain)
+                   AND json_extract(e.payload_json, '$.issue') = ?2
+                   AND r.status = 'completed'
+                   AND EXISTS (SELECT 1 FROM events m WHERE m.run_id = r.id
+                                 AND m.kind = 'pr_merged')
+                   AND EXISTS (SELECT 1 FROM events c WHERE c.run_id = r.id
+                                 AND c.kind = 'run_closed' AND c.id <= ?3)"
+            ),
+            params![id, d, through],
+        )? > 0)
+    };
+    let mut n = 0;
+    'candidates: for why in waits {
+        let mut any = false;
+        for dep in why.trim_start_matches("waits_for").split_whitespace() {
+            match dep.strip_prefix('#').and_then(|d| d.parse::<i64>().ok()) {
+                Some(d) if built(d)? => any = true,
+                _ => continue 'candidates,
+            }
+        }
+        if any {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
