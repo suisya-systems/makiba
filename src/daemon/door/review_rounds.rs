@@ -1,0 +1,882 @@
+//! `review` (Issue 135): the rounds of a task's second reader, their caps and allowances.
+
+use super::*;
+
+// ---- review (Issue 135) -------------------------------------------------------------------------
+
+/// The rounds of `mode` (`diff` or `design`) a task has started; a row without a mode is `diff`.
+fn rounds_used(w: &StateWriter, task: &str, mode: &str) -> rusqlite::Result<i64> {
+    // Issue 2214: a round whose reader was unavailable is not counted.
+    w.conn().query_row(
+        "SELECT COUNT(*) FROM events WHERE kind = 'codex_round_started'
+           AND json_extract(payload_json, '$.task') = ?1
+           AND COALESCE(json_extract(payload_json, '$.mode'), 'diff') = ?2
+           AND id NOT IN (SELECT json_extract(payload_json, '$.started') FROM events
+                          WHERE kind = 'codex_round_unavailable'
+                            AND json_extract(payload_json, '$.started') IS NOT NULL)",
+        params![task, mode],
+        |r| r.get(0),
+    )
+}
+
+/// Issue 1936: when a head no diff round has read gets its round past the allowance, as the
+/// review admission below decides it (Issue 1029, capped at `DIFF_CAP` by Issue 1394). The merge
+/// gate's `review_missing` refusal and makibad's notice to the worker both say it.
+pub(super) fn unread_round_rule() -> String {
+    format!(
+        "a head no diff round has read gets one round even past the allowance, while the task has \
+         had fewer than {} diff rounds; past that only an allowance the person said yes to lets \
+         it run",
+        super::review::DIFF_CAP
+    )
+}
+
+/// Issue 1029: whether a diff round of `task` already started on `head`. Past the allowance, a
+/// head no round has read still gets one round.
+fn head_read(w: &StateWriter, task: &str, head: &str) -> rusqlite::Result<bool> {
+    w.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'codex_round_started'
+           AND json_extract(payload_json, '$.task') = ?1
+           AND COALESCE(json_extract(payload_json, '$.mode'), 'diff') = 'diff'
+           AND json_extract(payload_json, '$.head') = ?2
+           AND id NOT IN (SELECT json_extract(payload_json, '$.started') FROM events
+                          WHERE kind = 'codex_round_unavailable'
+                            AND json_extract(payload_json, '$.started') IS NOT NULL))",
+        params![task, head],
+        |r| r.get(0),
+    )
+}
+
+/// A task's allowance of `mode` (`diff` or `design`): the last `codex_round_cap_changed` of that
+/// mode (a row without a mode is `diff`), else the mode's default; `None` is unlimited. A design
+/// allowance above `DESIGN_CAP` counts only when the person set it or it names their yes
+/// (`pending`); any other reads as the cap (Issue 1651).
+pub(super) fn rounds_allowed(
+    w: &StateWriter,
+    task: &str,
+    mode: &str,
+) -> rusqlite::Result<Option<i64>> {
+    let last: Option<(Value, bool)> = w
+        .conn()
+        .query_row(
+            "SELECT json_extract(payload_json, '$.allowed'),
+                    COALESCE(actor = ?3, 0) OR json_extract(payload_json, '$.pending') IS NOT NULL
+             FROM events
+             WHERE kind = 'codex_round_cap_changed' AND json_extract(payload_json, '$.task') = ?1
+               AND COALESCE(json_extract(payload_json, '$.mode'), 'diff') = ?2
+             ORDER BY id DESC LIMIT 1",
+            params![task, mode, crate::spec::AGENT_PERSON],
+            |r| {
+                let v = match r.get::<_, Option<rusqlite::types::Value>>(0)? {
+                    Some(rusqlite::types::Value::Integer(n)) => json!(n),
+                    Some(rusqlite::types::Value::Text(t)) => json!(t),
+                    _ => Value::Null,
+                };
+                Ok((v, r.get(1)?))
+            },
+        )
+        .optional()?
+        .filter(|(v, _)| !v.is_null());
+    let design = mode == "design";
+    Ok(match last {
+        None if design => Some(super::review::DESIGN_ALLOWED),
+        None => Some(super::review::DIFF_ALLOWED),
+        Some((v, persons)) => match v.as_i64() {
+            a if design && !persons && a.is_none_or(|a| a > super::review::DESIGN_CAP) => {
+                Some(super::review::DESIGN_CAP)
+            }
+            a => a,
+        },
+    })
+}
+
+pub(super) fn allowed_json(a: Option<i64>) -> Value {
+    a.map_or(json!("unlimited"), |n| json!(n))
+}
+
+/// Issue 1394: refuses an allowance of `mode` of `allowed` (`None` is unlimited), above the mode's
+/// cap, unless `pending` names an entry of `task` that the person themself answered yes, whose
+/// `review_kind` is the mode (none is diff, Issue 1651) and whose `review_rounds` covers it. Another's answer, or the secretary's claim of who decided, is not
+/// the person's.
+fn cap_passed(
+    w: &StateWriter,
+    task: &str,
+    mode: &str,
+    allowed: Option<i64>,
+    pending: Option<i64>,
+) -> Result<(), DoorError> {
+    type Entry = (
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<rusqlite::types::Value>,
+        String,
+    );
+    let entry: Option<Entry> = match pending {
+        None => None,
+        Some(id) => w
+            .conn()
+            .query_row(
+                "SELECT r.task_id, p.status, p.answer, p.answered_by,
+                        json_extract(p.context_json, '$.review_rounds'),
+                        COALESCE(json_extract(p.context_json, '$.review_kind'), 'diff')
+                 FROM pending p LEFT JOIN runs r ON r.id = p.run_id WHERE p.id = ?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(internal)?,
+    };
+    let why = match (pending, entry) {
+        (None, _) => "the call names no pending entry".to_string(),
+        (Some(id), None) => format!("there is no pending entry {id}"),
+        (Some(id), Some((of, status, answer, by, rounds, kind))) => {
+            use rusqlite::types::Value as Sql;
+            if of.as_deref() != Some(task) {
+                format!("pending entry {id} is not of task {task}")
+            } else if status != "answered" {
+                format!("pending entry {id} is {status}, not answered")
+            } else if answer.as_deref() != Some("yes") {
+                format!("pending entry {id} was not answered yes")
+            } else if by.as_deref() != Some(crate::spec::AGENT_PERSON) {
+                format!(
+                    "pending entry {id} was answered by {}, not by the person",
+                    by.as_deref().unwrap_or("nobody")
+                )
+            } else if rounds.is_some() && kind != mode {
+                format!("pending entry {id} asks for {kind} rounds, not {mode} rounds")
+            } else {
+                match rounds {
+                    Some(Sql::Text(t)) if t == "unlimited" => return Ok(()),
+                    Some(Sql::Integer(n)) if allowed.is_some_and(|a| a <= n) => return Ok(()),
+                    Some(Sql::Integer(n)) => {
+                        format!(
+                            "pending entry {id} asks for {n} rounds, not {}",
+                            allowed_json(allowed)
+                        )
+                    }
+                    _ => format!("pending entry {id} asks for no review rounds"),
+                }
+            }
+        }
+    };
+    Err(refuse(
+        ErrorKind::Denied,
+        format!(
+            "a {mode} allowance past {} {mode} rounds needs the person's yes: {why}",
+            super::review::cap_of(mode)
+        ),
+        "add a pending entry of the task with review_rounds (the rounds in all, or unlimited) and, for design rounds, review_kind design; escalate it; the person's own yes to it raises the allowance to its number by itself",
+    ))
+}
+
+/// `review` by the secretary or the person: set a task's diff or design allowance (`kind`, `diff`
+/// when absent), with a reason. An allowance above its kind's cap set by another than the person
+/// names the person's yes (`cap_passed`).
+pub(super) fn review_allowance(w: &StateWriter, actor: &str, args: &Value) -> Response {
+    let task = str_arg(args, "task")
+        .map_err(|_| usage("the secretary sets a task's allowance: task, allowed and reason"))?;
+    let mode = match args.get("kind") {
+        None | Some(Value::Null) => "diff",
+        Some(Value::String(k)) if k == "diff" || k == "design" => k.as_str(),
+        Some(_) => return Err(usage("kind is diff or design")),
+    };
+    let allowed = match &args["allowed"] {
+        Value::String(s) if s == "unlimited" => None,
+        v => Some(
+            v.as_i64()
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| usage("allowed is a whole number from 0, or \"unlimited\""))?,
+        ),
+    };
+    let reason = args["reason"].as_str().map(str::trim).unwrap_or_default();
+    if reason.is_empty() {
+        return Err(usage("a reason is required"));
+    }
+    if !run_exists(w, task)? {
+        return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
+    }
+    let pending = match args.get("pending") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_i64()
+                .ok_or_else(|| usage("pending is a pending entry's id"))?,
+        ),
+    };
+    let capped = actor != crate::spec::AGENT_PERSON
+        && allowed.is_none_or(|a| a > super::review::cap_of(mode));
+    if capped {
+        cap_passed(w, task, mode, allowed, pending)?;
+    }
+    let previous = rounds_allowed(w, task, mode).map_err(internal)?;
+    let mut payload = json!({"task": task, "mode": mode, "allowed": allowed_json(allowed),
+                             "previous": allowed_json(previous), "reason": reason});
+    if capped {
+        payload["pending"] = json!(pending);
+    }
+    write_event(w, "codex_round_cap_changed", actor, Some(task), &payload).map_err(internal)?;
+    Ok(json!({
+        "task": task,
+        "kind": mode,
+        "allowed": allowed_json(allowed),
+        "used": rounds_used(w, task, "diff").map_err(internal)?,
+        "design_used": rounds_used(w, task, "design").map_err(internal)?,
+    }))
+}
+
+/// `report done` is refused while the worker's last diff review found a blocker (Issue 135),
+/// unless that review read a head no longer on the branch (Issue 2171).
+pub(super) fn last_review_clear(
+    w: &StateWriter,
+    actor: &str,
+    task: &str,
+    text: &str,
+) -> Result<(), DoorError> {
+    let last: Option<(Option<i64>, Option<String>)> = w
+        .conn()
+        .query_row(
+            "SELECT json_extract(result_json, '$.result.findings.blocker'),
+                    json_extract(result_json, '$.result.head') FROM commands
+             WHERE verb = 'review' AND actor = ?1 AND status = 'done'
+               AND json_extract(result_json, '$.result.kind') = 'diff'
+             ORDER BY id DESC LIMIT 1",
+            [actor],
+            |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    let (blockers, reviewed) = last.unwrap_or_default();
+    if let Some(reviewed) = reviewed
+        && blockers.is_some_and(|n| n > 0)
+        && reviewed_off_branch(w, task, text, &reviewed)
+    {
+        return Ok(());
+    }
+    match blockers {
+        Some(n) if n > 0 => Err(refuse(
+            ErrorKind::Conflict,
+            format!("your last diff review found {n} blocker(s)"),
+            "fix them, commit, and call review again; or report blocked with the findings",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Issue 2171: whether the commit `reviewed` is off the task's branch: an ancestor of neither the
+/// worktree's HEAD nor the head the report names. Only git's own "not an ancestor" (exit 1) counts
+/// as off; a run with no repository of its own, an unreadable HEAD or any other failure of git
+/// answers false, so the findings still refuse the report.
+fn reviewed_off_branch(w: &StateWriter, task: &str, text: &str, reviewed: &str) -> bool {
+    let full_id =
+        |s: &str| s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !full_id(reviewed) {
+        return false;
+    }
+    let Ok(run) = review_run(w, task) else {
+        return false;
+    };
+    let Some(state) = w.conn().path().and_then(|p| Path::new(p).parent()) else {
+        return false;
+    };
+    let gitdir = super::run_repo::dir(&super::prepare::Places::from_env(state).settings, task);
+    if run.kind != "code" || !super::run_repo::is_run(&gitdir, &run.workplace) {
+        return false;
+    }
+    let Some(head) = super::run_repo::commit(&gitdir, &run.workplace, "HEAD") else {
+        return false;
+    };
+    let mut tips = vec![head];
+    if let Some((named, _)) = reported_head(w, task, text)
+        && !tips.iter().any(|t| t == named)
+    {
+        tips.push(named.to_string());
+    }
+    tips.iter().all(|tip| {
+        let mut c = super::run_repo::git(&gitdir, &run.workplace);
+        c.args(["merge-base", "--is-ancestor", reviewed, tip])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        matches!(c.status(), Ok(s) if s.code() == Some(1))
+    })
+}
+
+/// The review state of a code task's reported head: `passed`, `not-established`, `none` (no diff
+/// review) or `stale` (the last one read an older head), with the reader and the heads. `None` for
+/// a task that is not a code run with a repository of its own.
+pub(super) fn review_state(
+    w: &StateWriter,
+    actor: &str,
+    task: &str,
+) -> Result<Option<Value>, DoorError> {
+    let Ok(run) = review_run(w, task) else {
+        return Ok(None);
+    };
+    let state_dir = w
+        .conn()
+        .path()
+        .and_then(|p| Path::new(p).parent().map(Path::to_path_buf))
+        .unwrap_or_default();
+    let places = super::prepare::Places::from_env(&state_dir);
+    let gitdir = super::run_repo::dir(&places.settings, task);
+    if run.kind != "code" || !super::run_repo::is_run(&gitdir, &run.workplace) {
+        return Ok(None);
+    }
+    let head = super::run_repo::commit(&gitdir, &run.workplace, "HEAD");
+    let last: Option<String> = w
+        .conn()
+        .query_row(
+            "SELECT json_extract(result_json, '$.result') FROM commands
+             WHERE verb = 'review' AND actor = ?1 AND status = 'done'
+               AND json_extract(result_json, '$.result.kind') = 'diff'
+             ORDER BY id DESC LIMIT 1",
+            [actor],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .flatten();
+    let last: Option<Value> = last.and_then(|t| serde_json::from_str(&t).ok());
+    let state = match &last {
+        None => "none",
+        // Stale only when the review names a head and it is another; a review that ran on no
+        // head (no reader could start) keeps its own verdict and reason.
+        Some(l) if l["head"].is_string() && l["head"].as_str() != head.as_deref() => "stale",
+        Some(l) => l["verdict"].as_str().unwrap_or("not-established"),
+    };
+    let mut r = json!({"state": state, "head": head});
+    if let Some(l) = &last {
+        for k in ["reader", "round", "allowed", "findings", "reason", "tests"] {
+            if !l[k].is_null() {
+                r[k] = l[k].clone();
+            }
+        }
+        r["reviewed_head"] = l["head"].clone();
+    }
+    Ok(Some(r))
+}
+
+/// The line the secretary reads under a done report.
+pub(super) fn review_line(r: &Value) -> String {
+    let short = |v: &Value| {
+        v.as_str()
+            .map(|s| s[..s.len().min(12)].to_string())
+            .unwrap_or_default()
+    };
+    let head = short(&r["head"]);
+    match r["state"].as_str().unwrap_or_default() {
+        "passed" => format!(
+            "review of {head}: passed by {} (round {} of {}), findings {}{}",
+            r["reader"].as_str().unwrap_or("?"),
+            r["round"],
+            r["allowed"],
+            r["findings"],
+            // Issue 1427: whether the reader ran the tests.
+            r["tests"]
+                .as_str()
+                .map(|t| format!("; {t}"))
+                .unwrap_or_default()
+        ),
+        "none" => format!("review of {head}: none (no diff review was run)"),
+        "stale" => format!(
+            "review of {head}: stale (the last diff review read {})",
+            short(&r["reviewed_head"])
+        ),
+        _ => format!(
+            "review of {head}: not established ({})",
+            r["reason"].as_str().unwrap_or("no reason")
+        ),
+    }
+}
+
+/// What a worker's review needs of its run.
+pub(super) struct ReviewRun {
+    project: String,
+    pub(super) branch: String,
+    pub(super) kind: String,
+    pub(super) workplace: PathBuf,
+}
+
+pub(super) fn review_run(w: &StateWriter, task: &str) -> Result<ReviewRun, DoorError> {
+    w.conn()
+        .query_row(
+            "SELECT p.slug, COALESCE(p.default_branch, 'main'), l.kind, l.worktree
+             FROM runs r JOIN projects p ON p.id = r.project_id
+             JOIN run_launch l ON l.run_id = r.id
+             WHERE r.task_id = ?1 ORDER BY l.id DESC LIMIT 1",
+            [task],
+            |r| {
+                Ok(ReviewRun {
+                    project: r.get(0)?,
+                    branch: r.get(1)?,
+                    kind: r.get(2)?,
+                    workplace: PathBuf::from(r.get::<_, String>(3)?),
+                })
+            },
+        )
+        .optional()
+        .map_err(internal)?
+        .ok_or_else(|| {
+            refuse(
+                ErrorKind::NotFound,
+                format!("no launched task {task:?}"),
+                "",
+            )
+        })
+}
+
+/// Removes the task from the door's set of running reviews when the round ends, however.
+struct Reviewing<'a>(&'a Mutex<std::collections::HashSet<String>>, String);
+
+/// The fewest bytes a design note holds, trimmed (Issue 527): a placeholder such as `SEE_BELOW`
+/// is below it, and so is a short note that is not a design (Issue 909).
+const DESIGN_NOTE_MIN: usize = 200;
+
+/// What a refused design note is told (Issue 527).
+const SEES_ONLY: &str = "the reader sees only the committed head plus the note, so the whole design text must be the note; no round was spent";
+
+/// The first path the design `note` names that exists in the worktree `workplace` but is not
+/// among the paths the committed head `recorded` (Issue 527), as a path relative to the
+/// worktree. A path is a run of path characters holding a `/` or a `.`, as Markdown links, code
+/// spans, emphasis and line references (`a.rs:12`) leave it; a path the design will create does
+/// not exist yet and is not named here.
+pub(super) fn unseen_path(
+    note: &str,
+    workplace: &Path,
+    recorded: &std::collections::BTreeSet<String>,
+) -> Option<String> {
+    // A file the head records, or a folder holding one.
+    let in_head = |rel: &str| {
+        let folder = format!("{rel}/");
+        recorded.contains(rel)
+            || recorded
+                .range(folder.clone()..)
+                .next()
+                .is_some_and(|f| f.starts_with(&folder))
+    };
+    let top = std::fs::canonicalize(workplace).unwrap_or_else(|_| workplace.to_path_buf());
+    let path_char = |c: char| c.is_alphanumeric() || "._/-~+@%".contains(c);
+    // What a token names: `Some(Ok(rel))` a path in the worktree not recorded at the head,
+    // `Some(Err(()))` a path the head records (or a folder holding one), `None` nothing.
+    let lookup = |t: &str| -> Option<Result<String, ()>> {
+        // A bare word names a path only as a file in the worktree's top (`DESIGN`), so that a
+        // word such as an untracked build folder's name stays prose.
+        if !t.contains('/')
+            && !t.contains('.')
+            && !in_head(t)
+            && !workplace
+                .join(t)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+        {
+            return None;
+        }
+        // Issue 912: `..` is resolved as text first; a path that leaves the worktree (or the
+        // root) names nothing in it.
+        let p = Path::new(t);
+        let mut resolved = PathBuf::new();
+        for c in p.components() {
+            match c {
+                std::path::Component::Normal(s) => resolved.push(s),
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    if !resolved.pop() {
+                        return None;
+                    }
+                }
+                other => resolved.push(other),
+            }
+        }
+        let rel = if p.is_absolute() {
+            resolved
+                .strip_prefix(workplace)
+                .or_else(|_| resolved.strip_prefix(&top))
+                .ok()?
+        } else {
+            resolved.as_path()
+        };
+        let mut parts = vec![];
+        for c in rel.components() {
+            match c {
+                std::path::Component::Normal(s) => parts.push(s.to_str()?),
+                _ => return None,
+            }
+        }
+        let rel = parts.join("/");
+        // A recorded path is the reader's, whether or not the worktree still holds it.
+        if rel.is_empty() {
+            None
+        } else if in_head(&rel) {
+            Some(Err(()))
+        } else {
+            workplace
+                .join(&rel)
+                .symlink_metadata()
+                .is_ok()
+                .then_some(Ok(rel))
+        }
+    };
+    let unseen = |t: &str| lookup(t).and_then(Result::ok);
+    // A code span as a whole first (it may hold a space), then each token as written, else,
+    // when the token as written names no recorded path (Issue 912), without the Markdown
+    // emphasis and strike marks around it (`_p_`, `__p__`, `~~p~~`), which are path
+    // characters too.
+    let spans = note.split('`').skip(1).step_by(2).map(str::trim);
+    spans.clone().find_map(unseen).or_else(|| {
+        note.split(|c: char| !path_char(c))
+            .map(|t| t.trim_end_matches('.'))
+            .find_map(|t| match lookup(t) {
+                Some(Ok(rel)) => Some(rel),
+                Some(Err(())) => None,
+                None => unseen(t.trim_matches(['_', '~']).trim_end_matches('.')),
+            })
+    })
+}
+
+impl Drop for Reviewing<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.1);
+    }
+}
+
+impl Door {
+    /// `review` by a worker (Issue 135): one round of `kind` (`diff` or `design`) on its own task.
+    /// Checked and counted under the door's lock; the reader runs with the lock released.
+    pub(super) fn review(
+        &self,
+        w: MutexGuard<'_, StateWriter>,
+        actor: &str,
+        args: &Value,
+        idem: Option<&str>,
+    ) -> Response {
+        let fail = |w: &StateWriter, r: Response| {
+            let _ = record(w, actor, "review", args, idem, &r);
+            r
+        };
+        if ["allowed", "reason"].iter().any(|k| args.get(*k).is_some()) {
+            return fail(
+                &w,
+                Err(refuse(
+                    ErrorKind::Denied,
+                    "a worker reviews its own task and cannot set its allowance",
+                    "only the secretary changes the allowance; report the remaining findings to it",
+                )),
+            );
+        }
+        let task = actor.strip_prefix("w-").unwrap_or(actor).to_string();
+        // Issue 760: a worker's own task in `task` is read by the other fields; any other `task`
+        // is refused by name, not as setting an allowance.
+        match args.get("task") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(t)) if *t == task => {}
+            Some(t) => {
+                return fail(
+                    &w,
+                    Err(refuse(
+                        ErrorKind::Denied,
+                        format!(
+                            "a worker reviews only its own task: task names {t}, yours is {task:?}"
+                        ),
+                        "leave task out, or give your own",
+                    )),
+                );
+            }
+        }
+        let design = match args["kind"].as_str() {
+            Some("design") => true,
+            Some("diff") => false,
+            _ => return Err(usage("kind is diff or design")),
+        };
+        let note = args["note"].as_str().filter(|n| !n.trim().is_empty());
+        if design && note.is_none() {
+            return Err(usage("a design review needs the design as note"));
+        }
+        if design && note.is_some_and(|n| n.trim().len() < DESIGN_NOTE_MIN) {
+            return Err(usage(format!(
+                "a design note of fewer than {DESIGN_NOTE_MIN} bytes is not a design: {SEES_ONLY}"
+            )));
+        }
+        if !design && note.is_some_and(|n| n.len() > super::review::QUESTION_MAX) {
+            return Err(usage(format!(
+                "a diff review's note is put to the reader as a question and takes at most {} bytes",
+                super::review::QUESTION_MAX
+            )));
+        }
+        // Issue 757: codex takes the prompt as one argument, which cannot hold a NUL byte.
+        if !design && note.is_some_and(|n| n.contains('\0')) {
+            return Err(usage(
+                "a diff review's note is put to the reader as a question and cannot hold a NUL byte",
+            ));
+        }
+        let mode = if design { "design" } else { "diff" };
+        let run = match review_run(&w, &task) {
+            Ok(r) => r,
+            Err(e) => return fail(&w, Err(e)),
+        };
+        if run.kind != "code" {
+            return Err(usage(
+                "review is for code tasks; a document task has no repository",
+            ));
+        }
+        if !self
+            .reviewing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(task.clone())
+        {
+            return fail(
+                &w,
+                Err(refuse(
+                    ErrorKind::Conflict,
+                    "a review of this task is running",
+                    "wait for its answer",
+                )),
+            );
+        }
+        let _running = Reviewing(&self.reviewing, task.clone());
+        drop(w);
+        // Before a round is spent: which reader can run, and the snapshot it will read.
+        let places = super::prepare::Places::from_env(&self.state);
+        let plan = super::review::Plan::find(&self.review);
+        let base_answer = |verdict: &str, reader: &str, reason: &str| json!({"verdict": verdict, "kind": mode, "reader": reader, "reason": reason});
+        if let Some(why) = plan.none() {
+            let w = self.writer();
+            let why = super::review::scrub(why);
+            return fail(&w, Ok(base_answer("not-established", "none", &why)));
+        }
+        let snap = match super::review::snapshot(
+            &places,
+            &task,
+            &run.project,
+            &run.branch,
+            &run.workplace,
+            note.filter(|_| design),
+        ) {
+            Ok(s) => s,
+            Err(why) => {
+                let w = self.writer();
+                return fail(
+                    &w,
+                    Err(refuse(
+                        ErrorKind::Conflict,
+                        format!("the review could not be prepared: {why}"),
+                        "no round was spent",
+                    )),
+                );
+            }
+        };
+        // Issue 527: a design note pointing at a file the reader will not see spends no round.
+        if let Some(n) = note.filter(|_| design) {
+            let recorded = match super::review::recorded(&places, &task, &run.workplace, &snap.head)
+            {
+                Ok(r) => r,
+                Err(why) => {
+                    let w = self.writer();
+                    return fail(
+                        &w,
+                        Err(refuse(
+                            ErrorKind::Conflict,
+                            format!("the review could not be prepared: {why}"),
+                            "no round was spent",
+                        )),
+                    );
+                }
+            };
+            if let Some(p) = unseen_path(n, &run.workplace, &recorded) {
+                return Err(usage(format!(
+                    "the design note names {p}, which is in the worktree but not in the committed head: {SEES_ONLY}"
+                )));
+            }
+        }
+        // Admission: count and record the round, or refuse it, in one short transaction.
+        let (round, allowed, extra, started) = {
+            let w = self.writer();
+            if let Err(e) = begin_as(&w, "door review") {
+                return Err(internal(e));
+            }
+            let counted = (|| -> rusqlite::Result<(i64, Option<i64>, bool)> {
+                let used = rounds_used(&w, &task, mode)?;
+                let allowed = rounds_allowed(&w, &task, mode)?;
+                // Issue 1029: a diff round on a head no round has read is run past the
+                // allowance, once; Issue 1394: not past `DIFF_CAP` rounds in all.
+                let unread = !design && !head_read(&w, &task, &snap.head)?;
+                Ok((used, allowed, unread))
+            })();
+            let (used, allowed, unread) = match counted {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = w.rollback();
+                    return Err(internal(e));
+                }
+            };
+            // Issue 1394: an allowance above the cap is where the rounds stop.
+            let mut over =
+                allowed.is_some_and(|a| used >= a && (!unread || used >= super::review::DIFF_CAP));
+            // Issue 1760: one extra design round makibad runs itself past the cap.
+            let mut extra = None;
+            if over && design {
+                extra = match super::design_approval::extra_round(
+                    w.conn(),
+                    &places.repos,
+                    &task,
+                    &run.project,
+                    note.unwrap_or_default(),
+                    &snap.base,
+                    used,
+                    allowed,
+                ) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        let _ = w.rollback();
+                        return Err(internal(e));
+                    }
+                };
+                over = extra.is_none();
+            }
+            let mut payload = json!({"task": task, "mode": mode, "allowed": allowed_json(allowed),
+                                     "base": snap.base, "head": snap.head});
+            if over {
+                payload["used"] = json!(used);
+            } else {
+                payload["round"] = json!(used + 1);
+            }
+            if let Some(e) = &extra {
+                payload["extra"] = e["reason"].clone();
+                payload["extra_after"] = e["after"].clone();
+            }
+            // A diff round's note (its question) is recorded as a design's is (Issue 743).
+            if let Some(n) = note {
+                payload["note_sha256"] = json!(sha256_hex(n));
+            }
+            let written = write_event(
+                &w,
+                if over {
+                    "codex_round_denied"
+                } else {
+                    "codex_round_started"
+                },
+                actor,
+                Some(&task),
+                &payload,
+            );
+            let r: Response = if over {
+                Err(refuse(
+                    ErrorKind::Conflict,
+                    format!(
+                        "REVIEW_ROUND_DENIED (kind={mode} used={used} allowed={}): do not call review again; report the remaining findings and your judgment to the secretary and stop",
+                        allowed_json(allowed)
+                    ),
+                    if design && used >= super::review::DESIGN_CAP {
+                        "no more design rounds without the person's yes: report to the secretary with your design and findings"
+                    } else if design {
+                        "only the secretary raises the allowance"
+                    } else if used >= super::review::DIFF_CAP {
+                        "no more diff rounds without the person's yes: report to the secretary with your findings so far"
+                    } else {
+                        "only the secretary raises the allowance; a new commit no diff round has read gets one more round"
+                    },
+                ))
+            } else {
+                Ok(Value::Null)
+            };
+            let recorded = r.is_ok() || record(&w, actor, "review", args, idem, &r);
+            let started = written.as_ref().ok().copied();
+            if written.is_err() || !recorded || w.commit().is_err() {
+                let _ = w.rollback();
+                return Err(internal("the round could not be recorded; nothing was run"));
+            }
+            r?;
+            (used + 1, allowed, extra, started)
+        };
+        let a = super::review::run(
+            &plan,
+            &places,
+            &snap,
+            design,
+            note.filter(|_| !design),
+            &self.review_waits,
+        );
+        // Issue 2214: a round whose reader was still unavailable after its retries is answered
+        // `unavailable` and is not counted: its `codex_round_unavailable` names its start, which
+        // `rounds_used` and `head_read` then leave out. Should that record fail, the round stays
+        // counted and is answered not established, as before.
+        let w = self.writer();
+        let uncounted = a.unavailable
+            && !a.established
+            && started.is_some_and(|started| {
+                write_event(
+                    &w,
+                    "codex_round_unavailable",
+                    actor,
+                    Some(&task),
+                    &json!({
+                        "task": task, "mode": mode, "round": round, "head": snap.head,
+                        "started": started, "reason": a.reason,
+                    }),
+                )
+                .is_ok()
+            });
+        let findings = a
+            .findings
+            .map(|[b, ma, mi]| json!({"blocker": b, "major": ma, "minor": mi}));
+        let mut answer = json!({
+            "verdict": if a.established {
+                "passed"
+            } else if uncounted {
+                "unavailable"
+            } else {
+                "not-established"
+            },
+            "kind": mode,
+            "reader": a.reader,
+            "round": round,
+            "allowed": allowed_json(allowed),
+            "base": snap.base,
+            "head": snap.head,
+            "findings": findings,
+            "text": a.text,
+            "attempts": a.attempts,
+        });
+        if uncounted {
+            answer["counted"] = json!(false);
+        }
+        if let Some(e) = extra {
+            answer["extra"] = e["reason"].clone();
+        }
+        if let Some(f) = a.fallback_reason {
+            answer["fallback_reason"] = json!(f);
+        }
+        // Issue 1427: a passed diff round says whether its reader ran the tests.
+        if let Some(t) = a.tests.filter(|_| !design) {
+            answer["tests"] = json!(t);
+        }
+        // Issue 1694: the reader's verdict on the tests the change touches.
+        if let Some(same) = a.same_checks {
+            answer["same_checks"] = json!(same);
+        }
+        // Issue 1758: a design round's verdict on words the person reads.
+        if let Some(adds) = a.adds_words {
+            answer["adds_words"] = json!(adds);
+        }
+        // Issue 1103: the reader of this diff round was asked to check a refactor-only claim.
+        if !design && snap.refactor.is_some() {
+            answer["refactor_claimed"] = json!(true);
+        }
+        if let Some(r) = a.reason {
+            answer["reason"] = json!(r);
+        }
+        fail(&w, Ok(answer))
+    }
+}
