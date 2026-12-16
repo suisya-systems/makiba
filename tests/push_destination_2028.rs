@@ -18,6 +18,7 @@ use makiba::db::writer::{RunUpsert, StateWriter};
 use makiba::spec::Role;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -427,6 +428,46 @@ fn problems(file: &str, code: &str) -> Vec<String> {
     found
 }
 
+/// The module roots whose folders the splits of Issues 2227-2229 move parts into.
+const MODULE_ROOTS: [&str; 3] = [
+    "src/daemon/belt.rs",
+    "src/daemon/door.rs",
+    "src/daemon/prwatch.rs",
+];
+
+/// The file `path` is checked as: the module root, for a `.rs` file at any depth under the folder
+/// of one of [`MODULE_ROOTS`] not named `tests.rs`; else `path` itself (Issue 2241).
+fn as_root(path: &str) -> &str {
+    let rust =
+        path.ends_with(".rs") && Path::new(path).file_name().is_some_and(|n| n != "tests.rs");
+    MODULE_ROOTS
+        .into_iter()
+        .find(|r| {
+            rust && path
+                .strip_prefix(r.strip_suffix(".rs").unwrap())
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .unwrap_or(path)
+}
+
+#[test]
+fn a_file_of_a_module_folder_is_checked_as_its_root() {
+    for (path, root) in [
+        ("src/daemon/door/a.rs", "src/daemon/door.rs"),
+        ("src/daemon/belt/x/y.rs", "src/daemon/belt.rs"),
+        ("src/daemon/prwatch/a.rs", "src/daemon/prwatch.rs"),
+        ("src/daemon/prwatch/tests.rs", "src/daemon/prwatch/tests.rs"),
+        ("src/daemon/door/x/tests.rs", "src/daemon/door/x/tests.rs"),
+        ("src/daemon/door/notes.md", "src/daemon/door/notes.md"),
+        ("src/daemon/belt/a.sql", "src/daemon/belt/a.sql"),
+        ("src/daemon/other/a.rs", "src/daemon/other/a.rs"),
+        ("src/daemon/doors/a.rs", "src/daemon/doors/a.rs"),
+        ("src/daemon/door.rs", "src/daemon/door.rs"),
+    ] {
+        assert_eq!(as_root(path), root, "{path}");
+    }
+}
+
 fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -444,11 +485,20 @@ fn only_the_destination_module_names_where_a_branch_is_read_or_written() {
     let mut files = Vec::new();
     sources(&root.join("src"), &mut files);
     files.sort();
-    let mut found = Vec::new();
+    // The code of each file, that of a module folder's file put after its root's (Issue 2241).
+    let mut codes: BTreeMap<String, String> = BTreeMap::new();
     for path in &files {
         let file = path.strip_prefix(root).unwrap().to_string_lossy();
         let text = std::fs::read_to_string(path).unwrap();
-        found.extend(problems(&file, &code(&file, &text)));
+        let into = codes.entry(as_root(&file).to_string()).or_default();
+        if !into.is_empty() {
+            into.push(' ');
+        }
+        into.push_str(&code(&file, &text));
+    }
+    let mut found = Vec::new();
+    for (file, code) in &codes {
+        found.extend(problems(file, code));
     }
     for (file, ..) in ALLOWED {
         assert!(root.join(file).is_file(), "{file} is not there");

@@ -15,6 +15,32 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The `.rs` files under the folder of the module root `file` (`src/daemon/door.rs`:
+/// `src/daemon/door/`), at any depth, but those named `tests.rs`, in path order (Issue 2241).
+/// The root file must exist; a missing folder holds none.
+fn folder_files(root: &Path, file: &str) -> Vec<PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        if !dir.is_dir() {
+            return;
+        }
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs")
+                && p.file_name().is_some_and(|n| n != "tests.rs")
+            {
+                out.push(p);
+            }
+        }
+    }
+    assert!(root.join(file).is_file(), "{file} is not there");
+    let mut out = Vec::new();
+    walk(&root.join(file.strip_suffix(".rs").unwrap()), &mut out);
+    out.sort();
+    out
+}
+
 /// A line that names the step: `rerun` beside the `pr` tool or its `state`.
 fn names_the_step(line: &str) -> bool {
     let l = line.to_lowercase();
@@ -48,7 +74,17 @@ fn no_rule_or_skill_tells_an_agent_to_record_a_rerun() {
 fn no_notice_or_tool_text_of_makibad_asks_for_the_rerun_record() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut bad = Vec::new();
-    for f in ["src/daemon/door.rs", "src/daemon/prwatch.rs"] {
+    let roots = ["src/daemon/door.rs", "src/daemon/prwatch.rs"];
+    // Each module root, then the files its parts moved into (Issue 2241).
+    let mut all: Vec<String> = roots.iter().map(|f| f.to_string()).collect();
+    for f in roots {
+        all.extend(
+            folder_files(root, f)
+                .iter()
+                .map(|p| p.strip_prefix(root).unwrap().display().to_string()),
+        );
+    }
+    for f in &all {
         let text = std::fs::read_to_string(root.join(f)).unwrap();
         for (i, line) in text.lines().enumerate() {
             let t = line.trim_start();
