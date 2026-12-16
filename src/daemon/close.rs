@@ -272,9 +272,7 @@ impl Close {
             .conn()
             .prepare("SELECT spawn_id, kind, worktree, id FROM run_launch WHERE run_id = ?1")
             .map_err(db)?
-            .query_map([j.run], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })
+            .query_map([j.run], |r| r.try_into())
             .map_err(db)?
             .collect::<std::result::Result<_, _>>()
             .map_err(db)?;

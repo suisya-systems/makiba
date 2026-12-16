@@ -411,7 +411,7 @@ fn own_left_out(origins: &[(String, String)], project: &str) -> Option<String> {
 /// Each project's slug and origin, of those that have one.
 fn origins(c: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
     c.prepare("SELECT slug, origin_url FROM projects WHERE origin_url IS NOT NULL ORDER BY id")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map([], |r| r.try_into())?
         .collect()
 }
 

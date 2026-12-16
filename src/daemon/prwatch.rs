@@ -478,7 +478,7 @@ fn watched_clone(c: &Connection, repos: &Path, id: i64) -> Result<Option<(PathBu
              FROM pr_watches w JOIN runs r ON r.id = w.run_id
              JOIN projects p ON p.id = r.project_id WHERE w.id = ?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     Ok(found.map(|(slug, branch)| (repos.join(slug), branch)))
@@ -1705,11 +1705,9 @@ impl PrWatch {
         let mut stmt = w.conn().prepare(
             "SELECT id, repo, pr, head_oid, started_at FROM pr_watches WHERE status = 'watching'",
         )?;
-        let rows: Vec<(i64, String, i64, String, String)> = stmt
-            .query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            })?
-            .collect::<std::result::Result<_, _>>()?;
+        let rows: Vec<(i64, String, i64, String, String)> =
+            stmt.query_map([], |r| r.try_into())?
+                .collect::<std::result::Result<_, _>>()?;
         drop(stmt);
         // A poller of a row that is not `watching` any more, or of an earlier activation.
         let ids: Vec<i64> = self.pollers.keys().copied().collect();
@@ -2789,7 +2787,7 @@ pub(super) fn open_stay(
                AND json_extract(payload_json, '$.pr') = ?2
              ORDER BY id DESC LIMIT 1",
             params![repo, pr],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     let Some((id, head)) = newest else {
@@ -2924,7 +2922,7 @@ fn clone_of(c: &Connection, repos: &Path, f: &Followed) -> Result<Option<(PathBu
             "SELECT p.slug, coalesce(p.default_branch, 'main')
              FROM runs r JOIN projects p ON p.id = r.project_id WHERE r.task_id = ?1",
             [&f.task],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     Ok(found
@@ -3157,7 +3155,7 @@ fn merged_via(
                 super::door::MERGE_OUTCOMES
             ),
             [attempt],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     let via = match outcome.as_ref().map(|(k, o)| (k.as_str(), o.as_deref())) {
@@ -3402,7 +3400,7 @@ fn end_row(w: &StateWriter, id: i64, reason: &str) -> Result<()> {
         "SELECT p.repo, p.pr, p.head_oid, r.task_id FROM pr_watches p
          LEFT JOIN runs r ON r.id = p.run_id WHERE p.id = ?1",
         [id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        |r| r.try_into(),
     )?;
     let n = w.conn().execute(
         "UPDATE pr_watches SET status = 'failed', conclusion = NULL,
@@ -3944,7 +3942,7 @@ pub(super) fn run_base(c: &Connection, task: &str) -> Result<Option<(String, boo
                  ORDER BY id DESC LIMIT 1) IS NOT NULL
          FROM runs r LEFT JOIN projects p ON p.id = r.project_id WHERE r.task_id = ?1",
         [task],
-        |q| Ok((q.get(0)?, q.get(1)?)),
+        |q| q.try_into(),
     )
     .optional()?)
 }
@@ -4789,7 +4787,7 @@ fn ready_candidates(c: &Connection, repos: &Path, task: Option<&str>) -> Result<
                          ORDER BY id DESC LIMIT 1)
                  FROM runs r LEFT JOIN projects p ON p.id = r.project_id WHERE r.task_id = ?1",
                 [&f.task],
-                |q| Ok((q.get(0)?, q.get(1)?, q.get(2)?, q.get(3)?)),
+                |q| q.try_into(),
             )
             .optional()?;
         let Some((branch, Some(slug), base, worktree)) = row else {
@@ -5940,7 +5938,7 @@ pub fn register_with(
                  WHERE lower(repo) = lower(?1) AND pr = ?2 AND head_oid = ?3
                  ORDER BY id DESC LIMIT 1",
                 params![repo, pr, head],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.try_into(),
             )
             .optional()?;
         let (watch_id, status) = match existing {
@@ -6045,7 +6043,7 @@ pub fn rerun(
                  WHERE lower(repo) = lower(?1) AND pr = ?2 AND head_oid = ?3
                  ORDER BY id DESC LIMIT 1",
                 params![repo, pr, head],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.try_into(),
             )
             .optional()?;
         let Some((id, status)) = existing else {
@@ -6211,10 +6209,7 @@ fn scouted_runs(c: &Connection, follows: &[Followed]) -> Result<Vec<(i64, String
     ))?;
     let mut out = Vec::new();
     for t in tasks {
-        if let Some(run) = q
-            .query_row([&t], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .optional()?
-        {
+        if let Some(run) = q.query_row([&t], |r| r.try_into()).optional()? {
             out.push(run);
         }
     }
@@ -6245,7 +6240,7 @@ fn scout_candidates_of(c: &Connection, follows: &[Followed]) -> Result<Vec<Candi
                    AND json_extract(payload_json, '$.pr') = ?2
                  ORDER BY id DESC LIMIT 1",
                 params![f_repo, f_pr],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| r.try_into(),
             )
             .optional()?;
         let Some((Some(repo), Some(head), Some(by))) = current else {
@@ -6264,7 +6259,7 @@ fn scout_candidates_of(c: &Connection, follows: &[Followed]) -> Result<Vec<Candi
                     ORDER BY id DESC LIMIT 1)
                  WHERE status IN ('completed', 'failed') AND finished_at IS NOT NULL",
                 params![repo, f_pr, head],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.try_into(),
             )
             .optional()?;
         let Some((id, finished_at)) = row else {
@@ -6356,7 +6351,7 @@ fn consumed_attempts(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<
         of_head("s0")
     ))?;
     let seen: Vec<(i64, i64)> = q
-        .query_map(params![repo, pr, head], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map(params![repo, pr, head], |r| r.try_into())?
         .collect::<std::result::Result<_, _>>()?;
     for (run, attempt) in seen {
         put(run, attempt);

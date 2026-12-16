@@ -387,7 +387,7 @@ fn open_code_runs(db: &Path) -> Result<Vec<(String, String)>, String> {
              ORDER BY r.id",
         )
         .map_err(|e| e.to_string())?;
-    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+    st.query_map([], |r| r.try_into())
         .map_err(|e| e.to_string())?
         .collect::<Result<_, _>>()
         .map_err(|e| e.to_string())

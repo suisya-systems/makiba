@@ -172,7 +172,7 @@ fn is_current(conn: &Connection) -> Result<bool> {
         "SELECT (SELECT COUNT(DISTINCT version) FROM schema_migrations WHERE version BETWEEN 1 AND ?1),
                 (SELECT COUNT(*) FROM org_sessions WHERE id = 1)",
         [SCHEMA_VERSION],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| r.try_into(),
     )?;
     Ok(versions == SCHEMA_VERSION && session == 1)
 }

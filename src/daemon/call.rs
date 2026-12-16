@@ -335,7 +335,7 @@ fn setting(w: &StateWriter) -> Result<Option<(String, i64)>> {
                AND json_extract(payload_json, '$.key') = ?1
              ORDER BY id DESC LIMIT 1",
             [KEY],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?)
 }
@@ -359,13 +359,7 @@ fn records(w: &StateWriter, setting: i64, retry: Duration) -> Result<HashMap<i64
          FROM events WHERE kind IN ('notify_sent', 'notify_failed')
            AND json_extract(payload_json, '$.to') = ?1",
     )?;
-    let rows = q.query_map([TO], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, f64>(2)?,
-        ))
-    })?;
+    let rows = q.query_map([TO], |r| <(String, String, f64)>::try_from(r))?;
     for row in rows {
         let (kind, payload, age_ms) = row?;
         let v: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);

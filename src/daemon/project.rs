@@ -343,7 +343,7 @@ impl Projects {
                 "SELECT id, verb, args_json FROM commands
                  WHERE verb IN ('project', 'setup') AND status = 'accepted' ORDER BY id",
             )?;
-            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            st.query_map([], |r| r.try_into())?
                 .collect::<std::result::Result<_, _>>()?
         };
         for (id, verb, args) in rows {
@@ -631,7 +631,7 @@ pub(super) fn base_stale(
             "SELECT p.slug, p.origin_url FROM runs r JOIN projects p ON p.id = r.project_id
              WHERE r.task_id = ?1",
             [task],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     let Some((slug, Some(url))) = found else {
@@ -733,7 +733,7 @@ impl Known {
         let projects: Vec<(String, Option<String>)> = {
             let mut st =
                 conn.prepare("SELECT slug, origin_url FROM projects WHERE status = 'active'")?;
-            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            st.query_map([], |r| r.try_into())?
                 .collect::<std::result::Result<_, _>>()?
         };
         let name = parse_repo(repo).map(|(_, n)| n.to_ascii_lowercase());

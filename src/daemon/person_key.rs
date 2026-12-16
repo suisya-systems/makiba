@@ -231,9 +231,7 @@ pub fn agents_without_approval_deny(
          WHERE role <> 'person' AND revoked_at IS NULL ORDER BY id",
     )?;
     let rows = q
-        .query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-        })?
+        .query_map([], |r| <(String, Option<String>)>::try_from(r))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut out: Vec<String> = Vec::new();
     for (agent, spawn) in rows {
@@ -265,7 +263,7 @@ pub fn launch_denies_approval(
         "SELECT l.role, r.task_id FROM run_launch l LEFT JOIN runs r ON r.id = l.run_id
          WHERE l.spawn_id = ?1",
         [spawn],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| r.try_into(),
     ) {
         Ok(row) => Some(row),
         Err(rusqlite::Error::QueryReturnedNoRows) => None,

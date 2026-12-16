@@ -142,7 +142,7 @@ fn again_due(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<Option<A
              ORDER BY id DESC LIMIT 1"
             ),
             params![repo, pr, head],
-            |q| Ok((q.get(0)?, q.get(1)?, q.get(2)?, q.get(3)?, q.get(4)?)),
+            |q| q.try_into(),
         )
         .optional()?;
     let Some((ended, method, status, pending, finished)) = newest else {
@@ -240,7 +240,7 @@ fn wait_over(
                AND (?4 IS NULL OR id = ?4)
              ORDER BY id DESC LIMIT 1",
             params![repo, pr, head, record],
-            |q| Ok((q.get(0)?, q.get(1)?)),
+            |q| q.try_into(),
         )
         .optional()?;
     let Some((id, payload)) = row else {
@@ -326,7 +326,7 @@ pub(super) fn person_hold(c: &Connection, task: &str) -> Result<Option<(i64, i64
                            AND (p.status IN ('open', 'escalated')
                                 OR (p.status = 'answered' AND p.answer IS NOT 'yes')))",
         [task],
-        |q| Ok((q.get(0)?, q.get(1)?)),
+        |q| q.try_into(),
     )
     .optional()?)
 }
@@ -629,7 +629,7 @@ fn failed_waiting_in(
                                  AND lower(json_extract(n.payload_json, '$.head_oid')) = lower(?3))
              ORDER BY a.id DESC LIMIT 1",
             params![repo, pr, head],
-            |q| Ok((q.get(0)?, q.get(1)?)),
+            |q| q.try_into(),
         )
         .optional()?;
     let Some((readiness, since)) = record else {
@@ -1117,7 +1117,7 @@ fn record(w: &StateWriter) -> Result<()> {
                                  AND json_extract(e.payload_json, '$.command') = c.id)
              ORDER BY c.id",
         )?
-        .query_map([IDEM_PREFIX], |q| Ok((q.get(0)?, q.get(1)?, q.get(2)?)))?
+        .query_map([IDEM_PREFIX], |q| q.try_into())?
         .collect::<rusqlite::Result<_>>()?;
     for (command, args, result) in rows {
         let args: Value = serde_json::from_str(&args).unwrap_or_default();
