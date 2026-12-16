@@ -502,6 +502,39 @@ pub fn makibad_only(c: &Connection, task: &str) -> rusqlite::Result<bool> {
     Ok(by.contains(&BY) && !by.iter().any(|b| crate::spec::approved_for_the_person(b)))
 }
 
+/// Issue 2269: the behaviour changes the person accepted at `task`'s design, as (entry id, the
+/// person's words), oldest entry first. Each is the note of the newest done `answer` command of a
+/// design entry of the task that stands answered yes by the person, kept only when that command
+/// is the person's own (`person`, not the operator), says yes and has a note that is not blank.
+/// Nothing a worker writes is read: the words are the person's, as the door recorded them.
+pub fn accepted_at_design(c: &Connection, task: &str) -> rusqlite::Result<Vec<(i64, String)>> {
+    let person = crate::spec::AGENT_PERSON;
+    let mut st = c.prepare(
+        "SELECT p.id, json_extract(c.args_json, '$.note')
+         FROM pending p
+         JOIN runs r ON r.id = p.run_id
+         JOIN commands c ON c.id = (
+                SELECT max(k.id) FROM commands k
+                WHERE k.verb = 'answer' AND k.status = 'done' AND json_valid(k.args_json)
+                  AND json_extract(k.args_json, '$.id') = p.id)
+         WHERE r.task_id = ?1 AND p.kind = 'question' AND p.status = 'answered'
+           AND p.answer = 'yes' AND p.answered_by = ?2
+           AND json_valid(p.context_json) AND json_extract(p.context_json, '$.kind') = 'design'
+           AND c.actor = ?2 AND json_extract(c.args_json, '$.answer') = 'yes'
+           AND json_type(c.args_json, '$.note') = 'text'
+         ORDER BY p.id",
+    )?;
+    let rows = st
+        .query_map(rusqlite::params![task, person], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, note)| !note.trim().is_empty())
+        .collect())
+}
+
 /// The push's check for a task whose one design approval is makibad's: why the branch at `sent`
 /// may not go to origin, or `None`. Every path it changes against `base` (renames at both ends) is
 /// judged as `decide` judges a listed file, an existing test included whatever the test commit
